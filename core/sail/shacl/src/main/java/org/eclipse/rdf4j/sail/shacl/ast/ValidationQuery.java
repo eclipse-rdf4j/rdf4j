@@ -15,12 +15,17 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -221,7 +226,74 @@ public class ValidationQuery {
 
 		String fullQueryString = getFullQueryString();
 
-		Select select = new Select(baseConnection, fullQueryString, bindings -> {
+		Select select = new Select(baseConnection, fullQueryString, getTupleMapper(dataGraph, shapesGraphs),
+				dataGraph, includeInferredStatements);
+
+		return select;
+
+	}
+
+	/**
+	 * Evaluates this query without any Sail by handing the generated SPARQL string(s) to a caller supplied executor,
+	 * e.g. one that runs the query on a RepositoryConnection. Composite queries are evaluated member by member.
+	 *
+	 * @param queryExecutor executes a SPARQL select query and returns its bindings
+	 * @param dataGraph     the data graph(s) that the validation tuples refer to
+	 * @param shapesGraphs  the shapes graph(s) that are recorded in the validation results
+	 * @return lazily evaluated validation tuples, one per violation
+	 */
+	public CloseableIteration<? extends ValidationTuple> evaluate(
+			Function<String, CloseableIteration<? extends BindingSet>> queryExecutor, Resource[] dataGraph,
+			Resource[] shapesGraphs) {
+
+		if (unionMembers != null) {
+			Iterator<ValidationQuery> members = unionMembers.iterator();
+			return new LookAheadIteration<ValidationTuple>() {
+
+				private CloseableIteration<? extends ValidationTuple> current;
+
+				@Override
+				protected ValidationTuple getNextElement() {
+					while (true) {
+						if (current == null) {
+							if (!members.hasNext()) {
+								return null;
+							}
+							current = members.next().evaluate(queryExecutor, dataGraph, shapesGraphs);
+						}
+						if (current.hasNext()) {
+							return current.next();
+						}
+						current.close();
+						current = null;
+					}
+				}
+
+				@Override
+				protected void handleClose() {
+					if (current != null) {
+						current.close();
+					}
+				}
+			};
+		}
+
+		assert query != null;
+		assert shape != null;
+		assert scope_validationReport != null;
+
+		Function<BindingSet, ValidationTuple> mapper = getTupleMapper(dataGraph, shapesGraphs);
+
+		return new ConvertingIteration<BindingSet, ValidationTuple>(queryExecutor.apply(getFullQueryString())) {
+			@Override
+			protected ValidationTuple convert(BindingSet bindings) {
+				return mapper.apply(bindings);
+			}
+		};
+	}
+
+	private Function<BindingSet, ValidationTuple> getTupleMapper(Resource[] dataGraph, Resource[] shapesGraphs) {
+		return bindings -> {
 
 			var validationResultFunction = validationResultGenerator.getValidationTupleValidationResultFunction(this,
 					shapesGraphs, bindings);
@@ -245,10 +317,7 @@ public class ValidationQuery {
 
 			return validationTuple.addValidationResult(validationResultFunction);
 
-		}, dataGraph, includeInferredStatements);
-
-		return select;
-
+		};
 	}
 
 	public static class ValidationResultGenerator {
@@ -416,6 +485,13 @@ public class ValidationQuery {
 		public PlanNode getValidationPlan(SailConnection baseConnection, Resource[] dataGraph,
 				Resource[] shapesGraphs, boolean includeInferredStatements) {
 			return EmptyNode.getInstance();
+		}
+
+		@Override
+		public CloseableIteration<? extends ValidationTuple> evaluate(
+				Function<String, CloseableIteration<? extends BindingSet>> queryExecutor, Resource[] dataGraph,
+				Resource[] shapesGraphs) {
+			return new EmptyIteration<>();
 		}
 
 		@Override
