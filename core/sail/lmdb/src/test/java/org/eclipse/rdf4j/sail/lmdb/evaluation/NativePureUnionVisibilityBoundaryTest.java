@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
@@ -577,7 +578,10 @@ class NativePureUnionVisibilityBoundaryTest {
 		};
 		TupleExpr root = parse(P + " OPTIONAL { { " + arm + " } UNION { " + Q + " } }");
 		if (shape.equals("LOWERED_INDEPENDENT_GRAPH")) {
-			new GraphScopeOptimizer().optimize(root, null, EmptyBindingSet.getInstance());
+			// This shape is the constant-graph lowering itself; automatic probes would retain the GRAPH node.
+			new GraphScopeOptimizer(
+					QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF))
+							.optimize(root, null, EmptyBindingSet.getInstance());
 			assertTrue(nodes(root).stream().anyMatch(TupleExpr::isIndependentInputScope),
 					"real optimizer-owned independent input descriptor");
 		}
@@ -792,7 +796,10 @@ class NativePureUnionVisibilityBoundaryTest {
 		assertFalse(expected.isEmpty(), "the ordinary control actually has rows");
 		TupleExpr root = original.clone();
 		if (shape.equals("LOWERED_INDEPENDENT_GRAPH")) {
-			new GraphScopeOptimizer().optimize(root, null, EmptyBindingSet.getInstance());
+			// This shape is the constant-graph lowering itself; automatic probes would retain the GRAPH node.
+			new GraphScopeOptimizer(
+					QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF))
+							.optimize(root, null, EmptyBindingSet.getInstance());
 			assertTrue(nodes(root).stream().anyMatch(TupleExpr::isIndependentInputScope),
 					"real optimizer-owned independent input descriptor");
 			SealedBoundaryTestSupport.assertRows(expected, SealedBoundaryTestSupport

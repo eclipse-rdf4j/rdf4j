@@ -189,7 +189,8 @@ class NativeSealedProjectionFallbackTest {
 		assertEquals(1, expected.size());
 		var initial = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
 		var strategy = initial.forWorker(source);
-		NativeGraphFusion.Prepared prepared = NativeGraphFusion.prepare(graph, null, strategy);
+		NativeGraphFusion.Prepared prepared = NativeGraphFusion.prepare(graph,
+				new QueryEvaluationContext.Minimal((Dataset) null), strategy);
 		assertFalse(prepared.expression() instanceof Graph, "the actual owning lowerer has removed the GRAPH node");
 		assertTrue(prepared.expression() instanceof StatementPattern, "the exact positive BGP lowering is reached");
 		// A normal model owner can compose an already-lowered operand. No private metadata or runtime slot is written.

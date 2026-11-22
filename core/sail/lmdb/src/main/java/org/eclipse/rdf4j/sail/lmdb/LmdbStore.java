@@ -217,7 +217,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	public LmdbStore(LmdbStoreConfig config) {
 		super();
 		this.config = config;
-		setExperimentalQueryOptimizations(config.isExperimentalQueryOptimizations());
+		setQueryExecutionPolicy(config.getQueryExecutionPolicy());
 		nativeEvaluationEnabled = config.getNativeEvaluationEnabled();
 		allowIncompleteBulkLoad = false;
 		validationOnlyOpen = false;
@@ -252,7 +252,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	LmdbStore(File dataDir, LmdbStoreConfig config, boolean allowIncompleteBulkLoad) {
 		super();
 		this.config = config;
-		setExperimentalQueryOptimizations(config.isExperimentalQueryOptimizations());
+		setQueryExecutionPolicy(config.getQueryExecutionPolicy());
 		nativeEvaluationEnabled = config.getNativeEvaluationEnabled();
 		this.allowIncompleteBulkLoad = allowIncompleteBulkLoad;
 		validationOnlyOpen = true;
@@ -1198,6 +1198,16 @@ public class LmdbStore extends AbstractNotifyingSail
 
 	private final class AdaptiveEvaluationStrategyFactory
 			implements EvaluationStrategyFactory, FederatedServiceResolverClient {
+
+		/**
+		 * @deprecated This compatibility hook will be removed in the next major release, when explicit Graph algebra is
+		 *             required.
+		 */
+		@Override
+		@Deprecated(since = "6.2.0", forRemoval = true)
+		public boolean supportsGraphAlgebra() {
+			return getEvaluationStrategyFactory().supportsGraphAlgebra();
+		}
 
 		@Override
 		public void setQuerySolutionCacheThreshold(long threshold) {

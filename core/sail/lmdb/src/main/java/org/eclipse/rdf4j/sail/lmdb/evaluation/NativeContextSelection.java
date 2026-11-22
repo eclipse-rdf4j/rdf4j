@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.Resource;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
@@ -97,7 +100,7 @@ final class NativeContextSelection {
 		boolean selected = graphs != null && !graphs.isEmpty();
 		if (operand != null && operand.hasValue()) {
 			// Paths resolve the original context independently of their statement-step normalization.
-			return !path || !NativeGraphFusion.isDefaultAlias(operand.getValue());
+			return !path || !isDefaultAlias(operand.getValue());
 		}
 		if (operand != null) {
 			// A runtime value needs RDF membership before normalization. An ordinary selected graph set proves
@@ -126,7 +129,7 @@ final class NativeContextSelection {
 		Var operand = pattern.getContextVar();
 		Set<Resource> graphs = selectedGraphs(pattern.getScope(), context.getDataset());
 		boolean selected = graphs != null && !graphs.isEmpty();
-		if (operand != null && operand.hasValue() && NativeGraphFusion.isDefaultAlias(operand.getValue())) {
+		if (operand != null && operand.hasValue() && isDefaultAlias(operand.getValue())) {
 			// The census reads raw fixed IDs. Store-default alias conversion belongs to the pattern grammar.
 			return selected && !(context.getActiveGraph() != null && pattern.getScope() == Scope.DEFAULT_CONTEXTS);
 		}
@@ -149,6 +152,11 @@ final class NativeContextSelection {
 	}
 
 	private static boolean ordinaryGraph(Resource graph) {
-		return graph != null && !NativeGraphFusion.isDefaultAlias(graph);
+		return graph != null && !isDefaultAlias(graph);
+	}
+
+	/** The two reserved names for the default graph; unlike a remote blank node they select no physical context. */
+	private static boolean isDefaultAlias(Value value) {
+		return RDF4J.NIL.equals(value) || SESAME.NIL.equals(value);
 	}
 }

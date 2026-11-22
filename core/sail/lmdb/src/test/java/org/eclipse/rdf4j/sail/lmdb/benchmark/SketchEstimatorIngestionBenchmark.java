@@ -118,18 +118,31 @@ public class SketchEstimatorIngestionBenchmark {
 
 		@Setup(Level.Invocation)
 		public void setupEstimator() throws Exception {
-			tempDir = Files.createTempDirectory("rdf4j-sketch-ingest-bench");
-			estimator = new SketchBasedJoinEstimator(new BenchmarkStatementSource(statements), CONFIG);
-			estimator.configurePersistence(tempDir.resolve("join-estimator.rjes"), false);
+			try {
+				tempDir = Files.createTempDirectory("rdf4j-sketch-ingest-bench");
+				estimator = new SketchBasedJoinEstimator(new BenchmarkStatementSource(statements), CONFIG);
+				estimator.configurePersistence(tempDir.resolve("join-estimator.rjes"), false);
+
+			} catch (Exception | Error failure) {
+				try {
+					tearDownEstimator();
+				} catch (Exception | Error cleanupFailure) {
+					failure.addSuppressed(cleanupFailure);
+				}
+				throw failure;
+			}
 		}
 
 		@TearDown(Level.Invocation)
 		public void tearDownEstimator() throws Exception {
-			if (estimator != null) {
-				estimator.close();
-			}
-			if (tempDir != null) {
+			try {
+				if (estimator != null) {
+					estimator.close();
+					estimator = null;
+				}
+			} finally {
 				LmdbTestUtil.deleteDir(tempDir);
+				tempDir = null;
 			}
 		}
 	}

@@ -76,6 +76,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingAssignerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
@@ -172,9 +174,17 @@ public class FilterIterator extends FilterIteration<BindingSet>
 
 		QueryEvaluationStep prepared = (bs) -> new FilterIterator(filter, arg.evaluate(argumentBindings.apply(bs)), ves,
 				strategy, retain, evaluationStatistics, feedbackMode, context.getBlankNodeAllocationScope());
-		QueryEvaluationStep generic = AdaptiveFilterEvaluationStep.filter(context, prepared, movable
-				? () -> automaticSpecialization(filter, strategy, context, evaluationStatistics)
-				: null);
+		var restriction = RestrictionCompiler.enabled(strategy, context)
+				&& RestrictionCompiler.movable(filter.getCondition())
+						? RestrictionCompiler.unary("filter/original-condition-input", filter, context, arg,
+								Function.identity(), argumentBindings,
+								(input, cursor) -> new FilterIterator(filter, cursor, ves, strategy, retain,
+										evaluationStatistics, feedbackMode, context.getBlankNodeAllocationScope()))
+						: null;
+		QueryEvaluationStep generic = AdaptiveFilterEvaluationStep.filter(context,
+				RestrictionCompiler.attach(prepared, restriction), movable
+						? () -> automaticSpecialization(filter, strategy, context, evaluationStatistics)
+						: null);
 		QueryEvaluationStep batched = supplyBatchExistsFilter(filter, strategy, context, arg, generic, bindingScope);
 		return batched != null ? batched : generic;
 	}
@@ -684,7 +694,8 @@ public class FilterIterator extends FilterIteration<BindingSet>
 	private static QueryEvaluationStep supplyBatchExistsFilter(Filter filter, EvaluationStrategy strategy,
 			QueryEvaluationContext context, QueryEvaluationStep arg, QueryEvaluationStep generic,
 			ConditionBindingScope bindingScope) {
-		if (filter.isRuntimeTelemetryEnabled() || strategy.isTrackResultSize() || strategy.isTrackTime()
+		if (OrderedEvaluation.isRequired(filter)
+				|| filter.isRuntimeTelemetryEnabled() || strategy.isTrackResultSize() || strategy.isTrackTime()
 				|| !(strategy instanceof BatchCorrelatedJoinProvider.Host host)) {
 			return null;
 		}

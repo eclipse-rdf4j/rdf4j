@@ -61,11 +61,11 @@ public class NTriplesUtilTest {
 
 	@Test
 	public void preservesNumericAndShortLiteralEscapesForBothAppendablePaths() throws IOException {
-		String input = "\0plain\u0007\u000B\u001F\u007F\uFFFE\uFFFFtail\n\"\\\t\b\f\r";
+		String input = "\0plain\u0007\u000B\u001F\u007F￾￿tail\n\"\\\t\b\f\r";
 		String suffix = "tail\\n\\\"\\\\\\t\\b\\f\\r";
 		for (boolean escapeUnicode : new boolean[] { true, false }) {
 			String expected = (escapeUnicode ? "\\u0000plain\\u0007\\u000B\\u001F\\u007F\\uFFFE\\uFFFF"
-					: "\0plain\u0007\u000B\u001F\u007F\uFFFE\uFFFF") + suffix;
+					: "\0plain\u0007\u000B\u001F\u007F￾￿") + suffix;
 			StringBuilder builder = new StringBuilder();
 			StringWriter writer = new StringWriter();
 			NTriplesUtil.escapeString(input, builder, escapeUnicode);
@@ -73,6 +73,13 @@ public class NTriplesUtilTest {
 			assertEquals(expected, builder.toString());
 			assertEquals(expected, writer.toString());
 		}
+	}
+
+	@Test
+	public void testAppendSupplementaryUnicodeCharacter() throws Exception {
+		String supplementaryCharacter = "𠀀";
+		NTriplesUtil.escapeString(supplementaryCharacter, appendable, true);
+		assertEquals(supplementaryCharacter, appendable.toString());
 	}
 
 	@Test

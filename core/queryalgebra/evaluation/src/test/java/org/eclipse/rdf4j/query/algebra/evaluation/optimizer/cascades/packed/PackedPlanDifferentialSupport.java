@@ -30,6 +30,8 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Not;
@@ -171,7 +173,11 @@ final class PackedPlanDifferentialSupport {
 	}
 
 	static TupleExpr parse(String query) {
-		TupleExpr parsed = new SPARQLParser().parseQuery(PREFIXES + query, "urn:t:").getTupleExpr();
+		// These fixtures describe plans over explicit Graph algebra; the parser emits it only on request.
+		TupleExpr parsed = new SPARQLParser()
+				.parseQuery(PREFIXES + query, "urn:t:",
+						QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH))
+				.getTupleExpr();
 		// This helper owns a complete textual query invocation over the supplied local test Model. It is not a
 		// fragment utility: explicit GRAPH and SERVICE boundaries retain their own domains during capture.
 		PlanningGraphDomains.capture(parsed, PlanningGraphDomain.defaultGraph());

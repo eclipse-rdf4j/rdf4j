@@ -990,7 +990,8 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			throws SailException {
 		// The caller owns the base until the entire reader graph has been constructed successfully.
 		AtomicBoolean adoptedBase = new AtomicBoolean();
-		final class AdoptedDataset extends DelegatingSailDataset implements SailDatasetReadComposition.Transparent {
+		final class AdoptedDataset extends StatementPreservingSailDataset
+				implements SailDatasetReadComposition.Transparent {
 			AdoptedDataset() {
 				super(base);
 			}
@@ -1019,7 +1020,8 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			}
 		}
 		SailDataset derivedFrom = new AdoptedDataset();
-		final class SnapshotObserver extends DelegatingSailDataset implements SailDatasetReadComposition.Transparent {
+		final class SnapshotObserver extends StatementPreservingSailDataset
+				implements SailDatasetReadComposition.Transparent {
 			private boolean borrowed;
 			private final SailDataset compositionDelegate;
 

@@ -15,7 +15,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
 
-import org.eclipse.rdf4j.common.platform.Platform;
 import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Model;
@@ -65,10 +64,7 @@ public class LmdbInvalidIndexDeletionIT {
 	@Test
 	void deletionSucceedsAfterInvalidLmdbInit() throws Exception {
 		String id = "badlmdb-server";
-		File repoDir = new File(
-				new File(System.getProperty(Platform.APPDATA_BASEDIR_PROPERTY),
-						LocalRepositoryManager.REPOSITORIES_DIR),
-				id);
+		File repoDir = new File(new File(server.getDataDir(), LocalRepositoryManager.REPOSITORIES_DIR), id);
 
 		// Build a minimal LMDB Sail config without depending on LMDB classes
 		// by exporting with the LMDB sail type and the tripleIndexes property.
@@ -109,6 +105,8 @@ public class LmdbInvalidIndexDeletionIT {
 				conn.size();
 			} catch (RepositoryException expected) {
 				// initialization fails as LMDB rejects invalid index spec
+			} finally {
+				httpRepo.shutDown();
 			}
 
 			// Now attempt to delete the repository; expected to succeed

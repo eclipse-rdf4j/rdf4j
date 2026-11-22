@@ -134,6 +134,42 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
  */
 public class TupleExprs {
 
+	/**
+	 * Returns the nearest projection that exports a scalar expression's input in the same result scope.
+	 */
+	@InternalUseOnly
+	public static UnaryTupleOperator projectingExpressionScope(Var variable) {
+		UnaryTupleOperator projection = null;
+		QueryModelNode child = variable;
+		for (QueryModelNode parent = child.getParentNode(); parent != null; parent = child.getParentNode()) {
+			if (parent instanceof ExtensionElem element && !isEvaluatedExtensionElement(element)) {
+				return null;
+			}
+			if (parent instanceof SubQueryValueOperator subquery && child == subquery.getSubQuery()
+					|| parent instanceof Difference difference && child == difference.getRightArg()) {
+				return null;
+			}
+			if (projection == null && (parent instanceof Projection || parent instanceof MultiProjection)) {
+				projection = (UnaryTupleOperator) parent;
+			}
+			child = parent;
+		}
+		if (projection == null) {
+			return null;
+		}
+		List<ProjectionElemList> lists = projection instanceof Projection single
+				? List.of(single.getProjectionElemList())
+				: ((MultiProjection) projection).getProjections();
+		for (ProjectionElemList list : lists) {
+			for (ProjectionElem element : list.getElements()) {
+				if (variable.getName().equals(element.getName())) {
+					return projection;
+				}
+			}
+		}
+		return null;
+	}
+
 	/** The direct-SELECT exemption used when preparing an RDF4J LATERAL caller scope. */
 	public static boolean preservesDirectSubSelectBindings(TupleExpr rightArg, Set<String> newInputNames) {
 		TupleExpr node = rightArg;

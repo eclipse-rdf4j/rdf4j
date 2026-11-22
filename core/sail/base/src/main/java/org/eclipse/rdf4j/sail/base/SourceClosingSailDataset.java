@@ -23,7 +23,8 @@ import org.eclipse.rdf4j.model.Value;
 /**
  * Transfers ownership of an acquired source to its dataset, releasing the dataset before the source.
  */
-final class SourceClosingSailDataset extends DelegatingSailDataset implements SailDatasetReadComposition.Transparent {
+final class SourceClosingSailDataset extends StatementPreservingSailDataset
+		implements SailDatasetReadComposition.Transparent {
 
 	private final SailDataset dataset;
 	private final SailSource source;

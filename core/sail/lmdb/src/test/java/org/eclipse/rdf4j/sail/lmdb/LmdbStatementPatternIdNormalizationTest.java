@@ -44,11 +44,18 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourcePlan;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceView;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -192,18 +199,31 @@ class LmdbStatementPatternIdNormalizationTest {
 
 	@Test
 	void computedSiblingValueStaysOutsideGraphUnionInputs(@TempDir File directory) {
-		try (Fixture fixture = new Fixture(directory, LiteralShape.CUSTOM.value())) {
-			String computed = "BIND(STRDT(CONCAT(\"native\", \" payload\"), <" + DATATYPE + ">) AS ?computed) ";
-			String unused = "BIND(STRDT(CONCAT(\"un\", \"used\"), <" + DATATYPE + ">) AS ?unused) ";
-			String branch = "{ ?target <" + PREDICATE + "> ?computed }";
-			String query = "SELECT ?s WHERE { " + computed + unused + "GRAPH <" + GRAPH + "> { ?s <" + LINK
-					+ "> ?target . " + branch + " UNION " + branch + " } }";
-			assertUnionRows(fixture.evaluateBindings(query, null, null));
+		try (Fixture fixture = new Fixture(directory, LiteralShape.CUSTOM.value(), GraphJoinOptimization.OFF)) {
+			assertUnionRows(fixture.evaluateBindings(computedSiblingUnionQuery(), null, null));
 			fixture.assertBoundNativeInputs();
 			fixture.assertObjectInputs(null);
 			fixture.assertPayloadLookupCount("native payload", 0);
 			fixture.assertPayloadLookupCount("unused", 0);
 		}
+	}
+
+	@Test
+	void computedSiblingValueRestrictsGraphUnionInputsWhenAuto(@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, LiteralShape.CUSTOM.value())) {
+			assertUnionRows(fixture.evaluateBindings(computedSiblingUnionQuery(), null, null));
+			fixture.assertBoundNativeInputs();
+			fixture.assertObjectInputs(LiteralShape.CUSTOM.value());
+			fixture.assertPayloadLookupCount("unused", 0);
+		}
+	}
+
+	private static String computedSiblingUnionQuery() {
+		String computed = "BIND(STRDT(CONCAT(\"native\", \" payload\"), <" + DATATYPE + ">) AS ?computed) ";
+		String unused = "BIND(STRDT(CONCAT(\"un\", \"used\"), <" + DATATYPE + ">) AS ?unused) ";
+		String branch = "{ ?target <" + PREDICATE + "> ?computed }";
+		return "SELECT ?s WHERE { " + computed + unused + "GRAPH <" + GRAPH + "> { ?s <"
+				+ LINK + "> ?target . " + branch + " UNION " + branch + " } }";
 	}
 
 	@Test
@@ -279,17 +299,32 @@ class LmdbStatementPatternIdNormalizationTest {
 		private final List<PatternInputs> statementInputs = new ArrayList<>();
 
 		private Fixture(File directory, Value object) {
+			this(directory, object, GraphJoinOptimization.AUTO);
+		}
+
+		private Fixture(File directory, Value object, GraphJoinOptimization graphJoinOptimization) {
 			store = new ProbeStore(directory, normalizedInputs, roleAwareInputs, patternRequests, statementInputs);
+			store.setQueryExecutionPolicy(
+					QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(graphJoinOptimization));
 			repository = new SailRepository(store);
-			repository.init();
-			connection = repository.getConnection();
-			connection.begin(IsolationLevels.SNAPSHOT);
-			connection.add(FIRST, PREDICATE, object, GRAPH);
-			connection.add(SECOND, PREDICATE, object, GRAPH);
-			connection.add(FIRST, LINK, SECOND, GRAPH);
-			connection.add(SECOND, LINK, FIRST, GRAPH);
-			connection.commit();
-			connection.begin(IsolationLevels.SNAPSHOT_READ);
+			RepositoryConnection openedConnection = null;
+			try {
+				repository.init();
+				openedConnection = repository.getConnection();
+				openedConnection.begin(IsolationLevels.SNAPSHOT);
+				openedConnection.add(FIRST, PREDICATE, object, GRAPH);
+				openedConnection.add(SECOND, PREDICATE, object, GRAPH);
+				openedConnection.add(FIRST, LINK, SECOND, GRAPH);
+				openedConnection.add(SECOND, LINK, FIRST, GRAPH);
+				openedConnection.commit();
+				openedConnection.begin(IsolationLevels.SNAPSHOT_READ);
+				connection = openedConnection;
+			} catch (RuntimeException | Error failure) {
+				try (var repositoryCleanup = LmdbTestUtil.onClose(repository::shutDown);
+						var connectionCleanup = openedConnection) {
+					throw failure;
+				}
+			}
 		}
 
 		private int evaluate(String text, Value bound, SimpleDataset dataset) {
@@ -706,6 +741,17 @@ class LmdbStatementPatternIdNormalizationTest {
 		protected NotifyingSailConnection getConnectionInternal() throws SailException {
 			return new LmdbStoreConnection(this) {
 
+				/**
+				 * The observing subclass changes no evaluation capability. LmdbStoreConnection reports Graph algebra
+				 * support only for its exact class, so without this the query would be parsed with the legacy GRAPH
+				 * lowering and no Graph boundary would exist for the sibling BIND to be kept out of.
+				 */
+				@Override
+				@SuppressWarnings("removal")
+				public boolean supportsGraphAlgebra() {
+					return supportsGraphAlgebraEvaluation();
+				}
+
 				@Override
 				protected EvaluationStrategy getEvaluationStrategy(Dataset dataset, TripleSource tripleSource) {
 					SailDatasetTripleTermSource source = assertInstanceOf(SailDatasetTripleTermSource.class,
@@ -713,8 +759,34 @@ class LmdbStatementPatternIdNormalizationTest {
 					SailDataset sourceDataset = source.unwrapDataset(SailDataset.class).orElseThrow();
 					// Observe the physical pattern routes without changing their admitted dataset or native
 					// capabilities.
+					SailDatasetTripleTermSource exact = new SailDatasetTripleTermSource(source.getValueFactory(),
+							sourceDataset);
 					return super.getEvaluationStrategy(dataset,
 							new SailDatasetTripleTermSource(source.getValueFactory(), sourceDataset) {
+
+								// The observing subclass overrides lookups only to record them, so it re-certifies
+								// the exact source's proof for itself. SailDatasetTripleTermSource declines every
+								// subclass because a subclass may change the statement relation.
+								@Override
+								public StatementRestrictionSourcePlan prepareStatementRestriction(
+										StatementPattern pattern, QueryEvaluationContext context,
+										RestrictionLayout scope) {
+									return observed(exact.prepareStatementRestriction(pattern, context, scope));
+								}
+
+								@Override
+								public StatementRestrictionSourcePlan prepareGraphRestriction(Graph graph,
+										QueryEvaluationContext context, RestrictionLayout scope) {
+									return observed(exact.prepareGraphRestriction(graph, context, scope));
+								}
+
+								private StatementRestrictionSourcePlan observed(StatementRestrictionSourcePlan plan) {
+									return plan == null ? null : owner -> {
+										StatementRestrictionSourceView view = plan.open(owner);
+										return view == null ? null
+												: new StatementRestrictionSourceView(this, view.relationIdentity());
+									};
+								}
 
 								@Override
 								public CloseableIteration<? extends Statement> getStatements(StatementPattern pattern,

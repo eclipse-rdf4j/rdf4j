@@ -33,7 +33,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.SailException;
 
 /** Keeps a dataset alive until its owner and all cursors opened from it have released their references. */
-final class RetainedSailDataset extends DelegatingSailDataset
+final class RetainedSailDataset extends StatementPreservingSailDataset
 		implements TreeOwnedDataset, SailDatasetReadComposition.Transparent {
 
 	private final DatasetLifetime lifetime;

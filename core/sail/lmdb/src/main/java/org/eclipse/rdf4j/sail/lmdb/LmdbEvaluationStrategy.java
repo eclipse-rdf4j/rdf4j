@@ -26,6 +26,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
 
 public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	private QueryOptimizerPipeline optimizerPipeline;
@@ -100,19 +103,23 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 				&& graph.getArg() instanceof StatementPattern body) {
 			LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
 			var decorator = preparedStepDecorator(body);
-			QueryEvaluationStep ordinary = GraphQueryEvaluationStep.supply(graph, tripleSource, context,
-					(ignored, activeContext) -> decorator.apply(super.prepare(body, activeContext)));
+			QueryEvaluationStep ordinary = GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
+					(ignored, activeContext) -> RestrictionCompiler.decorate(super.prepare(body, activeContext),
+							decorator),
+					this::specializeGraphBodyRestriction);
+			PreparedRestrictionPlan restriction = RestrictionPlanProvider.find(ordinary);
 			var requirement = LmdbDistinctRequirement.from(graph);
 			if (optimizerPipeline instanceof LmdbQueryOptimizerPipeline pipeline && requirement.isPresent()
 					&& LmdbGraphDistinctQueryEvaluationStep.supports(graph, body, requirement.orElseThrow())) {
-				return new LmdbGraphDistinctQueryEvaluationStep(graph, body, requirement.orElseThrow(),
-						context, pipeline,
-						(pattern, activeContext) -> decorator.apply(super.prepare(pattern, activeContext)), ordinary);
+				return RestrictionCompiler.attach(new LmdbGraphDistinctQueryEvaluationStep(graph, body,
+						requirement.orElseThrow(), context, pipeline,
+						(pattern, activeContext) -> decorator.apply(super.prepare(pattern, activeContext)), ordinary),
+						restriction);
 			}
-			return bindings -> {
+			return RestrictionCompiler.attach(bindings -> {
 				LmdbGraphDistinctQueryEvaluationStep.recordOrdinary(body);
 				return ordinary.evaluate(bindings);
-			};
+			}, restriction);
 		}
 		return super.prepare(expression, context);
 	}

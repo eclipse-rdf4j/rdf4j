@@ -23,10 +23,12 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAccessQuantityQuote.Evidence;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAccessQuantityQuote.Scope;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -348,23 +350,31 @@ class LmdbNativeAccessFactsTest {
 			}
 			LmdbStore store = new LmdbStore(dataDir.toFile(), config);
 			SailRepository repository = new SailRepository(store);
-			repository.init();
-			ValueFactory values = repository.getValueFactory();
-			IRI predicate = values.createIRI(NS + "p");
-			try (SailRepositoryConnection connection = repository.getConnection()) {
-				connection.begin();
-				for (int i = 0; i < SUBJECTS; i++) {
-					connection.add(values.createIRI(NS + "s" + i), predicate,
-							values.createIRI(NS + "o" + (i % OBJECTS)));
+			SailDataset dataset = null;
+			try {
+				repository.init();
+				ValueFactory values = repository.getValueFactory();
+				IRI predicate = values.createIRI(NS + "p");
+				try (SailRepositoryConnection connection = repository.getConnection()) {
+					connection.begin();
+					for (int i = 0; i < SUBJECTS; i++) {
+						connection.add(values.createIRI(NS + "s" + i), predicate,
+								values.createIRI(NS + "o" + (i % OBJECTS)));
+					}
+					connection.commit();
 				}
-				connection.commit();
+				if (adjacency) {
+					assertThat(AdjacencyEngagementTestAccess.buildNow(store)).as("adjacency built").isTrue();
+				}
+				dataset = NativeQuerySourceAccess.openExplicitDataset(store);
+				NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
+				return new Fixture(repository, store, dataset, source, source.idOf(predicate));
+			} catch (RuntimeException | Error failure) {
+				try (var repositoryCleanup = LmdbTestUtil.onClose(repository::shutDown);
+						var datasetCleanup = dataset) {
+					throw failure;
+				}
 			}
-			if (adjacency) {
-				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).as("adjacency built").isTrue();
-			}
-			var dataset = NativeQuerySourceAccess.openExplicitDataset(store);
-			NativeLmdbQuerySource source = (NativeLmdbQuerySource) dataset;
-			return new Fixture(repository, store, dataset, source, source.idOf(predicate));
 		}
 
 		/**

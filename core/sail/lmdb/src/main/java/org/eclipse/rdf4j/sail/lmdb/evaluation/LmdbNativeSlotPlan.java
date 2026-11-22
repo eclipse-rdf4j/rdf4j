@@ -283,6 +283,9 @@ interface SlotPlan {
 		if (plan instanceof FilterPlan) {
 			return assuredMask(((FilterPlan) plan).arg, facts);
 		}
+		if (plan instanceof DrainGuardPlan guard) {
+			return assuredMask(guard.delegate);
+		}
 		if (plan instanceof ExtensionPlan extension) {
 			// A BIND may fail to supply its target, but it preserves the argument's bindings on every emitted row.
 			return assuredMask(extension.arg, facts);
@@ -430,7 +433,8 @@ interface SlotPlan {
 			return encounterOrderReplaySafe(distinct.arg, facts);
 		}
 		if (plan instanceof DrainGuardPlan guard) {
-			return encounterOrderReplaySafe(guard.delegate, facts) && encounterOrderReplaySafe(guard.drained, facts);
+			return guard.trigger != DrainGuardPlan.Trigger.ON_EMPTY && encounterOrderReplaySafe(guard.delegate, facts)
+					&& encounterOrderReplaySafe(guard.drained, facts);
 		}
 		return false;
 	}

@@ -47,6 +47,8 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.Graph;
@@ -84,6 +86,10 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbGraphDistinctSelectedDomainTest {
+
+	/** The LMDB store prepares its queries with explicit Graph algebra; a bare parser emits it only on request. */
+	private static final QueryParseOptions GRAPH_ALGEBRA = QueryParseOptions.DEFAULT
+			.withGraphAlgebraMode(GraphAlgebraMode.GRAPH);
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI G1 = VF.createIRI("urn:selected:g1");
@@ -271,7 +277,8 @@ class LmdbGraphDistinctSelectedDomainTest {
 				EvaluationStatistics statistics = fixture.store.getBackingStore().getEvaluationStatistics();
 				EvaluationStrategy strategy = fixture.store.getEvaluationStrategyFactory()
 						.createEvaluationStrategy(null, source, statistics);
-				TupleExpr expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null)
+				TupleExpr expression = QueryParserUtil
+						.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null, GRAPH_ALGEBRA)
 						.getTupleExpr();
 				expression = strategy.optimize(expression, statistics, EmptyBindingSet.getInstance());
 				QueryEvaluationStep prepared = strategy.precompile(expression);
@@ -651,8 +658,9 @@ class LmdbGraphDistinctSelectedDomainTest {
 			EvaluationStatistics statistics = fixture.store.getBackingStore().getEvaluationStatistics();
 			strategy = fixture.store.getEvaluationStrategyFactory().createEvaluationStrategy(null, source, statistics);
 			((DefaultEvaluationStrategy) strategy).setTrackResultSize(true);
-			expression = strategy.optimize(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null)
-					.getTupleExpr(), statistics, EmptyBindingSet.getInstance());
+			expression = strategy
+					.optimize(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null, GRAPH_ALGEBRA)
+							.getTupleExpr(), statistics, EmptyBindingSet.getInstance());
 			pattern = firstStatementPattern(expression);
 			assertNotNull(pattern);
 			pattern.setRuntimeTelemetryEnabled(true);
@@ -1030,7 +1038,7 @@ class LmdbGraphDistinctSelectedDomainTest {
 		}
 
 		Map<BindingSet, Integer> directRows(SailRepository repository, BindingSet input) {
-			var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null);
+			var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null, GRAPH_ALGEBRA);
 			Map<BindingSet, Integer> result = new HashMap<>();
 			try (SailConnection connection = repository.getSail().getConnection()) {
 				connection.begin(IsolationLevels.SNAPSHOT_READ);
@@ -1116,7 +1124,8 @@ class LmdbGraphDistinctSelectedDomainTest {
 
 		private DiagnosticResult diagnostic(SailDataset dataset, LmdbEstimatorRuntime runtime, int candidate)
 				throws Exception {
-			TupleExpr expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null).getTupleExpr();
+			TupleExpr expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, DISTINCT, null, GRAPH_ALGEBRA)
+					.getTupleExpr();
 			if (candidate == 2) {
 				expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 					@Override

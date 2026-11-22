@@ -74,7 +74,6 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	}
 
 	private static final BindingAssignerOptimizer BINDING_ASSIGNER = new BindingAssignerOptimizer();
-	private static final GraphScopeOptimizer GRAPH_SCOPE_OPTIMIZER = new GraphScopeOptimizer();
 	private static final CompareOptimizer COMPARE_OPTIMIZER = new CompareOptimizer();
 	private static final ConjunctiveConstraintSplitterOptimizer CONJUNCTIVE_CONSTRAINT_SPLITTER = new ConjunctiveConstraintSplitterOptimizer();
 	private static final DisjunctiveConstraintOptimizer DISJUNCTIVE_CONSTRAINT_OPTIMIZER = new DisjunctiveConstraintOptimizer();
@@ -630,7 +629,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	private List<QueryOptimizer> requestBoundOptimizerList() {
 		List<QueryOptimizer> optimizers = new ArrayList<>();
 		optimizers.add(BINDING_ASSIGNER);
-		optimizers.add(GRAPH_SCOPE_OPTIMIZER);
+		optimizers.add(new GraphScopeOptimizer(strategy.getQueryExecutionPolicy()));
 		optimizers.add(StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER);
 		optimizers.add(new ConstantOptimizer(strategy, EmptyBindingSet.getInstance()));
 		optimizers.add(new RegexAsStringFunctionOptimizer(tripleSource.getValueFactory()));

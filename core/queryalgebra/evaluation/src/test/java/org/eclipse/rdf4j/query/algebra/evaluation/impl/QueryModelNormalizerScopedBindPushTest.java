@@ -33,6 +33,8 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -150,7 +152,11 @@ public class QueryModelNormalizerScopedBindPushTest {
 						new ListBindingSet(List.of("x", "o", "one"), b, objectB, one)));
 		for (int index = 0; index < queries.size(); index++) {
 			String query = queries.get(index);
-			TupleExpr original = new SPARQLParser().parseQuery(PREFIXES + query, "urn:t:").getTupleExpr();
+			// The retained-boundary cases need explicit Graph algebra, which the parser emits only on request.
+			TupleExpr original = new SPARQLParser()
+					.parseQuery(PREFIXES + query, "urn:t:",
+							QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH))
+					.getTupleExpr();
 			TupleExpr normalized = new QueryRoot(original.clone());
 			new QueryModelNormalizerOptimizer().optimize(normalized, null, EmptyBindingSet.getInstance());
 			List<Graph> retained = new ArrayList<>();

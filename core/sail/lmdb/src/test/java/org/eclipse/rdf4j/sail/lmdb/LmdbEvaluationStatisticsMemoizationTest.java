@@ -105,6 +105,9 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class LmdbEvaluationStatisticsMemoizationTest {
 
+	@TempDir
+	Path temporaryRoot;
+
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 
 	private static final IRI FIRST = VF.createIRI("urn:first");
@@ -704,7 +707,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void samplesPatternLocalFilterAcrossAnOrderIndependentOfTheFilteredVariable() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-ordered-filter").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-ordered-filter").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig().setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingMaxMillis(5_000L)
@@ -740,7 +743,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void samplesZeroHitPatternLocalFilterPassRatioWhenLearnedStatsUnavailable() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-zero-sampled-filter").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-zero-sampled-filter").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -780,7 +783,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void optimizerSamplingCanBeDisabledForUnlearnedFilters() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-sampling-disabled").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-sampling-disabled").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -812,7 +815,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void optimizerVotesUnlearnedFilterForBackgroundSamplingWhenForegroundSamplingDisabled() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-background-vote").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-vote").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -858,7 +861,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	@Test
 	void medicalAggregateInFilterUsesBackgroundSampledRecordedOnSelectivityWhenForegroundSamplingDisabled()
 			throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-medical-background-vote").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-medical-background-vote").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -949,7 +952,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void backgroundRawSamplingDisabledPreventsQueueingAndSampling() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-background-disabled").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-disabled").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -986,7 +989,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void backgroundCycleSamplesQueuedFilterWhenForegroundSamplingDisabled() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-background-cycle").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-cycle").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -1029,7 +1032,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void repeatedOptimizerNeedPromotesBackgroundSamplingRequestToFront() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-background-promotion").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-promotion").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
@@ -1157,7 +1160,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	private void verifyLearnedFilterPassRatioForExternalBoundPatternLocalFilter(boolean witnessNativePath,
 			boolean sufficientEvidence) throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-learned-filter").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-learned-filter").toFile();
 		LmdbStore sail = new LmdbStore(dataDir, sketchEnabledConfig());
 		SailRepository repository = new SailRepository(sail);
 		try {
@@ -1335,7 +1338,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void rawGraphAndMissingPairedSourceCannotAuthorizeAFilterSample() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-sampling-authority").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-sampling-authority").toFile();
 		LmdbStoreConfig config = sketchEnabledConfig().setOptimizerSamplingMaxMillis(5_000L)
 				.setOptimizerSamplingMaxRows(16)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
@@ -1380,7 +1383,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 	@Test
 	void temporalInRetainsUncertaintyWithoutRawSampling() throws Exception {
-		File dataDir = Files.createTempDirectory("lmdb-eval-stats-finite-temporal-filter").toFile();
+		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-finite-temporal-filter").toFile();
 		LmdbStore sail = new LmdbStore(dataDir, sketchEnabledConfig().setBackgroundRawSamplingMaxMillisPerCycle(0L));
 		SailRepository repository = new SailRepository(sail);
 		String query = """
