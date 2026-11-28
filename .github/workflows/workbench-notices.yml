@@ -1,0 +1,58 @@
+name: Workbench third-party notices
+
+on:
+  pull_request:
+    paths:
+      - 'pom.xml'
+      - '**/pom.xml'
+      - '.mvn/**'
+      - '.gitattributes'
+      - '.github/workflows/workbench-notices.yml'
+      - 'LICENSE'
+      - 'NOTICE.md'
+      - 'edl-v1.0.txt'
+      - 'tools/workbench/**'
+      - 'scripts/build-third-party-licenses.py'
+      - 'scripts/generate-third-party-notices.py'
+      - 'scripts/third-party-license-sources.json'
+      - 'scripts/third-party-notices.manual.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notice-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6.0.1
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/workbench/package-lock.json
+      - name: Build supplemental license evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/build-third-party-licenses.py
+      - name: Regenerate into a temporary directory
+        run: |
+          mvn -B -ntp -Dmaven.repo.local=.m2_repo -pl tools/workbench -am \
+            -Pquick,generate-third-party-notices "-Dnotices.outputDirectory=$RUNNER_TEMP/workbench-notices" package
+      - name: Check the committed snapshot
+        run: |
+          snapshot=tools/workbench/src/main/webapp/legal
+          status=0
+          for report in third-party-notices.html third-party-inventory.json third-party-review-template.json; do
+            if ! cmp --silent "$snapshot/$report" "$RUNNER_TEMP/workbench-notices/$report"; then
+              echo "::error file=$snapshot/$report::Refresh the Workbench third-party notices and commit the result. See scripts/third-party-notices.md."
+              status=1
+            fi
+          done
+          exit "$status"

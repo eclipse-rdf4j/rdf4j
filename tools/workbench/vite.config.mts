@@ -26,10 +26,13 @@ import { createLicenseInventory } from "./scripts/license-bundle-inventory.mjs";
  */
 const frontendRoot = fileURLToPath(new URL("./src/main/frontend", import.meta.url));
 const outDir = fileURLToPath(new URL("./target/frontend", import.meta.url));
-const licenseInventory = createLicenseInventory({
-  projectRoot: fileURLToPath(new URL(".", import.meta.url)),
-  outputFile: fileURLToPath(new URL("./target/licensing/npm-modules.json", import.meta.url)),
-});
+const noticeInventoryPath = process.env.RDF4J_NPM_NOTICE_INVENTORY;
+const licenseInventory = noticeInventoryPath
+  ? createLicenseInventory({
+      projectRoot: fileURLToPath(new URL(".", import.meta.url)),
+      outputFile: noticeInventoryPath,
+    })
+  : undefined;
 
 /**
  * target/frontend is shared with the classic tsc output, so Vite must not empty it (emptyOutDir: false). Instead the
@@ -56,7 +59,7 @@ function cleanExplorerOutput(): Plugin {
 export default defineConfig({
   root: frontendRoot,
   base: "./",
-  plugins: [cleanExplorerOutput(), react(), licenseInventory.mainPlugin],
+  plugins: [cleanExplorerOutput(), react(), licenseInventory?.mainPlugin],
   build: {
     outDir,
     emptyOutDir: false,
@@ -82,7 +85,7 @@ export default defineConfig({
     },
   },
   worker: {
-    plugins: () => [licenseInventory.workerPlugin()],
+    plugins: () => licenseInventory ? [licenseInventory.workerPlugin()] : [],
     format: "es",
     rollupOptions: {
       output: {
