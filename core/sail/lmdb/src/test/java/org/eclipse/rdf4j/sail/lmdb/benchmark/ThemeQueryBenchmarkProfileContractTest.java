@@ -109,7 +109,7 @@ class ThemeQueryBenchmarkProfileContractTest {
 		setRequest(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, waitForOverlay, absentWaitProperties);
 		boolean sketchProfile = sketchParameter || waitForSketches;
 		int[] loads = { 0 };
-		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark(directory.toFile(), repository -> {
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.toFile(), repository -> {
 			loads[0]++;
 			LmdbStore store = (LmdbStore) repository.getSail();
 			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations(),

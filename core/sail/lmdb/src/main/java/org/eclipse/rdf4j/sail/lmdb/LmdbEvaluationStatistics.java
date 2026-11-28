@@ -309,6 +309,10 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 	}
 
 	int fallbackAccessPrefixLength(StatementPattern pattern, Set<String> boundVars) {
+		return Integer.bitCount(fallbackAccessPrefixMask(pattern, boundVars));
+	}
+
+	int fallbackAccessPrefixMask(StatementPattern pattern, Set<String> boundVars) {
 		if (pattern == null || runtime.physicalTripleStore() == null) {
 			return 0;
 		}
@@ -321,12 +325,7 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 				mask |= 1 << i;
 			}
 		}
-		return runtime.physicalTripleStore()
-				.indexAccessPaths(mask)
-				.stream()
-				.mapToInt(TripleStore.IndexAccessPath::prefixLength)
-				.max()
-				.orElse(0);
+		return runtime.physicalTripleStore().bestIndexPrefixMask(mask);
 	}
 
 	@Override

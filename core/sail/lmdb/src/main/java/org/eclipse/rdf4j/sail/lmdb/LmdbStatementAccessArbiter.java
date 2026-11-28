@@ -15,6 +15,7 @@ import java.io.IOException;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Fixed-size, two-arm statement-access arbitration with adjacency as the structural preference. */
 final class LmdbStatementAccessArbiter {
@@ -282,7 +283,9 @@ final class LmdbStatementAccessArbiter {
 	}
 
 	private static final class MeasuredRecordIterator implements RecordIterator {
-		private RecordIterator delegate;
+		private volatile RecordIterator delegate;
+		private long delegateGeneration;
+		private final RecordCursorCancellation selection = new RecordCursorCancellation();
 		private RuntimeEvidence evidence;
 		private long regime;
 		private int variantKey;
@@ -310,7 +313,6 @@ final class LmdbStatementAccessArbiter {
 			if (this.delegate != null) {
 				throw new IllegalStateException("measurement iterator is still open");
 			}
-			this.delegate = delegate;
 			this.evidence = evidence;
 			this.regime = regime;
 			this.variantKey = variantKey;
@@ -324,6 +326,26 @@ final class LmdbStatementAccessArbiter {
 			this.closedScanned = -1L;
 			this.closedMatched = -1L;
 			this.closedFiltered = -1L;
+			this.delegateGeneration = delegate.cancellationGeneration();
+			this.delegate = delegate;
+			selection.open();
+		}
+
+		@Override
+		public boolean requestCancellation() {
+			return requestCancellation(selection.generation());
+		}
+
+		@Override
+		public long cancellationGeneration() {
+			return selection.generation();
+		}
+
+		@Override
+		public boolean requestCancellation(long generation) {
+			RecordIterator current = delegate;
+			long childSelection = delegateGeneration;
+			return selection.isActive(generation) && RecordIterator.forwardCancellation(current, childSelection);
 		}
 
 		@Override
@@ -331,7 +353,7 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return null;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
 				long[] row = delegate.next();
 				if (row == null) {
@@ -339,9 +361,12 @@ final class LmdbStatementAccessArbiter {
 				} else {
 					rows++;
 				}
+				finishTiming(started);
 				return row;
-			} finally {
-				activeNanos += System.nanoTime() - started;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
 			}
 		}
 
@@ -350,16 +375,19 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return 0;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
 				int filled = delegate.fill(buffer, maxRows);
 				rows += filled;
 				if (filled < maxRows) {
 					exhausted = true;
 				}
+				finishTiming(started);
 				return filled;
-			} finally {
-				activeNanos += System.nanoTime() - started;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
 			}
 		}
 
@@ -368,10 +396,24 @@ final class LmdbStatementAccessArbiter {
 			if (delegate == null) {
 				return false;
 			}
-			long started = System.nanoTime();
+			long started = startTiming();
 			try {
-				return delegate.seekForward(subj, pred, obj, context);
-			} finally {
+				boolean positioned = delegate.seekForward(subj, pred, obj, context);
+				finishTiming(started);
+				return positioned;
+			} catch (RuntimeException | Error failure) {
+				finishTiming(started);
+				KernelRuntime.closeCursor(this, failure);
+				throw failure;
+			}
+		}
+
+		private long startTiming() {
+			return evidence == null ? 0L : System.nanoTime();
+		}
+
+		private void finishTiming(long started) {
+			if (evidence != null) {
 				activeNanos += System.nanoTime() - started;
 			}
 		}
@@ -398,6 +440,7 @@ final class LmdbStatementAccessArbiter {
 
 		@Override
 		public void close() {
+			selection.close();
 			RecordIterator owned = delegate;
 			delegate = null;
 			if (owned == null) {
@@ -409,6 +452,7 @@ final class LmdbStatementAccessArbiter {
 			long scanned = -1L;
 			long matched = -1L;
 			long filtered = -1L;
+			long started = startTiming();
 			try {
 				try {
 					closedIndexName = owned.getIndexName();
@@ -435,13 +479,13 @@ final class LmdbStatementAccessArbiter {
 				}
 			} finally {
 				// Metadata is optional reporting; its failure cannot abandon the delegate this call owns.
-				long started = System.nanoTime();
+
 				try {
 					owned.close();
 				} catch (RuntimeException | Error closeFailure) {
 					failure = retainCloseFailure(failure, closeFailure);
 				} finally {
-					activeNanos += System.nanoTime() - started;
+					finishTiming(started);
 				}
 			}
 			long actualScanned = scanned >= 0L ? scanned : rows;

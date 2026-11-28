@@ -228,6 +228,7 @@ public class ThemeQueryBenchmark {
 			configureIrExecution();
 			storeConfig = createStoreConfig();
 			store = new LmdbStore(directory, storeConfig);
+			store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 			repository = new SailRepository(store);
 			ensureDataLoadedAndValidated();
 			System.out.println("ensureDataLoadedAndValidated: " + setupTime);
@@ -606,6 +607,7 @@ public class ThemeQueryBenchmark {
 		boolean buildSketches = sketchEstimatorEnabled || waitForSketchesEnabled();
 		storeConfig.setSketchEstimatorEnabled(buildSketches);
 		store = new LmdbStore(directory, storeConfig);
+		store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 		repository = new SailRepository(store);
 		if (buildSketches) {
 			BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
@@ -618,8 +620,11 @@ public class ThemeQueryBenchmark {
 		repository.shutDown();
 		repository = null;
 		store = null;
-		System.gc();
+		if (forceGcAfterLoad) {
+			System.gc();
+		}
 		store = new LmdbStore(directory, storeConfig);
+		store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 		repository = new SailRepository(store);
 		return signature;
 	}
@@ -1064,18 +1069,20 @@ public class ThemeQueryBenchmark {
 	private String forcedExecutionStrategy;
 
 	private final Map<String, String> previousIrProperties = new LinkedHashMap<>();
+	private File benchmarkStoreDirectory = new File(STORE_DIRECTORY, "complete");
+	private DatasetLoader datasetLoader = ThemeQueryBenchmark::loadAllThemeDatasets;
+	private boolean forceGcAfterLoad = true;
 
-	private final File benchmarkStoreDirectory;
-
-	private final DatasetLoader datasetLoader;
-
-	public ThemeQueryBenchmark() {
-		this(new File(STORE_DIRECTORY, "complete"), ThemeQueryBenchmark::loadAllThemeDatasets);
-	}
-
-	ThemeQueryBenchmark(File benchmarkStoreDirectory, DatasetLoader datasetLoader) {
-		this.benchmarkStoreDirectory = benchmarkStoreDirectory;
-		this.datasetLoader = datasetLoader;
+	/**
+	 * A benchmark over a fixture store. This is a factory rather than a second constructor because JUnit refuses to
+	 * discover a test class that declares more than one. Small fixture rebuilds do not need to force a full collection.
+	 */
+	static ThemeQueryBenchmark forStore(File benchmarkStoreDirectory, DatasetLoader datasetLoader) {
+		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark();
+		benchmark.benchmarkStoreDirectory = benchmarkStoreDirectory;
+		benchmark.datasetLoader = datasetLoader;
+		benchmark.forceGcAfterLoad = false;
+		return benchmark;
 	}
 
 	@FunctionalInterface

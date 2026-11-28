@@ -70,6 +70,7 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	private final LmdbPipelinePlanCache.BindingIdentity bindingIdentity;
 	private final boolean trackResultSize;
 	private final boolean preserveObservationOrder;
+	private final boolean genericDistinct;
 	private final boolean runtimeTelemetry;
 	private final QueryEvaluationMode queryEvaluationMode;
 	private final boolean experimentalQueryOptimizations;
@@ -152,12 +153,29 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 			LmdbPlanAssumptions assumptions, long buildDataRevision, boolean experimentalQueryOptimizations,
 			LmdbFilterReadContext.FamilyIdentity filterReadIdentity,
 			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask) {
+		this(runtime, detachedPlanningSnapshots, packedWork, datasetIdentity, bindingIdentity, trackResultSize,
+				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
+				buildRangeIdentity, predicateRangeProofsAllowed, assumptions, buildDataRevision,
+				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, readPlaneMask, !preserveObservationOrder);
+	}
+
+	LmdbDetachedPlanRefresh(LmdbEstimatorRuntime runtime,
+			LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots, PackedPlanRefreshWork packedWork,
+			LmdbPipelinePlanCache.DatasetIdentity datasetIdentity,
+			LmdbPipelinePlanCache.BindingIdentity bindingIdentity, boolean trackResultSize,
+			boolean preserveObservationOrder, boolean runtimeTelemetry, QueryEvaluationMode queryEvaluationMode,
+			LmdbCascadesOptimizer.Mode mode, long predicateRangeVersion,
+			LmdbPipelinePlanCache.PredicateRangeIdentity buildRangeIdentity, boolean predicateRangeProofsAllowed,
+			LmdbPlanAssumptions assumptions, long buildDataRevision, boolean experimentalQueryOptimizations,
+			LmdbFilterReadContext.FamilyIdentity filterReadIdentity,
+			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask, boolean genericDistinct) {
+		this.genericDistinct = genericDistinct;
 		this.readPlaneMask = readPlaneMask;
 
 		this.inputIdentity = inputIdentity == null ? new LmdbPipelinePlanCache.InputIdentity(datasetIdentity,
 				bindingIdentity, buildRangeIdentity, "", filterReadIdentity, null) : inputIdentity;
 		this.retainedIdentity = new RetainedIdentity(this.inputIdentity, packedWork, buildRangeIdentity,
-				assumptions == null ? LmdbPlanAssumptions.NONE : assumptions, readPlaneMask);
+				assumptions == null ? LmdbPlanAssumptions.NONE : assumptions, readPlaneMask, genericDistinct);
 		this.filterReadIdentity = filterReadIdentity;
 		this.experimentalQueryOptimizations = experimentalQueryOptimizations;
 		this.runtime = Objects.requireNonNull(runtime, "runtime");
@@ -288,7 +306,7 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		TupleExpr executable = annotator.installDetachedPlan(refreshed.refreshedPlan().selectedPlan(), cascadesPlan,
 				mode, runtimeTelemetry);
 		executable = LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(executable, dataset, bindings, tripleSource,
-				experimentalQueryOptimizations);
+				experimentalQueryOptimizations, genericDistinct);
 		assumptions.annotate(executable);
 		afterPlanningForTest.run();
 		LmdbEstimatorRuntime.PlanningRevisions currentRevisions = runtime.capturePlanningRevisions();
@@ -316,7 +334,7 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 				packedWork.forIncumbent(summary), datasetIdentity, bindingIdentity, trackResultSize,
 				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
 				currentRangeIdentity, predicateRangeProofsAllowed, assumptions, buildRevisions.dataRevision(),
-				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, readPlaneMask);
+				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, readPlaneMask, genericDistinct);
 		// Checked after the last planning work (installation, ORDER BY and LIMIT finalization included). Refresh is
 		// advisory: the serving champion stays, and the failure never reaches a query.
 		if (LmdbPlanningWallClockCuts.count() != planningMark) {
@@ -376,7 +394,7 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	}
 
 	private record RetainedIdentity(LmdbPipelinePlanCache.InputIdentity input, PackedPlanRefreshWork work,
-			LmdbPipelinePlanCache.PredicateRangeIdentity ranges, LmdbPlanAssumptions assumptions, int readPlaneMask)
+			LmdbPipelinePlanCache.PredicateRangeIdentity ranges, LmdbPlanAssumptions assumptions, int readPlaneMask, boolean genericDistinct)
 			implements PackedProviderCacheIdentity {
 		@Override
 		public boolean accountRetainedMemory(

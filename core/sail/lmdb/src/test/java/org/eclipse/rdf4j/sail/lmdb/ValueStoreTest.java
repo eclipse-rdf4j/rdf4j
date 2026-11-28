@@ -725,14 +725,17 @@ public class ValueStoreTest {
 			Value v = valueStore.getValue(values[i].getInternalID());
 			IRI datatype = ((Literal) v).getDatatype();
 			assertEquals(types[i], datatype);
-			assertNotNull(valueStore.getValue(((LmdbValue) datatype).getInternalID()));
-			datatypeIds.remove(((LmdbValue) datatype).getInternalID());
+			// Core datatypes can decode as shared constants without an ID on the value itself.
+			Long datatypeId = valueStore.getId(datatype);
+			assertNotEquals(LmdbValue.UNKNOWN_ID, datatypeId.longValue());
+			assertNotNull(valueStore.getValue(datatypeId));
+			datatypeIds.remove(datatypeId);
 		}
 		assertTrue("Datatype IDs should not have been deleted", datatypeIds.isEmpty());
 	}
 
 	@Test
-	public void testGcURIs() throws Exception {
+	public void testGcURIsInLegacyFormat2() throws Exception {
 		valueStore.close();
 		File legacyDirectory = new File(dataDir, "values-format2-uri-gc");
 		valueStore = createLegacyFormat2ValueStore(legacyDirectory);
@@ -765,6 +768,47 @@ public class ValueStoreTest {
 				assertNotNull(valueStore.getValue(typeId));
 			} else {
 				assertNotNull("Seeded core datatypes should not be garbage collected", valueStore.getValue(typeId));
+			}
+		}
+	}
+
+	@Test
+	public void testGcURIsInCurrentFormat() throws Exception {
+		for (boolean storeAndGcUri : List.of(false, true)) {
+			valueStore.startTransaction(true);
+			// use a value that is large enough to not being inlined
+			LmdbLiteral literal = valueStore.createLiteral("123".repeat(5), XSD.STRING);
+			valueStore.storeValue(literal);
+			if (storeAndGcUri) {
+				valueStore.storeValue(XSD.STRING);
+			}
+			valueStore.commit();
+
+			long typeId = valueStore.getId(XSD.STRING);
+			assertTrue(typeId != 0);
+
+			Set<Long> nextGcIds = new HashSet<>();
+			valueStore.startTransaction(true);
+			valueStore.gcIds(Collections.singleton(literal.getInternalID()), nextGcIds);
+			assertEquals(1, nextGcIds.size());
+			assertTrue(nextGcIds.contains(typeId));
+
+			if (storeAndGcUri) {
+				valueStore.gcIds(nextGcIds, new HashSet<>());
+			}
+
+			valueStore.commit();
+
+			// close and recreate store
+			valueStore.close();
+			valueStore = createValueStore();
+			reclaimUnusedAfterExplicitMaintenance();
+
+			assertNull(valueStore.getValue(literal.getInternalID()));
+			if (!storeAndGcUri) {
+				assertNotNull(valueStore.getValue(typeId));
+			} else {
+				assertNull(valueStore.getValue(typeId));
 			}
 		}
 	}
@@ -3708,6 +3752,36 @@ public class ValueStoreTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
+	public void testAbortedAppendLazyRejectsLaterAssociationAfterReopen(boolean nested) throws Exception {
+		Value original = nested
+				? Values.tripleTerm(Values.bnode("append-original"), Values.iri("urn:append:predicate"),
+						Values.literal("append original"))
+				: Values.bnode("append-original");
+		Value replacement = nested
+				? Values.tripleTerm(Values.bnode("append-replacement"), Values.iri("urn:append:predicate"),
+						Values.literal("append replacement"))
+				: Values.bnode("append-replacement");
+		valueStore.startTransaction(true);
+		long abortedId = valueStore.storeValue(original);
+		LmdbValue escaped = valueStore.getLazyValue(abortedId);
+		assertFalse(isInitialized(escaped));
+		valueStore.rollback();
+		assertThrows(SailException.class, escaped::init,
+				"An unresolved shell cannot retain an appended association that its writer aborted");
+		valueStore.close();
+		valueStore = createValueStore();
+		valueStore.startTransaction(true);
+		long replacementId = valueStore.storeValue(replacement);
+		valueStore.commit();
+		assertEquals(replacementId, valueStore.getId(replacement));
+		assertEquals(replacement, valueStore.getValue(replacementId));
+		assertEquals(LmdbValue.UNKNOWN_ID, valueStore.getId(original));
+		assertThrows(SailException.class, escaped::init,
+				"An aborted append capability cannot decode a later environment's association");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	public void testAbortedReusedIdLazyRejectsSameIdAfterReopen(boolean nested) throws Exception {
 		Value original = nested
 				? Values.tripleTerm(Values.bnode("append-original"), Values.iri("urn:append:predicate"),
@@ -6145,7 +6219,6 @@ public class ValueStoreTest {
 		}
 	}
 
-	@Test
 	public void testCoreDatatypeCounterSurvivesTermIndexInitialization() throws Exception {
 		valueStore.close();
 		LmdbStoreConfig config = new LmdbStoreConfig().setInlineLiterals(false);

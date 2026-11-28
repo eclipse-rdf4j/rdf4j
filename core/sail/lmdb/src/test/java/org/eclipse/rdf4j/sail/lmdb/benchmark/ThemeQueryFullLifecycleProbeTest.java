@@ -84,7 +84,7 @@ class ThemeQueryFullLifecycleProbeTest {
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty("rdf4j.query.plan.capture.enabled", Boolean.toString(capture));
 		System.setProperty("rdf4j.query.plan.capture.gitBranch", "scratch-q12-full-lifecycle");
-		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark(storeRoot.toFile(),
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(storeRoot.toFile(),
 				ThemeQueryBenchmark::loadAllThemeDatasets);
 		benchmark.themeName = Theme.MEDICAL_RECORDS.name();
 		benchmark.z_queryIndex = QUERY_INDEX;

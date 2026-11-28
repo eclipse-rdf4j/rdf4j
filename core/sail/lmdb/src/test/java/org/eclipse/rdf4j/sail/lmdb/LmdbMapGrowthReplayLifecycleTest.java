@@ -83,6 +83,8 @@ class LmdbMapGrowthReplayLifecycleTest {
 	private static final double SOFT_GROWTH_DEMAND_RATIO = GROWTH_THRESHOLD * 1.5d;
 
 	private static final int PARALLEL_SORT_INPUT_ROWS = 10_000;
+	// The barriers retain the active read until replay is accepted; no passive drain grace is needed.
+	private static final long REPLAY_READER_GRACE_MILLIS = 0;
 
 	@Test
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
@@ -314,13 +316,13 @@ class LmdbMapGrowthReplayLifecycleTest {
 		CountDownLatch releaseWriter = new CountDownLatch(1);
 		SortReplayBarrierFunction function = new SortReplayBarrierFunction(functionIri, growthStarted);
 		FunctionRegistry functionRegistry = FunctionRegistry.getInstance();
-		LmdbStore store = new LmdbStore(dataDirectory.toFile(),
-				new LmdbStoreConfig("spoc,posc").setForceSync(true)
-						.setTripleDBSize(INITIAL_MAP_SIZE)
-						.setValueDBSize(128L * 1024L * 1024L)
-						.setMapGrowthThreshold(GROWTH_THRESHOLD)
-						.setMapGrowthReadDrainTimeoutMillis(5_000)
-						.setAutoGrow(true));
+		LmdbStore store = new LmdbStore(dataDirectory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setForceSync(true)
+				.setTripleDBSize(INITIAL_MAP_SIZE)
+				.setValueDBSize(128L * 1024L * 1024L)
+				.setMapGrowthThreshold(GROWTH_THRESHOLD)
+				.setMapGrowthReadDrainTimeoutMillis(REPLAY_READER_GRACE_MILLIS)
+				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService executor = Executors.newFixedThreadPool(2);
 		try {
@@ -444,13 +446,13 @@ class LmdbMapGrowthReplayLifecycleTest {
 		CountDownLatch releaseWriter = new CountDownLatch(1);
 		CooperativeFilterFunction function = new CooperativeFilterFunction(functionIri, growthStarted);
 		FunctionRegistry functionRegistry = FunctionRegistry.getInstance();
-		LmdbStore store = new LmdbStore(dataDirectory.toFile(),
-				new LmdbStoreConfig("spoc,posc").setForceSync(true)
-						.setTripleDBSize(INITIAL_MAP_SIZE)
-						.setValueDBSize(128L * 1024L * 1024L)
-						.setMapGrowthThreshold(GROWTH_THRESHOLD)
-						.setMapGrowthReadDrainTimeoutMillis(5_000)
-						.setAutoGrow(true));
+		LmdbStore store = new LmdbStore(dataDirectory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setForceSync(true)
+				.setTripleDBSize(INITIAL_MAP_SIZE)
+				.setValueDBSize(128L * 1024L * 1024L)
+				.setMapGrowthThreshold(GROWTH_THRESHOLD)
+				.setMapGrowthReadDrainTimeoutMillis(REPLAY_READER_GRACE_MILLIS)
+				.setAutoGrow(true));
 		SailRepository repository = new SailRepository(store);
 		ExecutorService executor = Executors.newFixedThreadPool(2);
 		try {

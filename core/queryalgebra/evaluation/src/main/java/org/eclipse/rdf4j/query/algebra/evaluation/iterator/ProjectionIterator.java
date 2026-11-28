@@ -17,9 +17,11 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.model.Value;
@@ -32,19 +34,25 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
-public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingSet> {
+public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingSet> implements BufferedIteration {
 
 	/*-----------*
 	 * Constants *
 	 *-----------*/
 
 	private final BiConsumer<MutableBindingSet, BindingSet> projector;
+	private final Function<BindingSet, ArrayBindingSet> indexedProjector;
+	private final boolean trackClearedSiblingInputs;
 
 	private final Supplier<MutableBindingSet> maker;
 	private final BindingSet parentBindings;
@@ -92,9 +100,30 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
 			BindingSet parentBindings, QueryEvaluationContext context, Set<String> parameterSources)
 			throws QueryEvaluationException {
+		this(projection, iter, parentBindings, context, parameterSources, false);
+	}
+
+	@InternalUseOnly
+	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
+			BindingSet parentBindings, QueryEvaluationContext context, boolean ownsIdentityRows) {
+		this(projection, iter, parentBindings, context, BindingSetOrigin.of(parentBindings).hasParameters()
+				? parameterSources(projection.getArg(), List.of(projection.getProjectionElemList())) : Set.of(), ownsIdentityRows);
+	}
+
+	@InternalUseOnly
+	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
+			BindingSet parentBindings, QueryEvaluationContext context, Set<String> parameterSources, boolean ownsIdentityRows) {
 		super(iter);
+		trackClearedSiblingInputs = ScopedUnionInput.tracksClearedSiblingInputs();
 		ProjectionElemList projectionElemList = projection.getProjectionElemList();
-		boolean includeAllParentBindings = hasEnclosingProjection(projection, context);
+		boolean isOuterProjection = !hasEnclosingProjection(projection, context);
+		boolean includeAllParentBindings = !isOuterProjection;
+		this.indexedProjector = isOuterProjection && parentBindings == EmptyBindingSet.getInstance()
+				&& projection.getInheritedGraphParameter() == null
+						? indexedProjector(projectionElemList, context, ownsIdentityRows && !trackClearedSiblingInputs)
+						: null;
+		BindingSet accessorParent = trackClearedSiblingInputs ? GraphFrameBindings.contextRow(parentBindings)
+				: parentBindings;
 		this.parentBindings = parentBindings;
 		this.includeParentBindings = includeAllParentBindings;
 		this.sourceNames = projectionElemList.getElements()
@@ -123,7 +152,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 				Value targetValue = bindingSetMapper.valueWithSourceName.apply(sourceBindings);
 				if (targetValue == null && !BindingSetOrigin.of(sourceBindings).isLocal(bindingSetMapper.sourceName)) {
 					if (!includeAllParentBindings) {
-						targetValue = bindingSetMapper.valueWithSourceName.apply(parentBindings);
+						targetValue = bindingSetMapper.valueWithSourceName.apply(accessorParent);
 					}
 					if (targetValue == null && bindingSetMapper.parameterProjection) {
 						targetValue = BindingSetOrigin.of(sourceBindings).parameterValue(bindingSetMapper.sourceName);
@@ -170,6 +199,35 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 		return Set.copyOf(parameters);
 	}
 
+	@Override
+	public IntSupplier bufferedRowsSource() {
+		return getClass() == ProjectionIterator.class ? BufferedIteration.bufferedRowsSource(sourceIteration()) : null;
+	}
+
+	private static Function<BindingSet, ArrayBindingSet> indexedProjector(ProjectionElemList projection,
+			QueryEvaluationContext context, boolean ownsIdentityRows) {
+		IndexedLayout layout = context.indexedBindingLayout();
+		if (layout == null || context.getActiveGraph() != null) {
+			return null;
+		}
+		List<ProjectionElem> elements = projection.getElements();
+		int[] sources = new int[elements.size()];
+		int[] targets = new int[elements.size()];
+		Set<Integer> usedTargets = HashSet.newHashSet(elements.size());
+		for (int i = 0; i < elements.size(); i++) {
+			ProjectionElem element = elements.get(i);
+			int source = layout.slot(element.getName());
+			int target = layout.slot(element.getProjectionAlias().orElse(element.getName()));
+			if (source < 0 || target < 0 || !usedTargets.add(target)) {
+				return null;
+			}
+			sources[i] = source;
+			targets[i] = target;
+		}
+		return ownsIdentityRows ? row -> layout.projectOwnedIdentity(row, sources)
+				: row -> layout.project(row, sources, targets);
+	}
+
 	/**
 	 * Combines live algebra ancestry with enclosing projection scope retained when an evaluation subtree was detached.
 	 */
@@ -184,8 +242,20 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 
 	@Override
 	protected BindingSet convert(BindingSet sourceBindings) throws QueryEvaluationException {
+		if (indexedProjector != null && !BindingSetOrigin.isTrackedInput(sourceBindings)) {
+			// The indexed layout rejects rows carrying scope metadata, which the general path preserves below.
+			ArrayBindingSet projected = indexedProjector.apply(sourceBindings);
+			if (projected != null) {
+				return projected;
+			}
+		}
 		MutableBindingSet qbs = maker.get();
-		projector.accept(qbs, sourceBindings);
+		if (trackClearedSiblingInputs) {
+			projector.accept(qbs, GraphFrameBindings.contextRow(sourceBindings));
+			qbs = GraphFrameBindings.preserveClearedSiblingInputs(sourceBindings, qbs);
+		} else {
+			projector.accept(qbs, sourceBindings);
+		}
 		BindingSetOrigin.set(qbs, BindingSetOrigin.projected(sourceBindings, sourceNames, targetNames,
 				parentBindings, includeParentBindings, qbs));
 		return qbs;

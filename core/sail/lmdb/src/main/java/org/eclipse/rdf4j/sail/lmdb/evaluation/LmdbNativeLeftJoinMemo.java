@@ -29,16 +29,14 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 
 @Experimental
-final class RightMemoProbe {
+final class RightMemoProbe extends NativeOptionalReplayCache<long[][]> {
 	static final int MAX_MEMO_ROWS = 1 << 14;
 	static final int MAX_SWEEP_KEY_SLOTS = 4;
-	static final long[][] TOO_LARGE = new long[0][];
+	private static final long[][] TOO_LARGE = new long[0][];
 
 	final SlotPlan right;
-	final int[] keySlots;
+	final int keyCount;
 	final int[] replaySlots;
-	final HashMap<GroupKey, long[][]> rowsByKey = new HashMap<>();
-	final GroupKey probeKey;
 	/**
 	 * Plan-09 work item 5.3: when the left-side row estimate makes per-key fragment runs cost at least one key-unbound
 	 * sweep of the fragment, the fragment is executed ONCE with the correlated slots unbound and every probe (hit or
@@ -54,10 +52,10 @@ final class RightMemoProbe {
 	long windowHits;
 
 	RightMemoProbe(SlotPlan right, int[] keySlots, int[] replaySlots) {
+		super(keySlots, TOO_LARGE);
 		this.right = right;
-		this.keySlots = keySlots;
+		this.keyCount = keySlots.length;
 		this.replaySlots = replaySlots;
-		this.probeKey = new GroupKey(new long[keySlots.length]);
 	}
 
 	/** Reuses the ordinary memo engine; the window owner has already priced its observed key domain. */
@@ -84,7 +82,7 @@ final class RightMemoProbe {
 			return true;
 		}
 		// Key object, copied id array, map node/buckets and bucket-list overhead, including resize peaks.
-		if (windowBudgetRefused || !windowReservation.tryReserve(192L + 8L * keySlots.length)) {
+		if (windowBudgetRefused || !windowReservation.tryReserve(192L + 8L * keyCount)) {
 			windowBudgetRefused = true;
 			return false;
 		}
@@ -229,9 +227,8 @@ final class RightMemoProbe {
 			long[][] cached = sweptRows.get(sweepProbeKey.refill(row.slots, sweepKeySlots));
 			return cached == null ? EmptyCursor.INSTANCE : new MemoReplayCursor(row, replaySlots, cached);
 		}
-		probeKey.refill(row.slots, keySlots);
-		long[][] cached = rowsByKey.get(probeKey);
-		if (cached == TOO_LARGE) {
+		long[][] cached = lookupRows(row.slots);
+		if (isRejected(cached)) {
 			return null;
 		}
 		if (cached != null) {
@@ -243,8 +240,8 @@ final class RightMemoProbe {
 		if (!reserveWindowKey()) {
 			return null;
 		}
-		GroupKey storedKey = probeKey.storedCopy();
-		return new MemoRecordingCursor(right.open(row), row, replaySlots, rowsByKey, storedKey, this);
+		GroupKey storedKey = copyLookupKey();
+		return new MemoRecordingCursor(right.open(row), row, replaySlots, this, storedKey);
 	}
 
 	/**
@@ -359,7 +356,7 @@ final class RightMemoProbe {
 	}
 
 	void close() {
-		rowsByKey.clear();
+		clearEntries();
 		if (sweptRows != null) {
 			sweptRows.clear();
 		}
@@ -375,7 +372,7 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 	final RowCursor delegate;
 	final RowState row;
 	final int[] replaySlots;
-	final HashMap<GroupKey, long[][]> rowsByKey;
+	final NativeOptionalReplayCache<long[][]> cache;
 	final GroupKey key;
 	final RightMemoProbe owner;
 	ArrayList<long[]> rows = new ArrayList<>();
@@ -386,11 +383,11 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 	long repeat;
 
 	MemoRecordingCursor(RowCursor delegate, RowState row, int[] replaySlots,
-			HashMap<GroupKey, long[][]> rowsByKey, GroupKey key, RightMemoProbe owner) {
+			RightMemoProbe owner, GroupKey key) {
 		this.delegate = delegate;
 		this.row = row;
 		this.replaySlots = replaySlots;
-		this.rowsByKey = rowsByKey;
+		this.cache = owner;
 		this.key = key;
 		this.owner = owner;
 	}
@@ -451,7 +448,7 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 		}
 		finished = true;
 		if (rows != null) {
-			rowsByKey.put(key, rows.toArray(new long[rows.size()][]));
+			cache.publish(key, rows.toArray(new long[rows.size()][]));
 			LEFTJOIN_MEMO_MATERIALIZATIONS.incrementAndGet();
 		}
 	}
@@ -474,7 +471,7 @@ final class MemoRecordingCursor implements FactorizedRowCursor {
 
 	private void abandon() {
 		rows = null;
-		rowsByKey.put(key, RightMemoProbe.TOO_LARGE);
+		cache.reject(key);
 		owner.releaseWindowRows(reservedRows);
 		reservedRows = 0L;
 	}

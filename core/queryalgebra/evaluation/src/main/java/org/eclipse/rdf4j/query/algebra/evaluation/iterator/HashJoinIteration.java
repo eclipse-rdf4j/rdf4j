@@ -118,7 +118,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	/** Whether {@link #hashTableValues} already yields merged rows accepted by {@link #residualCondition}. */
 	private boolean hashTableValuesMerged;
 
-	private PartialKeyHashLookup lookup;
+	private PartialKeyHashLookup<BindingSet> lookup;
 	/** Records the actual orientation after the smaller-side discovery, also for spilled rows. */
 	private boolean buildIsLeft;
 
@@ -708,7 +708,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 			putHashTableEntry(resultHashTable, key, values, newEntry);
 			maxListSize = Math.max(maxListSize, values.size());
 		}
-		lookup = new PartialKeyHashLookup(resultHashTable);
+		lookup = new PartialKeyHashLookup<>(resultHashTable);
 		return resultHashTable;
 	}
 

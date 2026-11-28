@@ -481,7 +481,8 @@ public class StatementPattern extends AbstractQueryModelNode implements TupleExp
 		Value object = objectVar.hasValue() ? objectVar.getValue() : null;
 
 		Set<StatementOrder> supportedOrders;
-		if (contextVar == null) {
+		// No context argument means all contexts. A single null argument selects the default graph only.
+		if (context == null) {
 			supportedOrders = tripleSource.getSupportedOrders((Resource) subject, (IRI) predicate, object);
 		} else {
 			supportedOrders = tripleSource.getSupportedOrders((Resource) subject, (IRI) predicate, object,

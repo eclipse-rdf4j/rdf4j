@@ -70,10 +70,14 @@ public class QueryBindingSet extends AbstractBindingSet implements MutableBindin
 	}
 
 	public QueryBindingSet(BindingSet bindingSet) {
-		this(bindingSet.size());
+		this(copyCapacity(bindingSet.size()));
 		copyValues(bindingSet);
 		setGraphFrameBindings(GraphFrameBindings.from(bindingSet));
 		BindingSetOrigin.copy(bindingSet, this);
+	}
+
+	private static int copyCapacity(int size) {
+		return size < 2 ? size + 1 : size;
 	}
 
 	public void addAll(BindingSet bindingSet) {
@@ -93,8 +97,8 @@ public class QueryBindingSet extends AbstractBindingSet implements MutableBindin
 
 	private void copyValues(BindingSet bindingSet) {
 		BindingSet values = unwrapMapping(bindingSet);
-		if (values instanceof QueryBindingSet query) {
-			bindings.putAll(query.bindings);
+		if (values.getClass() == QueryBindingSet.class) {
+			bindings.putAll(((QueryBindingSet) values).bindings);
 		} else {
 			// Iterators can omit actual null keys; name sets can conversely include schema-only UNDEF.
 			for (String name : values.getBindingNames()) {

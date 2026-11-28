@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.ref.Reference;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Set;
@@ -63,7 +62,7 @@ class RemoteBNodeCacheSnapshotTest {
 	}
 
 	@Test
-	void eachEmissionOwnsAnIsolatedRegistryAndSnapshotRetainsNoOriginalWrapper() {
+	void emissionsRetainOnlyTheirSnapshotAndHaveIndependentWrapperIdentity() {
 		RemoteBNode original = remote("same-", new Object(), true);
 		var snapshot = original.snapshotForCache();
 		assertNotNull(snapshot);
@@ -74,16 +73,20 @@ class RemoteBNodeCacheSnapshotTest {
 		RemoteBNode two = snapshot.materialize();
 		assertNotSame(one, two);
 		assertTrue(RemoteBNode.sameTrustedIdentity(original, one));
-		assertTrue(one.visitCacheRetainedObjects((object, bytes) -> {
-		}));
+		Set<Object> firstRetained = Collections.newSetFromMap(new IdentityHashMap<>());
+		assertTrue(one.visitCacheRetainedObjects((object, bytes) -> firstRetained.add(object)));
+		assertTrue(firstRetained.contains(one));
+		assertFalse(firstRetained.contains(two));
+		assertFalse(firstRetained.contains(original));
+		var copied = (RemoteBNode) RemoteBNode.preserveProvenance(one, VF.createBNode(one.getID()));
+		assertNotSame(one, copied);
+		assertTrue(RemoteBNode.sameTrustedIdentity(one, copied));
+		Set<Object> afterCopy = Collections.newSetFromMap(new IdentityHashMap<>());
+		assertTrue(one.visitCacheRetainedObjects((object, bytes) -> afterCopy.add(object)));
+		assertEquals(firstRetained, afterCopy);
+		assertFalse(afterCopy.contains(copied));
 		assertTrue(two.visitCacheRetainedObjects((object, bytes) -> {
 		}));
-		var extended = RemoteBNode.preserveProvenance(one, VF.createBNode(one.getID()));
-		assertFalse(one.visitCacheRetainedObjects((object, bytes) -> {
-		}), "a grown emission is no longer a private one-entry owner");
-		Reference.reachabilityFence(extended);
-		assertTrue(two.visitCacheRetainedObjects((object, bytes) -> {
-		}), "another emission cannot grow with it");
 		assertTrue(snapshot.materialize().visitCacheRetainedObjects((object, bytes) -> {
 		}));
 		assertFalse(original.visitCacheRetainedObjects((object, bytes) -> {

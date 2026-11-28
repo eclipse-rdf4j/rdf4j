@@ -157,6 +157,7 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.IndexSh
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.Component;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -556,11 +557,32 @@ class TripleStore implements Closeable {
 			Iterator<LegacyQuadAlias> candidates = legacyWriterRecords.aliases.aliases(
 					new LegacyQuadKey(subject, predicate, context, explicit, LegacySemanticScope.detached(expected)));
 			return new RecordIterator() {
-				private boolean closed;
+				private volatile boolean closed;
+				private volatile boolean cancellationRequested;
+
+				@Override
+				public boolean requestCancellation() {
+					if (closed) {
+						return false;
+					}
+					cancellationRequested = true;
+					return true;
+				}
 
 				@Override
 				public long[] next() {
-					return !closed && candidates.hasNext() ? candidates.next().quad() : null;
+					if (closed) {
+						return null;
+					}
+					if (cancellationRequested) {
+						close();
+						NativeLmdbQuerySource.checkpointRecordCancellation();
+					}
+					if (candidates.hasNext()) {
+						return candidates.next().quad();
+					}
+					close();
+					return null;
 				}
 
 				@Override
@@ -5372,7 +5394,7 @@ class TripleStore implements Closeable {
 
 	public RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
 			throws IOException {
-		return getTriples(txn, subj, pred, obj, context, explicit, LmdbValueIdFilter.none());
+		return openTriples(txn, subj, pred, obj, context, explicit, LmdbValueIdFilter.none(), null);
 	}
 
 	TripleIndex createIndexForTesting(String fieldSeq) throws IOException {
@@ -5398,10 +5420,21 @@ class TripleStore implements Closeable {
 
 	public RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			LmdbValueIdFilter idFilter) throws IOException {
+		return openTriples(txn, subj, pred, obj, context, explicit, idFilter, null);
+	}
+
+	RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
+		return cancellation == null ? getTriples(txn, subj, pred, obj, context, explicit)
+				: openTriples(txn, subj, pred, obj, context, explicit, LmdbValueIdFilter.none(), cancellation);
+	}
+
+	private RecordIterator openTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			LmdbValueIdFilter idFilter, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selected -> {
 			int mask = boundMask(subj, pred, obj, context);
 			return getTriplesUsingIndex(txn, subj, pred, obj, context, explicit,
-					selected.best[mask], selected.range[mask], idFilter);
+					selected.best[mask], selected.range[mask], idFilter, cancellation);
 		});
 	}
 
@@ -5539,6 +5572,17 @@ class TripleStore implements Closeable {
 
 	RecordIterator getTriples(Txn txn, StatementOrder statementOrder, long subj, long pred, long obj,
 			long context, boolean explicit) throws IOException {
+		return openTriples(txn, statementOrder, subj, pred, obj, context, explicit, null);
+	}
+
+	RecordIterator getTriples(Txn txn, StatementOrder statementOrder, long subj, long pred, long obj,
+			long context, boolean explicit, CursorCancellation cancellation) throws IOException {
+		return cancellation == null ? getTriples(txn, statementOrder, subj, pred, obj, context, explicit)
+				: openTriples(txn, statementOrder, subj, pred, obj, context, explicit, cancellation);
+	}
+
+	private RecordIterator openTriples(Txn txn, StatementOrder statementOrder, long subj, long pred, long obj,
+			long context, boolean explicit, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
 			TripleIndex index = selectedGeneration.ordered.getBestCompatibleOrderedIndex(statementOrder,
 					subj, pred, obj, context);
@@ -5546,7 +5590,7 @@ class TripleStore implements Closeable {
 				throw new UnsupportedOperationException("StatementOrder is not supported: " + statementOrder);
 			}
 			boolean rangeSearch = index.getPatternScore(subj, pred, obj, context) > 0;
-			return getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index, rangeSearch);
+			return getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index, rangeSearch, cancellation);
 
 		});
 	}
@@ -5557,6 +5601,31 @@ class TripleStore implements Closeable {
 
 	Set<StatementOrder> getSupportedOrders(Txn txn, long subj, long pred, long obj, long context) {
 		return selectGeneration(txn, generation -> supportedOrders(generation, subj, pred, obj, context));
+	}
+
+	/** Checks each possible binding shape against the unordered seek in this read snapshot. */
+	Set<StatementOrder> getPrefixPreservingOrders(Txn txn, int fixedMask, int possiblyBoundMask) {
+		return selectGeneration(txn, generation -> {
+			EnumSet<StatementOrder> orders = EnumSet.allOf(StatementOrder.class);
+			int optional = possiblyBoundMask & ~fixedMask;
+			for (int subset = optional; !orders.isEmpty(); subset = (subset - 1) & optional) {
+				int mask = fixedMask | subset;
+				int required = generation.best[mask].boundPrefixMask(mask);
+				orders.removeIf(order -> !preservesPrefix(generation, order, mask, required));
+				if (subset == 0) {
+					break;
+				}
+			}
+			return orders;
+		});
+	}
+
+	private static boolean preservesPrefix(IndexGeneration generation, StatementOrder order, int mask, int required) {
+		TripleIndex ordered = TripleIndex.getBestCompatibleOrderedIndex(generation.indexes, order,
+				boundMask(mask, Component.S), boundMask(mask, Component.P), boundMask(mask, Component.O),
+				boundMask(mask, Component.C));
+		// Equal-length prefixes can bind different components with very different selectivity.
+		return ordered != null && (ordered.boundPrefixMask(mask) & required) == required;
 	}
 
 	private static Set<StatementOrder> supportedOrders(IndexGeneration generation, long subj, long pred,
@@ -5575,8 +5644,31 @@ class TripleStore implements Closeable {
 		return planningGeneration().best[boundMask(subj, pred, obj, context)].toString();
 	}
 
+	int bestIndexPrefixMask(int boundComponentMask) {
+		return queryGeneration.best[boundComponentMask].boundPrefixMask(boundComponentMask);
+	}
+
 	String getIndexName(Txn txn, long subj, long pred, long obj, long context) {
 		return selectGeneration(txn, generation -> generation.best[boundMask(subj, pred, obj, context)].toString());
+	}
+
+	/** First unfixed field of the same index an unordered statement scan would open. */
+	StatementOrder getNaturalStatementOrder(Txn txn, long subj, long pred, long obj, long context) {
+		return selectGeneration(txn, generation -> {
+			TripleIndex index = generation.best[boundMask(subj, pred, obj, context)];
+			for (StatementOrder order : StatementOrder.values()) {
+				boolean fixed = switch (order) {
+				case S -> subj >= 0;
+				case P -> pred >= 0;
+				case O -> obj >= 0;
+				case C -> context >= 0;
+				};
+				if (!fixed && index.supportsOrder(order, subj, pred, obj, context)) {
+					return order;
+				}
+			}
+			return null;
+		});
 	}
 
 	String getIndexName(StatementOrder order, long subj, long pred, long obj, long context) {
@@ -5657,6 +5749,11 @@ class TripleStore implements Closeable {
 
 	LmdbPrefixRunCursor getPrefixRuns(Txn txn, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
 			long context, boolean explicit, boolean countRunRows) throws IOException {
+		return getPrefixRuns(txn, plan, subj, pred, obj, context, explicit, countRunRows, null);
+	}
+
+	LmdbPrefixRunCursor getPrefixRuns(Txn txn, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
+			long context, boolean explicit, boolean countRunRows, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
 			if (plan == null) {
 				throw new IllegalArgumentException("Prefix-run plan must not be null");
@@ -5667,9 +5764,11 @@ class TripleStore implements Closeable {
 			if (!selectedGeneration.indexes.contains(plan.index())) {
 				throw new SailException("Statement index generation changed; retry the prefix-run query plan");
 			}
-			LmdbPrefixRunCursor exact = exactPrefixRuns(txn, plan, subj, pred, obj, context, explicit, countRunRows);
+			LmdbPrefixRunCursor exact = exactPrefixRuns(txn, plan, subj, pred, obj, context, explicit, countRunRows,
+					cancellation);
 			return exact != null ? exact
-					: new LmdbPrefixRunIterator(plan, txn, subj, pred, obj, context, explicit, countRunRows);
+					: new LmdbPrefixRunIterator(plan, txn, subj, pred, obj, context, explicit, countRunRows,
+							cancellation);
 
 		});
 	}
@@ -5728,6 +5827,15 @@ class TripleStore implements Closeable {
 	}
 
 	long countTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit) throws IOException {
+		return countTriples(txn, subj, pred, obj, context, explicit, null);
+	}
+
+	long countTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
+		CursorCancellation scanCancellation = cancellation == null ? null : cancellation.forWorker();
+		if (scanCancellation != null) {
+			scanCancellation.checkpoint();
+		}
 		return withGeneration(txn, selectedGeneration -> {
 			List<TripleIndex> indexes = selectedGeneration.indexes;
 			if (subj < 0 && pred < 0 && obj < 0 && context < 0) {
@@ -5746,14 +5854,14 @@ class TripleStore implements Closeable {
 			if (index.getRangePrefixLength(subj, pred, obj, context) == 4) {
 				return exactTripleExists(txn, index, subj, pred, obj, context, explicit) ? 1L : 0L;
 			}
-			long exact = countIndexPrefix(txn, index, subj, pred, obj, context, explicit);
+			long exact = countIndexPrefix(txn, index, subj, pred, obj, context, explicit, scanCancellation);
 			if (exact >= 0L) {
 				return exact;
 			}
 
 			long count = 0;
 			try (RecordIterator records = getTriplesUsingIndex(txn, subj, pred, obj, context, explicit, index,
-					selectedGeneration.range[mask])) {
+					selectedGeneration.range[mask], scanCancellation)) {
 				while (records.next() != null) {
 					count++;
 				}
@@ -5766,7 +5874,12 @@ class TripleStore implements Closeable {
 	/** Exact row count only when every constraint belongs to one contiguous physical key prefix. */
 	private long countIndexPrefix(Txn txn, TripleIndex index, long subj, long pred, long obj, long context,
 			boolean explicit) throws IOException {
-		return countIndexPrefix(txn, index, subj, pred, obj, context, explicit, exactIndexCancellation());
+		return countIndexPrefix(txn, index, subj, pred, obj, context, explicit, exactIndexCancellation(NativeLmdbQuerySource.captureCursorCancellation()));
+	}
+
+	private long countIndexPrefix(Txn txn, TripleIndex index, long subj, long pred, long obj, long context,
+			boolean explicit, CursorCancellation cancellation) throws IOException {
+		return countIndexPrefix(txn, index, subj, pred, obj, context, explicit, exactIndexCancellation(cancellation));
 	}
 
 	private long countIndexPrefix(Txn txn, TripleIndex index, long subj, long pred, long obj, long context,
@@ -5864,14 +5977,15 @@ class TripleStore implements Closeable {
 				if (!selectedGeneration.indexes.contains(index)) {
 					return OptionalLong.empty();
 				}
-				long count = countIndexPrefix(txn, index, subj, pred, obj, context, explicit);
+				long count = countIndexPrefix(txn, index, subj, pred, obj, context, explicit,
+						NativeLmdbQuerySource.captureCursorCancellation());
 				return count < 0L ? OptionalLong.empty() : OptionalLong.of(count);
 			});
 		}
 	}
 
 	private LmdbPrefixRunCursor exactPrefixRuns(Txn txn, LmdbPrefixRunPlan plan, long subj, long pred, long obj,
-			long context, boolean explicit, boolean countRunRows) throws IOException {
+			long context, boolean explicit, boolean countRunRows, CursorCancellation cancellation) throws IOException {
 		TripleIndex index = plan.index();
 		// Distinct-only runs already successor-seek past their payload. Counting leaf headers there would replace
 		// one seek per identity with a walk over every leaf of a long run.
@@ -5896,7 +6010,7 @@ class TripleStore implements Closeable {
 			}
 			byte[] lower = exactBoundPrefix(index, subj, pred, obj, context);
 			byte[] upper = lower == null ? null : LmdbExactPrefixRunCursor.successor(lower);
-			BooleanSupplier cancelled = exactIndexCancellation();
+			BooleanSupplier cancelled = exactIndexCancellation(cancellation);
 			LmdbPageCardinalityEstimator.ExactPrefixCursor cursor = view.prefixRunsExact(index.getName(explicit),
 					lower, LmdbExactPrefixRunCursor.length(lower), true,
 					upper, LmdbExactPrefixRunCursor.length(upper), false, plan.prefixLength(), cancelled);
@@ -5940,10 +6054,12 @@ class TripleStore implements Closeable {
 		return LmdbExactPrefixRunCursor.encodePrefix(prefix);
 	}
 
-	private static BooleanSupplier exactIndexCancellation() {
+	private static BooleanSupplier exactIndexCancellation(CursorCancellation cancellation) {
 		return () -> {
 			QueryExecutionContext.checkpointReplaySafepoint();
-			NativeLmdbQuerySource.checkpointCancellation();
+			if (cancellation != null) {
+				cancellation.checkpointNow();
+			}
 			if (Thread.currentThread().isInterrupted()) {
 				throw new QueryInterruptedException("Query evaluation interrupted during exact index aggregation");
 			}
@@ -5952,6 +6068,15 @@ class TripleStore implements Closeable {
 	}
 
 	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit) throws IOException {
+		return hasTriples(txn, subj, pred, obj, context, explicit, null);
+	}
+
+	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
+		CursorCancellation scanCancellation = cancellation == null ? null : cancellation.forWorker();
+		if (scanCancellation != null) {
+			scanCancellation.checkpoint();
+		}
 		return withGeneration(txn, selectedGeneration -> {
 			List<TripleIndex> indexes = selectedGeneration.indexes;
 			if (subj < 0 && pred < 0 && obj < 0 && context < 0) {
@@ -5980,7 +6105,8 @@ class TripleStore implements Closeable {
 				}
 			}
 
-			return tripleExistsUsingIndex(txn, subj, pred, obj, context, explicit, index, bestScore > 0);
+			return tripleExistsUsingIndex(txn, subj, pred, obj, context, explicit, index, bestScore > 0,
+					scanCancellation);
 
 		});
 	}
@@ -6264,9 +6390,46 @@ class TripleStore implements Closeable {
 		private static final int MAX_POOLED_PER_DBI = 4;
 
 		private final ConcurrentLinkedQueue<PooledCursor> parked = new ConcurrentLinkedQueue<>();
-		private final ThreadLocal<HashMap<Integer, ArrayDeque<PooledCursor>>> perThread = ThreadLocal
-				.withInitial(HashMap::new);
+		private final ThreadLocal<ThreadCursors> perThread = ThreadLocal.withInitial(ThreadCursors::new);
+		/**
+		 * The cursors of the thread that asked last. An index-nested-loop join asks twice per probe from one thread, so
+		 * the thread-local lookup is kept for the first ask and for a change of thread.
+		 */
+		private ThreadCursors last;
 		private volatile boolean closed;
+
+		/** One thread's parked cursors by dbi handle. Only the owning thread reads or writes the queues. */
+		private static final class ThreadCursors {
+			private final Thread owner = Thread.currentThread();
+			@SuppressWarnings("unchecked")
+			private ArrayDeque<PooledCursor>[] byDbi = new ArrayDeque[8];
+
+			ArrayDeque<PooledCursor> parkedFor(int dbi) {
+				return dbi >= 0 && dbi < byDbi.length ? byDbi[dbi] : null;
+			}
+
+			ArrayDeque<PooledCursor> parkingFor(int dbi) {
+				if (dbi >= byDbi.length) {
+					byDbi = Arrays.copyOf(byDbi, Math.max(dbi + 1, byDbi.length * 2));
+				}
+				ArrayDeque<PooledCursor> entries = byDbi[dbi];
+				if (entries == null) {
+					entries = new ArrayDeque<>(MAX_POOLED_PER_DBI);
+					byDbi[dbi] = entries;
+				}
+				return entries;
+			}
+		}
+
+		private ThreadCursors cursorsOfThisThread() {
+			ThreadCursors cursors = last;
+			// The owner is final, so a value another thread just stored is recognised as not ours.
+			if (cursors == null || cursors.owner != Thread.currentThread()) {
+				cursors = perThread.get();
+				last = cursors;
+			}
+			return cursors;
+		}
 
 		static final class PooledCursor {
 			long cursor;
@@ -6283,7 +6446,7 @@ class TripleStore implements Closeable {
 			if (closed) {
 				return null;
 			}
-			ArrayDeque<PooledCursor> entries = perThread.get().get(dbi);
+			ArrayDeque<PooledCursor> entries = cursorsOfThisThread().parkedFor(dbi);
 			if (entries == null) {
 				return null;
 			}
@@ -6327,8 +6490,12 @@ class TripleStore implements Closeable {
 				entry.cursor = 0;
 				return;
 			}
-			ArrayDeque<PooledCursor> entries = perThread.get()
-					.computeIfAbsent(dbi, k -> new ArrayDeque<>(MAX_POOLED_PER_DBI));
+			if (dbi < 0) {
+				mdb_cursor_close(cursor);
+				entry.cursor = 0;
+				return;
+			}
+			ArrayDeque<PooledCursor> entries = cursorsOfThisThread().parkingFor(dbi);
 			if (entries.size() >= MAX_POOLED_PER_DBI) {
 				mdb_cursor_close(cursor);
 				entry.cursor = 0;
@@ -6400,7 +6567,7 @@ class TripleStore implements Closeable {
 	}
 
 	private boolean tripleExistsUsingIndex(Txn txnRef, long subj, long pred, long obj, long context, boolean explicit,
-			TripleIndex index, boolean rangeSearch) throws IOException {
+			TripleIndex index, boolean rangeSearch, CursorCancellation cancellation) throws IOException {
 		long readStamp;
 		try {
 			readStamp = txnRef.lockManager().readLock();
@@ -6447,7 +6614,14 @@ class TripleStore implements Closeable {
 			long matchObj = obj > 0 ? obj : -1;
 			long matchContext = context >= 0 ? context : -1;
 			long[] quad = { subj, pred, obj, context };
+			int tick = 0;
 			while (rc == MDB_SUCCESS) {
+				if (cancellation != null) {
+					cancellation.poll();
+					if ((++tick & 1023) == 0) {
+						cancellation.checkpointProbeDeadline();
+					}
+				}
 				if (maxKey != null && mdb_cmp(txnRef.get(), dbi, keyData, maxKey) > 0) {
 					return false;
 				}
@@ -6517,7 +6691,24 @@ class TripleStore implements Closeable {
 			private byte[] resumeKey;
 			private boolean baseExhausted;
 			private boolean pendingExhausted;
-			private boolean closed;
+			private volatile boolean closed;
+			private volatile boolean cancellationRequested;
+
+			@Override
+			public boolean requestCancellation() {
+				if (closed) {
+					return false;
+				}
+				cancellationRequested = true;
+				base.requestCancellation();
+				return true;
+			}
+
+			private void checkCancellation() {
+				if (cancellationRequested) {
+					NativeLmdbQuerySource.checkpointRecordCancellation();
+				}
+			}
 
 			@Override
 			public long[] next() {
@@ -6525,9 +6716,11 @@ class TripleStore implements Closeable {
 					return null;
 				}
 				try {
+					checkCancellation();
 					if (!baseExhausted) {
 						long[] quad;
 						while ((quad = base.next()) != null) {
+							checkCancellation();
 							if (recordCache.getRecordState(quad, explicit) != TxnRecordCache.RecordState.REMOVE) {
 								return quad;
 							}
@@ -6537,12 +6730,14 @@ class TripleStore implements Closeable {
 					}
 					while (true) {
 						while (pending.hasNext()) {
+							checkCancellation();
 							Record record = pending.next();
 							if (record.add && matchesPattern(record.quad, subj, pred, obj, context)
 									&& !tripleExistsInMainIndex(record.quad, explicit)) {
 								return record.quad;
 							}
 						}
+						checkCancellation();
 						if (pendingExhausted) {
 							close();
 							return null;
@@ -6614,6 +6809,20 @@ class TripleStore implements Closeable {
 	private RecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
 			boolean explicit, TripleIndex index, boolean rangeSearch, LmdbValueIdFilter idFilter) throws IOException {
 		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, idFilter);
+	}
+
+	private RecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
+			boolean explicit, TripleIndex index, boolean rangeSearch, CursorCancellation cancellation)
+			throws IOException {
+		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, cursorPool, false,
+				null, null, cancellation);
+	}
+
+	private RecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
+			boolean explicit, TripleIndex index, boolean rangeSearch, LmdbValueIdFilter idFilter,
+			CursorCancellation cancellation) throws IOException {
+		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, cursorPool,
+				false, null, null, idFilter, 0, cancellation);
 	}
 
 	private TripleIndex getIndex(String indexFieldSequence) {
@@ -6694,8 +6903,7 @@ class TripleStore implements Closeable {
 						+ " but the pattern resolves to index " + index);
 			}
 			return new LmdbRecordIterator(index, selectedGeneration.range[mask], subj, pred, obj, context, explicit,
-					txn,
-					cursorPool, false, range);
+					txn, cursorPool, false, range, null, null);
 
 		});
 	}
@@ -6707,6 +6915,11 @@ class TripleStore implements Closeable {
 	 */
 	RecordIterator getTriplesRangeUsingIndex(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			LmdbKeyRange range) throws IOException {
+		return getTriplesRangeUsingIndex(txn, subj, pred, obj, context, explicit, range, null);
+	}
+
+	RecordIterator getTriplesRangeUsingIndex(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			LmdbKeyRange range, CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
 			TripleIndex selected = null;
 			for (TripleIndex index : selectedGeneration.indexes) {
@@ -6720,7 +6933,7 @@ class TripleStore implements Closeable {
 			}
 			boolean rangeSearch = selected.getPatternScore(subj, pred, obj, context) > 0;
 			return new LmdbRecordIterator(selected, rangeSearch, subj, pred, obj, context, explicit, txn, cursorPool,
-					false, range);
+					false, range, null, cancellation);
 
 		});
 	}
@@ -6731,11 +6944,16 @@ class TripleStore implements Closeable {
 	 */
 	LmdbRecordIterator getTriplesRetained(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
 			throws IOException {
+		return getTriplesRetained(txn, subj, pred, obj, context, explicit, null);
+	}
+
+	LmdbRecordIterator getTriplesRetained(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
+			CursorCancellation cancellation) throws IOException {
 		return withGeneration(txn, selectedGeneration -> {
 			int mask = boundMask(subj, pred, obj, context);
 			return new LmdbRecordIterator(selectedGeneration.best[mask], selectedGeneration.range[mask], subj, pred,
 					obj,
-					context, explicit, txn, cursorPool, true);
+					context, explicit, txn, cursorPool, true, null, null, cancellation);
 
 		});
 	}
@@ -7550,7 +7768,7 @@ class TripleStore implements Closeable {
 		if (quote > budgetLimit) {
 			return quote;
 		}
-		BooleanSupplier normal = exactIndexCancellation();
+		BooleanSupplier normal = exactIndexCancellation(NativeLmdbQuerySource.captureCursorCancellation());
 		BooleanSupplier cancelled = () -> {
 			if (!budget.shouldContinue.getAsBoolean()) {
 				budget.stopped = true;
@@ -9022,7 +9240,7 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	private long boundMask(int boundComponentMask, Component component) {
+	private static long boundMask(int boundComponentMask, Component component) {
 		return (boundComponentMask & (1 << component.ordinal())) != 0 ? 1L : -1L;
 	}
 

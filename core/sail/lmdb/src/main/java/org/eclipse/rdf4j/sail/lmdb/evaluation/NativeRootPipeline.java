@@ -38,7 +38,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.Distinct;
-import org.eclipse.rdf4j.query.algebra.LmdbIndexOrder;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -48,7 +48,8 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.lmdb.LmdbIndexOrderFunction;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
@@ -386,8 +387,11 @@ final class NativeRootPipeline {
 		boolean stableKeys = true;
 		for (int i = 0; i < keys.length; i++) {
 			OrderElem element = order.getElements().get(i);
-			if (LmdbIndexOrder.isFunctionCall(element.getExpr())) {
-				throw new QueryEvaluationException(LmdbIndexOrderFunction.ERROR_MESSAGE);
+			if (element.getExpr() instanceof FunctionCall functionCall) {
+				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
+				if (function instanceof OrderByHint hint) {
+					throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
+				}
 			}
 			// Use ordinary preparation's policy on the original node. Pinning an unpinned call here must not
 			// silently promote the selected volatile comparison boundary to the stable one.

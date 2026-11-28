@@ -6585,7 +6585,7 @@ class LmdbNoneStreamingIngestionTest {
 		@Override
 		public RecordIterator getTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
 				throws IOException {
-			return getTriples(txn, subj, pred, obj, context, explicit, null);
+			return getTriples(txn, subj, pred, obj, context, explicit, (LmdbValueIdFilter) null);
 		}
 
 		@Override

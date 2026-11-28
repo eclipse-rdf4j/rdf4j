@@ -25,6 +25,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -72,11 +73,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.RebindableQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingAssignerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
@@ -157,29 +161,40 @@ public class FilterIterator extends FilterIteration<BindingSet>
 
 		QueryEvaluationStep arg = strategy.precompile(filter.getArg(), context);
 		AdaptiveFilterEvaluationStep.recordPrepared(context, filter.getArg(), arg);
+		ConditionBindingScope bindingScope = FilterBindingScope.resolve(filter);
+		ValueExpr condition = filter.getCondition();
 		QueryValueEvaluationStep ves;
 		try {
-			ves = strategy.precompile(filter.getCondition(), context);
+			ves = strategy.precompile(condition, context);
 		} catch (QueryEvaluationException e) {
 			// If we have a failed compilation we always return false.
 			// Which means empty. so let's short circuit that.
 			return QueryEvaluationStep.EMPTY;
 		}
-		ConditionBindingScope bindingScope = FilterBindingScope.resolve(filter);
 		Function<BindingSet, BindingSet> retain = FilterBindingScope.allowsAllConditionBindings(filter)
 				? Function.identity()
 				: retainBindings(bindingScope.bindingNames(), context);
 		FilterFeedbackMode feedbackMode = feedbackMode(filter, evaluationStatistics);
 		Function<BindingSet, BindingSet> argumentBindings = resourceEqualityArgumentBindings(filter);
-
-		QueryEvaluationStep prepared = (bs) -> new FilterIterator(filter, arg.evaluate(argumentBindings.apply(bs)), ves,
-				strategy, retain, evaluationStatistics, feedbackMode, context.getBlankNodeAllocationScope());
-		var restriction = RestrictionCompiler.enabled(strategy, context)
-				&& RestrictionCompiler.movable(filter.getCondition())
+		Function<BindingSet, BindingSet> inputBindings = input -> argumentBindings.apply(
+				ScopedUnionInput.argument(filter, input));
+		var effects = ves.blankNodeEffects();
+		if (effects.usesSolutionOccurrence()) {
+			PreparedBlankNodeExecution.requireSolutionOccurrences();
+		}
+		BlankNodeAllocationScope allocation = effects.usesSolutionOccurrence()
+				? context.getBlankNodeAllocationScope()
+				: null;
+		BiFunction<BindingSet, CloseableIteration<BindingSet>, CloseableIteration<BindingSet>> filterRows = (input,
+				rows) -> new FilterIterator(filter, rows, ves, strategy,
+						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics, feedbackMode,
+						allocation);
+		QueryEvaluationStep prepared = RebindableQueryEvaluationStep.unary(filter, arg,
+				child -> input -> filterRows.apply(input, child.evaluate(inputBindings.apply(input))));
+		var restriction = effects.isEmpty() && RestrictionCompiler.enabled(strategy, context)
+				&& RestrictionCompiler.movable(condition)
 						? RestrictionCompiler.unary("filter/original-condition-input", filter, context, arg,
-								Function.identity(), argumentBindings,
-								(input, cursor) -> new FilterIterator(filter, cursor, ves, strategy, retain,
-										evaluationStatistics, feedbackMode, context.getBlankNodeAllocationScope()))
+								Function.identity(), inputBindings, filterRows)
 						: null;
 		QueryEvaluationStep generic = AdaptiveFilterEvaluationStep.filter(context,
 				RestrictionCompiler.attach(prepared, restriction), movable
@@ -746,6 +761,9 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		Set<String> guardNames = new LinkedHashSet<>(subNames);
 		guardNames.removeAll(outerNames);
 		return bs -> {
+			if (ScopedUnionInput.hasRowScope(filter)) {
+				return generic.evaluate(bs);
+			}
 			for (String name : guardNames) {
 				if (bs.hasBinding(name)) {
 					return generic.evaluate(bs);
@@ -788,19 +806,26 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		} catch (QueryEvaluationException e) {
 			return QueryEvaluationStep.EMPTY;
 		}
-		FilteredBindingSetAssignmentJoinIteration.DirectCondition directCondition = directCondition(
+		var effects = condition.blankNodeEffects();
+		FilteredBindingSetAssignmentJoinIteration.DirectCondition directCondition = effects.isEmpty() ? directCondition(
 				filter.getCondition(),
 				context,
-				strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT);
+				strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT) : null;
 
 		List<BindingSet> assignmentRows = bindingRows(assignment);
-		QueryValueEvaluationStep preparedCondition = condition;
-		Object boundary = new Object();
-		QueryValueEvaluationStep scopedCondition = row -> {
-			try (var ignored = context.getBlankNodeAllocationScope().visitSolutionOccurrence(row, boundary)) {
-				return preparedCondition.evaluate(row);
-			}
-		};
+		QueryValueEvaluationStep scopedCondition;
+		if (effects.usesSolutionOccurrence()) {
+			PreparedBlankNodeExecution.requireSolutionOccurrences();
+			var allocation = context.getBlankNodeAllocationScope();
+			Object boundary = new Object();
+			scopedCondition = row -> {
+				try (var ignored = allocation.visitSolutionOccurrence(row, boundary)) {
+					return condition.evaluate(row);
+				}
+			};
+		} else {
+			scopedCondition = condition;
+		}
 		QueryEvaluationStep leftPrepared = strategy.precompile(join.getLeftArg(), context);
 		AdaptiveFilterEvaluationStep.recordPrepared(context, join.getLeftArg(), leftPrepared);
 		Map<String, FilteredBindingSetAssignmentJoinIteration.BindingNameAccess> bindingNamesByName = bindingNameAccess(
@@ -923,7 +948,9 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		this.recordFilterOutcomes = feedbackMode.collect();
 		this.recordLegacyFilterOutcomes = feedbackMode.legacy();
 		this.observedInput = iter;
-		this.allocation = BlankNodeAllocationScope.currentOrNew();
+		this.allocation = condition.blankNodeEffects().usesSolutionOccurrence()
+				? BlankNodeAllocationScope.currentOrNew()
+				: null;
 		this.condition = condition;
 		this.strategy = strategy;
 		ConditionBindingScope bindingScope = FilterBindingScope.resolve(filter);
@@ -1068,6 +1095,9 @@ public class FilterIterator extends FilterIteration<BindingSet>
 
 	@Override
 	protected boolean accept(BindingSet bindings) throws QueryEvaluationException {
+		if (allocation == null) {
+			return acceptWithinOccurrence(bindings);
+		}
 		try (var ignored = allocation.visitSolutionOccurrence(bindings, solutionBoundary)) {
 			return acceptWithinOccurrence(bindings);
 		}

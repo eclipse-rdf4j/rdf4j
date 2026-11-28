@@ -24,9 +24,12 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /** Keeps invocation origins across custom row factories while retaining their existing storage/access contracts. */
@@ -41,6 +44,39 @@ final class OriginQueryEvaluationContext implements QueryEvaluationContext {
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return delegate.getActiveGraph();
+	}
+
+	@Override
+	public boolean allowsDirectVariableReads() {
+		return delegate.allowsDirectVariableReads();
+	}
+
+	@Override
+	public boolean canOmitUnusedStatementBindings() {
+		return delegate.canOmitUnusedStatementBindings();
+	}
+
+	@Override
+	public IndexedLayout indexedBindingLayout() {
+		// Indexed writes require the exact ArrayBindingSet layout, which keeps the origin on the row itself.
+		return delegate.indexedBindingLayout();
+	}
+
+	@Override
+	public QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
+		QueryValueEvaluationStep accessor = delegate.prepareValueAccessor(name, factory);
+		return accessor == null ? null : QueryValueEvaluationStep.withBlankNodeEffects(
+				row -> accessor.evaluate(BindingSetOrigin.unwrap(row)), accessor.blankNodeEffects());
+	}
+
+	@Override
+	public ValueFactory blankNodeValueFactory(ValueFactory factory, BlankNodeEffects effects) {
+		return delegate.blankNodeValueFactory(factory, effects);
+	}
+
+	@Override
+	public boolean allowsPathStepReuse() {
+		return delegate.allowsPathStepReuse();
 	}
 
 	@Override

@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -53,6 +54,8 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ZeroLengthPathIteration;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
@@ -73,6 +76,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	private final String[] allVariables;
 	private final Set<String> allVariablesSet;
 	private final ArrayBindingSet defaultArrayBindingSet;
+	private final IndexedLayout indexedLayout;
 	private final Predicate<BindingSet>[] hasBinding;
 	private final Function<BindingSet, Binding>[] getBinding;
 	private final Function<BindingSet, Value>[] getValue;
@@ -94,6 +98,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		this.comparator = comparator;
 		this.sortedBindingNamesCache = createSortedBindingNamesCache();
 		this.defaultArrayBindingSet = new ArrayBindingSet(allVariables, sortedBindingNamesCache);
+		this.indexedLayout = new IndexedLayout(defaultArrayBindingSet);
 
 		hasBinding = new Predicate[allVariables.length];
 		getBinding = new Function[allVariables.length];
@@ -141,6 +146,16 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	}
 
 	@Override
+	public boolean allowsDirectVariableReads() {
+		return context.allowsDirectVariableReads();
+	}
+
+	@Override
+	public boolean allowsPathStepReuse() {
+		return context.allowsPathStepReuse();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return context.getBlankNodeAllocationScope();
 	}
@@ -173,6 +188,16 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	@Override
 	public ArrayBindingSet createBindingSet() {
 		return new ArrayBindingSet(allVariables, sortedBindingNamesCache);
+	}
+
+	@Override
+	public boolean canOmitUnusedStatementBindings() {
+		return true;
+	}
+
+	@Override
+	public IndexedLayout indexedBindingLayout() {
+		return indexedLayout;
 	}
 
 	@Override
@@ -295,6 +320,17 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 			return GET_VALUE_NULL;
 		}
 
+	}
+
+	@Override
+	public QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
+		return context.allowsDirectVariableReads() ? QueryEvaluationContext.super.prepareValueAccessor(name, factory)
+				: context.prepareValueAccessor(name, factory);
+	}
+
+	@Override
+	public ValueFactory blankNodeValueFactory(ValueFactory factory, BlankNodeEffects effects) {
+		return context.blankNodeValueFactory(factory, effects);
 	}
 
 	private static class ValueGetter implements Function<BindingSet, Value> {
@@ -425,7 +461,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		bindings = BindingSetOrigin.unwrap(bindings);
 		ArrayBindingSet copy;
 		if (bindings instanceof ArrayBindingSet) {
-			copy = new ArrayBindingSet((ArrayBindingSet) bindings, allVariables, sortedBindingNamesCache);
+			copy = ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
 		} else if (bindings == EmptyBindingSet.getInstance()) {
 			copy = createBindingSet();
 		} else {

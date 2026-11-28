@@ -90,7 +90,7 @@ class ThemeQueryBenchmarkCurrentBranchEngineIT {
 		String configured = System.getProperty(DIRECTORY);
 		Path directory = configured == null || configured.isBlank() ? temporary.resolve("complete")
 				: Path.of(configured);
-		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark(directory.toFile(),
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.toFile(),
 				ThemeQueryBenchmark::loadAllThemeDatasets);
 		benchmark.themeName = Theme.MEDICAL_RECORDS.name();
 		benchmark.z_queryIndex = index;

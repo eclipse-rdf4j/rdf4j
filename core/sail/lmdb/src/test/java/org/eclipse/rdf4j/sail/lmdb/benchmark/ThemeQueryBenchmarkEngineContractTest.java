@@ -86,7 +86,7 @@ class ThemeQueryBenchmarkEngineContractTest {
 			System.setProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, wait);
 		}
 		int[] loads = { 0 };
-		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark(directory.toFile(), repository -> {
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.toFile(), repository -> {
 			loads[0]++;
 			LmdbStore actual = (LmdbStore) repository.getSail();
 			assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, actual.getEvaluationStrategyFactory(),

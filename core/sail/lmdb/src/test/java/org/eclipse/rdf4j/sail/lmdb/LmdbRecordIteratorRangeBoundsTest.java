@@ -219,7 +219,8 @@ public class LmdbRecordIteratorRangeBoundsTest {
 	@Test
 	public void exactKeyLookupNormalizesANullIdFilter() throws Exception {
 		try (Txn txn = tripleStore.getTxnManager().createReadTxn();
-				RecordIterator iterator = tripleStore.getTriples(txn, 100, 10, 1100, 1, true, null)) {
+				RecordIterator iterator = tripleStore.getTriples(txn, 100, 10, 1100, 1, true,
+						(LmdbValueIdFilter) null)) {
 			assertThat(iterator.next()).containsExactly(100L, 10L, 1100L, 1L);
 			assertThat(iterator.next()).isNull();
 		}

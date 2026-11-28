@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.iterator;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -19,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
@@ -61,8 +63,8 @@ import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -85,8 +87,8 @@ import org.junit.jupiter.api.TestFactory;
 public class PathIterationTest {
 
 	private DefaultEvaluationStrategy evaluator;
-	private TripleSource tripleSource;
 	private Model model;
+	private TripleSource tripleSource;
 	private static final ValueFactory vf = SimpleValueFactory.getInstance();
 	private static final Resource one = vf.createIRI("https://example.org/", "one");
 	private static final Resource two = vf.createIRI("https://example.org/", "two");
@@ -99,7 +101,7 @@ public class PathIterationTest {
 		m.add(one, RDFS.SUBCLASSOF, two);
 		m.add(two, RDFS.SUBCLASSOF, three);
 
-		TripleSource ts = new TripleSource() {
+		tripleSource = new TripleSource() {
 
 			@Override
 			public CloseableIteration<? extends Statement> getStatements(Resource subj,
@@ -112,8 +114,7 @@ public class PathIterationTest {
 				return vf;
 			}
 		};
-		tripleSource = ts;
-		evaluator = new DefaultEvaluationStrategy(ts, null);
+		evaluator = new DefaultEvaluationStrategy(tripleSource, null);
 	}
 
 	@TestFactory
@@ -143,153 +144,292 @@ public class PathIterationTest {
 	}
 
 	@Test
-	public void multiExpansionCompilesOncePerInvocationWithAllQueryState() {
-		Literal now = vf.createLiteral("path-now");
-		SimpleDataset expectedDataset = new SimpleDataset();
-		Comparator<Value> comparator = Comparator.comparing(Value::stringValue);
-		BNode bnode = vf.createBNode();
-		QueryEvaluationContext.ActiveGraph active = new QueryEvaluationContext.ActiveGraph(RDF4J.NIL, null);
-		QueryEvaluationContext state = new QueryEvaluationContext.Minimal(now, expectedDataset, comparator) {
+	void aNewPathPairRequiresOnlyOneReportedMembershipProbe() {
+		model.clear();
+		for (int i = 0; i < 32; i++) {
+			model.add(vf.createIRI("urn:n:" + i), RDFS.SUBCLASSOF, vf.createIRI("urn:n:" + (i + 1)));
+		}
+		AtomicInteger probes = new AtomicInteger();
+		CollectionFactory factory = spy(evaluator.getCollectionFactory().get());
+		doAnswer(call -> new HashSet<BindingSet>() {
 			@Override
-			public ActiveGraph getActiveGraph() {
-				return active;
+			public boolean contains(Object key) {
+				probes.incrementAndGet();
+				return super.contains(key);
 			}
+		}).when(factory).createSetOfBindingSets(any(), any(), any(), any());
+		evaluator.setCollectionFactory(() -> factory);
+		var root = new QueryRoot(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?o WHERE { <urn:n:0> <" + RDFS.SUBCLASSOF + ">+ ?o }", null).getTupleExpr());
+		try (var rows = evaluator.precompile(root).evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(QueryResults.asList(rows)).hasSize(32);
+		}
+		assertThat(probes.get()).isLessThanOrEqualTo(32);
+	}
 
-			@Override
-			public Set<String> getSubstitutionBindingNames() {
-				return Set.of("outer");
+	@Test
+	void repeatedSimpleFrontierLookupsReuseOneCompiledStep() {
+		for (int i = 0; i < 32; i++) {
+			var from = vf.createIRI("urn:node:" + i);
+			var to = vf.createIRI("urn:node:" + (i + 1));
+			model.add(from, RDFS.SUBCLASSOF, to);
+		}
+		AtomicInteger statementPreparations = new AtomicInteger();
+		var counting = spy(evaluator);
+		doAnswer(call -> {
+			if (call.getArgument(0) instanceof StatementPattern) {
+				statementPreparations.incrementAndGet();
 			}
+			return call.callRealMethod();
+		}).when(counting).precompile(any(TupleExpr.class), any(QueryEvaluationContext.class));
+		var root = new QueryRoot(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?o WHERE { <urn:node:0> <" + RDFS.SUBCLASSOF + ">* ?o }", null).getTupleExpr());
+		var step = counting.precompile(root);
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(QueryResults.asList(rows)).hasSize(33);
+		}
+		assertThat(statementPreparations.get()).as("statement preparation must not scale with frontier size")
+				.isLessThanOrEqualTo(3);
+	}
 
-			@Override
-			public boolean hasEnclosingProjection() {
-				return true;
+	@Test
+	void fixedLexicalEndpointsReuseAnOrdinaryPathFrontier() {
+		model.clear();
+		for (int i = 0; i < 32; i++) {
+			model.add(vf.createIRI("urn:n:" + i), RDFS.SUBCLASSOF, vf.createIRI("urn:n:" + (i + 1)));
+		}
+		model.add(vf.createIRI("urn:n:32"), RDFS.SUBCLASSOF, vf.createIRI("urn:n:0"));
+		var counting = spy(evaluator);
+		AtomicInteger statementPreparations = new AtomicInteger();
+		doAnswer(call -> {
+			if (call.getArgument(0) instanceof StatementPattern) {
+				statementPreparations.incrementAndGet();
 			}
+			return call.callRealMethod();
+		}).when(counting).precompile(any(TupleExpr.class), any(QueryEvaluationContext.class));
 
-			@Override
-			public BNode getOrCreateBNode(String label, BindingSet bindings, ValueFactory factory) {
-				return bnode;
+		String predicate = "<" + RDFS.SUBCLASSOF + ">";
+		List<String> patterns = List.of(
+				"<urn:n:0> " + predicate + "+ <urn:n:32>",
+				"<urn:n:32> ^" + predicate + "* <urn:n:0>",
+				"<urn:n:0> " + predicate + "+ <urn:n:0>",
+				"<urn:n:0> " + predicate + "+ <urn:absent>",
+				"<urn:absent> " + predicate + "* <urn:absent>");
+		for (int i = 0; i < patterns.size(); i++) {
+			String pattern = patterns.get(i);
+			statementPreparations.set(0);
+			var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+					"SELECT * WHERE { " + pattern + " }", null);
+			var step = counting.precompile(new QueryRoot(parsed.getTupleExpr()));
+			try (var results = step.evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(QueryResults.asList(results)).as(pattern).hasSize(i == 3 ? 0 : 1);
 			}
-		};
-		AtomicInteger compilations = new AtomicInteger();
-		AtomicInteger expansionCalls = new AtomicInteger();
-		EvaluationStrategy observing = new DefaultEvaluationStrategy(tripleSource, null) {
+			assertThat(statementPreparations.get()).as(pattern).isLessThanOrEqualTo(3);
+		}
+	}
+
+	@Test
+	void boundSimplePathStopsAfterFirstWitnessWhenResultIsFullyDrained() {
+		Resource sibling = vf.createIRI("urn:sibling");
+		model.clear();
+		model.add(one, RDFS.SUBCLASSOF, two);
+		model.add(one, RDFS.SUBCLASSOF, sibling);
+		AtomicInteger statementsRead = new AtomicInteger();
+		AtomicInteger statementIterationsClosed = new AtomicInteger();
+		TripleSource counting = new TripleSource() {
 			@Override
-			public QueryEvaluationStep precompileRuntimeSubtree(TupleExpr expression, QueryEvaluationContext context) {
-				int compiled = compilations.incrementAndGet();
-				assertThat(context.getNow()).isSameAs(now);
-				assertThat(context.getDataset()).isSameAs(expectedDataset);
-				assertThat(context.getComparator()).isSameAs(comparator);
-				assertThat(context.getActiveGraph()).isSameAs(active);
-				assertThat(context.getSubstitutionBindingNames()).containsExactly("outer");
-				assertThat(context.hasEnclosingProjection()).isTrue();
-				assertThat(context.getOrCreateBNode("same", EmptyBindingSet.getInstance(), vf)).isSameAs(bnode);
-				QueryEvaluationStep step = super.precompileRuntimeSubtree(expression, context);
-				return input -> {
-					if (compiled % 2 == 0) {
-						expansionCalls.incrementAndGet();
+			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
+					Resource... contexts) throws QueryEvaluationException {
+				Iterator<? extends Statement> delegate = model.getStatements(subj, pred, obj, contexts).iterator();
+				return new CloseableIteratorIteration<Statement>(new Iterator<Statement>() {
+					@Override
+					public boolean hasNext() {
+						return delegate.hasNext();
 					}
-					return step.evaluate(input);
+
+					@Override
+					public Statement next() {
+						statementsRead.incrementAndGet();
+						return delegate.next();
+					}
+				}) {
+					@Override
+					protected void handleClose() {
+						statementIterationsClosed.incrementAndGet();
+					}
 				};
 			}
-		};
-		QueryEvaluationContext layout = new ArrayBindingBasedQueryEvaluationContext(state,
-				new String[] { "subClass", "superClass" }, comparator);
-		for (int invocation = 0; invocation < 2; invocation++) {
-			Var start = Var.of("subClass", one);
-			Var end = Var.of("superClass");
-			StatementPattern expression = new StatementPattern(start.clone(),
-					Var.of("predicate", RDFS.SUBCLASSOF, true, true),
-					end.clone());
-			try (PathIteration path = new PathIteration(observing, Scope.DEFAULT_CONTEXTS, start, expression, end,
-					null, 1, EmptyBindingSet.getInstance(), layout)) {
-				List<BindingSet> rows = QueryResults.asList(path);
-				assertThat(rows).extracting(row -> row.getValue("superClass")).containsExactlyInAnyOrder(two, three);
-				assertThat(compilations).hasValue((invocation + 1) * 2);
-				assertThat(expansionCalls.get()).isGreaterThanOrEqualTo((invocation + 1) * 2);
+
+			@Override
+			public ValueFactory getValueFactory() {
+				return vf;
 			}
+		};
+		DefaultEvaluationStrategy countingEvaluator = new DefaultEvaluationStrategy(counting, null);
+
+		for (long minimumLength : new long[] { 0, 1 }) {
+			statementsRead.set(0);
+			statementIterationsClosed.set(0);
+			Var start = Var.of("start");
+			Var end = Var.of("end");
+			Var predicate = Var.of("predicate", RDFS.SUBCLASSOF);
+			ArbitraryLengthPath path = new ArbitraryLengthPath(Scope.DEFAULT_CONTEXTS, start,
+					new StatementPattern(start.clone(), predicate, end.clone()), end, minimumLength);
+			QueryBindingSet bindings = new QueryBindingSet();
+			bindings.addBinding("start", one);
+			bindings.addBinding("end", two);
+			QueryEvaluationStep prepared = PathIteration.prepare(countingEvaluator, path,
+					new QueryEvaluationContext.Minimal(null), true);
+
+			try (var rows = prepared.evaluate(bindings)) {
+				assertThat(QueryResults.asList(rows))
+						.extracting(row -> row.getValue("start"), row -> row.getValue("end"))
+						.containsExactly(tuple(one, two));
+			}
+			assertThat(statementsRead).as("minimum length " + minimumLength)
+					.hasValue(1);
+			assertThat(statementIterationsClosed).as("minimum length " + minimumLength)
+					.hasValue(1);
+		}
+
+		statementsRead.set(0);
+		statementIterationsClosed.set(0);
+		Var start = Var.of("start");
+		Var end = Var.of("end");
+		Var predicate = Var.of("predicate", RDFS.SUBCLASSOF);
+		ArbitraryLengthPath missingPath = new ArbitraryLengthPath(Scope.DEFAULT_CONTEXTS, start,
+				new StatementPattern(start.clone(), predicate, end.clone()), end, 1);
+		QueryBindingSet missingBindings = new QueryBindingSet();
+		missingBindings.addBinding("start", one);
+		missingBindings.addBinding("end", vf.createIRI("urn:missing"));
+		try (var rows = PathIteration.prepare(countingEvaluator, missingPath,
+				new QueryEvaluationContext.Minimal(null), true).evaluate(missingBindings)) {
+			assertThat(QueryResults.asList(rows)).isEmpty();
+		}
+		assertThat(statementsRead).as("a fixed endpoint miss must exhaust its candidates")
+				.hasValue(2);
+		assertThat(statementIterationsClosed.get()).as("all path scans must close after exhaustion")
+				.isGreaterThan(0);
+	}
+
+	@Test
+	void firstWitnessCertificateHandlesInverseAndCyclePaths() {
+		model.clear();
+		model.add(one, RDFS.SUBCLASSOF, two);
+		model.add(two, RDFS.SUBCLASSOF, one);
+
+		for (long minimumLength : new long[] { 0, 1 }) {
+			Var start = Var.of("start");
+			Var end = Var.of("end");
+			Var predicate = Var.of("predicate", RDFS.SUBCLASSOF);
+			ArbitraryLengthPath cycle = new ArbitraryLengthPath(Scope.DEFAULT_CONTEXTS, start,
+					new StatementPattern(start.clone(), predicate, end.clone()), end, minimumLength);
+			QueryBindingSet cycleBindings = new QueryBindingSet();
+			cycleBindings.addBinding("start", one);
+			cycleBindings.addBinding("end", one);
+			try (var rows = PathIteration.prepare(evaluator, cycle, new QueryEvaluationContext.Minimal(null), true)
+					.evaluate(cycleBindings)) {
+				assertThat(QueryResults.asList(rows))
+						.extracting(row -> row.getValue("start"), row -> row.getValue("end"))
+						.containsExactly(tuple(one, one));
+			}
+		}
+
+		Var start = Var.of("start");
+		Var end = Var.of("end");
+		Var predicate = Var.of("predicate", RDFS.SUBCLASSOF);
+		ArbitraryLengthPath inverse = new ArbitraryLengthPath(Scope.DEFAULT_CONTEXTS, start,
+				new StatementPattern(end.clone(), predicate, start.clone()), end, 1);
+		QueryBindingSet inverseBindings = new QueryBindingSet();
+		inverseBindings.addBinding("start", two);
+		inverseBindings.addBinding("end", one);
+		try (var rows = PathIteration.prepare(evaluator, inverse, new QueryEvaluationContext.Minimal(null), true)
+				.evaluate(inverseBindings)) {
+			assertThat(QueryResults.asList(rows))
+					.extracting(row -> row.getValue("start"), row -> row.getValue("end"))
+					.containsExactly(tuple(two, one));
+		}
+	}
+
+	@Test
+	void fixedNamedGraphPathKeepsEachGraphInItsResult() {
+		Resource firstGraph = vf.createIRI("urn:graph:first");
+		Resource secondGraph = vf.createIRI("urn:graph:second");
+		model.clear();
+		model.add(one, RDFS.SUBCLASSOF, two, firstGraph);
+		model.add(one, RDFS.SUBCLASSOF, two, secondGraph);
+		Var start = Var.of("start");
+		Var end = Var.of("end");
+		Var graph = Var.of("graph");
+		Var predicate = Var.of("predicate", RDFS.SUBCLASSOF);
+		StatementPattern edge = new StatementPattern(Scope.NAMED_CONTEXTS, start.clone(), predicate, end.clone(),
+				graph);
+		ArbitraryLengthPath path = new ArbitraryLengthPath(Scope.NAMED_CONTEXTS, start, edge, end, graph.clone(), 1);
+		QueryBindingSet bindings = new QueryBindingSet();
+		bindings.addBinding("start", one);
+		bindings.addBinding("end", two);
+		try (var rows = PathIteration.prepare(evaluator, path, new QueryEvaluationContext.Minimal(null), true)
+				.evaluate(bindings)) {
+			assertThat(QueryResults.asList(rows))
+					.extracting(row -> row.getValue("graph"))
+					.containsExactlyInAnyOrder(firstGraph, secondGraph);
+		}
+	}
+
+	@Test
+	void reusedFrontierBindsItsPrivateSlotInAnArrayQuery() {
+		model.clear();
+		var a = vf.createIRI("urn:a");
+		var b = vf.createIRI("urn:b");
+		var c = vf.createIRI("urn:c");
+		var d = vf.createIRI("urn:d");
+		model.add(a, RDFS.SUBCLASSOF, b);
+		model.add(c, RDFS.SUBCLASSOF, d);
+		var root = new QueryRoot(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?s ?o WHERE { ?s <" + RDFS.SUBCLASSOF + ">+ ?o }", null).getTupleExpr());
+		var step = evaluator.precompile(root);
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(QueryResults.asList(rows))
+					.extracting(row -> row.getValue("s"), row -> row.getValue("o"))
+					.containsExactlyInAnyOrder(tuple(a, b), tuple(c, d));
 		}
 	}
 
 	@TestFactory
-	public Stream<DynamicTest> closingDuringLazyPreparationOrOpenCannotPublishAnIteration() {
-		return Stream.of(false, true).map(preparing -> DynamicTest.dynamicTest("preparing=" + preparing, () -> {
-			CollectionFactory factory = spy(evaluator.getCollectionFactory().get());
-			EvaluationStrategy strategy = mock(EvaluationStrategy.class);
-			when(strategy.getCollectionFactory()).thenReturn(() -> factory);
-			AtomicReference<PathIteration> owner = new AtomicReference<>();
-			AtomicInteger compilations = new AtomicInteger();
-			AtomicInteger opens = new AtomicInteger();
-			AtomicInteger closes = new AtomicInteger();
-			QueryBindingSet row = new QueryBindingSet();
-			row.addBinding("subClass", one);
-			row.addBinding("superClass", two);
-			Function<TupleExpr, QueryEvaluationStep> compiler = expression -> {
-				if (compilations.incrementAndGet() == 1) {
-					return ignored -> new CloseableIteratorIteration<>(List.<BindingSet>of(row).iterator());
-				}
-				if (preparing) {
-					owner.get().close();
-				}
-				return ignored -> {
-					opens.incrementAndGet();
-					owner.get().close();
-					return new CloseableIteratorIteration<>(List.<BindingSet>of().iterator()) {
-						@Override
-						protected void handleClose() {
-							closes.incrementAndGet();
-						}
+	Stream<DynamicTest> reusedFrontierPreservesRowsAndDoesNotShareExecutionState() {
+		String p = "<" + RDFS.SUBCLASSOF + ">";
+		String a = "<" + one + ">";
+		String b = "<" + two + ">";
+		String c = "<" + three + ">";
+		return List.of(a + " " + p + "* ?o", "?s " + p + "+ " + c, "?s ^" + p + "* " + a,
+				a + " " + p + "+ " + c, "?s " + p + "* ?o", "?s " + p + "+ ?s",
+				"VALUES ?s { " + a + " " + b + " } ?s " + p + "+ ?o",
+				"?s (" + p + "|" + p + ")+ ?o", "?s (" + p + "/" + p + ")* ?o")
+				.stream()
+				.map(pattern -> DynamicTest.dynamicTest(pattern, () -> {
+					var blank = vf.createBNode();
+					model.add(three, RDFS.SUBCLASSOF, blank);
+					model.add(blank, RDFS.SUBCLASSOF, one);
+					model.add(three, RDFS.SUBCLASSOF, vf.createLiteral("non-IRI frontier"));
+					var fallback = new DefaultEvaluationStrategy(tripleSource, null) {
 					};
-				};
-			};
-			try (PathIteration path = new PathIteration(strategy, Scope.DEFAULT_CONTEXTS, Var.of("subClass", one),
-					new SingletonSet(), Var.of("superClass"), null, 1, EmptyBindingSet.getInstance(), null, compiler,
-					new QueryEvaluationContext.Minimal(null))) {
-				owner.set(path);
-				assertThat(path.hasNext()).isTrue();
-				path.next();
-				assertThat(path.hasNext()).isFalse();
-				assertThat(path.isClosed()).isTrue();
-				assertThat(compilations).hasValue(2);
-				assertThat(opens).hasValue(preparing ? 0 : 1);
-				assertThat(closes).hasValue(preparing ? 0 : 1);
-			}
-			verify(factory).close();
-		}));
-	}
-
-	@TestFactory
-	public Stream<DynamicTest> lazyPreparationFailurePreservesExceptionAndErrorIdentityWithSuppressedClose() {
-		return Stream
-				.<Throwable>of(new QueryEvaluationException("lazy preparation"), new AssertionError("lazy preparation"))
-				.map(failure -> DynamicTest.dynamicTest(failure.getClass().getSimpleName(), () -> {
-					QueryEvaluationException closeFailure = new QueryEvaluationException("factory close");
-					CollectionFactory factory = spy(evaluator.getCollectionFactory().get());
-					doThrow(closeFailure).when(factory).close();
-					EvaluationStrategy strategy = mock(EvaluationStrategy.class);
-					when(strategy.getCollectionFactory()).thenReturn(() -> factory);
-					AtomicInteger compilations = new AtomicInteger();
-					QueryBindingSet row = new QueryBindingSet();
-					row.addBinding("subClass", one);
-					row.addBinding("superClass", two);
-					Function<TupleExpr, QueryEvaluationStep> compiler = expression -> {
-						if (compilations.incrementAndGet() == 1) {
-							return ignored -> new CloseableIteratorIteration<>(List.<BindingSet>of(row).iterator());
+					var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+							"SELECT * WHERE { " + pattern + " }", null).getTupleExpr();
+					var baseline = fallback.precompile(new QueryRoot(parsed.clone()));
+					var optimized = evaluator.precompile(new QueryRoot(parsed.clone()));
+					var bindings = EmptyBindingSet.getInstance();
+					List<BindingSet> expected;
+					try (var rows = baseline.evaluate(bindings)) {
+						expected = QueryResults.asList(rows);
+					}
+					try (var rows = optimized.evaluate(bindings)) {
+						if (rows.hasNext()) {
+							rows.next();
 						}
-						if (failure instanceof Error error) {
-							throw error;
-						}
-						throw (RuntimeException) failure;
-					};
-					PathIteration path = new PathIteration(strategy, Scope.DEFAULT_CONTEXTS, Var.of("subClass", one),
-							new SingletonSet(), Var.of("superClass"), null, 1, EmptyBindingSet.getInstance(), null,
-							compiler,
-							new QueryEvaluationContext.Minimal(null));
-					assertThat(path.hasNext()).isTrue();
-					path.next();
-					assertThat(assertThrows(failure.getClass(), path::hasNext)).isSameAs(failure);
-					assertThat(failure.getSuppressed()).containsExactly(closeFailure);
-					assertThat(path.isClosed()).isTrue();
-					verify(factory).close();
+					}
+					try (var rows = optimized.evaluate(bindings)) {
+						assertThat(QueryResults.asList(rows)).containsExactlyInAnyOrderElementsOf(expected);
+					}
 				}));
 	}
 
@@ -430,38 +570,6 @@ public class PathIterationTest {
 	}
 
 	@Test
-	public void valuePairOmitsUnboundEndpointsFromBindingContract() {
-		PathIteration.ValuePair complete = new PathIteration.ValuePair(one, two);
-		String startName = complete.getBindingNames()
-				.stream()
-				.filter(name -> one.equals(complete.getValue(name)))
-				.findFirst()
-				.orElseThrow();
-		String endName = complete.getBindingNames()
-				.stream()
-				.filter(name -> two.equals(complete.getValue(name)))
-				.findFirst()
-				.orElseThrow();
-
-		PathIteration.ValuePair endOnly = new PathIteration.ValuePair(null, two);
-		assertEquals(1, endOnly.size());
-		assertEquals(Set.of(endName), endOnly.getBindingNames());
-		assertFalse(endOnly.hasBinding(startName));
-		assertNull(endOnly.getBinding(startName));
-		assertEquals(two, endOnly.getBinding(endName).getValue());
-		Iterator<Binding> endOnlyIterator = endOnly.iterator();
-		assertEquals(two, endOnlyIterator.next().getValue());
-		assertFalse(endOnlyIterator.hasNext());
-
-		PathIteration.ValuePair empty = new PathIteration.ValuePair(null, null);
-		assertEquals(0, empty.size());
-		assertTrue(empty.getBindingNames().isEmpty());
-		assertFalse(empty.iterator().hasNext());
-		assertNull(empty.getBinding(startName));
-		assertNull(empty.getBinding(endName));
-	}
-
-	@Test
 	public void graphIdentityIsRetainedAcrossEveryHop() {
 		Resource g1 = vf.createIRI("urn:g1");
 		Resource g2 = vf.createIRI("urn:g2");
@@ -566,59 +674,6 @@ public class PathIterationTest {
 		}
 	}
 
-	@Test
-	public void zeroHopRetainsStartEndpointBoundByInput() {
-		Var startVar = Var.of("subClass");
-		Var endVar = Var.of("superClass");
-		TupleExpr pathExpression = new StatementPattern(startVar,
-				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
-		QueryBindingSet bindings = new QueryBindingSet();
-		bindings.addBinding(startVar.getName(), one);
-
-		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
-				pathExpression, endVar, null, 0, bindings)) {
-			assertExpected(path.getNextElement(), one, one);
-			assertExpected(path.getNextElement(), one, two);
-			assertExpected(path.getNextElement(), one, three);
-			assertNull(path.getNextElement());
-		}
-	}
-
-	@Test
-	public void zeroHopRetainsEndEndpointBoundByInput() {
-		Var startVar = Var.of("subClass");
-		Var endVar = Var.of("superClass");
-		TupleExpr pathExpression = new StatementPattern(startVar,
-				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
-		QueryBindingSet bindings = new QueryBindingSet();
-		bindings.addBinding(endVar.getName(), three);
-
-		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
-				pathExpression, endVar, null, 0, bindings)) {
-			assertExpected(path.getNextElement(), three, three);
-			assertExpected(path.getNextElement(), two, three);
-			assertExpected(path.getNextElement(), one, three);
-			assertNull(path.getNextElement());
-		}
-	}
-
-	@Test
-	public void zeroHopMatchesEqualEndpointsBoundByInput() {
-		Var startVar = Var.of("subClass");
-		Var endVar = Var.of("superClass");
-		TupleExpr pathExpression = new StatementPattern(startVar,
-				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
-		QueryBindingSet bindings = new QueryBindingSet();
-		bindings.addBinding(startVar.getName(), one);
-		bindings.addBinding(endVar.getName(), one);
-
-		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
-				pathExpression, endVar, null, 0, bindings)) {
-			assertExpected(path.getNextElement(), one, one);
-			assertNull(path.getNextElement());
-		}
-	}
-
 	void assertExpected(BindingSet result, Value subClass, Value superClass) {
 		assertNotNull(result);
 		assertTrue(result.hasBinding("subClass"), "path zlp evaluation should binding for subClass var");
@@ -668,20 +723,51 @@ public class PathIterationTest {
 			assertNull(zlp.getNextElement());
 		}
 	}
-
-	@Test
-	public void oneHopEndConstant() {
-		Var startVar = Var.of("subClass");
-		Var endVar = Var.of("superClass", three, true, true);
-		TupleExpr pathExpression = new StatementPattern(startVar, Var.of("predicate", RDFS.SUBCLASSOF, true, true),
-				endVar);
-
-		try (PathIteration pathIteration = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
-				pathExpression, endVar, null, 1, new QueryBindingSet())) {
-			assertExpected(pathIteration.getNextElement(), two, three);
-			assertExpected(pathIteration.getNextElement(), one, three);
-			assertNull(pathIteration.getNextElement());
-		}
+	@TestFactory
+	public Stream<DynamicTest> closingDuringLazyPreparationOrOpenCannotPublishAnIteration() {
+		return Stream.of(false, true).map(preparing -> DynamicTest.dynamicTest("preparing=" + preparing, () -> {
+			CollectionFactory factory = spy(evaluator.getCollectionFactory().get());
+			EvaluationStrategy strategy = mock(EvaluationStrategy.class);
+			when(strategy.getCollectionFactory()).thenReturn(() -> factory);
+			AtomicReference<PathIteration> owner = new AtomicReference<>();
+			AtomicInteger compilations = new AtomicInteger();
+			AtomicInteger opens = new AtomicInteger();
+			AtomicInteger closes = new AtomicInteger();
+			QueryBindingSet row = new QueryBindingSet();
+			row.addBinding("subClass", one);
+			row.addBinding("superClass", two);
+			Function<TupleExpr, QueryEvaluationStep> compiler = expression -> {
+				if (compilations.incrementAndGet() == 1) {
+					return ignored -> new CloseableIteratorIteration<>(List.<BindingSet>of(row).iterator());
+				}
+				if (preparing) {
+					owner.get().close();
+				}
+				return ignored -> {
+					opens.incrementAndGet();
+					owner.get().close();
+					return new CloseableIteratorIteration<>(List.<BindingSet>of().iterator()) {
+						@Override
+						protected void handleClose() {
+							closes.incrementAndGet();
+						}
+					};
+				};
+			};
+			try (PathIteration path = new PathIteration(strategy, Scope.DEFAULT_CONTEXTS, Var.of("subClass", one),
+					new SingletonSet(), Var.of("superClass"), null, 1, EmptyBindingSet.getInstance(), null, compiler,
+					new QueryEvaluationContext.Minimal(null))) {
+				owner.set(path);
+				assertThat(path.hasNext()).isTrue();
+				path.next();
+				assertThat(path.hasNext()).isFalse();
+				assertThat(path.isClosed()).isTrue();
+				assertThat(compilations).hasValue(2);
+				assertThat(opens).hasValue(preparing ? 0 : 1);
+				assertThat(closes).hasValue(preparing ? 0 : 1);
+			}
+			verify(factory).close();
+		}));
 	}
 
 	@Test
@@ -710,6 +796,145 @@ public class PathIterationTest {
 			int callsAfterHit = ts.getStatementsCalls;
 			assertNull(zlp.getNextElement());
 			assertEquals(callsAfterHit, ts.getStatementsCalls);
+		}
+	}
+
+	@TestFactory
+	public Stream<DynamicTest> lazyPreparationFailurePreservesExceptionAndErrorIdentityWithSuppressedClose() {
+		return Stream
+				.<Throwable>of(new QueryEvaluationException("lazy preparation"), new AssertionError("lazy preparation"))
+				.map(failure -> DynamicTest.dynamicTest(failure.getClass().getSimpleName(), () -> {
+					QueryEvaluationException closeFailure = new QueryEvaluationException("factory close");
+					CollectionFactory factory = spy(evaluator.getCollectionFactory().get());
+					doThrow(closeFailure).when(factory).close();
+					EvaluationStrategy strategy = mock(EvaluationStrategy.class);
+					when(strategy.getCollectionFactory()).thenReturn(() -> factory);
+					AtomicInteger compilations = new AtomicInteger();
+					QueryBindingSet row = new QueryBindingSet();
+					row.addBinding("subClass", one);
+					row.addBinding("superClass", two);
+					Function<TupleExpr, QueryEvaluationStep> compiler = expression -> {
+						if (compilations.incrementAndGet() == 1) {
+							return ignored -> new CloseableIteratorIteration<>(List.<BindingSet>of(row).iterator());
+						}
+						if (failure instanceof Error error) {
+							throw error;
+						}
+						throw (RuntimeException) failure;
+					};
+					PathIteration path = new PathIteration(strategy, Scope.DEFAULT_CONTEXTS, Var.of("subClass", one),
+							new SingletonSet(), Var.of("superClass"), null, 1, EmptyBindingSet.getInstance(), null,
+							compiler,
+							new QueryEvaluationContext.Minimal(null));
+					assertThat(path.hasNext()).isTrue();
+					path.next();
+					assertThat(assertThrows(failure.getClass(), path::hasNext)).isSameAs(failure);
+					assertThat(failure.getSuppressed()).containsExactly(closeFailure);
+					assertThat(path.isClosed()).isTrue();
+					verify(factory).close();
+				}));
+	}
+
+	@Test
+	public void multiExpansionCompilesOncePerInvocationWithAllQueryState() {
+		Literal now = vf.createLiteral("path-now");
+		SimpleDataset expectedDataset = new SimpleDataset();
+		Comparator<Value> comparator = Comparator.comparing(Value::stringValue);
+		BNode bnode = vf.createBNode();
+		QueryEvaluationContext.ActiveGraph active = new QueryEvaluationContext.ActiveGraph(RDF4J.NIL, null);
+		QueryEvaluationContext state = new QueryEvaluationContext.Minimal(now, expectedDataset, comparator) {
+			@Override
+			public ActiveGraph getActiveGraph() {
+				return active;
+			}
+
+			@Override
+			public Set<String> getSubstitutionBindingNames() {
+				return Set.of("outer");
+			}
+
+			@Override
+			public boolean hasEnclosingProjection() {
+				return true;
+			}
+
+			@Override
+			public BNode getOrCreateBNode(String label, BindingSet bindings, ValueFactory factory) {
+				return bnode;
+			}
+		};
+		AtomicInteger compilations = new AtomicInteger();
+		AtomicInteger expansionCalls = new AtomicInteger();
+		EvaluationStrategy observing = new DefaultEvaluationStrategy(tripleSource, null) {
+			@Override
+			public QueryEvaluationStep precompileRuntimeSubtree(TupleExpr expression, QueryEvaluationContext context) {
+				int compiled = compilations.incrementAndGet();
+				assertThat(context.getNow()).isSameAs(now);
+				assertThat(context.getDataset()).isSameAs(expectedDataset);
+				assertThat(context.getComparator()).isSameAs(comparator);
+				assertThat(context.getActiveGraph()).isSameAs(active);
+				assertThat(context.getSubstitutionBindingNames()).containsExactly("outer");
+				assertThat(context.hasEnclosingProjection()).isTrue();
+				assertThat(context.getOrCreateBNode("same", EmptyBindingSet.getInstance(), vf)).isSameAs(bnode);
+				QueryEvaluationStep step = super.precompileRuntimeSubtree(expression, context);
+				return input -> {
+					if (compiled % 2 == 0) {
+						expansionCalls.incrementAndGet();
+					}
+					return step.evaluate(input);
+				};
+			}
+		};
+		QueryEvaluationContext layout = new ArrayBindingBasedQueryEvaluationContext(state,
+				new String[] { "subClass", "superClass" }, comparator);
+		for (int invocation = 0; invocation < 2; invocation++) {
+			Var start = Var.of("subClass", one);
+			Var end = Var.of("superClass");
+			StatementPattern expression = new StatementPattern(start.clone(),
+					Var.of("predicate", RDFS.SUBCLASSOF, true, true),
+					end.clone());
+			try (PathIteration path = new PathIteration(observing, Scope.DEFAULT_CONTEXTS, start, expression, end,
+					null, 1, EmptyBindingSet.getInstance(), layout)) {
+				List<BindingSet> rows = QueryResults.asList(path);
+				assertThat(rows).extracting(row -> row.getValue("superClass")).containsExactlyInAnyOrder(two, three);
+				assertThat(compilations).hasValue((invocation + 1) * 2);
+				assertThat(expansionCalls.get()).isGreaterThanOrEqualTo((invocation + 1) * 2);
+			}
+		}
+	}
+
+	@Test
+	public void oneHopEndConstant() {
+		Var startVar = Var.of("subClass");
+		Var endVar = Var.of("superClass", three, true, true);
+		TupleExpr pathExpression = new StatementPattern(startVar, Var.of("predicate", RDFS.SUBCLASSOF, true, true),
+				endVar);
+
+		try (PathIteration pathIteration = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
+				pathExpression, endVar, null, 1, new QueryBindingSet())) {
+			assertExpected(pathIteration.getNextElement(), two, three);
+			assertExpected(pathIteration.getNextElement(), one, three);
+			assertNull(pathIteration.getNextElement());
+		}
+	}
+
+	@Test
+	public void preparedExpansionReadsFrontierBindingOutsideFixedArrayContext() {
+		Var startVar = Var.of("subClass");
+		Var endVar = Var.of("superClass");
+		TupleExpr pathExpression = new StatementPattern(startVar,
+				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
+		QueryEvaluationContext fixedArrayContext = new ArrayBindingBasedQueryEvaluationContext(
+				new QueryEvaluationContext.Minimal((Dataset) null),
+				new String[] { startVar.getName(), endVar.getName() }, null);
+		ArbitraryLengthPath path = new ArbitraryLengthPath(startVar.clone(), pathExpression, endVar.clone(), 1);
+
+		try (CloseableIteration<BindingSet> pathIteration = evaluator.precompile(path, fixedArrayContext)
+				.evaluate(new QueryBindingSet())) {
+			assertExpected(pathIteration.next(), one, two);
+			assertExpected(pathIteration.next(), two, three);
+			assertExpected(pathIteration.next(), one, three);
+			assertFalse(pathIteration.hasNext());
 		}
 	}
 
@@ -754,24 +979,90 @@ public class PathIterationTest {
 	}
 
 	@Test
-	public void preparedExpansionReadsFrontierBindingOutsideFixedArrayContext() {
+	public void valuePairOmitsUnboundEndpointsFromBindingContract() {
+		PathIteration.ValuePair complete = new PathIteration.ValuePair(one, two);
+		String startName = complete.getBindingNames()
+				.stream()
+				.filter(name -> one.equals(complete.getValue(name)))
+				.findFirst()
+				.orElseThrow();
+		String endName = complete.getBindingNames()
+				.stream()
+				.filter(name -> two.equals(complete.getValue(name)))
+				.findFirst()
+				.orElseThrow();
+
+		PathIteration.ValuePair endOnly = new PathIteration.ValuePair(null, two);
+		assertEquals(1, endOnly.size());
+		assertEquals(Set.of(endName), endOnly.getBindingNames());
+		assertFalse(endOnly.hasBinding(startName));
+		assertNull(endOnly.getBinding(startName));
+		assertEquals(two, endOnly.getBinding(endName).getValue());
+		Iterator<Binding> endOnlyIterator = endOnly.iterator();
+		assertEquals(two, endOnlyIterator.next().getValue());
+		assertFalse(endOnlyIterator.hasNext());
+
+		PathIteration.ValuePair empty = new PathIteration.ValuePair(null, null);
+		assertEquals(0, empty.size());
+		assertTrue(empty.getBindingNames().isEmpty());
+		assertFalse(empty.iterator().hasNext());
+		assertNull(empty.getBinding(startName));
+		assertNull(empty.getBinding(endName));
+	}
+
+	@Test
+	public void zeroHopMatchesEqualEndpointsBoundByInput() {
 		Var startVar = Var.of("subClass");
 		Var endVar = Var.of("superClass");
 		TupleExpr pathExpression = new StatementPattern(startVar,
 				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
-		QueryEvaluationContext fixedArrayContext = new ArrayBindingBasedQueryEvaluationContext(
-				new QueryEvaluationContext.Minimal((Dataset) null),
-				new String[] { startVar.getName(), endVar.getName() }, null);
-		ArbitraryLengthPath path = new ArbitraryLengthPath(startVar.clone(), pathExpression, endVar.clone(), 1);
+		QueryBindingSet bindings = new QueryBindingSet();
+		bindings.addBinding(startVar.getName(), one);
+		bindings.addBinding(endVar.getName(), one);
 
-		try (CloseableIteration<BindingSet> pathIteration = evaluator.precompile(path, fixedArrayContext)
-				.evaluate(new QueryBindingSet())) {
-			assertExpected(pathIteration.next(), one, two);
-			assertExpected(pathIteration.next(), two, three);
-			assertExpected(pathIteration.next(), one, three);
-			assertFalse(pathIteration.hasNext());
+		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
+				pathExpression, endVar, null, 0, bindings)) {
+			assertExpected(path.getNextElement(), one, one);
+			assertNull(path.getNextElement());
 		}
 	}
+
+	@Test
+	public void zeroHopRetainsEndEndpointBoundByInput() {
+		Var startVar = Var.of("subClass");
+		Var endVar = Var.of("superClass");
+		TupleExpr pathExpression = new StatementPattern(startVar,
+				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
+		QueryBindingSet bindings = new QueryBindingSet();
+		bindings.addBinding(endVar.getName(), three);
+
+		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
+				pathExpression, endVar, null, 0, bindings)) {
+			assertExpected(path.getNextElement(), three, three);
+			assertExpected(path.getNextElement(), two, three);
+			assertExpected(path.getNextElement(), one, three);
+			assertNull(path.getNextElement());
+		}
+	}
+
+	@Test
+	public void zeroHopRetainsStartEndpointBoundByInput() {
+		Var startVar = Var.of("subClass");
+		Var endVar = Var.of("superClass");
+		TupleExpr pathExpression = new StatementPattern(startVar,
+				Var.of("predicate", RDFS.SUBCLASSOF, true, true), endVar);
+		QueryBindingSet bindings = new QueryBindingSet();
+		bindings.addBinding(startVar.getName(), one);
+
+		try (PathIteration path = new PathIteration(evaluator, Scope.DEFAULT_CONTEXTS, startVar,
+				pathExpression, endVar, null, 0, bindings)) {
+			assertExpected(path.getNextElement(), one, one);
+			assertExpected(path.getNextElement(), one, two);
+			assertExpected(path.getNextElement(), one, three);
+			assertNull(path.getNextElement());
+		}
+	}
+
 
 	private static final class CloneCountingStatementPattern extends StatementPattern {
 		private static final long serialVersionUID = 1L;
@@ -809,4 +1100,5 @@ public class PathIterationTest {
 			return vf;
 		}
 	}
+
 }
