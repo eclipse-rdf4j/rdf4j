@@ -106,7 +106,6 @@
 		<rdf4j.test.outputDirectory>${project.build.directory}</rdf4j.test.outputDirectory>
 		<rdf4j.test.tmpDirectory>${project.build.directory}/tmp</rdf4j.test.tmpDirectory>
 		<skipTests>false</skipTests>
-		<maven.test.skip>false</maven.test.skip>
 		<argLine />
 	</properties>
 	<profiles>
@@ -338,9 +337,6 @@
 		<profile>
 			<id>quick</id>
 			<properties>
-				<!-- Shared test JARs and the benchmarks profile opt back in. Use -Dmaven.test.skip=false
-				     when explicitly compiling all tests with this profile. -->
-				<maven.test.skip>true</maven.test.skip>
 				<skipTests>true</skipTests>
 				<skipITs>true</skipITs>
 				<formatter.skip>true</formatter.skip>

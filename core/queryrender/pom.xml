@@ -7,10 +7,6 @@
 		<version>6.2.0-SNAPSHOT</version>
 	</parent>
 	<artifactId>rdf4j-queryrender</artifactId>
-	<properties>
-		<!-- Publish the shared test JAR in quick builds too. -->
-		<maven.test.skip>false</maven.test.skip>
-	</properties>
 	<name>RDF4J: Query Rendering</name>
 	<description>Query Render and Builder tools</description>
 	<dependencies>

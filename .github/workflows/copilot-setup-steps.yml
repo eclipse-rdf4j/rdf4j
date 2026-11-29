@@ -41,7 +41,7 @@ jobs:
         run: mvn -B -T 2C -Dmaven.repo.local=.m2_repo spotless:check --fail-at-end
 
       - name: Quick compile (skip tests)
-        run: mvn -B -T 2C -Dmaven.repo.local=.m2_repo test-compile --fail-at-end -Dmaven.test.skip=false -DskipTests -Pquick
+        run: mvn -B -T 2C -Dmaven.repo.local=.m2_repo test-compile --fail-at-end -DskipTests -Pquick
 
       - name: Download Maven dependencies for offline use
         run: mvn -B -T 2C -Dmaven.repo.local=.m2_repo dependency:go-offline --fail-at-end
