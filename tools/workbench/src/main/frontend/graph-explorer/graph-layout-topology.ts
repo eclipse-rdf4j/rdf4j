@@ -45,23 +45,39 @@ export function layoutTopology(graph: Graph) {
   return topology;
 }
 
-export function layoutCommunities(graph: Graph) {
+export function layoutCommunities(graph: Graph, organize = false) {
   const topology = layoutTopology(graph);
-  const owned = inferOwnedBranches(graph);
-  if (owned) {
-    // The large-graph solver coarsens these neighborhoods. Keep shared and upstream cards as separate blocks so
-    // their real cross-neighborhood connections pull them between the neighborhoods they join.
-    const partition: Record<string, number> = {};
-    owned.branches.forEach(({cards}, group) => cards.forEach(card => {partition[card] = group;}));
-    [owned.anchor, ...owned.bridges].forEach((card, i) => {partition[card] = owned.branches.length + i;});
-    return {topology, partition};
-  }
   const partition = louvain(topology, {randomWalk: false, resolution: 1});
+  if (organize && topology.size) {
+    const index = new Map(graph.nodes.map((node, i) => [node.id, i]));
+    let nextGroup = graph.nodes.length;
+    for (const part of componentGraphs(graph, topology)) {
+      if (part.nodes.length < 5) continue; // An anchor with two nontrivial branches needs at least five cards.
+      const owned = inferOwnedBranches(part);
+      if (!owned) continue;
+      const indices = part.nodes.map(node => index.get(node.id)!);
+      // In a linear arm the breadth-first row packer follows the links. Splitting that arm at modularity
+      // boundaries would introduce long jumps between rows. At forks, keep the finer local communities.
+      const linear = owned.branches.map(({cards}) => cards.every(card => topology.degree(indices[card]) <= 2));
+      if (!owned.bridges.length && !linear.some(Boolean)) continue;
+      // Leave shared cards in their original communities. Each branch gets private labels, retaining
+      // finer community boundaries wherever the row packer would otherwise fan out at a fork.
+      partition[indices[owned.anchor]] = nextGroup++;
+      owned.branches.forEach(({cards}, branch) => {
+        const groups = new Map<number, number>();
+        for (const local of cards) {
+          const card = indices[local], community = linear[branch] ? 0 : partition[card];
+          if (!groups.has(community)) groups.set(community, nextGroup++);
+          partition[card] = groups.get(community)!;
+        }
+      });
+    }
+  }
   return {topology, partition};
 }
 
-export function componentGraphs(graph: Graph): Graph[] {
-  const topology = layoutTopology(graph), visited = new Uint8Array(graph.nodes.length);
+export function componentGraphs(graph: Graph, topology = layoutTopology(graph)): Graph[] {
+  const visited = new Uint8Array(graph.nodes.length);
   const owner = new Int32Array(graph.nodes.length), parts: Graph[] = [];
   for (let seed = 0; seed < graph.nodes.length; seed++) {
     if (visited[seed]) continue;

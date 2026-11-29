@@ -60,7 +60,7 @@ test('the multilevel partition keeps large owned branches and shared connectors 
   for (let i = 0; i < 800; i++) links.push(['a', 'a' + i], ['b', 'b' + i]);
   links.push(['a0', 'shared'], ['b0', 'shared']);
   const graph = graphOf(links);
-  const {partition} = layoutCommunities(graph);
+  const {partition} = layoutCommunities(graph, true);
   const index = id => graph.nodes.findIndex(node => node.id === id);
   const cluster = id => partition[index(id)];
   assert.equal(cluster('a799'), cluster('a'));

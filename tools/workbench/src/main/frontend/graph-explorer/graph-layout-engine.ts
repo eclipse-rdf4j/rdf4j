@@ -180,6 +180,8 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     checked(result);
     return Object.assign(result, routeEdges(graph, result.positions, options.includeRoutes));
   }
+  const organize = options.mode === 'network' && !options.incremental && !options.localNodeIds?.size &&
+    !options.movableNodeIds?.size && !options.groups?.length && !graph.nodes.some(node => node.pinned);
   if (organic) {
     const result = computeOrganicLayout(graph, options);
     if (!options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
@@ -196,7 +198,7 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     // Keep edits to an existing large map local; full organization is coarsened.
     return checked(constrained ? computeSparseLayout(graph, {...options, incremental: true,
       movableNodeIds: options.incremental ? options.movableNodeIds : new Set(graph.nodes.filter(n => !layoutNodeFixed(n, options)).map(n => n.id)),
-    }) : computeMultilevelLayout(graph, options));
+    }) : computeMultilevelLayout(graph, options, organize));
   }
   let result: LayoutResult;
   if (options.mode === 'hierarchy' && !constrained) {
