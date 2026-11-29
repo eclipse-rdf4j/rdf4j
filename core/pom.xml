@@ -38,6 +38,9 @@
 		<profile>
 			<!-- build jmh benchmark jar files in package phase -->
 			<id>benchmarks</id>
+			<properties>
+				<maven.test.skip>false</maven.test.skip>
+			</properties>
 			<build>
 				<plugins>
 					<plugin>

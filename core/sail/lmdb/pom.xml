@@ -12,7 +12,6 @@
 	<properties>
 		<forkCount>2</forkCount>
 		<rdf4j.lmdb.test.maxHeap>4G</rdf4j.lmdb.test.maxHeap>
-		<maven.test.skip>false</maven.test.skip>
 	</properties>
 	<dependencies>
 		<dependency>

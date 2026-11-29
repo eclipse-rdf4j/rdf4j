@@ -33,7 +33,7 @@ jobs:
       - name: Check SPARQL AST patches
         run: python3 scripts/manage-sparql-ast.py --check --online
       - name: Quick compile
-        run: mvn -B --quiet -T 2C test-compile --fail-at-end -DskipTests -Pquick
+        run: mvn -B --quiet -T 2C test-compile --fail-at-end -Dmaven.test.skip=false -DskipTests -Pquick
       - name: Download all other dependencies
         run: mvn -B --quiet -T 2C dependency:go-offline --fail-at-end
 
