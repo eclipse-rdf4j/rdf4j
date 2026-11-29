@@ -348,6 +348,7 @@ step_confirm_start() {
 
 step_verify_prereqs() {
   require_command git "git command not found"
+  require_command python3 "python3 is required to build the Workbench third-party notices."
   require_command mvn "mvn command not found. See https://maven.apache.org/"
   require_command gh "gh command not found. See https://github.com/cli/cli"
   require_command xmllint "xmllint command not found. See http://xmlsoft.org/xmllint.html"
@@ -420,11 +421,18 @@ step_build_main_snapshot() {
   run_cmd "mvn install -DskipTests -DskipITs" mvn install -DskipTests -DskipITs
 }
 
+refresh_workbench_notices() {
+  run_cmd "Collect supplemental Workbench license evidence" python3 scripts/build-third-party-licenses.py
+  run_cmd "Generate Workbench notices for the current Maven version" \
+    mvn -pl tools/workbench -am -Pquick,generate-third-party-notices package
+}
+
 step_set_release_version_on_worktree() {
   require_release_context
   ensure_on_branch main
   run_cmd "Set maven version to ${MVN_VERSION_RELEASE}" mvn versions:set -DnewVersion="${MVN_VERSION_RELEASE}"
   run_cmd "Commit maven version metadata" mvn versions:commit
+  refresh_workbench_notices
 }
 
 step_create_or_checkout_release_branch() {
@@ -475,6 +483,7 @@ step_set_next_snapshot_on_release_branch() {
   echo "Setting the next snapshot version to: ${MVN_NEXT_SNAPSHOT_VERSION}"
   run_cmd "Set maven version to ${MVN_NEXT_SNAPSHOT_VERSION}" mvn versions:set -DnewVersion="${MVN_NEXT_SNAPSHOT_VERSION}"
   run_cmd "Commit maven version metadata" mvn versions:commit
+  refresh_workbench_notices
 }
 
 step_commit_next_snapshot() {
@@ -513,6 +522,7 @@ step_set_develop_version_on_merge_branch() {
   ensure_on_branch "${MERGE_BRANCH}"
   run_cmd "Set maven version to ${MVN_VERSION_DEVELOP}" mvn versions:set -DnewVersion="${MVN_VERSION_DEVELOP}"
   run_cmd "Commit maven version metadata" mvn versions:commit
+  refresh_workbench_notices
 }
 
 step_commit_develop_sync_branch() {

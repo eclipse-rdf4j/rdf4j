@@ -14,6 +14,9 @@ on:
       - 'tools/workbench/**'
       - 'scripts/build-third-party-licenses.py'
       - 'scripts/generate-third-party-notices.py'
+      - 'scripts/release.sh'
+      - 'scripts/milestone-release.sh'
+      - 'scripts/test_third_party_notices.py'
       - 'scripts/third-party-license-sources.json'
       - 'scripts/third-party-notices.manual.json'
   workflow_dispatch:
@@ -41,6 +44,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/build-third-party-licenses.py
+      - name: Test notice generation and release wiring
+        run: python3 -m unittest scripts/test_third_party_notices.py
       - name: Regenerate into a temporary directory
         run: |
           mvn -B -ntp -Dmaven.repo.local=.m2_repo -pl tools/workbench -am \

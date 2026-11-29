@@ -11,8 +11,13 @@ The Workbench WAR ships the checked-in reports in
 `tools/workbench/src/main/webapp/legal/`. Ordinary Maven builds package that
 snapshot without collecting license evidence or regenerating the reports.
 
-Refresh the snapshot explicitly when shipped dependencies, license evidence, or
-the release version change. From the repository root, run:
+The regular and milestone release scripts rebuild the evidence and refresh these
+reports after Maven has set the release version and before committing or tagging
+it. The regular release script also refreshes them when moving back to a snapshot
+or syncing the develop version. Ordinary snapshot builds still skip regeneration.
+
+When shipped dependencies or license evidence change outside a release, refresh
+the reports explicitly. From the repository root, run:
 
 ```sh
 python3 scripts/build-third-party-licenses.py
