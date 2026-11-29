@@ -14,6 +14,30 @@ SCRIPT = Path(__file__).with_name('generate-third-party-notices.py')
 MIT = 'MIT License\nCopyright 2026 Shared Authors\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction.\nTHE SOFTWARE IS PROVIDED "AS IS".\n'
 
 
+class ReleaseNoticeWiringTest(unittest.TestCase):
+    def test_release_refreshes_notices_after_setting_version_and_before_tagging(self):
+        for script in ('release.sh', 'milestone-release.sh'):
+            with self.subTest(script=script):
+                text = SCRIPT.with_name(script).read_text()
+                release_step = text.split('step_set_release_version_on_worktree() {', 1)[1].split('\n}', 1)[0]
+                self.assertLess(release_step.index('mvn versions:commit'),
+                                release_step.index('refresh_workbench_notices'))
+                steps = text.split('STEPS=(', 1)[1].split('\n)', 1)[0].split()
+                self.assertLess(steps.index('set_release_version_on_worktree'), steps.index('commit_release_version'))
+                self.assertLess(steps.index('commit_release_version'), steps.index('tag_release_commit'))
+                refresh = text.split('refresh_workbench_notices() {', 1)[1].split('\n}', 1)[0]
+                self.assertLess(refresh.index('scripts/build-third-party-licenses.py'),
+                                refresh.index('-Pquick,generate-third-party-notices package'))
+                self.assertNotIn('-Dnotices.outputDirectory', refresh)
+
+    def test_regular_release_refreshes_notices_for_follow_on_versions(self):
+        text = SCRIPT.with_name('release.sh').read_text()
+        for name in ('set_next_snapshot_on_release_branch', 'set_develop_version_on_merge_branch'):
+            with self.subTest(step=name):
+                step = text.split(f'step_{name}() {{', 1)[1].split('\n}', 1)[0]
+                self.assertLess(step.index('mvn versions:commit'), step.index('refresh_workbench_notices'))
+
+
 class NoticeTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
