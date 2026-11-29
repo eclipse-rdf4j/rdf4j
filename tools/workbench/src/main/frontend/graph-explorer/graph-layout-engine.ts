@@ -30,6 +30,10 @@ import {routeEdges as routeArrows} from './graph-edge-router.ts';
 
 export type LayoutOptions = {
   incremental?: boolean;
+  /** Class hubs in the complete visible graph when an expansion only transfers a subgraph. */
+  collapsedClassIds?: ReadonlySet<string>;
+  /** Existing cards whose visible outlines changed during an expansion. */
+  resizedNodeIds?: ReadonlySet<string>;
   localNodeIds?: Set<string> | null;
   movableNodeIds?: Set<string>;
   /** Start from the cards' current positions instead of afresh: the group centres of a grouped drawing being extended. */
@@ -53,7 +57,7 @@ export type LayoutOptions = {
 };
 /** Graphs up to this many cards are laid out by the organic engine (`graph-layout-organic.ts`). */
 export const ORGANIC_LIMIT = 1500;
-export type LayoutResult = {positions: Map<string, PointerPosition>; bends: Map<string, number>; routes?: Map<string, EdgeRoute>; grouped?: boolean; fanned?: boolean; fixedOverlaps?: number; protectedNodeIds?: Set<string>};
+export type LayoutResult = {routePatch?: Set<string>; positions: Map<string, PointerPosition>; bends: Map<string, number>; routes?: Map<string, EdgeRoute>; grouped?: boolean; fanned?: boolean; fixedOverlaps?: number; protectedNodeIds?: Set<string>};
 
 /**
  * Lanes and routes for the drawn edges (`graph-edge-router.ts`): statement-link springs shape the layout but are never

@@ -50,7 +50,10 @@ import { useFacetFilters } from "./use-facet-filters.ts";
 import { DataViews, type DataViewMode } from "./data-views.tsx";
 import { colorToRgba, readCanvasPalette } from "./graph-canvas-controller.ts";
 import { createGraphVertexCache, graphClipTransform } from "./graph-webgl.ts";
-import { retainGraphLayoutWorker, startGraphLayout } from "./graph-layout-client.ts";
+import {ExpansionScene, applyRoutePatch} from "./graph-expansion-scene.ts";
+import {animateExpansion, expansionIntent, expansionOrigins, groupOutline, resizedCards, svgExpansionFrames, type CanvasExpansionFrame, type ExpansionIntent} from "./graph-expansion-motion.ts";
+import { retainGraphLayoutWorker, startExpansionLayout, startGraphLayout } from "./graph-layout-client.ts";
+import type {GraphLayoutResult} from "./graph-layout-protocol.ts";
 import { expansionMovableIds } from "./graph-layout-expansion.ts";
 import { describeRelayoutChanges, laidOutGraph, readLayoutTiming, relayoutEstimate, relayoutSuggestion, writeLayoutTiming, type LaidOutGraph, type LayoutMode, type LayoutTiming } from "./relayout-suggestion.ts";
 import { LINK_COUNT_CAP, RdfExplorer, clearMetadataCache } from "./rdf-explorer.ts";
@@ -256,7 +259,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const showValuesRef = useRef(showValues);
   const layoutJobRef = useRef<ReturnType<typeof startGraphLayout> | null>(null);
   const requestedLayoutRef = useRef<{mode: LayoutMode; repairOnly?: boolean; badgeWidths?: Map<string, number>} | null>(null);
-  const layoutSizeSnapshotRef = useRef<{revision: number; nodes: GraphNode[]} | null>(null);
+  const layoutSizeSnapshotRef = useRef<{revision: number; nodes: GraphNode[]; badges?: ReadonlyMap<string, number>} | null>(null);
   const namedGroupsRef = useRef(namedGroups);
   const provenanceBatchesRef = useRef(provenanceBatches);
   const manualSelectedNodeIdsRef = useRef(manualSelectedNodeIds);
@@ -273,7 +276,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const restoreNamedSnapshotRef = useRef<(snapshot: WorkspaceSnapshotMetadata | null) => void>(() => {});
   const focusedNodeRef = useRef(focusedNodeId);
   const transformRef = useRef(transform);
-  const graphRequestAbortRef = useRef<AbortController | null>(null);
+  const graphRequestAbortRef = useRef<{controller: AbortController; expansion?: boolean} | null>(null);
+  const routeMountedRef = useRef(false);
   const queryRunRef = useRef(0);
   const entitySearchRef = useRef(0);
   const predicateRequestRef = useRef(0);
@@ -295,6 +299,17 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   /** What Escape may close below the menus, as of the last render (see `escapeStep`). */
   const escapeTargetsRef = useRef({ card: false, selection: false });
   const layoutIntentRef = useRef<LayoutIntent | null>(null);
+  const expansionSceneRef = useRef<ExpansionScene | null>(null);
+  const earlyExpansionRef = useRef<{
+    intent: ExpansionIntent;
+    job: ReturnType<typeof startExpansionLayout>;
+    outcome: Promise<{result: GraphLayoutResult} | {error: unknown}>;
+    listen: (show: (targets: ReadonlyMap<string, PointerPosition>) => void) => void;
+  } | null>(null);
+  const expansionMotionRef = useRef<(() => void) | null>(null);
+  const canvasExpansionFrameRef = useRef<CanvasExpansionFrame | null>(null);
+  const lastExpansionRef = useRef<ExpansionIntent | null>(null);
+  const expansionRepairIdsRef = useRef(new Set<string>());
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<SVGSVGElement | null>(null);
   const graphLayerRef = useRef<SVGGElement | null>(null);
@@ -419,7 +434,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   facetValuesRef.current = selectedFacetValues;
   facetModesRef.current = facetModes;
   focusedNodeRef.current = focusedNodeId;
-  if (interactiveTransformTimerRef.current === null) {
+  if (interactiveTransformTimerRef.current === null && !expansionMotionRef.current) {
     transformRef.current = transform;
   }
   menuStateRef.current = menu;
@@ -459,6 +474,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       ) {
         return;
       }
+      expansionMotionRef.current?.();
+      expansionMotionRef.current = null;
       animation.runId += 1;
       if (animation.frame !== null) {
         window.cancelAnimationFrame(animation.frame);
@@ -697,8 +714,17 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
 
   const invalidateAsyncRequests = useCallback(() => {
     requestedLayoutRef.current = null;
-    graphRequestAbortRef.current?.abort();
+    graphRequestAbortRef.current?.controller.abort();
     graphRequestAbortRef.current = null;
+    earlyExpansionRef.current?.job.cancel();
+    earlyExpansionRef.current = null;
+    if (layoutIntentRef.current?.mode === "expansion") {
+      expansionMotionRef.current?.();
+      layoutJobRef.current?.cancel();
+      layoutIntentRef.current = null;
+      setIsLayoutComputing(false);
+      setIsLayoutAnimating(false);
+    }
     queryRunRef.current += 1;
     entitySearchRef.current += 1;
     predicateRequestRef.current += 1;
@@ -706,6 +732,22 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     setExpandingNodeIds((current) => (current.size ? new Set() : current));
     setIsDiscoveringEdges(false);
     setIsLargeGraphDragging(false);
+  }, []);
+
+  useEffect(() => {
+    routeMountedRef.current = true;
+    return () => {
+      routeMountedRef.current = false;
+      // StrictMode can reattach this same instance immediately. A real route exit has no consumer for the
+      // pending query or for an early placement submitted before the new canvas finished mounting.
+      queueMicrotask(() => {
+        if (routeMountedRef.current) return;
+        queryRunRef.current++;
+        graphRequestAbortRef.current?.controller.abort();
+        earlyExpansionRef.current?.job.cancel();
+        earlyExpansionRef.current = null;
+      });
+    };
   }, []);
 
   /** Refresh arrow geometry without moving cards, including when a large graph becomes small again. */
@@ -1193,6 +1235,38 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   };
   const visibleMoreText = (id: string) =>
     showEveryMoreBadge || id === activeNodeId || selectedNodeIds.has(id) ? moreLinksOf(id)?.text ?? null : null;
+  const expansionBadgeWidths = (nodes: readonly GraphNode[]) => {
+    const widths = new Map<string, number>();
+    if (nodes.length < LARGE_GRAPH_NODES && linkTotals.size) for (const {id} of nodes) {
+      const text = visibleMoreText(id);
+      if (text) widths.set(id, moreBadgeWidth(text));
+    }
+    return widths;
+  };
+  // Posting large placements here overlaps worker computation with React committing topology and cleaning up the
+  // old metadata subscriptions. The renderer subscribes once it has the new vertex buffers.
+  const revealExpansion = useCallback((merged: Graph, intent: ExpansionIntent, values: boolean) => {
+    const next = intent.newNodeIds.size ? applyGraphPositions(merged, expansionOrigins(merged, intent)) : merged;
+    const visible = canvasGraph(next, values);
+    if (visible.nodes.length >= LARGE_GRAPH_NODES && intent.newNodeIds.size) {
+      const scene = expansionSceneRef.current ??= new ExpansionScene();
+      const request = scene.prepare(visible, {...intent, groups: namedGroupsRef.current});
+      let latest: ReadonlyMap<string, PointerPosition> | undefined;
+      let paint: ((targets: ReadonlyMap<string, PointerPosition>) => void) | undefined;
+      layoutJobRef.current?.cancel();
+      const canvas = canvasWrapRef.current;
+      const job = startExpansionLayout(scene, request, {
+        aspectRatio: canvas ? canvas.clientWidth / Math.max(1, canvas.clientHeight) : 1.6, includeRoutes: false,
+      }, positions => {latest = positions; paint?.(positions);});
+      earlyExpansionRef.current = {intent, job,
+        outcome: job.promise.then(result => ({result}), error => ({error})),
+        listen(show) {paint = show; if (latest) show(latest);},
+      };
+      layoutJobRef.current = job;
+    }
+    layoutIntentRef.current = intent;
+    return next;
+  }, []);
   const inspectorNode =
     (focusedNodeId ? nodeById.get(focusedNodeId) : undefined) ??
     (selectedNodeIdList.length === 1
@@ -1226,54 +1300,14 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     [filterNodes, selectedNodeIds],
   );
   const useWebglRenderer =
-    !largeGraph && webglAvailable &&
+    !largeGraph && webglAvailable && layoutIntentRef.current?.mode !== "expansion" &&
     viewMode === "graph" &&
     drawnGraph.nodes.length >= WEBGL_NODE_THRESHOLD;
   const namedGroupBounds = useMemo(
     () =>
       namedGroups.flatMap((group) => {
-        const nodes = group.nodeIds
-          .map((nodeId) => drawnNodeById.get(nodeId))
-          .filter(
-            (node): node is GraphNode =>
-              Boolean(
-                node && node.x !== undefined && node.y !== undefined,
-              ),
-          );
-        if (!nodes.length) return [];
-        const minX = Math.min(
-          ...nodes.map(
-            (node) =>
-              (node.x ?? 0) - graphNodeSize(node).width / 2,
-          ),
-        );
-        const maxX = Math.max(
-          ...nodes.map(
-            (node) =>
-              (node.x ?? 0) + graphNodeSize(node).width / 2,
-          ),
-        );
-        const minY = Math.min(
-          ...nodes.map(
-            (node) =>
-              (node.y ?? 0) - graphNodeSize(node).height / 2,
-          ),
-        );
-        const maxY = Math.max(
-          ...nodes.map(
-            (node) =>
-              (node.y ?? 0) + graphNodeSize(node).height / 2,
-          ),
-        );
-        return [
-          {
-            ...group,
-            x: minX - 22,
-            y: minY - 30,
-            width: maxX - minX + 44,
-            height: maxY - minY + 52,
-          },
-        ];
+        const outline = groupOutline(group.nodeIds.flatMap(id => drawnNodeById.get(id) ?? []));
+        return outline ? [{...group, ...outline}] : [];
       }),
     [namedGroups, drawnNodeById],
   );
@@ -1363,7 +1397,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       graph.edges.find((edge) => edge.id === link.statementEdgeId)?.label ?? predicateLabel(link.statementPredicate)
     } ${metadataNodeById.get(link.object)?.label ?? compactTerm(link.object)}`;
   const edgeLabelPlacements = useMemo(() => {
-    if (largeGraph || isLayoutAnimating || draggingNodeId) return new Map<string, EdgeLabelPlacement>();
+    if (largeGraph || (isLayoutAnimating && layoutIntentRef.current?.mode !== "expansion") || draggingNodeId) return new Map<string, EdgeLabelPlacement>();
     return placeEdgeLabels({ nodes: shownGraph.nodes, edges: shownGraph.edges, revision: 0 }, edgeCurves, activeNodeId, showAllEdgeLabels);
   }, [
     activeNodeId,
@@ -1471,6 +1505,129 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       pendingIntent?.revision === graphSnapshot.revision
         ? pendingIntent
         : null;
+    if (intent?.mode === "expansion") {
+      if (!intent.resizedNodeIds) {
+        lastExpansionRef.current = intent;
+        expansionRepairIdsRef.current = new Set([...intent.anchorIds, ...intent.newNodeIds]);
+      }
+      const scene = expansionSceneRef.current ??= new ExpansionScene();
+      const badgeWidths = expansionBadgeWidths(graphSnapshot.nodes);
+      layoutSizeSnapshotRef.current.badges = badgeWidths;
+      const early = earlyExpansionRef.current?.intent === intent ? earlyExpansionRef.current : null;
+      earlyExpansionRef.current = null;
+      if (!early) layoutJobRef.current?.cancel();
+      setIsLayoutComputing(true);
+      const started = performance.now();
+      const current = () => !cancelled && graphRef.current.revision === intent.revision && layoutIntentRef.current === intent;
+      let routed: GraphLayoutResult | undefined;
+      let stopMotion: (() => void) | undefined;
+      let placementStarted = false, motionEnded = false, routesEnded = false;
+      const finish = () => {
+        if (!motionEnded || !routesEnded || !current()) return;
+        if (routed?.routePatch) {
+          const {bends, routes, routePatch} = routed;
+          setEdgeBends(old => applyRoutePatch(old, bends, routePatch));
+          setEdgeRoutes(old => applyRoutePatch(old, routes, routePatch));
+        }
+        layoutIntentRef.current = null;
+        localLayoutNodeIdsRef.current = null;
+        setIsLayoutComputing(false);
+      };
+      const showPlacement = (targets: ReadonlyMap<string, PointerPosition>) => {
+        if (!current() || placementStarted) return;
+        placementStarted = true;
+        const origins = new Map<string, PointerPosition>();
+        for (const id of targets.keys()) {
+          const n = nodeById.get(id);
+          if (n?.x !== undefined && n.y !== undefined) origins.set(id, {x: n.x, y: n.y});
+        }
+        const moved = new Set(targets.keys());
+        for (const id of moved) expansionRepairIdsRef.current.add(id);
+        const svg = graphLayerRef.current && graphSnapshot.nodes.length < LARGE_GRAPH_NODES && moved.size
+          ? svgExpansionFrames(graphLayerRef.current, graphSnapshot, moved, new Set(), edgeBends, edgeCurvesRef.current, namedGroupsRef.current) : null;
+        const view = {...transformRef.current};
+        const anchor = nodeById.get(intent.anchorId);
+        const anchorAt = anchor?.x === undefined || anchor.y === undefined ? null : {x: anchor.x, y: anchor.y};
+        const boxes = [...intent.newNodeIds].flatMap(id => {
+          const n = nodeById.get(id), at = targets.get(id);
+          return n && at ? [{...graphNodeSize(n), ...at}] : [];
+        });
+        const reveal = anchorAt && boxes.length ? revealBoxesIncrementally(view, anchorAt,
+          targets.get(intent.anchorId) ?? anchorAt, boxes, detailsCardInset()) : view;
+        const moveView = view.x !== reveal.x || view.y !== reveal.y || view.k !== reveal.k;
+        setIsLayoutAnimating(true);
+        stopMotion = animateExpansion(origins, targets, (positions, t) => {
+          if (!current()) return;
+          const camera = moveView && viewportTouchedAtRef.current <= started ? {
+            x: view.x + (reveal.x - view.x) * t, y: view.y + (reveal.y - view.y) * t,
+            k: view.k + (reveal.k - view.k) * t,
+          } : undefined;
+          if (camera) {
+            transformRef.current = camera;
+            graphLayerRef.current?.setAttribute("transform", `translate(${camera.x} ${camera.y}) scale(${camera.k})`);
+          }
+          canvasExpansionFrameRef.current?.(intent.revision, positions, camera);
+          svg?.draw(positions);
+        }, (positions, complete) => {
+          motionEnded = true;
+          svg?.restore();
+          if (!current()) return;
+          if (positions.size) {
+            // Keep labels hydrated during motion when committing coordinates. The index retains the measured card
+            // dimensions at the new coordinates so a subsequent resize can find the formerly occupied corridors.
+            scene.sync(applyGraphPositions(graphSnapshot, positions), badgeWidths);
+            const project = (g: Graph) => g.revision === intent.revision ? applyGraphPositions(g, positions) : g;
+            graphRef.current = project(graphRef.current);
+            setGraph(project);
+          }
+          if (moveView && viewportTouchedAtRef.current <= started) setTransform({...transformRef.current});
+          expansionMotionRef.current = null;
+          setIsLayoutAnimating(false);
+          if (complete) finish();
+          else {layoutIntentRef.current = null; setIsLayoutComputing(false);}
+        });
+        if (!motionEnded) expansionMotionRef.current = stopMotion;
+      };
+      const job = early?.job ?? startExpansionLayout(scene, scene.prepare(graphSnapshot, {
+        ...intent, badgeWidths, groups: namedGroupsRef.current, bends: edgeBends, routes: edgeRoutes,
+      }), {
+        aspectRatio: canvasWrapRef.current ? canvasWrapRef.current.clientWidth / Math.max(1, canvasWrapRef.current.clientHeight) : 1.6,
+        includeRoutes: graphSnapshot.nodes.length < LARGE_GRAPH_NODES,
+      }, showPlacement);
+      early?.listen(showPlacement);
+      layoutJobRef.current = job;
+      const outcome = early?.outcome ?? job.promise.then(result => ({result}), error => ({error}));
+      void outcome.then(value => {
+        if (!current()) return;
+        if ('result' in value) {
+          routed = value.result;
+          routesEnded = true;
+          finish();
+          return;
+        }
+        const error = value.error;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        routesEnded = true;
+        if (placementStarted) finish();
+        else {
+          layoutIntentRef.current = null;
+          setIsLayoutComputing(false);
+          setIsLayoutAnimating(false);
+        }
+        setStatus(placementStarted ? "Expanded the nodes. Some arrows could not be routed." :
+          "Could not place the expanded nodes. Drag them to adjust their positions.");
+      });
+      return () => {
+        stopMotion?.();
+        cancelled = true;
+        job.cancel();
+        if (layoutJobRef.current === job) layoutJobRef.current = null;
+        if (expansionMotionRef.current === stopMotion) expansionMotionRef.current = null;
+        setIsLayoutComputing(false);
+        setIsLayoutAnimating(false);
+      };
+    }
+    lastExpansionRef.current = null;
     const isIncremental = intent?.mode === "incremental";
     const localLayoutNodeIds = localLayoutNodeIdsRef.current;
     const isLocalLayout = Boolean(localLayoutNodeIds?.size);
@@ -1504,6 +1661,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           .map((end) => ({ id: `${STATEMENT_LINK_EDGE_PREFIX}${link.id}:${end}`, source: link.source, predicate: link.predicate, label: link.label, target: end })),
       ),
     ];
+    layoutJobRef.current?.cancel();
     const job = startGraphLayout(layoutEdges.length === graphSnapshot.edges.length ? graphSnapshot : { ...graphSnapshot, edges: layoutEdges }, {
       ...requestedLayout,
       groups: namedGroupsRef.current.map(group => ({id: group.id, nodeIds: group.nodeIds})),
@@ -1514,7 +1672,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       newNodeIds: newEntityIds,
       includeRoutes: graphSnapshot.nodes.length < LARGE_GRAPH_NODES,
     });
-    layoutJobRef.current?.cancel();
     layoutJobRef.current = job;
     const layoutStartedAt = performance.now();
     setIsLayoutComputing(true);
@@ -1656,6 +1813,13 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     showValues,
   ]);
 
+  // Warm the local index from a settled drawing. The resize path retains its pre-hydration geometry in the index.
+  useEffect(() => {
+    if (isLayoutComputing || isLayoutAnimating || layoutIntentRef.current || lastExpansionRef.current?.revision === graph.revision) return;
+    const settled = canvasGraph(graphRef.current, showValuesRef.current);
+    if (settled.nodes.length) (expansionSceneRef.current ??= new ExpansionScene()).sync(settled, expansionBadgeWidths(settled.nodes));
+  }, [graph.revision, isLayoutComputing, isLayoutAnimating, showValues]);
+
   // Labels of the loaded resources. Declared after the layout effect, so a new graph's layout job is already with its
   // worker while the labels are worked out (on a 50,000-node graph that is half a second the layout no longer waits).
   useEffect(() => {
@@ -1715,13 +1879,22 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       if (current.revision !== measured.revision) return;
       // The canvas renderer draws nodes as dots, whatever their labels: a repair would only move them about.
       if (current.nodes.length >= LARGE_GRAPH_NODES) return;
-      if (!layoutDimensionsChanged(measured.nodes, current.nodes)) return;
-      requestedLayoutRef.current = {mode: 'network', repairOnly: true};
+      const expansion = lastExpansionRef.current;
+      if (expansion?.revision === current.revision) {
+        const resizedNodeIds = resizedCards(measured.nodes, current.nodes, measured.badges ?? new Map(),
+          expansionBadgeWidths(current.nodes), expansionRepairIdsRef.current);
+        if (!resizedNodeIds.size) return;
+        layoutIntentRef.current = {...expansion, newNodeIds: new Set(),
+          changedEdgeIds: new Set(), resizedNodeIds, startTransform: {...transformRef.current}};
+      } else {
+        if (!layoutDimensionsChanged(measured.nodes, current.nodes)) return;
+        requestedLayoutRef.current = {mode: 'network', repairOnly: true};
+      }
       localLayoutNodeIdsRef.current = null;
       setLayoutNonce(value => value + 1);
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [metadataNodes, graph.revision, isLayoutComputing, isLayoutAnimating, draggingNodeId, isLargeGraphDragging]);
+  }, [metadataNodes, graph.revision, linkTotals, isLayoutComputing, isLayoutAnimating, draggingNodeId, isLargeGraphDragging]);
 
   // When the canvas changes size (a narrower window turns the card into a sheet over the canvas, full screen, a side
   // panel), the node shown in the card moves out from under it again, as it does when the card opens.
@@ -2138,7 +2311,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       }
       invalidateAsyncRequests();
       const controller = new AbortController();
-      graphRequestAbortRef.current = controller;
+      graphRequestAbortRef.current = {controller};
       const runId = queryRunRef.current;
       entitySearchRef.current += 1;
       setIsQuerying(true);
@@ -2429,9 +2602,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       if (!menu) return;
       const currentMenu = menu;
       invalidateAsyncRequests();
+      const controller = new AbortController();
+      graphRequestAbortRef.current = {controller, expansion: true};
       const expansionRequestId = queryRunRef.current;
       const superseded = () =>
-        queryRunRef.current !== expansionRequestId || menuStateRef.current?.openedAt !== currentMenu.openedAt;
+        !routeMountedRef.current || queryRunRef.current !== expansionRequestId || menuStateRef.current?.openedAt !== currentMenu.openedAt;
       const targetCount = currentMenu.nodeIds.length;
       const across = targetCount > 1 ? ` across ${targetCount} selected nodes` : "";
       try {
@@ -2452,7 +2627,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           setMenu({ ...currentMenu, phase: "loading", message: `Counting ${option.label} links…`, relation: undefined });
           setStatus(`Counting ${option.label} links${across}…`);
           const cap = relationCountCap(loadedCounts, LINK_COUNT_CAP);
-          const counts = await explorer.relationCounts(currentMenu.nodeIds, option.predicate, option.direction, cap);
+          const counts = await explorer.relationCounts(currentMenu.nodeIds, option.predicate, option.direction, cap, controller.signal);
           if (superseded()) return;
           const plan = relationPlan(counts, loadedCounts, cap);
           if (!plan.total) {
@@ -2487,7 +2662,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         const { bindings, saturated } = await explorer.neighbors(nodeIds, option.predicate, option.direction, nodeLimits, loaded, {
           expected,
           maxRows: limits?.maxResultRows,
-        });
+        }, controller.signal);
         triples.push(...bindingsToTriples(bindings));
         const relationLinks = statementLinksOf(bindings);
         if (superseded()) {
@@ -2530,14 +2705,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
               } catch {}
               setShowValues(true);
             }
-            layoutIntentRef.current = {
-              mode: "incremental",
-              revision: merged.revision,
-              anchorId: currentMenu.node.id,
-              previousNodeIds,
-              startTransform: { ...transformRef.current },
-            };
-            setGraph(merged);
+            const intent = expansionIntent(currentGraph, merged, showValuesRef.current, valuesShown || showValuesRef.current,
+              nodeIds, currentMenu.node.id, transformRef.current);
+            setGraph(revealExpansion(merged, intent, valuesShown || showValuesRef.current));
           }
         }
         setStatus(
@@ -2559,7 +2729,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         }
       } catch (error) {
         if (
-          queryRunRef.current !== expansionRequestId ||
+          !routeMountedRef.current || queryRunRef.current !== expansionRequestId ||
           menuStateRef.current?.openedAt !== currentMenu.openedAt
         ) {
           return;
@@ -2573,9 +2743,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
               }
             : current,
         );
+      } finally {
+        if (graphRequestAbortRef.current?.controller === controller) graphRequestAbortRef.current = null;
       }
     },
-    [dismissContextMenu, endpoint, explorer, graphScope, limits, rdf4jRepository, invalidateAsyncRequests, menu, pushHistory],
+    [dismissContextMenu, endpoint, explorer, graphScope, limits, rdf4jRepository, invalidateAsyncRequests, menu, pushHistory, revealExpansion],
   );
 
   const expandNodes = useCallback(
@@ -2586,6 +2758,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       );
       if (!expandable.length) return true;
       invalidateAsyncRequests();
+      const controller = new AbortController();
+      graphRequestAbortRef.current = {controller, expansion: true};
       const expansionRequestId = queryRunRef.current;
       dismissContextMenu();
       const anchor = graphRef.current.nodes.find((node) => node.id === anchorId);
@@ -2600,19 +2774,19 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         // there are no more links, so page past them until something new or nothing at all comes back.
         const skipsAllLoaded = expansionSkipsAllLoaded(expandable, loaded);
         let offset = 0;
-        let bindings = await explorer.expand(expandable, perNodeLimit, undefined, loaded);
+        let bindings = await explorer.expand(expandable, perNodeLimit, controller.signal, loaded);
         let lookedFurther = false;
         while (!skipsAllLoaded && bindings.length && !bringsNewLinks(graphRef.current, bindings)) {
           if (offset / perNodeLimit + 1 >= EXPAND_PAGE_LIMIT) {
             lookedFurther = true;
             break;
           }
-          if (queryRunRef.current !== expansionRequestId) return false;
+          if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
           offset += perNodeLimit;
           setStatus(`Expanding ${subject}: looking past ${offset.toLocaleString()} loaded links…`);
-          bindings = await explorer.expand(expandable, perNodeLimit, undefined, loaded, offset);
+          bindings = await explorer.expand(expandable, perNodeLimit, controller.signal, loaded, offset);
         }
-        if (queryRunRef.current !== expansionRequestId) return false;
+        if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
         if (lookedFurther) {
           setStatus(
             `The next ${(offset + perNodeLimit).toLocaleString()} links of ${subject} are all in the graph already, and there are too many loaded links to leave them out. Use Expand by relation to load the rest.`,
@@ -2620,8 +2794,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           return true;
         }
         const triples = bindingsToTriples(bindings);
-        await withLabels(triples.flatMap((triple) => [triple.source, triple.predicate, triple.target]));
-        if (queryRunRef.current !== expansionRequestId) return false;
+        // Commit the topology immediately. The existing metadata effect hydrates these labels in the background.
         const currentGraph = graphRef.current;
         const batch = createBatch(
           `Expanded ${subject}`,
@@ -2629,9 +2802,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           expandQuery(expandable, perNodeLimit, graphScope, Boolean(rdf4jRepository), loaded, offset),
           triples.length,
         );
-        const merged = explorer.apply(
-          mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id), statementLinksOf(bindings), batch.id),
-        );
+        const merged = mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id), statementLinksOf(bindings), batch.id);
         const addedEdges =
           merged.edges.length - currentGraph.edges.length +
           (merged.statementLinks?.length ?? 0) - (currentGraph.statementLinks?.length ?? 0);
@@ -2640,17 +2811,13 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           return true;
         }
         const previousNodeIds = new Set(currentGraph.nodes.map((node) => node.id));
+        const seeded = seedIncrementalNodes(merged, previousNodeIds, expandable);
+        const intent = expansionIntent(currentGraph, seeded, showValuesRef.current, showValuesRef.current,
+          expandable, anchorId, transformRef.current);
+        const revealed = revealExpansion(seeded, intent, showValuesRef.current);
         pushHistory();
         setProvenanceBatches((current) => [...current, batch]);
-        const seeded = seedIncrementalNodes(merged, previousNodeIds, expandable);
-        layoutIntentRef.current = {
-          mode: "incremental",
-          revision: seeded.revision,
-          anchorId: expandable.includes(anchorId) ? anchorId : expandable[0],
-          previousNodeIds,
-          startTransform: { ...transformRef.current },
-        };
-        setGraph(seeded);
+        setGraph(revealed);
         const drawnBefore = canvasGraph(currentGraph, showValuesRef.current).nodes.length;
         const drawnAfter = canvasGraph(seeded, showValuesRef.current).nodes.length;
         setStatus(
@@ -2660,14 +2827,15 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         );
         return true;
       } catch (error) {
-        if (queryRunRef.current !== expansionRequestId) return false;
+        if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
         setStatus(error instanceof Error ? `Expanding failed: ${error.message}` : "Expanding failed.");
         return true;
       } finally {
+        if (graphRequestAbortRef.current?.controller === controller) graphRequestAbortRef.current = null;
         if (queryRunRef.current === expansionRequestId) setExpandingNodeIds(new Set());
       }
     },
-    [dismissContextMenu, endpoint, explorer, graphScope, rdf4jRepository, invalidateAsyncRequests, pushHistory, withLabels],
+    [dismissContextMenu, endpoint, explorer, graphScope, rdf4jRepository, invalidateAsyncRequests, pushHistory, revealExpansion],
   );
 
   /** Adds resources with their neighbourhood (as Expand would) and statements as they are. */
@@ -2904,7 +3072,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const discoverMissingEdges = useCallback(async () => {
     invalidateAsyncRequests();
     const controller = new AbortController();
-    graphRequestAbortRef.current = controller;
+    graphRequestAbortRef.current = {controller};
     const discoveryRequestId = queryRunRef.current;
     const discoveryRevision = graphRef.current.revision;
     const iriIds = graphRef.current.nodes
@@ -3179,12 +3347,16 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
   /** A node is dragged: a running layout (and its animation) stops where its nodes are, and says so. */
   const stopLayoutForDrag = () => {
     const computing = isLayoutComputing;
+    const fetchingExpansion = graphRequestAbortRef.current?.expansion;
+    if (fetchingExpansion) invalidateAsyncRequests();
     cancelProgrammaticNodeAnimation();
     layoutJobRef.current?.cancel();
     layoutJobRef.current = null;
     layoutIntentRef.current = null;
     localLayoutNodeIdsRef.current = null;
-    if (computing) setStatus("Stopped the layout to move the node.");
+    setIsLayoutComputing(false);
+    if (fetchingExpansion) setStatus("Stopped the expansion to move the node.");
+    else if (computing) setStatus("Stopped the layout to move the node.");
   };
 
   // The current implementations behind the stable `nodeHandlers` (see graph-canvas-view.tsx).
@@ -4331,6 +4503,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               />
             ) : null}
             {largeGraph ? <LargeGraphCanvas
+              expansionFrameRef={canvasExpansionFrameRef}
+              expansionRevision={layoutIntentRef.current?.mode === "expansion" ? layoutIntentRef.current.revision : lastExpansionRef.current?.revision}
               graph={drawnGraph} transform={transform} selected={selectedNodeIds} focused={focusedNodeId}
               showLabels={showAllEdgeLabels} groups={namedGroups} arranging={isLayoutComputing} zoomOnScroll={zoomOnScroll}
               onTransform={next => { transformRef.current = next; setTransform(next); }}
@@ -4685,7 +4859,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               </defs>
               <g ref={graphLayerRef} transform={`translate(${transform.x} ${transform.y}) scale(${transform.k})`}>
                 {namedGroupBounds.map((group) => (
-                    <g className="named-group-hull" key={group.id}>
+                    <g className="named-group-hull" key={group.id} data-group-id={group.id}>
                       <rect
                         x={group.x}
                         y={group.y}
@@ -4757,6 +4931,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     key={link.id}
                     className={`statement-link${link.statementEdgeId === focusedEdgeId || link.statementEdgeId === hoveredEdgeId ? " is-selected" : ""}`}
                     data-edge-id={link.statementEdgeId}
+                    data-statement-link-id={link.id}
                   >
                     <title>{`${nodeById.get(link.source)?.label ?? link.source} — ${link.label} → ${statementText(link)}`}</title>
                     <path d={curve.path} />

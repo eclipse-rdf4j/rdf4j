@@ -563,7 +563,7 @@ export class RdfExplorer {
     return changed;
   }
   /** Batches queries for many nodes; each node's rows are those whose `resultKey` names it. */
-  private keyedLoader(builder: (ids: string[]) => string, resultKey: string) {
+  private keyedLoader(builder: (ids: string[]) => string, resultKey: string, windowMs?: number) {
     return new AdaptiveBatchLoader<RdfBinding[]>(
       async (keys, abort) => {
         const reply = await this.query(builder(keys), abort);
@@ -576,7 +576,7 @@ export class RdfExplorer {
         // A reply the servlet cut at its row cap misses the last keys' rows: it is asked for again in halves.
         return { values, rows: bindings.length, saturated: reply["rdf4j:truncated"] === true };
       },
-      { initialSize: 16, maximumSize: 64 },
+      { initialSize: 16, maximumSize: 64, windowMs },
     );
   }
   async operation(
@@ -586,10 +586,11 @@ export class RdfExplorer {
     resultKey: string,
     signal?: AbortSignal,
     ttl = 30000,
+    windowMs?: number,
   ) {
     let loader = this.operations.get(template);
     if (!loader) {
-      loader = this.keyedLoader(builder, resultKey);
+      loader = this.keyedLoader(builder, resultKey, windowMs);
       for (const [key, old] of this.operations)
         if (this.operations.size >= 64 && old.idle) {
           old.dispose();
@@ -686,12 +687,15 @@ export class RdfExplorer {
    * the page after that many answers per node and direction (both not cached).
    */
   async expand(ids: string[], limit: number, signal?: AbortSignal, loaded?: ReadonlyMap<string, LoadedLinks>, offset = 0) {
+    // The user's selection is complete when they click Expand. Keys in this event can still share a batch,
+    // and large batches still split; waiting for additional background consumers would delay visible feedback.
+    const windowMs = 0;
     if (loaded?.size || offset) {
       const keys = [...new Set(ids)].filter(isQueryableResource);
       if (!keys.length) return [];
       // Not cached, since what is loaded changes with every call; batched like the rest, so a large selection stays
       // within the servlet's query length and row cap.
-      const loader = this.keyedLoader((batch) => expandQuery(batch, limit, this.scope, this.fence, loaded, offset), "selected");
+      const loader = this.keyedLoader((batch) => expandQuery(batch, limit, this.scope, this.fence, loaded, offset), "selected", windowMs);
       try {
         return withoutBlankCopies((await loader.loadMany(keys, signal)).flatMap(([, rows]) => rows ?? []), loaded);
       } finally {
@@ -705,6 +709,7 @@ export class RdfExplorer {
       "selected",
       signal,
       5000,
+      windowMs,
     );
   }
   /** How many links each node has in the repository (see linkCountQuery); counts stop at `cap + 1`. */

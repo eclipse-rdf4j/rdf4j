@@ -35,6 +35,8 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
       overlay.current!,
       () => latest.current,
     );
+    const expansionFrame = props.expansionFrameRef;
+    if (expansionFrame) expansionFrame.current = (revision, positions, transform) => view.current?.expansionFrame(revision, positions, transform);
     // The tooltip is moved with the DOM, not React state: a pointer move must not render the graph's component.
     view.current.onHover = (node, at) => {
       const box = tooltip.current;
@@ -57,6 +59,7 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
       box.style.top = `${place.top}px`;
     };
     return () => {
+      if (expansionFrame) expansionFrame.current = null;
       view.current?.dispose();
       view.current = null;
     };
