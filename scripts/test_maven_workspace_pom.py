@@ -216,6 +216,21 @@ class MavenWorkspacePomTest(unittest.TestCase):
             sdk_sources[:2], ["${rdf4j.server.war}", "${rdf4j.workbench.war}"]
         )
 
+    def test_sdk_waits_for_both_wars_without_adding_them_to_runtime_libs(self) -> None:
+        dependencies = {
+            text(dep, "m:artifactId"): dep
+            for dep in self.assembly.findall("m:dependencies/m:dependency", MAVEN_NAMESPACE)
+        }
+        for artifact_id in ("rdf4j-http-server", "rdf4j-http-workbench"):
+            with self.subTest(artifact_id=artifact_id):
+                dep = dependencies[artifact_id]
+                self.assertEqual(text(dep, "m:groupId"), "org.eclipse.rdf4j")
+                self.assertEqual(text(dep, "m:version"), "${project.version}")
+                self.assertEqual(text(dep, "m:type"), "war")
+                self.assertEqual(text(dep, "m:scope"), "provided")
+                self.assertEqual(text(dep, "m:exclusions/m:exclusion/m:groupId"), "*")
+                self.assertEqual(text(dep, "m:exclusions/m:exclusion/m:artifactId"), "*")
+
     def test_workspace_lifecycle_runner_is_available(self) -> None:
         self.assertTrue((REPOSITORY_ROOT / "scripts" / "mvn-agent.py").is_file())
 
