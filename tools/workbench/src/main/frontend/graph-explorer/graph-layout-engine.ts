@@ -25,6 +25,7 @@ import {keepPreviousOrientation, orientToViewport} from './graph-layout-orientat
 import {layoutSubset} from './graph-layout-selection.ts';
 import type { EdgeRoute, Graph, PointerPosition } from './graph-types.ts';
 import {computeOrganicLayout} from './graph-layout-organic.ts';
+import {refineBranchPlacements} from './graph-layout-branch-refinement.ts';
 import {routeEdges as routeArrows} from './graph-edge-router.ts';
 
 export type LayoutOptions = {
@@ -37,6 +38,8 @@ export type LayoutOptions = {
   aspectRatio?: number;
   mode?: 'network' | 'hierarchy' | 'square';
   nodeSizes?: Map<string, {width: number; height: number}>;
+  /** Widths of visible link-count badges when the user organizes the whole network. */
+  badgeWidths?: ReadonlyMap<string, number>;
   groups?: readonly {id: string; nodeIds: readonly string[]}[];
   repairOnly?: boolean;
   /** Include final arrow geometry (default true). Does not change node placement or readability repairs. */
@@ -181,6 +184,7 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     const result = computeOrganicLayout(graph, options);
     if (!options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
     checked(result);
+    refineBranchPlacements(graph, result.positions, options);
     return Object.assign(result, routeEdges(graph, result.positions, options.includeRoutes));
   }
   const constrained = graph.nodes.some(node => layoutNodeFixed(node, options));

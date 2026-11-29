@@ -18,7 +18,7 @@ import {
   type PointerEvent,
 } from "react";
 import { NODE_TEXT_LEFT } from "./graph-config.ts";
-import { edgeLabelSize, graphNodePresentation, nodeCornerRadius } from "./graph-geometry.ts";
+import { edgeLabelSize, graphNodePresentation, MORE_BADGE_HEIGHT, moreBadgeWidth, nodeCornerRadius } from "./graph-geometry.ts";
 import { edgeTooltip, nodeTooltip } from "./graph-terms.ts";
 import type { EdgeCurve, EdgeLabelPlacement, GraphEdge, GraphNode } from "./graph-types.ts";
 import { nodeVisual, UNTYPED_IRI_TYPE } from "./graph-visuals.ts";
@@ -71,10 +71,6 @@ function typeLabelsOf(node: GraphNode) {
   if (node.kind === "blank") return "Blank node";
   if (node.types === undefined) return "Type loading";
   return node.types.length ? node.types.map((type) => type.label).join(", ") : UNTYPED_IRI_TYPE.label;
-}
-
-function moreBadgeWidth(text: string) {
-  return 12 + text.length * 6.5;
 }
 
 /** One node of the SVG canvas. Dimming comes from the canvas's state classes, not from props. */
@@ -145,7 +141,8 @@ export const NodeView = memo(function NodeView({
           }}
         >
           <title>{`${moreLinksPhrase(more).replace(/^./, (first) => first.toUpperCase())}: click to load them`}</title>
-          <rect x={-moreBadgeWidth(more) / 2} y={-9} width={moreBadgeWidth(more)} height={18} rx={9} />
+          <rect x={-moreBadgeWidth(more) / 2} y={-MORE_BADGE_HEIGHT / 2}
+            width={moreBadgeWidth(more)} height={MORE_BADGE_HEIGHT} rx={MORE_BADGE_HEIGHT / 2} />
           <text y={4}>{more}</text>
         </g>
       ) : null}
