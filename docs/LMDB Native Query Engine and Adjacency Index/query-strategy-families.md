@@ -10,7 +10,7 @@ An authoritative type-matrix plan can be the terminal aggregate fallback for its
 
 ## Unordered row and join candidates
 
-`NativeRowsStep.openUnorderedInput` (implemented in [`LmdbNativeRowStep`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeRowStep.java)) offers eligible candidates in this source order. This is candidate-construction order, not the winner: [`LmdbNativeSelector`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSelector.java) picks the lowest expected price among the candidates that survive dominance, and construction order breaks exact ties only.
+`NativeRowsStep.openUnorderedInput` (implemented in [`LmdbNativeRowStep`](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/FilteringIteration.java)) offers eligible candidates in this source order. This is candidate-construction order, not the winner: [`LmdbNativeSelector`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeSelector.java) picks the lowest expected price among the candidates that survive dominance, and construction order breaks exact ties only.
 
 | Family | What it changes | Main eligibility/admission boundary |
 |---|---|---|
