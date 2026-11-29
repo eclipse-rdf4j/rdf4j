@@ -41,3 +41,54 @@ test('Organize network leaves pinned and unselected cards at their existing coor
     return position.x !== node.x || position.y !== node.y;
   }), 'the selected free cards were organized');
 });
+
+for (const kind of ['initial', 'disconnected expansion', 'selection', 'pinned component']) {
+  test(kind + ' skips whole-network neighborhood scoring', async () => {
+    const graph = denseExportNetwork();
+    const ids = new Set(graph.nodes.map(n => n.id));
+    graph.nodes.push({id: 'outside', kind: 'iri', label: 'Outside', x: 9000, y: 1000,
+      pinned: kind === 'pinned component'});
+    let reads = 0;
+    const badgeWidths = {get() {reads++; return undefined;}};
+    const options = {badgeWidths, aspectRatio: 1.6};
+    if (kind === 'disconnected expansion') Object.assign(options, {incremental: true, newNodeIds: ids, movableNodeIds: ids});
+    if (kind === 'selection') Object.assign(options, {mode: 'network', localNodeIds: ids});
+    if (kind === 'pinned component') options.mode = 'network';
+    await computeGraphLayout(graph, options);
+    assert.equal(reads, 0, 'badge geometry is used only by whole-network organization');
+  });
+}
+
+test('an already clear spine with private paths uses its organic tree embedding', async () => {
+  const {organizeNeighborhoods} = await import('../../../main/frontend/graph-explorer/graph-layout-neighborhoods.ts');
+  const nodes = [], edges = [], positions = new Map();
+  const add = (id, x, y, parent) => {
+    nodes.push({id, kind: 'iri', label: 'Tree node'});
+    positions.set(id, {x, y});
+    if (parent) edges.push({id: parent + '/' + id, source: parent, target: id, predicate: 'urn:member', label: 'member'});
+  };
+  for (let i = 0; i < 18; i++) {
+    add('trunk' + i, i * 320, 0, i ? 'trunk' + (i - 1) : null);
+    add('branch' + i, i * 320, 220, 'trunk' + i);
+    add('leaf' + i, i * 320, 440, 'branch' + i);
+  }
+  let subproblems = 0;
+  organizeNeighborhoods({nodes, edges, revision: 1}, positions, {mode: 'network'}, true, false, part => {
+    subproblems++;
+    return new Map(part.nodes.map(node => [node.id, positions.get(node.id)]));
+  });
+  assert.equal(subproblems, 0, 'a clear tree without end fans does not require a new solve per branch');
+});
+
+test('clearly separated neighborhoods with unobstructed links skip global alternatives', async () => {
+  const {organizeNeighborhoods} = await import('../../../main/frontend/graph-explorer/graph-layout-neighborhoods.ts');
+  const {demoGraph} = await import('./fixtures/layout-demo-graph.mjs');
+  const graph = demoGraph();
+  const {positions} = await computeGraphLayout(graph);
+  let subproblems = 0;
+  organizeNeighborhoods(graph, positions, {mode: 'network'}, false, false, part => {
+    subproblems++;
+    return new Map(part.nodes.map(node => [node.id, positions.get(node.id)]));
+  });
+  assert.equal(subproblems, 0, 'the incumbent already displays the neighborhoods clearly');
+});

@@ -65,3 +65,13 @@ test('ordinary expansion and constrained updates preserve their incumbent', () =
     assert.deepEqual(result, positions);
   }
 });
+
+test('a dense fan skips routing placements that cross more arrows and cover more cards', async () => {
+  const {hubNeighborhood} = await import('./fixtures/layout-hub-neighborhood.mjs');
+  const {computeGraphLayout} = await import('../../../main/frontend/graph-explorer/graph-layout-engine.ts');
+  const graph = hubNeighborhood(75);
+  const {positions} = await computeGraphLayout(graph);
+  const unchanged = new Map(positions);
+  assert.equal(refineBranchPlacements(graph, positions, {mode: 'network'}), 0);
+  assert.deepEqual(positions, unchanged);
+});

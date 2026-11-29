@@ -18,7 +18,7 @@ import {computeGroupedLayout, layoutNeighborhoods} from './graph-layout-groups.t
 import {computeGroupCenters, orientLayoutGroups} from './graph-layout-group-centers.ts';
 import {routeConflicts} from './graph-layout-network-clearance.ts';
 import {separateLayoutRectangles} from './graph-layout-overlap.ts';
-import {inferOrganizeBranches, inferOwnedBranches} from './graph-layout-ownership.ts';
+import {inferOrganizeBranches, type OwnedBranches} from './graph-layout-ownership.ts';
 import {improveLayoutReadability} from './graph-layout-readability.ts';
 import {layoutScoreGeometry} from './graph-layout-score.ts';
 import {LAYOUT_SPACING as gap} from './graph-layout-spacing.ts';
@@ -73,7 +73,7 @@ function solveNeighborhoodCenters(graph: Graph, memberships: number[][], shapes:
 
 /** Compare average distance inside a group to the nearest other group (silhouette coefficient). */
 function neighborhoodSeparation(groups: number[][], points: PointerPosition[]) {
-  let separation = 0, count = 0;
+  let separation = 0, count = 0, mostMisplaced = 0;
   groups.forEach((group, index) => {
     for (const card of group) {
       const point = points[card];
@@ -84,26 +84,29 @@ function neighborhoodSeparation(groups: number[][], points: PointerPosition[]) {
         if (index === otherIndex) own = distance / (group.length - 1);
         else nearest = Math.min(nearest, distance / other.length);
       });
+      mostMisplaced = Math.max(mostMisplaced, own - nearest);
       separation += (nearest - own) / Math.max(1, own, nearest);
       count++;
     }
   });
-  return separation / count;
+  return {mean: separation / count, mostMisplaced};
 }
 
 export function organizeNeighborhoods(graph: Graph, baseline: Map<string, PointerPosition>, options: LayoutOptions,
   structuralTree: boolean, existingCutLayout: boolean, solve: (part: Graph) => Map<string, PointerPosition>) {
   if (graph.edges.length > 1600) return undefined;
   const detailed = graph.nodes.length <= 350 && graph.edges.length <= 500;
-  const owned = arrangeOwnedNeighborhoods(graph, options, solve, detailed, existingCutLayout);
-  const treeFans = structuralTree && detailed && !owned && !options.incremental ? treeEndFans(graph) : [];
-  if (!owned && !treeFans.length && (structuralTree || !detailed)) return undefined;
-  const neighborhoods = !owned && !structuralTree ? layoutNeighborhoods(graph, options) : undefined;
+  // The tree decomposition already lays out every pendant subtree with its parent. Its open end
+  // fans can be balanced directly; recursively solving those same subtrees adds no new ownership.
+  const treeFans = structuralTree && detailed ? treeEndFans(graph) : [];
+  const structure = structuralTree ? undefined : inferOrganizeBranches(graph, existingCutLayout);
+  if (!structure && !treeFans.length && (structuralTree || !detailed)) return undefined;
+  const neighborhoods = !structure && !structuralTree ? layoutNeighborhoods(graph, options) : undefined;
   const cohesive = (groups: number[][]) => {
     const clusters = groups.filter(group => group.length > 1);
     return clusters.length >= 2 && clusters.reduce((sum, group) => sum + group.length, 0) > graph.nodes.length / 2;
   };
-  if (!owned && !treeFans.length && !cohesive(neighborhoods?.groups ?? [])) return undefined;
+  if (!structure && !treeFans.length && !cohesive(neighborhoods?.groups ?? [])) return undefined;
   const geometry = layoutScoreGeometry(graph, baseline, options);
   const measure = (positions: Map<string, PointerPosition>) => {
     const nodes = geometry.nodes.map(node => ({...node, ...positions.get(node.entityId)!}));
@@ -118,20 +121,27 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
     return {nodes, area: width * height, fit, length, ...conflicts, cuts: conflicts.edgeCrossings + conflicts.edgeNodeOverlaps};
   };
   const before = measure(baseline);
+  if (!structuralTree && !before.cuts && !before.nodeOverlaps) {
+    const groups = (structure?.branches.map(branch => branch.cards) ?? neighborhoods!.groups).filter(group => group.length > 1);
+    // No card lies appreciably nearer another neighborhood than its own, and no line crosses a card
+    // or another line. There is no visible problem for a global change of branch order to repair.
+    if (groups.length < 2 || neighborhoodSeparation(groups, before.nodes).mostMisplaced <= gap.nodeGapY) return undefined;
+  }
+  const owned = structure ? arrangeOwnedNeighborhoods(graph, options, solve, detailed, structure) : undefined;
   let originalRouting: ReturnType<typeof routeConflicts> | undefined;
   const select = (groups: number[][], candidates: Map<string, PointerPosition>[], allowExpansion: boolean) => {
     const clusters = groups.filter(group => group.length > 1);
     if (clusters.length < 2) return undefined;
     let best: Map<string, PointerPosition> | undefined;
-    const prior = neighborhoodSeparation(clusters, before.nodes);
+    const prior = neighborhoodSeparation(clusters, before.nodes).mean;
     let bestScore = 0;
     for (const positions of candidates) {
       const candidate = measure(positions);
       const ownedTradeoff = allowExpansion && before.cuts > 0;
-      if (candidate.nodeOverlaps > before.nodeOverlaps ||
-          (!ownedTradeoff && (candidate.edgeCrossings > before.edgeCrossings || candidate.cuts > before.cuts)) ||
+      if (candidate.nodeOverlaps > before.nodeOverlaps || candidate.cuts > before.cuts ||
+          (!ownedTradeoff && candidate.edgeCrossings > before.edgeCrossings) ||
           candidate.area > before.area * (ownedTradeoff ? 1.65 : 1.001)) continue;
-      const separation = neighborhoodSeparation(clusters, candidate.nodes) - prior;
+      const separation = neighborhoodSeparation(clusters, candidate.nodes).mean - prior;
       if (separation <= 0) continue;
       originalRouting ??= routeConflicts(graph, baseline, options.badgeWidths);
       const lengthSavings = Math.log(Math.max(1, before.length) / Math.max(1, candidate.length));
@@ -147,7 +157,23 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
     }
     return best;
   };
-  const layouts = owned?.oriented() ?? [];
+  const needsSectorSearch = () => {
+    if (!owned || !structure) return false;
+    if (structure.bridges.length || before.edgeNodeOverlaps) return true;
+    // With no links blocked and all crossings internal to their own branch, changing angular sectors
+    // does not open a corridor between branches. The inexpensive group-centre placements still compete.
+    let internalCrossings = 0;
+    for (const group of owned.groups) {
+      const localIndex = new Map(group.map((card, i) => [card, i]));
+      const edges = geometry.edges.flatMap(([a, b]) => {
+        const x = localIndex.get(a), y = localIndex.get(b);
+        return x === undefined || y === undefined ? [] : [[x, y] as [number, number]];
+      });
+      internalCrossings += measureLayoutConflicts(group.map(card => before.nodes[card]), edges).edgeCrossings;
+    }
+    return before.edgeCrossings > internalCrossings;
+  };
+  const layouts = needsSectorSearch() ? owned!.oriented() : [];
   const candidate = owned && (select(owned.groups, layouts, true) ??
     select(owned.groups, [owned.positions, ...owned.followSpokes()], true));
   const reference = candidate ?? baseline;
@@ -328,10 +354,8 @@ function separateNeighborhoods(units: BranchPlacement[],
   }
 }
 
-export function arrangeOwnedNeighborhoods(graph: Graph, options: LayoutOptions,
-  solve: (part: Graph) => Map<string, PointerPosition>, searchFan: boolean, existingCutLayout: boolean) {
-  const structure = options.incremental ? inferOwnedBranches(graph) : inferOrganizeBranches(graph, existingCutLayout);
-  if (!structure) return undefined;
+function arrangeOwnedNeighborhoods(graph: Graph, options: LayoutOptions,
+  solve: (part: Graph) => Map<string, PointerPosition>, searchFan: boolean, structure: OwnedBranches) {
   const {anchor, branches, bridges} = structure;
   const index = new Map(graph.nodes.map((node, i) => [node.id, i]));
   const owner = new Int32Array(graph.nodes.length).fill(-1);

@@ -266,6 +266,8 @@ export function refineBranchPlacements(scene: Graph, positions: Placement, optio
   let score: ReturnType<typeof measureNetworkDrawing> | undefined;
   const accept = (group: Placement[]) => {
     let best: Placement | undefined;
+    const geometry = layoutScoreGeometry(graph, positions, options);
+    const incumbent = measureLayoutConflicts(geometry.nodes, geometry.edges);
     const affected = new Set(group.flatMap(changes => [...changes.keys()]));
     const incident = graph.edges.filter(edge => affected.has(edge.source) || affected.has(edge.target)).length;
     for (const changes of group) {
@@ -273,6 +275,13 @@ export function refineBranchPlacements(scene: Graph, positions: Placement, optio
       if (evaluations >= limit) break;
       const bounds = clearance(candidate, original.shortfalls);
       if (!bounds || bounds.fit > original.fit * 1.08) continue;
+      // When the average arrow already crosses a card, rerouting just one candidate may require
+      // many visibility searches. Discard a proposal that worsens both direct obstructions and crossings.
+      if (incumbent.edgeNodeOverlaps >= geometry.edges.length) {
+        const nodes = geometry.nodes.map(node => ({...node, ...changes.get(node.entityId)}));
+        const conflicts = measureLayoutConflicts(nodes, geometry.edges);
+        if (conflicts.edgeCrossings > incumbent.edgeCrossings && conflicts.edgeNodeOverlaps > incumbent.edgeNodeOverlaps) continue;
+      }
       evaluations++;
       score ??= measureNetworkDrawing(graph, positions, options.badgeWidths);
       const next = measureNetworkDrawing(graph, candidate, options.badgeWidths);

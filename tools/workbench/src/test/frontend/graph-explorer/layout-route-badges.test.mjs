@@ -13,7 +13,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {measureNetworkDrawing, routeConflicts} from '../../../main/frontend/graph-explorer/graph-layout-network-clearance.ts';
 import {renderedPathMetrics} from '../../../main/frontend/graph-explorer/graph-layout-path-crossings.ts';
-import {moreBadgeWidth} from '../../../main/frontend/graph-explorer/graph-geometry.ts';
+import {computeGraphLayout} from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
+import {keepPreviousOrientation} from '../../../main/frontend/graph-explorer/graph-layout-orientation.ts';
+import {graphNodeSize, moreBadgeWidth} from '../../../main/frontend/graph-explorer/graph-geometry.ts';
 import {routeEdges} from '../../../main/frontend/graph-explorer/graph-edge-router.ts';
 
 const card = (id, x, y) => ({id, label: id, kind: 'iri', x, y});
@@ -99,4 +101,41 @@ test('a stepped route can clear a card body and pass through its badge', () => {
   assert.ok(points.length > 2);
   assert.deepEqual(conflicts(nodes, edges), {hits: 0, routes: 1});
   assert.deepEqual(conflicts(nodes, edges, new Map([['c', moreBadgeWidth('1000+')]])), {hits: 1, routes: 1});
+});
+
+test('Organize keeps displayed arrows clear of badges from either mirrored starting drawing', async () => {
+  const coords = [[0, -202, 159], [1, 393, 102], [2, -364, 29], [3, -70, -104], [4, 201, -155], [5, 1, 206],
+    [7, -80, 33], [10, 300, -100], [11, -267, -122], [12, -160, 68], [13, 212, -205], [14, -297, -41]];
+  const links = [[0, 1], [0, 2], [0, 3], [2, 4], [0, 5], [5, 7], [0, 10], [0, 11], [0, 12],
+    [5, 13], [3, 14], [2, 3], [2, 7], [2, 11]];
+  const widths = new Map(coords.map(([i]) => [String(i), i % 2 ? moreBadgeWidth('1000+') : moreBadgeWidth('+4')]));
+  const edges = links.map(([a, b]) => ({...edge(String(a), String(b)), id: a + '/' + b}));
+  for (const sign of [1, -1]) {
+    const nodes = coords.map(([i, x, y]) => ({...card(String(i), sign * x, y),
+      label: i % 3 ? 'Short ' + i : 'A long label on card ' + i}));
+    const graph = {nodes, edges, revision: 1};
+    const result = await computeGraphLayout(graph, {mode: 'network', seed: 5, aspectRatio: 1.6, badgeWidths: widths});
+    assert.equal(measureNetworkDrawing(graph, result.positions, widths).hits, 0, 'mirror ' + sign);
+  }
+});
+
+test('a mirror with two visible labels keeps the count badge clear of its neighbor', () => {
+  const a = card('alpha', 0, 0), b = card('beta', 0, 0);
+  const sizeA = graphNodeSize(a), sizeB = graphNodeSize(b);
+  const dx = (sizeA.width + sizeB.width) / 2 - 4, dy = (sizeA.height + sizeB.height) / 2 + 2;
+  b.x = dx; b.y = -dy;
+  const graph = {nodes: [a, b], edges: [], revision: 1};
+  const canonical = () => new Map([[a.id, {x: 0, y: 0}], [b.id, {x: dx, y: dy}]]);
+  const badged = canonical();
+  keepPreviousOrientation(graph, badged, {mode: 'network', badgeWidths: new Map([[a.id, moreBadgeWidth('1000+')]])});
+  assert.ok(badged.get(b.id).y > badged.get(a.id).y, 'the closest mirror puts beta over the badge on alpha');
+  // The opposite starting side leaves the badge exposed, so keeping the prior drawing costs no clearance.
+  b.x = -dx;
+  const clear = canonical();
+  keepPreviousOrientation(graph, clear, {mode: 'network', badgeWidths: new Map([[a.id, moreBadgeWidth('1000+')]])});
+  assert.deepEqual(clear.get(b.id), {x: -dx, y: -dy});
+  b.x = dx;
+  const plain = canonical();
+  keepPreviousOrientation(graph, plain, {mode: 'network'});
+  assert.deepEqual(plain.get(b.id), {x: dx, y: -dy});
 });

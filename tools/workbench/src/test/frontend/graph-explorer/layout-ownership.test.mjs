@@ -169,3 +169,43 @@ for (const reverse of [false, true]) {
     assert.equal(layoutMetrics(graph, positions, bends, routes).nodeOverlaps, 0);
   });
 }
+
+test('mixed-direction neighborhoods retain the clear links of an almost planar drawing', async () => {
+  const nodes = [], edges = [], leaves = [];
+  let state = 983271;
+  const random = () => (state = (state * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const node = id => {
+    const label = random() < 0.3 ? 'A long and descriptive dataset title for resource ' + id : 'ID ' + id;
+    nodes.push({id, label, kind: 'iri', x: Math.round(random() * 1600 - 800), y: Math.round(random() * 900 - 450)});
+    return id;
+  };
+  const link = (source, target) => {
+    if (random() < 0.48) [source, target] = [target, source];
+    edges.push({id: 'edge-' + edges.length, source, target, label: 'relation', predicate: 'urn:relation'});
+  };
+  const root = node('central');
+  for (const [i, count] of [3, 4, 8, 5, 3, 7].entries()) {
+    const entry = node('sector-' + i), end = node('end-' + i), members = [];
+    link(root, entry);
+    for (let j = 0; j < count; j++) {
+      const member = node('mid-' + i + '-' + j);
+      members.push(member);
+      link(entry, member);
+      if (i % 4 === 0 || j % 3 === 0) link(member, end);
+      if (j === count - 1 && i % 2) link(member, node('tip-' + i));
+    }
+    leaves.push(members);
+  }
+  for (let i = 0; i < 2; i++) {
+    const bridge = node('cross-' + i);
+    link(leaves[i][0], bridge);
+    link(leaves[i + 1].at(-1), bridge);
+    if (!i) link(bridge, node('cross-tail-' + i));
+  }
+  const graph = {nodes, edges, revision: 1};
+  const badgeWidths = new Map(nodes.flatMap((n, i) => i % 8 === 0 ? [[n.id, i % 3 ? 25 : 49]] : []));
+  const result = await computeGraphLayout(graph, {mode: 'network', seed: 47, aspectRatio: 1.67, badgeWidths});
+  const {measureNetworkDrawing} = await import('../../../main/frontend/graph-explorer/graph-layout-network-clearance.ts');
+  assert.ok(measureNetworkDrawing(graph, result.positions, badgeWidths).crossings <= 1,
+    'changing the ordering of neighborhoods introduced new crossings');
+});

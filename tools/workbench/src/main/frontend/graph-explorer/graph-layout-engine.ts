@@ -183,10 +183,13 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
   const organize = options.mode === 'network' && !options.incremental && !options.localNodeIds?.size &&
     !options.movableNodeIds?.size && !options.groups?.length && !graph.nodes.some(node => node.pinned);
   if (organic) {
-    const result = computeOrganicLayout(graph, options);
-    if (!options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
+    const result = computeOrganicLayout(graph, options, organize ? 'whole' : false);
+    const orientBadges = organize && options.badgeWidths?.size;
+    if (!orientBadges && !options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
     checked(result);
-    refineBranchPlacements(graph, result.positions, options);
+    // Compare mirrors after the last rectangle cleanup, in the coordinates that will actually be routed.
+    if (orientBadges) keepPreviousOrientation(graph, result.positions, options);
+    if (organize) refineBranchPlacements(graph, result.positions, options);
     return Object.assign(result, routeEdges(graph, result.positions, options.includeRoutes));
   }
   const constrained = graph.nodes.some(node => layoutNodeFixed(node, options));

@@ -321,12 +321,11 @@ function* clearTrunks(graph: Graph, points: Point[], outlines: Bounds[][], fixed
   if (!neighbors.some(adjacent => adjacent.length >= 2 && adjacent.some(i => neighbors[i].length > 1))) return;
   const edges = routedEdgesOf(graph);
   const placed = graph.nodes.map((n, i) => ({...n, ...points[i]}));
-  const {routes} = routeEdges(placed, edges);
+  let routes: ReturnType<typeof routeEdges>['routes'] | undefined;
   const index = new Map(placed.map((n, i) => [n.id, i]));
   const branches = new Map<number, ReturnType<typeof privateBranches>>();
   const proposed = new Set<number[]>();
   for (const edge of edges) {
-    if ((routes.get(edge.id)?.points.length ?? 0) < 3) continue;
     const a = index.get(edge.source)!, b = index.get(edge.target)!;
     const p = points[a], q = points[b], dx = q.x - p.x, dy = q.y - p.y, length = Math.hypot(dx, dy);
     if (!length) continue;
@@ -352,6 +351,11 @@ function* clearTrunks(graph: Graph, points: Point[], outlines: Bounds[][], fixed
           offsets.set(members, offset);
         }
       }
+      if (!offsets.size) continue;
+      // Computing all detours is expensive in a dense fan. Most trunks have no movable sibling
+      // obstructing their direct segment, so test that geometric prerequisite before routing.
+      routes ??= routeEdges(placed, edges).routes;
+      if ((routes.get(edge.id)?.points.length ?? 0) < 3) continue;
       for (const [members, {above, below}] of offsets) {
         if (members.some(i => fixed[i])) continue;
         proposed.add(members);

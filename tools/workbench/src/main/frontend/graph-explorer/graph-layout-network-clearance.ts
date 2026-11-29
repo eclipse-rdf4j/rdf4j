@@ -22,15 +22,28 @@ import type {LayoutOptions} from './graph-layout-engine.ts';
 import type {EdgeCurve, Graph, PointerPosition} from './graph-types.ts';
 
 function measureRoutes(graph: Graph, positions: ReadonlyMap<string, PointerPosition>,
-  badgeWidths?: ReadonlyMap<string, number>, curves?: EdgeCurve[]) {
+  badgeWidths?: ReadonlyMap<string, number>, curves?: EdgeCurve[], checkBadgeOverlaps = false) {
   const nodes = graph.nodes.map(node => ({...node, ...positions.get(node.id)!}));
   const byId = new Map(nodes.map(node => [node.id, node]));
   const index = new SpatialGrid(256);
-  const obstacles = nodes.flatMap((node, card) => graphNodeDisplayBoxes(node, badgeWidths?.get(node.id)).map(box => {
+  const obstacles = nodes.flatMap((node, card) => graphNodeDisplayBoxes(node, badgeWidths?.get(node.id)).map((box, part) => {
     const bounds = {minX: node.x + box.minX, minY: node.y + box.minY, maxX: node.x + box.maxX, maxY: node.y + box.maxY};
     index.insert(bounds);
-    return {bounds, card};
+    return {bounds, card, badge: part > 0};
   }));
+
+  let badgeOverlaps = 0;
+  if (checkBadgeOverlaps) {
+    obstacles.forEach(({bounds, card, badge}, i) => {
+      if (!badge) return;
+      for (const j of index.search(bounds.minX, bounds.minY, bounds.maxX, bounds.maxY)) {
+        const other = obstacles[j];
+        if (card === other.card || (other.badge && j < i)) continue;
+        const b = other.bounds;
+        if (bounds.minX < b.maxX && b.minX < bounds.maxX && bounds.minY < b.maxY && b.minY < bounds.maxY) badgeOverlaps++;
+      }
+    });
+  }
   const hasBadges = obstacles.length > nodes.length;
   const ports = computeEdgePorts(nodes, graph.edges);
   const {bends, routes} = routeEdges(nodes, graph.edges, ports);
@@ -66,7 +79,13 @@ function measureRoutes(graph: Graph, positions: ReadonlyMap<string, PointerPosit
     }
     hits += cards.size;
   }
-  return {hits, routes};
+  return {hits, routes, badgeOverlaps};
+}
+
+/** A reflection leaves card bodies symmetric, but badges still occupy the top right of each card. */
+export function orientationConflicts(drawn: Graph, positions: ReadonlyMap<string, PointerPosition>, badgeWidths: ReadonlyMap<string, number>) {
+  const {hits, badgeOverlaps} = measureRoutes(drawn, positions, badgeWidths, undefined, true);
+  return {hits, badgeOverlaps};
 }
 
 export function routeConflicts(graph: Graph, positions: ReadonlyMap<string, PointerPosition>, badgeWidths?: ReadonlyMap<string, number>) {
@@ -116,13 +135,12 @@ export function openNetworkEdgeSpace(graph: Graph, positions: Map<string, Pointe
   // Tukey's outer fence, keep the component's existing bounds and only try moving individual obstructing cards.
   const longBridges = percentile(0.95) > upperQuartile + 3 * (upperQuartile - percentile(0.25));
   const spread = longBridges || slack < 1.25 ? 1 : Math.min(1.8, slack);
-  const originalRouting = routeConflicts(graph, positions);
-  if (!originalRouting.hits && !originalRouting.routes) return;
+  let originalRouting: ReturnType<typeof routeConflicts> | undefined;
 
-  const score = (conflicts: typeof before, routing: typeof originalRouting, growth: number) =>
+  const score = (conflicts: typeof before, routing: ReturnType<typeof routeConflicts>, growth: number) =>
     conflicts.edgeNodeOverlaps * 2 + conflicts.edgeCrossings + routing.routes * 3 + routing.hits * 12
       + graph.edges.length * Math.log(Math.max(1, growth));
-  let best = positions, bestScore = score(before, originalRouting, 1);
+  let best = positions, bestScore = Infinity;
   const scales = spread === 1 ? [1] : [1, (1 + spread) / 2, spread];
   for (const scale of scales) {
     const across = scale === 1 ? 1 : spread;
@@ -137,6 +155,11 @@ export function openNetworkEdgeSpace(graph: Graph, positions: Map<string, Pointe
     const conflicts = measureLayoutConflicts(nodes, geometry.edges);
     if (conflicts.nodeOverlaps > before.nodeOverlaps || conflicts.edgeCrossings > before.edgeCrossings ||
         conflicts.edgeNodeOverlaps >= before.edgeNodeOverlaps) continue;
+    if (!originalRouting) {
+      originalRouting = routeConflicts(graph, positions);
+      if (!originalRouting.hits && !originalRouting.routes) return;
+      bestScore = score(before, originalRouting, 1);
+    }
     const routing = routeConflicts(graph, candidate);
     if (routing.hits > originalRouting.hits || routing.routes > originalRouting.routes) continue;
     const value = score(conflicts, routing, growth);

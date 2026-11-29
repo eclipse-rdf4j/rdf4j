@@ -680,7 +680,7 @@ function mergeDecompositions(n: number, parts: Decomposition[]): Decomposition {
  * growing fan pushes unrelated cards aside); writes centres into `placed`.
  */
 function layoutComponent(p: Prepared, members: number[][], placed: {x: Float64Array; y: Float64Array}, options: LayoutOptions, spacing: FanSpacing,
-  keep?: Pick<Context, 'keep' | 'placed'>) {
+  keep?: Pick<Context, 'keep' | 'placed'>, organize: false | 'whole' | 'branch' = false) {
   // Cards that may not move stay in the core, out of the fans drawn anew. Extending a drawing, the fans they would
   // belong to are found without them (`Context.ring`), and those fans are held (`holdFan`).
   const merge = (parts: Decomposition[]) => (parts.length === 1 ? parts[0] : mergeDecompositions(p.neighbors.length, parts));
@@ -706,7 +706,7 @@ function layoutComponent(p: Prepared, members: number[][], placed: {x: Float64Ar
   const hub = p.fixed.some(Boolean) || keep?.keep ? -1 : sharedHub(c, stressCards);
   const layout = hub >= 0 ? layoutAroundHub(c, stressCards, hub) : layoutGroup(c, stressCards);
   // Organize free components before packing so related cards stay together without moving unrelated components.
-  if (!keep && members.length === 1 && layout.size >= 5 && !members[0].some(card => p.fixed[card])) {
+  if (organize && layout.size >= 5) {
     const cards = new Map(members[0].map(card => [p.graph.nodes[card].id, card]));
     const graph = {
       nodes: members[0].map(card => p.graph.nodes[card]),
@@ -715,8 +715,8 @@ function layoutComponent(p: Prepared, members: number[][], placed: {x: Float64Ar
     };
     const positions = new Map([...cards].map(([id, card]) => [id, layout.get(card)!]));
     if (!d.tree) openNetworkEdgeSpace(graph, positions, options);
-    const neighborhood = organizeNeighborhoods(graph, positions, options, d.tree, hub >= 0, part =>
-      computeOrganicLayout(part, {...options, aspectRatio: 1.2}).positions);
+    const neighborhood = organize === 'whole' || d.tree ? organizeNeighborhoods(graph, positions, options, d.tree, hub >= 0,
+      part => computeOrganicLayout(part, {...options, aspectRatio: 1.2}, 'branch').positions) : undefined;
     (neighborhood ?? positions).forEach((point, id) => layout.set(cards.get(id)!, point));
   }
   for (const [card, at] of layout) { placed.x[card] = at.x; placed.y[card] = at.y; }
@@ -750,7 +750,7 @@ function setApart(p: Prepared, placed: {x: Float64Array; y: Float64Array}, stayi
   for (const i of moving) { placed.x[i] += dx; placed.y[i] += dy; }
 }
 
-export function computeOrganicLayout(graph: Graph, options: LayoutOptions = {}): LayoutResult {
+export function computeOrganicLayout(graph: Graph, options: LayoutOptions = {}, organize: false | 'whole' | 'branch' = false): LayoutResult {
   const p = prepare(graph, options);
   const n = graph.nodes.length;
   const placed = {x: new Float64Array(n), y: new Float64Array(n)};
@@ -773,7 +773,7 @@ export function computeOrganicLayout(graph: Graph, options: LayoutOptions = {}):
   if (keep) { if (held.length) layoutComponent(p, held, placed, options, spacing, keep); }
   else for (const members of held) layoutComponent(p, [members], placed, options, spacing);
   const parts = [...free].filter(members => members.length > 1);
-  for (const members of parts) layoutComponent(p, [members], placed, options, spacing);
+  for (const members of parts) layoutComponent(p, [members], placed, options, spacing, undefined, organize);
   const orphans = [...free].filter(members => members.length === 1).map(([card]) => card);
   const aspect = options.aspectRatio ?? 1.6;
   if (orphans.length) {
