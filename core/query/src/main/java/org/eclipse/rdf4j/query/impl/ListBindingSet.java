@@ -70,11 +70,18 @@ public class ListBindingSet extends AbstractBindingSet {
 	@InternalUseOnly
 	public static ListBindingSet immutableCopyOf(BindingSet source) {
 		List<String> names = new ArrayList<>(source.getBindingNames());
-		List<Value> values = new ArrayList<>(names.size());
-		for (String name : names) {
-			values.add(source.getValue(name));
+		ListBindingSet row;
+		if (source.getClass() == ListBindingSet.class && names.equals(((ListBindingSet) source).bindingNames)) {
+			// Ordinary VALUES headers follow storage order. Copy null (UNDEF) slots along with bound values.
+			row = new ListBindingSet(names, new ArrayList<>(((ListBindingSet) source).values));
+		} else {
+			// A modified public header, duplicate storage names or a subclass can require name-based lookup.
+			List<Value> values = new ArrayList<>(names.size());
+			for (String name : names) {
+				values.add(source.getValue(name));
+			}
+			row = new ListBindingSet(names, values);
 		}
-		ListBindingSet row = new ListBindingSet(names, values);
 		row.bindingNamesSetCache = Collections.unmodifiableSet(new LinkedHashSet<>(names));
 		return row;
 	}

@@ -1219,7 +1219,18 @@ public final class QueryAlgebraBindingAnalysis {
 				guaranteed = new HashSet<>(names);
 				guaranteed.remove(nullableContext);
 			}
-			return OutputFacts.known(names, guaranteed, fixed, kindsFromValues(fixed), input, true);
+			OutputFacts facts = OutputFacts.known(names, guaranteed, fixed, kindsFromValues(fixed), input, true);
+			if (fixed.isEmpty()) {
+				return facts;
+			}
+			// Statement evaluation writes optimizer-assigned public variables back into each result row.
+			Set<String> assigned = new HashSet<>();
+			for (Var var : statement.getVarList()) {
+				if (var.hasValue() && !var.isConstant() && var.getName() != null) {
+					assigned.add(var.getName());
+				}
+			}
+			return facts.withOverwrittenInputs(assigned);
 		}
 		if (expression instanceof ZeroLengthPath path) {
 			Set<String> names = variableNames(path.getVarList());

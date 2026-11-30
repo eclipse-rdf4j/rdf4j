@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
@@ -68,7 +69,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -442,6 +445,41 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
+	void immutableValuesOnlyCheckDistinctCollisionsWhenTheSelectorCanMerge() {
+		var reads = new AtomicInteger();
+		List<BindingSet> rows = List.of(row(Map.of("x", GRAPH)), row(Map.of("x", GRAPH, "g", GRAPH)));
+		var values = new BindingSetAssignment();
+		values.setBindingSets((BindingSetAssignment.RepeatableBindingSetSource) () -> rows.stream()
+				.peek(ignored -> reads.incrementAndGet())
+				.iterator());
+		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Distinct(values)), true, false);
+		int afterPreparation = reads.get();
+		prepared.apply(row(Map.of("g", GRAPH)));
+		var unbound = prepared.apply(row(Map.of("outside", GRAPH)));
+		assertThat(reads).hasValue(afterPreparation);
+		assertThat(unbound.permitsMerge().test(GRAPH)).isFalse();
+		int afterFirstSelection = reads.get();
+		assertThat(unbound.permitsMerge().test(iri("other"))).isTrue();
+		assertThat(reads).hasValue(afterFirstSelection);
+	}
+
+	@Test
+	void preparedMinusRechecksReplacedValuesAndEditedHeaders() {
+		var left = new BindingSetAssignment();
+		left.setDeclaredBindingNames(Set.of("x", "g"));
+		left.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH, "g", GRAPH)))));
+		var right = left.clone();
+		right.setDeclaredBindingNames(Set.of("x", "g"));
+		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Difference(left, right)), true, false);
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isTrue();
+		right.getBindingNames().remove("g");
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
+		right.setDeclaredBindingNames(Set.of("x", "g"));
+		right.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH)))));
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
+	}
+
+	@Test
 	void emptyValuesUnionUsesItsStatementWitnessAcrossInvocations() {
 		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
 				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
@@ -553,6 +591,48 @@ class GraphRestrictionJoinTest {
 		graph.setRuntimeTelemetryEnabled(true);
 		assertThat(evaluate(source, query)).containsExactly(row(Map.of("x", iri("one"))));
 		assertThat(graph.getStringMetricActual("graphEarlySupplierBindings")).isNull();
+	}
+
+	@Test
+	void optionalStatementOverwriteSurvivesFilterInlining() {
+		IRI leftValue = iri("left");
+		var left = new BindingSetAssignment();
+		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
+		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
+		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
+		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
+			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
+					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
+			var expected = evaluate(source, query.clone());
+			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
+			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
+			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+		}
+	}
+
+	@Test
+	void minusSelectorMergeRequiresBothOperandsToCompareTheSelector() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (Set<String> leftHeader : List.of(Set.of("x"), Set.of("x", "g"))) {
+			for (Set<String> rightHeader : List.of(Set.of("x"), Set.of("x", "g"))) {
+				var left = new BindingSetAssignment();
+				var expected = row(Map.of("x", iri("shared"), "g", GRAPH));
+				left.setDeclaredBindingNames(leftHeader);
+				left.setBindingSets(List.of(expected, expected));
+				var right = new BindingSetAssignment();
+				right.setDeclaredBindingNames(rightHeader);
+				right.setBindingSets(List.of(row(Map.of("x", iri("shared"), "g", iri("other")))));
+				var graph = new Graph(Var.of("g"), new Difference(left, right));
+				var driver = new BindingSetAssignment();
+				driver.setBindingSets(List.of(row(Map.of("g", GRAPH))));
+				for (TupleExpr shape : List.of(graph, new Join(driver, graph.clone()))) {
+					assertThat(evaluate(source, new QueryRoot(shape))).as("left %s, right %s", leftHeader, rightHeader)
+							.containsExactlyElementsOf(leftHeader.contains("g") && rightHeader.contains("g")
+									? List.of(expected, expected)
+									: List.of());
+				}
+			}
+		}
 	}
 
 	@Test
