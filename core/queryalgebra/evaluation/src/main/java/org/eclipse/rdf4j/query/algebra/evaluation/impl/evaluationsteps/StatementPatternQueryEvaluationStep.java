@@ -119,6 +119,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final Var normalizedObjectVar;
 	private final Var normalizedContextVar;
 
+	// Binding accessors for valued, non-constant normalized vars; null when the operand value already comes from the
+	// binding set or no binding is required.
+	private final Function<BindingSet, Value> getSubjectBinding;
+	private final Function<BindingSet, Value> getPredicateBinding;
+	private final Function<BindingSet, Value> getObjectBinding;
+	private final Function<BindingSet, Value> getContextBinding;
+
 	private volatile Map<DirectLookupKey, List<Statement>> directLookupCache;
 	private final PreparedRestrictionPlan restrictionPlan;
 
@@ -235,6 +242,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		normalizedPredicateVar = predVar;
 		normalizedObjectVar = objVar;
 		normalizedContextVar = conVar;
+
+		getSubjectBinding = makeGetValuedVarBinding(subjVar, context);
+		getPredicateBinding = makeGetValuedVarBinding(predVar, context);
+		getObjectBinding = makeGetValuedVarBinding(objVar, context);
+		getContextBinding = makeGetValuedVarBinding(conVar, context);
 
 		unboundTest = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar, normalizedObjectVar,
 				normalizedContextVar);
@@ -401,6 +413,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		} else {
 			return context.getValue(var.getName());
 		}
+	}
+
+	private static Function<BindingSet, Value> makeGetValuedVarBinding(Var var, QueryEvaluationContext context) {
+		if (var == null || var.isConstant() || !var.hasValue()) {
+			return null;
+		}
+		return context.getValue(var.getName());
 	}
 
 	@Override
@@ -832,18 +851,22 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 	private boolean canReuseBindingsWithoutConversion(BindingSet bindings, Value contextValue, Value subject,
 			Value predicate, Value object) {
-		return alreadyBoundOrConstant(bindings, normalizedSubjectVar, subject)
-				&& alreadyBoundOrConstant(bindings, normalizedPredicateVar, predicate)
-				&& alreadyBoundOrConstant(bindings, normalizedObjectVar, object)
-				&& alreadyBoundOrConstant(bindings, normalizedContextVar, contextValue);
+		return alreadyBoundOrConstant(bindings, normalizedSubjectVar, getSubjectBinding, subject)
+				&& alreadyBoundOrConstant(bindings, normalizedPredicateVar, getPredicateBinding, predicate)
+				&& alreadyBoundOrConstant(bindings, normalizedObjectVar, getObjectBinding, object)
+				&& alreadyBoundOrConstant(bindings, normalizedContextVar, getContextBinding, contextValue);
 	}
 
-	private static boolean alreadyBoundOrConstant(BindingSet bindings, Var var, Value value) {
+	/**
+	 * For an unvalued var the operand value was read from {@code bindings} through the context accessor, so a non-null
+	 * value already proves the binding exists. A valued var must find that exact value bound in {@code bindings}.
+	 */
+	private static boolean alreadyBoundOrConstant(BindingSet bindings, Var var,
+			Function<BindingSet, Value> getValuedVarBinding, Value value) {
 		if (var == null || var.isConstant()) {
 			return true;
 		}
-		return value != null && (var.hasValue() ? bindings.getValue(var.getName()) == value
-				: bindings.hasBinding(var.getName()));
+		return value != null && (getValuedVarBinding == null || getValuedVarBinding.apply(bindings) == value);
 	}
 
 	private List<Statement> getCachedDirectLookup(DirectLookupKey directLookupKey) {
