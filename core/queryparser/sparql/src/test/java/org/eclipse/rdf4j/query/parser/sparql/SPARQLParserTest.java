@@ -101,6 +101,25 @@ import org.junit.jupiter.api.Test;
 public class SPARQLParserTest {
 
 	@Test
+	public void signedAdditiveTermRetainsMultiplicativePrecedence() {
+		SPARQLParser parser = new SPARQLParser();
+		for (List<String> expressions : List.of(
+				List.of("1+1*2", "1 + +1 * 2"),
+				List.of("10-4/2", "10 + -4 / 2"),
+				List.of("10-4/2*3+1", "10 + -4 / 2 * 3 + +1"),
+				List.of("1+1e0*2", "1 + +1e0 * 2"),
+				List.of("8-.5*2", "8 + -.5 * 2"),
+				List.of("2+3*-4/2", "2 + +3 * -4 / 2"))) {
+			String compact = expressions.get(0);
+			String spaced = expressions.get(1);
+			TupleExpr expected = parser.parseQuery("SELECT (" + spaced + " AS ?v) WHERE {}", null).getTupleExpr();
+			TupleExpr actual = parser.parseQuery("SELECT (" + compact + " AS ?v) WHERE {}", null).getTupleExpr();
+
+			assertEquals(expected, actual, compact);
+		}
+	}
+
+	@Test
 	public void acceptsZeroArgumentConcat() {
 		assertDoesNotThrow(() -> new SPARQLParser().parseQuery("SELECT (CONCAT() AS ?result) WHERE {}", null));
 	}
