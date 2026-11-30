@@ -119,6 +119,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final Var normalizedObjectVar;
 	private final Var normalizedContextVar;
 
+	private final boolean directBindingReads;
+
 	// Binding accessors for valued, non-constant normalized vars; null when the operand value already comes from the
 	// binding set or no binding is required.
 	private final Function<BindingSet, Value> getSubjectBinding;
@@ -243,10 +245,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		normalizedObjectVar = objVar;
 		normalizedContextVar = conVar;
 
-		getSubjectBinding = makeGetValuedVarBinding(subjVar, context);
-		getPredicateBinding = makeGetValuedVarBinding(predVar, context);
-		getObjectBinding = makeGetValuedVarBinding(objVar, context);
-		getContextBinding = makeGetValuedVarBinding(conVar, context);
+		directBindingReads = context.allowsDirectVariableReads();
+		getSubjectBinding = directBindingReads ? makeGetValuedVarBinding(subjVar, context) : null;
+		getPredicateBinding = directBindingReads ? makeGetValuedVarBinding(predVar, context) : null;
+		getObjectBinding = directBindingReads ? makeGetValuedVarBinding(objVar, context) : null;
+		getContextBinding = directBindingReads ? makeGetValuedVarBinding(conVar, context) : null;
 
 		unboundTest = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar, normalizedObjectVar,
 				normalizedContextVar);
@@ -851,15 +854,30 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 	private boolean canReuseBindingsWithoutConversion(BindingSet bindings, Value contextValue, Value subject,
 			Value predicate, Value object) {
+		if (!directBindingReads) {
+			// A custom accessor may read a different binding than the one this pattern must emit.
+			return alreadyBoundOrConstant(bindings, normalizedSubjectVar, subject)
+					&& alreadyBoundOrConstant(bindings, normalizedPredicateVar, predicate)
+					&& alreadyBoundOrConstant(bindings, normalizedObjectVar, object)
+					&& alreadyBoundOrConstant(bindings, normalizedContextVar, contextValue);
+		}
 		return alreadyBoundOrConstant(bindings, normalizedSubjectVar, getSubjectBinding, subject)
 				&& alreadyBoundOrConstant(bindings, normalizedPredicateVar, getPredicateBinding, predicate)
 				&& alreadyBoundOrConstant(bindings, normalizedObjectVar, getObjectBinding, object)
 				&& alreadyBoundOrConstant(bindings, normalizedContextVar, getContextBinding, contextValue);
 	}
 
+	private static boolean alreadyBoundOrConstant(BindingSet bindings, Var var, Value value) {
+		if (var == null || var.isConstant()) {
+			return true;
+		}
+		return value != null && (var.hasValue() ? bindings.getValue(var.getName()) == value
+				: bindings.hasBinding(var.getName()));
+	}
+
 	/**
-	 * For an unvalued var the operand value was read from {@code bindings} through the context accessor, so a non-null
-	 * value already proves the binding exists. A valued var must find that exact value bound in {@code bindings}.
+	 * For a direct-read context, a non-null operand for an unvalued var proves the binding exists. A valued var must
+	 * find that exact value bound in the row.
 	 */
 	private static boolean alreadyBoundOrConstant(BindingSet bindings, Var var,
 			Function<BindingSet, Value> getValuedVarBinding, Value value) {
