@@ -164,6 +164,13 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				}
 			}
 
+			// Do not shadow a binding that may already be supplied by the caller.
+			// A later filter simplification can otherwise mistake the replacement for a proof of equality.
+			var incoming = bindingAnalysis.contextAt(filter);
+			if (isIncomingVar(leftArg, incoming) || isIncomingVar(rightArg, incoming)) {
+				return;
+			}
+
 			// Binding or renaming removes the filter, so each variable must be bound by the filter's own argument. A
 			// variable supplied only by an incoming row (OPTIONAL left side, EXISTS correlation) would otherwise lose
 			// its constraint and be overwritten.
@@ -185,6 +192,10 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				// Two unbound variables, rename rightArg to leftArg
 				renameVar((Var) rightArg, (Var) leftArg, filter);
 			}
+		}
+
+		private boolean isIncomingVar(ValueExpr expression, QueryAlgebraBindingAnalysis.ReadOnlyContext input) {
+			return expression instanceof Var var && !var.hasValue() && input.maybeBoundNames().contains(var.getName());
 		}
 
 		private boolean isProvenUnbound(ValueExpr valueExpr, QueryAlgebraBindingAnalysis.OutputFacts facts,
