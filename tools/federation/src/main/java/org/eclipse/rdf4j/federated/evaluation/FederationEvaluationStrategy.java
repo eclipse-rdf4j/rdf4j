@@ -143,6 +143,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -2000,7 +2001,8 @@ public class FederationEvaluationStrategy extends StrictEvaluationStrategy {
 			((RepositoryFederatedService) fs).setBoundJoinBlockSize(0);
 		}
 		return fs.evaluate(service.getService(), new CollectionIteration<>(bindings),
-				service.getService().getBaseURI());
+				service.getService().getBaseURI(),
+				ServiceEvaluationContext.of(FedXUtil.toRdfDataset(service.getQueryInfo().getDataset())));
 	}
 
 	@Deprecated(forRemoval = true)
