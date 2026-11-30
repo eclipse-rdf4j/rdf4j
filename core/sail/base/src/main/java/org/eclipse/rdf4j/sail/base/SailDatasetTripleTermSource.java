@@ -95,6 +95,13 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 		return stableReadPlan();
 	}
 
+	@Override
+	public boolean statementContextsWitnessGraphMembership() {
+		// SailDataset enumerates all contexts used to store statements. Require the same materialized read view
+		// for the lookup, including every branch of a union, and exclude adapters that replace either operation.
+		return hasStableStatementRelation();
+	}
+
 	/** Whether this adapter certifies a stable statement relation and graph catalog for its whole dataset. */
 	@InternalUseOnly
 	public final boolean hasStableStatementRelation() {

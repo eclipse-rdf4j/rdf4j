@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluatio
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext.ActiveGraph;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOwner;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PositiveGraphBody;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictedInvocation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint;
@@ -82,6 +83,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	private final BodyRestrictionSpecializer specializer;
 	private final PreparedRestrictionPlan restrictionPlan;
 	private final Runnable fixedBodyValidator;
+	private final boolean statementWitness;
 	private volatile Optional<Resource> cachedFixedSelection;
 	private volatile QueryEvaluationStep fixedBody;
 
@@ -98,7 +100,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	public static QueryEvaluationStep supply(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer) {
-		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null);
+		return new GraphQueryEvaluationStep(graph, source, context, childPreparer, null, null, null, false);
 	}
 
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
@@ -109,15 +111,22 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	@InternalUseOnly
 	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
 			QueryEvaluationContext context, BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator) {
+		return supply(graph, strategy, source, context, specializer, fixedBodyValidator, false);
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Graph graph, EvaluationStrategy strategy, TripleSource source,
+			QueryEvaluationContext context, BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator,
+			boolean standardGraphBodyEvaluation) {
 		return new GraphQueryEvaluationStep(graph, source, context,
 				(operand, operandContext) -> precompileWithAdmittedInputs(strategy, operand, operandContext), strategy,
-				specializer, fixedBodyValidator);
+				specializer, fixedBodyValidator, standardGraphBodyEvaluation);
 	}
 
 	private GraphQueryEvaluationStep(Graph graph, TripleSource source, QueryEvaluationContext context,
 			BiFunction<TupleExpr, QueryEvaluationContext, QueryEvaluationStep> childPreparer,
 			EvaluationStrategy strategy,
-			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator) {
+			BodyRestrictionSpecializer specializer, Runnable fixedBodyValidator, boolean standardGraphBodyEvaluation) {
 		this.graph = graph;
 		this.childPreparer = childPreparer;
 		this.source = source;
@@ -142,7 +151,15 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				&& graph.getGraphName().getValue() instanceof IRI && !graph.getGraphName().hasApiInputOrigin()
 				&& !graph.isRuntimeTelemetryEnabled() && !strategy.isTrackTime() && !strategy.isTrackResultSize()
 				&& isReusableFixedBody(graph.getArg()) ? fixedBodyValidator : null;
+		this.statementWitness = standardGraphBodyEvaluation && !graph.getGraphName().isConstant() && namedGraphs == null
+				&& source instanceof StatementRestrictionSourceProvider provider
+				&& provider.statementContextsWitnessGraphMembership()
+				&& PositiveGraphBody.of(graph.getArg()) == PositiveGraphBody.WITNESSED;
 		this.restrictionPlan = prepareRestrictionPlan();
+	}
+
+	private boolean canSelectFromStatement(Resource name) {
+		return statementWitness && name instanceof IRI && !isDefaultAlias(name);
 	}
 
 	private static boolean isReusableFixedBody(TupleExpr body) {
@@ -221,9 +238,10 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 
 	private boolean isMember(Resource graphName) {
 		if (namedGraphs != null) {
-			return namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
+			return graphName instanceof IRI ? namedGraphs.contains(graphName)
+					: namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
 		}
-		if (isDefaultAlias(graphName)) {
+		if (isDefaultAlias(graphName) || canSelectFromStatement(graphName)) {
 			return true;
 		}
 		try (CloseableIteration<? extends Resource> names = source.getContextIDs()) {
@@ -385,6 +403,11 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						// The selected GRAPH invocation owns the shared catalog cursor.
 					}
 				};
+			}
+			if (required instanceof IRI && (namedGraphs != null || canSelectFromStatement(required))) {
+				// Keep ENUMERATED selector semantics. The frame supplies a context parameter, never body input.
+				return namedGraphs != null && !namedGraphs.contains(required) ? new EmptyIteration<>()
+						: new SingletonIteration<>(capture(required));
 			}
 			// A frame filters the original enumeration with ordinary term equality. The catalog yields each name
 			// once, so an exact seek can stop as soon as its name has been seen. Retain the source's representative.

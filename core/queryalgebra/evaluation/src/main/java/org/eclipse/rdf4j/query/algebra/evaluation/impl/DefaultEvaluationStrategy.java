@@ -1476,6 +1476,15 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/**
+	 * Certifies that ordinary positive GRAPH bodies use the selected source's statement relation. A strategy providing
+	 * virtual statement answers must keep the named-graph membership guard.
+	 */
+	@InternalUseOnly
+	protected boolean usesStandardGraphBodyEvaluation() {
+		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
+	/**
 	 * Allows reuse of ordinary fixed GRAPH bodies compiled for a stable statement snapshot. An implementation must use
 	 * the standard statement and UNION preparation and supply a validator for every evaluation of the reused step.
 	 */
@@ -1695,7 +1704,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			throws QueryEvaluationException {
 		if (expr instanceof Graph graph) {
 			return GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
-					this::specializeGraphBodyRestriction, fixedGraphBodyReuseValidator());
+					this::specializeGraphBodyRestriction, fixedGraphBodyReuseValidator(),
+					usesStandardGraphBodyEvaluation());
 		} else if (expr instanceof Projection) {
 			return prepare((Projection) expr, context);
 		} else if (expr instanceof MultiProjection) {

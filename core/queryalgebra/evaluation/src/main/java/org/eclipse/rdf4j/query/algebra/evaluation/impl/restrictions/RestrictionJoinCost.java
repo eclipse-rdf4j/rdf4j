@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Prices a certified join in estimated row visits plus cursor opens. No estimate participates in proof admission. */
 public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, double opens, double fullProbeWork,
@@ -44,6 +45,23 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		}
 		double outerRows = rows(outer, stats);
 		double independent = independentWork(innerRows, outerRows);
+		if (graph != null && !graph.getGraphName().hasValue() && outerRows > 1
+				&& outer.getBindingNames().contains(graph.getGraphName().getName())) {
+			var facts = bindingAnalysis.outputFacts(outer, bindingAnalysis.rootContext());
+			BindingSet uniform = uniformFrame(candidate.layout(), facts);
+			if (uniform != null && uniform.hasBinding(graph.getGraphName().getName())
+					&& PositiveGraphBody.of(graph.getArg()) != PositiveGraphBody.UNSUPPORTED) {
+				double matched = leaf == null ? Math.sqrt(innerRows)
+						: cardinality(stats, leaf, graph.getGraphName(), uniform);
+				long keyBytes = RestrictionResultCache.keyBytes(candidate.layout().capture(uniform, null));
+				if (keyBytes >= 0 && keyBytes + matched
+						* cachedRowBytes(candidate.layout().size()) <= RestrictionResultCache.MAX_ACCOUNTED_BYTES) {
+					// Price the one reusable frame, regardless of supplier order. Execution still probes and
+					// caches by the actual row, so a prepared estimate never substitutes a semantic binding.
+					return choose(true, true, 1, 1 + matched, independent, 1 + Math.min(1, matched), innerRows, inner);
+				}
+			}
+		}
 		// A possible output name does not imply a bound key on every row (notably after OPTIONAL).
 		// Without an assured seek, price each probe as an unrestricted read of the original relation.
 		boolean assuredSeek = !Collections.disjoint(outer.getAssuredBindingNames(), candidate.seekNames());
@@ -59,6 +77,24 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		double workPerProbe = 1 + (assuredSeek ? Math.sqrt(innerRows) : innerRows);
 		double probe = outerRows * workPerProbe;
 		return choose(assuredSeek, false, outerRows, probe, independent, workPerProbe, innerRows, inner);
+	}
+
+	private static BindingSet uniformFrame(RestrictionLayout layout, QueryAlgebraBindingAnalysis.OutputFacts facts) {
+		if (!facts.possibleOutputsKnown() || !facts.guaranteedOutputsKnown()) {
+			return null;
+		}
+		MapBindingSet frame = new MapBindingSet();
+		for (int i = 0; i < layout.size(); i++) {
+			String name = layout.name(i);
+			if (facts.possibleOutputs().contains(name)) {
+				Value value = facts.fixedValues().get(name);
+				if (value == null || !facts.guaranteedOutputs().contains(name)) {
+					return null;
+				}
+				frame.addBinding(name, value);
+			}
+		}
+		return frame;
 	}
 
 	/**

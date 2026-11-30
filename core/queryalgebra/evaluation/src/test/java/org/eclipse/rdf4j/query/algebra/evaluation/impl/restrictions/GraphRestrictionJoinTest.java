@@ -24,6 +24,7 @@ import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal.BaseDirection;
 import org.eclipse.rdf4j.model.Resource;
@@ -59,6 +60,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -283,6 +285,167 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
+	void boundSelectorUsesStatementAsMembershipWitness() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, GRAPH, other)));
+		String body = "VALUES ?g { :G :G :missing } GRAPH ?g { ?g :p ?o }";
+		BindingSet expected = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(source, parse("?g ?o", body))).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+		assertThat(source.accesses).extracting(Access::contexts)
+				.contains(List.of(GRAPH))
+				.doesNotContain(List.of(other));
+	}
+
+	@Test
+	void membershipWitnessComposesThroughMandatoryJoinsAndUnions() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(GRAPH, GRAPH, GRAPH, GRAPH)));
+		String body = "VALUES ?g { :G :missing } GRAPH ?g { "
+				+ "{ VALUES ?g { :G :other } ?g :p ?g } UNION { ?s ?g ?o } UNION { ?s :p ?g } }";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactly(expected, expected, expected);
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void unboundSelectorEnumeratesAlongsideBoundAndDuplicateRows() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		String body = "VALUES ?g { :G UNDEF :G :missing } GRAPH ?g { ?g :p ?g }";
+		BindingSet first = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactlyInAnyOrder(
+				first, first, first, row(Map.of("g", other)));
+		assertThat(source.catalogOpens).isEqualTo(1);
+		assertThat(source.catalogCloses).isEqualTo(1);
+	}
+
+	@Test
+	void aSuccessfulStatementFreeBranchKeepsTheGraphGuard() {
+		IRI empty = iri("empty");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, empty), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		for (String pattern : List.of("{}", "VALUES ?x { 1 }", "{ ?s :p ?o } UNION { VALUES ?x { 1 } }",
+				"OPTIONAL { ?s :p ?o }", "GRAPH :G { ?s :p ?o }")) {
+			source.resetObservations();
+			String body = "VALUES ?g { :empty :missing } GRAPH ?g { " + pattern + " }";
+			assertThat(evaluate(source, parse("?g", body))).as(pattern).containsExactly(row(Map.of("g", empty)));
+			assertThat(source.catalogOpens).as(pattern).isPositive();
+		}
+	}
+
+	@Test
+	void explicitDatasetExcludesAStoredStatementWitness() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(other);
+		String body = "VALUES ?g { :G :other } GRAPH ?g { ?g :p ?g }";
+		assertThat(evaluate(source, parse("?g", body), dataset, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).containsExactly(row(Map.of("g", other)));
+		assertThat(source.accesses).extracting(Access::contexts).doesNotContain(List.of(GRAPH));
+	}
+
+	@Test
+	void optimizedCompetingSuppliersSelectOnlyTheirCompatibleGraph() {
+		IRI other = iri("other");
+		IRI selects = iri("selects");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("source"), selects, GRAPH),
+				VF.createStatement(iri("source"), selects, other),
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, GRAPH, other)));
+		var stats = new EvaluationStatistics();
+		var strategy = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		var input = EmptyBindingSet.getInstance();
+		String body = "?source :selects ?g . VALUES ?g { :G :G } GRAPH ?g { ?g :p ?o }";
+		var plan = strategy.optimize(parse("?g ?o", body), stats, input);
+		BindingSet expected = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(strategy, plan, input)).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void selectingAGraphDoesNotExposeSupplierBindingsInsideItsBody() {
+		IRI subject = iri("subject");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(subject, PREDICATE, subject, GRAPH)));
+		String supplier = "VALUES (?g ?outer) { (:G :other) } GRAPH ?g { ";
+		for (String name : List.of("?g", "?outer")) {
+			assertThat(evaluate(source, parse("?g", supplier + "?s :p ?o FILTER(BOUND(" + name + ")) }")))
+					.as(name)
+					.isEmpty();
+		}
+		assertThat(evaluate(source, parse("?g ?z",
+				supplier + "?s :p ?o BIND(COALESCE(?g, :fallback) AS ?z) }")))
+						.containsExactly(row(Map.of("g", GRAPH, "z", iri("fallback"))));
+		assertThat(evaluate(source, parse("?g", supplier + "?x :p :subject MINUS { ?y :p :subject } }")))
+				.containsExactly(row(Map.of("g", GRAPH)));
+	}
+
+	@Test
+	void sourceMustCertifyThatAStatementWitnessesMembership() {
+		IRI hidden = iri("hidden");
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH),
+				List.of(VF.createStatement(hidden, PREDICATE, hidden, hidden)));
+		String body = "VALUES ?g { :hidden } GRAPH ?g { ?g :p ?g }";
+		assertThat(evaluate(source, parse("?g", body))).isEmpty();
+		assertThat(source.catalogOpens).isEqualTo(1);
+		assertThat(source.accesses).isEmpty();
+	}
+
+	@Test
+	void invocationSelectorKeepsItsOriginalCorrelationEnvironment() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, other, GRAPH)));
+		String body = "GRAPH ?g { ?g :p ?o }";
+		BindingSet input = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(source, parse("?g ?o", body), null, input, GraphJoinOptimization.AUTO))
+				.containsExactly(input);
+		assertThat(evaluate(source, parse("?g ?o", body), null, row(Map.of("g", GRAPH, "o", GRAPH)),
+				GraphJoinOptimization.AUTO)).isEmpty();
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void customStatementAnswersKeepTheirCatalogGuard() {
+		RecordingTripleSource source = witnessedSource(List.of(), List.of());
+		var strategy = new DefaultEvaluationStrategy(source, null, null) {
+			@Override
+			protected boolean usesStandardPreparation() {
+				return true;
+			}
+
+			@Override
+			protected QueryEvaluationStep prepare(StatementPattern pattern, QueryEvaluationContext context) {
+				// The extension answers a ground pattern from its own relation.
+				return SingletonIteration::new;
+			}
+		};
+		var query = parse("?g", "GRAPH ?g { :s :p :o }");
+		assertThat(evaluate(strategy, query, row(Map.of("g", GRAPH)))).isEmpty();
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {
+		return new RecordingTripleSource(contexts, statements) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+		};
+	}
+
+	@Test
 	void graphSelectorProbesShareTheCatalogAcrossDistinctKeys() {
 		List<Resource> graphs = IntStream.range(0, 128).mapToObj(index -> (Resource) iri("graph" + index)).toList();
 		IRI subject = iri("subject");
@@ -481,7 +644,7 @@ class GraphRestrictionJoinTest {
 		IRI defaultObject = iri("default");
 		IRI physicalObject = iri("physical");
 		for (IRI alias : List.of(RDF4J.NIL, SESAME.NIL)) {
-			RecordingTripleSource source = new RecordingTripleSource(List.of(alias), List.of(
+			RecordingTripleSource source = witnessedSource(List.of(alias), List.of(
 					VF.createStatement(subject, PREDICATE, defaultObject),
 					VF.createStatement(subject, PREDICATE, physicalObject, alias)));
 			SimpleDataset explicit = new SimpleDataset();

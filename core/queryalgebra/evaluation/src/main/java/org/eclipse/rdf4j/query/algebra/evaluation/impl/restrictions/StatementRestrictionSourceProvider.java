@@ -33,6 +33,14 @@ public interface StatementRestrictionSourceProvider {
 	}
 
 	/**
+	 * A match in an ordinary IRI context proves that the same IRI occurs in this read view's graph catalog. Sources
+	 * that synthesize statements for uncatalogued contexts must retain the membership lookup.
+	 */
+	default boolean statementContextsWitnessGraphMembership() {
+		return false;
+	}
+
+	/**
 	 * Certifies standard paths over this view's finite materialized relation and its top-level subject/object nodes.
 	 */
 	default StatementRestrictionSourcePlan preparePathRestriction(OriginalPathDescriptor syntax,
