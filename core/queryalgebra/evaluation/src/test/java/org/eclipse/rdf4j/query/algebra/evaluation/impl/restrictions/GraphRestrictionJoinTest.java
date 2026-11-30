@@ -340,7 +340,12 @@ class GraphRestrictionJoinTest {
 		RecordingTripleSource source = witnessedSource(List.of(GRAPH, empty), List.of(
 				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
 		for (String pattern : List.of("{}", "VALUES ?x { 1 }", "{ ?s :p ?o } UNION { VALUES ?x { 1 } }",
-				"OPTIONAL { ?s :p ?o }", "GRAPH :G { ?s :p ?o }")) {
+				"OPTIONAL { ?s :p ?o }", "GRAPH :G { ?s :p ?o }", "BIND(1 AS ?x)",
+				"SELECT ?x WHERE { BIND(1 AS ?x) }",
+				"SELECT REDUCED ?x WHERE { BIND(1 AS ?x) } ORDER BY ?x LIMIT 1",
+				"SELECT ?x WHERE { BIND(1 AS ?x) } GROUP BY ?x",
+				"SELECT (COUNT(*) AS ?count) WHERE { }", ":anchor :p* :anchor",
+				"GRAPH :G { BIND(1 AS ?x) }")) {
 			source.resetObservations();
 			String body = "VALUES ?g { :empty :missing } GRAPH ?g { " + pattern + " }";
 			assertThat(evaluate(source, parse("?g", body))).as(pattern).containsExactly(row(Map.of("g", empty)));
@@ -735,6 +740,38 @@ class GraphRestrictionJoinTest {
 			source.resetObservations();
 			assertThat(evaluate(source, parse("?g", driver + body + " }"))).as(body).isEmpty();
 			assertThat(source.catalogOpens).as(body).isZero();
+		}
+	}
+
+	@Test
+	void proofSafeBodiesDeferMembershipUntilCompatibleOutput() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String driver = "VALUES ?g { :missing } GRAPH ?g { ";
+		for (String body : List.of("BIND(:different AS ?g)",
+				"SELECT ?g WHERE { BIND(:different AS ?g) }",
+				"SELECT REDUCED ?g WHERE { BIND(:different AS ?g) } ORDER BY ?g LIMIT 1",
+				"SELECT ?g WHERE { BIND(:different AS ?g) } GROUP BY ?g",
+				"SELECT (:different AS ?g) (COUNT(*) AS ?count) WHERE { }",
+				"BIND(:different AS ?g) :anchor :p* :anchor")) {
+			source.resetObservations();
+			TupleExpr query = parse("?g", driver + body + " }");
+			Graph graph = graphOperand(query);
+			assertThat(GraphBodyMembership.of(graph.getArg())).as("%s membership", body)
+					.isEqualTo(GraphBodyMembership.GUARDED);
+			assertThat(evaluate(source, query)).as(body).isEmpty();
+			assertThat(source.catalogOpens).as("%s catalog opens", body).isZero();
+		}
+
+		TupleExpr nested = parse("?g", driver + "GRAPH :G { VALUES ?x {} } }");
+		assertThat(GraphBodyMembership.of(graphOperand(nested).getArg()))
+				.isEqualTo(GraphBodyMembership.GUARDED);
+
+		for (String body : List.of("BIND(UUID() AS ?identity)",
+				"SERVICE SILENT <urn:gbj:remote> { ?s :p ?o }",
+				"SERVICE <urn:gbj:remote> { ?s :p ?o }")) {
+			TupleExpr query = parse("?g", driver + body + " }");
+			assertThat(GraphBodyMembership.of(graphOperand(query).getArg())).as("%s membership", body)
+					.isEqualTo(GraphBodyMembership.UNSUPPORTED);
 		}
 	}
 

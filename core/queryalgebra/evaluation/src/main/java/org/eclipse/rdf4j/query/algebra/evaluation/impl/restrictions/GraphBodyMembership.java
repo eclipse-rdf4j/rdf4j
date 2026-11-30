@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -26,10 +27,13 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
- * Membership rule for a side-effect-free GRAPH body. A witnessed body produces no solutions without a statement in its
- * active graph (or is identically empty). A guarded body can succeed in an empty graph.
+ * Membership rule for a repeatable GRAPH body. A witnessed body produces no solutions without a statement in its active
+ * graph (or is identically empty). A guarded body can succeed in an empty graph, so its named-graph membership check is
+ * deferred until the first output compatible with the retained selector. Unsupported bodies may expose effects or fatal
+ * errors if evaluated before that check.
  */
 @InternalUseOnly
 public enum GraphBodyMembership {
@@ -38,6 +42,23 @@ public enum GraphBodyMembership {
 	WITNESSED;
 
 	public static GraphBodyMembership of(TupleExpr body) {
+		var safety = QueryEvaluationUtility.querySafetySnapshot(body, QueryExecutionPolicy.EXPERIMENTAL);
+		return of(body, safety);
+	}
+
+	private static GraphBodyMembership of(TupleExpr body, QueryEvaluationUtility.QuerySafetySnapshot safety) {
+		GraphBodyMembership structural = structural(body, safety);
+		if (structural != UNSUPPORTED
+				|| !safety.isRepeatable(body) || safety.mayRaiseQueryFatalError(body)) {
+			return structural;
+		}
+		// The exact guard-removal criterion depends on the joined candidate bag, not its syntax. A repeatable,
+		// non-fatal body may be evaluated before membership and checked by the final GRAPH compatibility gate.
+		return GUARDED;
+	}
+
+	private static GraphBodyMembership structural(TupleExpr body,
+			QueryEvaluationUtility.QuerySafetySnapshot safety) {
 		if (body.getClass() == StatementPattern.class) {
 			StatementPattern statement = (StatementPattern) body;
 			return statement.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
@@ -59,13 +80,16 @@ public enum GraphBodyMembership {
 		}
 		if (body.getClass() == Filter.class) {
 			Filter filter = (Filter) body;
-			return RestrictionCompiler.movable(filter.getCondition()) ? of(filter.getArg()) : UNSUPPORTED;
+			return safety.isRepeatable(filter.getCondition()) && !safety.mayRaiseQueryFatalError(filter.getCondition())
+					? of(filter.getArg(), safety)
+					: UNSUPPORTED;
 		}
 		if (body.getClass() == Projection.class || body.getClass() == Distinct.class) {
-			return of(((UnaryTupleOperator) body).getArg());
+			return of(((UnaryTupleOperator) body).getArg(), safety);
 		}
 		if (body.getClass() == LeftJoin.class && ((LeftJoin) body).hasCondition()
-				&& !RestrictionCompiler.movable(((LeftJoin) body).getCondition())) {
+				&& (!safety.isRepeatable(((LeftJoin) body).getCondition())
+						|| safety.mayRaiseQueryFatalError(((LeftJoin) body).getCondition()))) {
 			return UNSUPPORTED;
 		}
 		if (body.getClass() != Join.class && body.getClass() != Union.class
@@ -73,8 +97,8 @@ public enum GraphBodyMembership {
 			return UNSUPPORTED;
 		}
 		BinaryTupleOperator binary = (BinaryTupleOperator) body;
-		GraphBodyMembership left = of(binary.getLeftArg());
-		GraphBodyMembership right = of(binary.getRightArg());
+		GraphBodyMembership left = of(binary.getLeftArg(), safety);
+		GraphBodyMembership right = of(binary.getRightArg(), safety);
 		if (left == UNSUPPORTED || right == UNSUPPORTED) {
 			return UNSUPPORTED;
 		}
