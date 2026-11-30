@@ -259,7 +259,7 @@ class MemoryQueryBindingRewriteTest {
 	void rejectsUnsafeIndependentScopesAndAssignmentTargets() {
 		for (String query : new String[] {
 				"SELECT ?instance WHERE { { SELECT ?instance WHERE { ?instance a ?type } } }",
-				"SELECT ?instance WHERE { SERVICE <urn:endpoint> { ?instance a ?type } }",
+				"SELECT ?instance WHERE { { SELECT ?instance WHERE { SERVICE <urn:endpoint> { ?instance a ?type } } } }",
 				"SELECT ?type WHERE { BIND(<urn:other> AS ?type) }",
 				"SELECT (<urn:other> AS ?type) WHERE { ?instance a ?type }",
 				"SELECT ?instance ?type WHERE { OPTIONAL { ?instance a ?type } }" }) {

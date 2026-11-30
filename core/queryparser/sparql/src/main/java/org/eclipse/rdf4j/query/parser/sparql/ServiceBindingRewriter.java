@@ -19,7 +19,6 @@ import static org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries.containsType;
 import static org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries.initialMapping;
 import static org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries.unsupportedBindings;
 
-import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -28,7 +27,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import org.eclipse.rdf4j.common.net.ParsedIRI;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -45,7 +43,6 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTDescribeQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTExistsFunc;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTGraphGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTGraphPatternGroup;
-import org.eclipse.rdf4j.query.parser.sparql.ast.ASTIRI;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTInlineData;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTLabeledTripleTerm;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTLateralGraphPattern;
@@ -53,7 +50,6 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTMinusGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTNotExistsFunc;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTOptionalGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTProjectionElem;
-import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQName;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTSelectQuery;
@@ -63,7 +59,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUnionGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTVar;
 import org.eclipse.rdf4j.query.parser.sparql.ast.Node;
 
-/** Plans source edits for API bindings read by standard SPARQL SERVICE requests. */
+/** Plans source edits for API bindings read by SPARQL SERVICE patterns. */
 final class ServiceBindingRewriter {
 
 	private final ASTQueryContainer container;
@@ -147,8 +143,6 @@ final class ServiceBindingRewriter {
 			ASTVar variable = selector instanceof ASTVar var ? var : null;
 			if (variable != null) {
 				bindSelector(service, variable.getName());
-			} else if (!isHttpEndpoint(selector)) {
-				throw unsupportedBindings("SERVICE requires a fixed SPARQL HTTP endpoint");
 			}
 
 			Node body = service.jjtGetChild(1);
@@ -180,8 +174,8 @@ final class ServiceBindingRewriter {
 	}
 
 	private void bindSelector(ASTServiceGraphPattern service, String name) {
-		if (!(bindings.getValue(name) instanceof IRI iri) || !isAbsoluteHttpEndpoint(iri)) {
-			throw unsupportedBindings("SERVICE selector requires a bound absolute HTTP(S) IRI");
+		if (!(bindings.getValue(name) instanceof IRI)) {
+			throw unsupportedBindings("SERVICE selector requires a bound IRI");
 		}
 		Node scope = service.jjtGetParent();
 		serviceOutputs.add(name);
@@ -477,15 +471,6 @@ final class ServiceBindingRewriter {
 		}
 	}
 
-	private static boolean isAbsoluteHttpEndpoint(IRI iri) {
-		try {
-			var endpoint = new ParsedIRI(iri.stringValue());
-			return hasHttpScheme(endpoint) && endpoint.getHost() != null && !endpoint.getHost().isEmpty();
-		} catch (URISyntaxException invalid) {
-			return false;
-		}
-	}
-
 	private void planOptionalMappings(Node scope, Set<String> local) {
 		Set<String> direct = new LinkedHashSet<>();
 		List<ASTOptionalGraphPattern> branches = new ArrayList<>();
@@ -679,37 +664,6 @@ final class ServiceBindingRewriter {
 	private static boolean containsBlankNode(Value value) {
 		return value instanceof BNode || value instanceof TripleTerm triple
 				&& (containsBlankNode(triple.getSubject()) || containsBlankNode(triple.getObject()));
-	}
-
-	private boolean isHttpEndpoint(Node selector) {
-		String iri;
-		if (selector instanceof ASTIRI constant) {
-			iri = constant.getValue();
-		} else if (selector instanceof ASTQName qname) {
-			String name = qname.getValue();
-			int colon = name.indexOf(':');
-			iri = container.getPrefixDeclList()
-					.stream()
-					.filter(declaration -> declaration.getPrefix().equals(name.substring(0, colon)))
-					.map(declaration -> declaration.getIRI().getValue()
-							+ PrefixDeclProcessor.unescapeLocalName(name.substring(colon + 1)))
-					.findFirst()
-					.orElse(null);
-		} else {
-			return false;
-		}
-		if (iri == null) {
-			return false;
-		}
-		ParsedIRI endpoint = ParsedIRI.create(iri);
-		if (endpoint.getScheme() == null && container.getBaseDecl() != null) {
-			endpoint = ParsedIRI.create(container.getBaseDecl().getIRI()).resolve(endpoint);
-		}
-		return hasHttpScheme(endpoint);
-	}
-
-	private static boolean hasHttpScheme(ParsedIRI endpoint) {
-		return "http".equalsIgnoreCase(endpoint.getScheme()) || "https".equalsIgnoreCase(endpoint.getScheme());
 	}
 
 	private ServiceQuerySource serviceSource() {

@@ -579,17 +579,50 @@ class ScopedServiceValuesTest {
 	}
 
 	@Test
-	void unsupportedSelectorTermsDoNotSendAnHttpRequest() throws IOException {
+	void literalSelectorDoesNotSendAnHttpRequest() throws IOException {
 		try (var fixture = new QueryEndpointPair(); var client = fixture.client.getConnection()) {
 			var query = client.prepareTupleQuery("""
 					SELECT * WHERE { SERVICE ?endpoint { ?s <urn:label> ?label } }
 					""");
-			for (Value endpoint : List.of(VF.createLiteral(fixture.serviceUrl), iri("opaque"),
-					VF.createIRI("http:opaque"))) {
-				query.setBinding("endpoint", endpoint);
-				assertThatThrownBy(query::evaluate).isInstanceOf(UnsupportedOperationException.class);
-			}
+			query.setBinding("endpoint", VF.createLiteral(fixture.serviceUrl));
+			assertThatThrownBy(query::evaluate).isInstanceOf(UnsupportedOperationException.class);
 			assertThat(fixture.queryRequests).isEmpty();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void queryApiDoesNotValidateVendorServiceEndpoint(boolean variableSelector) throws IOException {
+		String endpoint = "tag:stardog:api:search:textMatch";
+		String token = "((+(Germany OR Germany*)))";
+		try (var fixture = new QueryEndpointPair(true); var connection = fixture.client.getConnection()) {
+			var query = connection.prepareTupleQuery("""
+					SELECT * WHERE {
+					  VALUES ?keyProp { <https://schema.org/name> <http://www.w3.org/2000/01/rdf-schema#label> }
+					  ?candidate a ?type .
+					  ?candidate ?keyProp ?key .
+					  FILTER ISLITERAL (?key)
+					  SERVICE %s {
+					    [] <tag:stardog:api:search:query> ?__token__ ;
+					       <tag:stardog:api:search:score> ?score_private ;
+					       <tag:stardog:api:search:result> ?key .
+					  }
+					}
+					""".formatted(variableSelector ? "?endpoint" : "<" + endpoint + ">"));
+			query.setBinding("__token__", VF.createLiteral(token));
+			if (variableSelector) {
+				query.setBinding("endpoint", VF.createIRI(endpoint));
+			}
+			try (var result = query.evaluate()) {
+				assertThat(result.hasNext()).isFalse();
+			}
+			assertThat(fixture.queryRequests).singleElement().satisfies(request -> {
+				assertThat(request).contains("SELECT *", "<" + endpoint + ">", "VALUES (?__token__ ", token,
+						"<tag:stardog:api:search:query> ?__token__",
+						"<tag:stardog:api:search:result> ?key");
+				assertThat(request).contains(variableSelector ? "SERVICE ?endpoint" : "SERVICE <" + endpoint + ">");
+			});
+			assertThat(fixture.serviceRequests).isEmpty();
 		}
 	}
 
@@ -1525,19 +1558,35 @@ class ScopedServiceValuesTest {
 		}
 	}
 
+	private static String readQuery(HttpExchange exchange) throws IOException {
+		String parameters = exchange.getRequestURI().getRawQuery();
+		if (parameters == null) {
+			parameters = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+		}
+		return Arrays.stream(parameters.split("&"))
+				.filter(parameter -> parameter.startsWith("query="))
+				.map(parameter -> URLDecoder.decode(parameter.substring("query=".length()), StandardCharsets.UTF_8))
+				.findFirst()
+				.orElseThrow();
+	}
+
+	private static void captureQuery(HttpExchange exchange, ConcurrentLinkedQueue<String> requests) throws IOException {
+		try (exchange) {
+			requests.add(readQuery(exchange));
+			byte[] response = """
+					<sparql xmlns="http://www.w3.org/2005/sparql-results#"><head/><results/></sparql>
+					""".getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set("Content-Type", TupleQueryResultFormat.SPARQL.getDefaultMIMEType());
+			exchange.sendResponseHeaders(200, response.length);
+			exchange.getResponseBody().write(response);
+		}
+	}
+
 	private static void respond(HttpExchange exchange, SailRepository repository,
 			ConcurrentLinkedQueue<String> requests)
 			throws IOException {
 		try (exchange; var connection = repository.getConnection()) {
-			String parameters = exchange.getRequestURI().getRawQuery();
-			if (parameters == null) {
-				parameters = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-			}
-			String query = Arrays.stream(parameters.split("&"))
-					.filter(parameter -> parameter.startsWith("query="))
-					.map(parameter -> URLDecoder.decode(parameter.substring("query=".length()), StandardCharsets.UTF_8))
-					.findFirst()
-					.orElseThrow();
+			String query = readQuery(exchange);
 			var response = new ByteArrayOutputStream();
 			String contentType;
 			var operation = connection.prepareQuery(query);
@@ -1577,6 +1626,10 @@ class ScopedServiceValuesTest {
 		private final String serviceUrl;
 
 		private QueryEndpointPair() throws IOException {
+			this(false);
+		}
+
+		private QueryEndpointPair(boolean captureOnly) throws IOException {
 			try (var connection = serviceEndpoint.getConnection()) {
 				connection.add(iri("match"), iri("label"), VF.createLiteral("needle"));
 				connection.add(iri("other"), iri("label"), VF.createLiteral("other"));
@@ -1588,7 +1641,8 @@ class ScopedServiceValuesTest {
 			base = "http://127.0.0.1:" + server.getAddress().getPort();
 			serviceUrl = base + "/service";
 			client = new SPARQLRepository(base + "/query");
-			server.createContext("/query", exchange -> respond(exchange, queryEndpoint, queryRequests));
+			server.createContext("/query", captureOnly ? exchange -> captureQuery(exchange, queryRequests)
+					: exchange -> respond(exchange, queryEndpoint, queryRequests));
 			server.createContext("/service", exchange -> respond(exchange, serviceEndpoint, serviceRequests));
 			server.createContext("/failure", exchange -> {
 				try (exchange) {

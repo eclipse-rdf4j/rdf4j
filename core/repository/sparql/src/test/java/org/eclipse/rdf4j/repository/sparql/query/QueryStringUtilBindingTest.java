@@ -82,7 +82,7 @@ class QueryStringUtilBindingTest {
 	void doesNotBypassNestedScopeRejectionByInliningItsTerms() {
 		for (String query : new String[] {
 				"SELECT ?instance WHERE { { SELECT ?instance WHERE { ?instance a ?type } } }",
-				"SELECT ?instance WHERE { SERVICE <urn:endpoint> { ?instance a ?type } }" }) {
+				"SELECT ?instance WHERE { { SELECT ?instance WHERE { SERVICE <urn:endpoint> { ?instance a ?type } } } }" }) {
 			assertThrows(UnsupportedOperationException.class,
 					() -> QueryStringUtil.getTupleQueryString(query, binding("type", FOAF.PERSON)));
 		}
