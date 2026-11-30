@@ -55,8 +55,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext.ActiveGraph;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMembership;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.InvocationOwner;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PositiveGraphBody;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictedInvocation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint;
@@ -83,7 +83,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	private final BodyRestrictionSpecializer specializer;
 	private final PreparedRestrictionPlan restrictionPlan;
 	private final Runnable fixedBodyValidator;
-	private final boolean statementWitness;
+	private final GraphBodyMembership bodyMembership;
 	private volatile Optional<Resource> cachedFixedSelection;
 	private volatile QueryEvaluationStep fixedBody;
 
@@ -151,15 +151,16 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				&& graph.getGraphName().getValue() instanceof IRI && !graph.getGraphName().hasApiInputOrigin()
 				&& !graph.isRuntimeTelemetryEnabled() && !strategy.isTrackTime() && !strategy.isTrackResultSize()
 				&& isReusableFixedBody(graph.getArg()) ? fixedBodyValidator : null;
-		this.statementWitness = standardGraphBodyEvaluation && !graph.getGraphName().isConstant() && namedGraphs == null
+		this.bodyMembership = standardGraphBodyEvaluation && !graph.getGraphName().isConstant() && namedGraphs == null
 				&& source instanceof StatementRestrictionSourceProvider provider
 				&& provider.statementContextsWitnessGraphMembership()
-				&& PositiveGraphBody.of(graph.getArg()) == PositiveGraphBody.WITNESSED;
+						? GraphBodyMembership.of(graph.getArg())
+						: GraphBodyMembership.UNSUPPORTED;
 		this.restrictionPlan = prepareRestrictionPlan();
 	}
 
-	private boolean canSelectFromStatement(Resource name) {
-		return statementWitness && name instanceof IRI && !isDefaultAlias(name);
+	private boolean canProbeContext(Resource name) {
+		return bodyMembership != GraphBodyMembership.UNSUPPORTED && name instanceof IRI && !isDefaultAlias(name);
 	}
 
 	private static boolean isReusableFixedBody(TupleExpr body) {
@@ -241,7 +242,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return graphName instanceof IRI ? namedGraphs.contains(graphName)
 					: namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
 		}
-		if (isDefaultAlias(graphName) || canSelectFromStatement(graphName)) {
+		if (isDefaultAlias(graphName)) {
 			return true;
 		}
 		try (CloseableIteration<? extends Resource> names = source.getContextIDs()) {
@@ -404,11 +405,16 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					}
 				};
 			}
-			if (required instanceof IRI && (namedGraphs != null || canSelectFromStatement(required))) {
+			if (required instanceof IRI && (namedGraphs != null || canProbeContext(required))) {
 				// Keep ENUMERATED selector semantics. The frame supplies a context parameter, never body input.
 				return namedGraphs != null && !namedGraphs.contains(required) ? new EmptyIteration<>()
 						: new SingletonIteration<>(capture(required));
 			}
+			Resource selected = findCatalogName(required);
+			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
+		}
+
+		private Resource findCatalogName(Resource required) {
 			// A frame filters the original enumeration with ordinary term equality. The catalog yields each name
 			// once, so an exact seek can stop as soon as its name has been seen. Retain the source's representative.
 			Resource selected = catalogByName.get(required);
@@ -421,7 +427,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					}
 				}
 			}
-			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
+			return selected;
 		}
 
 		private Resource readCatalogEntry() {
@@ -483,7 +489,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						name -> graphSlot >= 0 && name.equals(layout.name(graphSlot)) ? null : name);
 				body = new PreparedBody(plan, plan.open(input, owner.child()), transfer);
 				graph.setStringMetricActual("graphRestrictionBodyCertificate", plan.blueprint().certificate());
-				if (body.invocation().requiresReplay()) {
+				// Opaque or effectful bodies require occurrence-owned replay. Certified pure bodies can be
+				// prepared again after eviction, including probes that ultimately find an absent graph.
+				if (body.invocation().requiresReplay() && bodyMembership == GraphBodyMembership.UNSUPPORTED) {
 					barriers.put(selection, body);
 				} else {
 					reusable.put(selection, body);
@@ -495,7 +503,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			} else {
 				graph.incrementLongMetricActual("graphRestrictionBodyCacheHits");
 			}
-			if (!body.invocation().hasSeekCapability() && requiresBodySeek(selection, frame)) {
+			if (!body.invocation().hasSeekCapability() && requiresBodySeek(selection.origin(), frame)) {
 				graph.setStringMetricActual("graphRestrictionRefusal", "body-capability-missing");
 				if (requiresRestriction()) {
 					throw new QueryEvaluationException("Required GRAPH body restriction could not be certified");
@@ -514,8 +522,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return body.invocation().probe(bodyFrame);
 		}
 
-		private boolean requiresBodySeek(GraphSelection selection, RestrictionFrame frame) {
-			if (graphSlot >= 0 && frame.value(graphSlot) != null && selection.origin() == SelectorOrigin.ENUMERATED) {
+		private boolean requiresBodySeek(SelectorOrigin origin, RestrictionFrame frame) {
+			if (graphSlot >= 0 && frame.value(graphSlot) != null && origin == SelectorOrigin.ENUMERATED) {
 				return false;
 			}
 			for (int slot : candidateSlots) {
@@ -591,6 +599,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 
 			private boolean childOwnsBindings;
+			private boolean membershipPending;
 			private Resource selected;
 			private boolean initialized;
 			private final Var graphName = graph.getGraphName();
@@ -628,12 +637,17 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 									return null;
 								}
 							} else {
+								// An absent name suppresses even a mandatory body capability check.
+								boolean probeFirst = canProbeContext(resource)
+										&& !(restricted != null && requiresRestriction()
+												&& restricted.requiresBodySeek(origin, frame));
 								if (restricted != null && !restricted.selects(resource, frame)
-										|| !(restricted == null ? isMember(resource)
+										|| !probeFirst && !(restricted == null ? isMember(resource)
 												: restricted.fixedMember(resource))) {
 									return null;
 								}
 								selected = capture(resource);
+								membershipPending = probeFirst && bodyMembership == GraphBodyMembership.GUARDED;
 							}
 							openChild(origin);
 						} else if (bindings.hasBinding(graphName.getName())) {
@@ -657,6 +671,18 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 							if (existing != null && !sameGraphIdentity(existing, selected)) {
 								continue;
 							}
+							if (membershipPending) {
+								// An empty or incompatible candidate contributes nothing even when the name is
+								// missing. Consult the catalog only for the first row the retained join could emit.
+								if (frame != null && !frame.accepts(row)) {
+									continue;
+								}
+								if (restricted == null ? !isMember(selected)
+										: restricted.findCatalogName(selected) == null) {
+									return null;
+								}
+								membershipPending = false;
+							}
 							MutableBindingSet result = childOwnsBindings ? (MutableBindingSet) row
 									: context.createBindingSet(row);
 							// Always pass the public graph name through the query's value ownership path before the
@@ -675,6 +701,10 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						Resource candidate = candidates.next();
 						if (candidate != null && (restricted == null || restricted.selects(candidate, frame))) {
 							selected = restricted == null ? capture(candidate) : candidate;
+							membershipPending = bodyMembership == GraphBodyMembership.GUARDED
+									&& canProbeContext(selected)
+									&& restricted != null && restricted.graphSlot >= 0
+									&& frame.value(restricted.graphSlot) != null;
 							openChild(SelectorOrigin.ENUMERATED);
 						}
 					}

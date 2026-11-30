@@ -138,10 +138,18 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 
 	private RestrictionFrame originalLeftFrame() {
 		RestrictionLayout layout = rightSeed.layout();
-		if (mode != Mode.MINUS) {
+		if (mode == Mode.INNER) {
 			return rightSeed.conjoin(layout.capture(currentLeft, capturer));
 		}
-		RestrictionFrame frame = rightSeed;
+		if (!rightSeed.isUnrestricted()
+				&& rightSeed.matchesWitness(currentLeft, mode == Mode.MINUS ? minusNames : null)) {
+			return rightSeed;
+		}
+		// Never manufacture a right witness from a key missing on the retained left row.
+		if (mode == Mode.OPTIONAL) {
+			return layout.capture(currentLeft, capturer);
+		}
+		RestrictionFrame frame = layout.unrestricted();
 		for (String name : minusNames) {
 			Value value = currentLeft.getValue(name);
 			int slot = layout.slot(name);

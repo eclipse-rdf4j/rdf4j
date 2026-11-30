@@ -14,24 +14,30 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 
 /**
- * Membership rule for a normalized positive GRAPH body. A witnessed body produces no solutions without a statement in
- * its active graph (or is identically empty). A guarded body can succeed in an empty graph.
+ * Membership rule for a side-effect-free GRAPH body. A witnessed body produces no solutions without a statement in its
+ * active graph (or is identically empty). A guarded body can succeed in an empty graph.
  */
 @InternalUseOnly
-public enum PositiveGraphBody {
+public enum GraphBodyMembership {
 	UNSUPPORTED,
 	GUARDED,
 	WITNESSED;
 
-	public static PositiveGraphBody of(TupleExpr body) {
+	public static GraphBodyMembership of(TupleExpr body) {
 		if (body.getClass() == StatementPattern.class) {
 			StatementPattern statement = (StatementPattern) body;
 			return statement.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
@@ -42,17 +48,33 @@ public enum PositiveGraphBody {
 		}
 		if (body.getClass() == SingletonSet.class || body.getClass() == BindingSetAssignment.class
 				&& ((BindingSetAssignment) body).hasRepeatableBindingSets()) {
-			// VALUES rows can be caller-owned and mutable, even if the collection is currently empty.
+			// Check the actual compatible output before requiring membership. VALUES can be mutable.
 			return GUARDED;
 		}
-		if (body.getClass() != Join.class && body.getClass() != Union.class) {
+		if (body.getClass() == Filter.class) {
+			Filter filter = (Filter) body;
+			return RestrictionCompiler.movable(filter.getCondition()) ? of(filter.getArg()) : UNSUPPORTED;
+		}
+		if (body.getClass() == Projection.class || body.getClass() == Distinct.class) {
+			return of(((UnaryTupleOperator) body).getArg());
+		}
+		if (body.getClass() == LeftJoin.class && ((LeftJoin) body).hasCondition()
+				&& !RestrictionCompiler.movable(((LeftJoin) body).getCondition())) {
+			return UNSUPPORTED;
+		}
+		if (body.getClass() != Join.class && body.getClass() != Union.class
+				&& body.getClass() != LeftJoin.class && body.getClass() != Difference.class) {
 			return UNSUPPORTED;
 		}
 		BinaryTupleOperator binary = (BinaryTupleOperator) body;
-		PositiveGraphBody left = of(binary.getLeftArg());
-		PositiveGraphBody right = of(binary.getRightArg());
+		GraphBodyMembership left = of(binary.getLeftArg());
+		GraphBodyMembership right = of(binary.getRightArg());
 		if (left == UNSUPPORTED || right == UNSUPPORTED) {
 			return UNSUPPORTED;
+		}
+		if (body instanceof LeftJoin || body instanceof Difference) {
+			// Both operators retain or discard an original left row. A right match alone proves nothing.
+			return left;
 		}
 		// Every UNION arm must witness membership. A mandatory JOIN needs just one such operand.
 		boolean witnessed = body instanceof Join ? left == WITNESSED || right == WITNESSED

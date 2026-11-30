@@ -320,10 +320,7 @@ public final class RestrictionCompiler {
 		}
 		RestrictionLayout layout = new RestrictionLayout(node.getBindingNames(), context);
 		int[] leftSlots = transfer(layout, left.layout(), Function.identity());
-		// A witness probe derives its keys from the retained original left row. Its direct transfer is empty even
-		// for shared names, since an external key must still accept an originally unbound left slot.
-		int[] rightSlots = transfer(layout, right.layout(),
-				original instanceof LeftJoin || original instanceof Difference ? name -> null : Function.identity());
+		int[] rightSlots = rightSlotTransfers(original, layout, right.layout());
 		Set<String> leftSeeks = mappedSeeks(layout, left, leftSlots);
 		Set<String> rightSeeks = externalRightSeeks(original, right.seekNames());
 		Set<String> seeks = new HashSet<>(leftSeeks);
@@ -385,6 +382,24 @@ public final class RestrictionCompiler {
 				}
 			};
 		});
+	}
+
+	private static int[] rightSlotTransfers(BinaryTupleOperator operator, RestrictionLayout output,
+			RestrictionLayout right) {
+		if (!(operator instanceof LeftJoin || operator instanceof Difference)) {
+			return transfer(output, right, Function.identity());
+		}
+		// Compatible left rows absorb their assured bindings. For MINUS retain only assured bindings in
+		// both original domains. A probe still verifies the complete witness frame against the actual left row.
+		Set<String> absorbed = operator.getLeftArg().getAssuredBindingNames();
+		if (operator instanceof Difference) {
+			absorbed = new HashSet<>(absorbed);
+			absorbed.retainAll(operator.getRightArg().getAssuredBindingNames());
+			absorbed.retainAll(MinusQueryEvaluationStep.comparisonBindingNames(operator.getLeftArg(),
+					operator.getRightArg()));
+		}
+		Set<String> names = absorbed;
+		return transfer(output, right, name -> names.contains(name) ? name : null);
 	}
 
 	private static PreparedRestrictionPlan childPlan(TupleExpr child, QueryEvaluationContext context,

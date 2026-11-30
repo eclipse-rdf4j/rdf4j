@@ -436,6 +436,81 @@ class GraphRestrictionJoinTest {
 		assertThat(source.catalogOpens).isEqualTo(1);
 	}
 
+	@Test
+	void incompatibleOrEmptyBodyNeedsNoMembershipLookup() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String driver = "VALUES ?g { :missing :G } GRAPH ?g { ";
+		for (String body : List.of("VALUES ?g { }", "VALUES ?g { :different }",
+				"{ VALUES ?g { :different } } UNION { VALUES ?g { } }")) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?g", driver + body + " }"))).as(body).isEmpty();
+			assertThat(source.catalogOpens).as(body).isZero();
+		}
+	}
+
+	@Test
+	void stableBodyOperatorsRetainTheirOriginalDomainsDuringAContextProbe() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, other, GRAPH)));
+		String driver = "VALUES (?g ?outer) { (:G :other) (:G :other) (:missing :G) } GRAPH ?g { ";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		for (String body : List.of("?g :p ?o FILTER(!BOUND(?outer))", "SELECT ?g WHERE { ?g :p ?o }",
+				"SELECT DISTINCT ?g WHERE { { ?g :p ?o } UNION { ?g :p ?o } }",
+				"?g :p ?o OPTIONAL { ?g :q ?x }", "?g :p ?o MINUS { ?g :q ?x }",
+				"?g :p ?o MINUS { ?x :p :other }")) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?g", driver + body + " }"))).as(body)
+					.containsExactly(expected, expected);
+			assertThat(source.catalogOpens).as(body).isZero();
+		}
+	}
+
+	@Test
+	void distinctKeepsRowsThatBecomeEqualOnlyAfterTheGraphMerge() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES ?g { :G :G :missing } GRAPH ?g { "
+				+ "SELECT DISTINCT ?g WHERE { VALUES ?g { UNDEF :G :G :other } } }";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactly(expected, expected, expected, expected);
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
+	void propagatedKeyReachesStorageThroughFilterProjectionDistinctAndUnion() {
+		IRI match = iri("match");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(iri("first"), PREDICATE, match, GRAPH),
+				VF.createStatement(iri("second"), PREDICATE, match, GRAPH),
+				VF.createStatement(iri("other"), PREDICATE, iri("decoy"), GRAPH)));
+		String body = "VALUES (?g ?key ?hidden) { (:G :match :absent) (:G :match :absent) } GRAPH ?g { "
+				+ "SELECT DISTINCT ?key WHERE { { ?hidden :p ?key } UNION { ?hidden :p ?key } FILTER(BOUND(?key)) } }";
+		BindingSet expected = row(Map.of("g", GRAPH, "key", match));
+		assertThat(evaluate(source, parse("?g ?key", body))).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+		assertThat(source.accesses).isNotEmpty()
+				.allMatch(access -> access.subject() == null
+						&& match.equals(access.object()) && access.contexts().equals(List.of(GRAPH)));
+	}
+
+	@Test
+	void conflictingSuccessfulOptionalDoesNotReviveItsFallback() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(iri("other"), PREDICATE, iri("o"), GRAPH)));
+		String body = "VALUES ?g { :G } GRAPH ?g { OPTIONAL { ?g :p :o } }";
+		assertThat(evaluate(source, parse("?g", body))).isEmpty();
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void missingInvocationGraphStillSuppressesARequiredBodyProbe() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES ?g { :missing } GRAPH ?g { VALUES ?x { 1 } }";
+		assertThat(evaluate(source, parse("?g", body), null, row(Map.of("g", iri("missing"))),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).isEmpty();
+	}
+
 	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {
 		return new RecordingTripleSource(contexts, statements) {
 			@Override

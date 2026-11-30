@@ -50,7 +50,7 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 			var facts = bindingAnalysis.outputFacts(outer, bindingAnalysis.rootContext());
 			BindingSet uniform = uniformFrame(candidate.layout(), facts);
 			if (uniform != null && uniform.hasBinding(graph.getGraphName().getName())
-					&& PositiveGraphBody.of(graph.getArg()) != PositiveGraphBody.UNSUPPORTED) {
+					&& GraphBodyMembership.of(graph.getArg()) != GraphBodyMembership.UNSUPPORTED) {
 				double matched = leaf == null ? Math.sqrt(innerRows)
 						: cardinality(stats, leaf, graph.getGraphName(), uniform);
 				long keyBytes = RestrictionResultCache.keyBytes(candidate.layout().capture(uniform, null));

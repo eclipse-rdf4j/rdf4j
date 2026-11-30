@@ -33,8 +33,9 @@ public interface StatementRestrictionSourceProvider {
 	}
 
 	/**
-	 * A match in an ordinary IRI context proves that the same IRI occurs in this read view's graph catalog. Sources
-	 * that synthesize statements for uncatalogued contexts must retain the membership lookup.
+	 * An absent ordinary IRI context can be scanned successfully and yields no statements. A matching statement
+	 * witnesses its context's membership in the same read view's catalog. The catalog may include empty graphs. Sources
+	 * that synthesize statements or fail lookups in uncatalogued contexts retain the membership lookup.
 	 */
 	default boolean statementContextsWitnessGraphMembership() {
 		return false;

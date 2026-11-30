@@ -1476,8 +1476,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/**
-	 * Certifies that ordinary positive GRAPH bodies use the selected source's statement relation. A strategy providing
-	 * virtual statement answers must keep the named-graph membership guard.
+	 * Certifies that GRAPH bodies use the selected source's statement relation and standard operator semantics,
+	 * including expression effects and original solution domains. Strategies providing virtual answers or custom
+	 * operators retain the named-graph membership guard.
 	 */
 	@InternalUseOnly
 	protected boolean usesStandardGraphBodyEvaluation() {
