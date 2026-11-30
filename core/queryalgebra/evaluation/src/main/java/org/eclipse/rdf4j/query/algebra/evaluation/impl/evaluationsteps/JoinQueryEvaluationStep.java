@@ -177,7 +177,7 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 					step -> JoinMetricsTracking.wrapRightInput(step, join, originalGraphOperand,
 							runtimeTelemetryTrackingActive));
 			eval = bindings -> {
-				var invocation = probePlan.open(bindings, InvocationOwner.forExecution(context));
+				var invocation = probePlan.open(bindings, InvocationOwner.forInnerJoin(context));
 				return new RestrictionBindJoinIteration(() -> outer.evaluate(bindings),
 						cost.cacheResults() ? new RestrictionResultCache(invocation, capturer, join) : invocation,
 						probePlan.layout().unrestricted(), context, capturer, reversed);

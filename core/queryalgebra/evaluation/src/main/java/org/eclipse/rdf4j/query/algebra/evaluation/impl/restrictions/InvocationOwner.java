@@ -18,17 +18,28 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 /** Identity for an original logical occurrence within one execution's captured environment. */
 public final class InvocationOwner {
 	private final Object executionIdentity;
+	private final boolean joinedOutput;
 
-	private InvocationOwner(Object executionIdentity) {
+	private InvocationOwner(Object executionIdentity, boolean joinedOutput) {
 		this.executionIdentity = Objects.requireNonNull(executionIdentity);
+		this.joinedOutput = joinedOutput;
 	}
 
 	public static InvocationOwner forExecution(QueryEvaluationContext context) {
-		return new InvocationOwner(context.getExecutionIdentity());
+		return new InvocationOwner(context.getExecutionIdentity(), false);
+	}
+
+	/** Only the direct operand of this retained inner join may publish keys supplied by its driver. */
+	public static InvocationOwner forInnerJoin(QueryEvaluationContext context) {
+		return new InvocationOwner(context.getExecutionIdentity(), true);
+	}
+
+	public boolean hasJoinedOutput() {
+		return joinedOutput;
 	}
 
 	public InvocationOwner child() {
-		return new InvocationOwner(executionIdentity);
+		return new InvocationOwner(executionIdentity, false);
 	}
 
 	boolean belongsTo(Object executionIdentity) {

@@ -46,6 +46,12 @@ public enum GraphBodyMembership {
 		if (body.getClass() == EmptySet.class) {
 			return WITNESSED;
 		}
+		if (body.getClass() == BindingSetAssignment.class
+				&& ((BindingSetAssignment) body)
+						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource rows
+				&& !rows.iterator().hasNext()) {
+			return WITNESSED;
+		}
 		if (body.getClass() == SingletonSet.class || body.getClass() == BindingSetAssignment.class
 				&& ((BindingSetAssignment) body).hasRepeatableBindingSets()) {
 			// Check the actual compatible output before requiring membership. VALUES can be mutable.
