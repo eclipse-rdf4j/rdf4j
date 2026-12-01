@@ -25,35 +25,6 @@ import org.junit.jupiter.api.Test;
 class CascadesEstimateVectorTest {
 
 	@Test
-	void feedbackIsIgnoredBelowConfidenceThreshold() {
-		EstimateVector base = EstimateVector.heuristic(100.0d, 4.0d, "base");
-		FeedbackCorrection weakFeedback = new FeedbackCorrection(10.0d, 12.0d, 0.25d, 1.5d, 1.5d,
-				"weak-feedback");
-
-		EstimateVector adjusted = base.applyFeedback(weakFeedback, 0.55d);
-
-		assertEquals(base, adjusted);
-	}
-
-	@Test
-	void trustedFeedbackCarriesRowsWorkAndQErrorIntoTheVector() {
-		EstimateVector base = EstimateVector.heuristic(100.0d, 8.0d, "base");
-		FeedbackCorrection feedback = new FeedbackCorrection(20.0d, 25.0d, 0.90d, 2.0d, 3.0d,
-				"operator-feedback");
-
-		EstimateVector adjusted = base.applyFeedback(feedback, 0.55d);
-
-		assertEquals(20.0d, adjusted.rows());
-		assertEquals(25.0d, adjusted.workRows());
-		assertEquals(2.0d, adjusted.rowQErrorMean());
-		assertEquals(3.0d, adjusted.rowQErrorMax());
-		assertEquals(3.0d, adjusted.workQErrorMean());
-		assertEquals(3.0d, adjusted.workQErrorMax());
-		assertEquals(0.90d, adjusted.confidence());
-		assertTrue(adjusted.metrics().containsKey("plannedFeedbackConfidence"));
-	}
-
-	@Test
 	void robustObjectivePenalizesLowConfidenceHighQErrorPlans() {
 		CostVector confident = new CostVector(100.0d, 100.0d, 0.0d, 0.0d, 0.0d, 1.2d, 1.2d,
 				1.2d, 1.2d, 10.0d, 0.95d, 8.0d);

@@ -747,11 +747,6 @@ final class LmdbEstimatorRuntime {
 		return optimizationScope.get() != null;
 	}
 
-	PlanTemplateCache<Object> planTemplateCache() {
-		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return scope == null ? new PlanTemplateCache<>(1) : scope.planTemplates;
-	}
-
 	void registerPackedFactor(PackedQueryView query, int relationId, TupleExpr factor) {
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
 		if (scope != null) {

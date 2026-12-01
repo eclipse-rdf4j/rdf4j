@@ -13,6 +13,9 @@ LMDB currently has two statistical populations. Frontier V2 is the admitted, map
 - [x] Removed V8 storage, rebuild, query evidence and exclusive cold-filter sampling.
 - [x] Migrated retained tests and authenticated benchmark manifests, and removed the eight unused fixture files.
 - [x] Verified that old estimator files stay untouched and that retained query behavior is exercised on the final build.
+- [x] 2026-12-01. Verified the baseline for the remaining planner retirements.
+- [x] 2026-12-01. Removed unused rules, template cache and feedback correction.
+- [ ] Retire disconnected ranking and verify feedback.
 
 ## Context and orientation
 
@@ -27,6 +30,8 @@ First exercise a real store with the upstream opt-in flag and Frontier OFF, veri
 Seven wrapped repository templates offer sketch enablement first. Supplying the old Java or RDF opt-in therefore needs an explicit compatibility behavior. Cold filter samples have one production builder, the optional V8 statement scan. The separate learned filter and budgeted store sampling paths are still active.
 
 The first implementation archived old manifests. The user specified that these experimental files should be ignored on every open and write. Removed that upgrade path and its format-specific assumptions. The acceptance test uses authentic prior bytes so that it exposes any attempt to relocate them.
+
+During the planner follow-up, the existing feedback failure-recovery test failed both its normal and interrupted publications on the starting revision. Its fixture supplies a numeric snapshot epoch, while store-backed statistics require the read source that owns that snapshot. Exercise the original success and failure assertions with a real reader. A direct Java workload also reproduced a missing feedback-tracking setting from the benchmark wrapper, which configured only Maven's launcher.
 
 ## Decision log
 
@@ -49,3 +54,15 @@ Use initial-evidence.txt and logs/v8-retirement/ for validation. The pre-change 
 
 
 The offline root quick install passed. The final LMDB selection passed all 383 tests in 41 classes, with no skips. It includes rollback, commit, reopen, language-tag rewrites, direct and alternate learned feedback persistence, and the portable partial-write retry case. The 91 Workbench tests, five benchmark-manifest tests, and five Python benchmark-path tests passed. A genuine 98,665,533-byte V8 file retained its pathname, exact modification time and SHA-256 across a real commit and reopen on the final packaged LMDB JAR. The five historical query comparisons matched result bags, order and native execution paths. The broader, earlier comparison had known failures on both revisions. See `logs/v8-retirement/verification.md` for scope and attribution.
+
+## Follow-up after V8 retirement
+
+The December 1 review found twelve files introduced on this branch whose last production consumers belonged to earlier planners. This follow-up starts at `ffb6deff64`. It removes an allocation made for each optimization and the old ways of steering search. The current planner must still enumerate legal joins, cost them, and learn from a completed query. The inventory names the files and their callers. [Retirement review](../reviews/GH-0000-frontier-planner-retirement-review.md)
+
+First remove the three unused YAML resources from `core/queryalgebra/evaluation/src/main/resources/cascades/rules/standard/`. Remove `FeedbackCorrection` and its sole consuming method on `EstimateVector`, along with tests exclusive to the method. In `core/sail/lmdb`, remove `PlanTemplateCache`, its per-query field and accessor, and its dedicated test. Exercise the packed rule catalog and the retained estimate operations. Open and close the LMDB optimization scope and verify that its remaining caches share work within a query and release it afterward.
+
+Next retire the six query-algebra LEO types used to rank hypothetical candidates or prioritize rules in the old search. Trace their delegates and delete the corresponding ranking-only tests and claims in the benchmark wrapper. Migrate the planning-revision test to record a completed plan through the ordinary statistics entry point. Keep selected-plan observations, persistence and the cooldown used by the existing publication-failure regression. Exercise learning before and after reopening the feedback store. Preserve the public shape of query explanations, including the separate rejected-alternative field.
+
+From the repository root, use `python3 .codex/skills/mvnf/scripts/mvnf.py --workspace planner-retirement OptimizerRuleCatalogTest --retain-logs` for packed rules. Use the same runner with `LmdbEvaluationStatisticsMemoizationTest#optimizationScopeOwnsAndReleasesRuntimeCaches`, `CascadesEstimateVectorTest`, `LmdbPlanningRevisionVersionTest` and `LmdbLegacyFeedbackFailureRecoveryTest` for their respective contracts. Keep baseline and final reports in distinct run directories. After the changes, inspect the built query-algebra JAR for the retired resources and classes and run the focused feedback tests against the freshly installed artifacts.
+
+The first follow-up milestone passed the matched 57-test query-algebra selection and the LMDB scope and native result checks. The clean evaluation JAR contains the packed guard and estimate vector and excludes the three old rule resources and the feedback-correction class. The corrected read-authority fixture passed both recovery tests before retiring the ranking API.

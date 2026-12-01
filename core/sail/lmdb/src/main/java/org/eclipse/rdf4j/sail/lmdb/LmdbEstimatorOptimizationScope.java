@@ -32,7 +32,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 /** Query-local estimator caches and their nested optimization-scope lifetime. */
 final class LmdbEstimatorOptimizationScope {
 
-	final PlanTemplateCache<Object> planTemplates = new PlanTemplateCache<>(256);
 	final Map<SemanticEstimateCacheKey, EstimateEvidenceResolver.ResolvedEstimate> semanticEstimates = new HashMap<>();
 	final Map<ScopedFactorCostCacheKey, Optional<FactorCostEstimate>> factorCosts = new HashMap<>();
 	final Map<PrefixEstimateCacheKey, BagEstimate> prefixEstimates = new HashMap<>();

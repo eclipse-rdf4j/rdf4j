@@ -240,8 +240,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		assertFalse(statistics.estimatorRuntime().hasPlannerCache());
 		try (QueryOptimizationScope ignored = statistics.beginQueryOptimizationScope()) {
 			assertTrue(statistics.estimatorRuntime().hasPlannerCache());
-			assertEquals(statistics.estimatorRuntime().planTemplateCache(),
-					statistics.estimatorRuntime().planTemplateCache());
 		}
 		assertFalse(statistics.estimatorRuntime().hasPlannerCache());
 	}

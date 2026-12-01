@@ -143,26 +143,6 @@ public record EstimateVector(double rows, double lowerRows, double upperRows, do
 				appendSource(sourceSuffix), mergedMetrics);
 	}
 
-	public EstimateVector applyFeedback(FeedbackCorrection feedback, double confidenceThreshold) {
-		if (feedback == null || !feedback.trusted(confidenceThreshold)) {
-			return this;
-		}
-		double rowQError = finiteQError(feedback.rowQError(), rowQErrorMax);
-		double workQError = finiteQError(feedback.workQError(), workQErrorMax);
-		double maxQError = Math.max(rowQError, workQError);
-		Map<String, Double> mergedMetrics = new LinkedHashMap<>(metrics);
-		mergedMetrics.put("plannedFeedbackRows", feedback.rows());
-		mergedMetrics.put("plannedFeedbackWorkRows", feedback.workRows());
-		mergedMetrics.put("plannedFeedbackConfidence", feedback.confidence());
-		mergedMetrics.put("plannedFeedbackRowQError", rowQError);
-		mergedMetrics.put("plannedFeedbackWorkQError", workQError);
-		mergedMetrics.put("plannedFeedbackQError", maxQError);
-		return new EstimateVector(feedback.rows(), feedback.rows() / maxQError, feedback.rows() * maxQError,
-				feedback.workRows(), memoryRows, seeks, pageWalkRows, rowQError, maxQError, workQError, maxQError,
-				feedback.rows() * maxQError - feedback.rows() / maxQError, feedback.confidence(),
-				evidenceCount + 1.0d, source + "+" + feedback.source(), mergedMetrics);
-	}
-
 	private Map<String, Double> metricsWithVectorValues() {
 		Map<String, Double> copy = new LinkedHashMap<>(metrics);
 		copy.put(VECTOR_ROW_Q_ERROR_MEAN, rowQErrorMean);
