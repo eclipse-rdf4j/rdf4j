@@ -16,6 +16,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
@@ -30,6 +35,44 @@ class TreeModelDirectionAuditTest {
 	private static final IRI SUBJECT = VF.createIRI("urn:subject");
 
 	private static final IRI PREDICATE = VF.createIRI("urn:label");
+
+	@Test
+	void deserializesLegacyLanguageOrderAndDuplicates() throws Exception {
+		// Written at a59575d589 with "text"@en, "text"@FR and "text"@EN on the same subject and predicate.
+		try (var in = new ObjectInputStream(getClass().getResourceAsStream("tree-model-legacy-language-order.ser"))) {
+			var model = (TreeModel) in.readObject();
+			var subject = VF.createIRI("urn:s");
+			var predicate = VF.createIRI("urn:p");
+			assertEquals(2, model.size());
+			assertTrue(model.contains(subject, predicate, VF.createLiteral("text", "en")));
+			assertTrue(model.contains(subject, predicate, VF.createLiteral("text", "fr")));
+			assertTrue(model.remove(null, null, VF.createLiteral("text", "EN")));
+			assertFalse(model.contains(subject, predicate, VF.createLiteral("text", "en")));
+			assertEquals(1, model.size());
+		}
+	}
+
+	@Test
+	void currentSerializationRetainsNamespaceAndIndexedDirectionalLiterals() throws Exception {
+		var model = new TreeModel();
+		var namespace = model.setNamespace("ex", "urn:example:");
+		var left = VF.createLiteral("text", "en", Literal.BaseDirection.LTR);
+		var right = VF.createLiteral("text", "EN", Literal.BaseDirection.RTL);
+		model.add(SUBJECT, PREDICATE, left);
+		model.add(SUBJECT, PREDICATE, right);
+		assertTrue(model.contains(null, null, right));
+		var bytes = new ByteArrayOutputStream();
+		try (var out = new ObjectOutputStream(bytes)) {
+			out.writeObject(model);
+		}
+		try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+			var restored = (TreeModel) in.readObject();
+			assertEquals(namespace, restored.getNamespace("ex").orElseThrow());
+			assertTrue(restored.remove(null, null, left));
+			assertTrue(restored.contains(SUBJECT, PREDICATE, right));
+			assertEquals(1, restored.size());
+		}
+	}
 
 	@Test
 	void plainLanguageAndDistinctLanguageControl() {
