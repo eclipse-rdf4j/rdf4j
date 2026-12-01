@@ -4,7 +4,7 @@ After retiring V8, the branch removed **12 PR-added files** whose last productio
 
 ## Scope
 
-The reviewed tree is `311e34cfd9acf9733b594e02a1614d39a7786f07`. Its diff from the PR's recorded `develop` base, `3f5ba76532`, has 3,600 paths with rename detection enabled. Of those, 1,016 have identical contents at the same path on upstream `main` at `ea5cd33409`. The count is useful when sizing the PR. Identical contents alone say nothing about whether the branch needs a feature. [PR #5826](https://github.com/eclipse-rdf4j/rdf4j/pull/5826)
+The latest code reviewed is `f7f729379760c4462a23a13844254e9faf26a3cb`. GitHub lists 3,591 changed paths against the recorded `develop` base, `3f5ba76532`. The local diff with rename detection gives the same total. Of those paths, 1,016 have identical contents at the same path on upstream `main` at `ea5cd33409`. The original V8 review was at `311e34cfd9`. [PR #5826](https://github.com/eclipse-rdf4j/rdf4j/pull/5826)
 
 This is a source and history review. It traces production entry points, resource loaders, registrations, benchmark controls and tests. The branch has since removed all four groups. The same 57 query-algebra and 47 LMDB cases passed on both sides of the final LEO removal. They cover packed planning, a selected and executed native index, completed-plan feedback, reopening the feedback store and recovery after an interrupted publication. [Implementation and verification](../execplans/GH-0000-retire-lmdb-quad-synopsis-v8.md#follow-up-after-v8-retirement)
 
@@ -30,6 +30,16 @@ All twelve are absent from both the PR base and the compared upstream main. Thei
 | Object cost-model adjustment (1) | `FeedbackCorrection.java` | Two direct tests were the final callers of `EstimateVector.applyFeedback`. The method and those cases were removed together. Other `EstimateVector` operations and mapped Frontier learning are in use. [EstimateVector][vector] |
 
 **One additional file changes an explain contract.** `RejectedAlternative.java` has no in-tree construction site. The packed adapter passes an empty rejected-alternatives list into `PlanProvenance`. Remove this type with the public record component, formatter and empty explain field if that diagnostic is retired. Keep the populated packed search counters. [Packed adapter][adapter] · [Provenance annotator][annotator]
+
+## Further candidates at the post-retirement head
+
+**Remove the old RDF statistics adapter and its result type together.** `LmdbStatisticsEstimateAdapter.java` and `StatisticsEstimate.java` were added on this PR. The object cost model consumed the old `RdfStatisticsProvider` interface. That interface has since been deleted, but the package-private `LmdbEvaluationStatistics` class retains its three former entry points, `statementPattern`, `multiPatternJoin` and `filter`. No in-tree production call to those signatures was found. They call the adapter or convert its result back to a bag estimate. The packed cost model goes directly to its cost session and estimator runtime. The companion edits are those three methods and the reciprocal `EstimateVector.fromStatistics` and `toStatistics` conversions. Keep `estimateFactorCost`, `BagEstimate` and the packed and scalar costing paths. [Removed provider](https://github.com/eclipse-rdf4j/rdf4j/commit/2a576f28e1) · [Remaining methods][statistics-facade] · [Adapter][statistics-adapter] · [Result type][statistics-result] · [Packed costs][cost]
+
+The affected tests still check real behavior. Port `LmdbEvaluationStatisticsMemoizationTest`, `LmdbFiniteValuesJoinSurfacePlanningTest` and `LmdbTemporalFiniteFilterCostingTest` to the retained estimate or packed-plan entry point. Preserve finite-domain and temporal filter selectivity, scaling with input rows, and provenance where consumed. In `CascadesEstimateVectorTest`, distinguish a round trip exclusive to the retired type from assertions about uncertainty and exact evidence on a live vector. [Finite-values test][finite-test] · [Temporal test][temporal-test] · [Vector tests][vector-test]
+
+**Narrow the statistical part of `BindingProfile` separately.** The only in-tree production caller of `BindingProfile.fromBag` is the constructor of the above result type. It used to attach variables, finite domains, sketches and overlapping populations to an object-memo winner. `PhysicalProperties` still accepts a profile, compares endpoint orientation, and includes that orientation in its execution-contract hash. Its `Builder` and the experimental record also expose that contract. Preserve the property-path endpoint behavior when simplifying this file. `FiniteDomainFact` independently serves `InputBindingContext`. [Binding profile][binding-profile] · [Physical properties][physical-properties] · [Input bindings][input-bindings]
+
+**How the review checked indirect uses.** The two built production JARs for LMDB and query-algebra evaluation contained 5,250 RDF4J class files mapped back to 1,600 tracked Java source files, including 548 added on the PR. Following `jdeps -verbose:class -filter:none` references between those sources from every source file that also existed at the PR base reached all but two of the 548. The exceptions were the executable `OptimizerCatalogRenderer` and the LEO package documentation. A class reference can come from a signature or an unused method, as the statistics adapter illustrates. For proposed retirements, the review also checked method calls in production bytecode, source references, tests and the history of the former caller. [Catalog renderer][catalog-renderer] · [Catalog CLI regression][catalog-test]
 
 ## Other leftovers inside retained files
 
@@ -84,6 +94,17 @@ Native execution still admits concrete row and group recipes against the reader,
 [storage-inventory]: <../../docs/LMDB Native Query Engine and Adjacency Index/storage-inventory.md>
 [test-map]: <../../docs/LMDB Native Query Engine and Adjacency Index/query-test-map.md>
 [cost]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPackedCostModel.java
+[statistics-facade]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbEvaluationStatistics.java
+[statistics-adapter]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatisticsEstimateAdapter.java
+[statistics-result]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/StatisticsEstimate.java
+[finite-test]: ../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFiniteValuesJoinSurfacePlanningTest.java
+[temporal-test]: ../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbTemporalFiniteFilterCostingTest.java
+[vector-test]: ../../core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/CascadesEstimateVectorTest.java
+[binding-profile]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/BindingProfile.java
+[physical-properties]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/PhysicalProperties.java
+[input-bindings]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/InputBindingContext.java
+[catalog-renderer]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/OptimizerCatalogRenderer.java
+[catalog-test]: ../../core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/OptimizerRuleCatalogTest.java
 [factory]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategyFactory.java
 [lowering]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeJoinPlans.java
 [native]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategy.java
