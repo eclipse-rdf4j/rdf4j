@@ -106,7 +106,12 @@ jobs:
 
       # PR verify owns JUnit execution; quick still compiles the guest writer/test classes.
       - name: Build exact Java 25 artifacts
-        run: mvn -B -ntp -T 1C -Dmaven.repo.local=.m2_repo -Pquick clean install --fail-at-end
+        run: |
+          mvn -B -ntp -T 1C -Dmaven.repo.local=.m2_repo -Pquick clean install --fail-at-end
+          test -s 'core/sail/lmdb/target/test-classes/org/eclipse/rdf4j/sail/lmdb/LmdbCrashRecoveryTest$CrashWriterMain.class' || {
+            echo "::error::The quick build did not compile the LMDB crash writer needed by the QEMU namespace campaign."
+            exit 1
+          }
 
       - name: Check crashlab Python harness
         run: scripts/lmdb-crashlab/run-tests.sh
