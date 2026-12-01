@@ -11,9 +11,7 @@ WHERE {
     MINUS { ?this ex:firstName ?value }
 }
 """;
-    sp:resultVariables  (
-    	spin:_this 
-    	_:value );
+    sp:resultVariables () ;
 	sp:where (
     [ a       sp:Minus ;
       sp:elements ([ sp:subject spin:_this ;
