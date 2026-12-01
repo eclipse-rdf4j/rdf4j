@@ -18,12 +18,12 @@ import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 
-public final class FilterConditionCostModel {
+final class FilterConditionCostModel {
 
 	private FilterConditionCostModel() {
 	}
 
-	public static int conditionCostClass(ValueExpr condition) {
+	static int conditionCostClass(ValueExpr condition) {
 		if (condition instanceof And and) {
 			return Math.max(conditionCostClass(and.getLeftArg()), conditionCostClass(and.getRightArg()));
 		}
