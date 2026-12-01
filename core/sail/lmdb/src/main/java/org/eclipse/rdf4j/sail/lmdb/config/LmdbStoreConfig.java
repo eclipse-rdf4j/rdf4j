@@ -95,7 +95,7 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#namespaceCacheSize", description = "Requested namespace cache capacity. Positive sizes round up to a power of two, minimum four; "
 				+ "zero is unbounded for LOSSY_CONCURRENT/CONCURRENT, disabled for BOUNDED_CONCURRENT, invalid for slot backends.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-						"\"128\"^^<http://www.w3.org/2001/XMLSchema#int>" }
+						"\"16384\"^^<http://www.w3.org/2001/XMLSchema#int>" }
 )
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#namespaceIDCacheSize", description = "Requested namespace-ID cache capacity. Positive sizes round up to a power of two, minimum four; "
@@ -304,7 +304,7 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	/**
 	 * The default namespace cache size.
 	 */
-	public static final int NAMESPACE_CACHE_SIZE = 128;
+	public static final int NAMESPACE_CACHE_SIZE = 16_384;
 
 	/**
 	 * The default marker that enables adaptive aligned bulk write batches.

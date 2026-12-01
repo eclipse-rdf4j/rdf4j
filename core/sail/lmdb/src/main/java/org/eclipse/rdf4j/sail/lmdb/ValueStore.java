@@ -4869,7 +4869,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected ByteBuffer id2data(ByteBuffer bb, long id) {
-		bb.put(ValueStoreRecordCodec.idKey(id));
+		ValueStoreRecordCodec.writeIdKey(bb, id);
 		return bb;
 	}
 
@@ -16820,23 +16820,26 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 *-------------------------------------*/
 
 	private String getNamespace(long id) throws IOException {
+		// Namespace IDs all have the pointer tag. Use their ordinal so these fixed low bits don't
+		// send nearby IDs to the same set in the bounded namespace cache.
+		long ordinal = ValueIds.getValue(id);
 		Object[] cached = (Object[]) PREVIOUS_NAMESPACE_HANDLE.getAcquire(this);
-		if (cached != null && (long) cached[0] == id) {
+		if (cached != null && (long) cached[0] == ordinal) {
 			return (String) cached[1];
 		}
 
-		Long cacheID = id;
-		String namespace = namespaceCache.get(cacheID);
+		Long cacheKey = ordinal;
+		String namespace = namespaceCache.get(cacheKey);
 
 		if (namespace == null) {
 			byte[] namespaceData = getData(id);
 			if (namespaceData != null) {
 				namespace = data2namespace(namespaceData);
-				namespaceCache.admit(cacheID, namespace);
+				namespaceCache.admit(cacheKey, namespace);
 			}
 		}
 
-		PREVIOUS_NAMESPACE_HANDLE.setRelease(this, new Object[] { cacheID, namespace });
+		PREVIOUS_NAMESPACE_HANDLE.setRelease(this, new Object[] { cacheKey, namespace });
 
 		return namespace;
 	}

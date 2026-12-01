@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 import java.io.File;
 import java.io.IOException;
@@ -42,6 +43,52 @@ class ValueStoreNamespaceCacheTest {
 			assertEquals("http://example.com/second", second.stringValue());
 			assertEquals(first.getNamespace(), second.getNamespace());
 			assertEquals(3, valueStore.reads, "The next IRI must reuse the namespace without another dictionary read");
+		} finally {
+			valueStore.close();
+		}
+	}
+
+	@Test
+	void nearbyNamespaceIdsUseAvailableCacheCapacity(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0).setNamespaceCacheSize(128);
+		assertNamespaceReuse(dataDir, config, 8);
+	}
+
+	@Test
+	void defaultNamespaceCacheRetainsInterleavedIriNamespaces(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0);
+		assertNamespaceReuse(dataDir, config, 512);
+	}
+
+	private static void assertNamespaceReuse(File dataDir, LmdbStoreConfig config, int namespaceCount)
+			throws Exception {
+		CountingValueStore valueStore = new CountingValueStore(new File(dataDir, "values"), config);
+		try {
+			long[] firstIds = new long[namespaceCount];
+			long[] secondIds = new long[namespaceCount];
+			valueStore.startTransaction(true);
+			for (int index = 0; index < namespaceCount; index++) {
+				String venue = "https://example.org/records/venue-" + index + "/";
+				firstIds[index] = valueStore.storeValue(Values.iri(venue + "first"));
+				secondIds[index] = valueStore.storeValue(Values.iri(venue + "second"));
+			}
+			valueStore.commit();
+
+			for (int index = 0; index < namespaceCount; index++) {
+				IRI first = assertInstanceOf(IRI.class, valueStore.getValue(firstIds[index]));
+				assertEquals("https://example.org/records/venue-" + index + "/first", first.stringValue());
+			}
+
+			valueStore.reads = 0;
+			for (int index = 0; index < namespaceCount; index++) {
+				IRI second = assertInstanceOf(IRI.class, valueStore.getValue(secondIds[index]));
+				String venue = "https://example.org/records/venue-" + index + "/";
+				assertEquals(venue, second.getNamespace());
+				assertEquals("second", second.getLocalName());
+				assertEquals(venue + "second", second.stringValue());
+			}
+			assertEquals(namespaceCount, valueStore.reads,
+					"Every IRI needs one dictionary read when all of its namespaces fit in the cache");
 		} finally {
 			valueStore.close();
 		}

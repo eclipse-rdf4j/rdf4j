@@ -50,9 +50,13 @@ public final class ValueStoreRecordCodec {
 
 	public static byte[] idKey(long id) {
 		ByteBuffer buffer = ByteBuffer.allocate(1 + Varint.calcLengthUnsigned(id));
+		writeIdKey(buffer, id);
+		return buffer.array();
+	}
+
+	static void writeIdKey(ByteBuffer buffer, long id) {
 		buffer.put(ID_KEY);
 		Varint.writeUnsigned(buffer, id);
-		return buffer.array();
 	}
 
 	public static byte[] hashKey(long hash) {
