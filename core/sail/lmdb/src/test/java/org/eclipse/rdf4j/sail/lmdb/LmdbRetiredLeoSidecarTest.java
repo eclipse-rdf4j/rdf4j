@@ -22,6 +22,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.UUID;
@@ -114,11 +115,48 @@ class LmdbRetiredLeoSidecarTest {
 				"an unrelated file in the retired slot cannot claim an alternate directory");
 	}
 
-	private static void open(LmdbStore store) throws Exception {
+	@ParameterizedTest(name = "alternate operator sidecar: {0}")
+	@ValueSource(booleans = { false, true })
+	void freshStoreOmitsRetiredSidecarsAfterCommitAndClose(boolean useAlternate, @TempDir Path directory)
+			throws Exception {
+		Path directOperator = directory.resolve("join-estimator.rjes.operators");
+		String foreignOccupant = "unrelated operator-slot occupant";
+		if (useAlternate) {
+			LmdbStore initial = new LmdbStore(directory.toFile(), config());
+			try (AutoCloseable shutdown = initial::shutDown) {
+				open(initial);
+			}
+			Files.writeString(directOperator, foreignOccupant);
+		}
+
+		LmdbStore writer = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = writer::shutDown) {
+			LmdbOperatorFeedbackStats feedback = open(writer);
+			long stamp = statementStamp(writer);
+			add(writer, "urn:retired-leo:fresh");
+			assertTrue(statementStamp(writer) > stamp, "the commit advances the real mutation receipt");
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "retired-leo-fresh");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "retired-leo-fresh"));
+		}
+
+		Path alternateDirectory = alternate(directory, storeId(directory));
+		Path operator = useAlternate ? alternateDirectory.resolve("synopsis.operators") : directOperator;
+		assertTrue(Files.isRegularFile(operator, LinkOption.NOFOLLOW_LINKS),
+				"closing persists the live operator evidence at its expected location");
+		if (useAlternate) {
+			assertEquals(foreignOccupant, Files.readString(directOperator));
+		}
+		assertTrue(Files.notExists(directory.resolve(DIRECT_LEO), LinkOption.NOFOLLOW_LINKS));
+		assertTrue(Files.notExists(alternateDirectory.resolve("synopsis.leo"), LinkOption.NOFOLLOW_LINKS));
+	}
+
+	private static LmdbOperatorFeedbackStats open(LmdbStore store) throws Exception {
 		store.init();
 		LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
 		var statistics = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
-		assertNotNull(statistics.estimatorRuntime().feedback(), "the live learned provider has been published");
+		LmdbOperatorFeedbackStats feedback = statistics.estimatorRuntime().feedback();
+		assertNotNull(feedback, "the live learned provider has been published");
+		return feedback;
 	}
 
 	private static long statementStamp(LmdbStore store) throws IOException {
