@@ -1,8 +1,8 @@
 # Canonical IRI format fixtures
 
-These stores were written by independent binaries built from their actual source commits. They were not created by
-format-7 code and relabeled with an old version. The current implementation supports the released format 2 and the new
-canonical format 7. The unreleased format 6 is deliberately unsupported.
+Independent binaries built from their original source commits wrote these stores. Existing format-2 and format-7
+generations remain readable and writable in their original layouts. Fresh generations use format 8, with canonical
+IRIs and reserved namespace IDs. The unreleased format 6 is unsupported.
 
 | Asset | Purpose | Original writer | Persisted format | Producer commit |
 | --- | --- | --- | --- | --- |
@@ -71,9 +71,13 @@ scripts/verify-canonical-iri-compatibility.sh
 ```
 
 The script pins the original commit and uses a separate checkout and Maven repository. The process tests alternate
-current and release writers, clear with the current writer, and reopen with the release writer. They also compare
-every persistent file around the release's rejection of format 7, covering both an ordinary canonical store and an
-actual empty interrupted-initial-import marker.
+current and release writers, clear with the current writer, and reopen with the release writer. They compare every
+persistent file before and after the release rejects both a complete format-8 store and an interrupted format-8
+initial import.
+
+Use `--with-format7-baseline` to repeat those process checks with the independently built RDF4J 6.2.0-M4 binary
+from commit `efe3fa31a79788f50e90f1cba2c54884630e68d4`. The test generates the format-7 fixture with that binary
+before the current writer opens it.
 
 The optional pre-change format-6 binary is useful as an independent performance baseline and to prove that its bulk
 reader rejects an interrupted canonical publication before a publication manifest exists. It does not add current

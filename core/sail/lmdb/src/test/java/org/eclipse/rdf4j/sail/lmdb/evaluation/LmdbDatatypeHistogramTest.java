@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbCompatibilityFixtures;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
@@ -331,7 +332,8 @@ public class LmdbDatatypeHistogramTest {
 				expected.merge(literal.getDatatype().stringValue(), 1L, Long::sum);
 			}
 			conn.commit();
-			assertThat(store.getFormat().getVersion()).isEqualTo(legacy ? 2 : 7);
+			assertThat(store.getFormat().getVersion())
+					.isEqualTo(legacy ? LmdbStoreFormat.LEGACY_VERSION : LmdbStoreFormat.CURRENT_VERSION);
 			assertThat(store.getFormat().usesCanonicalLanguageTags()).isEqualTo(!legacy);
 			Map<Long, IRI> datatypesById = new TreeMap<>(Long::compareUnsigned);
 			try (var statements = conn.getStatements(null, null, null, false)) {

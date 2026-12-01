@@ -262,10 +262,8 @@ final class PreparedBulkStore {
 	}
 
 	private static boolean supportsPreparedFormat(StoreProperties properties) {
-		// Certificate and native fingerprints include the exact version. Unreleased format-6 generations are
-		// rejected before inspecting native storage, even if their derived certificate is intact.
-		return properties.isLoaded()
-				&& Integer.toString(LmdbStoreFormat.CANONICAL_IRI_VERSION).equals(properties.getVersion());
+		// Certificate and native fingerprints include the exact version.
+		return properties.isLoaded() && LmdbStoreFormat.isSupportedModernVersion(properties.getVersion());
 	}
 
 	private static void admit(StoreProperties properties, Snapshot snapshot) {

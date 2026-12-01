@@ -37,9 +37,9 @@ class LmdbCanonicalIriFormatPolicyTest {
 	Path directory;
 
 	@Test
-	void newGenerationUsesFormatSeven() {
-		assertThat(LmdbStoreFormat.forNewStore(config()).getVersion()).isEqualTo(7);
-		assertThat(LmdbStoreFormat.fromProperties(new StoreProperties(), config()).getVersion()).isEqualTo(7);
+	void freshStandaloneAndOwningGenerationsUseReservedNamespaces() {
+		assertThat(LmdbStoreFormat.forNewStore(config()).usesReservedNamespaceIds()).isTrue();
+		assertThat(LmdbStoreFormat.fromProperties(new StoreProperties(), config()).usesReservedNamespaceIds()).isTrue();
 	}
 
 	@Test
@@ -104,7 +104,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "1", "3", "4", "5", "8", "-1", "garbage", "", "7.0", "+7", "07", " 7" })
+	@ValueSource(strings = { "1", "3", "4", "5", "9", "-1", "garbage", "", "8.0", "+8", "08", " 8" })
 	void lowLevelFormatsRejectUnknownOrMalformedVersions(String version) {
 		StoreProperties properties = new StoreProperties().setVersion(version);
 		assertThatThrownBy(() -> LmdbStoreFormat.fromProperties(properties, config()))
@@ -112,7 +112,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "2", "6" })
+	@ValueSource(strings = { "2", "6", "7" })
 	void initializingNewOutputCannotUpgradeExistingProperties(String version) {
 		StoreProperties properties = new StoreProperties().setVersion(version);
 		assertThatThrownBy(() -> LmdbStoreFormat.forNewStore(config()).initializeProperties(properties))
@@ -129,8 +129,8 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "2,directory", "7,directory", "2,dangling", "7,dangling",
-			"2,directory-link", "7,directory-link" })
+	@CsvSource({ "2,directory", "7,directory", "8,directory", "2,dangling", "7,dangling", "8,dangling",
+			"2,directory-link", "7,directory-link", "8,directory-link" })
 	void nonRegularMetadataCannotBeTreatedAsAbsent(int version, String kind) throws Exception {
 		createGeneration(version);
 		Path sidecar = directory.resolve(StoreProperties.FILE_NAME);
@@ -152,7 +152,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 2, 7 })
+	@ValueSource(ints = { 2, 7, 8 })
 	void regularFileMetadataSymlinksRemainReadable(int version) throws Exception {
 		createGeneration(version);
 		Path sidecar = directory.resolve(StoreProperties.FILE_NAME);
@@ -165,7 +165,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "6", "8", "garbage", "" })
+	@ValueSource(strings = { "6", "9", "garbage", "" })
 	void invalidInterruptedImportCannotDeletePersistedArtifacts(String version) throws Exception {
 		StoreProperties properties = new StoreProperties(directory.toFile()).setVersion(version);
 		properties.save();
@@ -204,13 +204,14 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 2, 7 })
+	@ValueSource(ints = { 2, 7, 8 })
 	void writeClearReopenAndOverflowKeepTheOwningFormat(int version) throws Exception {
 		createGeneration(version);
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		store.init();
 		try {
 			assertThat(store.getFormat().getVersion()).isEqualTo(version);
+			assertThat(store.getFormat().usesReservedNamespaceIds()).isEqualTo(version == 8);
 			try (NotifyingSailConnection connection = store.getConnection()) {
 				var values = SimpleValueFactory.getInstance();
 				connection.begin();
@@ -245,9 +246,9 @@ class LmdbCanonicalIriFormatPolicyTest {
 		assertThat(readProperties().getVersion()).isEqualTo(Integer.toString(version));
 	}
 
-	@Test
-	void completedCanonicalGenerationRetainsPreparedAdmission() throws Exception {
-		int version = 7;
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	void completedCanonicalGenerationRetainsPreparedAdmission(int version) throws Exception {
 		completePreparedGeneration(version);
 		StoreProperties properties = readProperties();
 		assertThat(PreparedBulkStore.readSealed(directory, properties, config())).isNotNull();
@@ -265,7 +266,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { 2, 7 })
+	@ValueSource(ints = { 2, 7, 8 })
 	void standaloneDictionariesRecoverTheirPersistedFormat(int version) throws Exception {
 		Path valuesDirectory = directory.resolve("values");
 		var value = SimpleValueFactory.getInstance().createIRI("urn:standalone:", "branch/leaf");
@@ -283,7 +284,8 @@ class LmdbCanonicalIriFormatPolicyTest {
 		values = new ValueStore(valuesDirectory.toFile(), config());
 		try {
 			assertThat(values.getFormat().getVersion()).isEqualTo(version);
-			assertThat(values.getFormat().usesCanonicalIriEncoding()).isEqualTo(version == 7);
+			assertThat(values.getFormat().usesCanonicalIriEncoding()).isEqualTo(version != 2);
+			assertThat(values.getFormat().usesReservedNamespaceIds()).isEqualTo(version == 8);
 			assertThat(values.getId(value)).isEqualTo(id);
 			assertThat(values.getValue(id).stringValue()).isEqualTo(value.stringValue());
 		} finally {
@@ -291,14 +293,14 @@ class LmdbCanonicalIriFormatPolicyTest {
 		}
 	}
 
-	@Test
-	void standaloneConstructorReadsOwningSailMetadata() throws Exception {
-		int version = 7;
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	void standaloneConstructorReadsOwningSailMetadata(int version) throws Exception {
 		createGeneration(version);
 		ValueStore values = new ValueStore(directory.resolve("values").toFile(), config());
 		try {
 			assertThat(values.getFormat().getVersion()).isEqualTo(version);
-			assertThat(values.getFormat().usesCanonicalIriEncoding()).isEqualTo(version == 7);
+			assertThat(values.getFormat().usesCanonicalIriEncoding()).isTrue();
 			assertThat(values.getFormat().usesCoreDatatypeLiteralReferences()).isTrue();
 		} finally {
 			values.close();
@@ -309,7 +311,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	void standaloneConstructorRejectsUnknownOwningMetadataBeforeMutation() throws Exception {
 		createGeneration(7);
 		Properties properties = LmdbCompatibilityFixtures.properties(directory, StoreProperties.FILE_NAME);
-		properties.setProperty(StoreProperties.VERSION_KEY, "8");
+		properties.setProperty(StoreProperties.VERSION_KEY, "9");
 		LmdbCompatibilityFixtures.save(directory, properties);
 		var before = LmdbCompatibilityFixtures.snapshot(directory);
 		assertThatThrownBy(() -> {
@@ -338,9 +340,9 @@ class LmdbCanonicalIriFormatPolicyTest {
 		assertThat(Files.isSymbolicLink(directory.resolve(sidecar))).isTrue();
 	}
 
-	@Test
-	void standaloneConstructorCannotLoseOwningCapabilitiesWhenBothSidecarsAreMissing() throws Exception {
-		int version = 7;
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	void standaloneConstructorCannotLoseOwningCapabilitiesWhenBothSidecarsAreMissing(int version) throws Exception {
 		createGeneration(version);
 		Files.delete(directory.resolve(StoreProperties.FILE_NAME));
 		Files.delete(directory.resolve(LmdbStore.CORE_LITERAL_REFERENCE_MARKER_FILE));
@@ -367,9 +369,9 @@ class LmdbCanonicalIriFormatPolicyTest {
 		assertThat(directory.resolve(StoreProperties.FILE_NAME)).doesNotExist();
 	}
 
-	@Test
-	void interruptedResetRetainsFormatAcrossAnotherInterruption() throws Exception {
-		int version = 7;
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	void interruptedResetRetainsFormatAcrossAnotherInterruption(int version) throws Exception {
 		createGeneration(version);
 		LmdbStoreFormat format = LmdbStoreFormat.fromProperties(readProperties(), config());
 		Path marker = directory.resolve(LmdbInitialRunImport.markerFileName(format));
@@ -400,10 +402,20 @@ class LmdbCanonicalIriFormatPolicyTest {
 				.containsExactly((byte) version);
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "7,.lmdb-initial-import.incomplete", "7,.lmdb-initial-import-v8.incomplete",
+			"8,.lmdb-initial-import.incomplete", "8,.lmdb-initial-import-v7.incomplete" })
+	void canonicalGenerationCannotUseAnotherFormatsRecoveryMarker(int version, String marker) throws Exception {
+		createGeneration(version);
+		Files.createFile(directory.resolve(marker));
+		assertRejectedWithoutMutation();
+	}
+
 	@Test
-	void formatSevenCannotUseTheOldBinarysDestructiveRecoveryMarker() throws Exception {
-		createGeneration(7);
-		Files.createFile(directory.resolve(LmdbInitialRunImport.LEGACY_MARKER_FILE_NAME));
+	void modernRecoveryRejectsTwoConflictingMarkersBeforeMutation() throws Exception {
+		createGeneration(8);
+		Files.createFile(directory.resolve(LmdbInitialRunImport.FORMAT_SEVEN_MARKER_FILE_NAME));
+		Files.createFile(directory.resolve(LmdbInitialRunImport.MARKER_FILE_NAME));
 		assertRejectedWithoutMutation();
 	}
 
@@ -411,7 +423,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	@ValueSource(strings = { "rdf4j-lmdb-initial-import-reset-v1:6\n", "garbage", "future-reset-version" })
 	void malformedOrMismatchedResetStateRejectsBeforeMutation(String markerState) throws Exception {
 		createGeneration(7);
-		Files.writeString(directory.resolve(LmdbInitialRunImport.MARKER_FILE_NAME), markerState);
+		Files.writeString(directory.resolve(LmdbInitialRunImport.FORMAT_SEVEN_MARKER_FILE_NAME), markerState);
 		assertRejectedWithoutMutation();
 	}
 
@@ -470,22 +482,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 	}
 
 	private void createGeneration(int version) throws Exception {
-		StoreProperties properties = new StoreProperties(directory.toFile()).setVersion(Integer.toString(version))
-				.setTripleIndexes("spoc,posc")
-				.setTripleTermIndexes("spoc,cspo");
-		if (version != 2) {
-			properties.setInlineLiterals(true)
-					.setLiteralReferenceEncoding(StoreProperties.LITERAL_REFERENCE_ENCODING_CORE_V1)
-					.setCanonicalLanguageTags(StoreProperties.CANONICAL_LANGUAGE_TAGS_LOWERCASE_V1)
-					.setDateTimeIdEncoding(StoreProperties.DATE_TIME_ID_ENCODING_ZERO_FRACTION_V1);
-			LmdbStore.writeCoreLiteralReferenceMarker(directory);
-		}
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config(), false);
-		try {
-			properties.save();
-		} finally {
-			store.close();
-		}
+		LmdbCompatibilityFixtures.createEmptyOwningGeneration(directory, version, config());
 	}
 
 	private StoreProperties readProperties() {

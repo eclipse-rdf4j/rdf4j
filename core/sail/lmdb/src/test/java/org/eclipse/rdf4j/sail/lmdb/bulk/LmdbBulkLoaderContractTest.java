@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.stream.LongStream;
 import java.util.zip.GZIPOutputStream;
 
 import org.eclipse.rdf4j.model.Resource;
@@ -1151,9 +1152,16 @@ class LmdbBulkLoaderContractTest {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,psoc");
 		load(target, config, input.toString());
 
-		long id = readValueIds(target, config).get(popularPredicate);
+		Map<String, Long> ids = readValueIds(target, config);
+		long id = ids.get(popularPredicate);
 		assertThat(ValueIds.getIdType(id)).isEqualTo(ValueIds.T_URI);
-		assertThat(ValueIds.getValue(id)).isEqualTo(1L);
+		assertThat(ValueIds.getValue(id)).isEqualTo(1025L);
+		var window = rarePredicates.stream()
+				.mapToLong(iri -> ValueIds.referenceOrdinal(ids.get(iri)))
+				.filter(ordinal -> ordinal <= 1088L)
+				.sorted()
+				.toArray();
+		assertThat(window).containsExactly(LongStream.rangeClosed(1026L, 1088L).toArray());
 	}
 
 	@Test

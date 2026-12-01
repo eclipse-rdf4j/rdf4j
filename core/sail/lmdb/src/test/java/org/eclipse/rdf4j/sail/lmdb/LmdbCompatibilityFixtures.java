@@ -46,6 +46,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.zip.ZipInputStream;
 
+import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBStat;
@@ -58,6 +59,21 @@ public final class LmdbCompatibilityFixtures {
 	static final String PRODUCER_JAR = "3d4d052a1f5b26209ff2a6bb5783102cf4971336d0f715c3b0524bcfd0a641f9";
 
 	private LmdbCompatibilityFixtures() {
+	}
+
+	static void createEmptyOwningGeneration(Path directory, int version, LmdbStoreConfig config) throws IOException {
+		StoreProperties properties = new StoreProperties(directory.toFile())
+				.setTripleIndexes(config.getTripleIndexes())
+				.setTripleTermIndexes(config.getTripleTermIndexes());
+		if (version == LmdbStoreFormat.LEGACY_VERSION) {
+			properties.setVersion(Integer.toString(version));
+		} else {
+			LmdbStoreFormat.forBulkGeneration(version, config).initializeProperties(properties);
+			LmdbStore.writeCoreLiteralReferenceMarker(directory);
+		}
+		try (LmdbSailStore ignored = new LmdbSailStore(directory.toFile(), properties, config, false)) {
+			properties.save();
+		}
 	}
 
 	public static void extract(String name, Path directory) throws IOException {

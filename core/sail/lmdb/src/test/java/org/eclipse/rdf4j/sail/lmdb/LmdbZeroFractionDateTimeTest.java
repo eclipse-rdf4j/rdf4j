@@ -74,7 +74,7 @@ class LmdbZeroFractionDateTimeTest {
 		}
 		StoreProperties properties = new StoreProperties(directory);
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo(Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		SailRepository reopened = new SailRepository(new LmdbStore(directory, config));
 		try {
@@ -195,11 +195,11 @@ class LmdbZeroFractionDateTimeTest {
 
 	@Test
 	void futureStoreVersionIsRejectedBeforeReadingValues() {
-		new StoreProperties(directory).setVersion("8").save();
+		new StoreProperties(directory).setVersion("9").save();
 		LmdbStore store = new LmdbStore(directory, config());
 		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
 			assertThatThrownBy(store::init).isInstanceOf(SailException.class)
-					.hasStackTraceContaining("supported persisted formats are 2 and 7");
+					.hasStackTraceContaining("Unsupported LmdbStore version: 9");
 		}
 	}
 
@@ -208,7 +208,7 @@ class LmdbZeroFractionDateTimeTest {
 		try (LmdbNativeBulkStore ignored = new LmdbNativeBulkStore(directory.toPath(), config())) {
 			StoreProperties properties = new StoreProperties(directory);
 			assertThat(properties.load()).isTrue();
-			assertThat(properties.getVersion()).isEqualTo("7");
+			assertThat(properties.getVersion()).isEqualTo(Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
 			assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 		}
 	}
@@ -233,7 +233,7 @@ class LmdbZeroFractionDateTimeTest {
 
 		StoreProperties properties = new StoreProperties(target.toFile());
 		assertThat(properties.load()).isTrue();
-		assertThat(properties.getVersion()).isEqualTo("7");
+		assertThat(properties.getVersion()).isEqualTo(Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
 		assertThat(properties.usesZeroFractionDateTimeIds()).isTrue();
 
 		List<Literal> literals = zeroFractions();

@@ -216,11 +216,15 @@ class LmdbLegacyReferenceCountRepairTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void ongoingCountsRemainCorrectAndOptedInRecoveryRepairsHistoricalCounts(boolean legacy) throws Exception {
+	@ValueSource(ints = { LmdbStoreFormat.LEGACY_VERSION, LmdbStoreFormat.CANONICAL_IRI_VERSION,
+			LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION })
+	void ongoingCountsRemainCorrectAndOptedInRecoveryRepairsHistoricalCounts(int version) throws Exception {
+		boolean legacy = version == LmdbStoreFormat.LEGACY_VERSION;
 		if (legacy) {
 			LmdbCompatibilityFixtures.extract("v2-610-default.zip", directory);
 			LmdbStore.reconstructReferenceCountsOffline(directory.toFile(), new LmdbStoreConfig());
+		} else if (version == LmdbStoreFormat.CANONICAL_IRI_VERSION) {
+			LmdbCompatibilityFixtures.createEmptyOwningGeneration(directory, version, new LmdbStoreConfig());
 		}
 		var vf = SimpleValueFactory.getInstance();
 		var datatype = vf.createIRI("urn:legacy-repair:datatype");
@@ -230,6 +234,7 @@ class LmdbLegacyReferenceCountRepairTest {
 		long datatypeId;
 		repository.init();
 		try (var connection = repository.getConnection()) {
+			assertThat(store.getFormat().getVersion()).isEqualTo(version);
 			for (int index = 0; index < 2; index++) {
 				connection.begin();
 				connection.add(vf.createIRI("urn:legacy-repair:row:" + index), predicate,
@@ -248,7 +253,7 @@ class LmdbLegacyReferenceCountRepairTest {
 				new byte[] { 99 });
 		LmdbCompatibilityFixtures.nativePut(directory, "ref_counts", new byte[] { 0 }, null);
 
-		// Neither format silently repairs counts after an external writer. The explicit operation owns that scan.
+		// Count reconstruction after an external writer belongs to the explicit operation.
 		repository = new SailRepository(store(legacy));
 		repository.init();
 		repository.shutDown();
@@ -265,7 +270,9 @@ class LmdbLegacyReferenceCountRepairTest {
 					LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 }));
 		}
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", ReferenceCountProof.KEY))
-				.hasSize(ReferenceCountProof.BYTES);
+				.hasSize(version == LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION
+						? ReferenceCountProof.NAMESPACE_LAYOUT_BYTES
+						: ReferenceCountProof.BYTES);
 	}
 
 	@Test

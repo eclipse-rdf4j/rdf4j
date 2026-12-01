@@ -175,12 +175,13 @@ class FreshValueReservationTest {
 		}
 	}
 
-	@Test
-	void sharedDatatypeNamespaceIsReservedOncePerBatch() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { LmdbStoreFormat.CANONICAL_IRI_VERSION, LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION })
+	void sharedDatatypeNamespaceIsReservedOncePerNativeTree(int version) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(true)
 				.setValueDBSize(64L * 1024)
 				.setInlineLiterals(false);
-		PreparedReservationObservedStore store = new PreparedReservationObservedStore(directory, config);
+		PreparedReservationObservedStore store = new PreparedReservationObservedStore(directory, config, version);
 		try {
 			SimpleValueFactory factory = SimpleValueFactory.getInstance();
 			String namespace = "urn:shared:" + "n".repeat(128 * 1024) + ":";
@@ -201,7 +202,7 @@ class FreshValueReservationTest {
 			String shortNamespace = "urn:shared:";
 			long baselineRequiredBytes;
 			PreparedReservationObservedStore baseline = new PreparedReservationObservedStore(
-					new File(directory, "short-namespace"), config);
+					new File(directory, "short-namespace"), config, version);
 			try {
 				Value[] shortInput = new Value[input.length];
 				for (int i = 0; i < shortInput.length; i++) {
@@ -218,12 +219,13 @@ class FreshValueReservationTest {
 				baseline.close();
 			}
 			assertTrue(requiredBytes > baselineRequiredBytes, "the longer namespace must contribute native bytes");
-			// The shared dependency contributes one UTF-8 payload, plus leaf/overflow page rounding. Structural
-			// pages per literal and the fullness policy are identical in these matched fresh stores.
-			long namespaceDeltaBound = ValueStore.utf8LengthUpperBound(namespace)
-					- ValueStore.utf8LengthUpperBound(shortNamespace) + 2L * pageSize(store);
+			// Each native tree that stores the shared namespace contributes one UTF-8 payload and page rounding.
+			int namespaceCopies = store.getFormat().usesReservedNamespaceIds() ? 2 : 1;
+			long namespaceDeltaBound = namespaceCopies * (ValueStore.utf8LengthUpperBound(namespace)
+					- ValueStore.utf8LengthUpperBound(shortNamespace) + 2L * pageSize(store));
 			assertTrue(requiredBytes - baselineRequiredBytes <= namespaceDeltaBound,
-					"one shared namespace contribution must be independent of the literal count");
+					() -> "namespace bytes above the matched short case " + (requiredBytes - baselineRequiredBytes)
+							+ " exceed the bound " + namespaceDeltaBound + " for " + namespaceCopies + " native trees");
 			long reservedGrowth = store.getBulkMapGrowthCount();
 			long[] ids = persist(store, session, input);
 			assertEquals(reservedGrowth, store.getBulkMapGrowthCount());
@@ -247,8 +249,9 @@ class FreshValueReservationTest {
 
 		private final AtomicLong requiredBytes = new AtomicLong(-1L);
 
-		private PreparedReservationObservedStore(File directory, LmdbStoreConfig config) throws IOException {
-			super(directory, config);
+		private PreparedReservationObservedStore(File directory, LmdbStoreConfig config, int version)
+				throws IOException {
+			super(directory, StoreProperties.forDictionary(directory).setVersion(Integer.toString(version)), config);
 		}
 
 		@Override

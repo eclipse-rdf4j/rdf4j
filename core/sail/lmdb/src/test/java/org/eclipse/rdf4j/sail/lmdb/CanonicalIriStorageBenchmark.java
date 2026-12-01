@@ -63,7 +63,7 @@ import com.sun.management.ThreadMXBean;
  * Explicit measurement brackets exclude fixture creation, input allocation and post-run native inspection. Run with
  * scripts/run-single-benchmark.sh --main-class, or directly with the module's test classpath. Imports can also be
  * compiled against the pinned pre-change binary, since this class uses APIs already present in format 6. The current
- * binary measures supported formats 2 and 7; only the isolated original binary measures its unreleased format 6.
+ * The current binary measures formats 2, 7 and 8. The isolated original binary measures format 6.
  *
  * <p>
  * Arguments: {@code dictionary|imports output.csv [values=4096] [warmups=2] [repetitions=5]}. Dictionary warm/cleared
@@ -122,7 +122,11 @@ public final class CanonicalIriStorageBenchmark {
 					cases.add(new Case(LmdbStoreFormat.CURRENT_VERSION, path, workload, "fresh"));
 				}
 			} else {
-				int[] versions = LmdbStoreFormat.CURRENT_VERSION == 6 ? new int[] { 6 } : new int[] { 2, 7 };
+				int[] versions = switch (LmdbStoreFormat.CURRENT_VERSION) {
+				case 6 -> new int[] { 6 };
+				case 7 -> new int[] { 2, 7 };
+				default -> new int[] { 2, 7, LmdbStoreFormat.CURRENT_VERSION };
+				};
 				for (int version : versions) {
 					for (String path : List.of("scalar", "batch")) {
 						for (String cache : List.of("warm", "cleared")) {
@@ -215,7 +219,7 @@ public final class CanonicalIriStorageBenchmark {
 				probes = store.probes;
 				seeks = store.seeks;
 				lookups = store.lookups;
-				if (selected.version() == 7 && (alternatives != 0 || probes != 0 || seeks != 0)) {
+				if (selected.version() >= 7 && (alternatives != 0 || probes != 0 || seeks != 0)) {
 					throw new AssertionError("Canonical dictionary performed alternative-prefix work");
 				}
 				store.clearCaches();

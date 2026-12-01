@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
+import org.eclipse.rdf4j.sail.lmdb.NamespaceIdLayout;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
@@ -254,6 +255,10 @@ final class PartitionValueDictionaryBuilder {
 	}
 
 	static long[][] planRanges(long[][] countsByPartition) throws IOException {
+		return planRanges(countsByPartition, false);
+	}
+
+	private static long[][] planRanges(long[][] countsByPartition, boolean reservedNamespaces) throws IOException {
 		if (countsByPartition == null) {
 			throw new IOException("Partition dictionary ID counts are missing");
 		}
@@ -276,7 +281,10 @@ final class PartitionValueDictionaryBuilder {
 					continue;
 				}
 				long firstOrdinal = nextByType[type];
-				if (firstOrdinal > MAX_ID_ORDINAL || count - 1L > MAX_ID_ORDINAL - firstOrdinal) {
+				long limit = reservedNamespaces && type != ValueIds.T_PTR
+						? NamespaceIdLayout.MAX_ORDINARY_RANK
+						: MAX_ID_ORDINAL;
+				if (firstOrdinal > limit || count - 1L > limit - firstOrdinal) {
 					throw new IOException("Partition dictionary ID range exceeds the encodable ordinal for "
 							+ idTypeName(type));
 				}
@@ -298,7 +306,7 @@ final class PartitionValueDictionaryBuilder {
 			for (PreparedPartition partition : prepared) {
 				countsByPartition[partition.partition()] = partition.countsByType();
 			}
-			long[][] startsByPartition = planRanges(countsByPartition);
+			long[][] startsByPartition = planRanges(countsByPartition, config.usesReservedNamespaceIds());
 			for (PreparedPartition partition : prepared) {
 				checkCancelled();
 				writePartition(partition, startsByPartition[partition.partition()]);
@@ -352,7 +360,7 @@ final class PartitionValueDictionaryBuilder {
 					prepared.add(prepareAdaptivePartition(partition, source.runCounts[partition],
 							source.maximumKeyBytes[partition], scheduler, countsByPartition[partition]));
 				}
-				startsByPartition = planRanges(countsByPartition);
+				startsByPartition = planRanges(countsByPartition, config.usesReservedNamespaceIds());
 				for (PreparedPartition partition : prepared) {
 					checkCancelled();
 					writePartition(partition, startsByPartition[partition.partition()], scheduler);
@@ -1022,7 +1030,7 @@ final class PartitionValueDictionaryBuilder {
 			throws IOException {
 		Path artifact = PartitionValueDictionary.dataPath(dictionaryDirectory, prepared.partition());
 		Files.deleteIfExists(artifact);
-		IdRangeCursor ranges = new IdRangeCursor(startsByType);
+		IdRangeCursor ranges = new IdRangeCursor(startsByType, config);
 		long[] entries = { 0L };
 		if (scheduler == null) {
 			try (DataOutputStream output = new DataOutputStream(
@@ -1364,9 +1372,15 @@ final class PartitionValueDictionaryBuilder {
 		return switch (value) {
 		case IRI ignored -> {
 			long plannedId = predicateIdPlan.idFor(canonicalKey);
-			yield plannedId == 0L ? idRanges.next(ValueIds.T_URI) : plannedId;
+			if (plannedId == 0L) {
+				yield idRanges.next(ValueIds.T_URI);
+			}
+			yield config.usesReservedNamespaceIds()
+					? ValueIds.createId(ValueIds.T_URI,
+							NamespaceIdLayout.ordinaryOrdinal(ValueIds.referenceOrdinal(plannedId)))
+					: plannedId;
 		}
-		case Literal literal -> idRanges.nextLiteral(literal, config);
+		case Literal literal -> idRanges.nextLiteral(literal);
 		case BNode ignored -> idRanges.next(ValueIds.T_BNODE);
 		case TripleTerm ignored -> idRanges.next(ValueIds.T_TRIPLE);
 		default -> throw new IOException("Unsupported RDF value type " + value.getClass().getName());
@@ -1502,9 +1516,11 @@ final class PartitionValueDictionaryBuilder {
 
 		private final long[] startsByType;
 		private final long[] nextByType = new long[ValueIds.T_TRIPLE + 1];
+		private final LmdbStoreFormat format;
 
-		private IdRangeCursor(long[] startsByType) {
+		private IdRangeCursor(long[] startsByType, LmdbStoreFormat format) {
 			this.startsByType = Arrays.copyOf(startsByType, startsByType.length);
+			this.format = format;
 			System.arraycopy(startsByType, 0, nextByType, 0, nextByType.length);
 		}
 
@@ -1518,24 +1534,32 @@ final class PartitionValueDictionaryBuilder {
 		}
 
 		private long next(int type) throws IOException {
-			long ordinal = nextByType[type];
-			if (ordinal <= 0L || ordinal > MAX_ID_ORDINAL) {
-				throw new IOException("Partition dictionary ID range exhausted for " + idTypeName(type));
-			}
-			nextByType[type] = ordinal + 1L;
-			return ValueIds.createId(type, ordinal);
+			return ValueIds.createId(type, nextOrdinal(type, MAX_ID_ORDINAL));
 		}
 
-		private long nextLiteral(Literal literal, LmdbStoreFormat format) throws IOException {
-			long ordinal = nextByType[ValueIds.T_LITERAL];
+		private long nextLiteral(Literal literal) throws IOException {
 			long limit = format.usesCoreDatatypeLiteralReferences()
 					? ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL
 					: MAX_ID_ORDINAL;
-			if (ordinal <= 0L || ordinal > limit) {
-				throw new IOException("Partition dictionary ID range exhausted for T_LITERAL");
+			return format.referenceId(ValueIds.T_LITERAL, nextOrdinal(ValueIds.T_LITERAL, limit),
+					literal.getCoreDatatype());
+		}
+
+		private long nextOrdinal(int type, long ordinalLimit) throws IOException {
+			boolean reservedNamespaces = format.usesReservedNamespaceIds();
+			long rankLimit = reservedNamespaces && type != ValueIds.T_PTR
+					? NamespaceIdLayout.ordinaryRankAtOrBelow(ordinalLimit)
+					: ordinalLimit;
+			long rank = nextByType[type];
+			if (rank <= 0L || rank > rankLimit) {
+				throw new IOException("Partition dictionary ID range exhausted for " + idTypeName(type));
 			}
-			nextByType[ValueIds.T_LITERAL] = ordinal + 1L;
-			return format.referenceId(ValueIds.T_LITERAL, ordinal, literal.getCoreDatatype());
+			nextByType[type] = rank + 1L;
+			if (!reservedNamespaces) {
+				return rank;
+			}
+			return type == ValueIds.T_PTR ? NamespaceIdLayout.namespaceOrdinalForRank(rank)
+					: NamespaceIdLayout.ordinaryOrdinal(rank);
 		}
 	}
 

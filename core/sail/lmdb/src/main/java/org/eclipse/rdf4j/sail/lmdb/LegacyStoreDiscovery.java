@@ -208,6 +208,11 @@ final class LegacyStoreDiscovery {
 		for (String name : MODERN_VALUE_METADATA_DBS) {
 			openKnownDatabase(stack, valuesTxn, name, valueDatabases, true);
 		}
+		int expectedVersion = parseVersion(properties.getVersion());
+		if (expectedVersion == LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION) {
+			// The dictionary owns catalogue recovery, including the case where the derived database is missing.
+			openKnownDatabase(stack, valuesTxn, NamespaceCatalogue.DATABASE_NAME, valueDatabases, false);
+		}
 		openKnownDatabase(stack, valuesTxn, ValueStore.TERM_INDEX_MANIFEST_DATABASE, valueDatabases, true);
 		openKnownDatabase(stack, triplesTxn, "contexts", tripleDatabases, true);
 		openKnownDatabase(stack, triplesTxn, TripleStore.NAMESPACE_DATABASE_NAME, tripleDatabases, true);
@@ -230,7 +235,6 @@ final class LegacyStoreDiscovery {
 			throw new IOException("Unsupported ValueStore retirement metadata schema");
 		}
 		byte[] format = getBoundedValue(valuesTxn, metadata, new byte[] { 3 }, 1, 1);
-		int expectedVersion = parseVersion(properties.getVersion());
 		if (!LmdbStoreFormat.isSupportedModernVersion(expectedVersion) || format[0] != expectedVersion) {
 			throw new IOException("ValueStore native format fence disagrees with persisted LmdbStore format");
 		}
@@ -620,7 +624,8 @@ final class LegacyStoreDiscovery {
 		}
 
 		Set<String> expectedValues = new LinkedHashSet<>(VALUE_METADATA_DBS);
-		if (!legacy && LmdbStoreFormat.isSupportedModernVersion(parseVersion(properties.getVersion()))) {
+		int version = parseVersion(properties.getVersion());
+		if (!legacy && LmdbStoreFormat.isSupportedModernVersion(version)) {
 			expectedValues = new LinkedHashSet<>(MODERN_VALUE_METADATA_DBS);
 		} else if (legacy && retirementQueue != LegacyRetirementQueue.ABSENT) {
 			expectedValues.add("retired_ids");
@@ -628,6 +633,10 @@ final class LegacyStoreDiscovery {
 		}
 		if (valueDatabases.containsKey(ValueStore.TERM_INDEX_MANIFEST_DATABASE)) {
 			expectedValues.add(ValueStore.TERM_INDEX_MANIFEST_DATABASE);
+		}
+		if (version == LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION
+				&& valueDatabases.containsKey(NamespaceCatalogue.DATABASE_NAME)) {
+			expectedValues.add(NamespaceCatalogue.DATABASE_NAME);
 		}
 		for (String spec : termIndexes) {
 			expectedValues.add(TripleIndex.nativeDatabaseName("term-" + spec, true));
@@ -1066,16 +1075,27 @@ final class LegacyStoreDiscovery {
 			case ID_KEY -> validateIdEntry(stack, transaction, mainDatabase, key, value);
 			case HASH_KEY -> validateHashEntry(stack, transaction, mainDatabase, key, value);
 			case HASH_ID_KEY -> validateHashIdEntry(stack, transaction, mainDatabase, key, value);
-			case NEXT_ID_KEY -> {
-				if (format.isLegacy()) {
-					throw new IOException("Format-6 allocation metadata is present in a legacy ValueStore");
-				}
-				ByteBuffer allocation = ByteBuffer.wrap(value);
-				if (key.length != 1 || readCanonicalUnsigned(allocation) <= 0 || allocation.hasRemaining()) {
-					throw new IOException("Malformed ValueStore allocation metadata");
-				}
-			}
+			case NEXT_ID_KEY -> validateAllocationMetadata(key, value);
 			default -> throw new IOException("Unrecognized record in ValueStore main database");
+			}
+		}
+
+		private void validateAllocationMetadata(byte[] key, byte[] value) throws IOException {
+			if (format.isLegacy()) {
+				throw new IOException("Allocation metadata is present in a legacy ValueStore");
+			}
+			if (key.length != 1) {
+				throw new IOException("Malformed ValueStore allocation metadata key");
+			}
+			ByteBuffer allocation = ByteBuffer.wrap(value);
+			if (format.usesReservedNamespaceIds()) {
+				try {
+					NamespaceIdLayout.readAllocationCounters(allocation);
+				} catch (IllegalArgumentException invalid) {
+					throw new IOException("Malformed ValueStore allocation metadata", invalid);
+				}
+			} else if (readCanonicalUnsigned(allocation) <= 0 || allocation.hasRemaining()) {
+				throw new IOException("Malformed ValueStore allocation metadata");
 			}
 		}
 
