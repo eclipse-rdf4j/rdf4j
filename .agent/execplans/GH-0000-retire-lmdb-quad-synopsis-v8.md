@@ -16,7 +16,7 @@ LMDB currently has two statistical populations. Frontier V2 is the admitted, map
 - [x] 2026-12-01. Verified the baseline for the remaining planner retirements.
 - [x] 2026-12-01. Removed unused rules, template cache and feedback correction.
 - [x] 2026-12-01. Retired disconnected ranking and verified feedback.
-- [ ] Verify rollout profiles and benchmark selections.
+- [x] 2026-12-01. Verified rollout profiles and benchmark selections.
 
 ## Context and orientation
 
@@ -68,4 +68,4 @@ From the repository root, use `python3 .codex/skills/mvnf/scripts/mvnf.py --work
 
 The first follow-up milestone passed the matched 57-test query-algebra selection and the LMDB scope and native result checks. The clean evaluation JAR contains the packed guard and estimate vector and excludes the three old rule resources and the feedback-correction class. The corrected read-authority fixture passed both recovery tests before retiring the ranking API.
 
-The six LEO types and their ranking methods were removed after a second clean 125-module build and matched 57-test query-algebra and 47-test LMDB runs. The separately committed regression at `d9e6f70648` observes completed-plan counts and row/work totals on both sides of a sidecar reopen. Both original failure-recovery assertions passed. A final companion change removes unused capability flags from the rollout profiles and exercises each distinct live configuration in the workload benchmark.
+The six LEO types and their ranking methods were removed after a second clean 125-module build and matched 57-test query-algebra and 47-test LMDB runs. The separately committed regression at `d9e6f70648` observes completed-plan counts and row/work totals on both sides of a sidecar reopen. Both original failure-recovery assertions passed. The companion change removed two unused capability flags from the rollout profiles. All eight configuration names retain their former effective observation, explain, correction and lifecycle settings. The matched ten rollout-profile cases passed, and the two benchmark script tests launched real JVMs to verify property propagation and all five distinct configurations.

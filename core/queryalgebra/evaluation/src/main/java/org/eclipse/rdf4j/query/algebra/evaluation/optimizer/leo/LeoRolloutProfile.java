@@ -23,24 +23,23 @@ import org.slf4j.LoggerFactory;
 /**
  * Operational profile for learned-optimizer rollout.
  * <p>
- * The constants form a ladder: every rung enables a superset of the features enabled by the rungs below it, so moving
- * up never silently drops a safety net such as plan-lifecycle enforcement. {@link #EXPERIMENTAL_FULL} enables every
- * feature. The legacy rule-steering and reranking names retain their observation, explain, cardinality correction and
- * lifecycle settings for existing configurations.
+ * The active profiles add observation, explain, cardinality correction and plan-lifecycle enforcement in that order.
+ * The legacy names {@link #SAFE_RULE_STEERING}, {@link #SAFE_PLAN_RERANKING} and {@link #EXPERIMENTAL_FULL} enable
+ * the same features as {@link #SAFE_PLAN_LIFECYCLE}.
  * <p>
  * Parsing fails closed: a value that is not a known profile name resolves to {@link #OFF} (never to the caller's
  * fallback), so a misspelled or negatively phrased configuration value cannot enable learned corrections.
  */
 @Experimental
 public enum LeoRolloutProfile {
-	OFF(false, false, false, false, false, false),
-	OBSERVE_ONLY(true, false, false, false, false, false),
-	SHADOW_EXPLAIN(true, true, false, false, false, false),
-	SAFE_CARDINALITY_CORRECTION(true, true, true, false, false, false),
-	SAFE_PLAN_LIFECYCLE(true, true, true, false, false, true),
-	SAFE_RULE_STEERING(true, true, true, true, false, true),
-	SAFE_PLAN_RERANKING(true, true, true, true, true, true),
-	EXPERIMENTAL_FULL(true, true, true, true, true, true);
+	OFF(false, false, false, false),
+	OBSERVE_ONLY(true, false, false, false),
+	SHADOW_EXPLAIN(true, true, false, false),
+	SAFE_CARDINALITY_CORRECTION(true, true, true, false),
+	SAFE_PLAN_LIFECYCLE(true, true, true, true),
+	SAFE_RULE_STEERING(true, true, true, true),
+	SAFE_PLAN_RERANKING(true, true, true, true),
+	EXPERIMENTAL_FULL(true, true, true, true);
 
 	public static final String PROPERTY = "rdf4j.optimizer.lmdb.leoProfile";
 	public static final String ROLLOUT_PROFILE_PROPERTY = "rdf4j.optimizer.lmdb.leo.rolloutProfile";
@@ -55,17 +54,13 @@ public enum LeoRolloutProfile {
 	private final boolean observationEnabled;
 	private final boolean explainEnabled;
 	private final boolean cardinalityCorrectionEnabled;
-	private final boolean ruleSteeringEnabled;
-	private final boolean planRerankingEnabled;
 	private final boolean planLifecycleEnforced;
 
 	LeoRolloutProfile(boolean observationEnabled, boolean explainEnabled, boolean cardinalityCorrectionEnabled,
-			boolean ruleSteeringEnabled, boolean planRerankingEnabled, boolean planLifecycleEnforced) {
+			boolean planLifecycleEnforced) {
 		this.observationEnabled = observationEnabled;
 		this.explainEnabled = explainEnabled;
 		this.cardinalityCorrectionEnabled = cardinalityCorrectionEnabled;
-		this.ruleSteeringEnabled = ruleSteeringEnabled;
-		this.planRerankingEnabled = planRerankingEnabled;
 		this.planLifecycleEnforced = planLifecycleEnforced;
 	}
 
@@ -80,16 +75,6 @@ public enum LeoRolloutProfile {
 
 	public boolean cardinalityCorrectionEnabled() {
 		return cardinalityCorrectionEnabled;
-	}
-
-	/** Legacy profile marker for the retired rule-priority hints. */
-	public boolean ruleSteeringEnabled() {
-		return ruleSteeringEnabled;
-	}
-
-	/** Legacy profile marker for the retired plan reranking. */
-	public boolean planRerankingEnabled() {
-		return planRerankingEnabled;
 	}
 
 	/** Whether persisted LastGood/Blocked/Quarantined state participates in winner selection. */

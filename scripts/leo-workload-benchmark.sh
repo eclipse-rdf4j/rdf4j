@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one LMDB/SPARQL workload command under each learned-optimizer rollout profile.
+# Run one LMDB/SPARQL workload command under each distinct learned-optimizer configuration.
 # Usage:
 #   scripts/leo-workload-benchmark.sh -- ./run-workload.sh path/to/queries.rq
 set -euo pipefail
@@ -19,8 +19,7 @@ profiles=(
   observe-only
   shadow-explain
   safe-cardinality-correction
-  safe-rule-steering
-  safe-plan-reranking
+  safe-plan-lifecycle
 )
 
 mkdir -p leo-benchmark-logs
