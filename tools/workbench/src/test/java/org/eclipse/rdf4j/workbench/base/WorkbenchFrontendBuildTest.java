@@ -72,16 +72,28 @@ class WorkbenchFrontendBuildTest {
 		assertThat(skipFlag(install)).as("npm-ci skip flag").isEqualTo("${skipFrontendInstall}");
 		assertThat(skipFlag(build)).as("npm-build skip flag").isEqualTo("${skipFrontend}");
 
-		Element notices = execution(plugin, "generate-third-party-notices");
-		assertThat(notices.getElementsByTagName("skip").getLength())
-				.as("Java-only packaging still generates a notice inventory")
-				.isZero();
-		assertThat(childText(notices, "phase")).isEqualTo("prepare-package");
+		assertThat(findById(plugin, "execution", "generate-third-party-notices"))
+				.as("ordinary builds use the checked-in notices")
+				.isNull();
 		// The npm install step defaults to the same skip as the frontend build; a warm checkout
 		// (node_modules present) runs npm install --no-save instead of npm ci.
 		String pom = Files.readString(Path.of("pom.xml"));
 		assertThat(pom).contains("<skipFrontendInstall>${skipFrontend}</skipFrontendInstall>");
 		assertThat(pom).contains("<exists>${basedir}/node_modules</exists>");
+	}
+
+	@Test
+	void noticesAreGeneratedOnlyWhenRequested() throws Exception {
+		Element profile = findById(pom().getDocumentElement(), "profile", "generate-third-party-notices");
+		assertThat(profile).isNotNull();
+		assertThat(profile.getElementsByTagName("activation").getLength()).isZero();
+		Element notices = execution(profile, "generate-third-party-notices");
+		assertThat(childText(notices, "phase")).isEqualTo("prepare-package");
+		assertThat(notices.getElementsByTagName("skip").getLength()).isZero();
+		for (String report : List.of("third-party-notices.html", "third-party-inventory.json",
+				"third-party-review-template.json")) {
+			assertThat(Path.of("src/main/webapp/legal", report)).isRegularFile();
+		}
 	}
 
 	/**
@@ -91,14 +103,7 @@ class WorkbenchFrontendBuildTest {
 	@Test
 	void aWarmCheckoutSyncsNodeModulesWithoutRewritingTheLockfile() throws Exception {
 		Document pom = pom();
-		Element warm = null;
-		NodeList profiles = pom.getElementsByTagName("profile");
-		for (int index = 0; index < profiles.getLength(); index++) {
-			Element profile = (Element) profiles.item(index);
-			if ("frontend-installed".equals(childText(profile, "id"))) {
-				warm = profile;
-			}
-		}
+		Element warm = findById(pom.getDocumentElement(), "profile", "frontend-installed");
 		assertThat(warm).as("profile frontend-installed").isNotNull();
 		NodeList properties = warm.getElementsByTagName("skipFrontendInstall");
 		assertThat(properties.getLength()).as("a warm checkout does not skip the install").isZero();
@@ -121,14 +126,22 @@ class WorkbenchFrontendBuildTest {
 	}
 
 	private static Element execution(Element scope, String executionId) {
-		NodeList executions = scope.getElementsByTagName("execution");
-		for (int index = 0; index < executions.getLength(); index++) {
-			Element execution = (Element) executions.item(index);
-			if (executionId.equals(childText(execution, "id"))) {
-				return execution;
+		Element execution = findById(scope, "execution", executionId);
+		if (execution == null) {
+			throw new AssertionError("no execution " + executionId);
+		}
+		return execution;
+	}
+
+	private static Element findById(Element scope, String tag, String id) {
+		NodeList candidates = scope.getElementsByTagName(tag);
+		for (int index = 0; index < candidates.getLength(); index++) {
+			Element candidate = (Element) candidates.item(index);
+			if (id.equals(childText(candidate, "id"))) {
+				return candidate;
 			}
 		}
-		throw new AssertionError("no execution " + executionId);
+		return null;
 	}
 
 	private static String childText(Element parent, String tag) {
