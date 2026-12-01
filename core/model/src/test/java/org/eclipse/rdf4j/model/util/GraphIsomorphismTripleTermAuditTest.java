@@ -59,6 +59,25 @@ class GraphIsomorphismTripleTermAuditTest {
 	}
 
 	@Test
+	void subsetSearchReleasesSourceIteratorAfterGroundMismatch() {
+		var closed = new AtomicBoolean();
+		Model source = new LinkedHashModel() {
+			@Override
+			protected void closeIterator(Iterator<?> iterator) {
+				super.closeIterator(iterator);
+				closed.set(true);
+			}
+		};
+		source.add(iri("alice"), iri("p"), iri("first"));
+		source.add(iri("alice"), iri("p"), VF.createBNode());
+		Model target = new LinkedHashModel();
+		target.add(iri("alice"), iri("p"), iri("other"));
+		target.add(iri("alice"), iri("p"), VF.createBNode());
+		assertFalse(Models.isSubset(source, target));
+		assertTrue(closed.get());
+	}
+
+	@Test
 	void changingOuterSubjectIsNotBlankNodeRenaming() {
 		assertFalse(Models.isomorphic(model("alice", "p", "a"), model("bob", "p", "b")));
 	}

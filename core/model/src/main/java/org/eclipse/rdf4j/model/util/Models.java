@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -1000,15 +1001,20 @@ public class Models {
 	static boolean matchModels(Set<Statement> source, Model target, Predicate<Value> isBlank,
 			BiPredicate<Resource, Resource> compatible) {
 		List<Statement> pending = new ArrayList<>();
-		for (Statement st : source) {
+		AtomicBoolean groundMatches = new AtomicBoolean(true);
+		// Model.forEach releases its backing cursor, including when a target lookup throws.
+		source.forEach(st -> {
+			if (!groundMatches.get()) {
+				return;
+			}
 			if (isBlank.test(st.getSubject()) || hasBlank(st.getObject(), isBlank) || isBlank.test(st.getContext())) {
 				pending.add(st);
-			} else if (!target.contains(st)) {
-				return false;
+			} else {
+				groundMatches.set(target.contains(st));
 			}
-		}
-		if (pending.isEmpty()) {
-			return true;
+		});
+		if (!groundMatches.get() || pending.isEmpty()) {
+			return groundMatches.get();
 		}
 
 		BlankNodeMapping mapping = new BlankNodeMapping(isBlank, compatible);
