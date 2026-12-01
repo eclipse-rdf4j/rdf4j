@@ -145,11 +145,11 @@ public class SPARQLQueries {
 	}
 
 	/**
-	 * Serializes query bindings, inlining unprojected ordinary triple-pattern terms only when every occurrence of the
-	 * variable is safe to replace. Other bindings use scoped VALUES mappings. Variables needed by projections,
-	 * expressions or independent scopes are never removed by the inline rewrite. Unsupported binding scopes and
-	 * conflicting locally owned VALUES bindings fail explicitly. Callers transporting blank nodes must first verify
-	 * ownership and translate their IDs into the receiving repository's canonical namespace.
+	 * Serializes query bindings, inlining unprojected ordinary triple-pattern terms and private scalar BIND or FILTER
+	 * inputs inside GRAPH when every occurrence is safe to replace. SERVICE bindings use their own scope rules, and
+	 * remaining bindings use scoped VALUES mappings. Unsupported binding scopes and conflicting locally owned VALUES
+	 * bindings fail explicitly. Callers transporting blank nodes must first verify ownership and translate their IDs
+	 * into the receiving repository's canonical namespace.
 	 *
 	 * @throws UnsupportedOperationException if the binding semantics cannot safely be serialized
 	 * @throws MalformedQueryException       if the input is not a SPARQL query
@@ -189,9 +189,13 @@ public class SPARQLQueries {
 			Map<Node, Set<String>> assurance = new IdentityHashMap<>();
 			List<SourceEdit> edits = new ArrayList<>();
 			Set<ASTVar> resolvedReads = Set.of();
-			if (queryApi && containsType(root, ASTServiceGraphPattern.class)) {
+			boolean planServices = queryApi && containsType(root, ASTServiceGraphPattern.class);
+			boolean planGraphScalars = queryApi && !observesMappingDomains
+					&& containsType(root, ASTGraphGraphPattern.class);
+			if (planServices || planGraphScalars) {
 				resolvedReads = Collections.newSetFromMap(new IdentityHashMap<>());
-				names = ServiceBindingRewriter.plan(query, container, bindings, names, assurance, edits, resolvedReads);
+				names = ServiceBindingRewriter.plan(query, container, bindings, names, assurance, edits, resolvedReads,
+						planServices, planGraphScalars);
 			}
 			if (!names.isEmpty()) {
 				if (observesMappingDomains) {
