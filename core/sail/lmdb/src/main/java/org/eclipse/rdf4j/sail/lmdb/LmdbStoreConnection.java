@@ -1032,15 +1032,17 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		SlowQueryContextHolder.SlowQueryContext queryContext = SlowQueryContextHolder.get();
 		ExplainTupleExprCapture explanationCapture = explainTupleExprCapture.get();
 		LmdbSailStore cacheOwner = resultCacheOwner(explanationCapture);
-		LmdbQueryResultCache.Key cacheKey = null;
+		boolean repeatable = hasRepeatableQueryInputs(tupleExpr);
+		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
+				? LmdbQueryResultCache.Key.of(tupleExpr, dataset, bindings, includeInferred)
+				: null;
 		long cacheRevision = 0L;
-		if (cacheOwner != null) {
+		if (cacheKey != null) {
 			SlowQuerySupport.Configuration loggingConfiguration = queryContext.getLoggingConfiguration(lmdbStore);
 			long slowQueryStartMillis = loggingConfiguration.thresholdSeconds() > 0
 					|| loggingConfiguration.firstResultThresholdSeconds() > 0
 							? SlowQuerySupport.getTimestampMillis(lmdbStore)
 							: 0L;
-			cacheKey = LmdbQueryResultCache.Key.of(tupleExpr, dataset, bindings, includeInferred);
 			// Read before the evaluation opens its snapshot: a write in between changes it and prevents the store.
 			cacheRevision = cacheOwner.dataRevision();
 			Optional<CloseableIteration<BindingSet>> cached = cacheOwner.queryResultCache()
@@ -1056,7 +1058,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		Dataset queryDataset = copyDataset(dataset);
 		BindingSet queryBindings = copyBindings(bindings);
 		boolean queryIncludeInferred = includeInferred;
-		boolean repeatable = hasRepeatableQueryInputs(expression);
 		AtomicBoolean inputsConsumed = new AtomicBoolean();
 		// The copies above belong to this evaluation alone. The first attempt reads them as they are; a replay gets
 		// containers of its own, as every attempt used to.
@@ -1097,7 +1098,7 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				.set(new ReplayPlan<>(factory, iteration.generation, iteration.readViews, iteration));
 		CloseableIteration<? extends BindingSet> result = withRawValues(iteration,
 				SailResultValueExtractor.BINDING_SETS);
-		return cacheOwner == null ? result
+		return cacheKey == null ? result
 				: cacheOwner.queryResultCache().record(cacheKey, cacheRevision, cacheOwner::dataRevision, result);
 	}
 
