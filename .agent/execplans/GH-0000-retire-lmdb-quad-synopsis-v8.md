@@ -17,7 +17,11 @@ LMDB currently has two statistical populations. Frontier V2 is the admitted, map
 - [x] 2026-12-01. Removed unused rules, template cache and feedback correction.
 - [x] 2026-12-01. Retired disconnected ranking and verified feedback.
 - [x] 2026-12-01. Verified rollout profiles and benchmark selections.
-- [ ] In progress — implement the post-review planner retirements below.
+- [x] 2026-12-01. Restored the two upstream planner files.
+- [x] 2026-12-01. Retired fanout persistence and verified old-file preservation.
+- [x] 2026-12-01. Replaced row-payload fixtures with detached summaries.
+- [x] 2026-12-01. Removed the object-planner statistics bridge.
+- [x] 2026-12-01. Verified combined build and compared individual failures.
 
 ## Context and orientation
 
@@ -80,3 +84,21 @@ Start at `1befe70f25`. Publish each independently verified change to PR #5826. U
 3. Retire the standalone LMDB version-7 fanout store and its query-algebra evidence types. Exercise a real store opening, committing and reopening in direct and alternate storage layouts. Demonstrate the old behavior first. Verify that existing fanout files remain untouched, that new stores create none and that live operator and filter feedback persist through ownership and recovery paths.
 
 Build the root with `mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -DskipFrontend=true -Pquick clean install`. Exercise each group with the module's focused tests, then check the installed LMDB and query-algebra JARs for retired classes and the Git diff for the upstream files. Record commands and any failures alongside the outcomes below.
+
+### Implementation and focused results
+
+- `4b6ccb1760` restored `JoinOrderPlanner.java` and `FilterConditionCostModel.java` byte for byte to the PR base. A defensive-copy test mutates the inputs to both public constructors and checks that the plan retains the original data.
+- `edb3df532a` removed the five fanout files. All three original regressions failed on the starting build and passed after retirement. They exercise an owned v7 payload in the direct slot, a valid v7 envelope in the alternate slot, and a foreign occupant in the retired slot. The focused suites passed 94 LMDB and 76 query-algebra cases. Five other feedback lifecycle and recovery cases reproduced their original failures on both revisions. `6bba45cb62` added two passing fresh-store tests with a real commit, operator feedback flush and shutdown.
+- `cf6a651658` removed the seven row-payload and calibration files. The cache fixture now exports a lineage of summaries. Its budget uses measured admission and publication costs so retaining a second complete bundle evicts evidence from the first. The tests check the stripped plan remains reusable, a warm family hit binds the current query, and the cache can evict and retain entries again. The two cache tests passed with the same fixture on both revisions. The focused suites passed 37 query-algebra and 13 LMDB cases.
+- `e59d74be3b` removed the two statistics bridge files and redirected their tests to the live estimator runtime, bag estimates and vector intervals. Eleven query-algebra and three memoization cases passed. Five migrated finite or temporal assertions produced the same failure on the frozen and modified builds. Their expected cardinalities and provenance remain explicit.
+
+### Combined verification
+
+The offline clean Java build passed all 125 modules on `1befe70f25` and `e59d74be3b` with frontend packaging disabled. The starting LMDB and query-algebra JARs contained all 14 targeted classes. The final JARs contained none of them and retained the active packed planner, mapped LMDB cost session, summary evidence bundle, operator feedback and filter statistics. Comparing the two upstream source files with `3f5ba76532` produced an empty diff. The PR shrank from 3,591 to 3,572 changed paths against that base.
+
+| Unit test selection | Baseline | Combined | Result |
+| --- | ---: | ---: | --- |
+| Full query-algebra evaluation module | 8,363 | 8,313 | The same 104 failures and 66 errors occurred on both revisions. Two messages differed only in the printed order of set elements or object identity hashes. |
+| Seventeen LMDB classes covering planning, cache, estimates and feedback, plus the new sidecar regressions on the combined build | 295 | 299 | The same 14 cases failed with identical exception types and messages. The five new sidecar cases passed. One passing fanout-only case retired. |
+
+Both runs used `mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -DskipFrontend=true -Dformatter.skip=true -Dimpsort.skip=true -DskipITs verify` with the appropriate `-pl` and LMDB `-Dtest` selections. The query-algebra catalog test read its two research inputs with the digests recorded in the generated catalog. No failing test disappeared from either selection. Local case comparisons are under `logs/pr-5826-retirement-review/post-review-implementation/`.

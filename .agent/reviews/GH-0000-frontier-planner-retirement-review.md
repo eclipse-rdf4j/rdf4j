@@ -2,11 +2,11 @@
 
 After retiring V8, the branch removed **12 PR-added files** whose last production consumers belonged to earlier planners. The review below identifies further files that lost their producers at the packed and mapped Frontier cutovers, changes to upstream files that have outlived their callers, and retirements that would change query explanations or persistent state. The current LMDB optimizer still enters through `CascadesPlanner`, and the native engine still uses physical planners at open time.
 
-**Recommended order of work.** First restore the two upstream files and retire the two-file object-planner statistics adapter, moving its still-relevant tests to the packed and scalar estimators. Next remove the seven query-local payload and calibration files once cache replay is covered using the summaries that LMDB actually exports. Take the five-file `.leo` fanout store as its own change, covering old-file preservation and the effect on planning revisions. All 14 production files proposed for retirement were added by this PR. The two upstream files are separate. [Evidence and affected tests](#further-candidates-at-the-post-retirement-head)
+The post-review implementation covers 14 PR-added production files across three families and two modifications to upstream files. The findings below describe their callers at the reviewed revision. The implementation record tracks which changes shipped and which tests passed. [Implementation record](../execplans/GH-0000-retire-lmdb-quad-synopsis-v8.md#post-review-planner-retirements)
 
 ## Scope
 
-The latest code reviewed is `f7f729379760c4462a23a13844254e9faf26a3cb`. GitHub lists 3,591 changed paths against the recorded `develop` base, `3f5ba76532`. The local diff with rename detection gives the same total. Of those paths, 1,016 have identical contents at the same path on upstream `main` at `ea5cd33409`. The original V8 review was at `311e34cfd9`. [PR #5826](https://github.com/eclipse-rdf4j/rdf4j/pull/5826)
+The code reviewed was `f7f729379760c4462a23a13844254e9faf26a3cb`. At that point GitHub listed 3,591 changed paths against the recorded `develop` base, `3f5ba76532`. The local diff with rename detection gave the same total. Of those paths, 1,016 had identical contents at the same path on upstream `main` at `ea5cd33409`. The original V8 review was at `311e34cfd9`. [PR #5826](https://github.com/eclipse-rdf4j/rdf4j/pull/5826)
 
 This is a source and history review. It traces production entry points, resource loaders, registrations, benchmark controls and tests. The branch has since removed all four groups. The same 57 query-algebra and 47 LMDB cases passed on both sides of the final LEO removal. They cover packed planning, a selected and executed native index, completed-plan feedback, reopening the feedback store and recovery after an interrupted publication. [Implementation and verification](../execplans/GH-0000-retire-lmdb-quad-synopsis-v8.md#follow-up-after-v8-retirement)
 
@@ -113,8 +113,8 @@ Native execution still admits concrete row and group recipes against the reader,
 [test-map]: <../../docs/LMDB Native Query Engine and Adjacency Index/query-test-map.md>
 [cost]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPackedCostModel.java
 [statistics-facade]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbEvaluationStatistics.java
-[statistics-adapter]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatisticsEstimateAdapter.java
-[statistics-result]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/StatisticsEstimate.java
+[statistics-adapter]: https://github.com/eclipse-rdf4j/rdf4j/blob/f7f729379760c4462a23a13844254e9faf26a3cb/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatisticsEstimateAdapter.java
+[statistics-result]: https://github.com/eclipse-rdf4j/rdf4j/blob/f7f729379760c4462a23a13844254e9faf26a3cb/core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/StatisticsEstimate.java
 [finite-test]: ../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFiniteValuesJoinSurfacePlanningTest.java
 [temporal-test]: ../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbTemporalFiniteFilterCostingTest.java
 [vector-test]: ../../core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/CascadesEstimateVectorTest.java
@@ -132,7 +132,7 @@ Native execution still admits concrete row and group recipes against the reader,
 [filter-optimizer]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/FilterOptimizer.java
 [leo-profile]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/leo/LeoRolloutProfile.java
 [workload-wrapper]: ../../scripts/leo-workload-benchmark.sh
-[fanout-store]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbLeoFeedbackStore.java
+[fanout-store]: https://github.com/eclipse-rdf4j/rdf4j/blob/f7f729379760c4462a23a13844254e9faf26a3cb/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbLeoFeedbackStore.java
 [journal-test]: ../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLearnedSidecarJournalStampTest.java
 [storage-evidence]: ../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStorageEstimatorEvidence.java
 [product-sketch]: ../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cost/ProductDistributionSketch.java
