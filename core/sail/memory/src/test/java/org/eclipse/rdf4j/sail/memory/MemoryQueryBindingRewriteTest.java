@@ -98,6 +98,51 @@ class MemoryQueryBindingRewriteTest {
 				"SELECT ?instance WHERE { ?instance a ?type } VALUES ?type { <http://xmlns.com/foaf/0.1/Person> }");
 	}
 
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("graphScopeQueries")
+	void graphBindingsPreserveEachLocalScope(String query) {
+		assertParity(query, binding("v", FOAF.PERSON));
+	}
+
+	static Stream<String> graphScopeQueries() {
+		return Stream.of(
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o FILTER(?o = ?v) } }",
+				"SELECT ?g ?s ?v WHERE { GRAPH ?g { ?s a ?o FILTER(?o = ?v) } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o BIND(?v AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(?v AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(STR(?v) AS ?copy) } }",
+				"SELECT ?v WHERE { GRAPH ?g { ?s a ?o FILTER(BOUND(?v)) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(DATATYPE(?v) AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(SAMETERM(?v, <urn:other>) AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(CONCAT(STR(?v), \"!\") AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { ?s a ?o FILTER(?o = ?v) BIND(STR(?v) AS ?copy) } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(STR(?v) AS ?copy) VALUES ?v { UNDEF } } }",
+				"SELECT ?v ?copy WHERE { GRAPH ?g { BIND(IF(true, STR(?v), ?v) AS ?copy) } }",
+				"SELECT * WHERE { GRAPH ?g { BIND(STR(?v) AS ?v) BIND(?v AS ?copy) } }",
+				"SELECT * WHERE { GRAPH ?g { BIND(?missing AS ?v) BIND(BOUND(?v) AS ?bound) } }",
+				"SELECT * WHERE { GRAPH ?g { VALUES ?v { UNDEF <urn:other> <urn:other> } BIND(?v AS ?copy) } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o OPTIONAL { ?s <urn:absent> ?v } } }",
+				"SELECT * WHERE { GRAPH ?g { { ?s a ?v } UNION { ?s a ?o FILTER(BOUND(?v)) } } }",
+				"SELECT (COUNT(DISTINCT *) AS ?count) WHERE { GRAPH ?g { { ?s a ?v } UNION { ?s a ?o } } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o MINUS { ?r a ?other FILTER(?other = ?v) } } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o FILTER EXISTS { ?s a ?v }"
+						+ " FILTER NOT EXISTS { ?s <urn:missing> ?v } } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o GRAPH <urn:graph> { ?t a ?other FILTER(?other = ?v) } } }",
+				"SELECT ?s ?g ?o WHERE { VALUES ?s { <urn:alice> <urn:company> }"
+						+ " LATERAL { GRAPH ?g { ?s a ?o FILTER(?o = ?v) } } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o LATERAL { BIND(?v AS ?supplied) BIND(?o AS ?local) } } }",
+				"SELECT * WHERE { VALUES ?v { <urn:other> UNDEF }"
+						+ " LATERAL { GRAPH ?g { ?s a ?o BIND(?v AS ?copy) } } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a/a* ?v } }",
+				"PREFIX e: <urn:\\u0067> SELECT * WHERE { GRAPH e:raph { ?s a ?v } }",
+				"SELECT * WHERE { GRAPH ?g { ?s a ?o FILTER(BOUND( # check input\r\n $v )) } }",
+				"SELECT ?g (COUNT(?s) AS ?n) WHERE { GRAPH ?g { ?s a ?o FILTER(?o = ?v) } }"
+						+ " GROUP BY ?g HAVING(COUNT(?s) > 0) ORDER BY DESC(?n) LIMIT 1",
+				"SELECT * WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s a ?v } } { SELECT ?t WHERE { ?t a ?v } } } }",
+				"SELECT * WHERE { { SELECT ?s WHERE { ?s a ?v } } { SELECT ?t WHERE { ?t a ?v } } }",
+				"SELECT * WHERE { { SELECT ?s WHERE { ?s a ?v } } { SELECT ?t WHERE { ?t a ?other } } }");
+	}
+
 	@Test
 	void selectDistinctWildcardProjectsTrailingValuesColumnsInOrder() {
 		String query = """
@@ -258,7 +303,6 @@ class MemoryQueryBindingRewriteTest {
 	@Test
 	void rejectsUnsafeIndependentScopesAndAssignmentTargets() {
 		for (String query : new String[] {
-				"SELECT ?instance WHERE { { SELECT ?instance WHERE { ?instance a ?type } } }",
 				"SELECT ?instance WHERE { { SELECT ?instance WHERE { SERVICE <urn:endpoint> { ?instance a ?type } } } }",
 				"SELECT ?type WHERE { BIND(<urn:other> AS ?type) }",
 				"SELECT (<urn:other> AS ?type) WHERE { ?instance a ?type }",
@@ -388,6 +432,63 @@ class MemoryQueryBindingRewriteTest {
 		}
 	}
 
+	@Test
+	void graphConstructTemplateDistinguishesInputReadsFromPatternOutputs() {
+		String template = "CONSTRUCT { ?s <urn:copy> ?v } WHERE { GRAPH <urn:graph> { ";
+		Map<String, Integer> cases = Map.of(
+				"?s a ?o", 1,
+				"?s a ?o FILTER(?o = ?v)", 0,
+				"?s a ?v", 1);
+		MapBindingSet bindings = binding("v", FOAF.PERSON);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			for (var entry : cases.entrySet()) {
+				String query = template + entry.getKey() + " } }";
+				var original = connection.prepareGraphQuery(query);
+				original.setBinding("v", FOAF.PERSON);
+				String rewritten = SPARQLQueries.withQueryBindings(query, bindings);
+				try (var nativeResult = original.evaluate();
+						var replay = connection.prepareGraphQuery(rewritten).evaluate()) {
+					var expected = nativeResult.stream().toList();
+					assertEquals(entry.getValue().intValue(), expected.size(), query);
+					assertEquals(expected, replay.stream().toList(), rewritten);
+				}
+			}
+		}
+	}
+
+	@Test
+	void oneNamedInputConstrainsBothIndependentlyHiddenGraphVariables() {
+		String query = """
+				SELECT ?left ?right WHERE {
+				  { SELECT ?left WHERE { GRAPH <urn:graph> { ?left a ?v } } }
+				  { SELECT ?right WHERE { GRAPH <urn:graph> { ?right a %s } } }
+				}
+				""";
+		var alice = VF.createIRI("urn:alice");
+		var company = VF.createIRI("urn:company");
+		try (var connection = repository.getConnection()) {
+			connection.add(company, RDF.TYPE, FOAF.ORGANIZATION, VF.createIRI("urn:graph"));
+			for (String rightName : List.of("?v", "?w")) {
+				String source = query.formatted(rightName);
+				String rewritten = SPARQLQueries.withQueryBindings(source, binding("v", FOAF.PERSON));
+				var local = connection.prepareTupleQuery(source);
+				local.setBinding("v", FOAF.PERSON);
+				for (var operation : List.of(local, connection.prepareTupleQuery(rewritten))) {
+					try (var result = operation.evaluate()) {
+						assertEquals(List.of("left", "right"), result.getBindingNames());
+						List<List<Value>> pairs = result.stream()
+								.map(row -> List.of(row.getValue("left"), row.getValue("right")))
+								.toList();
+						Set<List<Value>> expected = rightName.equals("?v") ? Set.of(List.of(alice, alice))
+								: Set.of(List.of(alice, alice), List.of(alice, company));
+						assertEquals(expected.size(), pairs.size(), source);
+						assertEquals(expected, new HashSet<>(pairs), source);
+					}
+				}
+			}
+		}
+	}
+
 	private void assertParity(String query, BindingSet bindings) {
 		assertParity(query, bindings, null);
 	}
@@ -401,8 +502,7 @@ class MemoryQueryBindingRewriteTest {
 			}
 			try (var expected = original.evaluate();
 					var actual = connection.prepareTupleQuery(QueryLanguage.SPARQL, rewritten, baseURI).evaluate()) {
-				assertEquals(new HashSet<>(expected.getBindingNames()), new HashSet<>(actual.getBindingNames()),
-						rewritten);
+				assertEquals(expected.getBindingNames(), actual.getBindingNames(), rewritten);
 				Map<Map<String, Value>, Integer> expectedBag = new HashMap<>();
 				Map<Map<String, Value>, Integer> actualBag = new HashMap<>();
 				expected.forEachRemaining(row -> add(expectedBag, row));

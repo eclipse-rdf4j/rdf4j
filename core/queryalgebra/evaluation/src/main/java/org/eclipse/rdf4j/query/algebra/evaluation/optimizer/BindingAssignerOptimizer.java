@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -96,17 +97,11 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 
 		@Override
 		public void meet(Var var) {
-			if (var.hasValue() || var.getName() == null
-					|| !analysis.rootContext().externalValues().containsKey(var.getName())) {
-				return;
-			}
 			if (unknownOperatorDepth > 0) {
 				return;
 			}
-			QueryAlgebraBindingAnalysis.ReadOnlyContext context = analysis.contextAt(var);
-			Value value = context.externalValues().get(var.getName());
-			if (value != null && context.bindingDomainKnown() && context.guaranteedNames().contains(var.getName())
-					&& value.equals(context.fixedValues().get(var.getName()))) {
+			Value value = analysis.fixedApiInputAt(var);
+			if (value != null) {
 				replacements.add(new Replacement(var, value));
 			}
 		}
@@ -121,6 +116,7 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 
 		private void apply() {
 			var projectedInputs = findProjectedOptionalInputs();
+			recordServiceOperationInputs();
 			// Prove every occurrence against the unchanged tree, so context/output caches survive the traversal.
 			// Each admitted read already has this guaranteed API value, independent of earlier replacements.
 			for (Replacement replacement : replacements) {
@@ -147,6 +143,23 @@ public class BindingAssignerOptimizer implements QueryOptimizer {
 						(name, value) -> extension.addElement(new ExtensionElem(new ValueConstant(value), name)));
 				projection.setArg(extension);
 			});
+		}
+
+		private void recordServiceOperationInputs() {
+			Map<Service, Map<String, Value>> inputs = new IdentityHashMap<>();
+			for (Replacement replacement : replacements) {
+				Var variable = replacement.variable();
+				for (QueryModelNode parent = variable.getParentNode(); parent != null; parent = parent
+						.getParentNode()) {
+					if (parent instanceof Service service && service.getServiceRef() != variable) {
+						// Enclosing requests carry nested SERVICE source to their endpoints. A selector
+						// is part of those requests, while its own request contains only its body.
+						inputs.computeIfAbsent(service, key -> new LinkedHashMap<>(key.getOperationInputs()))
+								.put(variable.getName(), replacement.value());
+					}
+				}
+			}
+			inputs.forEach(Service::setOperationInputs);
 		}
 
 		private Map<UnaryTupleOperator, Map<String, Value>> findProjectedOptionalInputs() {

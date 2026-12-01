@@ -281,9 +281,12 @@ public class RepositoryFederatedService implements FederatedService {
 			SPARQLQueries.initializeServiceReferences(service);
 			BindingSet outgoing = FederatedServiceIdentity.prepareBindings(service, bindings, bnodeIdentityScope,
 					blankNodeReferencesSupported, canonicalBNodeIDsSupported);
-			BindingSet queryBindings = relevantBindings(service, outgoing);
+			BindingSet operationInputs = serviceOperationInputs(service, List.of(original));
+			BindingSet queryBindings = relevantBindings(service, outgoing, operationInputs.getBindingNames());
 			BindingSet resultBindings = original;
-			String queryString = service.getSelectQueryString(projectionVars);
+			String queryString = SPARQLQueries.withServiceOperationBindings(
+					service.getSelectQueryString(projectionVars),
+					operationInputs, baseUri);
 			conn = useFreshConnection ? freshConnection() : getConnection();
 			if (conn instanceof SPARQLConnection) {
 				queryString = SPARQLQueries.withInitialBindings(queryString, queryBindings);
@@ -321,8 +324,11 @@ public class RepositoryFederatedService implements FederatedService {
 			SPARQLQueries.initializeServiceReferences(service);
 			BindingSet outgoing = FederatedServiceIdentity.prepareBindings(service, bindings, bnodeIdentityScope,
 					blankNodeReferencesSupported, canonicalBNodeIDsSupported);
-			BindingSet queryBindings = relevantBindings(service, outgoing);
-			String queryString = service.getAskQueryString();
+			BindingSet operationInputs = serviceOperationInputs(service,
+					List.of(RemoteBNode.originalBindings(bindings)));
+			BindingSet queryBindings = relevantBindings(service, outgoing, operationInputs.getBindingNames());
+			String queryString = SPARQLQueries.withServiceOperationBindings(service.getAskQueryString(),
+					operationInputs, baseUri);
 			conn = useFreshConnection ? freshConnection() : getConnection();
 			if (conn instanceof SPARQLConnection) {
 				queryString = SPARQLQueries.withInitialBindings(queryString, queryBindings);
@@ -351,11 +357,26 @@ public class RepositoryFederatedService implements FederatedService {
 		return true;
 	}
 
-	private static BindingSet relevantBindings(Service service, BindingSet outgoing) {
+	private BindingSet serviceOperationInputs(Service service, List<BindingSet> originalRows) {
+		if (service.getOperationInputs().isEmpty()) {
+			return EmptyBindingSet.getInstance();
+		}
+		MapBindingSet inputs = new MapBindingSet();
+		service.getOperationInputs().forEach((name, value) -> {
+			// A visible row value wins if this invocation received a locally overwritten binding.
+			if (originalRows.stream().allMatch(row -> !row.hasBinding(name) || value.equals(row.getValue(name)))) {
+				inputs.addBinding(name, RemoteBNode.toRemoteValue(value, bnodeIdentityScope,
+						blankNodeReferencesSupported, canonicalBNodeIDsSupported));
+			}
+		});
+		return inputs;
+	}
+
+	private static BindingSet relevantBindings(Service service, BindingSet outgoing, Set<String> plannedInputs) {
 		MapBindingSet relevant = new MapBindingSet();
 		Set<String> names = FederatedServiceIdentity.relevantBindingNames(service);
 		for (Binding binding : outgoing) {
-			if (names.contains(binding.getName())) {
+			if (names.contains(binding.getName()) && !plannedInputs.contains(binding.getName())) {
 				relevant.addBinding(binding);
 			}
 		}
@@ -459,14 +480,22 @@ public class RepositoryFederatedService implements FederatedService {
 			}
 			String rowIndexVar = getRowIndexVar(service, originals);
 			projectionVars.add(rowIndexVar);
-			String queryString = service.getSelectQueryString(projectionVars);
+			BindingSet operationInputs = serviceOperationInputs(service, originals);
+			Set<String> plannedInputs = operationInputs.getBindingNames();
+			String queryString = SPARQLQueries.withServiceOperationBindings(
+					service.getSelectQueryString(projectionVars),
+					operationInputs, baseUri);
 			Set<String> lexicalNames = SPARQLQueries.getLexicalBindingNames(service.getAskQueryString(),
 					FederatedServiceIdentity.relevantBindingNames(service));
+			if (!plannedInputs.isEmpty()) {
+				lexicalNames = new HashSet<>(lexicalNames);
+				lexicalNames.removeAll(plannedInputs);
+			}
 			List<String> relevantNames = getRelevantBindingNames(transported, lexicalNames);
 			if (!relevantNames.isEmpty()) {
 				// Validate each initial mapping's scope before serializing a combined VALUES request.
 				for (BindingSet input : transported) {
-					SPARQLQueries.withInitialBindings(queryString, relevantBindings(service, input));
+					SPARQLQueries.withInitialBindings(queryString, relevantBindings(service, input, plannedInputs));
 				}
 				queryString = addRowIndexProjection(queryString, rowIndexVar);
 				queryString = insertValuesClause(queryString,

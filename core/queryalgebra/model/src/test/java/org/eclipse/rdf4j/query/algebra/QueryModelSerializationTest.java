@@ -19,6 +19,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -83,5 +84,49 @@ class QueryModelSerializationTest {
 		assertSame(restoredJoin, restoredJoin.getLeftArg().getParentNode());
 		assertSame(restoredJoin, restoredJoin.getRightArg().getParentNode());
 		assertThat(((BindingSetAssignment) restoredJoin.getLeftArg()).getBindingSets()).containsExactly(row);
+	}
+
+	@Test
+	void serviceSerializedBeforeGraphOperationInputsRemainsReadable() throws Exception {
+		// Captured from immutable pre-change commit 6e6c5e4d43ecff393e803137c9486d2ceef038b1.
+		try (ObjectInputStream input = new ObjectInputStream(getClass()
+				.getResourceAsStream("/service-before-graph-operation-inputs.ser"))) {
+			QueryRoot root = (QueryRoot) input.readObject();
+			Service restored = (Service) root.getArg();
+			assertThat(restored.getOperationInputs()).isEmpty();
+			assertThat(restored).isEqualTo(serviceWithGraph());
+			assertThat(restored.getServiceVars()).containsExactlyInAnyOrder("graph", "s", "p", "o");
+			assertThat(restored.getAskQueryString()).contains("GRAPH ?graph { ?s ?p ?o }");
+			assertSame(root, restored.getParentNode());
+			assertSame(restored, restored.getServiceExpr().getParentNode());
+		}
+	}
+
+	@Test
+	void serviceGraphOperationInputsSurviveCloneAndSerialization() throws Exception {
+		Service original = serviceWithGraph();
+		var graph = SimpleValueFactory.getInstance().createIRI("urn:graph");
+		original.setOperationInputs(Map.of("graph", graph));
+		Service clone = original.clone();
+		assertThat(clone).isEqualTo(original);
+		assertThat(clone.getOperationInputs()).containsEntry("graph", graph);
+		clone.setOperationInputs(Map.of());
+		assertThat(original.getOperationInputs()).containsEntry("graph", graph);
+
+		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+		try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+			output.writeObject(original);
+		}
+		try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+			Service restored = (Service) input.readObject();
+			assertThat(restored).isEqualTo(original);
+			assertThat(restored.getOperationInputs()).containsEntry("graph", graph);
+		}
+	}
+
+	private static Service serviceWithGraph() {
+		return new Service(Var.of("endpoint"),
+				new Graph(Var.of("graph"), new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"))),
+				"SERVICE ?endpoint { GRAPH ?graph { ?s ?p ?o } }", Map.of(), "urn:base:", true);
 	}
 }

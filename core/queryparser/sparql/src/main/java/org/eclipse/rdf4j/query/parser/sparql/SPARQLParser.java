@@ -17,7 +17,9 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.StringReader;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -34,9 +36,11 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.DeleteData;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.InsertData;
 import org.eclipse.rdf4j.query.algebra.LmdbIndexOrder;
+import org.eclipse.rdf4j.query.algebra.Modify;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -55,6 +59,7 @@ import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTAskQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTConstructQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTDescribeQuery;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTModify;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTPrefixDecl;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
@@ -62,6 +67,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTSelectQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdate;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdateContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUpdateSequence;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTVar;
 import org.eclipse.rdf4j.query.parser.sparql.ast.Node;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ParseException;
 import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
@@ -109,6 +115,21 @@ public class SPARQLParser implements QueryParser {
 	@Override
 	public ParsedUpdate parseUpdate(String updateStr, String baseURI, QueryParseOptions options)
 			throws MalformedQueryException {
+		return parseUpdate(updateStr, baseURI, options, null);
+	}
+
+	static Map<Integer, UpdateTemplateModel> buildUpdateTemplateModels(String source, String baseURI) {
+		Map<Integer, UpdateTemplateModel> models = new HashMap<>();
+		new SPARQLParser().parseUpdate(source, baseURI,
+				QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH), models);
+		return models;
+	}
+
+	record UpdateTemplateModel(Modify operation, List<ExtensionElem> assignments) {
+	}
+
+	private ParsedUpdate parseUpdate(String updateStr, String baseURI, QueryParseOptions options,
+			Map<Integer, UpdateTemplateModel> templateModels) {
 		options = Objects.requireNonNull(options).resolveGraphAlgebraMode(GraphAlgebraMode.LEGACY);
 		try {
 
@@ -172,10 +193,17 @@ public class SPARQLParser implements QueryParser {
 
 				ASTUpdate updateNode = uc.getUpdate();
 				if (updateNode != null) {
+					List<ExtensionElem> templateAssignments = templateModels != null && updateNode instanceof ASTModify
+							? updateExprBuilder.recordTemplateAssignments()
+							: null;
 					UpdateExpr updateExpr = (UpdateExpr) updateNode.jjtAccept(updateExprBuilder, null);
 					// window functions are only meaningful in SELECT expressions (of nested subqueries here)
 					TupleExprBuilder.rejectStrayWindowFunctions(updateExpr);
 					updateExprBuilder.exposeLegacyGraphContext(updateExpr);
+					if (templateAssignments != null && updateNode instanceof ASTModify modify) {
+						templateModels.put(modify.getWhereClause().getGroupStartOffset(),
+								new UpdateTemplateModel((Modify) updateExpr, List.copyOf(templateAssignments)));
+					}
 
 					// add individual update expression to ParsedUpdate sequence
 					// container
@@ -254,6 +282,11 @@ public class SPARQLParser implements QueryParser {
 	public ParsedQuery parseQuery(String queryStr, String baseURI, QueryParseOptions options)
 			throws MalformedQueryException {
 		options = Objects.requireNonNull(options).resolveGraphAlgebraMode(GraphAlgebraMode.LEGACY);
+		return parseQuery(queryStr, baseURI, options, new TupleExprBuilder(SimpleValueFactory.getInstance(), options));
+	}
+
+	private ParsedQuery parseQuery(String queryStr, String baseURI, QueryParseOptions options,
+			TupleExprBuilder builder) throws MalformedQueryException {
 		try {
 			ASTQueryContainer qc = SyntaxTreeBuilder.parseQuery(queryStr);
 			Set<String> reservedIDs = BNodeReferenceProcessor.process(qc, options);
@@ -268,7 +301,7 @@ public class SPARQLParser implements QueryParser {
 
 				// handle query operation
 
-				TupleExpr tupleExpr = buildQueryModel(qc, options);
+				TupleExpr tupleExpr = buildQueryModel(qc, builder);
 				validateStableIndexFunctions(tupleExpr);
 
 				// Ensure we always return a rooted query.
@@ -327,14 +360,79 @@ public class SPARQLParser implements QueryParser {
 		});
 	}
 
-	private TupleExpr buildQueryModel(Node qc, QueryParseOptions options) throws MalformedQueryException {
-		TupleExprBuilder tupleExprBuilder = new TupleExprBuilder(SimpleValueFactory.getInstance(), options);
+	private static TupleExpr buildQueryModel(Node qc, TupleExprBuilder tupleExprBuilder)
+			throws MalformedQueryException {
 		try {
 			TupleExpr result = (TupleExpr) qc.jjtAccept(tupleExprBuilder, null);
 			tupleExprBuilder.exposeLegacyGraphContext(result);
 			return result;
 		} catch (VisitorException e) {
 			throw new MalformedQueryException(e.getMessage(), e);
+		}
+	}
+
+	record BindingPlanModel(TupleExpr root, Map<Var, ASTVar> origins) {
+	}
+
+	/**
+	 * Build the same algebra as native GRAPH preparation while retaining the original syntax occurrence of each
+	 * variable. Normalization expands wildcards and replaces syntax nodes, so it works on its own parse tree.
+	 */
+	static BindingPlanModel buildBindingPlanModel(ASTQueryContainer source, String baseURI) {
+		Map<Integer, ASTVar> variables = new HashMap<>();
+		collectOriginalVariables(source, variables);
+		QueryParseOptions options = QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH);
+		TupleExprBuilder builder = new TupleExprBuilder(SimpleValueFactory.getInstance(), options) {
+			@Override
+			public Var visit(ASTVar node, Object data) throws VisitorException {
+				ASTVar origin = variables.get(node.getStartOffset());
+				return origin == null ? super.visit(node, data) : new SyntaxVar(origin);
+			}
+		};
+		TupleExpr root = new SPARQLParser().parseQuery(source.getSourceString(), baseURI, options, builder)
+				.getTupleExpr();
+		Map<Var, ASTVar> origins = new IdentityHashMap<>();
+		TupleExprBuilder.walkPreorder(root, node -> {
+			if (node instanceof SyntaxVar var) {
+				// Scope analysis distinguishes ordinary scalar nodes from extension nodes. Only retain the
+				// marker while the builder is making copies, then restore the provider's normal variable.
+				Var occurrence = Var.of(var.getName(), var.isAnonymous(), var.isBNode()).clone();
+				occurrence.setGraphContextDepth(var.getGraphContextDepth());
+				occurrence.setVariableScopeChange(var.isVariableScopeChange());
+				var.replaceWith(occurrence);
+				origins.put(occurrence, var.origin);
+			}
+			return true;
+		});
+		return new BindingPlanModel(root, origins);
+	}
+
+	private static void collectOriginalVariables(Node node, Map<Integer, ASTVar> variables) {
+		if (node instanceof ASTVar var && var.getStartOffset() >= 0) {
+			variables.put(var.getStartOffset(), var);
+		}
+		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
+			collectOriginalVariables(node.jjtGetChild(i), variables);
+		}
+	}
+
+	/** Private to the temporary transport algebra. A path, template, or repeated predicate can clone an occurrence. */
+	private static final class SyntaxVar extends Var {
+		private static final long serialVersionUID = 1L;
+		private final transient ASTVar origin;
+
+		SyntaxVar(ASTVar origin) {
+			super(origin.getName(), null, origin.isAnonymous(), false, origin.isBNode());
+			this.origin = origin;
+		}
+
+		@Override
+		public Var clone() {
+			SyntaxVar clone = new SyntaxVar(origin);
+			clone.setGraphContextDepth(getGraphContextDepth());
+			clone.setVariableScopeChange(isVariableScopeChange());
+			clone.setBNode(isBNode());
+			return clone;
 		}
 	}
 

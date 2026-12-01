@@ -794,11 +794,11 @@ void GraphPattern() #void :
 }
 
 void BasicGraphPattern() :
-{}
+{ Token opening = getToken(1); }
 {
-	TriplesBlock() ( FilterOrBind() [<DOT>] [TriplesBlock()] )*
-|
-	( FilterOrBind() [<DOT>] [TriplesBlock()] )+
+	( TriplesBlock() ( FilterOrBind() [<DOT>] [TriplesBlock()] )*
+	| ( FilterOrBind() [<DOT>] [TriplesBlock()] )+ )
+	{ jjtThis.setSourceStartOffset(rawOffset(opening.beginLine, opening.beginColumn)); }
 }
 
 
@@ -844,9 +844,10 @@ Token ShorthandConstructGraphPattern() #GraphPatternGroup :
 }
 
 void ShorthandConstructTriples() #BasicGraphPattern :
-{}
+{ Token opening = getToken(1); }
 {
     TriplesTemplate()
+    { jjtThis.setSourceStartOffset(rawOffset(opening.beginLine, opening.beginColumn)); }
 }
 
 void GraphPatternNotTriples() #void :
@@ -1191,7 +1192,12 @@ void Var() :
 { Token t; }
 {
 	( t = <VAR1> | t = <VAR2> )
-	{ jjtThis.setName(t.image.substring(1)); }
+	{
+		jjtThis.setName(t.image.substring(1));
+		if (rawLineStarts != null) {
+			jjtThis.setSourceOffsets(rawOffset(t.beginLine, t.beginColumn), rawOffset(t.endLine, t.endColumn) + 1);
+		}
+	}
 }
 
 void GraphTerm() #void :
@@ -2201,9 +2207,15 @@ void DeleteData() :
 }
 
 void DeleteWhere() :
-{}
+{ Token where; Token opening; }
 {
-    <DELETE> <WHERE> QuadData()
+    <DELETE> where = <WHERE> { opening = getToken(1); }
+    QuadData()
+    {
+        Token closing = getToken(0);
+        jjtThis.setSourceOffsets(rawOffset(where.beginLine, where.beginColumn),
+                rawOffset(opening.beginLine, opening.beginColumn), rawOffset(closing.beginLine, closing.beginColumn));
+    }
 }
 
 void DeleteClause() :
@@ -2234,9 +2246,12 @@ void WithClause() #DatasetClause :
  * WHERE keyword is required in modify operations
  */
 void ModifyWhereClause() #WhereClause :
-{}
+{ Token closing; }
 {
-	 <WHERE> GroupGraphPattern()
+	 <WHERE>
+	 { jjtThis.setGroupStartOffset(rawOffset(getToken(1).beginLine, getToken(1).beginColumn)); }
+	 closing = GroupGraphPattern()
+	 { jjtThis.setGroupEndOffset(rawOffset(closing.beginLine, closing.beginColumn)); }
 }
 
 void Modify() :
