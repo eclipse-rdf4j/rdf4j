@@ -1032,9 +1032,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		SlowQueryContextHolder.SlowQueryContext queryContext = SlowQueryContextHolder.get();
 		ExplainTupleExprCapture explanationCapture = explainTupleExprCapture.get();
 		LmdbSailStore cacheOwner = resultCacheOwner(explanationCapture);
-		boolean repeatable = hasRepeatableQueryInputs(tupleExpr);
+		TupleExpr expression = (TupleExpr) tupleExpr.clone();
+		boolean repeatable = hasRepeatableQueryInputs(expression);
 		LmdbQueryResultCache.Key cacheKey = cacheOwner != null && repeatable
-				? LmdbQueryResultCache.Key.of(tupleExpr, dataset, bindings, includeInferred)
+				? LmdbQueryResultCache.Key.prepare(expression, dataset, bindings, includeInferred)
 				: null;
 		long cacheRevision = 0L;
 		if (cacheKey != null) {
@@ -1053,7 +1054,6 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						slowQueryStartMillis, loggingConfiguration);
 			}
 		}
-		TupleExpr expression = (TupleExpr) tupleExpr.clone();
 		detachTupleValues(expression);
 		Dataset queryDataset = copyDataset(dataset);
 		BindingSet queryBindings = copyBindings(bindings);

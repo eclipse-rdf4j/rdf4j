@@ -83,11 +83,12 @@ class LmdbCacheKeyCompletenessAuditTest {
 		row.addBinding("x", vf.createLiteral("before"));
 		var assignment = new BindingSetAssignment();
 		assignment.setBindingSets(List.of(row));
-		var initial = LmdbQueryResultCache.Key.of(assignment, null, EmptyBindingSet.getInstance(), false);
-		var repeated = LmdbQueryResultCache.Key.of(assignment, null, EmptyBindingSet.getInstance(), false);
+		var initial = LmdbQueryResultCache.Key.prepare(assignment.clone(), null, EmptyBindingSet.getInstance(), false);
+		var repeated = LmdbQueryResultCache.Key.prepare(assignment.clone(), null, EmptyBindingSet.getInstance(), false);
 		row.setBinding("x", vf.createLiteral("after"));
 		assertEquals(repeated, initial);
-		assertNotEquals(initial, LmdbQueryResultCache.Key.of(assignment, null, EmptyBindingSet.getInstance(), false));
+		assertNotEquals(initial,
+				LmdbQueryResultCache.Key.prepare(assignment.clone(), null, EmptyBindingSet.getInstance(), false));
 	}
 
 	@Test
@@ -103,17 +104,17 @@ class LmdbCacheKeyCompletenessAuditTest {
 		var algebra = new SPARQLParser().parseQuery(ONE_VALUE, null).getTupleExpr();
 		var dataset = new SimpleDataset();
 		var bindings = EmptyBindingSet.getInstance();
-		var empty = LmdbQueryResultCache.Key.of(algebra, dataset, bindings, true);
+		var empty = LmdbQueryResultCache.Key.prepare(algebra.clone(), dataset, bindings, true);
 		dataset.addDefaultGraph(null);
-		var withDefault = LmdbQueryResultCache.Key.of(algebra, dataset, bindings, true);
+		var withDefault = LmdbQueryResultCache.Key.prepare(algebra.clone(), dataset, bindings, true);
 		assertNotEquals(empty, withDefault);
 		dataset.removeDefaultGraph(null);
-		assertEquals(empty, LmdbQueryResultCache.Key.of(algebra, dataset, bindings, true));
+		assertEquals(empty, LmdbQueryResultCache.Key.prepare(algebra.clone(), dataset, bindings, true));
 	}
 
 	private static LmdbQueryResultCache.Key key(String query) {
 		var parsed = new SPARQLParser().parseQuery(query, null);
-		return LmdbQueryResultCache.Key.of(parsed.getTupleExpr(), parsed.getDataset(),
+		return LmdbQueryResultCache.Key.prepare(parsed.getTupleExpr(), parsed.getDataset(),
 				EmptyBindingSet.getInstance(), true);
 	}
 

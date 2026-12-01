@@ -42,8 +42,11 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.BindingSetSnapshots;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /**
@@ -69,8 +72,20 @@ final class LmdbQueryResultCache {
 	record Key(QuerySnapshot query, Set<Resource> defaultGraphs, Set<Resource> namedGraphs,
 			boolean explicitReadDataset, boolean includeInferred) {
 
-		/** An algebra extension with non-serializable state is evaluated normally, without a cache entry. */
-		static Key of(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings, boolean includeInferred) {
+		/**
+		 * Freeze repeatable VALUES sources on the evaluation's private algebra tree. The key and the execution thus see
+		 * the same rows, even for a provider whose serialized state is just a reference to an external table. An
+		 * algebra extension with non-serializable state is evaluated normally, without a cache entry.
+		 */
+		static Key prepare(TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred) {
+			expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(BindingSetAssignment assignment) {
+					List<BindingSet> rows = new ArrayList<>();
+					assignment.getBindingSets().forEach(row -> rows.add(BindingSetSnapshots.copyOf(row)));
+					assignment.setBindingSets(rows);
+				}
+			});
 			Map<String, Value> inputs = new TreeMap<>();
 			if (bindings != null) {
 				for (String name : bindings.getBindingNames()) {
@@ -81,7 +96,7 @@ final class LmdbQueryResultCache {
 			try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
 				// QueryModelNode's serialization includes operator fields, typed values and VALUES headers/rows.
 				// Keep the full snapshot: hash equality alone is insufficient to serve a cached row.
-				output.writeObject(tupleExpr);
+				output.writeObject(expression);
 				output.writeObject(inputs);
 			} catch (IOException unsupported) {
 				return null;
