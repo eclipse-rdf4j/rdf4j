@@ -17,6 +17,7 @@ LMDB currently has two statistical populations. Frontier V2 is the admitted, map
 - [x] 2026-12-01. Removed unused rules, template cache and feedback correction.
 - [x] 2026-12-01. Retired disconnected ranking and verified feedback.
 - [x] 2026-12-01. Verified rollout profiles and benchmark selections.
+- [ ] In progress — implement the post-review planner retirements below.
 
 ## Context and orientation
 
@@ -69,3 +70,13 @@ From the repository root, use `python3 .codex/skills/mvnf/scripts/mvnf.py --work
 The first follow-up milestone passed the matched 57-test query-algebra selection and the LMDB scope and native result checks. The clean evaluation JAR contains the packed guard and estimate vector and excludes the three old rule resources and the feedback-correction class. The corrected read-authority fixture passed both recovery tests before retiring the ranking API.
 
 The six LEO types and their ranking methods were removed after a second clean 125-module build and matched 57-test query-algebra and 47-test LMDB runs. The separately committed regression at `d9e6f70648` observes completed-plan counts and row/work totals on both sides of a sidecar reopen. Both original failure-recovery assertions passed. The companion change removed two unused capability flags from the rollout profiles. All eight configuration names retained their previous flag values. The ten rollout-profile cases passed and two script tests checked property propagation into real JVMs for the five benchmark selections. A subsequent source review found four effective in-tree behaviors. The optimizer has no reader for the flag that distinguishes `shadow-explain` from `observe-only`. [Profile consumer review](../reviews/GH-0000-frontier-planner-retirement-review.md#other-leftovers-inside-retained-files)
+
+## Post-review planner retirements
+
+Start at `1befe70f25`. Publish each independently verified change to PR #5826. Use isolated checkouts for parallel preparation so that a test run always has a stable source tree. Merge the completed changes into one clean checkout and verify them together. The [retirement review](../reviews/GH-0000-frontier-planner-retirement-review.md#further-candidates-at-the-post-retirement-head) records the former consumers and the active paths that each change must preserve.
+
+1. Restore upstream's defensive copies in `JoinOrderPlanner` and package visibility in `FilterConditionCostModel`. Compare both files with the PR base. In the LMDB and query-algebra modules, port the old statistics-adapter assertions to the scalar and packed estimator entry points, then remove the adapter, its result record and the conversions that served them. Verify finite VALUES, temporal filters, estimate scaling and query-local memoization.
+2. In query-algebra's `optimizer/cost` package, remove the six row-payload classes and the calibration summary used by the retired Frontier session. Carry detached summary evidence across cache replacement. Verify state identity, memory limits, ordinals, guarantees and explanation output using the retained representation. Test both a cache hit and invalidation.
+3. Retire the standalone LMDB version-7 fanout store and its query-algebra evidence types. Exercise a real store opening, committing and reopening in direct and alternate storage layouts. Demonstrate the old behavior first. Verify that existing fanout files remain untouched, that new stores create none and that live operator and filter feedback persist through ownership and recovery paths.
+
+Build the root with `mvn -B -ntp -o -Dmaven.repo.local=.m2_repo -DskipFrontend=true -Pquick clean install`. Exercise each group with the module's focused tests, then check the installed LMDB and query-algebra JARs for retired classes and the Git diff for the upstream files. Record commands and any failures alongside the outcomes below.
