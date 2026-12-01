@@ -17,10 +17,10 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -31,6 +31,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -66,20 +68,25 @@ class LmdbLegacyFeedbackFailureRecoveryTest {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-			LmdbOperatorFeedbackStats provider = statistics.estimatorRuntime().feedback();
-			FailingUnion observed = observed();
-			observed.provider = provider;
-			observed.fail = fail;
-			if (fail) {
-				assertThrows(IllegalStateException.class, () -> statistics.recordOperatorOutcome(observed));
-				assertTrue(observed.failed.get(), "the callback failed after the operator cell was updated");
-				assertNull(provider.estimate(union(), 600, 400, 10, 100),
-						"an interrupted feedback publication cannot expose a partial sample");
-			} else {
-				statistics.recordOperatorOutcome(observed);
-				assertNotNull(provider.estimate(union(), 600, 400, 10, 100),
-						"a complete current observation remains learnable");
+			try (SailDataset dataset = store.getBackingStore().getExplicitSailSource()
+					.dataset(IsolationLevels.SNAPSHOT_READ)) {
+				var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
+				LmdbEvaluationStrategy.bindExecutionSnapshot(statistics, source, null);
+				assertTrue(statistics.feedbackPublicationAllowed(), "the current paired source authorizes publication");
+				LmdbOperatorFeedbackStats provider = statistics.estimatorRuntime().feedback();
+				FailingUnion observed = observed();
+				observed.provider = provider;
+				observed.fail = fail;
+				if (fail) {
+					assertThrows(IllegalStateException.class, () -> statistics.recordOperatorOutcome(observed));
+					assertTrue(observed.failed.get(), "the callback failed after the operator update was prepared");
+					assertNull(provider.estimate(union(), 600, 400, 10, 100),
+							"an interrupted feedback publication cannot expose a partial sample");
+				} else {
+					statistics.recordOperatorOutcome(observed);
+					assertNotNull(provider.estimate(union(), 600, 400, 10, 100),
+							"a complete current observation remains learnable");
+				}
 			}
 		} finally {
 			repository.shutDown();
