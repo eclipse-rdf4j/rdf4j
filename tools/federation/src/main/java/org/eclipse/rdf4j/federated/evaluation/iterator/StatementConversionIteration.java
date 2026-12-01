@@ -42,7 +42,6 @@ public class StatementConversionIteration extends AbstractCloseableIteration<Bin
 
 	private Predicate<Statement> repeatedVariables;
 	private Statement nextMatch;
-	private boolean canRemove;
 
 	protected final RepositoryResult<Statement> repoResult;
 	protected final BindingSet bindings;
@@ -92,7 +91,6 @@ public class StatementConversionIteration extends AbstractCloseableIteration<Bin
 				return repoResult.hasNext();
 			}
 			while (nextMatch == null && repoResult.hasNext()) {
-				canRemove = false;
 				Statement candidate = repoResult.next();
 				if (repeatedVariables.test(candidate)) {
 					nextMatch = candidate;
@@ -116,7 +114,6 @@ public class StatementConversionIteration extends AbstractCloseableIteration<Bin
 			}
 			Statement match = nextMatch;
 			nextMatch = null;
-			canRemove = true;
 			return convert(match);
 		} catch (NoSuchElementException | IllegalStateException e) {
 			throw e;
@@ -127,13 +124,12 @@ public class StatementConversionIteration extends AbstractCloseableIteration<Bin
 
 	@Override
 	public void remove() throws QueryEvaluationException {
-
+		if (repeatedVariables != null) {
+			// Filtering may already have advanced the source beyond the last statement returned to the caller.
+			throw new UnsupportedOperationException("Cannot remove statements from a filtered iteration");
+		}
 		try {
-			if (repeatedVariables != null && !canRemove) {
-				throw new IllegalStateException("No current statement to remove");
-			}
 			repoResult.remove();
-			canRemove = false;
 		} catch (UnsupportedOperationException | IllegalStateException e) {
 			throw e;
 		} catch (RepositoryException e) {

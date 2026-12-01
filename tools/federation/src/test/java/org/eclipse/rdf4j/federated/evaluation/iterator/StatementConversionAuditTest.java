@@ -13,7 +13,10 @@ package org.eclipse.rdf4j.federated.evaluation.iterator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -51,6 +54,45 @@ class StatementConversionAuditTest {
 				new RepositoryResult<>(new CloseableIteratorIteration<>(List.of(statement).iterator())),
 				EmptyBindingSet.getInstance(), pattern)) {
 			assertEquals(vf.createIRI("urn:c"), rows.next().getValue("x"));
+		}
+	}
+
+	@Test
+	void readAheadForRepeatedVariablesCannotRemoveAnUnreturnedStatement() {
+		var vf = SimpleValueFactory.getInstance();
+		var a = vf.createIRI("urn:a");
+		var b = vf.createIRI("urn:b");
+		var p = vf.createIRI("urn:p");
+		var statements = new ArrayList<>(List.of(vf.createStatement(a, p, a), vf.createStatement(b, p, b)));
+		var pattern = new StatementPattern(Var.of("x"), Var.of("p"), Var.of("x"));
+		try (var rows = new StatementConversionIteration(
+				new RepositoryResult<>(new CloseableIteratorIteration<>(statements.iterator())),
+				EmptyBindingSet.getInstance(), pattern)) {
+			assertEquals(a, rows.next().getValue("x"));
+			assertTrue(rows.hasNext());
+			assertThrows(UnsupportedOperationException.class, rows::remove);
+			assertEquals(b, rows.next().getValue("x"));
+			assertThrows(UnsupportedOperationException.class, rows::remove);
+			assertEquals(2, statements.size());
+		}
+	}
+
+	@Test
+	void unfilteredConverterDelegatesRemovalToTheSource() {
+		var vf = SimpleValueFactory.getInstance();
+		var subject = vf.createIRI("urn:s");
+		var predicate = vf.createIRI("urn:p");
+		var first = vf.createStatement(subject, predicate, vf.createLiteral("one"));
+		var second = vf.createStatement(subject, predicate, vf.createLiteral("two"));
+		var statements = new ArrayList<>(List.of(first, second));
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		try (var rows = new StatementConversionIteration(
+				new RepositoryResult<>(new CloseableIteratorIteration<>(statements.iterator())),
+				EmptyBindingSet.getInstance(), pattern)) {
+			assertEquals(first.getObject(), rows.next().getValue("o"));
+			assertTrue(rows.hasNext());
+			rows.remove();
+			assertEquals(List.of(second), statements);
 		}
 	}
 
