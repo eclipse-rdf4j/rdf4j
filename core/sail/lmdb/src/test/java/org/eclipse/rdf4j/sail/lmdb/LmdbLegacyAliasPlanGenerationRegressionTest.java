@@ -91,7 +91,7 @@ class LmdbLegacyAliasPlanGenerationRegressionTest {
 						values.getId(SimpleValueFactory.getInstance().createIRI("urn:late-alias-plan:owner"), true));
 				assertTrue(values.lastTransactionId() > beforeId, "the real owner writer must commit a new generation");
 			}
-			if (step == LmdbLanguageTagVariantMerge.Step.SKETCH_INVALIDATED) {
+			if (step == LmdbLanguageTagVariantMerge.Step.BEFORE_STATEMENT_REWRITE) {
 				enteredRewrite.set(true);
 			}
 		};

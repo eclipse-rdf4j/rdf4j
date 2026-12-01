@@ -17,7 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -26,12 +25,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,34 +41,35 @@ class LmdbAlternateReceiptGapTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void oldAlternateNeverSurvivesUnfencedCommit(boolean commitAnother,
+	void alternateLearnedEvidenceMustMatchTheCommittedMutationReceipt(boolean commitAnother,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		LmdbStore initial = new LmdbStore(directory.toFile(), config(false));
+		LmdbStore initial = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = initial::shutDown) {
 			initial.init();
 			LmdbTestUtil.awaitPostReadyInitialization(initial, 20, TimeUnit.SECONDS);
 			add(initial, "urn:receipt-gap:one");
 		}
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory)) {
 			StoreProperties saved = new StoreProperties(directory.toFile());
 			assertTrue(saved.load());
 			UUID identity = saved.getOrCreateStoreId();
-			Path snapshot = directory.resolve(".rdf4j-estimator-" + identity).resolve("synopsis/synopsis-v8.bin");
-			LmdbStore warm = new LmdbStore(directory.toFile(), config(true));
+			Path snapshot = directory.resolve(".rdf4j-estimator-" + identity).resolve("synopsis.leo");
+			LeoSurfaceKey key = LeoSurfaceKey.fanout(33L, "object", 44L);
+			byte[] staleSidecar;
+			LmdbStore warm = new LmdbStore(directory.toFile(), config());
 			try (AutoCloseable shutdown = warm::shutDown) {
 				warm.init();
 				LmdbTestUtil.awaitPostReadyInitialization(warm, 20, TimeUnit.SECONDS);
-				SketchBasedJoinEstimator estimator = warm.getBackingStore().getSketchBasedJoinEstimator();
-				assertTrue(estimator.awaitReady(20, TimeUnit.SECONDS));
-				assertTrue(estimator.forceFlush());
-				assertEquals(1.0d, rows(estimator), 0.0d, "setup: persisted observation describes one row");
-				assertTrue(estimator.persistIfDirty());
-				assertTrue(Files.isRegularFile(snapshot, LinkOption.NOFOLLOW_LINKS),
-						"setup: the preexisting alternate snapshot is real");
+				var feedback = feedback(warm);
+				feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 33L, 1L);
+				assertTrue(feedback.evidence(key).isPresent());
+				feedback.persistIfDirty();
+				staleSidecar = Files.readAllBytes(snapshot);
 			}
 			AtomicInteger dirtyBeforeBacking = new AtomicInteger();
-			LmdbStore gap = new LmdbStore(directory.toFile(), config(true)) {
+			LmdbStore gap = new LmdbStore(directory.toFile(), config()) {
 				@Override
 				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig cfg,
 						boolean enabled) throws IOException, SailException {
@@ -90,19 +88,19 @@ class LmdbAlternateReceiptGapTest {
 				assertEquals(commitAnother ? 2 : 1, statementCount(gap),
 						"setup: the actual committed statement bag is present before close");
 			}
+			// Model a crash after the authoritative statement commit but before sidecar publication.
+			Files.write(snapshot, staleSidecar);
 			StoreProperties afterGap = new StoreProperties(directory.toFile());
 			assertTrue(afterGap.load());
 			assertEquals(identity, afterGap.getOrCreateStoreId(), "setup: the same saved identity survives");
-			LmdbStore reopened = new LmdbStore(directory.toFile(), config(true));
+			LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 			try (AutoCloseable shutdown = reopened::shutDown) {
 				reopened.init();
 				LmdbTestUtil.awaitPostReadyInitialization(reopened, 20, TimeUnit.SECONDS);
 				assertEquals(commitAnother ? 2 : 1, statementCount(reopened),
 						"setup: the exact committed statement bag survives reopening");
-				SketchBasedJoinEstimator estimator = reopened.getBackingStore().getSketchBasedJoinEstimator();
-				assertTrue(estimator.awaitReady(20, TimeUnit.SECONDS));
-				assertEquals(commitAnother ? 2.0d : 1.0d, rows(estimator), 0.0d,
-						"a committed mutation cannot leave an older alternate current");
+				assertEquals(!commitAnother, feedback(reopened).evidence(key).isPresent(),
+						"only sidecar evidence for the current statement mutation receipt may be used");
 			}
 		}
 	}
@@ -127,18 +125,15 @@ class LmdbAlternateReceiptGapTest {
 		}
 	}
 
-	private static double rows(SketchBasedJoinEstimator estimator) {
-		return estimator.synopsisService()
-				.probe(new QuadProbe(QuadProbe.PREDICATE, QuadProbe.SUBJECT, 0L,
-						QuadValueHash.hash(P), 0L, 0L, estimator.quadSnapshotIdentity()))
-				.rows()
-				.estimate();
+	private static LmdbOperatorFeedbackStats feedback(LmdbStore store) {
+		return ((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+				.estimatorRuntime()
+				.feedback();
 	}
 
-	private static LmdbStoreConfig config(boolean enabled) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(enabled)
-				.setBackgroundRawSamplingEnabled(false)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L);
+	private static LmdbStoreConfig config() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc")
+				.setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}

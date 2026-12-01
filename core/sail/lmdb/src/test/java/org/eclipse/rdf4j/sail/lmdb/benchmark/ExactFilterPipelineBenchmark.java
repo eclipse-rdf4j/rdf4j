@@ -72,7 +72,7 @@ public class ExactFilterPipelineBenchmark {
 	public void setUp() throws IOException {
 		try {
 			dataDir = Files.newTemporaryFolder();
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setSketchEstimatorEnabled(true);
+			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc");
 			config.setExperimentalQueryOptimizations(true);
 			LmdbStore store = new LmdbStore(dataDir, config);
 			repository = new SailRepository(store);

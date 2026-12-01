@@ -44,7 +44,7 @@ public class BenchmarkBaseFoaf {
 		tearDown();
 		try {
 			file = Files.newTemporaryFolder();
-			LmdbStore sail = new LmdbStore(file, ConfigUtil.createConfig().setSketchEstimatorEnabled(false));
+			LmdbStore sail = new LmdbStore(file, ConfigUtil.createConfig());
 			repository = new SailRepository(sail);
 			connection = repository.getConnection();
 			System.gc();
@@ -134,7 +134,7 @@ public class BenchmarkBaseFoaf {
 
 		private static LmdbStoreConfig createConfig(String tripleIndexes) {
 			LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes);
-			config.setSketchEstimatorEnabled(false);
+
 			config.setForceSync(false);
 			config.setTripleDBSize(1_073_741_824L); // 1 GiB
 			config.setValueDBSize(1_073_741_824L); // 1 GiB

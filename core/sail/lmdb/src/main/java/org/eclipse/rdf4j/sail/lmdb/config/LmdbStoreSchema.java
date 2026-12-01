@@ -162,16 +162,18 @@ public class LmdbStoreSchema {
 	@Deprecated(since = "6.1.0", forRemoval = true)
 	public final static IRI SKETCH_ESTIMATOR_CONTEXT_PAIR_SKETCHES_ENABLED;
 
+	/** @deprecated Historical predicate ignored during parsing. */
+	@Deprecated(since = "6.2.0")
 	public final static IRI SKETCH_ESTIMATOR_THROTTLE_EVERY_N;
 
+	/** @deprecated Historical predicate ignored during parsing. */
+	@Deprecated(since = "6.2.0")
 	public final static IRI SKETCH_ESTIMATOR_THROTTLE_MILLIS;
 
 	public final static IRI SKETCH_ESTIMATOR_EVIDENCE_MODE;
 
-	public final static IRI SKETCH_ESTIMATOR_COLD_SYNOPSIS_CAPACITY;
-
-	public final static IRI SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES;
-
+	/** @deprecated Historical predicate ignored during parsing. */
+	@Deprecated(since = "6.2.0")
 	public final static IRI SKETCH_ESTIMATOR_ENABLED;
 
 	public final static IRI FRONTIER_ESTIMATOR_MODE;
@@ -319,10 +321,6 @@ public class LmdbStoreSchema {
 		SKETCH_ESTIMATOR_THROTTLE_EVERY_N = factory.createIRI(NAMESPACE, "sketchEstimatorThrottleEveryN");
 		SKETCH_ESTIMATOR_THROTTLE_MILLIS = factory.createIRI(NAMESPACE, "sketchEstimatorThrottleMillis");
 		SKETCH_ESTIMATOR_EVIDENCE_MODE = factory.createIRI(NAMESPACE, "sketchEstimatorEvidenceMode");
-		SKETCH_ESTIMATOR_COLD_SYNOPSIS_CAPACITY = factory.createIRI(NAMESPACE,
-				"sketchEstimatorColdSynopsisCapacity");
-		SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES = factory.createIRI(NAMESPACE,
-				"sketchEstimatorMemoryBudgetBytes");
 		SKETCH_ESTIMATOR_ENABLED = factory.createIRI(NAMESPACE, "sketchEstimatorEnabled");
 		FRONTIER_ESTIMATOR_MODE = factory.createIRI(NAMESPACE, "frontierEstimatorMode");
 		FRONTIER_SYNOPSIS_BUDGET_BYTES = factory.createIRI(NAMESPACE, "frontierSynopsisBudgetBytes");

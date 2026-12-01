@@ -90,7 +90,7 @@ class LmdbLegacyAliasExternalWriterRegressionTest {
 			if (step == LmdbLanguageTagVariantMerge.Step.PLANNED && entered.compareAndSet(false, true)) {
 				runExternalWriter(targetDirectory, evidence.resolve("foreign-writer.log"),
 						evidence.resolve("child-tmp"));
-			} else if (step == LmdbLanguageTagVariantMerge.Step.SKETCH_INVALIDATED) {
+			} else if (step == LmdbLanguageTagVariantMerge.Step.BEFORE_STATEMENT_REWRITE) {
 				rewriteStarted.set(true);
 			}
 		};

@@ -70,7 +70,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 			RunQueryPlanState state = new RunQueryPlanState();
 			state.themeName = THEME.name();
 			state.z_queryIndex = 7;
-			state.sketchEstimatorEnabled = true;
+
 			state.setup();
 			try {
 				OptimizedPlanSnapshot snapshot = state.optimizedPlanSnapshot();
@@ -112,7 +112,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = THEME.name();
 		state.z_queryIndex = 7;
-		state.sketchEstimatorEnabled = true;
+
 		try {
 			state.setup();
 			try {
@@ -141,7 +141,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = THEME.name();
 		state.z_queryIndex = 2;
-		state.sketchEstimatorEnabled = true;
+
 		try {
 			state.setup();
 			try {
@@ -180,7 +180,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = THEME.name();
 		state.z_queryIndex = 6;
-		state.sketchEstimatorEnabled = true;
+
 		state.rebuildStoreBeforeSetup = true;
 		state.setup();
 		try {
@@ -206,7 +206,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = THEME.name();
 		state.z_queryIndex = 7;
-		state.sketchEstimatorEnabled = true;
+
 		state.setup();
 		try (LmdbBenchmarkQueryPlan plan = state.preparePlanWithoutRendering()) {
 			assertTrue(plan.bindingCount() > 0);
@@ -231,7 +231,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 						primeLearnedFilterStats(repository);
 						BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 					} finally {
-						shutdownAndRelease(repository, store);
+						repository.shutDown();
 					}
 				});
 		Path themeDir = preparedStore.storeDirectory();
@@ -245,10 +245,10 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 			try {
 				for (int queryIndex : queryIndexes()) {
 					assertQueryRegressionPasses(repository, queryIndex);
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -268,7 +268,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 						BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 						BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 					} finally {
-						shutdownAndRelease(repository, store);
+						repository.shutDown();
 					}
 				});
 		Path themeDir = preparedStore.storeDirectory();
@@ -282,7 +282,7 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 			try {
 				assertQueryRegressionPasses(repository, 7);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -466,14 +466,6 @@ class LmdbPharmaOptimizedQueryRegressionIT {
 			System.clearProperty(property);
 		} else {
 			System.setProperty(property, previousValue);
-		}
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
 		}
 	}
 

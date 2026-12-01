@@ -20,7 +20,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -222,12 +221,12 @@ class LmdbThemeQueryRegressionIT {
 						assertReportedSocialCliqueUsesRobustPlanner(theme, queryIndex, snapshot.plan());
 						assertHighValueAnchors(theme, queryIndex, snapshot.renderedQuery(), snapshot.plan());
 					});
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 				assertCountRegressionQueries(repository, theme);
-				BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -265,7 +264,7 @@ class LmdbThemeQueryRegressionIT {
 					assertThemeQueryResult(repository, theme, queryIndex);
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -287,7 +286,7 @@ class LmdbThemeQueryRegressionIT {
 						"SPARSE q7 should keep the offer/work/topic/page path selective before the person fanout\n"
 								+ snapshot.plan());
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -320,7 +319,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 100.0d);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -346,7 +345,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 100.0d, 2);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -376,7 +375,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 100.0d, 1);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -410,7 +409,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 100.0d, 1);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -440,7 +439,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 100.0d, 1);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -478,7 +477,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "expansion");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -539,7 +538,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "cycle-pruning plan");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -578,7 +577,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "EXISTS name scope per prefix row\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -607,7 +606,7 @@ class LmdbThemeQueryRegressionIT {
 					assertNoConnectedReverseOptionalProbe(snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -636,7 +635,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "the closing cycle edge\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -664,7 +663,7 @@ class LmdbThemeQueryRegressionIT {
 					assertContains(snapshot.plan(), "antiJoinRewrite=materialized-minus");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -723,7 +722,7 @@ class LmdbThemeQueryRegressionIT {
 					}
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -766,7 +765,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "the typed-node prefix\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -814,7 +813,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -845,7 +844,7 @@ class LmdbThemeQueryRegressionIT {
 							"Train q7 anti-name lookup should remain before passesThrough EXISTS\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -882,7 +881,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "the selective service bridge\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -931,7 +930,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -956,7 +955,7 @@ class LmdbThemeQueryRegressionIT {
 					assertSelfLoopAntiJoinDoesNotScanAllFollows(snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -983,7 +982,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1009,7 +1008,7 @@ class LmdbThemeQueryRegressionIT {
 					assertPredicateLookupWorkRowsBelow(snapshot.plan(), "http://example.com/theme/library/name", 12.0d);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1034,7 +1033,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "forces prepare-time sampling\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1071,7 +1070,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "finite title anchor\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1118,7 +1117,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "bound-statement guard");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1147,7 +1146,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "statement is already fully bound");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1178,7 +1177,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "before the Loan type guard\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1218,7 +1217,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "member/loan expansion");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1251,7 +1250,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1288,7 +1287,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1330,7 +1329,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1356,7 +1355,7 @@ class LmdbThemeQueryRegressionIT {
 					assertContains(snapshot.plan(), "antiJoinRewrite=materialized-minus");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1382,7 +1381,7 @@ class LmdbThemeQueryRegressionIT {
 					assertContains(snapshot.plan(), "antiJoinRewrite=materialized-minus");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1409,7 +1408,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "pass ratio is zero\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1446,7 +1445,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1489,7 +1488,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1506,7 +1505,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "pharma-q2", 60, TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "pharma-q2");
 				JoinOrderPlanner planner = joinOrderPlanner(store);
 				StatementPattern targetType = pharmaTargetTypePattern();
 				StatementPattern inPathway = pharmaInPathwayPattern();
@@ -1530,7 +1529,7 @@ class LmdbThemeQueryRegressionIT {
 						&& orderedArgs.indexOf(inPathway) < orderedArgs.indexOf(targets)
 						&& orderedArgs.indexOf(targets) < orderedArgs.indexOf(drugType), diagnostics);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1547,7 +1546,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "pharma-q10", 60, TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "pharma-q10");
 				JoinOrderPlanner planner = joinOrderPlanner(store);
 				BindingSetAssignment markerBindings = pharmaMarkerBindings();
 				StatementPattern drugType = pharmaDrugTypePattern();
@@ -1592,7 +1591,7 @@ class LmdbThemeQueryRegressionIT {
 								+ "\nPathway-first fixed order:\n"
 								+ describeFixedOrder(planner, List.of(inPathway, targets, drugType, markerBindings)));
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1609,7 +1608,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "library-q9", 60, TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "library-q9");
 				JoinOrderPlanner planner = joinOrderPlanner(store);
 				BindingSetAssignment targetBindings = libraryTargetBindings();
 				StatementPattern nameLookup = libraryAuthorNamePattern();
@@ -1646,7 +1645,7 @@ class LmdbThemeQueryRegressionIT {
 										authorNameBindings, hasCopy, loanedCopy, loanType, borrowedBy, memberType),
 										filters));
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1675,7 +1674,7 @@ class LmdbThemeQueryRegressionIT {
 					assertDirectLookupWorkRowsBelow(snapshot.plan(), 500.0d, 4);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1700,7 +1699,7 @@ class LmdbThemeQueryRegressionIT {
 					assertPredicateLookupWorkRowsBelow(snapshot.plan(), "http://example.com/theme/grid/name", 10.0d);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1742,7 +1741,7 @@ class LmdbThemeQueryRegressionIT {
 					assertElectricalGridQ7NameLookupHasNoRedundantLocalFilter(snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1778,7 +1777,7 @@ class LmdbThemeQueryRegressionIT {
 					assertElectricalGridQ10CombinedOptionalAntiFilterPlan(snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1806,7 +1805,7 @@ class LmdbThemeQueryRegressionIT {
 					assertEngineeringAssemblyNameFilterDoesNotScanAllNames(snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1835,7 +1834,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "bound-statement count after the satisfies bridge\n" + snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1860,7 +1859,7 @@ class LmdbThemeQueryRegressionIT {
 					assertPredicateLookupWorkRowsBelow(snapshot.plan(), "http://example.com/theme/train/name", 10.0d);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1884,7 +1883,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1932,7 +1931,7 @@ class LmdbThemeQueryRegressionIT {
 							"Medical q2 recordedOn object var should carry guarantee diagnostics\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -1995,7 +1994,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2054,7 +2053,7 @@ class LmdbThemeQueryRegressionIT {
 							"Medical q5 finite anchor should satisfy and remove the original value filter\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2092,7 +2091,7 @@ class LmdbThemeQueryRegressionIT {
 						"Medical q5 should join the value anchor to the observation value pattern before "
 								+ "starting the disconnected patient type chain\nPlan:\n" + plan);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2138,7 +2137,7 @@ class LmdbThemeQueryRegressionIT {
 							"Medical q5 cold benchmark store should remove the satisfied value filter\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2164,7 +2163,7 @@ class LmdbThemeQueryRegressionIT {
 					assertContains(snapshot.plan(), "antiJoinRewrite=materialized-minus");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2227,7 +2226,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "left bound-statement guards around unbound medication scans");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2260,7 +2259,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.renderedQuery() + "\n" + plan);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2279,8 +2278,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "medical q9 cold benchmark harness setup", 60,
-						TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "medical q9 cold benchmark harness setup");
 				OptimizerSnapshot snapshot = explainOptimized(repository, theme, 9);
 				String plan = snapshot.plan();
 				assertPlannerDiagnosticsPresent(theme, 9, plan);
@@ -2297,7 +2295,7 @@ class LmdbThemeQueryRegressionIT {
 						"Medical q9 should render the safe condition-code FILTER IN as VALUES\n"
 								+ snapshot.renderedQuery() + "\n" + plan);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2316,8 +2314,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "medical q9 benchmark harness setup", 60,
-						TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "medical q9 benchmark harness setup");
 				for (int i = 0; i < 5; i++) {
 					executeQuery(repository, ThemeQueryCatalog.queryFor(theme, 9));
 				}
@@ -2341,7 +2338,7 @@ class LmdbThemeQueryRegressionIT {
 						"Medical q9 warmups should feed learned filter evidence into the plan that makes the "
 								+ "condition-code finite-anchor decision explicit\n" + plan);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2389,7 +2386,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "operator selection");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2427,7 +2424,7 @@ class LmdbThemeQueryRegressionIT {
 							}
 						});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2448,7 +2445,7 @@ class LmdbThemeQueryRegressionIT {
 					assertElectricalGridGeneratorCapacityThresholdShape(snapshot);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2474,7 +2471,7 @@ class LmdbThemeQueryRegressionIT {
 					}
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2503,7 +2500,7 @@ class LmdbThemeQueryRegressionIT {
 									+ "left bound-statement guard");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2545,7 +2542,7 @@ class LmdbThemeQueryRegressionIT {
 							"Library q9 should not add failed left bound-statement probes to the author/book tail");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2574,7 +2571,7 @@ class LmdbThemeQueryRegressionIT {
 					assertBoundObjectLookup(snapshot.plan(), target);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -2617,7 +2614,7 @@ class LmdbThemeQueryRegressionIT {
 								primeLearnedFilterStats(repository, theme, primeIndexes);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -2640,7 +2637,7 @@ class LmdbThemeQueryRegressionIT {
 			primeLearnedFilterStats(repository, theme, indexes);
 			BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 		return themeDir;
 	}
@@ -2653,7 +2650,7 @@ class LmdbThemeQueryRegressionIT {
 		try {
 			loadBenchmarkData(repository, theme);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 		return themeDir;
 	}
@@ -2671,17 +2668,16 @@ class LmdbThemeQueryRegressionIT {
 		try {
 			loadData(repository, theme);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 		store = new LmdbStore(themeDir.toFile(), ConfigUtil.createConfig());
 		repository = new SailRepository(store);
 		try {
 			repository.init();
-			BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "theme benchmark regression setup", 60,
-					TimeUnit.SECONDS);
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "theme benchmark regression setup");
 			BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 		return themeDir;
 	}
@@ -2885,14 +2881,6 @@ class LmdbThemeQueryRegressionIT {
 				throw error;
 			}
 			throw new AssertionError("Unable to persist benchmark estimator snapshot", cause);
-		}
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
 		}
 	}
 
@@ -3952,7 +3940,7 @@ class LmdbThemeQueryRegressionIT {
 							}
 						});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -3995,7 +3983,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -4011,7 +3999,7 @@ class LmdbThemeQueryRegressionIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "pharma-q10-exists", 60, TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "pharma-q10-exists");
 				String query = ThemeQueryCatalog.queryFor(theme, 10);
 				Assertions.assertEquals(ThemeQueryCatalog.expectedCountFor(theme, 10), executeQuery(repository, query),
 						() -> explainBestEffort(repository, query));
@@ -4028,7 +4016,7 @@ class LmdbThemeQueryRegressionIT {
 							}
 						});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -4116,7 +4104,7 @@ class LmdbThemeQueryRegressionIT {
 									+ snapshot.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -4174,7 +4162,7 @@ class LmdbThemeQueryRegressionIT {
 							"Library q9 should not add failed left bound-statement probes to the author/book tail");
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -4235,7 +4223,7 @@ class LmdbThemeQueryRegressionIT {
 		try {
 			loader.load(repository);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 	}
 
@@ -4251,7 +4239,7 @@ class LmdbThemeQueryRegressionIT {
 	private static void prepareEstimatorSnapshot(Path storeDirectory, Theme theme, List<Integer> queryIndexes)
 			throws Exception {
 		LmdbStore store = new LmdbStore(storeDirectory.toFile(),
-				ConfigUtil.createConfig().setSketchEstimatorEnabled(true));
+				ConfigUtil.createConfig());
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		try {
@@ -4262,7 +4250,7 @@ class LmdbThemeQueryRegressionIT {
 			}
 			BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 	}
 

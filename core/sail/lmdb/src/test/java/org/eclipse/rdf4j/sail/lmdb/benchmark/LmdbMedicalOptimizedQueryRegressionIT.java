@@ -66,7 +66,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 1;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -93,7 +92,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 2;
-		state.sketchEstimatorEnabled = false;
 
 		state.loadSelectedThemeOnly = false;
 		state.rebuildStoreBeforeSetup = true;
@@ -122,7 +120,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 2;
-		state.sketchEstimatorEnabled = false;
 
 		state.loadSelectedThemeOnly = false;
 		state.rebuildStoreBeforeSetup = true;
@@ -156,7 +153,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 5;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -200,7 +196,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 4;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -232,7 +227,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 4;
-		state.sketchEstimatorEnabled = true;
 
 		state.dphypEnabled = false;
 		state.loadSelectedThemeOnly = false;
@@ -265,7 +259,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
 
 		state.dphypEnabled = false;
 		state.loadSelectedThemeOnly = true;
@@ -309,7 +302,6 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
 
 		state.dphypEnabled = false;
 		state.leoRolloutProfile = "safe-cardinality-correction";
@@ -438,7 +430,7 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
+
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
 		try {

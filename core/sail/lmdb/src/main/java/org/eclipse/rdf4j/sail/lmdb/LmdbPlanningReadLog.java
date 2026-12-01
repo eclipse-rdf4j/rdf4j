@@ -82,37 +82,36 @@ final class LmdbPlanningReadLog {
 	static final byte PATTERN_COUNT = 11;
 	static final byte SAMPLE = 12;
 	static final byte LEGACY_GUARD = 13;
-	static final byte COLD_SYNOPSIS_GUARD = 14;
-	static final byte LEARNED_FILTER_GUARD = 15;
+	static final byte LEARNED_FILTER_GUARD = 14;
 	/** Reported when a provider the log read from is no longer the published one. */
-	static final byte PROVIDERS = 16;
+	static final byte PROVIDERS = 15;
 	/**
 	 * A consumer's switch between a learned and a raw row count, tested against structural bounds: the bounds, the
 	 * model read's inputs and the result. Replayed by recomputing the same predicate from the replayed estimate.
 	 */
-	static final byte CONSUMER_BOUNDS = 17;
+	static final byte CONSUMER_BOUNDS = 16;
 	/** A consumer whose switch the model values decide within any tolerance: the replay compares them bit-exact. */
-	static final byte CONSUMER_EXACT = 18;
+	static final byte CONSUMER_EXACT = 17;
 	/*
 	 * Compact witnesses (phase A2): a read that found nothing is kept as the digest of the key its owner looks it up
 	 * by, not as the key objects. A logical, physical or event model read without an estimate whose exact cell had
 	 * fewer than the gate's minimum observations in its dimension, and an exact-fact read without a current fact.
 	 */
-	static final byte ABSENT_LOGICAL = 19;
-	static final byte ABSENT_PHYSICAL = 20;
-	static final byte ABSENT_EVENT = 21;
-	static final byte ABSENT_FACT = 22;
+	static final byte ABSENT_LOGICAL = 18;
+	static final byte ABSENT_PHYSICAL = 19;
+	static final byte ABSENT_EVENT = 20;
+	static final byte ABSENT_FACT = 21;
 	/**
 	 * Rule 3': the planning made lifecycle reads while the lifecycle rollout did not enforce. A monitoring decision is
 	 * eligible at its envelope point whatever the store holds, so those reads keep no keys and no values; one keyless
 	 * guard per log stands for all of them and replays as changed once enforcement is on.
 	 */
-	static final byte LIFECYCLE_NOT_ENFORCED = 23;
+	static final byte LIFECYCLE_NOT_ENFORCED = 22;
 	/** {@code true} records every read with its full keys (no compact witnesses); for diagnosis and comparison. */
 	static final String FULL_KEYS_PROPERTY = "rdf4j.lmdb.planningReadLog.fullKeys";
 	private static final String[] KIND_NAMES = { "logical", "physical", "event", "exact-fact", "lifecycle",
 			"learned-surface", "filter-ratio", "template-ratio", "pattern-ratio", "filter-count", "template-count",
-			"pattern-count", "sample", "legacy-guard", "cold-synopsis-guard", "learned-filter-guard", "providers",
+			"pattern-count", "sample", "legacy-guard", "learned-filter-guard", "providers",
 			"consumer-bounds", "consumer-exact", "absent-logical", "absent-physical", "absent-event", "absent-fact",
 			"lifecycle-not-enforced" };
 
@@ -667,7 +666,7 @@ final class LmdbPlanningReadLog {
 	static void legacy(LmdbOperatorFeedbackStats owner, long version) {
 		Recorder recorder = active();
 		if (recorder != null && recorder.feedback(owner)) {
-			recorder.guard(LEGACY_GUARD, owner, version, Long.MIN_VALUE);
+			recorder.guard(LEGACY_GUARD, version);
 		}
 	}
 
@@ -747,19 +746,11 @@ final class LmdbPlanningReadLog {
 		}
 	}
 
-	/** The planning read the cold filter synopsis, which answers the same while this version is unchanged. */
-	static void coldSynopsis(LmdbFilterSelectivityStats owner, long version, long identityVersion) {
-		Recorder recorder = active();
-		if (recorder != null && recorder.filters(owner)) {
-			recorder.guard(COLD_SYNOPSIS_GUARD, owner, version, identityVersion);
-		}
-	}
-
 	/** The planning read learned filter selectivity at this revision. */
 	static void learnedFilters(LmdbLearnedFilterSelectivity owner, long version) {
 		Recorder recorder = active();
 		if (recorder != null && recorder.learned(owner)) {
-			recorder.guard(LEARNED_FILTER_GUARD, owner, version, Long.MIN_VALUE);
+			recorder.guard(LEARNED_FILTER_GUARD, version);
 		}
 	}
 
@@ -1202,14 +1193,13 @@ final class LmdbPlanningReadLog {
 		 * A version guard, recorded once per planning (once more after a slice mark) for the same version. Its group
 		 * keeps no reference to the owner: a replay reads the version from the log's own (weakly held) owner.
 		 */
-		private void guard(byte kind, Object owner, long version, long secondVersion) {
+		private void guard(byte kind, long version) {
 			int group = group(kind, null, null, null, null);
 			if (group < 0) {
 				return;
 			}
 			int last = groupLastRead[group];
-			if (last >= dedupeFloor && last >= 0 && longs[groupLastLong[group]] == version
-					&& (secondVersion == Long.MIN_VALUE || longs[groupLastLong[group] + 1] == secondVersion)) {
+			if (last >= dedupeFloor && last >= 0 && longs[groupLastLong[group]] == version) {
 				return;
 			}
 			read(group, 0);
@@ -1218,9 +1208,6 @@ final class LmdbPlanningReadLog {
 			}
 			groupLastLong[group] = longCount;
 			count(version);
-			if (secondVersion != Long.MIN_VALUE) {
-				count(secondVersion);
-			}
 		}
 
 		private void sample(PatternKey pattern, String filterKey, PatternFilterSampleEstimate outcome,
@@ -1478,7 +1465,7 @@ final class LmdbPlanningReadLog {
 	}
 
 	private static boolean isGuard(byte kind) {
-		return kind == LEGACY_GUARD || kind == COLD_SYNOPSIS_GUARD || kind == LEARNED_FILTER_GUARD;
+		return kind == LEGACY_GUARD || kind == LEARNED_FILTER_GUARD;
 	}
 
 	/** How many doubles a read of this kind and these flags stores. */
@@ -1498,7 +1485,6 @@ final class LmdbPlanningReadLog {
 		return switch (kind) {
 		case FILTER_COUNT, TEMPLATE_COUNT, PATTERN_COUNT, SAMPLE, LEGACY_GUARD, LEARNED_FILTER_GUARD -> 1;
 		case LEARNED_SURFACE -> (bits & PRESENT) != 0 ? 1 : 0;
-		case COLD_SYNOPSIS_GUARD -> 2;
 		default -> 0;
 		};
 	}
@@ -1827,8 +1813,6 @@ final class LmdbPlanningReadLog {
 					: CHANGED;
 			case SAMPLE -> rereadSample(filters, bits, first, second, value, count, RATIO_TOLERANCE);
 			case LEGACY_GUARD -> longs[count] == feedback.legacyPlanningVersion() ? IDENTICAL : CHANGED;
-			case COLD_SYNOPSIS_GUARD -> longs[count] == filters.coldSynopsisVersion()
-					&& longs[count + 1] == filters.coldSynopsisIdentityVersion() ? IDENTICAL : CHANGED;
 			case LEARNED_FILTER_GUARD -> longs[count] == owners.learned.planningRevision() ? IDENTICAL : CHANGED;
 			case CONSUMER_BOUNDS -> rereadBoundsCheck(feedback, bits, first, third, fourth, value);
 			case CONSUMER_EXACT -> IDENTICAL;

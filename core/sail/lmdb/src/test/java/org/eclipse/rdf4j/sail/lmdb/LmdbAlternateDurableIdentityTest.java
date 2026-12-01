@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -24,11 +25,9 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
@@ -41,7 +40,7 @@ class LmdbAlternateDurableIdentityTest {
 	@Test
 	void loadedDurableIdentitySurvivesUnrelatedDirtyProperty(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		LmdbStore initial = new LmdbStore(directory.toFile(), config(false));
+		LmdbStore initial = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = initial::shutDown) {
 			initial.init();
 			LmdbTestUtil.awaitPostReadyInitialization(initial, 20, TimeUnit.SECONDS);
@@ -52,31 +51,27 @@ class LmdbAlternateDurableIdentityTest {
 			}
 		}
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertTrue(properties.load());
 		UUID persistedId = properties.getOrCreateStoreId();
 		properties.setRdfTermDomainsVersion("test-unrelated-domain-change");
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory)) {
-			try (LmdbSailStore direct = new LmdbSailStore(directory.toFile(), properties, config(true), true)) {
-				SketchBasedJoinEstimator estimator = direct.getSketchBasedJoinEstimator();
-				estimator.configurePersistence(directory.resolve("join-estimator.rjes"), false);
-				assertTrue(estimator.forceFlush());
-				assertEquals(1.0d, rows(estimator), 0.0d);
-				assertTrue(estimator.persistIfDirty(),
+			Path alternate = directory.resolve(".rdf4j-estimator-" + persistedId);
+			try (LmdbSailStore direct = new LmdbSailStore(directory.toFile(), properties, config())) {
+				LmdbOperatorFeedbackStats feedback = feedback(direct);
+				feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 11L, 1L);
+				feedback.persistIfDirty();
+				assertTrue(Files.isRegularFile(alternate.resolve("owner"), LinkOption.NOFOLLOW_LINKS));
+				assertTrue(Files.isRegularFile(alternate.resolve("synopsis.leo"), LinkOption.NOFOLLOW_LINKS),
 						"an unrelated dirty property cannot erase a saved store identity");
-				assertTrue(Files.isRegularFile(directory.resolve(".rdf4j-estimator-" + persistedId).resolve("owner"),
-						LinkOption.NOFOLLOW_LINKS));
 			}
 			StoreProperties reopenedProperties = new StoreProperties(directory.toFile());
 			assertTrue(reopenedProperties.load());
 			assertEquals(persistedId, reopenedProperties.getOrCreateStoreId());
-			try (LmdbSailStore reopened = new LmdbSailStore(directory.toFile(), reopenedProperties, config(true),
-					true)) {
-				SketchBasedJoinEstimator estimator = reopened.getSketchBasedJoinEstimator();
-				estimator.configurePersistence(directory.resolve("join-estimator.rjes"), true);
-				assertTrue(estimator.isReadyNonBlocking(), "the persisted snapshot was adopted without a rebuild");
-				assertEquals(1.0d, rows(estimator), 0.0d);
-				assertTrue(estimator.persistIfDirty());
+			try (LmdbSailStore reopened = new LmdbSailStore(directory.toFile(), reopenedProperties, config())) {
+				assertTrue(feedback(reopened).evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
+						"learned evidence is adopted using the same saved identity");
 			}
 		}
 	}
@@ -85,31 +80,33 @@ class LmdbAlternateDurableIdentityTest {
 	void storeWithoutPersistentIdentityUsesMemoryWithoutClaimingAnAlternate(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory);
-				LmdbSailStore direct = new LmdbSailStore(directory.toFile(), new StoreProperties(), config(true),
-						true)) {
-			SketchBasedJoinEstimator estimator = direct.getSketchBasedJoinEstimator();
-			estimator.configurePersistence(directory.resolve("join-estimator.rjes"), false);
-			assertTrue(estimator.forceFlush());
-			assertFalse(estimator.persistIfDirty(), "a store without a durable identity cannot own an alternate");
+				LmdbSailStore direct = new LmdbSailStore(directory.toFile(), new StoreProperties(), config())) {
+			LmdbOperatorFeedbackStats feedback = feedback(direct);
+			LeoSurfaceKey key = LeoSurfaceKey.fanout(33L, "object", 44L);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 11L, 1L);
+			assertTrue(feedback.evidence(key).isPresent(), "the store still retains learned evidence in memory");
+			feedback.persistIfDirty();
 			try (var children = Files.list(directory)) {
 				assertFalse(children.anyMatch(path -> path.getFileName().toString().startsWith(".rdf4j-estimator-")));
 			}
 		}
 	}
 
-	private static double rows(SketchBasedJoinEstimator estimator) {
-		return estimator.synopsisService()
-				.probe(new QuadProbe(QuadProbe.PREDICATE, QuadProbe.SUBJECT, 0L,
-						QuadValueHash.hash(P), 0L, 0L, estimator.quadSnapshotIdentity()))
-				.rows()
-				.estimate();
+	private static LmdbOperatorFeedbackStats feedback(LmdbSailStore store) throws Exception {
+		store.startBackgroundMaintenanceAfterInitialization();
+		store.awaitPostReadyInitialization(20, TimeUnit.SECONDS);
+		LmdbOperatorFeedbackStats feedback = ((LmdbEvaluationStatistics) store.getEvaluationStatistics())
+				.estimatorRuntime()
+				.feedback();
+		assertNotNull(feedback, "the learned provider still initializes");
+		return feedback;
 	}
 
-	private static LmdbStoreConfig config(boolean enabled) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(enabled)
-				.setBackgroundRawSamplingEnabled(false)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L);
+	private static LmdbStoreConfig config() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc")
+				.setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}

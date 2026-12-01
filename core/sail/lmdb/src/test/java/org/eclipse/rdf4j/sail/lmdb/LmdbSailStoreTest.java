@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -101,7 +100,6 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -1041,11 +1039,6 @@ public class LmdbSailStoreTest {
 		} finally {
 			sail.shutDown();
 		}
-	}
-
-	@Test
-	void approveAllBulkFailureDoesNotMutateNonIsolatedEstimatorBeforeStoreSuccess() throws Exception {
-		assertBulkFailureEstimatorLifecycle(false);
 	}
 
 	// REPRO: LmdbSailStore#currentStoreSnapshotCoordinates read the journal mutation stamp through the caller's
@@ -2822,25 +2815,15 @@ public class LmdbSailStoreTest {
 	}
 
 	@Test
-	void estimatorCanRebuildTheCommittedSnapshotAfterBulkFailure() throws Exception {
-		assertBulkFailureEstimatorLifecycle(true);
-	}
-
-	/**
-	 * A NONE bulk add collects the statements its native store call reports as added and hands them to the estimator
-	 * only after that call returns (8475bbcd75, chunked async sketch ingestion). A failed aligned store therefore never
-	 * mutates the estimator: there is no eager update for the rollback to discard, and the published synopsis keeps
-	 * describing exactly the committed seed.
-	 */
-	private void assertBulkFailureEstimatorLifecycle(boolean rebuildAfterFailure) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true);
+	void failedBulkWriteKeepsOnlyTheCommittedRowsAndReleasesReservations() throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
 		config.setExperimentalQueryOptimizations(true);
 		setBulkOperationSize(config, 2);
 		AtomicBoolean failAligned = new AtomicBoolean();
 		AtomicInteger injectedCalls = new AtomicInteger();
-		IOException injectedFailure = new IOException("expected aligned bulk failure after estimator update");
+		IOException injectedFailure = new IOException("expected aligned bulk failure after writing the first row");
 		repo.shutDown();
-		LmdbStore sail = new LmdbStore(new File(dataDir, "bulk-failure-estimator"), config) {
+		LmdbStore sail = new LmdbStore(new File(dataDir, "bulk-failure-rollback"), config) {
 			@Override
 			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig,
 					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
@@ -2853,7 +2836,8 @@ public class LmdbSailStoreTest {
 									throws IOException {
 								if (failAligned.get()) {
 									injectedCalls.incrementAndGet();
-									addedIndexConsumer.accept(0);
+									super.storeTriplesAligned(subjects, predicates, objects, contexts, 1, explicit,
+											addedIndexConsumer);
 									throw injectedFailure;
 								}
 								super.storeTriplesAligned(subjects, predicates, objects, contexts, count, explicit,
@@ -2865,38 +2849,28 @@ public class LmdbSailStoreTest {
 		// Register the sole native owner before initialization so normal safe teardown owns every failure path.
 		repo = new SailRepository(sail);
 		repo.init();
-		assertSketchFixtureProfile(sail);
 		LmdbTestUtil.awaitPostReadyInitialization(sail, 10, TimeUnit.SECONDS);
 		LmdbSailStore backingStore = sail.getBackingStore();
 		backingStore.enableMultiThreading = false;
-		SketchBasedJoinEstimator estimator = backingStore.getSketchBasedJoinEstimator();
-		// A background rebuild could republish the estimator between the failure and the observation below and so
-		// hide a discard or a stray update. Observe the failure path with that worker stopped.
-		estimator.stop();
 		try (SailSink seedSink = backingStore.getExplicitSailSource().sink(IsolationLevels.NONE)) {
 			seedSink.approveAll(sampleStatements(5), Set.of());
 			seedSink.flush();
 		}
-		long committedRows = estimator.rebuild();
-		assertTrue("Expected estimator to be ready before the failed bulk add", estimator.isReady());
+		ValueFactory values = sail.getValueFactory();
+		Set<Statement> uncommitted = Set.of(
+				values.createStatement(values.createIRI("urn:bulk-failure:first"),
+						values.createIRI("urn:bulk-failure:p"), values.createLiteral("partial")),
+				values.createStatement(values.createIRI("urn:bulk-failure:second"),
+						values.createIRI("urn:bulk-failure:p"), values.createLiteral("partial")));
 		failAligned.set(true);
 		try (SailSink sink = backingStore.getExplicitSailSource().sink(IsolationLevels.NONE)) {
 			SailException failure = assertThrows(SailException.class,
-					() -> sink.approveAll(sampleStatements(2), Set.of()));
+					() -> sink.approveAll(uncommitted, Set.of()));
 			assertSame(injectedFailure, failure.getCause());
 			assertEquals("The intended aligned-store failure must be reached exactly once", 1, injectedCalls.get());
-			assertTrue("Estimator should remain ready because bulk additions are recorded after store success",
-					estimator.isReady());
-			assertEquals("The failed bulk add must not reach the published estimator synopsis", committedRows,
-					estimator.synopsisService().publishedRows());
 			assertEquals(0, backingStore.reservedAlignedWriteStatements());
 		} finally {
 			failAligned.set(false);
-		}
-		if (rebuildAfterFailure) {
-			assertEquals("A rebuild after the failed bulk add must publish exactly the committed snapshot",
-					committedRows, estimator.rebuild());
-			assertTrue(estimator.isReady());
 		}
 		try (SailDataset dataset = backingStore.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ)) {
 			assertEquals("Failed bulk work must not change the committed seed", 5,
@@ -3148,19 +3122,5 @@ public class LmdbSailStoreTest {
 			}
 		}
 		assertEquals(expected, actual);
-	}
-
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
 	}
 }

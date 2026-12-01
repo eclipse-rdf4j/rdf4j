@@ -17,13 +17,12 @@ import java.nio.file.Path;
 
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 
 /**
- * Hand-written stand-in for {@link LmdbFilterSelectivityStats} in estimator tests. The snapshot, cached, live and
- * bounded-zero filter queries answer from assignable fields (unset: {@code null} / {@code false}, like an unstubbed
- * call) and count their invocations; everything else is the real, empty implementation with adaptive evidence disabled.
+ * Hand-written stand-in for {@link LmdbFilterSelectivityStats} in estimator tests. The cached, live and bounded-zero
+ * filter queries answer from assignable fields (unset: {@code null} / {@code false}, like an unstubbed call) and count
+ * their invocations; everything else is the real, empty implementation with adaptive evidence disabled.
  * <p>
  * Tests use this instead of {@code @Mock LmdbFilterSelectivityStats}: mocking that publication-path class retransforms
  * it for the whole test JVM, after which runtime feedback release on every ordinary instance allocates (see
@@ -31,26 +30,17 @@ import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
  */
 final class StubFilterSelectivityStats extends LmdbFilterSelectivityStats {
 
-	EvaluationStatistics.FilterPassEstimate snapshotFilterPass;
 	PatternFilterSampleEstimate cachedFilterPass;
 	PatternFilterSampleEstimate liveFilterPass;
 	boolean exactBoundedFilterZero;
 
-	int snapshotFilterPassCalls;
 	int cachedFilterPassCalls;
 	int liveFilterPassCalls;
 	int exactBoundedFilterZeroCalls;
 
 	StubFilterSelectivityStats(Path stateDirectory) {
 		super(stateDirectory.resolve("stub-filter-selectivity"), mock(TripleStore.class), mock(ValueStore.class),
-				false, 0L, 0, false, () -> null, 0, () -> false, () -> 0L);
-	}
-
-	@Override
-	public EvaluationStatistics.FilterPassEstimate estimateSnapshotFilterPass(Filter filter,
-			StatementPattern pattern) {
-		snapshotFilterPassCalls++;
-		return snapshotFilterPass;
+				false, 0L, 0, false, () -> null, () -> false, () -> 0L);
 	}
 
 	@Override

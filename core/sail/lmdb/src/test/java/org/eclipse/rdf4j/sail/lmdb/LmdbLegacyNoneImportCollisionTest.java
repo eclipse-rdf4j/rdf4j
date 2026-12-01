@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -81,7 +82,6 @@ class LmdbLegacyNoneImportCollisionTest {
 						assertEquals(24L, writer.size());
 					}
 					if (sketchEnabled) {
-						assertTrue(store.forceFlushSketchEstimator());
 					}
 					LmdbLegacyV4TestFixture.assertUnchanged(directory);
 				}
@@ -96,7 +96,6 @@ class LmdbLegacyNoneImportCollisionTest {
 									VF.createIRI("urn:legacy-none:p"), VF.createLiteral("row" + i), false));
 						}
 					}
-					assertTrue(reopened.forceFlushSketchEstimator());
 				}
 			}
 			LmdbLegacyV4TestFixture.assertUnchanged(directory);

@@ -23,19 +23,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-import org.eclipse.rdf4j.query.QueryLanguage;
-import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
-import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -44,6 +37,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbAlternateLocationSafetyTest {
+	private static final PatternKey FILTER_PATTERN = new PatternKey(
+			SimpleValueFactory.getInstance().createIRI("urn:alternate-safety:p"), PatternKey.PREDICATE_BOUND);
+	private static final String FILTER_KEY = "predicate-value-equals-one";
+
 	@ParameterizedTest
 	@ValueSource(strings = { "unknown-owner", "symlink", "unknown-child" })
 	void foreignAlternateOccupantsArePreservedWhileFeedbackRemainsUsable(String kind,
@@ -52,6 +49,9 @@ class LmdbAlternateLocationSafetyTest {
 		initial.init();
 		initial.shutDown();
 		LmdbLegacyV4TestFixture.install(directory);
+		Path directFilterSlot = directory.resolve("join-estimator.rjes.filters");
+		String directFilterOccupant = "foreign filter occupant";
+		Files.writeString(directFilterSlot, directFilterOccupant);
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertTrue(properties.load());
 		UUID storeId = properties.getOrCreateStoreId();
@@ -96,6 +96,8 @@ class LmdbAlternateLocationSafetyTest {
 		byte[] owner = kind.equals("unknown-child") ? Files.readAllBytes(alternate.resolve("owner")) : null;
 		try (AutoCloseable preserve = () -> assertAll(
 				() -> LmdbLegacyV4TestFixture.assertUnchanged(directory),
+				() -> assertEquals(directFilterOccupant, Files.readString(directFilterSlot),
+						"direct collision remains"),
 				() -> assertArrayEquals(original, Files.readAllBytes(protectedFile), "unrelated alternate file"),
 				() -> {
 					if (owner != null) {
@@ -112,16 +114,16 @@ class LmdbAlternateLocationSafetyTest {
 			try (AutoCloseable shutdown = store::shutDown) {
 				store.init();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
-				LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-						.getEvaluationStatistics();
-				statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-				Filter filter = filter();
-				statistics.recordFilterOutcome(filter, 20L, 80L);
-				EvaluationStatistics.FilterPassEstimate estimate = statistics.estimateFilterPass(filter);
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource());
-				assertEquals(100L, estimate.getEvidenceCount());
+				var runtime = ((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+						.estimatorRuntime();
+				LmdbFilterSelectivityStats filters = runtime.filters();
+				assertNotNull(filters);
+				filters.recordFilterOutcome(FILTER_PATTERN, FILTER_KEY, 20L, 80L);
+				assertEquals(100L, filters.getFilterObservationCount(FILTER_PATTERN, FILTER_KEY));
+				assertEquals(0.2d, filters.getFilterPassRatio(FILTER_PATTERN, FILTER_KEY), 1e-6);
+				filters.persistIfDirty();
 				if (kind.equals("unknown-child")) {
-					LmdbOperatorFeedbackStats feedback = statistics.estimatorRuntime().feedback();
+					LmdbOperatorFeedbackStats feedback = runtime.feedback();
 					assertNotNull(feedback);
 					feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
 					assertTrue(feedback.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
@@ -129,32 +131,14 @@ class LmdbAlternateLocationSafetyTest {
 				}
 			}
 			if (kind.equals("unknown-child")) {
-				assertTrue(Files.isRegularFile(alternate.resolve("synopsis.leo")),
-						"the independent LEO channel used the authenticated alternate");
+				assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.leo")),
+						"the independent LEO channel retained its direct slot");
 			}
 		}
 	}
 
-	private static Filter filter() {
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
-				"SELECT * WHERE { ?s <urn:alternate-safety:p> ?o . FILTER(?o = 1) }", null).getTupleExpr();
-		PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
-		Filter[] found = new Filter[1];
-		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(Filter value) {
-				if (found[0] == null) {
-					found[0] = value;
-				}
-				super.meet(value);
-			}
-		});
-		assertNotNull(found[0]);
-		return found[0];
-	}
-
 	private static LmdbStoreConfig config() {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc")
 				.setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		return config;

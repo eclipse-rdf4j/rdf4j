@@ -177,9 +177,6 @@ class LmdbSocialDefaultSourceAccessIT {
 					+ "\nsamplingMillis=" + configured.getOptimizerSamplingMaxMillis()
 					+ "\niterationCacheSync=" + configured.getIterationCacheSyncThreshold() + "\n");
 			assertEquals(FrontierStatisticsAvailability.READY, availability);
-			if (!store.forceFlushSketchEstimator()) {
-				assertTrue(store.awaitSketchesReady(300, TimeUnit.SECONDS), "same five-minute harness readiness bound");
-			}
 			var sailStore = store.getSailStore();
 			try (var branch = sailStore.getExplicitSailSource().fork();
 					var dataset = branch.dataset(store.getDefaultIsolationLevel())) {

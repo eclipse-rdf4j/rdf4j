@@ -13,7 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.sail.lmdb.benchmark.BenchmarkJoinEstimatorSupport;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -44,128 +44,18 @@ class LmdbSketchPostReadyTest {
 	Path directory;
 
 	@Test
-	void publicAwaitIncludesTheDeferredProviderPublication() throws Exception {
-		seedSnapshot();
-		try (HeldProvider fixture = new HeldProvider()) {
-			var estimator = fixture.store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking(), "the caller's rebuilt estimator must already be ready");
-			assertFalse(fixture.store.awaitSketchesReady(0L, TimeUnit.NANOSECONDS),
-					"public readiness must include the still pending owner publication");
-			fixture.release.countDown();
-			assertTrue(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS));
-			assertEquals("READY", fixture.store.getStartupStatus().auxiliaryMaintenance());
-		}
-	}
-
-	@Test
-	void publicAwaitTimeoutAndInterruptionLeaveTheOwnerJobRunning() throws Exception {
-		seedSnapshot();
-		try (HeldProvider fixture = new HeldProvider()) {
-			assertFalse(fixture.store.awaitSketchesReady(1L, TimeUnit.MILLISECONDS));
-			AtomicReference<Throwable> failure = new AtomicReference<>();
-			Thread waiter = Thread.ofPlatform().start(() -> {
-				try {
-					fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS);
-				} catch (Throwable problem) {
-					failure.set(problem);
-				}
-			});
-			try {
-				while (waiter.isAlive() && waiter.getState() != Thread.State.TIMED_WAITING) {
-					Thread.yield();
-				}
-				assertTrue(waiter.isAlive(), "the public waiter must still be blocked on owner completion");
-				waiter.interrupt();
-				waiter.join(TimeUnit.SECONDS.toMillis(30L));
-				assertFalse(waiter.isAlive());
-				assertInstanceOf(InterruptedException.class, failure.get());
-				assertEquals("RUNNING", fixture.store.getStartupStatus().auxiliaryMaintenance());
-			} finally {
-				fixture.release.countDown();
-				waiter.interrupt();
-				waiter.join(TimeUnit.SECONDS.toMillis(30L));
-			}
-			assertTrue(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS),
-					"a timed out or interrupted caller must not cancel optional initialization");
-		}
-	}
-
-	@Test
-	void startupStatusIncludesARealHeldSketchRefresh() throws Exception {
-		seedSnapshot();
-		try (HeldProvider fixture = new HeldProvider()) {
-			fixture.release.countDown();
-			LmdbTestUtil.awaitPostReadyInitialization(fixture.store, 30L, TimeUnit.SECONDS);
-			assertTrue(fixture.store.awaitIndexRebuild(30L, TimeUnit.SECONDS));
-			var estimator = fixture.store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			fixture.holdRefresh.set(true);
-			estimator.discardAndMarkForRebuild();
-			estimator.startBackgroundRefresh(3);
-			assertTrue(fixture.refreshEntered.await(30L, TimeUnit.SECONDS));
-			assertEquals("READY", fixture.store.getStartupStatus().auxiliaryMaintenance());
-			assertTrue(fixture.store.getStartupStatus().optionalMaintenancePending(),
-					"a running sketch refresh remains pending after its owner initialization completes");
-			fixture.releaseRefresh.countDown();
-			assertTrue(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS));
-			estimator.stop();
-			assertFalse(fixture.store.getStartupStatus().optionalMaintenancePending(),
-					"a stopped optional worker must not remain pending indefinitely");
-		}
-	}
-
-	@Test
-	void failedOwnerInitializationCompletesPublicAwaitAsUnavailable() throws Exception {
-		seedSnapshot();
+	void failedLearnedProviderInitializationRemainsUnavailable() throws Exception {
 		try (HeldProvider fixture = new HeldProvider(true)) {
 			fixture.release.countDown();
-			assertFalse(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS));
+			assertThrows(IOException.class,
+					() -> LmdbTestUtil.awaitPostReadyInitialization(fixture.store, 30L, TimeUnit.SECONDS));
 			assertTrue(fixture.store.getStartupStatus().auxiliaryMaintenance().startsWith("FAILED:"));
 			assertFalse(fixture.store.getStartupStatus().optionalMaintenancePending());
 		}
 	}
 
 	@Test
-	void closeCompletesPublicAwaitForAProviderThatNeverPublished() throws Exception {
-		seedSnapshot();
-		try (HeldProvider fixture = new HeldProvider()) {
-			CompletableFuture<Boolean> result = new CompletableFuture<>();
-			Thread waiter = Thread.ofPlatform().start(() -> {
-				try {
-					result.complete(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS));
-				} catch (Throwable failure) {
-					result.completeExceptionally(failure);
-				}
-			});
-			while (waiter.isAlive() && waiter.getState() != Thread.State.TIMED_WAITING) {
-				Thread.yield();
-			}
-			assertFalse(result.isDone());
-			fixture.repository.shutDown();
-			assertFalse(result.get(30L, TimeUnit.SECONDS));
-			waiter.join(TimeUnit.SECONDS.toMillis(30L));
-			assertFalse(waiter.isAlive());
-		}
-	}
-
-	@Test
-	void disabledSketchesDoNotWaitForOptionalInitialization() throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config().setSketchEstimatorEnabled(false));
-		SailRepository repository = new SailRepository(store);
-		try {
-			repository.init();
-			assertFalse(store.awaitSketchesReady(0L, TimeUnit.NANOSECONDS));
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
-			assertFalse(store.getStartupStatus().optionalMaintenancePending());
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
 	void commitBetweenLoadValidationAndProviderPublicationInvalidatesLoadedStatistics() throws Exception {
-		seedSnapshot();
 		try (HeldProvider fixture = new HeldProvider()) {
 			assertEquals(10L, fixture.loaded.get().getFilterObservationCount(PATTERN, "loaded-filter"));
 			addStatement(fixture.repository, "after-load-validation");
@@ -178,7 +68,6 @@ class LmdbSketchPostReadyTest {
 
 	@Test
 	void unpublishedStaleCleanupDoesNotHoldTheOrdinaryWriterFence() throws Exception {
-		seedSnapshot();
 		try (HeldProvider fixture = new HeldProvider()) {
 			assertEquals(10L, fixture.loaded.get().getFilterObservationCount(PATTERN, "loaded-filter"));
 			addStatement(fixture.repository, "make-loaded-snapshot-stale");
@@ -201,7 +90,7 @@ class LmdbSketchPostReadyTest {
 				assertTrue(writerFinished.await(10L, TimeUnit.SECONDS),
 						"ordinary native commit must finish while unpublished derived cleanup is held");
 				committed.get(10L, TimeUnit.SECONDS);
-				assertFalse(fixture.store.awaitSketchesReady(0L, TimeUnit.NANOSECONDS));
+				assertTrue(fixture.store.getStartupStatus().backgroundWorkPending());
 			} finally {
 				fixture.releaseDiscard.countDown();
 				writer.join(TimeUnit.SECONDS.toMillis(30L));
@@ -214,58 +103,8 @@ class LmdbSketchPostReadyTest {
 		}
 	}
 
-	@Test
-	void benchmarkBulkPreparationWaitsBeforeStoppingTheEstimator() throws Exception {
-		seedSnapshot();
-		try (HeldProvider fixture = new HeldProvider()) {
-			CompletableFuture<Void> prepared = new CompletableFuture<>();
-			Thread caller = Thread.ofPlatform().start(() -> {
-				try {
-					BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(fixture.repository, fixture.store);
-					prepared.complete(null);
-				} catch (Throwable failure) {
-					prepared.completeExceptionally(failure);
-				}
-			});
-			try {
-				boolean inOwnerWait = false;
-				while (caller.isAlive() && !inOwnerWait) {
-					for (StackTraceElement frame : caller.getStackTrace()) {
-						inOwnerWait |= frame.getClassName().equals(LmdbTestUtil.class.getName())
-								&& frame.getMethodName().equals("awaitPostReadyInitialization");
-					}
-					Thread.yield();
-				}
-				assertTrue(inOwnerWait, "bulk preparation must reach the actual deferred owner wait");
-				assertFalse(prepared.isDone(), "bulk preparation must not stop an estimator still being installed");
-			} finally {
-				fixture.release.countDown();
-				prepared.get(30L, TimeUnit.SECONDS);
-				caller.join(TimeUnit.SECONDS.toMillis(30L));
-				assertFalse(caller.isAlive());
-			}
-		}
-	}
-
-	private void seedSnapshot() throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config());
-		SailRepository repository = new SailRepository(store);
-		try {
-			repository.init();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
-			addStatement(repository, "seed");
-			var estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking());
-			estimator.persistIfDirty();
-		} finally {
-			repository.shutDown();
-		}
-	}
-
 	private static LmdbStoreConfig config() {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				.setBackgroundRawSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L)
 				.setValueOverlayEnabled(false)
@@ -285,9 +124,6 @@ class LmdbSketchPostReadyTest {
 	private final class HeldProvider implements AutoCloseable {
 		private final CountDownLatch entered = new CountDownLatch(1);
 		private final CountDownLatch release = new CountDownLatch(1);
-		private final CountDownLatch refreshEntered = new CountDownLatch(1);
-		private final CountDownLatch releaseRefresh = new CountDownLatch(1);
-		private final AtomicBoolean holdRefresh = new AtomicBoolean();
 		private final AtomicBoolean holdDiscard = new AtomicBoolean();
 		private final CountDownLatch discardEntered = new CountDownLatch(1);
 		private final CountDownLatch releaseDiscard = new CountDownLatch(1);
@@ -329,7 +165,7 @@ class LmdbSketchPostReadyTest {
 						try {
 							release.await();
 							if (fail) {
-								throw new IllegalStateException("controlled sketch provider installation failure");
+								throw new IllegalStateException("controlled learned provider installation failure");
 							}
 						} catch (InterruptedException interrupted) {
 							Thread.currentThread().interrupt();
@@ -337,18 +173,6 @@ class LmdbSketchPostReadyTest {
 						}
 					}
 
-					@Override
-					void beforeSketchRefreshReadForTest() {
-						if (holdRefresh.get()) {
-							refreshEntered.countDown();
-							try {
-								releaseRefresh.await();
-							} catch (InterruptedException interrupted) {
-								Thread.currentThread().interrupt();
-								throw new IllegalStateException(interrupted);
-							}
-						}
-					}
 				};
 			}
 		};
@@ -367,7 +191,6 @@ class LmdbSketchPostReadyTest {
 		@Override
 		public void close() {
 			release.countDown();
-			releaseRefresh.countDown();
 			releaseDiscard.countDown();
 			repository.shutDown();
 		}

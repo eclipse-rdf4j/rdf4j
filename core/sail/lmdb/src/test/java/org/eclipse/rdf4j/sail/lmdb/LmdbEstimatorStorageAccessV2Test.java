@@ -101,7 +101,7 @@ class LmdbEstimatorStorageAccessV2Test {
 		when(statistics.estimateLeafCurrent(any(FrontierLeafProbe.class)))
 				.thenReturn(new FrontierLeafEstimate(6_000.0d, 5_000.0d, 7_000.0d, 0.9d,
 						"frontier-v2-omni", FrontierFallbackReason.NONE));
-		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(valueStore, null, null, null, null, cardinalities,
+		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(valueStore, null, null, null, cardinalities,
 				null,
 				LmdbFrontierPlannerSettings.from(new LmdbStoreConfig()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.SHADOW)),

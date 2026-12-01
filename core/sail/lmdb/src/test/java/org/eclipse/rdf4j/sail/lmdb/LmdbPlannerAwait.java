@@ -14,10 +14,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -26,16 +24,15 @@ import org.awaitility.core.ThrowingRunnable;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 
 public final class LmdbPlannerAwait {
 
 	public static final Duration DEFAULT_PLANNER_TIMEOUT = Duration.ofSeconds(60);
 	public static final Duration DEFAULT_PIPELINE_TIMEOUT = Duration.ofSeconds(71);
-	public static final Duration DEFAULT_SKETCH_READY_TIMEOUT = Duration.ofSeconds(60);
+	public static final Duration DEFAULT_FRONTIER_READY_TIMEOUT = Duration.ofSeconds(60);
 
 	private static final Duration POLL_INTERVAL = Duration.ofMillis(100);
-	private static final Duration SKETCH_READY_POLL_TIMEOUT = Duration.ofMillis(100);
 
 	private LmdbPlannerAwait() {
 	}
@@ -83,43 +80,31 @@ public final class LmdbPlannerAwait {
 		}
 	}
 
-	public static void awaitSketchesReady(LmdbStore store) {
-		awaitSketchesReady(store, DEFAULT_SKETCH_READY_TIMEOUT);
+	public static FrontierStatisticsStatus frontierStatisticsStatus(LmdbStore store) {
+		return store.getBackingStore().frontierStatisticsStatus();
 	}
 
-	public static void awaitSketchesReady(LmdbStore store, Duration atMost) {
-		if (store.getBackingStore().getSketchBasedJoinEstimator() == null) {
-			return;
+	public static void awaitFrontierStatisticsIfConfigured(LmdbStore store) {
+		awaitFrontierStatisticsIfConfigured(store, DEFAULT_FRONTIER_READY_TIMEOUT);
+	}
+
+	public static void awaitFrontierStatisticsIfConfigured(LmdbStore store, Duration atMost) {
+		if (store.getBackingStore().frontierStatisticsConfigured()) {
+			awaitPlannerAssertion("LMDB Frontier statistics ready", atMost,
+					() -> assertEquals(FrontierStatisticsAvailability.READY,
+							frontierStatisticsStatus(store).availability()));
 		}
-		awaitPlannerAssertion("LMDB sketches ready", atMost,
-				() -> assertTrue(store.awaitSketchesReady(SKETCH_READY_POLL_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS),
-						"Expected LMDB sketches to become ready"));
 	}
 
-	public static boolean rebuildSketchesIfEnabled(LmdbStore store) {
-		SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-		boolean legacyRebuilt = false;
-		if (estimator != null) {
-			estimator.rebuild();
-			legacyRebuilt = true;
-		}
-		FrontierStatisticsAvailability frontierStatus = store.rebuildFrontierStatistics().availability();
-		return legacyRebuilt || frontierStatus == FrontierStatisticsAvailability.READY;
-	}
-
-	public static void awaitEstimatorReady(SketchBasedJoinEstimator estimator) {
-		awaitEstimatorReady(estimator, DEFAULT_SKETCH_READY_TIMEOUT);
-	}
-
-	public static void awaitEstimatorReady(SketchBasedJoinEstimator estimator, Duration atMost) {
-		awaitPlannerAssertion("LMDB estimator ready", atMost,
-				() -> assertTrue(estimator.isReadyNonBlocking(), "Expected LMDB estimator to become ready"));
+	public static boolean rebuildFrontierStatisticsIfConfigured(LmdbStore store) {
+		return store.getBackingStore().frontierStatisticsConfigured()
+				&& store.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY;
 	}
 
 	public static void awaitLmdbOptimizerPipeline(LmdbStore store, Duration atMost) {
 		awaitPlannerAssertion("LMDB optimizer pipeline", atMost,
 				() -> assertInstanceOf(LmdbEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory(),
-						"Expected ready sketches to select the LMDB optimizer pipeline"));
+						"Expected the LMDB optimizer pipeline"));
 	}
 
 	public static Explanation awaitDetachedPlanRefresh(Supplier<Explanation> explanation) {

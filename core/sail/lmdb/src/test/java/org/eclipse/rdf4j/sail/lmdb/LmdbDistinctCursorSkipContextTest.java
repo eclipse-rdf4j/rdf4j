@@ -67,8 +67,8 @@ class LmdbDistinctCursorSkipContextTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { GRAPH ?g { ?s ?p ?o } }";
 				Set<Value> resultPredicates = new LinkedHashSet<>();
@@ -118,8 +118,8 @@ class LmdbDistinctCursorSkipContextTest {
 				}
 				connection.add(subject, namedPredicate, VF.createIRI("urn:distinct:graph-scope:o:named"), graph);
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { GRAPH ?g { ?s ?p ?o } }";
 				Set<Value> resultPredicates = new LinkedHashSet<>();

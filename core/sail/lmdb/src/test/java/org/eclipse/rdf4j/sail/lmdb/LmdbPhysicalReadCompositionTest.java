@@ -474,9 +474,6 @@ class LmdbPhysicalReadCompositionTest {
 	private static void seed(CapturingStore store, int explicitRows, int inferredRows) {
 		assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations(),
 				"fixture must explicitly select its experimental physical/sketch profile");
-		assertTrue(store.getBackingStore().getSketchBasedJoinEstimator() != null,
-				"the requested real sketch estimator must exist before the controlled seed");
-		store.getBackingStore().getSketchBasedJoinEstimator().stop();
 		try (LmdbStoreConnection connection = (LmdbStoreConnection) store.getConnection()) {
 			connection.begin(IsolationLevels.SNAPSHOT);
 			for (int index = 0; index < explicitRows; index++) {

@@ -1025,8 +1025,8 @@ class LmdbGraphDistinctSelectedDomainTest {
 				nativeConnection.commit();
 				memoryConnection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 		}
 
 		void assertSameBag(String query) {

@@ -16,7 +16,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -36,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -61,7 +61,7 @@ class LmdbGraphPatternImplicationTest {
 	@ParameterizedTest
 	@MethodSource("graphPatternConfigurations")
 	void namedGraphDoesNotImplyDefaultGraphExists(String required, boolean experimental) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(experimental);
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
 		config.setExperimentalQueryOptimizations(experimental);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
@@ -72,7 +72,7 @@ class LmdbGraphPatternImplicationTest {
 			connection.add(vf.createIRI("urn:noise"), vf.createIRI("urn:q"), vf.createIRI("urn:o"),
 					vf.createIRI("urn:d"));
 			if (experimental) {
-				assertTrue(store.awaitSketchesReady(60, TimeUnit.SECONDS));
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			}
 			String prefix = "SELECT * FROM <urn:d> FROM NAMED <urn:g> WHERE { " + required;
 			try (var rows = connection.prepareTupleQuery(prefix + " FILTER EXISTS { ?s <urn:p> ?o } }").evaluate()) {

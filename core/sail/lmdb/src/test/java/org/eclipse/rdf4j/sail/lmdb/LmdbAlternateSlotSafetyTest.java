@@ -26,7 +26,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -34,9 +33,6 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -50,129 +46,44 @@ class LmdbAlternateSlotSafetyTest {
 	private static final IRI O = VF.createIRI("urn:alternate-slot:o");
 
 	@Test
-	void unknownRebuildMarkerIsPreservedDuringReopenAndRebuild(
-			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		initializeStore(directory, true);
-		LmdbLegacyV4TestFixture.install(directory);
-		Path alternate = alternate(directory);
-		LmdbStore seed = new LmdbStore(directory.toFile(), config(true));
+	void unrelatedChannelConflictDoesNotHideDirectEvidence(@TempDir Path directory) throws Exception {
+		LmdbStore seed = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = seed::shutDown) {
 			seed.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 20, TimeUnit.SECONDS);
-			assertTrue(seed.awaitSketchesReady(20, TimeUnit.SECONDS));
+			LmdbOperatorFeedbackStats feedback = feedback(seed);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
+			feedback.persistIfDirty();
 		}
-		Path snapshot = alternate.resolve("synopsis/synopsis-v8.bin");
-		assertTrue(Files.isRegularFile(snapshot, LinkOption.NOFOLLOW_LINKS), "setup: real alternate snapshot");
-		Path marker = alternate.resolve("synopsis/synopsis-v8.rebuild");
-		byte[] foreign = "unrelated rebuild marker".getBytes(StandardCharsets.UTF_8);
-		Files.write(marker, foreign, StandardOpenOption.CREATE_NEW);
-		try (AutoCloseable preserve = () -> assertAll(
-				() -> LmdbLegacyV4TestFixture.assertUnchanged(directory),
-				() -> assertTrue(Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS),
-						"unknown marker remains present"),
-				() -> {
-					if (Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
-						assertArrayEquals(foreign, Files.readAllBytes(marker), "unknown marker remains intact");
-					}
-				})) {
-			LmdbStore reopened = new LmdbStore(directory.toFile(), config(true));
-			try (AutoCloseable shutdown = reopened::shutDown) {
-				reopened.init();
-				LmdbTestUtil.awaitPostReadyInitialization(reopened, 20, TimeUnit.SECONDS);
-				assertTrue(reopened.awaitSketchesReady(20, TimeUnit.SECONDS));
-				try (NotifyingSailConnection connection = reopened.getConnection()) {
-					assertEquals(1L, connection.size());
-				}
-			}
+		Path leo = directory.resolve("join-estimator.rjes.leo");
+		assertTrue(Files.isRegularFile(leo));
+		byte[] original = Files.readAllBytes(leo);
+		Path foreignFilter = Files.writeString(directory.resolve("join-estimator.rjes.filters"), "foreign filter");
+
+		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = reopened::shutDown) {
+			reopened.init();
+			assertTrue(feedback(reopened).evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
+					"the independent current direct channel is still loaded");
 		}
+		assertArrayEquals(original, Files.readAllBytes(leo));
+		assertEquals("foreign filter", Files.readString(foreignFilter));
 	}
 
-	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void commitWithUnknownMarkerPreservesFilesOrReportsFenceRefusal(boolean sketches,
-			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		initializeStore(directory, true);
-		LmdbLegacyV4TestFixture.install(directory);
-		Path alternate = alternate(directory);
-		LmdbStore seed = new LmdbStore(directory.toFile(), config(true));
-		try (AutoCloseable shutdown = seed::shutDown) {
-			seed.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 20, TimeUnit.SECONDS);
-			assertTrue(seed.awaitSketchesReady(20, TimeUnit.SECONDS));
+	@Test
+	void directPersistencePreservesACompetingOccupant(@TempDir Path directory) throws Exception {
+		Path slot = directory.resolve("join-estimator.rjes.leo");
+		byte[] foreign = "competing occupant".getBytes(StandardCharsets.UTF_8);
+		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = store::shutDown) {
+			store.init();
+			LmdbOperatorFeedbackStats feedback = feedback(store);
+			Files.write(slot, foreign, StandardOpenOption.CREATE_NEW);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
+			feedback.persistIfDirty();
+			assertTrue(feedback.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent());
+			assertArrayEquals(foreign, Files.readAllBytes(slot));
 		}
-		Path snapshot = alternate.resolve("synopsis/synopsis-v8.bin");
-		assertTrue(Files.isRegularFile(snapshot, LinkOption.NOFOLLOW_LINKS), "setup: real owned snapshot");
-		Path marker = alternate.resolve("synopsis/synopsis-v8.rebuild");
-		byte[] foreign = "unrelated rebuild marker".getBytes(StandardCharsets.UTF_8);
-		Files.write(marker, foreign, StandardOpenOption.CREATE_NEW);
-		Path retainedMarker = directory.resolve("retained-unrelated-rebuild-marker");
-		AtomicReference<Path> preservedMarker = new AtomicReference<>(marker);
-		try (AutoCloseable preserve = () -> assertAll(
-				() -> LmdbLegacyV4TestFixture.assertUnchanged(directory),
-				() -> assertTrue(Files.isRegularFile(preservedMarker.get(), LinkOption.NOFOLLOW_LINKS)),
-				() -> assertArrayEquals(foreign, Files.readAllBytes(preservedMarker.get())))) {
-			RuntimeException refusal = null;
-			LmdbStore store = new LmdbStore(directory.toFile(), config(sketches));
-			try (AutoCloseable shutdown = store::shutDown) {
-				store.init();
-				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
-				try (NotifyingSailConnection connection = store.getConnection()) {
-					connection.begin(IsolationLevels.READ_COMMITTED);
-					connection.addStatement(VF.createIRI("urn:alternate-slot:second"), P, O);
-					try {
-						connection.commit();
-					} catch (RuntimeException failure) {
-						refusal = failure;
-					}
-				}
-				if (refusal != null) {
-					assertTrue(hasUnavailableCause(refusal), "a refused commit must expose the fence failure");
-				}
-				try (NotifyingSailConnection connection = store.getConnection()) {
-					assertEquals(refusal == null ? 2L : 1L, connection.size(),
-							"only a successful commit changes the statement bag");
-				}
-			}
-			if (refusal == null) {
-				Files.move(marker, retainedMarker);
-				preservedMarker.set(retainedMarker);
-				assertArrayEquals(foreign, Files.readAllBytes(retainedMarker),
-						"the test-owned marker remains available after moving it out of the slot");
-			}
-			LmdbStore reopened = new LmdbStore(directory.toFile(), config(refusal == null || sketches));
-			try (AutoCloseable shutdown = reopened::shutDown) {
-				reopened.init();
-				LmdbTestUtil.awaitPostReadyInitialization(reopened, 20, TimeUnit.SECONDS);
-				try (NotifyingSailConnection connection = reopened.getConnection()) {
-					assertEquals(refusal == null ? 2L : 1L, connection.size());
-				}
-				if (refusal == null) {
-					SketchBasedJoinEstimator estimator = reopened.getBackingStore().getSketchBasedJoinEstimator();
-					if (estimator.isReadyNonBlocking()) {
-						assertEquals(2.0d, rows(estimator), 0.0d, "a ready synopsis cannot reuse the old row count");
-					}
-					assertTrue(estimator.forceFlush(), "the current two-row synopsis can be rebuilt");
-					assertEquals(2.0d, rows(estimator), 0.0d);
-				}
-			}
-		}
-	}
-
-	private static double rows(SketchBasedJoinEstimator estimator) {
-		return estimator.synopsisService()
-				.probe(new QuadProbe(QuadProbe.PREDICATE, QuadProbe.SUBJECT, 0L,
-						QuadValueHash.hash(P), 0L, 0L, estimator.quadSnapshotIdentity()))
-				.rows()
-				.estimate();
-	}
-
-	private static boolean hasUnavailableCause(Throwable failure) {
-		for (Throwable current = failure; current != null; current = current.getCause()) {
-			if (current instanceof org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation.UnavailableException) {
-				return true;
-			}
-		}
-		return false;
+		assertArrayEquals(foreign, Files.readAllBytes(slot));
 	}
 
 	@ParameterizedTest
@@ -181,7 +92,8 @@ class LmdbAlternateSlotSafetyTest {
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		initializeStore(directory, false);
 		LmdbLegacyV4TestFixture.install(directory);
-		LmdbStore seed = new LmdbStore(directory.toFile(), config(false));
+		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
+		LmdbStore seed = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = seed::shutDown) {
 			seed.init();
 			LmdbTestUtil.awaitPostReadyInitialization(seed, 20, TimeUnit.SECONDS);
@@ -209,7 +121,7 @@ class LmdbAlternateSlotSafetyTest {
 					if (timing.equals("symlink"))
 						assertTrue(Files.isSymbolicLink(slot));
 				})) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(false));
+			LmdbStore store = new LmdbStore(directory.toFile(), config());
 			try (AutoCloseable shutdown = store::shutDown) {
 				store.init();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
@@ -229,7 +141,7 @@ class LmdbAlternateSlotSafetyTest {
 	}
 
 	private static void initializeStore(Path directory, boolean addStatement) throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config(false));
+		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = store::shutDown) {
 			store.init();
 			if (addStatement) {
@@ -242,6 +154,15 @@ class LmdbAlternateSlotSafetyTest {
 		}
 	}
 
+	private static LmdbOperatorFeedbackStats feedback(LmdbStore store) throws Exception {
+		LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
+				.getEvaluationStatistics();
+		LmdbOperatorFeedbackStats feedback = statistics.estimatorRuntime().feedback();
+		assertNotNull(feedback);
+		return feedback;
+	}
+
 	private static Path alternate(Path directory) throws IOException {
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertTrue(properties.load());
@@ -249,10 +170,9 @@ class LmdbAlternateSlotSafetyTest {
 		return directory.resolve(".rdf4j-estimator-" + storeId);
 	}
 
-	private static LmdbStoreConfig config(boolean sketches) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(sketches)
-				.setBackgroundRawSamplingEnabled(false)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L);
+	private static LmdbStoreConfig config() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc")
+				.setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}

@@ -15,8 +15,6 @@ import static org.eclipse.rdf4j.sail.base.LmdbDatasetCompositionTestSupport.unio
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,6 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -45,7 +44,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -69,7 +68,7 @@ class LmdbGraphDistinctAccessTest {
 				physical.setStringMetricPlanned(LmdbValueIdFilter.PLANNED_ID_FILTER, "object:IRI");
 				var selected = fixture.pipeline(dataset)
 						.selectGraphDistinctAccess(physical, null, null, null,
-								LmdbGraphDistinctAccess.NamedDomain.selected(Set.of(G2)))
+								LmdbGraphDistinctAccess.NamedDomain.allNamed())
 						.orElseThrow();
 				StatementPattern carrier = selected.bindTo(physical);
 				StatementPattern copied = (StatementPattern) LmdbValueIdFilter.semanticClone(carrier);
@@ -95,7 +94,7 @@ class LmdbGraphDistinctAccessTest {
 
 	@Test
 	void mixedKnownAndMissingSelectedContextsPreserveTheKnownDomain(@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc", false)) {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
 			fixture.seed(false);
 			try (SailDataset dataset = fixture.dataset()) {
 				IRI missing = VF.createIRI("urn:access:missing");
@@ -119,7 +118,7 @@ class LmdbGraphDistinctAccessTest {
 
 	@Test
 	void selectedEmptyInferredRouteUsesTheExistingNoCursorShortcut(@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc", false)) {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
 			fixture.seed(false);
 			try (var admission = fixture.store.getBackingStore()
 					.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null);
@@ -151,47 +150,31 @@ class LmdbGraphDistinctAccessTest {
 	}
 
 	@Test
-	void enabledPublishedFixtureExposesItsActualPointAvailability(@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
+	void currentNamedFrontierEvidencePricesOnlyItsQualifiedPlaneAndPopulation(@TempDir File directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc", FrontierEstimatorMode.AUTHORITATIVE)) {
 			fixture.seed(false);
-			var synopsis = fixture.store.getBackingStore().getSketchBasedJoinEstimator().synopsisService();
-			var point = synopsis.probePublishedCurrent(new QuadProbe(0, QuadProbe.PREDICATE, 0, 0, 0, 0,
-					synopsis.snapshotIdentity()));
 			try (SailDataset dataset = fixture.dataset()) {
-				var owner = SailDatasetReadComposition.resolve(
-						new SailDatasetTripleTermSource(fixture.store.getValueFactory(), dataset),
-						LmdbPhysicalReadComposition.class, LmdbPhysicalReadComposition::union)
-						.orElseThrow()
-						.planeOccurrences()
-						.getFirst()
-						.owner();
-				System.out.println("GRAPH_POINT_AVAILABILITY current=" + owner.isCurrentForPhysicalCost()
-						+ " ready=" + synopsis.isReadyNonBlocking() + " point=" + point);
-				assertTrue(point.isPresent());
-				assertTrue(point.orElseThrow().distribution().isPresent());
-			}
-		}
-	}
-
-	@Test
-	void enabledSynopsisWithoutColdWitnessesRetainsPhysicalBoundsAndOrdinarySingleGraphAccess(
-			@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc", true, 0)) {
-			fixture.seed(false);
-			var synopsis = fixture.store.getBackingStore().getSketchBasedJoinEstimator().synopsisService();
-			var point = synopsis.probePublishedCurrent(new QuadProbe(0, QuadProbe.PREDICATE, 0, 0, 0, 0,
-					synopsis.snapshotIdentity()));
-			assertTrue(point.isPresent());
-			assertTrue(point.orElseThrow().distribution().isEmpty());
-			try (SailDataset dataset = fixture.dataset()) {
+				StatementPattern pattern = physicalPattern();
 				var pipeline = fixture.pipeline(dataset);
-				var broad = pipeline.selectGraphDistinctAccess(physicalPattern(), null, null, null,
-						LmdbGraphDistinctAccess.NamedDomain.allNamed());
-				assertTrue(broad.isPresent());
+				var access = pipeline.selectGraphDistinctAccess(pattern, null, null, null,
+						LmdbGraphDistinctAccess.NamedDomain.allNamed()).orElseThrow();
+				var plane = access.costs().planes().getFirst();
+				assertTrue(plane.explicit());
+				assertEquals(LmdbGraphDistinctAccess.RepresentativeSource.FRONTIER_POINT,
+						plane.representativeSource());
+				assertEquals(4L, Math.round(plane.distinctPoint()));
+				assertEquals(plane.distinctPoint(), plane.representativeWorkBudget());
+				var selected = pipeline.selectGraphDistinctAccess(pattern, null, null, null,
+						LmdbGraphDistinctAccess.NamedDomain.selected(Set.of(G1, G2))).orElseThrow();
 				assertEquals(LmdbGraphDistinctAccess.RepresentativeSource.PHYSICAL_UPPER,
-						broad.orElseThrow().costs().planes().getFirst().representativeSource());
-				assertTrue(pipeline.selectGraphDistinctAccess(physicalPattern(), null, null, null,
-						LmdbGraphDistinctAccess.NamedDomain.selected(Set.of(G2))).isEmpty());
+						selected.costs().planes().getFirst().representativeSource());
+			}
+			try (var connection = fixture.repository.getConnection();
+					var result = connection.prepareTupleQuery("SELECT DISTINCT ?p WHERE { GRAPH ?g { ?s ?p ?o } }")
+							.evaluate()) {
+				assertEquals(List.of("urn:access:p:0", "urn:access:p:1", "urn:access:p:2", "urn:access:p:3"),
+						result.stream().map(row -> row.getValue("p").stringValue()).sorted().toList());
 			}
 		}
 	}
@@ -215,7 +198,6 @@ class LmdbGraphDistinctAccessTest {
 				}
 				connection.commit();
 			}
-			fixture.store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
 			try (SailDataset dataset = fixture.dataset()) {
 				var source = new SailDatasetTripleTermSource(fixture.store.getValueFactory(), dataset);
 				var owner = SailDatasetReadComposition.resolve(source, LmdbPhysicalReadComposition.class,
@@ -267,7 +249,7 @@ class LmdbGraphDistinctAccessTest {
 	@ValueSource(booleans = { false, true })
 	void expectedPhysicalWorkChoosesOneCursorForAnAuthenticatedSelectedDomain(boolean restricted,
 			@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc", FrontierEstimatorMode.AUTHORITATIVE)) {
 			fixture.seed(false);
 			try (SailDataset dataset = fixture.dataset()) {
 				StatementPattern pattern = physicalPattern();
@@ -308,7 +290,7 @@ class LmdbGraphDistinctAccessTest {
 	}
 
 	@Test
-	void unpublishedDeltaCannotSupplyPointEvidenceAndMissingDistinctProofDeclines(@TempDir File directory)
+	void missingDistinctProofDeclinesEvenWhenPhysicalBoundsAreAvailable(@TempDir File directory)
 			throws Exception {
 		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
 			fixture.seed(false);
@@ -318,10 +300,6 @@ class LmdbGraphDistinctAccessTest {
 				noProof.removeStringMetricsPlannedIf(name -> name.startsWith("plannedDistinct"));
 				assertTrue(pipeline.selectGraphDistinctAccess(noProof, null, null, null,
 						LmdbGraphDistinctAccess.NamedDomain.allNamed()).isEmpty());
-				fixture.store.getBackingStore()
-						.getSketchBasedJoinEstimator()
-						.synopsisService()
-						.addStatement(VF.createStatement(G1, G2, G3, G1));
 				var bounded = pipeline.selectGraphDistinctAccess(physicalPattern(), null, null, null,
 						LmdbGraphDistinctAccess.NamedDomain.allNamed());
 				assertTrue(bounded.isPresent(), "qualified physical bounds remain usable without published D");
@@ -357,7 +335,7 @@ class LmdbGraphDistinctAccessTest {
 				}
 				var selected = fixture.pipeline(dataset)
 						.selectGraphDistinctAccess(physical, null, null, null,
-								LmdbGraphDistinctAccess.NamedDomain.selected(Set.of(G2)));
+								LmdbGraphDistinctAccess.NamedDomain.allNamed());
 				assertTrue(selected.isPresent());
 				StatementPattern carrier = selected.orElseThrow().bindTo(physical);
 				assertNotEquals(StatementPattern.class, carrier.getClass());
@@ -514,25 +492,9 @@ class LmdbGraphDistinctAccessTest {
 	}
 
 	@Test
-	void historicalDefaultConfigurationActuallyHasNoQuadSynopsisProducer(@TempDir File directory) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc");
-		assertFalse(Boolean.TRUE.equals(config.getSketchEstimatorEnabled()));
-		LmdbStore store = new LmdbStore(directory, config);
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		try {
-			assertNull(store.getBackingStore().getSketchBasedJoinEstimator(),
-					"historical default-mode Graph tests cannot obtain projected D from a disabled synopsis");
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
-	void disabledSynopsisUsesTheExistingFinitePhysicalBudgetConvention(@TempDir File directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc", false)) {
+	void disabledFrontierUsesTheExistingFinitePhysicalBudgetConvention(@TempDir File directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
 			fixture.seed(false);
-			assertNull(fixture.store.getBackingStore().getSketchBasedJoinEstimator());
 			try (SailDataset dataset = fixture.dataset()) {
 				var selected = fixture.pipeline(dataset)
 						.selectGraphDistinctAccess(physicalPattern(), null, null, null,
@@ -548,9 +510,9 @@ class LmdbGraphDistinctAccessTest {
 	}
 
 	@Test
-	void oldRetainedPairUsesItsOwnPhysicalBoundsWithoutCurrentSynopsisAuthority(@TempDir File directory)
+	void oldRetainedPairUsesItsOwnPhysicalBoundsWithoutCurrentFrontierAuthority(@TempDir File directory)
 			throws Exception {
-		try (Fixture fixture = new Fixture(directory, "spoc,posc")) {
+		try (Fixture fixture = new Fixture(directory, "spoc,posc", FrontierEstimatorMode.AUTHORITATIVE)) {
 			fixture.seed(false);
 			try (SailDataset old = fixture.dataset()) {
 				var source = new SailDatasetTripleTermSource(fixture.store.getValueFactory(), old);
@@ -586,23 +548,15 @@ class LmdbGraphDistinctAccessTest {
 	private static final class Fixture implements AutoCloseable {
 		private final LmdbStore store;
 		private final SailRepository repository;
+		private final FrontierEstimatorMode mode;
 
 		Fixture(File directory, String indexes) throws Exception {
-			this(directory, indexes, true);
+			this(directory, indexes, FrontierEstimatorMode.OFF);
 		}
 
-		Fixture(File directory, String indexes, boolean sketches) throws Exception {
-			this(directory, indexes, sketches, sketches ? 256 : 0);
-		}
-
-		Fixture(File directory, String indexes, boolean sketches, int coldWitnesses) throws Exception {
-			store = new LmdbStore(directory, new LmdbStoreConfig(indexes)
-					.setSketchEstimatorEnabled(sketches)
-					.setSketchEstimatorColdSynopsisCapacity(coldWitnesses)
-					.setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
-			if (sketches) {
-				store.setExperimentalQueryOptimizations(true);
-			}
+		Fixture(File directory, String indexes, FrontierEstimatorMode mode) throws Exception {
+			this.mode = mode;
+			store = new LmdbStore(directory, new LmdbStoreConfig(indexes).setFrontierEstimatorMode(mode));
 			repository = new SailRepository(store);
 			repository.init();
 			try {
@@ -616,10 +570,6 @@ class LmdbGraphDistinctAccessTest {
 					}
 				}
 				throw failure;
-			}
-			if (sketches) {
-				assertSketchFixtureProfile(store);
-				store.getBackingStore().getSketchBasedJoinEstimator().stop();
 			}
 		}
 
@@ -644,10 +594,8 @@ class LmdbGraphDistinctAccessTest {
 				}
 				connection.commit();
 			}
-			if (store.getBackingStore().getSketchBasedJoinEstimator() != null) {
-				store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
-				assertTrue(store.getBackingStore().getSketchBasedJoinEstimator().isReadyNonBlocking(),
-						"the explicitly rebuilt synopsis must be ready before selecting access");
+			if (mode == FrontierEstimatorMode.AUTHORITATIVE) {
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			}
 		}
 
@@ -685,17 +633,4 @@ class LmdbGraphDistinctAccessTest {
 		}
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

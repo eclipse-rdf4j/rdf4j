@@ -76,9 +76,6 @@ public class TransactionsPerSecondSyntheticBenchmark {
 
 	protected boolean forceSync = false;
 
-	@Param({ "true" })
-	public boolean sketchEstimatorEnabled;
-
 	@Param({ "-1" })
 	public int bulkOperationSize;
 
@@ -97,8 +94,7 @@ public class TransactionsPerSecondSyntheticBenchmark {
 			i = 0;
 			file = Files.newTemporaryFolder();
 			LmdbStoreConfig config = ConfigUtil.createConfig()
-					.setForceSync(forceSync)
-					.setSketchEstimatorEnabled(sketchEstimatorEnabled);
+					.setForceSync(forceSync);
 			if (bulkOperationSize >= 0) {
 				config.setBulkOperationSize(bulkOperationSize);
 			}
@@ -225,7 +221,7 @@ public class TransactionsPerSecondSyntheticBenchmark {
 
 		private static LmdbStoreConfig createConfig(String tripleIndexes) {
 			LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes);
-			config.setSketchEstimatorEnabled(false);
+
 			config.setForceSync(false);
 			// 1 GiB
 			config.setTripleDBSize(1_073_741_824L);

@@ -655,7 +655,7 @@ class LmdbGenericActualSourceFilterAdmissionTest {
 				.getExplicitSailSource()
 				.dataset(IsolationLevels.SNAPSHOT_READ)) {
 			LmdbEvaluationStatistics authoritative = new LmdbEvaluationStatistics(
-					store.getBackingStore().valueStore(), store.getBackingStore().getTripleStore(), null, null,
+					store.getBackingStore().valueStore(), store.getBackingStore().getTripleStore(), null,
 					statistics().estimatorRuntime().feedback(), null, null,
 					LmdbFrontierPlannerSettings
 							.from(new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)),

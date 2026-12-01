@@ -24,6 +24,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.OptionalLong;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
@@ -243,7 +244,7 @@ class LmdbFrontierStoreLifecycleTest {
 		try {
 			store.init();
 			LmdbSailStore backingStore = store.getBackingStore();
-			assertEquals(null, field(backingStore, "sketchBasedJoinEstimator"));
+			LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
 			assertNotNull(field(backingStore, "filterSelectivityStats"),
 					"Frontier filters must learn even when the legacy sketch is disabled");
 			assertNotNull(field(backingStore, "operatorFeedbackStats"),

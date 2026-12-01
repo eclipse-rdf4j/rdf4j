@@ -24,10 +24,10 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.Component;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 
 /**
- * Join optimizer for LMDB stores that do not (yet) have sketch-based statistics.
+ * Join optimizer for LMDB stores that lack storage-backed join estimates.
  * <p>
  * It is {@link QueryJoinOptimizer} with one addition: the cost of a statement pattern is corrected for bound variables
  * outside the selected LMDB index prefix. Connectedness, bound-variable detection and everything else come from the
@@ -89,10 +89,10 @@ class LmdbIndexAwareJoinOptimizer extends QueryJoinOptimizer {
 			}
 
 			int prefixMask = statistics.fallbackAccessPrefixMask(pattern, boundNames);
-			removePrefixBinding(boundNames, prefixMask, Component.S, pattern.getSubjectVar());
-			removePrefixBinding(boundNames, prefixMask, Component.P, pattern.getPredicateVar());
-			removePrefixBinding(boundNames, prefixMask, Component.O, pattern.getObjectVar());
-			removePrefixBinding(boundNames, prefixMask, Component.C, pattern.getContextVar());
+			removePrefixBinding(boundNames, prefixMask, FrontierLeafProbe.SUBJECT, pattern.getSubjectVar());
+			removePrefixBinding(boundNames, prefixMask, FrontierLeafProbe.PREDICATE, pattern.getPredicateVar());
+			removePrefixBinding(boundNames, prefixMask, FrontierLeafProbe.OBJECT, pattern.getObjectVar());
+			removePrefixBinding(boundNames, prefixMask, FrontierLeafProbe.CONTEXT, pattern.getContextVar());
 			int residualBoundVarCount = boundNames.size();
 			if (residualBoundVarCount == 0) {
 				return cost;
@@ -103,8 +103,8 @@ class LmdbIndexAwareJoinOptimizer extends QueryJoinOptimizer {
 			return cost * Math.pow(cardinality + 5, (double) residualBoundVarCount / nonConstantVarCount);
 		}
 
-		private static void removePrefixBinding(Set<String> boundNames, int prefixMask, Component component, Var var) {
-			if ((prefixMask & (1 << component.ordinal())) != 0 && !var.hasValue()) {
+		private static void removePrefixBinding(Set<String> boundNames, int prefixMask, int componentMask, Var var) {
+			if ((prefixMask & componentMask) != 0 && !var.hasValue()) {
 				boundNames.remove(var.getName());
 			}
 		}

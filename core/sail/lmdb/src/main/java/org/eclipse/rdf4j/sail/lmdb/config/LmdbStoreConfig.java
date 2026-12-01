@@ -160,38 +160,6 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
 @ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled", description = "Enable sketch-based cardinality estimation.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
-				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorSubjectBucketCount", description = "Number of subject buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorPredicateBucketCount", description = "Number of predicate buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorObjectBucketCount", description = "Number of object buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorContextBucketCount", description = "Number of context buckets in the sketch estimator; values are clamped to at least four.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-				"\"64\"^^<http://www.w3.org/2001/XMLSchema#int>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorContextPairSketchesEnabled", description = "Include context-pair sketches in cardinality estimates.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
-				"\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorThrottleEveryN", description = "Throttle sketch sampling after this many statements; zero disables this count-based throttle.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
-				"\"1048576\"^^<http://www.w3.org/2001/XMLSchema#long>" }
-)
-@ConfigProperty(
-		predicate = "http://rdf4j.org/config/sail/lmdb#sketchEstimatorThrottleMillis", description = "Minimum delay between sketch sampling passes, in milliseconds; zero disables this time throttle.", datatype = "http://www.w3.org/2001/XMLSchema#long", examples = {
-				"\"2\"^^<http://www.w3.org/2001/XMLSchema#long>" }
-)
-@ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#optimizerSamplingEnabled", description = "Enable runtime sampling for query optimizer estimates.", datatype = "http://www.w3.org/2001/XMLSchema#boolean", examples = {
 				"\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>" }
 )
@@ -318,13 +286,7 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	public static final int OPTIMIZER_SAMPLING_MAX_ROWS = 4096;
 
-	public static final int SKETCH_ESTIMATOR_COLD_SYNOPSIS_MAX_CAPACITY = 6_144;
-
 	public static final boolean SKETCH_ESTIMATOR_ENABLED = false;
-
-	public static final long SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES = 256L * 1024L * 1024L;
-
-	private static final long SKETCH_ESTIMATOR_MIN_MEMORY_BUDGET_BYTES = 1024L * 1024L;
 
 	public static final FrontierEstimatorMode FRONTIER_ESTIMATOR_MODE = FrontierEstimatorMode.AUTHORITATIVE;
 
@@ -461,17 +423,7 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	private boolean orderedNumericIds = true;
 
-	private Boolean sketchEstimatorEnabled = SKETCH_ESTIMATOR_ENABLED;
-
-	private long sketchEstimatorThrottleEveryN = SKETCH_ESTIMATOR_THROTTLE_EVERY_N;
-
-	private long sketchEstimatorThrottleMillis = SKETCH_ESTIMATOR_THROTTLE_MILLIS;
-
 	private String sketchEstimatorEvidenceMode = "adaptive";
-
-	private int sketchEstimatorColdSynopsisCapacity;
-
-	private long sketchEstimatorMemoryBudgetBytes = SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES;
 
 	private FrontierEstimatorMode frontierEstimatorMode = FRONTIER_ESTIMATOR_MODE;
 
@@ -956,26 +908,20 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Always returns {@code false}. */
+	@Deprecated(since = "6.2.0")
 	public Boolean getSketchEstimatorEnabled() {
-		return sketchEstimatorEnabled;
+		return Boolean.FALSE;
 	}
 
-	/**
-	 * Setting this to false also disables the lmdb optimizer pipeline. This is done on purpose and is not meant to just
-	 * be a side effect.
-	 *
-	 * @param sketchEstimatorEnabled
-	 * @return
-	 */
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
 	public LmdbStoreConfig setSketchEstimatorEnabled(Boolean sketchEstimatorEnabled) {
-		this.sketchEstimatorEnabled = Boolean.TRUE.equals(sketchEstimatorEnabled);
 		return this;
 	}
 
 	/**
-	 * @deprecated Per-column sketch bucket counts are no longer configurable; the Frontier synopsis sizes itself from
-	 *             {@link #getSketchEstimatorMemoryBudgetBytes()}. Kept for binary compatibility, always returns
-	 *             {@code -1} (unset).
+	 * @deprecated Retained for binary compatibility. Always returns {@code -1} (unset).
 	 */
 	@Deprecated(since = "6.1.0", forRemoval = true)
 	public int getSketchEstimatorSubjectBucketCount() {
@@ -1056,52 +1002,37 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Returns the historical default. */
+	@Deprecated(since = "6.2.0")
 	public long getSketchEstimatorThrottleEveryN() {
-		return sketchEstimatorThrottleEveryN;
+		return SKETCH_ESTIMATOR_THROTTLE_EVERY_N;
 	}
 
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
 	public LmdbStoreConfig setSketchEstimatorThrottleEveryN(long sketchEstimatorThrottleEveryN) {
-		this.sketchEstimatorThrottleEveryN = Math.max(0L, sketchEstimatorThrottleEveryN);
 		return this;
 	}
 
+	/** @deprecated The sketch estimator has been retired. Returns the historical default. */
+	@Deprecated(since = "6.2.0")
 	public long getSketchEstimatorThrottleMillis() {
-		return sketchEstimatorThrottleMillis;
+		return SKETCH_ESTIMATOR_THROTTLE_MILLIS;
 	}
 
+	/** @deprecated Retained for binary compatibility. The setting is ignored. */
+	@Deprecated(since = "6.2.0")
 	public LmdbStoreConfig setSketchEstimatorThrottleMillis(long sketchEstimatorThrottleMillis) {
-		this.sketchEstimatorThrottleMillis = Math.max(0L, sketchEstimatorThrottleMillis);
 		return this;
 	}
 
+	/** Returns the evidence policy used by Frontier planning and runtime learning. */
 	public String getSketchEstimatorEvidenceMode() {
 		return sketchEstimatorEvidenceMode;
 	}
 
 	public LmdbStoreConfig setSketchEstimatorEvidenceMode(String sketchEstimatorEvidenceMode) {
 		this.sketchEstimatorEvidenceMode = normalizeSketchEstimatorEvidenceMode(sketchEstimatorEvidenceMode);
-		return this;
-	}
-
-	public int getSketchEstimatorColdSynopsisCapacity() {
-		return sketchEstimatorColdSynopsisCapacity;
-	}
-
-	public LmdbStoreConfig setSketchEstimatorColdSynopsisCapacity(int capacity) {
-		this.sketchEstimatorColdSynopsisCapacity = Math.clamp(capacity, 0,
-				SKETCH_ESTIMATOR_COLD_SYNOPSIS_MAX_CAPACITY);
-		return this;
-	}
-
-	public long getSketchEstimatorMemoryBudgetBytes() {
-		return sketchEstimatorMemoryBudgetBytes;
-	}
-
-	public LmdbStoreConfig setSketchEstimatorMemoryBudgetBytes(long memoryBudgetBytes) {
-		if (memoryBudgetBytes < SKETCH_ESTIMATOR_MIN_MEMORY_BUDGET_BYTES) {
-			throw new IllegalArgumentException("Sketch estimator memory budget must be at least one MiB");
-		}
-		this.sketchEstimatorMemoryBudgetBytes = memoryBudgetBytes;
 		return this;
 	}
 
@@ -1605,28 +1536,9 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		if (!orderedNumericIds) {
 			m.add(implNode, LmdbStoreSchema.ORDERED_NUMERIC_IDS, vf.createLiteral(false));
 		}
-		if (Boolean.TRUE.equals(sketchEstimatorEnabled)) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED, vf.createLiteral(true));
-		}
-		if (sketchEstimatorThrottleEveryN != SKETCH_ESTIMATOR_THROTTLE_EVERY_N) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N,
-					vf.createLiteral(sketchEstimatorThrottleEveryN));
-		}
-		if (sketchEstimatorThrottleMillis != SKETCH_ESTIMATOR_THROTTLE_MILLIS) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS,
-					vf.createLiteral(sketchEstimatorThrottleMillis));
-		}
 		if (!"adaptive".equals(sketchEstimatorEvidenceMode)) {
 			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_EVIDENCE_MODE,
 					vf.createLiteral(sketchEstimatorEvidenceMode));
-		}
-		if (sketchEstimatorColdSynopsisCapacity > 0) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_COLD_SYNOPSIS_CAPACITY,
-					vf.createLiteral(sketchEstimatorColdSynopsisCapacity));
-		}
-		if (sketchEstimatorMemoryBudgetBytes != SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES) {
-			m.add(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES,
-					vf.createLiteral(sketchEstimatorMemoryBudgetBytes));
 		}
 		if (frontierEstimatorMode != FRONTIER_ESTIMATOR_MODE) {
 			m.add(implNode, LmdbStoreSchema.FRONTIER_ESTIMATOR_MODE,
@@ -1973,37 +1885,8 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 						}
 					});
 
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED, null))
-					.ifPresent(lit -> {
-						try {
-							setSketchEstimatorEnabled(lit.booleanValue());
-						} catch (IllegalArgumentException e) {
-							throw new SailConfigException(
-									"Boolean value required for " + LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED
-											+ " property, found " + lit);
-						}
-					});
-
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N, null))
-					.ifPresent(lit -> setSketchEstimatorThrottleEveryN(parseLong(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N)));
-
-			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS, null))
-					.ifPresent(lit -> setSketchEstimatorThrottleMillis(parseLong(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS)));
-
 			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_EVIDENCE_MODE, null))
 					.ifPresent(lit -> setSketchEstimatorEvidenceMode(lit.getLabel()));
-
-			Models.objectLiteral(
-					m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_COLD_SYNOPSIS_CAPACITY, null))
-					.ifPresent(lit -> setSketchEstimatorColdSynopsisCapacity(parseInt(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_COLD_SYNOPSIS_CAPACITY)));
-
-			Models.objectLiteral(
-					m.getStatements(implNode, LmdbStoreSchema.SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES, null))
-					.ifPresent(lit -> setSketchEstimatorMemoryBudgetBytes(parseLong(lit,
-							LmdbStoreSchema.SKETCH_ESTIMATOR_MEMORY_BUDGET_BYTES)));
 
 			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.FRONTIER_ESTIMATOR_MODE, null))
 					.ifPresent(lit -> {

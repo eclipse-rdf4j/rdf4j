@@ -153,8 +153,8 @@ class LmdbPropertyPathRowScopeTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 			if (mapped) {
 				store.rebuildFrontierStatistics();
 				assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L));

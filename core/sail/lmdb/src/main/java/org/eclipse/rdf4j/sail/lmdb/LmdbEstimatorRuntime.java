@@ -48,7 +48,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
@@ -59,7 +58,6 @@ final class LmdbEstimatorRuntime {
 	private static final int MAX_EXACT_FILTER_DISTINCT_TERMS = 4_096;
 	private final LmdbLearnedFilterSelectivity learned;
 	private final LmdbEstimatorStorageAccess storageAccess;
-	private final LmdbQuadSynopsisService synopsis;
 	private final LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator;
 	private final PackedPlanCache cascadesPlanCache;
 	private final LmdbFrontierPlannerSettings frontierSettings;
@@ -181,55 +179,55 @@ final class LmdbEstimatorRuntime {
 		}
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache) {
-		this(valueStore, tripleStore, synopsis, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				LmdbFrontierPlannerSettings.from(new LmdbStoreConfig()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)),
 				() -> false);
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings,
 			BooleanSupplier mayHaveInferred) {
-		this(valueStore, tripleStore, synopsis, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, () -> true);
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings,
 			BooleanSupplier mayHaveInferred, BooleanSupplier adaptiveEvidenceAllowedSupplier) {
-		this(valueStore, tripleStore, synopsis, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, null);
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings,
 			BooleanSupplier mayHaveInferred, BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LmdbStatisticsService statistics) {
-		this(valueStore, tripleStore, synopsis, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
 				mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics, null);
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings,
 			BooleanSupplier mayHaveInferred, BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LmdbStatisticsService statistics, LmdbLearnedFilterSelectivity learned) {
-		this(valueStore, tripleStore, synopsis, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
 				mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics, learned, null);
 	}
 
-	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbQuadSynopsisService synopsis,
-			LmdbFilterSelectivityStats filters, LmdbOperatorFeedbackStats feedback,
+	LmdbEstimatorRuntime(ValueStore valueStore, TripleStore tripleStore, LmdbFilterSelectivityStats filters,
+			LmdbOperatorFeedbackStats feedback,
 			LmdbStatementPatternCardinalitySource cardinalities, PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LmdbStatisticsService statistics,
@@ -237,7 +235,6 @@ final class LmdbEstimatorRuntime {
 		this.learned = learned;
 		this.storageAccess = new LmdbEstimatorStorageAccess(valueStore, tripleStore, cardinalities, mayHaveInferred,
 				statistics, frontierSettings.mode());
-		this.synopsis = synopsis;
 		this.cardinalities = cardinalities;
 		this.mayHaveInferred = mayHaveInferred;
 		this.cascadesPlanCache = cascadesPlanCache;
@@ -256,7 +253,7 @@ final class LmdbEstimatorRuntime {
 				storageAccess.physicalTripleStore(), cardinalities, mayHaveInferred, providers.statistics(),
 				frontierSettings.mode());
 		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(storageAccess.valueStore(),
-				cardinalities, synopsis, providers.filters(), providers.feedback(), finiteJoinSurfaceEstimator,
+				cardinalities, providers.filters(), providers.feedback(), finiteJoinSurfaceEstimator,
 				this::exactCorrelatedSurface, providers.statistics(), frontierSettings.mode(), learned,
 				this::currentFrontierReadSelection);
 		LmdbEstimationEngine engine = new LmdbEstimationEngine(evidence, new EstimateEvidenceResolver());
@@ -312,10 +309,6 @@ final class LmdbEstimatorRuntime {
 
 	TripleStore physicalTripleStore() {
 		return storageAccess.physicalTripleStore();
-	}
-
-	LmdbQuadSynopsisService publishedSynopsisForPhysicalCost() {
-		return synopsis;
 	}
 
 	boolean physicalInferredCursorIsShortCircuited() {
@@ -661,18 +654,14 @@ final class LmdbEstimatorRuntime {
 	}
 
 	/**
-	 * Revision of the planning evidence: Frontier and synopsis versions plus the authenticated query-owned adjacency
-	 * statistics generation. A rebuilt or newly available provider can refresh a plan without a data revision change.
+	 * Revision of the planning evidence: the Frontier version plus the authenticated query-owned adjacency statistics
+	 * generation. A rebuilt or newly available provider can refresh a plan without a data revision change.
 	 */
 	long frontierPlanningRevision() {
 		LmdbStatisticsService statistics = providerView().providers().statistics();
 		long revision = statistics == null
 				? 0L
 				: LmdbEstimatorRevisionSupport.frontierPlanningRevision(statistics.status());
-		long synopsisRevision = Math.max(0L, synopsis == null ? 0L : synopsis.snapshotVersion());
-		if (synopsisRevision != 0L) {
-			revision = LmdbEstimatorRevisionSupport.mixRevision(revision, synopsisRevision);
-		}
 		OptionalLong adjacencyGeneration = currentFrontierReadSelection().adjacencyStatisticsGeneration();
 		if (adjacencyGeneration.isPresent()) {
 			revision = LmdbEstimatorRevisionSupport.mixRevision(revision, 0x41444a4143454e43L);
@@ -779,8 +768,7 @@ final class LmdbEstimatorRuntime {
 
 	/**
 	 * Identity of the committed data every plan and probe cache keys on: the store's durable data revision alone. The
-	 * synopsis version is evidence, not data, and lives in {@link #frontierPlanningRevision()}; mixing it in here
-	 * masked the first commits after a restart behind the persisted synopsis version.
+	 * Frontier generation version is evidence and is tracked by {@link #frontierPlanningRevision()}.
 	 */
 	long snapshotVersion() {
 		return storageAccess.dataRevision();
@@ -1036,7 +1024,7 @@ final class LmdbEstimatorRuntime {
 
 	private EstimateContext rootContext(TupleExpr expression, LmdbFilterReadContext readContext) {
 		LmdbEstimatorOptimizationScope scope = optimizationScope.get();
-		return LmdbEstimateContextBuilder.root(expression, synopsis, storageAccess.dataRevision(), snapshotVersion(),
+		return LmdbEstimateContextBuilder.root(expression, snapshotVersion(),
 				leoRevision(), scope, adaptiveEvidenceAllowed())
 				.withFilterReadContext(readContext == null ? null : readContext.forExpression(expression))
 				.withReadPopulation(frontierReadPopulation(), frontierReadPlaneMask(), frontierReadSnapshotEpoch());

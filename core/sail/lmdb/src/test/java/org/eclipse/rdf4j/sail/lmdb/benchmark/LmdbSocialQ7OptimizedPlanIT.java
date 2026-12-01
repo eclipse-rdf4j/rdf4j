@@ -65,7 +65,7 @@ class LmdbSocialQ7OptimizedPlanIT {
 		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark();
 		benchmark.themeName = Theme.SOCIAL_MEDIA.name();
 		benchmark.z_queryIndex = 7;
-		benchmark.sketchEstimatorEnabled = true;
+
 		benchmark.queryExplanationLevel = "Optimized";
 		benchmark.loadOnlySelectedTheme = true;
 

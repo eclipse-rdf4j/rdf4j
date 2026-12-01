@@ -124,7 +124,7 @@ public class LmdbFrontierPlanningBenchmark {
 					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 					.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L)
 					.setFrontierHeapBudgetBytes(32L * 1024L * 1024L);
-			config.setSketchEstimatorEnabled(false);
+
 			store = new LmdbStore(storeDirectory, config);
 			repository = new SailRepository(store);
 			repository.init();

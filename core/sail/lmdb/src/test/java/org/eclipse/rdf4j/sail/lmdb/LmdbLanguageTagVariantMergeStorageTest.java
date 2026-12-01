@@ -92,8 +92,7 @@ class LmdbLanguageTagVariantMergeStorageTest {
 		tripleStore.commit();
 
 		LmdbLanguageTagVariantMerge.statementBatchRowsForTesting = 2;
-		Outcome outcome = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore,
-				new File(dataDir, "join-estimator.rjes").toPath());
+		Outcome outcome = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore);
 
 		assertEquals(1, outcome.variantGroups());
 		assertEquals(1, outcome.mergedValueIds());
@@ -141,11 +140,9 @@ class LmdbLanguageTagVariantMergeStorageTest {
 		tripleStore.storeTriple(s, p, loser, 0, true);
 		tripleStore.commit();
 
-		Outcome first = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore,
-				new File(dataDir, "join-estimator.rjes").toPath());
+		Outcome first = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore);
 		assertEquals(1, first.mergedValueIds());
-		Outcome second = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore,
-				new File(dataDir, "join-estimator.rjes").toPath());
+		Outcome second = LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore);
 		assertEquals(0, second.mergedValueIds());
 		assertEquals(0L, second.rewrittenStatements());
 		assertEquals(Set.of(quad(s, p, survivor, 0)), quads(true));

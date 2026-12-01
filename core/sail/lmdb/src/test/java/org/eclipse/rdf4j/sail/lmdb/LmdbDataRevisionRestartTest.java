@@ -20,8 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.Map;
@@ -41,7 +39,6 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -200,42 +197,6 @@ class LmdbDataRevisionRestartTest {
 	}
 
 	@Test
-	void snapshotVersionIgnoresSynopsisVersion() {
-		TripleStore tripleStore = mock(TripleStore.class);
-		LmdbQuadSynopsisService synopsis = mock(LmdbQuadSynopsisService.class);
-		when(tripleStore.getDataRevision()).thenReturn(1L);
-		// No planning view is pinned here: the planning coordinate is the durable current revision.
-		when(tripleStore.planningDataRevision()).thenAnswer(invocation -> tripleStore.getDataRevision());
-		when(synopsis.snapshotVersion()).thenReturn(4L);
-		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(null, tripleStore, synopsis, null, null, null, null);
-
-		assertEquals(1L, runtime.snapshotVersion(),
-				"the data identity must follow the store's data revision, not the persisted synopsis version");
-
-		when(tripleStore.getDataRevision()).thenReturn(2L);
-		assertEquals(2L, runtime.snapshotVersion(), "a commit must move the data identity");
-	}
-
-	@Test
-	void synopsisPublishMovesFrontierRevisionNotTheDataIdentity() {
-		TripleStore tripleStore = mock(TripleStore.class);
-		LmdbQuadSynopsisService synopsis = mock(LmdbQuadSynopsisService.class);
-		when(tripleStore.getDataRevision()).thenReturn(9L);
-		// This revision-only fixture has no pinned view; synopsis publication cannot move its data coordinate.
-		when(tripleStore.planningDataRevision()).thenAnswer(invocation -> tripleStore.getDataRevision());
-		when(synopsis.snapshotVersion()).thenReturn(4L);
-		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(null, tripleStore, synopsis, null, null, null, null);
-		long dataBefore = runtime.snapshotVersion();
-		long frontierBefore = runtime.frontierPlanningRevision();
-
-		when(synopsis.snapshotVersion()).thenReturn(5L);
-
-		assertEquals(dataBefore, runtime.snapshotVersion(), "a synopsis rebuild is evidence, not data");
-		assertNotEquals(frontierBefore, runtime.frontierPlanningRevision(),
-				"a synopsis rebuild must still refresh plan evidence through the frontier revision");
-	}
-
-	@Test
 	void packedCacheAfterRestartMustNotServeRangeEmptyProofAfterCommit(@TempDir File dataDir) {
 		assertRestartedPackedCacheFresh(dataDir, true);
 	}
@@ -247,23 +208,17 @@ class LmdbDataRevisionRestartTest {
 
 	@Test
 	void pipelineAnchoredPlanReplansAfterFirstPostRestartCommit(@TempDir File dataDir) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		String query = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER(?o = 7) }";
 		SailRepository repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.add(A, P, VF.createLiteral("5", XSD.INTEGER));
 			connection.add(B, P, VF.createLiteral("6", XSD.INTEGER));
-			var estimator = ((LmdbStore) repository.getSail()).getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			for (int i = 0; i < 4; i++) {
-				estimator.rebuild();
-			}
 		}
 		repository.shutDown();
 		repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
-			((LmdbStore) repository.getSail()).getBackingStore().getSketchBasedJoinEstimator().stop();
 			assertEquals(Set.of(), rows(connection, query, "s"));
 			assertEquals(Set.of(), rows(connection, query, "s"));
 
@@ -293,25 +248,19 @@ class LmdbDataRevisionRestartTest {
 	}
 
 	private static void assertRestartedPackedCacheFresh(File dataDir, boolean restart) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		String query = "SELECT ?s WHERE { ?s <urn:p> 7 }";
 		SailRepository repository = repository(dataDir, config);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.add(A, P, VF.createLiteral("5", XSD.INTEGER));
 			connection.add(B, P, VF.createLiteral("6", XSD.INTEGER));
-			var estimator = ((LmdbStore) repository.getSail()).getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			for (int i = 0; i < 4; i++) {
-				estimator.rebuild();
-			}
 		}
 		if (restart) {
 			repository.shutDown();
 			repository = repository(dataDir, config);
 		}
 		try (RepositoryConnection connection = repository.getConnection()) {
-			((LmdbStore) repository.getSail()).getBackingStore().getSketchBasedJoinEstimator().stop();
 			assertEquals(Set.of(), rows(connection, query, "s"));
 
 			connection.add(C, P, VF.createLiteral("7", XSD.INTEGER));
@@ -325,14 +274,9 @@ class LmdbDataRevisionRestartTest {
 
 	private static SailRepository repository(File dataDir, LmdbStoreConfig config) {
 		LmdbStore store = new LmdbStore(dataDir, config);
-		if (Boolean.TRUE.equals(config.getSketchEstimatorEnabled())) {
-			store.setExperimentalQueryOptimizations(true);
-		}
+		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		if (Boolean.TRUE.equals(config.getSketchEstimatorEnabled())) {
-			assertSketchFixtureProfile(store);
-		}
 		return repository;
 	}
 
@@ -358,17 +302,4 @@ class LmdbDataRevisionRestartTest {
 		return (TupleExpr) connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).tupleExpr();
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

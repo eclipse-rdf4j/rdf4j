@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -50,8 +49,6 @@ class LmdbLegacyPolicyStabilityTest {
 			CanonicalIriCompatibilityProcess.verify(first, manifest);
 			if (statistics) {
 				LmdbStore store = (LmdbStore) first.getSail();
-				assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-				assertTrue(store.forceFlushSketchEstimator(), "a real persisted-statistics owner must be ready");
 				assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(20_000L));
 			}
 		} finally {

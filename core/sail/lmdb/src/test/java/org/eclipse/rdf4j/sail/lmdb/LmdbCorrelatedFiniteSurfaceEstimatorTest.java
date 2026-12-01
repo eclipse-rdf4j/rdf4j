@@ -230,7 +230,7 @@ class LmdbCorrelatedFiniteSurfaceEstimatorTest {
 				connection.add(VF.createIRI("urn:test:correlated:shared-filter-subject-2"), predicate,
 						VF.createLiteral("discarded"));
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern pattern = new StatementPattern(
 					Var.of("subject"), Var.of("predicate", predicate), Var.of("value"));

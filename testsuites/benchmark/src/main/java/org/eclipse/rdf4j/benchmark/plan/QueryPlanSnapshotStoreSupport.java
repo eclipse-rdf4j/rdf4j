@@ -31,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Stream;
 
@@ -52,6 +53,9 @@ final class QueryPlanSnapshotStoreSupport {
 
 	private static final String LMDB_FULLY_LOADED_SIZE_FILE = ".rdf4j-query-plan-cli-fully-loaded-size-bytes";
 	private static final int LMDB_STORE_MANIFEST_SCHEMA_VERSION = 1;
+	private static final Set<String> RETIRED_LMDB_CONFIGURATION_KEYS = Set.of("sketchEstimatorColdSynopsisCapacity",
+			"sketchEstimatorEnabled", "sketchEstimatorMemoryBudgetBytes", "sketchEstimatorThrottleEveryN",
+			"sketchEstimatorThrottleMillis");
 	private static final String THEME_DATASET_ID = "rdf4j-theme-catalog-all-v1";
 	private static final Charset MANIFEST_CHARSET = StandardCharsets.UTF_8;
 	private static final ObjectMapper MANIFEST_MAPPER = new ObjectMapper()
@@ -189,13 +193,17 @@ final class QueryPlanSnapshotStoreSupport {
 			throw new IOException("LMDB store manifest dataset mismatch: expected " + THEME_DATASET_ID + " but got "
 					+ expected.datasetId() + ".");
 		}
+		TreeMap<String, String> manifestConfiguration = new TreeMap<>(expected.configuration());
+		if (!expected.configurationSha256().equals(sha256CanonicalMap(manifestConfiguration))) {
+			throw new IOException("LMDB store manifest configuration digest mismatch.");
+		}
+		manifestConfiguration.keySet().removeAll(RETIRED_LMDB_CONFIGURATION_KEYS);
 		Map<String, String> actualConfiguration = lmdbConfiguration(config);
 		String actualConfigurationSha256 = sha256CanonicalMap(actualConfiguration);
-		if (!expected.configuration().equals(actualConfiguration)
-				|| !expected.configurationSha256().equals(actualConfigurationSha256)) {
+		if (!manifestConfiguration.equals(actualConfiguration)) {
 			throw new IOException("LMDB store manifest configuration mismatch: expected SHA-256 "
 					+ expected.configurationSha256() + " but got " + actualConfigurationSha256 + "; differences: "
-					+ configurationDifferences(expected.configuration(), actualConfiguration) + ".");
+					+ configurationDifferences(manifestConfiguration, actualConfiguration) + ".");
 		}
 		return expected;
 	}
@@ -349,14 +357,7 @@ final class QueryPlanSnapshotStoreSupport {
 		values.put("predicateGuaranteeIndexAutoRebuild",
 				Boolean.toString(config.getPredicateGuaranteeIndexAutoRebuild()));
 		values.put("predicateGuaranteeIndexEnabled", Boolean.toString(config.getPredicateGuaranteeIndexEnabled()));
-		values.put("sketchEstimatorColdSynopsisCapacity",
-				Integer.toString(config.getSketchEstimatorColdSynopsisCapacity()));
-		values.put("sketchEstimatorEnabled", String.valueOf(config.getSketchEstimatorEnabled()));
 		values.put("sketchEstimatorEvidenceMode", config.getSketchEstimatorEvidenceMode());
-		values.put("sketchEstimatorMemoryBudgetBytes",
-				Long.toString(config.getSketchEstimatorMemoryBudgetBytes()));
-		values.put("sketchEstimatorThrottleEveryN", Long.toString(config.getSketchEstimatorThrottleEveryN()));
-		values.put("sketchEstimatorThrottleMillis", Long.toString(config.getSketchEstimatorThrottleMillis()));
 		values.put("tripleDbSize", Long.toString(config.getTripleDBSize()));
 		values.put("tripleIndexes", config.getTripleIndexes());
 		values.put("tripleTermIndexes", String.valueOf(config.getTripleTermIndexes()));

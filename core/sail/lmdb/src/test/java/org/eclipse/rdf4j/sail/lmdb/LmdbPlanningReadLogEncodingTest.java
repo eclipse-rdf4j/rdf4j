@@ -92,12 +92,12 @@ class LmdbPlanningReadLogEncodingTest {
 				// incomplete).
 				LmdbPlanningReadLog.cachedSample(filters, PATTERN, "s", new PatternFilterSampleEstimate(0.125d, 4096L),
 						false);
-				LmdbPlanningReadLog.coldSynopsis(filters, 5L, 9L);
+
 				LmdbPlanningReadLog.learnedFilters(learned, 3L);
 			});
 
 			List<LmdbPlanningReadLog.Read> reads = log.reads();
-			assertEquals(16, reads.size());
+			assertEquals(15, reads.size());
 			assertAll(
 					() -> assertTrue(log.complete()),
 					() -> assertRead(reads.get(0), LmdbPlanningReadLog.LOGICAL, logical, null, APPLICABILITY,
@@ -135,9 +135,7 @@ class LmdbPlanningReadLogEncodingTest {
 							new double[0], new long[] { 80L }),
 					() -> assertRead(reads.get(13), LmdbPlanningReadLog.SAMPLE, PATTERN, "s", null, null, 0,
 							new double[] { 0.125d }, new long[] { 4096L }),
-					() -> assertRead(reads.get(14), LmdbPlanningReadLog.COLD_SYNOPSIS_GUARD, null, null, null,
-							null, 0, new double[0], new long[] { 5L, 9L }),
-					() -> assertRead(reads.get(15), LmdbPlanningReadLog.LEARNED_FILTER_GUARD, null, null, null,
+					() -> assertRead(reads.get(14), LmdbPlanningReadLog.LEARNED_FILTER_GUARD, null, null, null,
 							null, 0, new double[0], new long[] { 3L }),
 					() -> assertSame(feedback, log.feedback()),
 					() -> assertSame(filters, log.filters()),
@@ -366,7 +364,7 @@ class LmdbPlanningReadLogEncodingTest {
 
 	private static LmdbFilterSelectivityStats filters(Path directory) {
 		return new LmdbFilterSelectivityStats(directory.resolve("read-log-encoding-filters.rjes"),
-				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 0, () -> true,
+				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, () -> true,
 				() -> 0L);
 	}
 }

@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -43,7 +42,6 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchRebuildObserver;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -84,7 +82,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 		TripleStore tripleStore = mock(TripleStore.class);
 		ValueStore valueStore = mock(ValueStore.class);
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true,
+				false, 0L, 0, false, () -> identity, () -> true,
 				committedStatementMutationStamp::get);
 		PatternKey key = new PatternKey(SimpleValueFactory.getInstance().createIRI("urn:test:predicate"), 0);
 		stats.recordFilterOutcome(key, "BOUND(?value)", 1L, 1L);
@@ -93,66 +91,10 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 		stats.persistIfDirty();
 
 		LmdbFilterSelectivityStats reloaded = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true,
+				false, 0L, 0, false, () -> identity, () -> true,
 				committedStatementMutationStamp::get);
 		assertEquals(-1.0d, reloaded.getFilterPassRatio(key, "BOUND(?value)"),
 				"Evidence not yet invalidated for the committed statement mutation must retain its older stamp");
-	}
-
-	@Test
-	void coldSynopsisRejectsAStatementMutationOutsideItsSnapshotIdentity(@TempDir Path dataDir) throws Exception {
-		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
-		SketchSnapshotIdentity identity = new SketchSnapshotIdentity(11L, 22L, 33L);
-		AtomicLong committedStatementMutationStamp = new AtomicLong(1L);
-		TripleStore tripleStore = mock(TripleStore.class);
-		ValueStore valueStore = mock(ValueStore.class);
-		when(valueStore.getId(any())).thenReturn(1L, 2L, 3L);
-		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 4, () -> true,
-				committedStatementMutationStamp::get);
-		SketchRebuildObserver.RebuildObservation rebuild = stats.coldSynopsisRebuildObserver()
-				.start(identity.mutationVersion());
-		var valueFactory = SimpleValueFactory.getInstance();
-		rebuild.statementScanned(valueFactory.createStatement(
-				valueFactory.createIRI("urn:test:subject"),
-				valueFactory.createIRI("urn:test:predicate"),
-				valueFactory.createLiteral("object")));
-		rebuild.complete(identity.mutationVersion());
-		stats.persistIfDirty();
-		assertTrue(stats.coldSynopsisFootprint().isPresent());
-
-		committedStatementMutationStamp.set(2L);
-		LmdbFilterSelectivityStats reloaded = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 4, () -> true,
-				committedStatementMutationStamp::get);
-		assertTrue(reloaded.coldSynopsisFootprint().isEmpty(),
-				"A cold synopsis must not survive a statement mutation merely because the sketch identity is unchanged");
-	}
-
-	@Test
-	void coldSynopsisRebuildCannotPublishAcrossAStatementMutation(@TempDir Path dataDir) throws Exception {
-		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
-		SketchSnapshotIdentity identity = new SketchSnapshotIdentity(11L, 22L, 33L);
-		AtomicLong committedStatementMutationStamp = new AtomicLong(1L);
-		ValueStore valueStore = mock(ValueStore.class);
-		when(valueStore.getId(any())).thenReturn(1L, 2L, 3L);
-		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class),
-				valueStore, false, 0L, 0, false, () -> identity, 4, () -> true,
-				committedStatementMutationStamp::get);
-		SketchRebuildObserver.RebuildObservation rebuild = stats.coldSynopsisRebuildObserver()
-				.start(identity.mutationVersion());
-		var valueFactory = SimpleValueFactory.getInstance();
-		rebuild.statementScanned(valueFactory.createStatement(
-				valueFactory.createIRI("urn:test:subject"),
-				valueFactory.createIRI("urn:test:predicate"),
-				valueFactory.createLiteral("object")));
-
-		committedStatementMutationStamp.set(2L);
-		stats.recordStoreMutation();
-		rebuild.complete(identity.mutationVersion());
-
-		assertTrue(stats.coldSynopsisFootprint().isEmpty(),
-				"A synopsis scanned before a statement mutation must not publish afterward");
 	}
 
 	@Test
@@ -165,7 +107,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 				false, () -> {
 					identityReads.incrementAndGet();
 					return null;
-				}, 0, () -> false);
+				}, () -> false);
 
 		assertEquals(0, identityReads.get(), "Snapshot-only construction must not inspect adaptive sidecar identity.");
 	}
@@ -233,7 +175,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 	private static LmdbFilterSelectivityStats stats(Path dataDir, TripleStore tripleStore,
 			AtomicBoolean adaptiveEvidenceAllowed) {
 		return new LmdbFilterSelectivityStats(dataDir.resolve("join-estimator.rjes"), tripleStore,
-				mock(ValueStore.class), false, 1_000L, 4_096, true, () -> null, 0,
+				mock(ValueStore.class), false, 1_000L, 4_096, true, () -> null,
 				adaptiveEvidenceAllowed::get);
 	}
 
@@ -247,13 +189,13 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 		TripleStore tripleStore = mock(TripleStore.class);
 		ValueStore valueStore = mock(ValueStore.class);
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true, committedStatementMutationStamp::get);
+				false, 0L, 0, false, () -> identity, () -> true, committedStatementMutationStamp::get);
 		PatternKey key = new PatternKey(SimpleValueFactory.getInstance().createIRI("urn:test:predicate"), 0);
 		stats.recordFilterOutcome(key, "BOUND(?value)", 1L, 1L);
 		stats.persistIfDirty();
 
 		LmdbFilterSelectivityStats reloaded = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true, committedStatementMutationStamp::get);
+				false, 0L, 0, false, () -> identity, () -> true, committedStatementMutationStamp::get);
 		assertEquals(0.5d, reloaded.getFilterPassRatio(key, "BOUND(?value)"), 1e-9d,
 				"Evidence stamped at the reopened statement coordinate must be served again");
 	}
@@ -265,7 +207,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 	void statementMutationStampCannotBeNegativeAndFollowsARegressedStore(@TempDir Path dataDir) throws Exception {
 		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class),
-				mock(ValueStore.class), false, 0L, 0, false, () -> null, 0, () -> true, () -> 5L);
+				mock(ValueStore.class), false, 0L, 0, false, () -> null, () -> true, () -> 5L);
 
 		assertThrows(IllegalArgumentException.class, () -> stats.recordStoreMutation(-1L));
 		stats.recordStoreMutation(5L);
@@ -279,82 +221,9 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 
 		assertThrows(IllegalArgumentException.class,
 				() -> new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class), mock(ValueStore.class),
-						false, 0L, 0, false, () -> null, 0, () -> true, () -> -1L));
+						false, 0L, 0, false, () -> null, () -> true, () -> -1L));
 	}
 
-	// REINFORCE: a commit that leaves the statement-mutation stamp unchanged (metadata-only) must not discard a cold
-	// synopsis rebuild that scanned the same committed statements.
-	@Test
-	void coldSynopsisRebuildPublishesAcrossAMetadataOnlyCommit(@TempDir Path dataDir) throws Exception {
-		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
-		SketchSnapshotIdentity identity = new SketchSnapshotIdentity(11L, 22L, 33L);
-		ValueStore valueStore = mock(ValueStore.class);
-		when(valueStore.getId(any())).thenReturn(1L, 2L, 3L);
-		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class),
-				valueStore, false, 0L, 0, false, () -> identity, 4, () -> true, () -> 1L);
-		var valueFactory = SimpleValueFactory.getInstance();
-		SketchRebuildObserver.RebuildObservation first = stats.coldSynopsisRebuildObserver()
-				.start(identity.mutationVersion());
-		first.statementScanned(valueFactory.createStatement(
-				valueFactory.createIRI("urn:test:subject"),
-				valueFactory.createIRI("urn:test:predicate"),
-				valueFactory.createLiteral("object")));
-		first.complete(identity.mutationVersion());
-		assertTrue(stats.coldSynopsisFootprint().isPresent());
-
-		SketchRebuildObserver.RebuildObservation second = stats.coldSynopsisRebuildObserver()
-				.start(identity.mutationVersion());
-		second.statementScanned(valueFactory.createStatement(
-				valueFactory.createIRI("urn:test:subject"),
-				valueFactory.createIRI("urn:test:predicate"),
-				valueFactory.createLiteral("object")));
-		stats.recordStoreMutation(1L);
-		assertTrue(stats.coldSynopsisFootprint().isEmpty(), "A commit retires the published synopsis");
-		second.complete(identity.mutationVersion());
-
-		assertTrue(stats.coldSynopsisFootprint().isPresent(),
-				"An unchanged statement coordinate proves the scanned rows are still the committed rows");
-	}
-
-	// REINFORCE: a persisted cold synopsis reloads at its own statement coordinate and is retired in memory and on
-	// disk as soon as a statement commit advances the applied stamp.
-	@Test
-	void coldSynopsisReloadsAtTheSameStatementMutationStampUntilTheNextStatementCommit(@TempDir Path dataDir)
-			throws Exception {
-		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
-		Path coldSynopsisPath = dataDir.resolve("join-estimator.rjes.cold");
-		SketchSnapshotIdentity identity = new SketchSnapshotIdentity(11L, 22L, 33L);
-		AtomicLong committedStatementMutationStamp = new AtomicLong(1L);
-		TripleStore tripleStore = mock(TripleStore.class);
-		ValueStore valueStore = mock(ValueStore.class);
-		when(valueStore.getId(any())).thenReturn(1L, 2L, 3L);
-		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 4, () -> true, committedStatementMutationStamp::get);
-		SketchRebuildObserver.RebuildObservation rebuild = stats.coldSynopsisRebuildObserver()
-				.start(identity.mutationVersion());
-		var valueFactory = SimpleValueFactory.getInstance();
-		rebuild.statementScanned(valueFactory.createStatement(
-				valueFactory.createIRI("urn:test:subject"),
-				valueFactory.createIRI("urn:test:predicate"),
-				valueFactory.createLiteral("object")));
-		rebuild.complete(identity.mutationVersion());
-		stats.persistIfDirty();
-		assertTrue(Files.isRegularFile(coldSynopsisPath));
-
-		LmdbFilterSelectivityStats reloaded = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 4, () -> true, committedStatementMutationStamp::get);
-		assertTrue(reloaded.coldSynopsisFootprint().isPresent(),
-				"A cold synopsis persisted at the reopened statement coordinate must be served again");
-
-		reloaded.recordStoreMutation(2L);
-		assertTrue(reloaded.coldSynopsisFootprint().isEmpty(),
-				"A statement commit must retire the cold synopsis immediately");
-		reloaded.persistIfDirty();
-		assertFalse(Files.exists(coldSynopsisPath), "The retired synopsis must not remain on disk for a later reopen");
-	}
-
-	// REINFORCE: filter sidecars written before the statement-stamp format (version 7) carry a raw LMDB transaction
-	// id and must be ignored instead of reinterpreted as a statement-mutation coordinate.
 	@Test
 	void legacyVersionSevenFilterSidecarIsIgnored(@TempDir Path dataDir) throws Exception {
 		Path estimatorPath = dataDir.resolve("join-estimator.rjes");
@@ -363,7 +232,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 		TripleStore tripleStore = mock(TripleStore.class);
 		ValueStore valueStore = mock(ValueStore.class);
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true, () -> 3L);
+				false, 0L, 0, false, () -> identity, () -> true, () -> 3L);
 		PatternKey key = new PatternKey(SimpleValueFactory.getInstance().createIRI("urn:test:predicate"), 0);
 		stats.recordFilterOutcome(key, "BOUND(?value)", 1L, 1L);
 		stats.persistIfDirty();
@@ -374,7 +243,7 @@ class LmdbFilterSelectivityStatsEvidencePolicyTest {
 		Files.write(sidecarPath, sidecar);
 
 		LmdbFilterSelectivityStats reloaded = new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
-				false, 0L, 0, false, () -> identity, 0, () -> true, () -> 3L);
+				false, 0L, 0, false, () -> identity, () -> true, () -> 3L);
 		assertEquals(-1.0d, reloaded.getFilterPassRatio(key, "BOUND(?value)"),
 				"A version-7 sidecar's raw transaction stamp cannot establish freshness");
 	}

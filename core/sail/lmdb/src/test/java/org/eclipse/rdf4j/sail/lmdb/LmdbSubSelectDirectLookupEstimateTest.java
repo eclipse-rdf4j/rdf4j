@@ -115,7 +115,7 @@ class LmdbSubSelectDirectLookupEstimateTest {
 
 	@BeforeEach
 	void awaitOptimizerPipeline() {
-		LmdbPlannerAwait.awaitSketchesReady(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
+		LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 		LmdbPlannerAwait.awaitLmdbOptimizerPipeline(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 	}
 
@@ -190,7 +190,8 @@ class LmdbSubSelectDirectLookupEstimateTest {
 				connection.add(allStatements);
 				connection.commit();
 			}
-			LmdbPlannerAwait.awaitSketchesReady(mutationStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(mutationStore,
+					LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 			LmdbPlannerAwait.awaitLmdbOptimizerPipeline(mutationStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 
 			try (SailRepositoryConnection connection = mutationRepository.getConnection()) {
@@ -407,7 +408,7 @@ class LmdbSubSelectDirectLookupEstimateTest {
 		connection.begin(isolationLevel);
 		connection.add(localTypeStatements);
 		connection.commit();
-		LmdbPlannerAwait.awaitSketchesReady(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
+		LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 		LmdbPlannerAwait.awaitLmdbOptimizerPipeline(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 	}
 
@@ -424,7 +425,7 @@ class LmdbSubSelectDirectLookupEstimateTest {
 		connection.begin(isolationLevel);
 		connection.prepareUpdate(RESTORE_DISTRIBUTION_CLASS_QUERY).execute();
 		connection.commit();
-		LmdbPlannerAwait.awaitSketchesReady(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
+		LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 		LmdbPlannerAwait.awaitLmdbOptimizerPipeline(targetStore, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 	}
 

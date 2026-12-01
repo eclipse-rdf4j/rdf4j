@@ -43,7 +43,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -54,7 +53,6 @@ import java.util.stream.StreamSupport;
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -147,9 +145,8 @@ import org.eclipse.rdf4j.sail.base.SailSourceConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -351,7 +348,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticLmdbStoreUsesLmdbEvaluationStrategyFactoryBeforeSketchesAreReady() {
+	void automaticLmdbStoreUsesLmdbEvaluationStrategyFactoryBeforeInitialization() {
 		LmdbStore store = new LmdbStore();
 		assertInstanceOf(LmdbEvaluationStrategyFactory.class, store.getEvaluationStrategyFactory());
 	}
@@ -359,8 +356,7 @@ class LmdbOptimizerPipelineTest {
 	void physicalJoinReorderingPreservesGroupScope(@TempDir File dataDir) {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc")
 				.setNativeEvaluationEnabled(false)
-				.setDirectAdjacencyEnabled(false)
-				.setSketchEstimatorEnabled(false));
+				.setDirectAdjacencyEnabled(false));
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -425,19 +421,14 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticLmdbStoreSwitchesToLmdbEvaluationStrategyFactoryAfterSketchesAreReady(@TempDir File dataDir)
+	void automaticLmdbStoreKeepsLmdbEvaluationStrategyFactoryAfterFrontierRebuild(@TempDir File dataDir)
 			throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
 		store.init();
-		assertSketchFixtureProfile(store);
 		try {
 			addSingleStatement(store, "urn:ready");
 			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
-			LmdbPlannerAwait.awaitSketchesReady(store);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			LmdbPlannerAwait.awaitLmdbOptimizerPipeline(store, Duration.ofSeconds(10));
 		} finally {
 			store.shutDown();
@@ -453,17 +444,13 @@ class LmdbOptimizerPipelineTest {
 
 	@Test
 	void longLivedConnectionsChooseCurrentAutomaticFactoryPerQueryCreation(@TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
 		store.init();
-		assertSketchFixtureProfile(store);
 		try (NotifyingSailConnection connection = store.getConnection()) {
 			EvaluationStrategyFactory factory = capturedEvaluationStrategyFactory(connection);
 			assertInstanceOf(LmdbEvaluationStrategy.class, createEvaluationStrategy(factory));
 			addSingleStatement(store, "urn:adaptive");
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			LmdbPlannerAwait.awaitPlannerAssertion("long-lived connection chooses LMDB factory",
 					() -> assertInstanceOf(LmdbEvaluationStrategy.class, createEvaluationStrategy(factory)));
 		} finally {
@@ -472,19 +459,15 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticFactoryPreservesConfiguredPipelineAfterSketchesBecomeReady(@TempDir File dataDir) throws Exception {
+	void automaticFactoryPreservesConfiguredPipelineAfterFrontierRebuild(@TempDir File dataDir) throws Exception {
 		QueryOptimizerPipeline customPipeline = List::of;
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
 		store.getEvaluationStrategyFactory().setOptimizerPipeline(customPipeline);
 		store.init();
-		assertSketchFixtureProfile(store);
 		try {
 			addSingleStatement(store, "urn:configured-pipeline");
 			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			LmdbPlannerAwait.awaitPlannerAssertion("automatic factory preserves configured pipeline",
 					() -> assertSame(customPipeline,
 							store.getEvaluationStrategyFactory().getOptimizerPipeline().orElse(null)));
@@ -1301,7 +1284,7 @@ class LmdbOptimizerPipelineTest {
 	void lmdbCascadesComposesOrFilterValuesAndExistsJoinForDistinctAggregateWithFallbackPolicy(@TempDir File dataDir)
 			throws Exception {
 		LmdbStore store = new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,ospc,psoc,posc").setSketchEstimatorEnabled(false));
+				new LmdbStoreConfig("spoc,ospc,psoc,posc"));
 		store.init();
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		String namespace = "http://example.com/theme/medical/";
@@ -1344,7 +1327,6 @@ class LmdbOptimizerPipelineTest {
 				}
 			}
 			connection.commit();
-			assertNull(store.getBackingStore().getSketchBasedJoinEstimator());
 			TripleSource tripleSource = new TripleSource() {
 
 				@Override
@@ -1441,7 +1423,7 @@ class LmdbOptimizerPipelineTest {
 					}
 					""");
 			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
-					new LmdbEvaluationStatistics(valueStore, null, null)).getOptimizers()) {
+					new LmdbEvaluationStatistics(valueStore, null)).getOptimizers()) {
 				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
 			}
 			String diagnosticPlan = diagnosticPlan(tupleExpr);
@@ -1517,29 +1499,26 @@ class LmdbOptimizerPipelineTest {
 	@Test
 	void lmdbCascadesPipelineCarriesUnifiedThreeWayEvidence(@TempDir File dataDir) throws Exception {
 		ValueFactory vf = SimpleValueFactory.getInstance();
-		IRI leftPredicate = vf.createIRI("urn:omni:pipeline:three-way:left");
-		IRI middlePredicate = vf.createIRI("urn:omni:pipeline:three-way:middle");
-		IRI rightPredicate = vf.createIRI("urn:omni:pipeline:three-way:right");
-		IRI encounterClass = vf.createIRI("urn:omni:pipeline:three-way:Encounter");
-		Value sharedDrug = vf.createIRI("urn:omni:pipeline:three-way:drug:shared");
-		Value otherDrug = vf.createIRI("urn:omni:pipeline:three-way:drug:other");
-		SimpleSketchStatementSource sketchSource = new SimpleSketchStatementSource();
-		addThreeWayOmniRow(sketchSource, "urn:omni:pipeline:three-way:enc:1", leftPredicate, middlePredicate,
-				rightPredicate, encounterClass, sharedDrug);
-		addThreeWayOmniRow(sketchSource, "urn:omni:pipeline:three-way:enc:2", leftPredicate, middlePredicate,
-				rightPredicate, encounterClass, sharedDrug);
-		addThreeWayOmniRow(sketchSource, "urn:omni:pipeline:three-way:enc:3", leftPredicate, middlePredicate,
-				rightPredicate, encounterClass, otherDrug);
-		SketchBasedJoinEstimator estimator = new SketchBasedJoinEstimator(sketchSource,
-				SketchBasedJoinEstimator.Config.defaults().withThrottleEveryN(1).withThrottleMillis(0));
-		estimator.rebuild();
-		// Planning must observe one immutable published snapshot.
-		LmdbPlannerAwait.awaitEstimatorReady(estimator);
-		ValueStore valueStore = new ValueStore(new File(dataDir, "values"), new LmdbStoreConfig());
-		try {
-			TripleSource tripleSource = new EmptyTripleSource();
-			StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(tripleSource, null);
-			TupleExpr tupleExpr = parseTupleExpr("""
+		String namespace = "urn:omni:pipeline:three-way:";
+		IRI first = vf.createIRI(namespace, "left");
+		IRI second = vf.createIRI(namespace, "middle");
+		IRI third = vf.createIRI(namespace, "right");
+		IRI encounterClass = vf.createIRI(namespace, "Encounter");
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc,posc"));
+		SailRepository repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int index = 0; index < 3; index++) {
+				IRI encounter = vf.createIRI(namespace, "enc:" + index);
+				IRI drug = vf.createIRI(namespace, index < 2 ? "drug:shared" : "drug:other");
+				connection.add(encounter, RDF.TYPE, encounterClass);
+				connection.add(encounter, first, drug);
+				connection.add(encounter, second, drug);
+				connection.add(encounter, third, drug);
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("""
 					SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
 					  ?enc a <urn:omni:pipeline:three-way:Encounter> .
 					  ?enc <urn:omni:pipeline:three-way:left> ?drug .
@@ -1547,16 +1526,14 @@ class LmdbOptimizerPipelineTest {
 					  ?enc <urn:omni:pipeline:three-way:right> ?drug .
 					}
 					""");
-			for (QueryOptimizer optimizer : new LmdbQueryOptimizerPipeline(strategy, tripleSource,
-					new LmdbEvaluationStatistics(valueStore, null, estimator, null, null)).getOptimizers()) {
-				optimizer.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
-			}
-			String diagnosticPlan = diagnosticPlan(tupleExpr);
+			String diagnosticPlan = query.explain(Explanation.Level.Optimized).toString();
 			assertTrue(diagnosticPlan.contains("plannedEstimateSource="), diagnosticPlan);
-			assertFalse(diagnosticPlan.contains("plannedSketchStrategy="), diagnosticPlan);
-			assertFalse(diagnosticPlan.contains("omni-join-estimator"), diagnosticPlan);
+			try (var rows = query.evaluate()) {
+				assertEquals(3, ((Literal) rows.next().getValue("count")).intValue());
+				assertFalse(rows.hasNext());
+			}
 		} finally {
-			valueStore.close();
+			repository.shutDown();
 		}
 	}
 
@@ -2201,7 +2178,7 @@ class LmdbOptimizerPipelineTest {
 		byte[] output = Files.readAllBytes(outputFile.toPath());
 		if (!finished) {
 			process.destroyForcibly();
-			fail("Low-heap sketch gate probe timed out:\n" + new String(output, StandardCharsets.UTF_8));
+			fail("Low-heap planner probe timed out:\n" + new String(output, StandardCharsets.UTF_8));
 		}
 		return new ProcessResult(process.exitValue(), new String(output, StandardCharsets.UTF_8));
 	}
@@ -2214,16 +2191,6 @@ class LmdbOptimizerPipelineTest {
 					vf.createIRI(prefix + ":o"));
 			connection.commit();
 		}
-	}
-
-	private static void addThreeWayOmniRow(SimpleSketchStatementSource source, String encounter, IRI leftPredicate,
-			IRI middlePredicate, IRI rightPredicate, IRI encounterClass, Value drug) {
-		ValueFactory vf = SimpleValueFactory.getInstance();
-		Resource encounterResource = vf.createIRI(encounter);
-		source.add(vf.createStatement(encounterResource, RDF.TYPE, encounterClass));
-		source.add(vf.createStatement(encounterResource, leftPredicate, drug));
-		source.add(vf.createStatement(encounterResource, middlePredicate, drug));
-		source.add(vf.createStatement(encounterResource, rightPredicate, drug));
 	}
 
 	private static BindingSetAssignment singleValueAssignment(String bindingName, Value value) {
@@ -2295,9 +2262,6 @@ class LmdbOptimizerPipelineTest {
 				if (Runtime.getRuntime().maxMemory() >= 2L * 1024 * 1024 * 1024) {
 					throw new AssertionError("Probe must run with less than 2 GiB max heap");
 				}
-				if (store.getBackingStore().getSketchBasedJoinEstimator() != null) {
-					throw new AssertionError("Low heap should not allocate the optional synopsis lifecycle");
-				}
 				if (nativeEnabled) {
 					if (!(store.getEvaluationStrategyFactory() instanceof LmdbNativeEvaluationStrategyFactory)) {
 						throw new AssertionError("The explicit low-heap native profile must select its native factory");
@@ -2319,8 +2283,8 @@ class LmdbOptimizerPipelineTest {
 		}
 	}
 
-	private static LmdbStoreConfig sketchEnabledConfig(String tripleIndexes) {
-		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes).setSketchEstimatorEnabled(true);
+	private static LmdbStoreConfig frontierConfig(String tripleIndexes) {
+		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}
@@ -2472,12 +2436,12 @@ class LmdbOptimizerPipelineTest {
 
 		@Override
 		public FilterPassEstimate estimateFilterPass(Filter filter) {
-			throw new AssertionError("Pre-sketch LMDB FilterOptimizer must not estimate broad filter telemetry");
+			throw new AssertionError("Pre-Cascades LMDB FilterOptimizer must not estimate broad filter telemetry");
 		}
 
 		@Override
 		public double estimateFilterPassRatio(Filter filter) {
-			throw new AssertionError("Pre-sketch LMDB FilterOptimizer must not estimate broad filter telemetry");
+			throw new AssertionError("Pre-Cascades LMDB FilterOptimizer must not estimate broad filter telemetry");
 		}
 	}
 
@@ -2501,34 +2465,6 @@ class LmdbOptimizerPipelineTest {
 		@Override
 		public Optional<FactorCostEstimate> estimateFactorCost(TupleExpr factor, Set<String> currentlyBoundVars) {
 			return Optional.empty();
-		}
-	}
-
-	private static final class SimpleSketchStatementSource implements SketchStatementSource {
-
-		private final List<Statement> statements = new ArrayList<>();
-
-		private void add(Statement statement) {
-			statements.add(statement);
-		}
-
-		@Override
-		public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
-				Resource... contexts) {
-			List<Statement> matches = new ArrayList<>();
-			for (Statement statement : statements) {
-				if (subject != null && !subject.equals(statement.getSubject())) {
-					continue;
-				}
-				if (predicate != null && !predicate.equals(statement.getPredicate())) {
-					continue;
-				}
-				if (object != null && !object.equals(statement.getObject())) {
-					continue;
-				}
-				matches.add(statement);
-			}
-			return new CloseableIteratorIteration<>(matches.iterator());
 		}
 	}
 
@@ -2647,7 +2583,7 @@ class LmdbOptimizerPipelineTest {
 		// This is a planner-admission fixture, not a foreground-deadline test. Its bounded 304-row name
 		// population fits the sampling cap, with ample time for a complete finite-support observation.
 		LmdbStore store = new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false)
+				new LmdbStoreConfig("spoc")
 						.setOptimizerSamplingMaxMillis(1_000L)
 						.setOptimizerSamplingMaxRows(4_096));
 		store.init();
@@ -2765,7 +2701,7 @@ class LmdbOptimizerPipelineTest {
 
 	@Test
 	void pageOnlyPipelineFiltersGroupsBeforeAggregatePlaceholder(@TempDir File dataDir) {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false));
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		store.init();
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		IRI accepted = vf.createIRI("urn:group:accepted");
@@ -2850,7 +2786,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void defaultEvaluationStrategyFactoryUsesOptedInSketchPipelineWhenJoinEstimationIsReady() throws Exception {
+	void defaultEvaluationStrategyFactoryUsesPackedPipelineWhenJoinEstimationIsSupported() throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig();
 		config.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(config);
@@ -2871,7 +2807,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticLmdbStoreUsesNativeEvaluationWithStandardPipelineUntilSketchesAreReady() throws Exception {
+	void automaticLmdbStoreUsesNativeEvaluationWithStandardPipelineWithoutJoinEvidence() throws Exception {
 		LmdbStore store = new LmdbStore(new LmdbStoreConfig().setNativeEvaluationEnabled(true));
 
 		EvaluationStrategyFactory factory = store.getEvaluationStrategyFactory();
@@ -2926,20 +2862,16 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void automaticLmdbStoreUsesNativeEvaluationWithCascadesPipelineAfterSketchesAreReady(@TempDir File dataDir)
+	void automaticLmdbStoreUsesNativeEvaluationWithCascadesPipelineAfterFrontierRebuild(@TempDir File dataDir)
 			throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc").setNativeEvaluationEnabled(true));
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc").setNativeEvaluationEnabled(true));
 		store.init();
 		try {
 			addSingleStatement(store, "urn:ready");
 			LmdbGcTestMaintenance.awaitPostReady(store);
 
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
-			assertTrue(estimator.isReadyNonBlocking());
-			assertTrue(store.awaitSketchesReady(1, TimeUnit.SECONDS));
 			EvaluationStrategyFactory factory = store.getEvaluationStrategyFactory();
 			EvaluationStrategy strategy = createExperimentalEvaluationStrategy(factory, store.getBackingStore()
 					.getEvaluationStatistics());
@@ -3061,7 +2993,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void lmdbSketchPipelineRewritesSafeColdInFilterAfterJoinPlanning() {
+	void lmdbPackedPipelineRewritesSafeColdInFilterAfterJoinPlanning() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		TupleExpr tupleExpr = parseTupleExpr(
@@ -3077,7 +3009,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void lmdbSketchPipelineHonorsSharedExactValuesDistinctLimitOnColdAndWarmPlans() {
+	void lmdbPackedPipelineHonorsSharedExactValuesDistinctLimitOnColdAndWarmPlans() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		EvaluationStatistics statistics = new EvaluationStatistics();
@@ -3104,16 +3036,14 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void exactValuesResultsMatchGenericAndNativeExecutionBeforeAndAfterSketchRebuild(@TempDir File dataDir)
+	void exactValuesResultsMatchGenericAndNativeExecutionBeforeAndAfterFrontierRebuild(@TempDir File dataDir)
 			throws Exception {
-		LmdbStoreConfig config = sketchEnabledConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true);
+		LmdbStoreConfig config = frontierConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
 			LmdbGcTestMaintenance.awaitPostReady(store);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
 			addExactNameData(repository, 70);
 			List<Integer> sizes = List.of(1, 32, 64, 65);
 			List<List<String>> expected = new ArrayList<>();
@@ -3124,8 +3054,7 @@ class LmdbOptimizerPipelineTest {
 				assertEquals(generic, queryRows(repository, query, true));
 				expected.add(generic);
 			}
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			for (int i = 0; i < sizes.size(); i++) {
 				String query = exactInQuery(sizes.get(i), true);
 				assertEquals(expected.get(i), queryRows(repository, query, true), "cold plan for " + sizes.get(i));
@@ -3137,7 +3066,7 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void lmdbSketchPipelineKeepsUnusedSingletonValuesAtJoinPrefix() {
+	void lmdbPackedPipelineKeepsUnusedSingletonValuesAtJoinPrefix() {
 		TripleSource tripleSource = new EmptyTripleSource();
 		StrictEvaluationStrategy strategy = experimentalStrategy(tripleSource);
 		TupleExpr tupleExpr = parseTupleExpr(MEDICAL_Q5_UNUSED_LIMIT);
@@ -3152,17 +3081,13 @@ class LmdbOptimizerPipelineTest {
 	}
 
 	@Test
-	void readyLmdbSketchPipelineKeepsUnusedSingletonValuesAtJoinPrefix(@TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+	void readyLmdbPackedPipelineKeepsUnusedSingletonValuesAtJoinPrefix(@TempDir File dataDir) throws Exception {
+		LmdbStore store = new LmdbStore(dataDir, frontierConfig("spoc"));
 		store.init();
-		assertSketchFixtureProfile(store);
 		try {
 			addMedicalQueryShape(store);
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking());
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			TupleExpr tupleExpr = parseTupleExpr(MEDICAL_Q5_UNUSED_LIMIT);
 			EvaluationStrategy strategy = createExperimentalEvaluationStrategy(store.getEvaluationStrategyFactory(),
 					store.getBackingStore().getEvaluationStatistics());
@@ -3173,7 +3098,7 @@ class LmdbOptimizerPipelineTest {
 			assertFalse(joinArgs.isEmpty(),
 					"Expected optimized query to retain VALUES in a join segment:\n" + tupleExpr);
 			assertInstanceOf(BindingSetAssignment.class, joinArgs.getFirst(),
-					"Unused singleton VALUES should stay as high as possible with ready sketches:\n" + tupleExpr);
+					"Unused singleton VALUES should stay as high as possible with ready Frontier:\n" + tupleExpr);
 		} finally {
 			store.shutDown();
 		}
@@ -3409,17 +3334,4 @@ class LmdbOptimizerPipelineTest {
 			}
 			""";
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

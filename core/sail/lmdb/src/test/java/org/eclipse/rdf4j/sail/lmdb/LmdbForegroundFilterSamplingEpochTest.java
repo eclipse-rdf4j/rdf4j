@@ -31,7 +31,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -123,8 +122,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 		pause.pauseFirstIndexRead.set(true);
 		ProbeLmdbStore sail = new ProbeLmdbStore(directory,
 				samplingConfig().setTripleIndexes("posc")
-						.setOptimizerSamplingMaxRows(8)
-						.setSketchEstimatorColdSynopsisCapacity(0),
+						.setOptimizerSamplingMaxRows(8),
 				pause);
 		SailRepository repository = new SailRepository(sail);
 		ExecutorService sampler = Executors.newSingleThreadExecutor();
@@ -189,12 +187,11 @@ class LmdbForegroundFilterSamplingEpochTest {
 		String previousMode = System.getProperty(LmdbFilterSelectivityStats.FILTER_SAMPLING_MODE_PROPERTY);
 		System.setProperty(LmdbFilterSelectivityStats.FILTER_SAMPLING_MODE_PROPERTY, "prefix");
 		ProbeLmdbStore sail = new ProbeLmdbStore(directory,
-				samplingConfig().setOptimizerSamplingMaxRows(8).setSketchEstimatorColdSynopsisCapacity(0),
+				samplingConfig().setOptimizerSamplingMaxRows(8),
 				new SamplingPause());
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
 		try {
-			sail.getBackingStore().getSketchBasedJoinEstimator().stop();
 			seedMatchedRows(repository, sail, rowCount);
 			Filter filter = filter(FILTER_QUERY);
 			StatementPattern pattern = (StatementPattern) filter.getArg();
@@ -233,11 +230,10 @@ class LmdbForegroundFilterSamplingEpochTest {
 	void changedCompleteLiveSampleAdvancesThePublishedEvidenceRevision(boolean changedRatio, @TempDir File directory)
 			throws Exception {
 		ProbeLmdbStore sail = new ProbeLmdbStore(directory,
-				samplingConfig().setSketchEstimatorColdSynopsisCapacity(0), new SamplingPause());
+				samplingConfig(), new SamplingPause());
 		SailRepository repository = new SailRepository(sail);
 		repository.init();
 		try {
-			sail.getBackingStore().getSketchBasedJoinEstimator().stop();
 			seedMatchedRows(repository, sail, 2);
 			Filter filter = filter(FILTER_QUERY);
 			StatementPattern pattern = (StatementPattern) filter.getArg();
@@ -1762,7 +1758,6 @@ class LmdbForegroundFilterSamplingEpochTest {
 				.setForceSync(true)
 				.setTripleDBSize(8L * 1024L * 1024L)
 				.setValueDBSize(16L * 1024L * 1024L)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(optimizerSamplingEnabled)
 				.setOptimizerSamplingMaxMillis(maxMillis)
 				.setOptimizerSamplingMaxRows(ROW_COUNT)

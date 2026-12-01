@@ -92,7 +92,7 @@ class ThemeQueryFullPostAliasReceiptTest {
 		irSettings.z_z_irMode = "auto";
 		irSettings.configureIrExecution();
 		LmdbStoreConfig config = ThemeQueryBenchmark.ConfigUtil.createConfig();
-		config.setSketchEstimatorEnabled(false);
+
 		config.setValueOverlayEnabled(Boolean.parseBoolean(System.getProperty(
 				ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false")));
 		LmdbStore store = new LmdbStore(storeRoot.toFile(), config);
@@ -188,9 +188,6 @@ class ThemeQueryFullPostAliasReceiptTest {
 				.append("native.enabled=")
 				.append(config.getNativeEvaluationEnabled())
 				.append('\n')
-				.append("sketch.enabled=")
-				.append(config.getSketchEstimatorEnabled())
-				.append('\n')
 				.append("frontier.mode=")
 				.append(config.getFrontierEstimatorMode().name())
 				.append('\n')
@@ -240,7 +237,6 @@ class ThemeQueryFullPostAliasReceiptTest {
 
 	private static void setBenchmarkProperties() {
 		System.setProperty("rdf4j.benchmark.profiling", "true");
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, "true");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, "true");
 		System.setProperty("rdf4j.lmdb.valueOverlay.maxBytes", "4294967296");

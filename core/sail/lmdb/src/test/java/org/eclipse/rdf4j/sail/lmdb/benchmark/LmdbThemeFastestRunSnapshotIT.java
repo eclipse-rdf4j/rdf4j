@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -64,7 +63,7 @@ class LmdbThemeFastestRunSnapshotIT {
 					assertFalse(actual.plan().contains("plannerPath=UNSUPPORTED_SHAPE"), actual.plan());
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(storeDir);
@@ -83,21 +82,20 @@ class LmdbThemeFastestRunSnapshotIT {
 			try {
 				loadData(repository, Theme.PHARMA);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 
 			store = new LmdbStore(storeDir.toFile(), ConfigUtil.createConfig());
 			repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "PHARMA:0 benchmark lifecycle", 60,
-						TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "PHARMA:0 benchmark lifecycle");
 				OptimizerSnapshot query0 = explainOptimized(repository, Theme.PHARMA, 0);
 				assertCanonicalFiniteAnchorFastPath(query0.plan(), "PHARMA:0 benchmark lifecycle");
 				OptimizerSnapshot telemetryQuery0 = explain(repository, Theme.PHARMA, 0, Explanation.Level.Telemetry);
 				assertCanonicalFiniteAnchorFastPath(telemetryQuery0.plan(), "PHARMA:0 benchmark lifecycle telemetry");
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(storeDir);
@@ -140,8 +138,6 @@ class LmdbThemeFastestRunSnapshotIT {
 							"value=http://example.com/theme/pharma/pValue");
 				});
 
-				BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-
 				BenchmarkJoinEstimatorSupport.assertQueryRegressionPassesWithinThirtySeconds("PHARMA:1", () -> {
 					OptimizerSnapshot query1 = explainOptimized(repository, Theme.PHARMA, 1);
 					assertPlannerCostInvariants(query1.plan(), "PHARMA:1", 10_000.0d);
@@ -155,7 +151,7 @@ class LmdbThemeFastestRunSnapshotIT {
 							"value=http://example.com/theme/pharma/synergyScore", 0.20, 0.35);
 				});
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(storeDir);
@@ -177,7 +173,7 @@ class LmdbThemeFastestRunSnapshotIT {
 								primePharmaFastestRunLearnedStats(repository);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -225,7 +221,7 @@ class LmdbThemeFastestRunSnapshotIT {
 								BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -343,14 +339,6 @@ class LmdbThemeFastestRunSnapshotIT {
 			trimmed = trimmed.substring(0, trimmed.length() - 1);
 		}
 		return Double.parseDouble(trimmed) * multiplier;
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
 	}
 
 	private record OptimizerSnapshot(String plan, String renderedQuery) {

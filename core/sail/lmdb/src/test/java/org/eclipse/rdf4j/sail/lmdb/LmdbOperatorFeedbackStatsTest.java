@@ -2494,7 +2494,7 @@ class LmdbOperatorFeedbackStatsTest {
 		System.setProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, "safe-cardinality-correction");
 		try {
 			LmdbOperatorFeedbackStats feedbackStats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null, null,
+			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null,
 					feedbackStats, null);
 			// these tests replay observations from a committed snapshot; publication fails closed until bound
 			evaluationStatistics.bindExecutionSnapshot(OptionalLong.of(0L));
@@ -2527,7 +2527,7 @@ class LmdbOperatorFeedbackStatsTest {
 		System.clearProperty(LmdbEvaluationStatistics.OPERATOR_FEEDBACK_DETAILED_RUNTIME_PROPERTY);
 		try {
 			LmdbOperatorFeedbackStats feedbackStats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null, null,
+			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null,
 					feedbackStats, null);
 			// these tests replay observations from a committed snapshot; publication fails closed until bound
 			evaluationStatistics.bindExecutionSnapshot(OptionalLong.of(0L));
@@ -2550,7 +2550,7 @@ class LmdbOperatorFeedbackStatsTest {
 		System.setProperty(LmdbEvaluationStatistics.OPERATOR_FEEDBACK_TRACKING_PROPERTY, "false");
 		try {
 			LmdbOperatorFeedbackStats feedbackStats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null, null,
+			LmdbEvaluationStatistics evaluationStatistics = new LmdbEvaluationStatistics(null, null, null,
 					feedbackStats, null);
 			// these tests replay observations from a committed snapshot; publication fails closed until bound
 			evaluationStatistics.bindExecutionSnapshot(OptionalLong.of(0L));

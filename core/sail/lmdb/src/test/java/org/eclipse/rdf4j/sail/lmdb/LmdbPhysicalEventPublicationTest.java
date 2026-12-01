@@ -19,7 +19,10 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -28,9 +31,13 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.Base64;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -296,11 +303,12 @@ class LmdbPhysicalEventPublicationTest {
 
 	@Test
 	void failedAtomicWritePreservesThePreviouslyPublishedNativeSidecar(@TempDir Path directory) throws Exception {
+		assumeTrue(Files.getFileStore(directory).supportsFileAttributeView(PosixFileAttributeView.class),
+				"the fixture needs enforceable directory permissions");
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		Path sidecar = directory.resolve("join-estimator.rjes.operators");
-		Path temporary = directory.resolve("join-estimator.rjes.operators.tmp");
 		try {
 			load(repository);
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
@@ -314,9 +322,15 @@ class LmdbPhysicalEventPublicationTest {
 			try (var input = new DataInputStream(Files.newInputStream(sidecar))) {
 				assertEquals(24, input.readInt(), "legacy-only native publication still uses the old format");
 			}
-			// A task-owned directory makes this single temp-file open fail before replacement can begin.
-			Files.createDirectory(temporary);
+			var permissions = Files.getPosixFilePermissions(directory);
+			var readOnly = EnumSet.copyOf(permissions);
+			readOnly.removeAll(EnumSet.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_WRITE,
+					PosixFilePermission.OTHERS_WRITE));
 			try {
+				Files.setPosixFilePermissions(directory, readOnly);
+				assumeFalse(Files.isWritable(directory), "the process must be subject to directory permissions");
+				assertThrows(AccessDeniedException.class,
+						() -> Files.createTempFile(directory, ".join-estimator.rjes.operators-", ".tmp"));
 				withNativeContext(store, context -> {
 					Candidate independent = context.candidate(PREDICATE, false);
 					assertPhysicalOnly(independent.output());
@@ -329,7 +343,7 @@ class LmdbPhysicalEventPublicationTest {
 				assertArrayEquals(previous, Files.readAllBytes(sidecar),
 						"a failed new-format write cannot damage the last completely published old-format file");
 			} finally {
-				Files.deleteIfExists(temporary);
+				Files.setPosixFilePermissions(directory, permissions);
 			}
 			withNativeContext(store, context -> {
 				context.runtime().feedback().persistIfDirty();
@@ -338,7 +352,6 @@ class LmdbPhysicalEventPublicationTest {
 			try (var input = new DataInputStream(Files.newInputStream(sidecar))) {
 				assertEquals(25, input.readInt());
 			}
-			assertFalse(Files.exists(temporary));
 		} finally {
 			repository.shutDown();
 		}

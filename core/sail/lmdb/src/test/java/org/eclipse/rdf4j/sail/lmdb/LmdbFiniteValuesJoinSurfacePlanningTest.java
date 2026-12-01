@@ -124,7 +124,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticEngineeringAssemblies(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			BindingSetAssignment assemblyNames = assemblyNameBindings();
 			StatementPattern name = new StatementPattern(Var.of("assembly"), Var.of("namePredicate", ENG_NAME),
@@ -219,7 +219,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticEngineeringAssemblies(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
 			StatementPattern predicateScan = new StatementPattern(Var.of("assembly"),
@@ -257,7 +257,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			BindingSetAssignment branchNames = branchNameBindings();
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
 					Var.of("branchName"));
@@ -299,7 +299,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			BindingSetAssignment branchNames = bindingAssignment("branchName",
 					VF.createLiteral("Branch 0"), VF.createLiteral("Branch 0"), VF.createLiteral("Branch 1"));
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
@@ -330,7 +330,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			for (boolean boundRowFirst : List.of(true, false)) {
 				BindingSetAssignment branchNames = mixedBindingAssignment("branchName",
@@ -359,7 +359,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			List<BindingSet> rows = new ArrayList<>();
 			for (int index = 0; index < 1_025; index++) {
@@ -392,7 +392,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
 					Var.of("branchName"));
@@ -435,7 +435,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			BindingSetAssignment branchNames = branchNameBindings();
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
@@ -464,7 +464,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			BindingSetAssignment branchNames = branchNameBindings();
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
@@ -495,7 +495,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L),
 					"Expected the mapped V2 generation before asserting its finite-prefix plan");
 
@@ -538,7 +538,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			BindingSetAssignment branchNames = branchNameBindings();
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
@@ -580,7 +580,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L),
 					"Expected the mapped V2 generation before asserting semi/anti finite-prefix routing");
 
@@ -620,7 +620,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L),
 					"Expected the mapped V2 generation before asserting EXISTS finite-prefix routing");
 
@@ -660,7 +660,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L),
 					"Expected the mapped V2 generation before probing finite-filter alternatives");
 
@@ -747,7 +747,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticEngineeringAssemblies(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			String query = "SELECT ?assembly WHERE {\n"
 					+ "  ?assembly <" + ENG_NAME.stringValue() + "> ?assemblyName .\n"
@@ -775,7 +775,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
 					Var.of("branchName"));
@@ -828,7 +828,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticEngineeringAssemblies(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 			StatementPattern name = new StatementPattern(Var.of("assembly"), Var.of("namePredicate", ENG_NAME),
@@ -920,7 +920,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern prefix = new StatementPattern(Var.of("v0"), Var.of("p0", p0), Var.of("tail"));
 			StatementPattern input = new StatementPattern(Var.of("carrier"), Var.of("p1", p1), Var.of("v1"));
@@ -1000,7 +1000,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadHighFanoutLibraryBranches(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern name = new StatementPattern(Var.of("branch"), Var.of("namePredicate", LIB_NAME),
 					Var.of("branchName"));
@@ -1109,7 +1109,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticEngineeringAssemblies(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				String filterQuery = engineeringAssemblyNameFilterQuery();
@@ -1161,7 +1161,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticMedicalObservations(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation explanation = connection.prepareTupleQuery(medicalObservationValuesQuery())
@@ -1204,7 +1204,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 
 		try {
 			loadSyntheticMedicalObservations(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			TupleExpr input = QueryParserUtil
 					.parseTupleQuery(QueryLanguage.SPARQL, medicalObservationValuesQuery(), null)

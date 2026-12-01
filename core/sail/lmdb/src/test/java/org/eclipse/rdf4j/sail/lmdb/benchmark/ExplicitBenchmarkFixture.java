@@ -227,7 +227,7 @@ final class ExplicitBenchmarkFixture {
 				+ " datasetSha256=" + datasetSha256 + " querySha256=" + querySha256 + " bagSha256=" + bagSha256
 				+ " statements=" + statements + " expectedRows=" + expectedRows() + " tripleIndexes=" + tripleIndexes
 				+ " frontierCacheEvidenceBudgetBytes=" + effectiveFrontierCacheEvidenceBudgetBytes
-				+ " nativeEnabled=" + nativeEvaluationEnabled + " sketches=false frontier=OFF backgroundSampling=false"
+				+ " nativeEnabled=" + nativeEvaluationEnabled + " frontier=OFF backgroundSampling=false"
 				+ " preflight=executed preflightCompletion=COMPLETE preflightBag=exact preflightPath=" + receipt.path()
 				+ " cacheRegime=post-preflight feedbackRegime=post-preflight executionLink=UNOBSERVED");
 	}

@@ -57,6 +57,6 @@ class LmdbPackedCostModelPropertyPathTest {
 	}
 
 	private static LmdbEstimatorRuntime storageUnavailableRuntime() {
-		return new LmdbEstimatorRuntime(null, null, null, null, null, null, null);
+		return new LmdbEstimatorRuntime(null, null, null, null, null, null);
 	}
 }

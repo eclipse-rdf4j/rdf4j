@@ -70,7 +70,6 @@ class LmdbPreparedSparseBindingContinuationTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
-			assertTrue(store.forceFlushSketchEstimator(), "real source must be ready before native planning");
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			try (var dataset = store.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT_READ)) {
 				var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);

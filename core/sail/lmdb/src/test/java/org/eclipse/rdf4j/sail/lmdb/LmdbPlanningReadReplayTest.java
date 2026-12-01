@@ -22,7 +22,6 @@ import static org.mockito.Mockito.mock;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -636,27 +635,6 @@ class LmdbPlanningReadReplayTest {
 				}), LmdbPlanningReadLog.LEARNED_FILTER_GUARD, 0));
 	}
 
-	@Test
-	void aColdSynopsisInstalledAfterTheReadAdvancesItsGuard(@TempDir Path directory) {
-		AtomicLong stamp = new AtomicLong(1L);
-		LmdbFilterSelectivityStats filters = new LmdbFilterSelectivityStats(directory.resolve("cold.rjes"),
-				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 4, () -> true,
-				stamp::get);
-		long before = filters.coldSynopsisVersion();
-		LmdbPlanningReadLog.Log log = record(() -> LmdbPlanningReadLog.coldSynopsis(filters, before,
-				IDENTITY.mutationVersion()));
-
-		var rebuild = filters.coldSynopsisRebuildObserver().start(IDENTITY.mutationVersion());
-		rebuild.complete(IDENTITY.mutationVersion());
-
-		assertAll(
-				() -> assertTrue(filters.coldSynopsisFootprint().isPresent(),
-						"COVERAGE_PREREQUISITE: the rebuild installed a synopsis"),
-				() -> assertNotEquals(before, filters.coldSynopsisVersion()),
-				() -> assertChanged(log.replayAgainstOwners(TOLERANCE, () -> {
-				}), LmdbPlanningReadLog.COLD_SYNOPSIS_GUARD, 0));
-	}
-
 	// ---------------------------------------------------------------- consistency
 
 	@Test
@@ -729,7 +707,7 @@ class LmdbPlanningReadReplayTest {
 
 	private static LmdbFilterSelectivityStats filters(Path directory) {
 		return new LmdbFilterSelectivityStats(directory.resolve("read-replay-filters.rjes"), mock(TripleStore.class),
-				mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 0, () -> true, () -> 0L);
+				mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, () -> true, () -> 0L);
 	}
 
 	private static RuntimeFeedbackContract contract(LogicalLearningKey logical, LearningApplicability applicability,

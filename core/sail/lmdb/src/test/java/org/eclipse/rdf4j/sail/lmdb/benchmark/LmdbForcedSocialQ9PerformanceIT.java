@@ -56,7 +56,6 @@ class LmdbForcedSocialQ9PerformanceIT {
 		RunState state = new RunState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = false;

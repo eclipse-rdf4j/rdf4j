@@ -72,7 +72,7 @@ class LmdbCascadesPlanningFailSafeTest {
 			LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
 			when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(10.0d);
 			LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(
-					null, null, null, null, null, cardinalities, new PackedPlanCache(16, 1));
+					null, null, null, null, cardinalities, new PackedPlanCache(16, 1));
 			LmdbCascadesOptimizer optimizer = new LmdbCascadesOptimizer(statistics, false);
 
 			QueryRoot coldRoot = new QueryRoot(supportedJoin());

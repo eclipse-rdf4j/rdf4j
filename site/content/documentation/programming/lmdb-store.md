@@ -120,8 +120,6 @@ config.setPredicateGuaranteeIndexAutoRebuild(false);
 config.setPredicateGuaranteeExcludedPredicates("http://example.com/vocab/volatilePredicate");
 // enable optional query optimizations, disabled by default
 config.setExperimentalQueryOptimizations(true);
-// enable sketch-based join estimation, disabled by default
-config.setSketchEstimatorEnabled(true);
 // set maximum size of value db to 1 GiB
 
 config.setValueDBSize(1_073_741_824L);
@@ -201,24 +199,34 @@ or whitespace separated list of predicate IRIs. IRIs may be written either as pl
 brackets. Excluded predicates are not recorded, are not used for planning, and changing the exclusion list changes
 the metadata version so that automatic rebuilds refresh the remaining guarantees.
 
-Sketch-based join estimation is disabled by default. To enable it, set
-both `LmdbStoreConfig.setExperimentalQueryOptimizations(true)` and
-`LmdbStoreConfig.setSketchEstimatorEnabled(true)` when creating the store. Repository configuration files can enable it
-with both `http://rdf4j.org/config/sail/lmdb#sketchEstimatorEnabled` and
-`config:sail.experimentalQueryOptimizations` set to `true`.
+### Frontier statistics
+
+LMDB uses Frontier statistics for cardinality and join costing when a current statistics generation
+covers the query's snapshot. LMDB can use page and index evidence while Frontier statistics are
+being built or are unavailable.
+
+The default mode is `FrontierEstimatorMode.AUTHORITATIVE`. Choose `SHADOW` to collect statistics
+without using them for plan selection, or `OFF` to disable Frontier:
+
+```java
+config.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
+```
+
+In an RDF repository configuration, set the mode using
+`http://rdf4j.org/config/sail/lmdb#frontierEstimatorMode`:
 
 ```turtle
 @prefix lmdb: <http://rdf4j.org/config/sail/lmdb#> .
-@prefix config: <tag:rdf4j.org,2023:config/> .
 
-[] lmdb:sketchEstimatorEnabled true ;
-   config:sail.experimentalQueryOptimizations true .
+[] lmdb:frontierEstimatorMode "off" .
 ```
 
-The legacy per-column subject, predicate, object and context sketch bucket-count accessors are deprecated compatibility
-no-ops: getters return `-1`, and setters do not change the Frontier synopsis. The synopsis sizes itself from the configured
-sketch-estimator memory budget. The context-pair sketch toggle is also deprecated; its getter remains `false` and its setter
-is a no-op. These retired per-column settings do not control estimate memory.
+Existing configurations with `lmdb:sketchEstimatorEnabled` or the old sketch size and throttle
+predicates can still be opened. Those settings are ignored. Use the Frontier mode, synopsis
+budget, and heap budget settings to configure the current statistics provider.
+
+LMDB ignores files left behind by the retired estimator. Opening and updating a repository
+leaves those files in place. Frontier builds its own statistics from the store.
 
 ## Dictionary value cleanup
 
@@ -437,9 +445,8 @@ reference-count reconstruction, value reclamation, retirement recovery and map g
 retain bounded startup authority. Current-format stores can also use native clean metadata when the optional preparation
 sidecar is missing: startup checks known database names, manifests and statistics rather than traversing stored RDF values.
 Dirty or stale native integrity metadata, unknown writers, invalid formats and real pending reclamation or retirement work
-trigger the required validation or recovery. A reusable free-ID pool alone does not require recovery. Explicitly enabled
-experimental value-overlay, sketch-estimator and
-direct-adjacency caches retain their separate startup build behavior; the standalone defaults leave them disabled.
+trigger the required validation or recovery. A reusable free-ID pool alone does not require recovery.
+Value-overlay, direct-adjacency, and Frontier statistics retain their separate startup policies.
 
 For the Java bulk-loader API, repository configuration remains application-owned. Its
 `preparedGenerationWriter` callback receives the private directory and effective `LmdbStoreConfig`, so application
@@ -449,7 +456,7 @@ publishes configuration with the completed native generation. Older interrupted 
 metadata must be restarted from their inputs using a new workspace.
 
 A genuinely new, empty repository uses format 6. It records an older-reader rejection marker and cannot be opened by
-the format-2 implementation, even when optional query optimizations and all three accelerators are disabled. To move
+the format-2 implementation, even when optional query optimizations and derived statistics are disabled. To move
 format-6 data to an older release, export RDF with a format-6-capable reader, then import it into a fresh repository created
 by the older code. A backup of the format-6 directory remains format 6 and cannot be opened by the older reader.
 

@@ -488,14 +488,7 @@ public class CreateServletTest {
 				.contains("15000")
 				.contains("valueHashCacheEnabled")
 				.contains("inlineLiterals")
-				.contains("sketchEstimatorEnabled")
-				.doesNotContain("sketchEstimatorSubjectBucketCount")
-				.doesNotContain("sketchEstimatorPredicateBucketCount")
-				.doesNotContain("sketchEstimatorObjectBucketCount")
-				.doesNotContain("sketchEstimatorContextBucketCount")
-				.doesNotContain("sketchEstimatorContextPairSketchesEnabled")
-				.contains("sketchEstimatorThrottleEveryN")
-				.contains("sketchEstimatorThrottleMillis")
+				.doesNotContain("sketchEstimator")
 				.contains("optimizerSamplingEnabled")
 				.contains("optimizerSamplingMaxMillis")
 				.contains("optimizerSamplingMaxRows")
@@ -507,9 +500,6 @@ public class CreateServletTest {
 		assertThat(invokeBooleanGetter(sailConfig, "getNoReadahead")).isTrue();
 		assertThat(invokeBooleanGetter(sailConfig, "getValueHashCacheEnabled")).isTrue();
 		assertThat(invokeBooleanGetter(sailConfig, "getInlineLiterals")).isFalse();
-		assertThat(invokeObjectGetter(sailConfig, "getSketchEstimatorEnabled")).isEqualTo(Boolean.TRUE);
-		assertThat(invokeLongGetter(sailConfig, "getSketchEstimatorThrottleEveryN")).isEqualTo(17L);
-		assertThat(invokeLongGetter(sailConfig, "getSketchEstimatorThrottleMillis")).isEqualTo(3L);
 		assertThat(invokeBooleanGetter(sailConfig, "getOptimizerSamplingEnabled")).isFalse();
 		assertThat(invokeLongGetter(sailConfig, "getOptimizerSamplingMaxMillis")).isEqualTo(9L);
 		assertThat(invokeIntGetter(sailConfig, "getOptimizerSamplingMaxRows")).isEqualTo(11);

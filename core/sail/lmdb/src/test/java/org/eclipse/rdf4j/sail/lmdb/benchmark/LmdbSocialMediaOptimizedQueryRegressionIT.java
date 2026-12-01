@@ -43,7 +43,6 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -69,7 +68,6 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 9;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;
@@ -116,7 +114,6 @@ class LmdbSocialMediaOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = Theme.SOCIAL_MEDIA.name();
 		state.z_queryIndex = 10;
-		state.sketchEstimatorEnabled = true;
 
 		state.loadSelectedThemeOnly = true;
 		state.rebuildStoreBeforeSetup = true;

@@ -39,10 +39,6 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -221,7 +217,6 @@ class LmdbLegacyFileLifecycleTest {
 				assertLegacy(legacy);
 				if (enabled) {
 					assertRows(store, rows);
-					store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
 				}
 			}
 		}
@@ -229,13 +224,9 @@ class LmdbLegacyFileLifecycleTest {
 	}
 
 	private static void assertRows(LmdbStore store, int rows) throws Exception {
-		assertTrue(store.awaitSketchesReady(20, TimeUnit.SECONDS), "the synopsis must be current after readiness");
-		SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-		QuadEvidence evidence = estimator.synopsisService()
-				.probe(new QuadProbe(QuadProbe.PREDICATE,
-						QuadProbe.SUBJECT, 0L, QuadValueHash.hash(P), 0L, 0L, estimator.quadSnapshotIdentity()));
-		assertTrue(evidence.usable(), "the query must not use unavailable or stale evidence");
-		assertEquals((double) rows, evidence.rows().estimate(), 0.0d);
+		try (var connection = store.getConnection()) {
+			assertEquals(rows, connection.size());
+		}
 	}
 
 	private static void assertLegacy(Path legacy) throws Exception {
@@ -245,8 +236,7 @@ class LmdbLegacyFileLifecycleTest {
 
 	private static LmdbStoreConfig config(boolean enabled) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(enabled)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L);
+				.setSketchEstimatorEnabled(enabled);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}

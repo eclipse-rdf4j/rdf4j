@@ -82,7 +82,7 @@ class LmdbTemporalFiniteFilterCostingTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern scheduled = new StatementPattern(Var.of("service"),
 					Var.of("scheduledTimePredicate", SCHEDULED_TIME), Var.of("time"));
@@ -142,7 +142,7 @@ class LmdbTemporalFiniteFilterCostingTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern scheduled = new StatementPattern(Var.of("service"),
 					Var.of("scheduledTimePredicate", SCHEDULED_TIME), Var.of("time"));
@@ -199,7 +199,7 @@ class LmdbTemporalFiniteFilterCostingTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern scheduled = new StatementPattern(Var.of("service"),
 					Var.of("scheduledTimePredicate", SCHEDULED_TIME), Var.of("time"));
@@ -315,7 +315,7 @@ class LmdbTemporalFiniteFilterCostingTest {
 				}
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			StatementPattern scheduled = new StatementPattern(Var.of("service"),
 					Var.of("scheduledTimePredicate", SCHEDULED_TIME), Var.of("time"));

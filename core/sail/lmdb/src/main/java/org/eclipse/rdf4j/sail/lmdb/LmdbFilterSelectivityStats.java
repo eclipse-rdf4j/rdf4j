@@ -16,10 +16,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -30,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -81,8 +81,6 @@ import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorSidecar;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchFootprint;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchRebuildObserver;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -94,12 +92,10 @@ class LmdbFilterSelectivityStats
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final String SIDECAR_SUFFIX = ".filters";
-	private static final String COLD_SYNOPSIS_SUFFIX = ".cold";
 	private static final int PERSIST_VERSION = 8;
 	private static final int SAMPLE_RESERVOIR_SIZE = 256;
 	private static final int ZERO_HIT_SAMPLE_MIN_EVIDENCE = SAMPLE_RESERVOIR_SIZE;
 	private static final int MIN_SAMPLED_EVIDENCE_TO_OUTRANK_HEURISTIC = 33;
-	private static final int COLD_SYNOPSIS_MIN_MATCHING_ROWS = 32;
 	private static final double LOW_BENEFIT_ROWS_THRESHOLD = 32.0d;
 	private static final double LOW_BENEFIT_RATIO_THRESHOLD = 0.25d;
 	private static final double FULL_SCAN_ROW_BUDGET = 1_000_000.0d;
@@ -112,15 +108,11 @@ class LmdbFilterSelectivityStats
 	private final TripleStore tripleStore;
 	private final ValueStore valueStore;
 	private final Path sidecarPath;
-	private final Path coldSynopsisPath;
 	private final EstimatorSidecar alternateFilterSlot;
-	private final EstimatorSidecar alternateColdSlot;
 	private boolean alternateFilterFailureLogged;
-	private boolean alternateColdFailureLogged;
 	private final Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier;
 	private final LongSupplier statementMutationStampSupplier;
 	private final boolean adaptiveEvidenceAllowed;
-	private final int coldSynopsisCapacity;
 	private final boolean optimizerSamplingEnabled;
 	private final long optimizerSamplingMaxMillis;
 	private final int optimizerSamplingMaxRows;
@@ -143,19 +135,15 @@ class LmdbFilterSelectivityStats
 	private boolean dirty;
 	private long appliedStatementMutationStamp;
 	private boolean stampRegressionWarned;
-	private ColdFilterSynopsis coldSynopsis;
-	private long coldSynopsisMutationVersion = -1L;
-	private long coldSynopsisStatementMutationStamp = -1L;
-	private boolean coldSynopsisDirty;
 	private long backgroundSamplingSequence;
 	private long planningRevision;
 	private long runtimeTargetGeneration;
 	/**
 	 * Set when a reset exits abruptly and cleared by the next reset that completes. While set, learned counts, sampled
-	 * pass ratios and the cold synopsis are withheld from readers, leases, sample publication and persistence; native
-	 * probes of the committed data stay available. Written only while holding this monitor, in the same critical
-	 * section as the revision advances of the failed reset. Every reader or publisher that can expose learned state
-	 * consults it under this monitor; it is volatile only because unsynchronized admission checks also read it through
+	 * pass ratios are withheld from readers, leases, sample publication and persistence; native probes of the committed
+	 * data stay available. Written only while holding this monitor, in the same critical section as the revision
+	 * advances of the failed reset. Every reader or publisher that can expose learned state consults it under this
+	 * monitor; it is volatile only because unsynchronized admission checks also read it through
 	 * {@link #adaptiveEvidenceAllowed()}.
 	 */
 	private volatile boolean learnedStateUnavailable;
@@ -175,12 +163,6 @@ class LmdbFilterSelectivityStats
 	}
 
 	private long statisticsRevision;
-	/*
-	 * Version of what a cold-synopsis read answers at an unchanged data revision: advanced whenever the synopsis, its
-	 * validity coordinates, the applied statement stamp, the statistics revision or the provider's availability change.
-	 * A planning that read the cold synopsis is guarded by it instead of re-evaluating the synopsis.
-	 */
-	private long coldSynopsisVersion;
 	/** Foreground (planning-time) live samples attempted; a replay must never take one. */
 	private final AtomicLong foregroundSampleAttempts = new AtomicLong();
 
@@ -207,89 +189,60 @@ class LmdbFilterSelectivityStats
 			boolean backgroundRawSamplingEnabled,
 			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier) {
 		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, 0);
+				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, () -> true);
 	}
 
 	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
 			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
 			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity) {
-		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, coldSynopsisCapacity,
-				() -> true);
-	}
-
-	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
-			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
-			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity,
+			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier) {
 		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, coldSynopsisCapacity,
+				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier,
 				adaptiveEvidenceAllowedSupplier, () -> latestStatementMutationStamp(tripleStore));
 	}
 
 	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
 			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
 			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity,
+			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LongSupplier statementMutationStampSupplier) {
 		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, coldSynopsisCapacity,
+				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier,
 				adaptiveEvidenceAllowedSupplier, statementMutationStampSupplier, null);
 	}
 
 	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
 			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
 			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity,
+			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LongSupplier statementMutationStampSupplier,
 			EstimatorPersistenceLocation alternateLocation) {
 		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, coldSynopsisCapacity,
+				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier,
 				adaptiveEvidenceAllowedSupplier, statementMutationStampSupplier, alternateLocation, true);
-	}
-
-	/** Controls cold import independently; this compatibility overload retains normal learned-payload loading. */
-	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
-			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
-			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity,
-			BooleanSupplier adaptiveEvidenceAllowedSupplier, LongSupplier statementMutationStampSupplier,
-			EstimatorPersistenceLocation alternateLocation, boolean loadPriorOwnerColdSynopsis) {
-		this(estimatorPath, tripleStore, valueStore, optimizerSamplingEnabled, optimizerSamplingMaxMillis,
-				optimizerSamplingMaxRows, backgroundRawSamplingEnabled, snapshotIdentitySupplier, coldSynopsisCapacity,
-				adaptiveEvidenceAllowedSupplier, statementMutationStampSupplier, alternateLocation,
-				loadPriorOwnerColdSynopsis, true);
 	}
 
 	/**
 	 * Import decisions are independent of current-owner observation admission. Compatible older writers cannot update
 	 * the newer statement journal, so a verified legacy owner must withhold every prior learned payload section until
-	 * its own source-qualified observations teach the service. Cold synopsis import remains a separate decision.
+	 * its own source-qualified observations teach the service.
 	 */
 	LmdbFilterSelectivityStats(Path estimatorPath, TripleStore tripleStore, ValueStore valueStore,
 			boolean optimizerSamplingEnabled, long optimizerSamplingMaxMillis, int optimizerSamplingMaxRows,
 			boolean backgroundRawSamplingEnabled,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier, int coldSynopsisCapacity,
+			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LongSupplier statementMutationStampSupplier,
-			EstimatorPersistenceLocation alternateLocation, boolean loadPriorOwnerColdSynopsis,
-			boolean loadPriorOwnerLearnedEvidence) {
+			EstimatorPersistenceLocation alternateLocation, boolean loadPriorOwnerLearnedEvidence) {
 		this.sidecarPath = estimatorPath == null ? null
 				: estimatorPath.resolveSibling(estimatorPath.getFileName().toString() + SIDECAR_SUFFIX);
-		this.coldSynopsisPath = estimatorPath == null ? null
-				: estimatorPath.resolveSibling(
-						estimatorPath.getFileName().toString() + COLD_SYNOPSIS_SUFFIX);
 		this.alternateFilterSlot = alternateLocation == null ? null
 				: new EstimatorSidecar(alternateLocation, estimatorPath, EstimatorSidecar.Channel.FILTER);
-		this.alternateColdSlot = alternateLocation == null ? null
-				: new EstimatorSidecar(alternateLocation, estimatorPath, EstimatorSidecar.Channel.COLD);
 		this.snapshotIdentitySupplier = Objects.requireNonNull(snapshotIdentitySupplier, "snapshotIdentitySupplier");
 		this.statementMutationStampSupplier = Objects.requireNonNull(statementMutationStampSupplier,
 				"statementMutationStampSupplier");
 		this.appliedStatementMutationStamp = requireStatementMutationStamp(statementMutationStampSupplier.getAsLong());
 		this.adaptiveEvidenceAllowed = readAdaptiveEvidenceAllowed(adaptiveEvidenceAllowedSupplier);
-		this.coldSynopsisCapacity = Math.clamp(coldSynopsisCapacity, 0, ColdFilterSynopsis.MAX_CAPACITY);
 		this.tripleStore = Objects.requireNonNull(tripleStore, "tripleStore");
 		this.valueStore = Objects.requireNonNull(valueStore, "valueStore");
 		this.optimizerSamplingEnabled = optimizerSamplingEnabled;
@@ -298,9 +251,6 @@ class LmdbFilterSelectivityStats
 		this.backgroundRawSamplingEnabled = backgroundRawSamplingEnabled;
 		if (loadPriorOwnerLearnedEvidence && adaptiveEvidenceAllowed) {
 			loadIfPresent();
-		}
-		if (loadPriorOwnerColdSynopsis) {
-			loadColdSynopsisIfPresent();
 		}
 	}
 
@@ -345,7 +295,6 @@ class LmdbFilterSelectivityStats
 			clearLearnedState();
 			completed = true;
 		} finally {
-			coldSynopsisVersion++;
 			if (completed) {
 				learnedStateUnavailable = false;
 			} else {
@@ -372,8 +321,7 @@ class LmdbFilterSelectivityStats
 		boolean hasPersistedStats = !learnedByFilter.isEmpty() || !learnedByTemplate.isEmpty()
 				|| !learnedByPattern.isEmpty() || !learnedBySurface.isEmpty() || !sampledByFilter.isEmpty();
 		boolean hasVolatileStats = !backgroundSamplingRequests.isEmpty() || !expectedRuntimeRowsByPattern.isEmpty();
-		boolean hasColdSynopsis = coldSynopsis != null;
-		if (!hasPersistedStats && !hasVolatileStats && !hasColdSynopsis) {
+		if (!hasPersistedStats && !hasVolatileStats) {
 			return;
 		}
 		learnedByFilter.clear();
@@ -383,17 +331,10 @@ class LmdbFilterSelectivityStats
 		sampledByFilter.clear();
 		backgroundSamplingRequests.clear();
 		expectedRuntimeRowsByPattern.clear();
-		coldSynopsis = null;
-		coldSynopsisMutationVersion = -1L;
-		coldSynopsisStatementMutationStamp = -1L;
-		if (hasColdSynopsis) {
-			coldSynopsisDirty = true;
-			deleteColdSynopsisSidecar();
-		}
 		if (hasPersistedStats) {
 			dirty = true;
 		}
-		if (hasPersistedStats || hasColdSynopsis) {
+		if (hasPersistedStats) {
 			planningRevision++;
 		}
 	}
@@ -463,20 +404,6 @@ class LmdbFilterSelectivityStats
 		}
 		advanceAppliedStatementMutationStamp(committedStatementMutationStamp);
 		reset();
-	}
-
-	SketchRebuildObserver coldSynopsisRebuildObserver() {
-		return coldSynopsisCapacity <= 0 ? null : ColdSynopsisRebuildObservation::new;
-	}
-
-	synchronized Optional<SketchFootprint> coldSynopsisFootprint() {
-		SketchSnapshotIdentity identity = currentSnapshotIdentity();
-		if (learnedStateUnavailable || coldSynopsis == null || identity == null
-				|| identity.mutationVersion() != coldSynopsisMutationVersion
-				|| coldSynopsisStatementMutationStamp != appliedStatementMutationStamp) {
-			return Optional.empty();
-		}
-		return Optional.of(coldSynopsis.footprint());
 	}
 
 	@Override
@@ -709,16 +636,6 @@ class LmdbFilterSelectivityStats
 		return planningRevision;
 	}
 
-	synchronized long coldSynopsisVersion() {
-		return coldSynopsisVersion;
-	}
-
-	/** The mutation version of the snapshot identity a cold-synopsis read is validated against, or -1. */
-	long coldSynopsisIdentityVersion() {
-		SketchSnapshotIdentity identity = currentSnapshotIdentity();
-		return identity == null ? -1L : identity.mutationVersion();
-	}
-
 	synchronized long[] learnedStateSizes() {
 		return new long[] { learnedByFilter.size(), learnedByTemplate.size(), learnedByPattern.size(),
 				learnedBySurface.size(), sampledByFilter.size(), backgroundSamplingRequests.size(),
@@ -935,46 +852,6 @@ class LmdbFilterSelectivityStats
 		}
 	}
 
-	public EvaluationStatistics.FilterPassEstimate estimateSnapshotFilterPass(Filter filter,
-			StatementPattern pattern) {
-		if (coldSynopsisCapacity <= 0 || !supportsColdSynopsis(filter, pattern) || samplingViewSupplier == null) {
-			return unknownFilterPassEstimate();
-		}
-
-		try (LmdbSailStore.DatasetAdmission admission = samplingViewSupplier.get()) {
-			LmdbSailStore.ReadView view = admission.view();
-			if (!view.isCurrentForStatistics()) {
-				return unknownFilterPassEstimate();
-			}
-			ColdSamplingCandidate candidate = coldSamplingCandidate(view.valueSnapshot(), filter, pattern);
-			if (candidate == null) {
-				return unknownFilterPassEstimate();
-			}
-			ColdFilterSynopsis synopsis;
-			long revision;
-			SketchSnapshotIdentity identity = currentSnapshotIdentity();
-			synchronized (this) {
-				LmdbPlanningReadLog.coldSynopsis(this, coldSynopsisVersion,
-						identity == null ? -1L : identity.mutationVersion());
-				if (learnedStateUnavailable || coldSynopsis == null || identity == null
-						|| identity.mutationVersion() != coldSynopsisMutationVersion
-						|| coldSynopsisStatementMutationStamp != appliedStatementMutationStamp) {
-					return unknownFilterPassEstimate();
-				}
-				synopsis = coldSynopsis;
-				revision = statisticsRevision;
-			}
-			EvaluationStatistics.FilterPassEstimate estimate = evaluateColdSynopsis(view.valueSnapshot(), candidate,
-					synopsis);
-			synchronized (this) {
-				// A failed reset advances the statistics revision, so an estimate begun before it is withheld too.
-				return statisticsRevision == revision && view.isCurrentForStatistics()
-						? estimate
-						: unknownFilterPassEstimate();
-			}
-		}
-	}
-
 	/**
 	 * Proves that a filter rejects every row from a small statement-pattern surface.
 	 *
@@ -989,7 +866,7 @@ class LmdbFilterSelectivityStats
 	 * from a walk that completed under its own bound.
 	 */
 	boolean isExactBoundedFilterZero(Filter filter, StatementPattern pattern, int maxScannedRows) {
-		if (maxScannedRows <= 0 || !supportsColdSynopsis(filter, pattern) || samplingViewSupplier == null) {
+		if (maxScannedRows <= 0 || !supportsExactFilterProbe(filter, pattern) || samplingViewSupplier == null) {
 			return false;
 		}
 		Filter probeFilter = new Filter(pattern.clone(), filter.getCondition().clone());
@@ -1020,7 +897,7 @@ class LmdbFilterSelectivityStats
 	private ExactZeroProbe exactBoundedFilterZero(LmdbSailStore.ReadView view, Filter filter, StatementPattern pattern,
 			int maxScannedRows) {
 		ValueStore.ReadSnapshot values = view.valueSnapshot();
-		ColdSamplingCandidate candidate = coldSamplingCandidate(values, filter, pattern);
+		ExactFilterCandidate candidate = exactFilterCandidate(values, filter, pattern);
 		if (candidate == null) {
 			return ExactZeroProbe.INCONCLUSIVE;
 		}
@@ -1042,7 +919,7 @@ class LmdbFilterSelectivityStats
 						if (++scannedRows > maxScannedRows) {
 							return ExactZeroProbe.INCONCLUSIVE;
 						}
-						if (!matchesColdPattern(candidate, row[TripleIndex.SUBJ_IDX], row[TripleIndex.PRED_IDX],
+						if (!matchesExactProbePattern(candidate, row[TripleIndex.SUBJ_IDX], row[TripleIndex.PRED_IDX],
 								row[TripleIndex.OBJ_IDX], row[TripleIndex.CONTEXT_IDX])) {
 							continue;
 						}
@@ -1096,7 +973,7 @@ class LmdbFilterSelectivityStats
 
 		Filter synthetic = new Filter(pattern.clone(), condition.clone());
 		PlanningGraphDomains.copy(pattern, synthetic);
-		if (!supportsColdSynopsis(synthetic, pattern)) {
+		if (!supportsExactFilterProbe(synthetic, pattern)) {
 			return DistinctFilterValues.unavailable();
 		}
 		FilterSurfaceKey surface = exactSurfaceKey(synthetic);
@@ -1128,7 +1005,7 @@ class LmdbFilterSelectivityStats
 			ValueExpr condition,
 			String bindingName, int maximumDistinctValues, int valueComponent, Filter synthetic) {
 		ValueStore.ReadSnapshot values = view.valueSnapshot();
-		ColdSamplingCandidate candidate = coldSamplingCandidate(values, synthetic, pattern);
+		ExactFilterCandidate candidate = exactFilterCandidate(values, synthetic, pattern);
 		if (candidate == null) {
 			return DistinctFilterValues.unavailable();
 		}
@@ -1166,7 +1043,7 @@ class LmdbFilterSelectivityStats
 						if (support.size() > maximumDistinctValues) {
 							return DistinctFilterValues.supportLimit();
 						}
-						if (!matchesColdPattern(candidate, row[TripleStore.SUBJ_IDX],
+						if (!matchesExactProbePattern(candidate, row[TripleStore.SUBJ_IDX],
 								row[TripleStore.PRED_IDX], row[TripleStore.OBJ_IDX],
 								row[TripleStore.CONTEXT_IDX])) {
 							continue;
@@ -1195,11 +1072,8 @@ class LmdbFilterSelectivityStats
 
 	/**
 	 * Identity that keys the exact storage probes (bounded zero proofs and COMPLETE stored-term enumerations). Those
-	 * probes are facts about the committed data, so they follow the admitted native transaction ID, which every commit
-	 * advances, and not {@link #currentSnapshotIdentity()}: the learned-statistics identity is the sketch synopsis
-	 * identity when the sketch estimator is on, which only moves when a background rebuild publishes, and the statement
-	 * mutation stamp otherwise, which is static while the Frontier journal is disabled. The store id components are
-	 * constant because the probe caches belong to one store instance.
+	 * probes are facts about the committed data, so they follow the admitted native transaction ID. Learned evidence
+	 * instead uses the durable statement-mutation stamp. These caches belong to one store instance.
 	 */
 	private SketchSnapshotIdentity probeSnapshotIdentity(LmdbSailStore.ReadView view) {
 		return new SketchSnapshotIdentity(0L, 0L, view.tripleTxn().nativeTransactionId());
@@ -1321,7 +1195,7 @@ class LmdbFilterSelectivityStats
 			observer.persistRequested();
 		}
 		// Never write the retained state of a failed reset; the reconciling reset persists the cleared state.
-		if (learnedStateUnavailable || !dirty && !coldSynopsisDirty) {
+		if (learnedStateUnavailable || !dirty) {
 			return;
 		}
 
@@ -1331,9 +1205,6 @@ class LmdbFilterSelectivityStats
 		}
 		if (dirty && adaptiveEvidenceAllowed() && persistFilterSidecar(snapshotIdentity)) {
 			dirty = false;
-		}
-		if (coldSynopsisDirty && persistColdSynopsis(snapshotIdentity)) {
-			coldSynopsisDirty = false;
 		}
 	}
 
@@ -1350,18 +1221,19 @@ class LmdbFilterSelectivityStats
 				return false;
 			}
 		}
-		Path tempPath = sidecarPath.resolveSibling(sidecarPath.getFileName().toString() + ".tmp");
-		try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(tempPath))) {
-			writeFilterPayload(out, snapshotIdentity);
+		UUID owner = new UUID(snapshotIdentity.storeIdHigh(), snapshotIdentity.storeIdLow());
+		try {
+			EstimatorSidecar.writeDirect(sidecarPath, input -> hasSidecarOwner(input, owner),
+					out -> writeFilterPayload(out, snapshotIdentity));
+			return true;
 		} catch (IOException e) {
-			try {
-				Files.deleteIfExists(tempPath);
-			} catch (IOException ignored) {
-				// ignored
-			}
 			return false;
 		}
-		return replaceAtomically(tempPath, sidecarPath);
+	}
+
+	static boolean hasSidecarOwner(DataInputStream input, UUID owner) throws IOException {
+		return input.readInt() == PERSIST_VERSION && input.readLong() == owner.getMostSignificantBits()
+				&& input.readLong() == owner.getLeastSignificantBits() && input.readLong() >= 0L;
 	}
 
 	private void writeFilterPayload(DataOutputStream out, SketchSnapshotIdentity snapshotIdentity) throws IOException {
@@ -1397,93 +1269,9 @@ class LmdbFilterSelectivityStats
 		}
 	}
 
-	private void logAlternateColdFailure(IOException failure) {
-		if (!alternateColdFailureLogged) {
-			alternateColdFailureLogged = true;
-			logger.warn("Cold filter sidecar persistence is unavailable", failure);
-		}
-	}
-
-	private boolean persistColdSynopsis(SketchSnapshotIdentity snapshotIdentity) {
-		if (coldSynopsisPath == null) {
-			return false;
-		}
-		if (coldSynopsis == null || coldSynopsisMutationVersion != snapshotIdentity.mutationVersion()
-				|| coldSynopsisStatementMutationStamp != appliedStatementMutationStamp) {
-			coldSynopsis = null;
-			coldSynopsisMutationVersion = -1L;
-			coldSynopsisStatementMutationStamp = -1L;
-			coldSynopsisVersion++;
-			deleteColdSynopsisSidecar();
-			return true;
-		}
-		if (alternateColdSlot != null) {
-			try {
-				byte[] serialized = coldSynopsis.serialize(snapshotIdentity, coldSynopsisStatementMutationStamp);
-				alternateColdSlot.write(out -> out.write(serialized));
-				return true;
-			} catch (IOException e) {
-				logAlternateColdFailure(e);
-				return false;
-			}
-		}
-
-		Path tempPath = coldSynopsisPath.resolveSibling(coldSynopsisPath.getFileName().toString() + ".tmp");
-		try {
-			byte[] serialized = coldSynopsis.serialize(snapshotIdentity, coldSynopsisStatementMutationStamp);
-			Files.write(tempPath, serialized);
-		} catch (IOException e) {
-			try {
-				Files.deleteIfExists(tempPath);
-			} catch (IOException ignored) {
-				// ignored
-			}
-			return false;
-		}
-		return replaceAtomically(tempPath, coldSynopsisPath);
-	}
-
-	private static boolean replaceAtomically(Path tempPath, Path targetPath) {
-		try {
-			Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-			return true;
-		} catch (IOException atomicMoveFailure) {
-			try {
-				Files.move(tempPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
-				return true;
-			} catch (IOException moveFailure) {
-				try {
-					Files.deleteIfExists(tempPath);
-				} catch (IOException ignored) {
-					// ignored
-				}
-				return false;
-			}
-		}
-	}
-
-	private void deleteColdSynopsisSidecar() {
-		if (coldSynopsisPath == null) {
-			return;
-		}
-		if (alternateColdSlot != null) {
-			try {
-				alternateColdSlot.deleteIfOwned();
-			} catch (IOException e) {
-				logAlternateColdFailure(e);
-			}
-			return;
-		}
-		try {
-			Files.deleteIfExists(coldSynopsisPath);
-			Files.deleteIfExists(coldSynopsisPath.resolveSibling(coldSynopsisPath.getFileName().toString() + ".tmp"));
-		} catch (IOException e) {
-			logger.debug("Unable to delete stale cold filter synopsis {}", coldSynopsisPath, e);
-		}
-	}
-
 	private void loadIfPresent() {
-		if (sidecarPath == null || (alternateFilterSlot == null && !Files.isRegularFile(sidecarPath))) {
+		if (sidecarPath == null
+				|| (alternateFilterSlot == null && !Files.isRegularFile(sidecarPath, LinkOption.NOFOLLOW_LINKS))) {
 			return;
 		}
 
@@ -1511,7 +1299,7 @@ class LmdbFilterSelectivityStats
 		int persistedVersion;
 		try (EstimatorSidecar.Payload envelope = alternateFilterSlot == null ? null : alternateFilterSlot.open();
 				DataInputStream in = alternateFilterSlot == null
-						? new DataInputStream(Files.newInputStream(sidecarPath))
+						? new DataInputStream(Files.newInputStream(sidecarPath, LinkOption.NOFOLLOW_LINKS))
 						: envelope == null ? null : envelope.input()) {
 			if (in == null) {
 				return;
@@ -1616,47 +1404,6 @@ class LmdbFilterSelectivityStats
 		}
 	}
 
-	private void loadColdSynopsisIfPresent() {
-		if (coldSynopsisCapacity <= 0 || coldSynopsisPath == null
-				|| (alternateColdSlot == null && !Files.isRegularFile(coldSynopsisPath))) {
-			return;
-		}
-		SketchSnapshotIdentity identity = currentSnapshotIdentity();
-		if (identity == null) {
-			return;
-		}
-		try {
-			byte[] serialized;
-			if (alternateColdSlot != null) {
-				try (EstimatorSidecar.Payload envelope = alternateColdSlot.open()) {
-					if (envelope == null
-							|| envelope.payloadLength() > ColdFilterSynopsis.maxSerializedBytes(coldSynopsisCapacity)) {
-						return;
-					}
-					serialized = envelope.input().readNBytes((int) envelope.payloadLength());
-					envelope.verify();
-				}
-			} else {
-				long length = Files.size(coldSynopsisPath);
-				if (length < 0L || length > ColdFilterSynopsis.maxSerializedBytes(coldSynopsisCapacity)) {
-					return;
-				}
-				serialized = Files.readAllBytes(coldSynopsisPath);
-			}
-			ColdFilterSynopsis loaded = ColdFilterSynopsis.deserialize(serialized, identity,
-					appliedStatementMutationStamp, coldSynopsisCapacity);
-			synchronized (this) {
-				coldSynopsis = loaded;
-				coldSynopsisVersion++;
-				coldSynopsisMutationVersion = identity.mutationVersion();
-				coldSynopsisStatementMutationStamp = appliedStatementMutationStamp;
-				coldSynopsisDirty = false;
-			}
-		} catch (IOException | RuntimeException e) {
-			logger.debug("Ignoring invalid cold filter synopsis {}", coldSynopsisPath, e);
-		}
-	}
-
 	private SamplingCandidate samplingCandidate(Filter filter, StatementPattern pattern, PatternFilterKey key) {
 		long subjId;
 		long predId;
@@ -1681,7 +1428,7 @@ class LmdbFilterSelectivityStats
 				contextId, expectedRuntimeRows, expectedBenefitRows);
 	}
 
-	private ColdSamplingCandidate coldSamplingCandidate(ValueStore.ReadSnapshot snapshot, Filter filter,
+	private ExactFilterCandidate exactFilterCandidate(ValueStore.ReadSnapshot snapshot, Filter filter,
 			StatementPattern pattern) {
 		long subjId;
 		long predId;
@@ -1699,57 +1446,11 @@ class LmdbFilterSelectivityStats
 				|| contextId == MISSING_VALUE_ID) {
 			return null;
 		}
-		return new ColdSamplingCandidate(pattern.clone(), filter.getCondition().clone(), subjId, predId, objId,
+		return new ExactFilterCandidate(pattern.clone(), filter.getCondition().clone(), subjId, predId, objId,
 				contextId);
 	}
 
-	private EvaluationStatistics.FilterPassEstimate evaluateColdSynopsis(ValueStore.ReadSnapshot snapshot,
-			ColdSamplingCandidate candidate,
-			ColdFilterSynopsis synopsis) {
-		DefaultEvaluationStrategy strategy = samplingStrategy();
-		QueryValueEvaluationStep condition = prepareCondition(strategy, candidate.condition);
-		if (condition == null) {
-			return unknownFilterPassEstimate();
-		}
-
-		long matchingRows = 0L;
-		long passedRows = 0L;
-		for (int i = 0; i < synopsis.retainedRows(); i++) {
-			checkSamplingQueryDeadline();
-			long subject = synopsis.subjectAt(i);
-			long predicate = synopsis.predicateAt(i);
-			long object = synopsis.objectAt(i);
-			long context = synopsis.contextAt(i);
-			if (!matchesColdPattern(candidate, subject, predicate, object, context)) {
-				continue;
-			}
-			matchingRows++;
-			try {
-				BindingSet bindings = toBindingSet(snapshot, candidate.pattern, subject, predicate, object, context);
-				if (strategy.isTrue(condition, bindings)) {
-					passedRows++;
-				}
-			} catch (QueryInterruptedException | LmdbSailStore.MapResizeConflictException failure) {
-				throw failure;
-			} catch (ValueExprEvaluationException e) {
-				// RDF4J query execution treats expression errors as filtered rows.
-			} catch (IOException | RuntimeException e) {
-				return unknownFilterPassEstimate();
-			}
-		}
-
-		if (matchingRows < COLD_SYNOPSIS_MIN_MATCHING_ROWS
-				|| passedRows == 0L && !synopsis.complete() && matchingRows < ZERO_HIT_SAMPLE_MIN_EVIDENCE) {
-			return unknownFilterPassEstimate();
-		}
-		double passRatio = (double) passedRows / matchingRows;
-		EvaluationStatistics.FilterPassEstimate.Source source = synopsis.complete()
-				? EvaluationStatistics.FilterPassEstimate.Source.EXACT
-				: EvaluationStatistics.FilterPassEstimate.Source.SAMPLED;
-		return new EvaluationStatistics.FilterPassEstimate(passRatio, source, matchingRows);
-	}
-
-	private boolean matchesColdPattern(ColdSamplingCandidate candidate, long subject, long predicate, long object,
+	private boolean matchesExactProbePattern(ExactFilterCandidate candidate, long subject, long predicate, long object,
 			long context) {
 		if (candidate.subjId != LmdbValue.UNKNOWN_ID && candidate.subjId != subject
 				|| candidate.predId != LmdbValue.UNKNOWN_ID && candidate.predId != predicate
@@ -2551,7 +2252,7 @@ class LmdbFilterSelectivityStats
 		return supported[0];
 	}
 
-	private boolean supportsColdSynopsis(Filter filter, StatementPattern pattern) {
+	private boolean supportsExactFilterProbe(Filter filter, StatementPattern pattern) {
 		if (!LmdbPlanningGraphEvidence.allows(filter) || filter.getCondition() == null
 				|| !LmdbPlanningGraphEvidence.allows(pattern)
 				|| pattern.getBindingNames().isEmpty()
@@ -2753,73 +2454,6 @@ class LmdbFilterSelectivityStats
 		bindingSet.addBinding(var.getName(), valueStore.getValue(snapshot, valueId));
 	}
 
-	private long statementValueId(Value value) throws IOException {
-		if (value == null) {
-			return 0L;
-		}
-		if (value instanceof LmdbValue lmdbValue && lmdbValue.getInternalID() != LmdbValue.UNKNOWN_ID) {
-			return lmdbValue.getInternalID();
-		}
-		long id = valueStore.getId(value);
-		if (id == LmdbValue.UNKNOWN_ID) {
-			throw new IOException("Statement value has no LMDB identifier");
-		}
-		return id;
-	}
-
-	private final class ColdSynopsisRebuildObservation implements SketchRebuildObserver.RebuildObservation {
-
-		private final ColdFilterSynopsis.Builder builder = ColdFilterSynopsis.builder(coldSynopsisCapacity);
-		private final long statementMutationStampAtStart;
-		private boolean finished;
-
-		private ColdSynopsisRebuildObservation(long startingMutationVersion) {
-			// The estimator supplies the publication version to complete after proving that this version did not drift.
-			synchronized (LmdbFilterSelectivityStats.this) {
-				statementMutationStampAtStart = appliedStatementMutationStamp;
-			}
-		}
-
-		@Override
-		public void statementScanned(Statement statement) {
-			if (finished) {
-				throw new IllegalStateException("Cold synopsis rebuild observation is already finished");
-			}
-			try {
-				builder.offer(statementValueId(statement.getSubject()), statementValueId(statement.getPredicate()),
-						statementValueId(statement.getObject()), statementValueId(statement.getContext()));
-			} catch (IOException e) {
-				throw new UncheckedIOException(e);
-			}
-		}
-
-		@Override
-		public void complete(long publishedMutationVersion) {
-			if (finished) {
-				return;
-			}
-			ColdFilterSynopsis completed = builder.build();
-			synchronized (LmdbFilterSelectivityStats.this) {
-				if (learnedStateUnavailable || statementMutationStampAtStart != appliedStatementMutationStamp) {
-					finished = true;
-					return;
-				}
-				coldSynopsis = completed;
-				coldSynopsisMutationVersion = publishedMutationVersion;
-				coldSynopsisStatementMutationStamp = statementMutationStampAtStart;
-				coldSynopsisDirty = true;
-				coldSynopsisVersion++;
-				planningRevision++;
-			}
-			finished = true;
-		}
-
-		@Override
-		public void abort() {
-			finished = true;
-		}
-	}
-
 	/**
 	 * Adopts the committed statement-mutation stamp. A stamp that moves backwards means the live store is no longer the
 	 * one this evidence was learned on (rebuilt, restored or its journal reset): the learned state is dropped and the
@@ -2836,9 +2470,6 @@ class LmdbFilterSelectivityStats
 						appliedStatementMutationStamp);
 			}
 			reset();
-		}
-		if (appliedStatementMutationStamp != requiredStamp) {
-			coldSynopsisVersion++;
 		}
 		appliedStatementMutationStamp = requiredStamp;
 	}
@@ -2861,11 +2492,6 @@ class LmdbFilterSelectivityStats
 
 	private static boolean isValidPassRatio(double value) {
 		return Double.isFinite(value) && value >= 0.0d && value <= 1.0d;
-	}
-
-	private static EvaluationStatistics.FilterPassEstimate unknownFilterPassEstimate() {
-		return new EvaluationStatistics.FilterPassEstimate(-1.0d,
-				EvaluationStatistics.FilterPassEstimate.Source.UNKNOWN);
 	}
 
 	private static boolean isUsableSampledPassRatio(SampledPassRatio sampled) {
@@ -2893,7 +2519,7 @@ class LmdbFilterSelectivityStats
 			long predId, long objId, long contextId, double expectedRuntimeRows, double expectedBenefitRows) {
 	}
 
-	private record ColdSamplingCandidate(StatementPattern pattern, ValueExpr condition, long subjId, long predId,
+	private record ExactFilterCandidate(StatementPattern pattern, ValueExpr condition, long subjId, long predId,
 			long objId, long contextId) {
 	}
 

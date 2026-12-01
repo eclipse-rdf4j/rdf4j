@@ -59,14 +59,12 @@ class ThemeQueryBenchmarkCurrentBranchEngineIT {
 	void configureProperties() {
 		for (String property : new String[] { "rdf4j.benchmark.profiling",
 				"rdf4j.lmdb.nativeQueryEngine.enabled", ThemeQueryBenchmark.FORCED_EXECUTION_STRATEGY_PROPERTY,
-				ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY,
 				ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY }) {
 			previous.put(property, System.getProperty(property));
 		}
 		System.setProperty("rdf4j.benchmark.profiling", "true");
 		System.clearProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 		System.clearProperty(ThemeQueryBenchmark.FORCED_EXECUTION_STRATEGY_PROPERTY);
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		// Exercise the new benchmark default rather than relying on the JMH @Fork-only override.
 		System.clearProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY);
 		// Preserve the caller's value-overlay setting; it is independent of this engine contract.
@@ -94,7 +92,7 @@ class ThemeQueryBenchmarkCurrentBranchEngineIT {
 				ThemeQueryBenchmark::loadAllThemeDatasets);
 		benchmark.themeName = Theme.MEDICAL_RECORDS.name();
 		benchmark.z_queryIndex = index;
-		benchmark.sketchEstimatorEnabled = false;
+
 		benchmark.queryExplanationLevel = "Telemetry";
 		benchmark.z_z_irMode = "auto";
 		long expected = index == 10 ? 8_335L : 199_461L;

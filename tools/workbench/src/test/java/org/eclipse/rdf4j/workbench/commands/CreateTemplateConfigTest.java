@@ -94,12 +94,12 @@ class CreateTemplateConfigTest {
 	}
 
 	@Test
-	void lmdbTemplateRepositoryDefaultOmitsSketchEstimatorEnabled() throws IOException {
+	void lmdbTemplateIgnoresAnObsoleteSubmittedSketchSetting() throws IOException {
 		CreateTemplateConfig template = CreateTemplateConfig.load("lmdb");
 		Map<String, String> values = defaultTemplateValues(template);
 		values.put("Repository ID", "lmdb-auto");
 		values.put("Repository title", "LMDB auto");
-		values.put("Sketch estimator enabled", "__workbench_unset__");
+		values.put("Sketch estimator enabled", "true");
 
 		String rendered = template.render(values);
 

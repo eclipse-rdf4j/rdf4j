@@ -105,7 +105,7 @@ class LmdbFilterPlanningRevisionTruthTest {
 
 	private static LmdbFilterSelectivityStats stats(Path directory) {
 		return new LmdbFilterSelectivityStats(directory.resolve("planning-revision-truth.rjes"),
-				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 0, () -> true,
+				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, () -> true,
 				() -> 0L);
 	}
 

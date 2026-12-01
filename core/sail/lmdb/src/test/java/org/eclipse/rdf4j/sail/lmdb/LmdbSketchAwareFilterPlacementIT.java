@@ -118,17 +118,18 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenSketchesReady(@TempDir File dataDir)
+	void optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady(@TempDir File dataDir)
 			throws Exception {
 		runPlannerTest(dataDir,
-				"optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenSketchesReady", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+				"optimizedQueryPushesBranchNameFilterOntoLocalPatternWhenFrontierReady", attemptDir -> {
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+						assertEquals(FrontierStatisticsAvailability.READY,
+								store.rebuildFrontierStatistics().availability());
 
 						String query = String.join("\n",
 								"PREFIX lib: <http://example.com/theme/library/>",
@@ -176,10 +177,11 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	void filterCardinalityUsesLocalFilterSelectivityWithoutSketchesReady(@TempDir File dataDir) throws Exception {
+	void filterCardinalityUsesLocalFilterSelectivityWithoutFrontierStatistics(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir,
-				"filterCardinalityUsesLocalFilterSelectivityWithoutSketchesReady", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+				"filterCardinalityUsesLocalFilterSelectivityWithoutFrontierStatistics", attemptDir -> {
+					LmdbStore store = new LmdbStore(attemptDir,
+							frontierConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
@@ -201,7 +203,7 @@ class LmdbSketchAwareFilterPlacementIT {
 									PlanningGraphDomain.defaultGraph(),
 									statistics -> {
 										assertTrue(statistics.supportsFilterSelectivityCosting(),
-												"Expected LMDB to expose local filter selectivity costing before sketches are ready");
+												"Expected LMDB to expose local filter selectivity costing without a Frontier generation");
 										double passRatio = statistics.estimateFilterPassRatio(filter);
 										double baseRows = statistics.getCardinality(filter.getArg());
 										double filteredRows = statistics.getCardinality(filter);
@@ -209,7 +211,7 @@ class LmdbSketchAwareFilterPlacementIT {
 										assertTrue(passRatio > 0.0d && passRatio < 1.0d,
 												"Expected a selective pass ratio for the branch-name filter");
 										assertTrue(filteredRows < baseRows,
-												"Expected filter cardinality to honor local selectivity without requiring sketch-ready join estimation");
+												"Expected filter cardinality to honor local selectivity without requiring mapped Frontier statistics");
 									});
 						});
 					} finally {
@@ -222,7 +224,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	void learnedTemplateStatsApplyWhenExactFilterKeyMisses(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "learnedTemplateStatsApplyWhenExactFilterKeyMisses",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
@@ -284,13 +286,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	@RetriedWithinTimeout
 	void bindingWindowFilterKeepsIncomingValuesBindings(@TempDir File dataDir) throws Exception {
 		assertTestPassesWithinAttempts(dataDir, "bindingWindowFilterKeepsIncomingValuesBindings", attemptDir -> {
-			LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+			LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 
 			try {
 				loadFiniteChainData(repository);
-				store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 				String query = String.join("\n",
 						"PREFIX ex: <urn:test:>",
@@ -317,15 +319,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	@Timeout(45)
 	void finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "finiteFilterAnchorKeepsItsAccessPathAfterDisconnectedPrefix", attemptDir -> {
-			LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+			LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 
 			try {
 				loadValuesLocalityData(repository);
-				var estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-				estimator.rebuild();
-				LmdbPlannerAwait.awaitEstimatorReady(estimator);
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 				String query = String.join("\n",
 						"PREFIX ex: <urn:test:>",
@@ -363,7 +363,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	@Timeout(45)
 	void manyFiniteValuesAnchorsStayNearConsumingPattern(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "manyFiniteValuesAnchorsStayNearConsumingPattern", attemptDir -> {
-			LmdbStoreConfig config = sketchEnabledConfig()
+			LmdbStoreConfig config = frontierConfig()
 					.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 			LmdbStore store = new LmdbStore(attemptDir, config);
 			SailRepository repository = new SailRepository(store);
@@ -371,9 +371,6 @@ class LmdbSketchAwareFilterPlacementIT {
 
 			try {
 				loadValuesLocalityData(repository);
-				var estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-				estimator.rebuild();
-				LmdbPlannerAwait.awaitEstimatorReady(estimator);
 				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 				dirtyFrontierWithUnrelatedBatch(repository);
 				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
@@ -412,7 +409,7 @@ class LmdbSketchAwareFilterPlacementIT {
 	void prefixConditionedLocalFilterFeedbackDoesNotPoisonUnconditionalStats(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir,
 				"prefixConditionedLocalFilterFeedbackDoesNotPoisonUnconditionalStats", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
@@ -455,13 +452,14 @@ class LmdbSketchAwareFilterPlacementIT {
 	void nonLocalEqualityFilterReceivesHeuristicPassRatio(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir, "nonLocalEqualityFilterReceivesHeuristicPassRatio",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
 						loadLibraryData(repository);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+						assertEquals(FrontierStatisticsAvailability.READY,
+								store.rebuildFrontierStatistics().availability());
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
 						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
 
@@ -492,12 +490,12 @@ class LmdbSketchAwareFilterPlacementIT {
 	void socialMediaQ3KeepsPairwiseInequalityOnBindingAssignmentWindow(@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir,
 				"socialMediaQ3KeepsPairwiseInequalityOnBindingAssignmentWindow", attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.SOCIAL_MEDIA);
+						loadThemeDataWithFrontier(repository, store, Theme.SOCIAL_MEDIA);
 						String query = ThemeQueryCatalog.queryFor(Theme.SOCIAL_MEDIA, 3);
 
 						assertCriteriaEventually("social q3 pairwise inequality placement", () -> {
@@ -519,12 +517,13 @@ class LmdbSketchAwareFilterPlacementIT {
 	}
 
 	@RetriedWithinTimeout
-	void optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutSketchesReady(
+	void optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutFrontierStatistics(
 			@TempDir File dataDir) throws Exception {
 		runPlannerTest(dataDir,
-				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutSketchesReady",
+				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsWithoutFrontierStatistics",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir,
+							frontierConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
@@ -579,12 +578,12 @@ class LmdbSketchAwareFilterPlacementIT {
 		runPlannerTest(dataDir,
 				"optimizedMedicalRecordsQ2MovesRecordedOnFilterBeforeOtherMandatoryPatternsInThemeDataset",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.MEDICAL_RECORDS);
+						loadThemeDataWithFrontier(repository, store, Theme.MEDICAL_RECORDS);
 						String query = ThemeQueryCatalog.queryFor(Theme.MEDICAL_RECORDS, 2);
 						EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
 						((LmdbEvaluationStatistics) statistics).bindExecutionSnapshot(OptionalLong.of(0L));
@@ -615,7 +614,7 @@ class LmdbSketchAwareFilterPlacementIT {
 		runPlannerTest(dataDir,
 				"backgroundRawSamplingMovesMedicalRecordedOnFilterBeforeOtherMandatoryPatternsWhenForegroundSamplingDisabled",
 				attemptDir -> {
-					LmdbStoreConfig config = sketchEnabledConfig()
+					LmdbStoreConfig config = frontierConfig()
 							.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 							.setOptimizerSamplingEnabled(false)
 							.setBackgroundRawSamplingMaxMillisPerCycle(0L);
@@ -625,7 +624,6 @@ class LmdbSketchAwareFilterPlacementIT {
 
 					try {
 						loadThemeData(repository, Theme.MEDICAL_RECORDS);
-						store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
 						String query = backgroundSampledRecordedOnQuery();
 
 						TupleExpr optimized = waitForRecordedOnBackgroundSample(repository, store, query);
@@ -677,19 +675,8 @@ class LmdbSketchAwareFilterPlacementIT {
 		});
 	}
 
-	@Test
-	void sketchFixtureRequestsExperimentalPolicyAndAutomaticEstimator() {
-		LmdbStoreConfig config = sketchEnabledConfig();
-		assertTrue(config.isExperimentalQueryOptimizations(), "sketch fixture must request its immutable policy");
-		assertTrue(Boolean.TRUE.equals(config.getSketchEstimatorEnabled()));
-		LmdbStore store = new LmdbStore(config);
-		assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-		assertTrue(store.shouldUseSketchBasedJoinEstimator(0L),
-				"an automatic factory with both prerequisites must select the sketch estimator");
-	}
-
-	private static LmdbStoreConfig sketchEnabledConfig() {
-		LmdbStoreConfig config = new LmdbStoreConfig().setSketchEstimatorEnabled(true);
+	private static LmdbStoreConfig frontierConfig() {
+		LmdbStoreConfig config = new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}
@@ -700,12 +687,12 @@ class LmdbSketchAwareFilterPlacementIT {
 		runPlannerTest(dataDir,
 				"optimizedElectricalGridQ2MovesSubstationNameFilterBeforeTransformerScanInThemeDataset",
 				attemptDir -> {
-					LmdbStore store = new LmdbStore(attemptDir, sketchEnabledConfig());
+					LmdbStore store = new LmdbStore(attemptDir, frontierConfig());
 					SailRepository repository = new SailRepository(store);
 					repository.init();
 
 					try {
-						loadThemeDataWithBulkEstimator(repository, store, Theme.ELECTRICAL_GRID);
+						loadThemeDataWithFrontier(repository, store, Theme.ELECTRICAL_GRID);
 						String query = ThemeQueryCatalog.queryFor(Theme.ELECTRICAL_GRID, 2);
 
 						try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -1080,7 +1067,7 @@ class LmdbSketchAwareFilterPlacementIT {
 		}
 	}
 
-	private static void loadThemeDataWithBulkEstimator(SailRepository repository, LmdbStore store, Theme theme)
+	private static void loadThemeDataWithFrontier(SailRepository repository, LmdbStore store, Theme theme)
 			throws Exception {
 		BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
 		loadThemeData(repository, theme);

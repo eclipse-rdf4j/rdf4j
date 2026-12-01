@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
@@ -33,7 +34,42 @@ class LmdbStoreConfigFrontierTest {
 	}
 
 	@Test
-	void survivingFrontierAndColdFilterControlsRoundTrip() throws Exception {
+	void retiredSketchSettingsDoNotActivateOrSerialize() throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig()
+				.setSketchEstimatorEnabled(true)
+				.setSketchEstimatorThrottleEveryN(12345)
+				.setSketchEstimatorThrottleMillis(7)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.SHADOW);
+		Model model = new LinkedHashModel();
+		Resource node = config.export(model);
+		assertFalse(config.getSketchEstimatorEnabled(), "the compatibility setter must leave V8 disabled");
+		IRI memoryBudget = Values.iri(LmdbStoreSchema.NAMESPACE, "sketchEstimatorMemoryBudgetBytes");
+		IRI coldSynopsisCapacity = Values.iri(LmdbStoreSchema.NAMESPACE, "sketchEstimatorColdSynopsisCapacity");
+		var retired = new IRI[] { LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED,
+				LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS,
+				memoryBudget, coldSynopsisCapacity };
+		for (var predicate : retired) {
+			assertFalse(model.contains(node, predicate, null), predicate::stringValue);
+		}
+
+		model.add(node, LmdbStoreSchema.SKETCH_ESTIMATOR_ENABLED, Values.literal(true));
+		model.add(node, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_EVERY_N, Values.literal(12345));
+		model.add(node, LmdbStoreSchema.SKETCH_ESTIMATOR_THROTTLE_MILLIS, Values.literal(7));
+		model.add(node, memoryBudget, Values.literal(32L * 1024 * 1024));
+		model.add(node, coldSynopsisCapacity, Values.literal(512));
+		LmdbStoreConfig restored = new LmdbStoreConfig();
+		restored.parse(model, node);
+		assertFalse(restored.getSketchEstimatorEnabled(), "historical RDF configuration must leave V8 disabled");
+		assertEquals(FrontierEstimatorMode.SHADOW, restored.getFrontierEstimatorMode());
+		Model exported = new LinkedHashModel();
+		Resource exportedNode = restored.export(exported);
+		for (var predicate : retired) {
+			assertFalse(exported.contains(exportedNode, predicate, null), predicate::stringValue);
+		}
+	}
+
+	@Test
+	void survivingFrontierAndEvidenceControlsRoundTrip() throws Exception {
 		LmdbStoreConfig source = new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.SHADOW)
 				.setFrontierSynopsisBudgetBytes(2_500_000_000L)
 				.setFrontierHeapBudgetBytes(2_147_483_648L)
@@ -42,12 +78,7 @@ class LmdbStoreConfigFrontierTest {
 				.setFrontierPlanCacheMaximumVariants(7)
 				.setFrontierPlanCacheRefreshThreads(2)
 				.setFrontierPlanCacheMaximumCanaryFraction(0.125d)
-				.setSketchEstimatorEnabled(true)
-				.setSketchEstimatorMemoryBudgetBytes(32L * 1024 * 1024)
-				.setSketchEstimatorThrottleEveryN(12345)
-				.setSketchEstimatorThrottleMillis(7)
-				.setSketchEstimatorEvidenceMode("snapshot-only")
-				.setSketchEstimatorColdSynopsisCapacity(512);
+				.setSketchEstimatorEvidenceMode("snapshot-only");
 		Model model = new LinkedHashModel();
 		Resource node = source.export(model);
 		LmdbStoreConfig restored = new LmdbStoreConfig();
@@ -61,12 +92,7 @@ class LmdbStoreConfigFrontierTest {
 		assertEquals(source.getFrontierPlanCacheRefreshThreads(), restored.getFrontierPlanCacheRefreshThreads());
 		assertEquals(source.getFrontierPlanCacheMaximumCanaryFraction(),
 				restored.getFrontierPlanCacheMaximumCanaryFraction());
-		assertEquals(source.getSketchEstimatorEnabled(), restored.getSketchEstimatorEnabled());
-		assertEquals(source.getSketchEstimatorMemoryBudgetBytes(), restored.getSketchEstimatorMemoryBudgetBytes());
-		assertEquals(source.getSketchEstimatorThrottleEveryN(), restored.getSketchEstimatorThrottleEveryN());
-		assertEquals(source.getSketchEstimatorThrottleMillis(), restored.getSketchEstimatorThrottleMillis());
 		assertEquals(source.getSketchEstimatorEvidenceMode(), restored.getSketchEstimatorEvidenceMode());
-		assertEquals(512, restored.getSketchEstimatorColdSynopsisCapacity());
 		Model exported = new LinkedHashModel();
 		restored.export(exported);
 		assertEquals(model.size(), exported.size());

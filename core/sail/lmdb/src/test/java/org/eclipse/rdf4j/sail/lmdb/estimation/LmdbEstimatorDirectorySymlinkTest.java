@@ -13,19 +13,15 @@ package org.eclipse.rdf4j.sail.lmdb.estimation;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.List;
+import java.util.UUID;
 
-import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
@@ -33,38 +29,34 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbEstimatorDirectorySymlinkTest {
+
 	@ParameterizedTest
-	@ValueSource(strings = { "migration", "disabled" })
-	void fencingRefusesSymlinkToForeignSynopsis(String operation,
+	@ValueSource(booleans = { false, true })
+	void resolutionIgnoresRetiredSymlinkToForeignLearnedSidecar(boolean create,
 			@TempDir(cleanup = CleanupMode.NEVER) Path evidence) throws Exception {
-		Path foreign = evidence.resolve("foreign");
-		var vf = SimpleValueFactory.getInstance();
-		var row = vf.createStatement(vf.createIRI("urn:foreign:s"), vf.createIRI("urn:foreign:p"), vf.createLiteral(1));
-		try (SketchBasedJoinEstimator estimator = new SketchBasedJoinEstimator(
-				(s, p, o, c) -> new CloseableIteratorIteration<>(List.of(row).iterator()),
-				SketchBasedJoinEstimator.Config.defaults().withMemoryBudgetBytes(4L * 1024L * 1024L))) {
-			estimator.configurePersistence(foreign, false);
-			estimator.rebuild();
-			estimator.persistIfDirty();
-		}
-		Path snapshot = foreign.resolve("synopsis-v8.bin");
-		byte[] original = Files.readAllBytes(snapshot);
-		assertFalse(Files.exists(foreign.resolve("synopsis-v8.rebuild"), LinkOption.NOFOLLOW_LINKS),
-				"the foreign fixture begins without a rebuild marker");
+		Path foreign = Files.createDirectory(evidence.resolve("foreign"));
+		Path historicalFile = foreign.resolve("join-estimator.rjes");
+		Files.writeString(historicalFile, "historical estimator bytes");
+		Files.writeString(foreign.resolve("join-estimator.rjes.filters"), "foreign filter occupant");
+		EstimatorPersistenceLocation foreignAuthority = EstimatorPersistenceLocation.forStore(historicalFile,
+				UUID.randomUUID());
+		Path anchor = foreignAuthority.resolve(true, EstimatorSidecar.Channel.FILTER).directory();
+		new EstimatorSidecar(foreignAuthority, anchor, EstimatorSidecar.Channel.FILTER)
+				.write(output -> output.writeLong(42L));
+		Path slot = anchor.resolveSibling("synopsis.filters");
+		byte[] original = Files.readAllBytes(slot);
 		Path link = evidence.resolve("join-estimator.rjes");
 		try {
-			Files.createSymbolicLink(link, foreign);
+			Files.createSymbolicLink(link, anchor.getParent());
 		} catch (IOException | UnsupportedOperationException | SecurityException unavailable) {
 			Assumptions.assumeTrue(false, "symbolic links are unavailable on this filesystem");
 		}
-		assertAll(() -> assertThrows(IOException.class, () -> {
-			if (operation.equals("migration")) {
-				LmdbQuadSynopsisService.markRebuildRequired(link);
-			} else {
-				LmdbQuadSynopsisService.markExistingSnapshotForRebuild(link);
-			}
-		}), () -> assertTrue(Files.isSymbolicLink(link)),
-				() -> assertFalse(Files.exists(foreign.resolve("synopsis-v8.rebuild"), LinkOption.NOFOLLOW_LINKS)),
-				() -> assertArrayEquals(original, Files.readAllBytes(snapshot)));
+		EstimatorPersistenceLocation location = EstimatorPersistenceLocation.forStore(link, UUID.randomUUID());
+		EstimatorPersistenceLocation.Resolved resolved = location.resolve(create, EstimatorSidecar.Channel.FILTER);
+		assertAll(
+				() -> assertFalse(resolved.alternate()),
+				() -> assertEquals(link, resolved.directory()),
+				() -> assertTrue(Files.isSymbolicLink(link)),
+				() -> assertArrayEquals(original, Files.readAllBytes(slot)));
 	}
 }

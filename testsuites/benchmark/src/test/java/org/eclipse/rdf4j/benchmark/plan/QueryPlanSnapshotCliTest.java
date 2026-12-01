@@ -194,7 +194,7 @@ class QueryPlanSnapshotCliTest {
 	}
 
 	@Test
-	void lmdbStoreRuntimeUsesThemeBenchmarkIndexAndSketchConfig() throws Exception {
+	void lmdbStoreRuntimeUsesThemeBenchmarkIndexesAndEvidencePolicy() throws Exception {
 		Path lmdbDataDirectory = Files.createTempDirectory("rdf4j-cli-lmdb-config-");
 		try {
 			QueryPlanSnapshotCliOptions options = QueryPlanSnapshotCli.parseArgs(new String[] {

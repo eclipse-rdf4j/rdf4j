@@ -25,7 +25,6 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -34,7 +33,6 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbBenchmarkQueryPlan;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 
 class AASQueriesBenchmarkTest {
@@ -80,27 +78,6 @@ class AASQueriesBenchmarkTest {
 			} else {
 				System.setProperty(property, previous);
 			}
-		}
-	}
-
-	@Test
-	void setupQuiescesSketchEstimatorRefreshThreadBeforeMeasurement() throws Exception {
-		AASQueriesBenchmark benchmark = new AASQueriesBenchmark();
-		configureBenchmark(benchmark);
-		Map<String, String> previousProperties = snapshotBenchmarkOutputProperties();
-		Set<Long> refreshThreadsBeforeSetup = liveRefreshThreadIds();
-
-		try {
-			benchmark.setup();
-
-			List<Thread> newRefreshThreads = liveRefreshThreads().stream()
-					.filter(thread -> !refreshThreadsBeforeSetup.contains(thread.threadId()))
-					.toList();
-			assertTrue(newRefreshThreads.isEmpty(),
-					"benchmark setup must not leave sketch refresh threads alive: " + describe(newRefreshThreads));
-		} finally {
-			benchmark.tearDown();
-			restore(previousProperties);
 		}
 	}
 
@@ -434,24 +411,4 @@ class AASQueriesBenchmarkTest {
 		}
 	}
 
-	private static Set<Long> liveRefreshThreadIds() {
-		return liveRefreshThreads().stream()
-				.map(Thread::threadId)
-				.collect(Collectors.toSet());
-	}
-
-	private static List<Thread> liveRefreshThreads() {
-		return Thread.getAllStackTraces()
-				.keySet()
-				.stream()
-				.filter(Thread::isAlive)
-				.filter(thread -> SketchBasedJoinEstimator.REFRESH_THREAD_NAME.equals(thread.getName()))
-				.toList();
-	}
-
-	private static String describe(List<Thread> threads) {
-		return threads.stream()
-				.map(thread -> thread.getName() + "#" + thread.threadId() + ":" + thread.getState())
-				.collect(Collectors.joining(", "));
-	}
 }

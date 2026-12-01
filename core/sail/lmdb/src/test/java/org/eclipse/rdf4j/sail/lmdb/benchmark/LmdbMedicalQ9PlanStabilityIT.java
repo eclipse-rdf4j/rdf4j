@@ -245,7 +245,7 @@ class LmdbMedicalQ9PlanStabilityIT {
 		ThemeQueryBenchmark benchmark = new ThemeQueryBenchmark();
 		benchmark.themeName = THEME.name();
 		benchmark.z_queryIndex = QUERY_INDEX;
-		benchmark.sketchEstimatorEnabled = true;
+
 		benchmark.loadOnlySelectedTheme = true;
 		return benchmark;
 	}

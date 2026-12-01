@@ -42,14 +42,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterValuesAnchorSu
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.RowScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.DistributionSketch;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
 import org.eclipse.rdf4j.sail.lmdb.estimation.RowEvidence;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierJoinEstimate;
@@ -58,9 +53,8 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 
-/** Collects storage and synopsis evidence without embedding selection policy. */
+/** Collects storage and Frontier evidence without embedding selection policy. */
 final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource {
 	private static final int MAX_EXACT_FILTER_ZERO_SCANNED_ROWS = 4_096;
 	private static final int MAX_EXACT_FILTER_DISTINCT_TERMS = 4_096;
@@ -68,7 +62,6 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	private final LmdbLearnedFilterSelectivity learned;
 	private final ValueStore valueStore;
 	private final LmdbStatementPatternCardinalitySource cardinalities;
-	private final LmdbQuadSynopsisService synopsis;
 	private final LmdbFilterSelectivityStats filters;
 	private final LmdbOperatorFeedbackStats feedback;
 	private final LmdbPropertyPathEstimator propertyPaths;
@@ -80,49 +73,49 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	private final Supplier<LmdbFrontierReadSelection> adjacencySelection;
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator) {
-		this(valueStore, cardinalities, synopsis, filters, feedback, finiteJoinSurfaceEstimator, null);
+		this(valueStore, cardinalities, filters, feedback, finiteJoinSurfaceEstimator, null);
 	}
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			ExactFiniteSurfaceProvider exactFiniteSurfaceProvider) {
-		this(valueStore, cardinalities, synopsis, filters, feedback, finiteJoinSurfaceEstimator,
+		this(valueStore, cardinalities, filters, feedback, finiteJoinSurfaceEstimator,
 				exactFiniteSurfaceProvider, null);
 	}
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			ExactFiniteSurfaceProvider exactFiniteSurfaceProvider, LmdbStatisticsService statistics) {
-		this(valueStore, cardinalities, synopsis, filters, feedback, finiteJoinSurfaceEstimator,
+		this(valueStore, cardinalities, filters, feedback, finiteJoinSurfaceEstimator,
 				exactFiniteSurfaceProvider, statistics,
 				statistics == null ? FrontierEstimatorMode.OFF : FrontierEstimatorMode.AUTHORITATIVE);
 	}
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			ExactFiniteSurfaceProvider exactFiniteSurfaceProvider, LmdbStatisticsService statistics,
 			FrontierEstimatorMode statisticsMode) {
-		this(valueStore, cardinalities, synopsis, filters, feedback, finiteJoinSurfaceEstimator,
+		this(valueStore, cardinalities, filters, feedback, finiteJoinSurfaceEstimator,
 				exactFiniteSurfaceProvider, statistics, statisticsMode, null);
 	}
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			ExactFiniteSurfaceProvider exactFiniteSurfaceProvider, LmdbStatisticsService statistics,
 			FrontierEstimatorMode statisticsMode, LmdbLearnedFilterSelectivity learned) {
-		this(valueStore, cardinalities, synopsis, filters, feedback, finiteJoinSurfaceEstimator,
+		this(valueStore, cardinalities, filters, feedback, finiteJoinSurfaceEstimator,
 				exactFiniteSurfaceProvider, statistics, statisticsMode, learned,
 				() -> LmdbFrontierReadSelection.UNAVAILABLE);
 	}
 
 	LmdbStorageEstimatorEvidence(ValueStore valueStore, LmdbStatementPatternCardinalitySource cardinalities,
-			LmdbQuadSynopsisService synopsis, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbFiniteJoinSurfaceEstimator finiteJoinSurfaceEstimator,
 			ExactFiniteSurfaceProvider exactFiniteSurfaceProvider, LmdbStatisticsService statistics,
 			FrontierEstimatorMode statisticsMode, LmdbLearnedFilterSelectivity learned,
@@ -130,7 +123,6 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		this.learned = learned;
 		this.valueStore = valueStore;
 		this.cardinalities = cardinalities;
-		this.synopsis = synopsis;
 		this.filters = filters;
 		this.feedback = feedback;
 		this.finiteJoinSurfaceEstimator = finiteJoinSurfaceEstimator;
@@ -139,7 +131,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		this.statisticsMode = statisticsMode == null ? FrontierEstimatorMode.OFF : statisticsMode;
 		this.adjacencySelection = Objects.requireNonNull(adjacencySelection, "adjacencySelection");
 		mappedFilters = statistics == null ? null : new LmdbMappedFilterEvidence(valueStore, statistics);
-		propertyPaths = new LmdbPropertyPathEstimator(synopsis);
+		propertyPaths = new LmdbPropertyPathEstimator();
 	}
 
 	@Override
@@ -169,15 +161,48 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			List<EstimateCandidate> directCandidates = step == null
 					? List.of()
 					: statementCandidates(step, context);
-			return propertyPaths.candidates(path, step, directCandidates, context);
+			FrontierLeafProbe probe = step == null ? null : frontierProbe(step, context);
+			return propertyPaths.candidates(path, step, directCandidates, context,
+					projectedDistinct(context, probe, TripleStore.SUBJ_IDX),
+					projectedDistinct(context, probe, TripleStore.OBJ_IDX));
 		}
 		if (expression instanceof ZeroLengthPath path) {
-			return propertyPaths.candidates(path, context);
+			return propertyPaths.candidates(path, context, () -> zeroLengthDomain(path, context));
 		}
 		return List.of(candidate(expression, 1.0d,
 				new RowEvidence(1.0d, 0.0d, Double.MAX_VALUE, 0.0d, false, context.snapshotIdentity(),
 						context.snapshotVersion(), "algebra-leaf"),
-				EstimateCandidate.Kind.HEURISTIC, null, Set.of()));
+				EstimateCandidate.Kind.HEURISTIC));
+	}
+
+	private double projectedDistinct(EstimateContext context, FrontierLeafProbe probe, int component) {
+		return authoritative() && probe != null ? mappedDistinct(context, probe, component) : Double.NaN;
+	}
+
+	private LmdbPropertyPathEstimator.EndpointDomain zeroLengthDomain(ZeroLengthPath path, EstimateContext context) {
+		Var graph = path.getContextVar();
+		Var selector = graph == null ? null : Var.of("_graph", graph.getValue());
+		StatementPattern any = new StatementPattern(path.getScope(), Var.of("_subject"), Var.of("_predicate"),
+				Var.of("_object"), selector);
+		FrontierLeafProbe probe = frontierProbe(any, context);
+		double subjectDistinct = projectedDistinct(context, probe, TripleStore.SUBJ_IDX);
+		double objectDistinct = projectedDistinct(context, probe, TripleStore.OBJ_IDX);
+		// A physical statement has at most two endpoint occurrences. The full physical population is a safe upper
+		// bound even for a selected dataset, while a mapped point applies only to its exact graph and plane population.
+		LmdbPlanningCardinality rows = cardinalities == null || context.admittedRead() != null
+				? null
+				: cardinalities.estimateForPlanningQualified(null, null, null, null, 0);
+		if (context.admittedRead() != null && probe != null) {
+			FrontierLeafEstimate qualified = mappedLeaf(context, probe);
+			if (qualified.guarantee() == FrontierLeafEstimate.Guarantee.EXACT
+					|| qualified.guarantee() == FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS) {
+				rows = LmdbPlanningCardinality.fromFrontier(qualified.guarantee(), qualified.pointRows(),
+						qualified.lowerRows(), qualified.upperRows());
+			}
+		}
+		return new LmdbPropertyPathEstimator.EndpointDomain(subjectDistinct, objectDistinct,
+				rows == null ? 1.0d : rows.rows(),
+				rows != null && rows.certifiedBounds() ? rows.upperRows() : Double.MAX_VALUE);
 	}
 
 	private static StatementPattern unboundPathEndpoints(StatementPattern step) {
@@ -189,7 +214,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 
 	private List<EstimateCandidate> statementCandidates(StatementPattern pattern, EstimateContext context) {
 		context.requireAdmittedRead();
-		List<EstimateCandidate> candidates = new ArrayList<>(3);
+		List<EstimateCandidate> candidates = new ArrayList<>(2);
 		FrontierLeafProbe frontierProbe = frontierProbe(pattern, context);
 		FrontierLeafEstimate frontier = frontierProbe == null ? null : mappedLeaf(context, frontierProbe);
 		boolean frontierAnswered = LmdbFrontierLeafAnswer.answered(statisticsMode, frontier);
@@ -197,8 +222,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			RowEvidence evidence = new RowEvidence(frontier.pointRows(), frontier.lowerRows(), frontier.upperRows(),
 					frontier.confidence(), false, context.snapshotIdentity(), context.snapshotVersion(),
 					frontier.source());
-			candidates.add(candidate(pattern, frontier.pointRows(), evidence, EstimateCandidate.Kind.SYNOPSIS, null,
-					Set.of()));
+			candidates.add(candidate(pattern, frontier.pointRows(), evidence, EstimateCandidate.Kind.SYNOPSIS));
 		}
 		if (cardinalities != null && !frontierAnswered) {
 			LmdbFrontierLeafAnswer.storageFallback(cardinalities, statisticsMode, frontier, pattern, context)
@@ -207,15 +231,6 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		}
 		boolean sharedEvidence = context.admittedRead() == null
 				|| frontierAnswered && context.admittedRead().sharedEvidenceCurrent();
-		if (synopsis != null && sharedEvidence) {
-			QuadProbe probe = probe(pattern, context);
-			QuadEvidence evidence = synopsis.probe(probe);
-			if (evidence.usable()) {
-				candidates.add(candidate(pattern, evidence.rows().estimate(), evidence.rows(),
-						EstimateCandidate.Kind.SYNOPSIS, evidence.distribution().orElse(null),
-						projectedNames(pattern, probe.projectedMask())));
-			}
-		}
 		if (sharedEvidence) {
 			addFeedback(pattern, context, candidates);
 		}
@@ -358,7 +373,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		RowEvidence evidence = new RowEvidence(learned.rows(), Math.max(0.0d, learned.rows() - halfWidth),
 				Math.max(learned.rows(), learned.rows() + halfWidth), learned.correctionConfidence(), false,
 				context.snapshotIdentity(), context.snapshotVersion(), learned.source());
-		candidates.add(candidate(pattern, learned.rows(), evidence, EstimateCandidate.Kind.FEEDBACK, null, Set.of()));
+		candidates.add(candidate(pattern, learned.rows(), evidence, EstimateCandidate.Kind.FEEDBACK));
 	}
 
 	@Override
@@ -376,7 +391,7 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 		}
 		RowEvidence evidence = new RowEvidence(rows, rows, rows, 1.0d, true, context.snapshotIdentity(),
 				context.snapshotVersion(), "lmdb-exact");
-		return Optional.of(candidate(pattern, rows, evidence, EstimateCandidate.Kind.EXACT_STORAGE, null, Set.of()));
+		return Optional.of(candidate(pattern, rows, evidence, EstimateCandidate.Kind.EXACT_STORAGE));
 	}
 
 	@Override
@@ -554,28 +569,20 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 
 	private Optional<FilterEvidence> filterEvidence(StatementPattern pattern, ValueExpr condition,
 			EstimateContext context) {
-		Filter synthetic = new Filter(pattern.clone(), condition.clone());
-		EvaluationStatistics.FilterPassEstimate estimate = filters.estimateSnapshotFilterPass(synthetic, pattern);
-		if (!validPassRatio(estimate.getPassRatio())) {
-			if (context.evidencePolicy() == EstimateContext.EvidencePolicy.SNAPSHOT_ONLY) {
-				return Optional.empty();
-			}
-			PatternFilterSampleEstimate sampled = filters.estimateCachedFilterPass(synthetic, pattern);
-			if (!validPassRatio(sampled.passRatio())) {
-				sampled = filters.estimateLiveFilterPass(synthetic, pattern);
-			}
-			if (validPassRatio(sampled.passRatio())) {
-				estimate = new EvaluationStatistics.FilterPassEstimate(sampled.passRatio(),
-						EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, sampled.sampleSize());
-			}
-		}
-		double ratio = estimate.getPassRatio();
-		if (!validPassRatio(ratio)) {
+		if (context.evidencePolicy() == EstimateContext.EvidencePolicy.SNAPSHOT_ONLY) {
 			return Optional.empty();
 		}
-		boolean complete = estimate.getSource() == EvaluationStatistics.FilterPassEstimate.Source.EXACT;
-		return Optional.of(new FilterEvidence(ratio, estimate.getLower95PassRatio(), estimate.getUpper95PassRatio(),
-				estimate.getConfidenceScore(), complete, estimate.getSource().name().toLowerCase()));
+		Filter synthetic = new Filter(pattern.clone(), condition.clone());
+		EvaluationStatistics.FilterPassEstimate estimate = LmdbFilterPassSelection
+				.sampledFilterPass(filters.estimateCachedFilterPass(synthetic, pattern));
+		if (estimate == null) {
+			estimate = LmdbFilterPassSelection.sampledFilterPass(filters.estimateLiveFilterPass(synthetic, pattern));
+		}
+		if (estimate == null) {
+			return Optional.empty();
+		}
+		return Optional.of(new FilterEvidence(estimate.getPassRatio(), estimate.getLower95PassRatio(),
+				estimate.getUpper95PassRatio(), estimate.getConfidenceScore(), false, "sampled"));
 	}
 
 	private Optional<FilterEvidence> finiteConstantFilterEvidence(StatementPattern pattern, ValueExpr condition,
@@ -705,80 +712,10 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 	}
 
 	private static EstimateCandidate candidate(TupleExpr expression, double rows, RowEvidence evidence,
-			EstimateCandidate.Kind kind, DistributionSketch distribution, Set<String> distributionVariables) {
-		EstimateCandidate result = EstimateCandidate.of(expression, rows, evidence, kind, distribution,
-				distributionVariables);
+			EstimateCandidate.Kind kind) {
+		EstimateCandidate result = EstimateCandidate.of(expression, rows, evidence, kind, null, Set.of());
 		// The native statement owner supplies standalone storage quantities. Other algebra leaves stay undeclared.
 		return expression instanceof StatementPattern ? result.withRowScope(RowScope.PER_INVOCATION) : result;
-	}
-
-	static QuadProbe probe(StatementPattern pattern, EstimateContext context) {
-		Var[] variables = { pattern.getSubjectVar(), pattern.getPredicateVar(), pattern.getObjectVar(),
-				pattern.getContextVar() };
-		int[] components = { QuadProbe.SUBJECT, QuadProbe.PREDICATE, QuadProbe.OBJECT, QuadProbe.CONTEXT };
-		long[] hashes = new long[4];
-		int boundMask = 0;
-		for (int index = 0; index < variables.length; index++) {
-			Var variable = variables[index];
-			Value value = variable == null ? null : variable.getValue();
-			if (value != null) {
-				boundMask |= components[index];
-				hashes[index] = QuadValueHash.hash(value);
-			}
-		}
-
-		for (int index = 0; index < variables.length; index++) {
-			if ((boundMask & components[index]) != 0 || variableName(variables[index]) == null) {
-				continue;
-			}
-			for (int candidate = 0; candidate < variables.length; candidate++) {
-				if ((boundMask & components[candidate]) != 0
-						&& variableName(variables[index]).equals(variableName(variables[candidate]))) {
-					boundMask |= components[index];
-					hashes[index] = hashes[candidate];
-					break;
-				}
-			}
-		}
-
-		int equalityGroup = 1;
-		for (int index = 0; index < variables.length; index++) {
-			String name = variableName(variables[index]);
-			if ((boundMask & components[index]) != 0 || hashes[index] != 0L || name == null) {
-				continue;
-			}
-			boolean repeated = false;
-			for (int candidate = index + 1; candidate < variables.length; candidate++) {
-				if ((boundMask & components[candidate]) == 0 && name.equals(variableName(variables[candidate]))) {
-					repeated = true;
-					break;
-				}
-			}
-			if (repeated) {
-				long token = QuadProbe.equalityToken(equalityGroup++);
-				for (int candidate = index; candidate < variables.length; candidate++) {
-					if ((boundMask & components[candidate]) == 0
-							&& name.equals(variableName(variables[candidate]))) {
-						hashes[candidate] = token;
-					}
-				}
-			}
-		}
-
-		int allUnboundVariables = 0;
-		int runtimeBoundVariables = 0;
-		for (int index = 0; index < variables.length; index++) {
-			String name = variableName(variables[index]);
-			if ((boundMask & components[index]) == 0 && name != null) {
-				allUnboundVariables |= components[index];
-				if (context.boundNames().contains(name)) {
-					runtimeBoundVariables |= components[index];
-				}
-			}
-		}
-		int projectedMask = runtimeBoundVariables == 0 ? allUnboundVariables : runtimeBoundVariables;
-		return new QuadProbe(boundMask, projectedMask, hashes[0], hashes[1], hashes[2], hashes[3],
-				context.snapshotIdentity());
 	}
 
 	private static String variableName(Var variable) {
@@ -787,20 +724,6 @@ final class LmdbStorageEstimatorEvidence implements LmdbEstimatorEvidenceSource 
 			return null;
 		}
 		return variable.getName();
-	}
-
-	private static Set<String> projectedNames(StatementPattern pattern, int projectedMask) {
-		Var[] variables = { pattern.getSubjectVar(), pattern.getPredicateVar(), pattern.getObjectVar(),
-				pattern.getContextVar() };
-		int[] components = { QuadProbe.SUBJECT, QuadProbe.PREDICATE, QuadProbe.OBJECT, QuadProbe.CONTEXT };
-		Set<String> names = new LinkedHashSet<>();
-		for (int index = 0; index < variables.length; index++) {
-			String name = variableName(variables[index]);
-			if ((projectedMask & components[index]) != 0 && name != null) {
-				names.add(name);
-			}
-		}
-		return names.isEmpty() ? Set.of() : Set.copyOf(names);
 	}
 
 	private static boolean valid(double rows) {

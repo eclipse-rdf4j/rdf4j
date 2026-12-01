@@ -62,7 +62,7 @@ class LmdbIndependentFiniteAnchorJoinPlanningTest {
 
 		try {
 			loadSyntheticMutualFollowData(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation explanation = connection.prepareTupleQuery(mutualFollowsQuery())
@@ -129,7 +129,7 @@ class LmdbIndependentFiniteAnchorJoinPlanningTest {
 
 		try {
 			loadSyntheticMutualFollowData(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {

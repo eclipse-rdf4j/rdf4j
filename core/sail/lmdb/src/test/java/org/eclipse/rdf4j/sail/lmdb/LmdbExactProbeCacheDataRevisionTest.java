@@ -13,7 +13,6 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -51,7 +50,9 @@ import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
@@ -60,8 +61,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Exact storage probes (bounded zero proofs and COMPLETE stored-term enumerations) are facts about committed data.
- * Their caches must be keyed on the store's data revision, not on the sketch synopsis identity that only moves when a
- * background rebuild publishes, and they must be dropped by {@link LmdbFilterSelectivityStats#reset()}.
+ * Their caches follow the admitted physical data revision, independently of learned evidence or Frontier publication.
+ * They must be dropped by {@link LmdbFilterSelectivityStats#reset()}.
  */
 class LmdbExactProbeCacheDataRevisionTest {
 
@@ -110,7 +111,7 @@ class LmdbExactProbeCacheDataRevisionTest {
 	}
 
 	@Test
-	void sketchIdentityChangeAloneDoesNotClearProbes(@TempDir Path dataDir) throws Exception {
+	void learnedIdentityChangeAloneDoesNotClearProbes(@TempDir Path dataDir) throws Exception {
 		AtomicReference<SketchSnapshotIdentity> snapshot = new AtomicReference<>(SNAPSHOT);
 		AtomicLong dataRevision = new AtomicLong(3L);
 		ProbeFixture fixture = fixture(dataDir, snapshot::get, dataRevision, row(1L, 2L, 3L));
@@ -157,42 +158,36 @@ class LmdbExactProbeCacheDataRevisionTest {
 	}
 
 	@Test
-	void sketchKeyedExactProbeCacheMustNotServeStaleTermSetAfterCommit(@TempDir File dataDir) {
-		assertExactProbeCacheFresh(dataDir, new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true), true);
+	void exactProbeCacheWithReadyFrontierMustNotServeStaleTermSetAfterCommit(@TempDir File dataDir) {
+		assertExactProbeCacheFresh(dataDir, FrontierEstimatorMode.AUTHORITATIVE);
 	}
 
 	@Test
-	void defaultExactProbeCacheMustNotServeStaleTermSetAfterCommit(@TempDir File dataDir) {
-		assertExactProbeCacheFresh(dataDir, new LmdbStoreConfig("spoc,posc"), false);
+	void exactProbeCacheWithFrontierOffMustNotServeStaleTermSetAfterCommit(@TempDir File dataDir) {
+		assertExactProbeCacheFresh(dataDir, FrontierEstimatorMode.OFF);
 	}
 
-	private static void assertExactProbeCacheFresh(File dataDir, LmdbStoreConfig config, boolean sketch) {
+	private static void assertExactProbeCacheFresh(File dataDir, FrontierEstimatorMode mode) {
 		String first = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER(?o = 5) }";
 		String second = "SELECT ?o ?s WHERE { ?s <urn:p> ?o FILTER(?o = 5) }";
-		if (sketch) {
-			config.setExperimentalQueryOptimizations(true);
-		}
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setFrontierEstimatorMode(mode);
+		config.setExperimentalQueryOptimizations(mode == FrontierEstimatorMode.AUTHORITATIVE);
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, config));
 		repository.init();
 		LmdbStore store = (LmdbStore) repository.getSail();
-		if (sketch) {
-			assertSketchFixtureProfile(store);
-		}
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.add(A, P, REPOSITORY_VF.createLiteral("5", XSD.INTEGER));
 			connection.add(B, P, REPOSITORY_VF.createLiteral("6", XSD.INTEGER));
-			if (sketch) {
-				store.getBackingStore().getSketchBasedJoinEstimator().stop();
-				store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
+			if (mode == FrontierEstimatorMode.AUTHORITATIVE) {
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			}
-			store.rebuildFrontierStatistics();
 			assertEquals(Set.of("urn:a"), rows(connection, first, "s"));
 
 			connection.add(C, P, REPOSITORY_VF.createLiteral("5", XSD.INT));
 			Set<String> secondRows = rows(connection, second, "s");
 
 			assertEquals(Set.of("urn:a", "urn:c"), secondRows,
-					"a fresh query shape must not reuse a pre-commit COMPLETE stored-term set (sketch=" + sketch
+					"a fresh query shape must not reuse a pre-commit COMPLETE stored-term set (frontier=" + mode
 							+ ")");
 		} finally {
 			repository.shutDown();
@@ -229,7 +224,7 @@ class LmdbExactProbeCacheDataRevisionTest {
 								: rows()));
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(
 				dataDir.resolve("join-estimator.rjes"), tripleStore, valueStore, false, 0L, 0, false,
-				identity, 0, () -> false);
+				identity, () -> false);
 		// The controlled dictionary and default-context rows form one immutable pair for each admitted revision.
 		ValueStore.ReadSnapshot values = mock(ValueStore.ReadSnapshot.class);
 		when(valueStore.getStatementId(any(ValueStore.ReadSnapshot.class), any(Value.class))).thenReturn(2L);
@@ -314,17 +309,4 @@ class LmdbExactProbeCacheDataRevisionTest {
 	private record ProbeFixture(LmdbFilterSelectivityStats stats, TripleStore tripleStore) {
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

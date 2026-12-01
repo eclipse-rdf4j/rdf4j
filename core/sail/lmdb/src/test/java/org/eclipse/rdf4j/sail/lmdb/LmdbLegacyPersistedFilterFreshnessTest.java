@@ -31,7 +31,6 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.sail.base.FilterLearningFullReadView;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
@@ -72,7 +71,6 @@ class LmdbLegacyPersistedFilterFreshnessTest {
 						CanonicalIriCompatibilityProcess.CURRENT_IRI);
 			}
 			LmdbStore store = (LmdbStore) initial.getSail();
-			assertTrue(store.forceFlushSketchEstimator());
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 			Population ordinary = population(initial);
@@ -103,7 +101,6 @@ class LmdbLegacyPersistedFilterFreshnessTest {
 				assertTrue(learned.evidenceCount() >= 11L, "nonempty actual population, not a fabricated observation");
 				compiled.statistics.estimatorRuntime().filters().persistIfDirty();
 			}
-			store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
 			oldNativeTransaction = store.getBackingStore().getTripleStore().lastTransactionId();
 		} finally {
 			initial.shutDown();
@@ -192,7 +189,6 @@ class LmdbLegacyPersistedFilterFreshnessTest {
 						CanonicalIriCompatibilityProcess.PREDICATE, CanonicalIriCompatibilityProcess.CURRENT_IRI);
 			}
 			LmdbStore store = (LmdbStore) repository.getSail();
-			assertTrue(store.forceFlushSketchEstimator());
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 			Population ordinary = population(repository);
@@ -320,7 +316,6 @@ class LmdbLegacyPersistedFilterFreshnessTest {
 				.setValueDBSize(16L * 1024 * 1024)
 				.setTripleDBSize(16L * 1024 * 1024)
 				.setNativeEvaluationEnabled(false)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingEnabled(false)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)

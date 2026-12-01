@@ -205,7 +205,7 @@ class LmdbPlanningReadLogStoreTest {
 	@Test
 	void aCachedSampleThatAppearsIsDetected(@TempDir Path directory) throws Exception {
 		// No planning-time sampling, background sampling on: the planning finds no sample and votes for one.
-		try (Fixture fixture = new Fixture(directory, false, 0, true)) {
+		try (Fixture fixture = new Fixture(directory, false, true)) {
 			LmdbPlanningReadLog.Log log = fixture.plan(SAMPLED);
 			LmdbPlanningReadLog.Read sample = null;
 			for (LmdbPlanningReadLog.Read read : log.reads()) {
@@ -224,16 +224,6 @@ class LmdbPlanningReadLogStoreTest {
 					LmdbPlanningReadLog.configuredTolerance());
 			assertEquals(LmdbPlanningReadLog.Verdict.CHANGED, result.verdict(), result.toString());
 			assertEquals(LmdbPlanningReadLog.SAMPLE, result.kind(), result.toString());
-		}
-	}
-
-	@Test
-	void aColdSynopsisReadRecordsItsGuard(@TempDir Path directory) throws Exception {
-		try (Fixture fixture = new Fixture(directory, false, 64)) {
-			LmdbPlanningReadLog.Log log = fixture.plan(FILTER);
-
-			assertTrue(log.count(LmdbPlanningReadLog.COLD_SYNOPSIS_GUARD) > 0,
-					"a planning that reads the cold synopsis depends on its version");
 		}
 	}
 
@@ -311,13 +301,13 @@ class LmdbPlanningReadLogStoreTest {
 		try {
 			LmdbPlanningReadLog.Log randomised;
 			long randomisedAttempts;
-			try (Fixture fixture = new Fixture(directory.resolve("full-budget"), true, 0, false, -1L, 0)) {
+			try (Fixture fixture = new Fixture(directory.resolve("full-budget"), true, false, -1L, 0)) {
 				randomised = fixture.plan(NO_HIT);
 				randomisedAttempts = fixture.runtime.filters().foregroundSampleAttempts();
 			}
 			LmdbPlanningReadLog.Log deterministic;
 			long deterministicAttempts;
-			try (Fixture fixture = new Fixture(directory.resolve("small-budget"), true, 0, false, -1L, 100)) {
+			try (Fixture fixture = new Fixture(directory.resolve("small-budget"), true, false, -1L, 100)) {
 				deterministic = fixture.plan(NO_HIT);
 				deterministicAttempts = fixture.runtime.filters().foregroundSampleAttempts();
 			}
@@ -347,7 +337,7 @@ class LmdbPlanningReadLogStoreTest {
 	@Test
 	void aNoneSampleFromARandomStratifiedDrawLeavesThePlanningLogIncomplete(@TempDir Path directory)
 			throws Exception {
-		try (Fixture fixture = new Fixture(directory, true, 0, false, -1L, 0, 40)) {
+		try (Fixture fixture = new Fixture(directory, true, false, -1L, 0, 40)) {
 			LmdbPlanningReadLog.Log log = fixture.plan(NO_HIT);
 			long attempts = fixture.runtime.filters().foregroundSampleAttempts();
 			assertAll(
@@ -437,7 +427,7 @@ class LmdbPlanningReadLogStoreTest {
 		// the planning after the executions runs its cost session.
 		String previous = System.setProperty(LmdbOperatorFeedbackStats.FRONTIER_EXACT_CARDINALITY_FACTS_PROPERTY,
 				"false");
-		try (Fixture fixture = new Fixture(directory, false, 0, false, 0L)) {
+		try (Fixture fixture = new Fixture(directory, false, false, 0L)) {
 			for (int run = 0; run < 48; run++) {
 				fixture.evaluate(JOIN);
 			}
@@ -537,33 +527,29 @@ class LmdbPlanningReadLogStoreTest {
 		private final LmdbEstimatorRuntime runtime;
 
 		Fixture(Path directory, boolean liveSampling) throws Exception {
-			this(directory, liveSampling, 0);
+			this(directory, liveSampling, false);
 		}
 
-		Fixture(Path directory, boolean liveSampling, int coldSynopsisCapacity) throws Exception {
-			this(directory, liveSampling, coldSynopsisCapacity, false);
-		}
-
-		Fixture(Path directory, boolean liveSampling, int coldSynopsisCapacity, boolean backgroundSampling)
+		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling)
 				throws Exception {
-			this(directory, liveSampling, coldSynopsisCapacity, backgroundSampling, -1L);
+			this(directory, liveSampling, backgroundSampling, -1L);
 		}
 
 		/** A negative {@code plannerCacheBudget} keeps the default; {@code 0} turns the planner caches off. */
-		Fixture(Path directory, boolean liveSampling, int coldSynopsisCapacity, boolean backgroundSampling,
+		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling,
 				long plannerCacheBudget) throws Exception {
-			this(directory, liveSampling, coldSynopsisCapacity, backgroundSampling, plannerCacheBudget, 0);
+			this(directory, liveSampling, backgroundSampling, plannerCacheBudget, 0);
 		}
 
 		/** A positive {@code maxSampleRows} bounds the rows a live sample reads; otherwise the default. */
-		Fixture(Path directory, boolean liveSampling, int coldSynopsisCapacity, boolean backgroundSampling,
+		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling,
 				long plannerCacheBudget, int maxSampleRows) throws Exception {
-			this(directory, liveSampling, coldSynopsisCapacity, backgroundSampling, plannerCacheBudget, maxSampleRows,
+			this(directory, liveSampling, backgroundSampling, plannerCacheBudget, maxSampleRows,
 					0);
 		}
 
 		/** {@code inferredNames} more names are stored as inferred statements (a second sampling plane). */
-		Fixture(Path directory, boolean liveSampling, int coldSynopsisCapacity, boolean backgroundSampling,
+		Fixture(Path directory, boolean liveSampling, boolean backgroundSampling,
 				long plannerCacheBudget, int maxSampleRows, int inferredNames) throws Exception {
 			LmdbStoreConfig config = new LmdbStoreConfig();
 			if (maxSampleRows > 0) {
@@ -575,7 +561,6 @@ class LmdbPlanningReadLogStoreTest {
 			config.setBackgroundRawSamplingEnabled(backgroundSampling);
 			config.setOptimizerSamplingEnabled(liveSampling);
 			config.setOptimizerSamplingMaxMillis(2_000L);
-			config.setSketchEstimatorColdSynopsisCapacity(coldSynopsisCapacity);
 			store = new LmdbStore(directory.toFile(), config);
 			repository = new SailRepository(store);
 			repository.init();

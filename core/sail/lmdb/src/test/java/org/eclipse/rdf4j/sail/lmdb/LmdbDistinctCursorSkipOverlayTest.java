@@ -118,7 +118,7 @@ class LmdbDistinctCursorSkipOverlayTest {
 				connection.add(SUBJECT, PREDICATE, object, firstGraph, secondGraph);
 			}
 			connection.commit();
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			String query = "SELECT DISTINCT ?p WHERE { GRAPH ?g { ?s ?p ?o } }";
 			Set<BindingSet> expected = query(connection, query);
 			connection.begin(IsolationLevels.SNAPSHOT);
@@ -199,8 +199,8 @@ class LmdbDistinctCursorSkipOverlayTest {
 				}
 			}
 			connection.commit();
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 			assertion.accept(store, connection);
 		} finally {
 			repository.shutDown();

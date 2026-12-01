@@ -821,8 +821,7 @@ class LmdbQualifiedFilterSamplingBudgetTest {
 		private Fixture(Path directory, int budget, long millis, String indexes) {
 			previousMode = System.getProperty(LmdbFilterSelectivityStats.FILTER_SAMPLING_MODE_PROPERTY);
 			System.setProperty(LmdbFilterSelectivityStats.FILTER_SAMPLING_MODE_PROPERTY, "stratified");
-			LmdbStoreConfig config = new LmdbStoreConfig(indexes).setSketchEstimatorEnabled(true)
-					.setSketchEstimatorColdSynopsisCapacity(0)
+			LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 					.setOptimizerSamplingEnabled(true)
 					.setOptimizerSamplingMaxRows(budget)
 					.setOptimizerSamplingMaxMillis(millis)
@@ -891,8 +890,6 @@ class LmdbQualifiedFilterSamplingBudgetTest {
 					connection.commit();
 				}
 				assertTrue(fixture.store.awaitIndexRebuild(30L, TimeUnit.SECONDS));
-				fixture.store.getBackingStore().getSketchBasedJoinEstimator().rebuild();
-				assertTrue(fixture.store.awaitSketchesReady(30L, TimeUnit.SECONDS));
 				return fixture;
 			} catch (Exception | Error failure) {
 				try {

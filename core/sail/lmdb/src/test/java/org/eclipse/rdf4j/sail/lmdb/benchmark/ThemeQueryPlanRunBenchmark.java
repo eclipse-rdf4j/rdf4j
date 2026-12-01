@@ -49,7 +49,6 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -249,9 +248,6 @@ public class ThemeQueryPlanRunBenchmark {
 		})
 		public String themeName;
 
-//		@Param({ "false" })
-		public boolean sketchEstimatorEnabled;
-
 //		@Param({ "true" })
 		public boolean dphypEnabled = true;
 
@@ -326,7 +322,7 @@ public class ThemeQueryPlanRunBenchmark {
 				store = new LmdbStore(storeDirectory, storeConfig);
 				repository = new SailRepository(store);
 				ensureDataLoadedAndValidated();
-				waitForSketchesIfEnabled();
+				prepareFrontier();
 				connection = repository.getConnection();
 			} catch (IOException | RuntimeException | Error failure) {
 				closeResources(failure);
@@ -346,7 +342,6 @@ public class ThemeQueryPlanRunBenchmark {
 			storeConfig.setNativeEvaluationEnabled(explicitFixture.nativeEvaluationEnabled());
 			explicitFixture.frontierCacheEvidenceBudgetBytes()
 					.ifPresent(storeConfig::setFrontierCacheEvidenceBudgetBytes);
-			storeConfig.setSketchEstimatorEnabled(false);
 			storeConfig.setSketchEstimatorEvidenceMode("snapshot-only");
 			storeConfig.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 			storeConfig.setBackgroundRawSamplingEnabled(false);
@@ -465,23 +460,11 @@ public class ThemeQueryPlanRunBenchmark {
 			}
 		}
 
-		private void waitForSketchesIfEnabled() throws IOException {
+		private void prepareFrontier() throws IOException {
 			repository.init();
 			if (storeConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.OFF) {
-				FrontierStatisticsAvailability frontierStatus = store.rebuildFrontierStatistics().availability();
-				if (frontierStatus != FrontierStatisticsAvailability.READY) {
-					throw new IOException("Frontier is not ready for Theme plan/run benchmark: " + frontierStatus);
-				}
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "theme plan/run benchmark setup");
 			}
-			if (!sketchEstimatorEnabled
-					|| !Boolean.parseBoolean(
-							System.getProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "true"))) {
-				return;
-			}
-			long timeoutSeconds = Long.getLong(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_TIMEOUT_SECONDS_PROPERTY,
-					300L);
-			BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "theme plan/run benchmark setup", timeoutSeconds,
-					TimeUnit.SECONDS);
 		}
 
 		private void rebuildStoreFromScratch() throws IOException {
@@ -513,7 +496,6 @@ public class ThemeQueryPlanRunBenchmark {
 
 		private LmdbStoreConfig createLoadStoreConfig() {
 			LmdbStoreConfig config = createStoreConfig();
-			config.setSketchEstimatorEnabled(false);
 			config.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 			config.setIterationCacheSyncThreshold(0);
 			return config;
@@ -521,7 +503,6 @@ public class ThemeQueryPlanRunBenchmark {
 
 		private LmdbStoreConfig createStoreConfig() {
 			LmdbStoreConfig config = ConfigUtil.createConfig();
-			config.setSketchEstimatorEnabled(sketchEstimatorEnabled);
 			config.setSketchEstimatorEvidenceMode("snapshot-only");
 			config.setOptimizerSamplingMaxMillis(OPTIMIZATION_TIMEOUT_MILLIS);
 			if (frontierHeapBudgetBytes >= 0L) {

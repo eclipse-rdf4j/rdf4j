@@ -34,7 +34,6 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
@@ -87,7 +86,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 		StatementPattern pattern = pattern("s", "value");
 		when(cardinalities.estimateForPlanning(pattern)).thenReturn(64.0d);
 		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(
-				null, cardinalities, null, null, null, null);
+				null, cardinalities, null, null, null);
 
 		evidence.leafCandidates(pattern, snapshotOnlyContext(pattern).withBoundNames(Set.of("s")));
 
@@ -101,7 +100,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 		when(statistics.estimateLeafCurrent(any(FrontierLeafProbe.class)))
 				.thenReturn(new FrontierLeafEstimate(6_000.0d, 5_000.0d, 7_000.0d, 0.9d,
 						"frontier-v2-omni", FrontierFallbackReason.NONE));
-		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null, null,
+		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null,
 				null, null, statistics, FrontierEstimatorMode.SHADOW);
 
 		var candidates = evidence.leafCandidates(pattern, snapshotOnlyContext(pattern));
@@ -122,7 +121,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 		when(statistics.estimateJoinCurrent(any(FrontierJoinProbe.class)))
 				.thenReturn(new FrontierJoinEstimate(900.0d, 700.0d, 1_100.0d, 0.8d,
 						"frontier-v2-fast-agms", FrontierFallbackReason.NONE));
-		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null, null,
+		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null,
 				null, null, statistics, FrontierEstimatorMode.AUTHORITATIVE);
 
 		JoinEvidence result = evidence.joinEvidence(left, right, snapshotOnlyContext(join)).orElseThrow();
@@ -145,7 +144,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 		when(statistics.estimateJoinCurrent(any(FrontierJoinProbe.class)))
 				.thenReturn(new FrontierJoinEstimate(125.0d, 100.0d, 175.0d, 0.85d,
 						"frontier-v2-omni-bridge", FrontierFallbackReason.NONE));
-		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null, null,
+		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null,
 				null, null, statistics, FrontierEstimatorMode.AUTHORITATIVE);
 
 		JoinEvidence result = evidence.joinEvidence(left, right, snapshotOnlyContext(join)).orElseThrow();
@@ -166,7 +165,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 		when(statistics.estimateJoinCurrent(any(FrontierJoinProbe.class)))
 				.thenReturn(new FrontierJoinEstimate(80.0d, 70.0d, 95.0d, 0.9d,
 						"frontier-v2-omni-bridge", FrontierFallbackReason.NONE));
-		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null, null,
+		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(valueStore, null, null, null,
 				null, null, statistics, FrontierEstimatorMode.AUTHORITATIVE);
 
 		JoinEvidence result = evidence.joinEvidence(left, right, snapshotOnlyContext(join)).orElseThrow();
@@ -178,14 +177,12 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 	@Test
 	void snapshotOnlyLeafFilterNeverRequestsCachedOrLiveEvidence() {
 		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = unknown();
 		filters.cachedFilterPass = unknownSample();
 		filters.liveFilterPass = new PatternFilterSampleEstimate(0.5d, 64L);
 
 		var result = evidence().filterEvidence(pattern, equalsLiteral("value"), BagEstimate.heuristic(64.0d, "input"),
 				snapshotOnlyContext(pattern));
 
-		assertSnapshotConsulted();
 		assertNoCachedOrLiveEvidenceRequested();
 		assertTrue(result.isEmpty());
 	}
@@ -205,37 +202,20 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 	}
 
 	@Test
-	void snapshotOnlyFilterStillUsesColdSnapshotEvidence() {
-		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = new EvaluationStatistics.FilterPassEstimate(0.5d,
-				EvaluationStatistics.FilterPassEstimate.Source.EXACT, 64L);
-
-		var result = evidence().filterEvidence(pattern, equalsLiteral("value"), BagEstimate.heuristic(64.0d, "input"),
-				snapshotOnlyContext(pattern)).orElseThrow();
-
-		assertEquals(0.5d, result.passRatio(), 0.0d);
-		assertEquals("exact", result.source());
-		assertNoCachedOrLiveEvidenceRequested();
-	}
-
-	@Test
 	void exactOverBoundSurfaceDeclinesImpossibleBoundedZeroProbe() {
 		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = unknown();
 		EstimateContext context = decisionExactContext(pattern);
 
 		var result = evidence().filterEvidence(pattern, equalsLiteral("value"),
 				BagEstimate.exact(4_097.0d, "lmdb-exact"), context);
 
 		assertTrue(result.isEmpty());
-		assertSnapshotConsulted();
 		assertEquals(0, filters.exactBoundedFilterZeroCalls, "the bounded zero probe must not be opened");
 	}
 
 	@Test
 	void exactSurfaceAtProbeBoundStillPermitsZeroProof() {
 		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = unknown();
 		filters.exactBoundedFilterZero = true;
 		EstimateContext context = decisionExactContext(pattern);
 
@@ -244,27 +224,23 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 
 		assertEquals(0.0d, result.passRatio(), 0.0d);
 		assertTrue(result.complete());
-		assertSnapshotConsulted();
 		assertEquals(1, filters.exactBoundedFilterZeroCalls, "the bounded zero probe must be opened exactly once");
 	}
 
 	@Test
 	void standardFilterWithoutExactPermissionNeverOpensBoundedProbe() {
 		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = unknown();
 
 		var result = evidence().filterEvidence(pattern, equalsLiteral("value"),
 				BagEstimate.heuristic(64.0d, "input"), snapshotOnlyContext(pattern));
 
 		assertTrue(result.isEmpty());
-		assertSnapshotConsulted();
 		assertEquals(0, filters.exactBoundedFilterZeroCalls, "the bounded zero probe must not be opened");
 	}
 
 	@Test
 	void decisionExactFilterWithPermissionUsesBoundedProbe() {
 		StatementPattern pattern = pattern("s", "value");
-		filters.snapshotFilterPass = unknown();
 		filters.exactBoundedFilterZero = true;
 		EstimateContext context = decisionExactContext(pattern);
 
@@ -273,7 +249,6 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 
 		assertEquals(0.0d, result.passRatio(), 0.0d);
 		assertTrue(result.complete());
-		assertSnapshotConsulted();
 		assertEquals(1, filters.exactBoundedFilterZeroCalls, "the bounded zero probe must be opened exactly once");
 	}
 
@@ -281,16 +256,12 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 	void standardFilterRetainsSafeFiniteRelationEvidence() {
 		StatementPattern pattern = pattern("s", "value");
 		LmdbStorageEstimatorEvidence evidence = new LmdbStorageEstimatorEvidence(
-				null, null, null, filters, null, finiteSurfaces);
+				null, null, filters, null, finiteSurfaces);
 
 		assertTrue(evidence.finiteFilterRelation(pattern, equalsLiteral("value"), snapshotOnlyContext(pattern))
 				.isEmpty());
 
 		verify(finiteSurfaces, times(1)).estimate(anyList(), same(pattern), anyMap());
-	}
-
-	private void assertSnapshotConsulted() {
-		assertTrue(filters.snapshotFilterPassCalls > 0, "the snapshot filter-pass evidence must be consulted");
 	}
 
 	private void assertNoCachedOrLiveEvidenceRequested() {
@@ -299,7 +270,7 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 	}
 
 	private LmdbStorageEstimatorEvidence evidence() {
-		return new LmdbStorageEstimatorEvidence(null, null, null, filters, null, null);
+		return new LmdbStorageEstimatorEvidence(null, null, filters, null, null);
 	}
 
 	private static EstimateContext snapshotOnlyContext(org.eclipse.rdf4j.query.algebra.TupleExpr expression) {
@@ -323,11 +294,6 @@ class LmdbStorageEstimatorEvidencePolicyTest {
 
 	private static Compare equalsLiteral(String variable) {
 		return new Compare(new Var(variable), new ValueConstant(VF.createLiteral("keep")), Compare.CompareOp.EQ);
-	}
-
-	private static EvaluationStatistics.FilterPassEstimate unknown() {
-		return new EvaluationStatistics.FilterPassEstimate(-1.0d,
-				EvaluationStatistics.FilterPassEstimate.Source.UNKNOWN, -1L);
 	}
 
 	private static PatternFilterSampleEstimate unknownSample() {

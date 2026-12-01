@@ -102,7 +102,7 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 								primeLearnedFilterStats(repository, Theme.HIGHLY_CONNECTED, 10);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -167,7 +167,7 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 									+ "low-neighbor anti-join before expanding outer weight rows\n" + plan);
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.cleanupThemeRegressionStore(preparedStore);
@@ -235,7 +235,7 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 								BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		Path storeDir = preparedStore.storeDirectory();
@@ -249,10 +249,10 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 			try {
 				for (Expectation expectation : expectationsForThemes(themes)) {
 					assertExpectationPasses(repository, expectation);
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(storeDir);
@@ -273,7 +273,7 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 								BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		Path storeDir = preparedStore.storeDirectory();
@@ -287,10 +287,10 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 			try {
 				for (Expectation expectation : expectationsForTheme(Theme.HIGHLY_CONNECTED)) {
 					assertExpectationPasses(repository, expectation);
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(storeDir);
@@ -674,14 +674,6 @@ class LmdbFlaggedThemeOptimizedQueryRegressionIT {
 		return minusFilter.contains("value=http://example.com/theme/library/locatedAt")
 				&& minusFilter.contains("s: Var (name=copy) (bindingState=unbound)")
 				&& minusFilter.contains("o: Var (name=branch) (bindingState=unbound)");
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
 	}
 
 	private static Expectation expectation(Theme theme, int queryIndex) {

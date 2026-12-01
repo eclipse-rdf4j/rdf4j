@@ -48,11 +48,8 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbLearnedSidecarJournalStampTest {
 
@@ -67,14 +64,12 @@ class LmdbLearnedSidecarJournalStampTest {
 			}
 			""";
 
-	@ParameterizedTest(name = "sketchEnabled={0}")
-	@ValueSource(booleans = { false, true })
-	void metadataOnlyFrontierAcknowledgementPreservesPersistedLearnedSidecars(
-			boolean sketchEnabled, @TempDir File dataDir) throws Exception {
-		LmdbStore writer = openStore(dataDir, sketchEnabled);
+	@Test
+	void metadataOnlyFrontierAcknowledgementPreservesPersistedLearnedSidecars(@TempDir File dataDir) throws Exception {
+		LmdbStore writer = openStore(dataDir);
 		try {
 			addStatement(writer, "first");
-			prepareSketchIdentity(writer);
+
 			trainAndPersistLearnedSurfaces(writer);
 
 			TripleStore tripleStore = field(writer.getBackingStore(), "tripleStore", TripleStore.class);
@@ -94,37 +89,30 @@ class LmdbLearnedSidecarJournalStampTest {
 			writer.shutDown();
 		}
 
-		LmdbStore reader = openStore(dataDir, sketchEnabled);
+		LmdbStore reader = openStore(dataDir);
 		try {
-			assertLearnedSurfacesPresent(reader, sketchEnabled);
+			assertLearnedSurfacesPresent(reader);
 		} finally {
 			reader.shutDown();
 		}
 	}
 
-	@ParameterizedTest(name = "sketchEnabled={0}")
-	@ValueSource(booleans = { false, true })
-	void realStatementCommitInvalidatesPersistedLearnedSidecars(
-			boolean sketchEnabled, @TempDir File dataDir) throws Exception {
+	@Test
+	void realStatementCommitInvalidatesPersistedLearnedSidecars(@TempDir File dataDir) throws Exception {
 		Path filterSidecar = new File(dataDir, "join-estimator.rjes.filters").toPath();
 		Path operatorSidecar = new File(dataDir, "join-estimator.rjes.operators").toPath();
 		Path leoSidecar = new File(dataDir, "join-estimator.rjes.leo").toPath();
-		Path coldSidecar = new File(dataDir, "join-estimator.rjes.cold").toPath();
 		byte[] staleFilterSidecar;
 		byte[] staleOperatorSidecar;
 		byte[] staleLeoSidecar;
-		byte[] staleColdSidecar = null;
-		LmdbStore writer = openStore(dataDir, sketchEnabled);
+		LmdbStore writer = openStore(dataDir);
 		try {
 			addStatement(writer, "first");
-			prepareSketchIdentity(writer);
+
 			trainAndPersistLearnedSurfaces(writer);
 			staleFilterSidecar = Files.readAllBytes(filterSidecar);
 			staleOperatorSidecar = Files.readAllBytes(operatorSidecar);
 			staleLeoSidecar = Files.readAllBytes(leoSidecar);
-			if (sketchEnabled) {
-				staleColdSidecar = Files.readAllBytes(coldSidecar);
-			}
 			addStatement(writer, "second");
 		} finally {
 			writer.shutDown();
@@ -133,11 +121,8 @@ class LmdbLearnedSidecarJournalStampTest {
 		Files.write(filterSidecar, staleFilterSidecar);
 		Files.write(operatorSidecar, staleOperatorSidecar);
 		Files.write(leoSidecar, staleLeoSidecar);
-		if (staleColdSidecar != null) {
-			Files.write(coldSidecar, staleColdSidecar);
-		}
 
-		LmdbStore reader = openStore(dataDir, sketchEnabled);
+		LmdbStore reader = openStore(dataDir);
 		try {
 			try (PlanningStatisticsRead read = openPlanningStatistics(reader)) {
 				LmdbEvaluationStatistics statistics = read.statistics();
@@ -148,7 +133,7 @@ class LmdbLearnedSidecarJournalStampTest {
 			}
 			assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d));
 			assertTrue(operatorStats(reader).evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isEmpty());
-			assertTrue(reader.getColdFilterSynopsisFootprint().isEmpty());
+
 		} finally {
 			reader.shutDown();
 		}
@@ -156,10 +141,10 @@ class LmdbLearnedSidecarJournalStampTest {
 
 	@Test
 	void sidecarsDeclareStatementMutationStampFormats(@TempDir File dataDir) throws Exception {
-		LmdbStore store = openStore(dataDir, true);
+		LmdbStore store = openStore(dataDir);
 		try {
 			addStatement(store, "first");
-			prepareSketchIdentity(store);
+
 			trainAndPersistLearnedSurfaces(store);
 		} finally {
 			store.shutDown();
@@ -168,17 +153,16 @@ class LmdbLearnedSidecarJournalStampTest {
 		assertAll(
 				() -> assertEquals(8, persistedVersion(new File(dataDir, "join-estimator.rjes.filters"))),
 				() -> assertEquals(24, persistedVersion(new File(dataDir, "join-estimator.rjes.operators"))),
-				() -> assertEquals(7, leoPersistedVersion(new File(dataDir, "join-estimator.rjes.leo"))),
-				() -> assertEquals(2, coldPersistedVersion(new File(dataDir, "join-estimator.rjes.cold"))));
+				() -> assertEquals(7, leoPersistedVersion(new File(dataDir, "join-estimator.rjes.leo"))));
 	}
 
 	@Test
 	void legacySidecarCoordinatesAreNotReinterpretedAsStatementMutationStamps(@TempDir File dataDir)
 			throws Exception {
-		LmdbStore writer = openStore(dataDir, true);
+		LmdbStore writer = openStore(dataDir);
 		try {
 			addStatement(writer, "first");
-			prepareSketchIdentity(writer);
+
 			trainAndPersistLearnedSurfaces(writer);
 		} finally {
 			writer.shutDown();
@@ -187,13 +171,11 @@ class LmdbLearnedSidecarJournalStampTest {
 		Path filterSidecar = new File(dataDir, "join-estimator.rjes.filters").toPath();
 		Path operatorSidecar = new File(dataDir, "join-estimator.rjes.operators").toPath();
 		Path leoSidecar = new File(dataDir, "join-estimator.rjes.leo").toPath();
-		Path coldSidecar = new File(dataDir, "join-estimator.rjes.cold").toPath();
 		rewritePersistedVersion(filterSidecar, 7);
 		rewritePersistedVersion(operatorSidecar, 22);
 		rewriteLeoPersistedVersion(leoSidecar, 5);
-		rewriteColdPersistedVersion(coldSidecar, 1);
 
-		LmdbStore reader = openStore(dataDir, true);
+		LmdbStore reader = openStore(dataDir);
 		try {
 			EvaluationStatistics.FilterPassEstimate filterEstimate;
 			try (PlanningStatisticsRead read = openPlanningStatistics(reader)) {
@@ -210,28 +192,20 @@ class LmdbLearnedSidecarJournalStampTest {
 					() -> assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d)),
 					() -> assertTrue(operatorStats(reader)
 							.evidence(LeoSurfaceKey.fanout(33L, "object", 44L))
-							.isEmpty()),
-					() -> assertTrue(reader.getColdFilterSynopsisFootprint().isEmpty()));
+							.isEmpty()));
 		} finally {
 			reader.shutDown();
 		}
 	}
 
-	private static LmdbStore openStore(File dataDir, boolean sketchEnabled) throws Exception {
+	private static LmdbStore openStore(File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
-				.setFrontierSynopsisBudgetBytes(1024L * 1024L)
-				.setSketchEstimatorEnabled(sketchEnabled)
-				.setSketchEstimatorColdSynopsisCapacity(sketchEnabled ? 256 : 0);
+				.setFrontierSynopsisBudgetBytes(1024L * 1024L);
+		config.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(dataDir, config);
-		if (sketchEnabled) {
-			store.setExperimentalQueryOptimizations(true);
-		}
 		store.init();
 		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-		if (sketchEnabled) {
-			assertSketchFixtureProfile(store);
-		}
 		return store;
 	}
 
@@ -243,15 +217,6 @@ class LmdbLearnedSidecarJournalStampTest {
 					VF.createIRI("urn:test:sidecar-stamp:predicate"),
 					VF.createLiteral(suffix));
 			connection.commit();
-		}
-	}
-
-	private static void prepareSketchIdentity(LmdbStore store) {
-		SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-		if (estimator != null) {
-			estimator.rebuild();
-			estimator.persistIfDirty();
-			estimator.stop();
 		}
 	}
 
@@ -281,12 +246,9 @@ class LmdbLearnedSidecarJournalStampTest {
 		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.filters").isFile());
 		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.operators").isFile());
 		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.leo").isFile());
-		if (store.getBackingStore().getSketchBasedJoinEstimator() != null) {
-			assertTrue(new File(store.getDataDir(), "join-estimator.rjes.cold").isFile());
-		}
 	}
 
-	private static void assertLearnedSurfacesPresent(LmdbStore store, boolean sketchEnabled) throws Exception {
+	private static void assertLearnedSurfacesPresent(LmdbStore store) throws Exception {
 		try (PlanningStatisticsRead read = openPlanningStatistics(store)) {
 			LmdbEvaluationStatistics statistics = read.statistics();
 			LmdbLearnedFilterEvidence evidence = statistics.estimatorRuntime().learnedFilterEvidence(filter("6"));
@@ -305,8 +267,7 @@ class LmdbLearnedSidecarJournalStampTest {
 					() -> assertNotNull(operatorEstimate),
 					() -> assertTrue(operatorStats(store)
 							.evidence(LeoSurfaceKey.fanout(33L, "object", 44L))
-							.isPresent()),
-					() -> assertEquals(sketchEnabled, store.getColdFilterSynopsisFootprint().isPresent()));
+							.isPresent()));
 		}
 	}
 
@@ -422,10 +383,6 @@ class LmdbLearnedSidecarJournalStampTest {
 		return buffer.getInt(Integer.BYTES + buffer.getInt(0));
 	}
 
-	private static int coldPersistedVersion(File sidecar) throws Exception {
-		return ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).getInt(Integer.BYTES);
-	}
-
 	private static void rewritePersistedVersion(Path sidecar, int version) throws Exception {
 		byte[] bytes = Files.readAllBytes(sidecar);
 		ByteBuffer.wrap(bytes).putInt(version);
@@ -439,29 +396,10 @@ class LmdbLearnedSidecarJournalStampTest {
 		Files.write(sidecar, bytes);
 	}
 
-	private static void rewriteColdPersistedVersion(Path sidecar, int version) throws Exception {
-		byte[] bytes = Files.readAllBytes(sidecar);
-		ByteBuffer.wrap(bytes).putInt(Integer.BYTES, version);
-		Files.write(sidecar, bytes);
-	}
-
 	private static <T> T field(Object target, String name, Class<T> type) throws Exception {
 		Field field = target.getClass().getDeclaredField(name);
 		field.setAccessible(true);
 		return type.cast(field.get(target));
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

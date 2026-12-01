@@ -15,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -33,21 +32,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.QueryLanguage;
-import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
-import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
-import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -61,18 +50,6 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 	private static final long LEARNED_PREDICATE_ID = 71L;
 	private static final long LEARNED_VALUE_ID = 72L;
 	private static final long LEARNED_FANOUT = 73L;
-	private static final String COLD_FILTER_QUERY = """
-			SELECT * WHERE {
-				?s <urn:test:post-commit-recovery:cold> ?value .
-				FILTER(?value = "keep")
-			}
-			""";
-	private static final String COLD_ZERO_FILTER_QUERY = """
-			SELECT * WHERE {
-				?s <urn:test:post-commit-recovery:cold> ?value .
-				FILTER(?value = "absent")
-			}
-			""";
 
 	@ParameterizedTest
 	@ValueSource(strings = { "filter", "operator" })
@@ -305,76 +282,6 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 	}
 
 	@Test
-	void failedFilterResetWithholdsActualColdSynopsisUntilReconciled(@TempDir Path dataDir) throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig()
-				.setTripleIndexes("spoc")
-				.setSketchEstimatorEnabled(true)
-				.setSketchEstimatorEvidenceMode("snapshot-only")
-				.setSketchEstimatorColdSynopsisCapacity(256)
-				.setOptimizerSamplingEnabled(false)
-				.setBackgroundRawSamplingEnabled(false);
-		LmdbStore store = new LmdbStore(dataDir.toFile(), config);
-		store.setExperimentalQueryOptimizations(true);
-		store.init();
-		try {
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			IRI predicate = VF.createIRI("urn:test:post-commit-recovery:cold");
-			try (SailConnection connection = store.getConnection()) {
-				connection.begin();
-				for (int i = 0; i < 64; i++) {
-					connection.addStatement(VF.createIRI("urn:test:post-commit-recovery:cold:" + i), predicate,
-							VF.createLiteral((i & 1) == 0 ? "keep" : "drop"));
-				}
-				connection.commit();
-			}
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			assertNotNull(estimator, "the snapshot-only fixture owns the cold-synopsis provider");
-			estimator.rebuild();
-			assertTrue(estimator.persistIfDirty());
-			assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
-
-			LmdbFilterSelectivityStats filterStats = evaluationStatistics(store.getBackingStore())
-					.estimatorRuntime()
-					.filters();
-			Filter filter = firstColdFilter();
-			StatementPattern pattern = assertInstanceOf(StatementPattern.class, filter.getArg());
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT,
-					filterStats.estimateSnapshotFilterPass(filter, pattern).getSource(),
-					"a real completed synopsis supplies the exact snapshot estimate");
-
-			long planningRevisionBeforeReset = filterStats.planningRevision();
-			AssertionError injected = new AssertionError("injected cold-synopsis reset observer failure");
-			filterStats.setLearnedStateObserver(new LmdbFilterSelectivityStats.LearnedStateObserver() {
-				@Override
-				public void learnedStateReset() {
-					throw injected;
-				}
-			});
-			assertSame(injected, assertThrows(AssertionError.class, filterStats::reset));
-			Filter zeroFilter = firstFilter(COLD_ZERO_FILTER_QUERY);
-			StatementPattern zeroPattern = assertInstanceOf(StatementPattern.class, zeroFilter.getArg());
-			assertAll("failed reset withdraws learned snapshots but retains independent native probes",
-					() -> assertTrue(filterStats.coldSynopsisFootprint().isEmpty(),
-							"an unavailable filter provider must not expose its retained cold synopsis footprint"),
-					() -> assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT,
-							filterStats.estimateSnapshotFilterPass(filter, pattern).getSource(),
-							"a failed reset must not expose its retained cold synopsis"),
-					() -> assertTrue(filterStats.isExactBoundedFilterZero(zeroFilter, zeroPattern, 256),
-							"a current native probe remains available while learned provider state is withdrawn"),
-					() -> assertTrue(filterStats.planningRevision() > planningRevisionBeforeReset,
-							"a failed availability transition invalidates cached filter planning artifacts"));
-
-			filterStats.setLearnedStateObserver(null);
-			assertDoesNotThrow(filterStats::reset, "a later successful reset completes the clear");
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT,
-					filterStats.estimateSnapshotFilterPass(filter, pattern).getSource(),
-					"the reconciled reset leaves no cold snapshot evidence");
-		} finally {
-			store.shutDown();
-		}
-	}
-
-	@Test
 	void preCommitFailureHasNoReceiptAndDoesNotSettleLearnedState(@TempDir Path dataDir) throws Exception {
 		LmdbStore store = newStore(dataDir);
 		store.init();
@@ -494,29 +401,6 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 		try (SailConnection connection = store.getConnection()) {
 			return connection.size();
 		}
-	}
-
-	private static Filter firstColdFilter() {
-		return firstFilter(COLD_FILTER_QUERY);
-	}
-
-	private static Filter firstFilter(String query) {
-		Filter[] found = new Filter[1];
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
-		PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
-		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(Filter node) {
-				if (found[0] == null) {
-					found[0] = node;
-				}
-				super.meet(node);
-			}
-		});
-		if (found[0] == null) {
-			throw new AssertionError("cold-synopsis filter fixture contains no FILTER");
-		}
-		return found[0];
 	}
 
 	private static LmdbEvaluationStatistics evaluationStatistics(LmdbSailStore backing) {

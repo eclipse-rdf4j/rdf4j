@@ -73,8 +73,8 @@ class LmdbPropertyPathEstimateTest {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.add(a, p, b);
 				connection.add(b, p, c);
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				Explanation explanation = connection.prepareTupleQuery("SELECT ?o WHERE { <urn:a> <urn:p>+ ?o }")
 						.explain(Explanation.Level.Optimized);
@@ -105,8 +105,8 @@ class LmdbPropertyPathEstimateTest {
 					IRI object = VF.createIRI("urn:o" + i);
 					connection.add(subject, p, object);
 				}
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				JoinFactorCostModel costModel = (JoinFactorCostModel) store.getBackingStore()
 						.getEvaluationStatistics();
@@ -183,8 +183,8 @@ class LmdbPropertyPathEstimateTest {
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadAasDriveAggregationData(connection);
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				Explanation explanation = connection.prepareTupleQuery("""
 						PREFIX aas: <https://admin-shell.io/aas/3/>
@@ -226,8 +226,8 @@ class LmdbPropertyPathEstimateTest {
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadAasDriveAggregationData(connection, 400, 3, 4);
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				Explanation explanation = connection.prepareTupleQuery("""
 						PREFIX aas: <https://admin-shell.io/aas/3/>
@@ -305,8 +305,8 @@ class LmdbPropertyPathEstimateTest {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadAasDriveAggregationData(connection);
 				loadAasAssetInfoData(connection);
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				Explanation explanation = connection.prepareTupleQuery("""
 						PREFIX aas: <https://admin-shell.io/aas/3/>

@@ -210,7 +210,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	void heuristicFilterPassEstimatesInputSurfaceOnce() {
 		LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
 		when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(10.0d);
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, null, cardinalities);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, cardinalities);
 		Filter filter = new Filter(pattern("s", FIRST, "x"), new ValueConstant(VF.createLiteral(true)));
 		PlanningGraphDomains.capture(filter, PlanningGraphDomain.defaultGraph());
 		statistics.estimateFilterPass(filter);
@@ -291,7 +291,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	void optimizationScopeReusesEquivalentSemanticSubexpressionsAcrossRootEstimates() {
 		LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
 		when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(10.0d);
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, null, cardinalities);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, cardinalities);
 		StatementPattern shared = pattern("s", FIRST, "x");
 		TupleExpr joinedRoot = new Join(shared.clone(), new SingletonSet());
 		TupleExpr unionRoot = new Union(shared.clone(), new EmptySet());
@@ -549,12 +549,12 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	}
 
 	private static LmdbEvaluationStatistics statistics() {
-		return new LmdbEvaluationStatistics(null, null, null, null, null, null);
+		return new LmdbEvaluationStatistics(null, null, null, null, null);
 	}
 
 	private static LmdbEvaluationStatistics statistics(LmdbStatementPatternCardinalitySource cardinalities,
 			LmdbFrontierPlannerSettings settings) {
-		return new LmdbEvaluationStatistics(null, null, null, null, null, cardinalities, null, settings, () -> false);
+		return new LmdbEvaluationStatistics(null, null, null, null, cardinalities, null, settings, () -> false);
 	}
 
 	private static StatementPattern pattern(String subject, IRI predicate, String object) {
@@ -709,7 +709,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	void samplesPatternLocalFilterAcrossAnOrderIndependentOfTheFilteredVariable() throws Exception {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-ordered-filter").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig().setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
 				.setOptimizerSamplingMaxMillis(5_000L)
 				.setOptimizerSamplingMaxRows(16);
 		config.setExperimentalQueryOptimizations(true);
@@ -717,22 +717,22 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		try {
 			loadInterleavedDateData(repository);
 			LmdbStore sail = (LmdbStore) repository.getSail();
-			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
-				EvaluationStatistics statistics = read.statistics();
-				Filter filter = qualifiedFirstFilter("""
-						SELECT * WHERE {
-							?s <urn:test:recordedOn> ?date .
-							FILTER(?date < "2024-04-01"^^<http://www.w3.org/2001/XMLSchema#date>)
-						}
-						""");
-				EvaluationStatistics.FilterPassEstimate estimate = statistics.estimateFilterPass(filter);
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource());
-				assertTrue(estimate.getPassRatio() > 0.0d && estimate.getPassRatio() < 0.75d,
+				Filter filter = qualifiedFirstFilter(DATE_RANGE_QUERY);
+				var statistics = read.statistics();
+				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.HEURISTIC,
+						statistics.estimateFilterPass(filter).getSource(),
+						"a 16-row sample has lower confidence than the conventional estimate");
+				var estimate = statistics.estimatorRuntime()
+						.filters()
+						.estimateCachedFilterPass(filter,
+								StatementPatternCollector.process(filter.getArg()).getFirst());
+				assertTrue(estimate.passRatio() > 0.0d && estimate.passRatio() < 0.75d,
 						() -> "A bounded sample must not mistake the first object-ordered run for the population: "
 								+ estimate);
-				assertEquals(16L, estimate.getEvidenceCount());
+				assertTrue(estimate.sampleSize() > 0L && estimate.sampleSize() <= 16L,
+						"effective stratified evidence must respect the configured scan cap");
 			}
 			assertDateSelection(repository, DATE_RANGE_QUERY);
 		} finally {
@@ -746,7 +746,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-zero-sampled-filter").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingMaxMillis(100L);
 		config.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, config));
@@ -755,7 +754,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -786,7 +785,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-sampling-disabled").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, config));
@@ -795,7 +793,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -818,7 +816,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-vote").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		config.setExperimentalQueryOptimizations(true);
@@ -828,7 +825,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -898,7 +895,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setFrontierEstimatorMode(mode)
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		config.setExperimentalQueryOptimizations(true);
@@ -908,7 +904,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			String temporalInQuery = medicalAggregateQuery("""
 					?date IN ("2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date>,
@@ -1004,7 +1000,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-disabled").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
@@ -1015,7 +1010,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -1041,17 +1036,18 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-cycle").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		config.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(new LmdbStore(dataDir, config));
 		try {
 			loadData(repository);
+			// A completed sample of this population can outrank the heuristic by its normal confidence rule.
+			loadNameData(repository, 64);
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -1084,7 +1080,6 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-background-promotion").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		config.setExperimentalQueryOptimizations(true);
@@ -1094,7 +1089,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 
 			LmdbStore sail = (LmdbStore) repository.getSail();
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				EvaluationStatistics statistics = read.statistics();
@@ -1210,7 +1205,8 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	private void verifyLearnedFilterPassRatioForExternalBoundPatternLocalFilter(boolean witnessNativePath,
 			boolean sufficientEvidence) throws Exception {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-learned-filter").toFile();
-		LmdbStore sail = new LmdbStore(dataDir, sketchEnabledConfig());
+		LmdbStore sail = new LmdbStore(dataDir,
+				experimentalNativeConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF));
 		SailRepository repository = new SailRepository(sail);
 		try {
 			loadData(repository);
@@ -1219,7 +1215,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 				loadNameData(repository, 32);
 			}
 			LmdbSailStore backingStore = sail.getBackingStore();
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, backingStore);
+			awaitLmdbOptimizer(sail);
 			String externalBoundQuery = """
 					SELECT * WHERE {
 						VALUES ?target { "u0" "u1" }
@@ -1229,10 +1225,14 @@ class LmdbEvaluationStatisticsMemoizationTest {
 					""";
 			String literalAnchoredQuery = """
 					SELECT * WHERE {
-						VALUES ?target { "u0" "u1" }
-						VALUES ?name { "u0" "u1" }
+						{
+							SELECT ?target ?name WHERE {
+								VALUES (?target ?name) { ("u0" "u0") ("u0" "u1") ("u1" "u0") ("u1" "u1") }
+								FILTER(?name = ?target)
+							}
+							LIMIT 2
+						}
 						?s <urn:test:name> ?name .
-						FILTER(?name = ?target)
 					}
 					""";
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
@@ -1321,7 +1321,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 					assertEquals(exactCensus.getPassRatio(), learnedEstimate.getPassRatio(), 0.0d);
 				}
 
-				// A second VALUES table changes where the optimizer evaluates the condition and its population.
+				// The limited subquery evaluates the same condition on its finite table before accessing statements.
 				TupleExpr anchoredLookup = new LmdbQueryOptimizerPipeline(read.strategy(), read.source(),
 						read.statistics())
 								.withPreparedQueryEntry(parseCompleteQuery(literalAnchoredQuery), null,
@@ -1388,39 +1388,39 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	@Test
 	void rawGraphAndMissingPairedSourceCannotAuthorizeAFilterSample() throws Exception {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-sampling-authority").toFile();
-		LmdbStoreConfig config = sketchEnabledConfig().setOptimizerSamplingMaxMillis(5_000L)
-				.setOptimizerSamplingMaxRows(16)
+		LmdbStoreConfig config = experimentalNativeConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				.setOptimizerSamplingMaxMillis(5_000L)
+				.setOptimizerSamplingMaxRows(64)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		LmdbStore sail = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(sail);
 		try {
 			loadInterleavedDateData(repository);
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, sail.getBackingStore());
+			awaitLmdbOptimizer(sail);
 			LmdbEvaluationStatistics unbound = (LmdbEvaluationStatistics) sail.getBackingStore()
 					.getEvaluationStatistics();
+			LmdbFilterSelectivityStats filters = unbound.estimatorRuntime().filters();
+			long attempts = filters.foregroundSampleAttempts();
 			assertFalse(unbound.estimatorRuntime().hasPairedPlanningAuthority());
 			assertFalse(unbound.estimatorRuntime().adaptiveEvidenceAllowed(),
 					"store identity and ready maintenance do not replace an actual bound query reader");
 			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED,
 					unbound.estimateFilterPass(qualifiedFirstFilter(DATE_RANGE_QUERY)).getSource());
+			assertEquals(attempts, filters.foregroundSampleAttempts());
 			LmdbEvaluationStatistics bound;
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				bound = read.statistics();
 				Filter raw = firstFilter(DATE_RANGE_QUERY);
 				assertFalse(PlanningGraphDomains.domain(raw).allowsNativeEvidence());
-				int pending = ((LmdbEvaluationStatistics) sail.getBackingStore().getEvaluationStatistics())
-						.estimatorRuntime()
-						.filters()
-						.pendingBackgroundSamplingRequests();
+				int pending = filters.pendingBackgroundSamplingRequests();
 				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.HEURISTIC,
 						bound.estimateFilterPass(raw).getSource(),
 						"binding a reader must not invent raw-parser graph authority");
-				assertEquals(pending,
-						((LmdbEvaluationStatistics) sail.getBackingStore().getEvaluationStatistics()).estimatorRuntime()
-								.filters()
-								.pendingBackgroundSamplingRequests());
+				assertEquals(pending, filters.pendingBackgroundSamplingRequests());
+				assertEquals(attempts, filters.foregroundSampleAttempts());
 				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED,
 						bound.estimateFilterPass(qualifiedFirstFilter(DATE_RANGE_QUERY)).getSource());
+				assertTrue(filters.foregroundSampleAttempts() > attempts);
 			}
 			assertFalse(bound.estimatorRuntime().adaptiveEvidenceAllowed(),
 					"closed paired owners revoke evidence authority");
@@ -1433,7 +1433,8 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	@Test
 	void temporalInRetainsUncertaintyWithoutRawSampling() throws Exception {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-finite-temporal-filter").toFile();
-		LmdbStore sail = new LmdbStore(dataDir, sketchEnabledConfig().setBackgroundRawSamplingMaxMillisPerCycle(0L));
+		LmdbStore sail = new LmdbStore(dataDir,
+				experimentalNativeConfig().setBackgroundRawSamplingMaxMillisPerCycle(0L));
 		SailRepository repository = new SailRepository(sail);
 		String query = """
 				SELECT ?s ?date WHERE {
@@ -1446,7 +1447,7 @@ class LmdbEvaluationStatisticsMemoizationTest {
 				""";
 		try {
 			loadInterleavedDateData(repository);
-			rebuildSketchesAndAwaitLmdbOptimizer(sail, sail.getBackingStore());
+			awaitLmdbOptimizer(sail);
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				Filter filter = qualifiedFirstFilter(query);
 				assertFiniteInDeclinesRawSampling(sail.getBackingStore(), filter);
@@ -1623,20 +1624,17 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		}
 	}
 
-	private static LmdbStoreConfig sketchEnabledConfig() {
-		LmdbStoreConfig config = new LmdbStoreConfig().setNativeEvaluationEnabled(true).setSketchEstimatorEnabled(true);
+	private static LmdbStoreConfig experimentalNativeConfig() {
+		LmdbStoreConfig config = new LmdbStoreConfig().setNativeEvaluationEnabled(true);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}
 
-	private static void rebuildSketchesAndAwaitLmdbOptimizer(LmdbStore sail, LmdbSailStore backingStore)
+	private static void awaitLmdbOptimizer(LmdbStore sail)
 			throws IOException, InterruptedException {
 		LmdbGcTestMaintenance.awaitPostReady(sail);
 		assertTrue(sail.awaitIndexRebuild(60, TimeUnit.SECONDS),
 				"Expected the committed query index generation before rebuilding planner statistics");
-		backingStore.getSketchBasedJoinEstimator().rebuild();
-		assertTrue(sail.awaitSketchesReady(60, TimeUnit.SECONDS),
-				"Expected LMDB sketch estimator to be ready before planning with the LMDB optimizer");
 		assertInstanceOf(LmdbNativeEvaluationStrategyFactory.class, sail.getEvaluationStrategyFactory(),
 				"Expected automatic stores to keep the native evaluation strategy factory");
 	}

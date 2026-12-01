@@ -339,8 +339,8 @@ class LmdbQualifiedRowFallbackNativeSessionTest {
 						VF.createIRI("urn:qualified-row:event-type-tail"));
 				connection.commit();
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+			LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 			store.rebuildFrontierStatistics();
 			assertTrue(store.getBackingStore().awaitFrontierStatisticsReady(10_000L));
 		}

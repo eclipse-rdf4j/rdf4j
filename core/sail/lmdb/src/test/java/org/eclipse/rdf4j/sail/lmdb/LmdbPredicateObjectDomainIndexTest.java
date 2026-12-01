@@ -40,8 +40,8 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreSchema;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -892,16 +892,10 @@ class LmdbPredicateObjectDomainIndexTest {
 		return sail.getBackingStore();
 	}
 
-	private static void makeLmdbOptimizerReady(SailRepository repository) throws InterruptedException {
+	private static void makeLmdbOptimizerReady(SailRepository repository) {
 		LmdbStore sail = (LmdbStore) repository.getSail();
-		SketchBasedJoinEstimator estimator = sail.getBackingStore()
-				.getSketchBasedJoinEstimator();
-		if (estimator != null) {
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
-		}
-		LmdbPlannerAwait.awaitSketchesReady(sail);
+		LmdbGcTestMaintenance.awaitPostReady(sail);
+		assertEquals(FrontierStatisticsAvailability.READY, sail.rebuildFrontierStatistics().availability());
 	}
 
 	private static OptimizerSnapshot explainOptimized(SailRepository repository, String query) {

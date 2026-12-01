@@ -746,7 +746,7 @@ final class QueryPlanSnapshotCliOptions {
 		output.println("                                       explicit reproducible Frontier query-index budget");
 		output.println("  --write-lmdb-store-manifest          record a closed LMDB fixture, then exit");
 		output.println("  --lmdb-evidence-mode <snapshot-only|adaptive>");
-		output.println("                                       LMDB sketch evidence policy (default: adaptive)");
+		output.println("                                       LMDB planner evidence policy (default: adaptive)");
 		output.println("  --list-themes                        list available themes");
 		output.println("  --list-queries <THEME>               list query index/name for a theme");
 		output.println("  --no-interactive                     fail if required args are missing");

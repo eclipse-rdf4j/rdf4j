@@ -157,7 +157,6 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.IndexSh
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.Component;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -5659,8 +5658,8 @@ class TripleStore implements Closeable {
 
 	private static boolean preservesPrefix(IndexGeneration generation, StatementOrder order, int mask, int required) {
 		TripleIndex ordered = TripleIndex.getBestCompatibleOrderedIndex(generation.indexes, order,
-				boundMask(mask, Component.S), boundMask(mask, Component.P), boundMask(mask, Component.O),
-				boundMask(mask, Component.C));
+				boundMask(mask, SUBJ_IDX), boundMask(mask, PRED_IDX), boundMask(mask, OBJ_IDX),
+				boundMask(mask, CONTEXT_IDX));
 		// Equal-length prefixes can bind different components with very different selectivity.
 		return ordered != null && (ordered.boundPrefixMask(mask) & required) == required;
 	}
@@ -9194,7 +9193,7 @@ class TripleStore implements Closeable {
 					if (field == 'c') {
 						break;
 					}
-					rangeMask |= 1 << toEstimatorComponent(field).ordinal();
+					rangeMask |= 1 << indexComponent(field);
 				}
 			}
 			int outerMask = rangeMask;
@@ -9367,23 +9366,8 @@ class TripleStore implements Closeable {
 		}
 	}
 
-	private static long boundMask(int boundComponents, Component component) {
-		return (boundComponents & (1 << component.ordinal())) != 0 ? 1L : -1L;
-	}
-
-	private Component toEstimatorComponent(char field) {
-		switch (field) {
-		case 's':
-			return Component.S;
-		case 'p':
-			return Component.P;
-		case 'o':
-			return Component.O;
-		case 'c':
-			return Component.C;
-		default:
-			throw new IllegalArgumentException("invalid index field: " + field);
-		}
+	private static long boundMask(int boundComponents, int componentIndex) {
+		return (boundComponents & (1 << componentIndex)) != 0 ? 1L : -1L;
 	}
 
 	private boolean requiresResize() {

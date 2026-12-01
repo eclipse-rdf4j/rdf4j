@@ -20,7 +20,6 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 
 /** Store-backed statistics adapter that also exposes the detached snapshot capability. */
 final class LmdbStoreEvaluationStatistics extends LmdbEvaluationStatistics
@@ -31,19 +30,19 @@ final class LmdbStoreEvaluationStatistics extends LmdbEvaluationStatistics
 	private final Supplier<LmdbSailStore.ReadView> directDomainSnapshots;
 
 	LmdbStoreEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LmdbStatisticsService statistics,
 			LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots, Supplier<SailClosable> planningViewMask) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics,
 				detachedPlanningSnapshots, planningViewMask, null, QueryExecutionPolicy.DEFAULT, () -> null, null);
 	}
 
 	LmdbStoreEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
@@ -51,14 +50,14 @@ final class LmdbStoreEvaluationStatistics extends LmdbEvaluationStatistics
 			LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots, Supplier<SailClosable> planningViewMask,
 			LmdbLearnedFilterSelectivity learned, QueryExecutionPolicy policy,
 			Supplier<LmdbSailStore.ReadView> directDomainSnapshots) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics,
 				detachedPlanningSnapshots,
 				planningViewMask, learned, policy, directDomainSnapshots, null);
 	}
 
 	LmdbStoreEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
@@ -67,7 +66,7 @@ final class LmdbStoreEvaluationStatistics extends LmdbEvaluationStatistics
 			LmdbLearnedFilterSelectivity learned, QueryExecutionPolicy policy,
 			Supplier<LmdbSailStore.ReadView> directDomainSnapshots,
 			Supplier<LmdbEstimatorRuntime.PublishedProviders> providers) {
-		super(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		super(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics, learned, policy,
 				providers);
 		this.detachedPlanningSnapshots = Objects.requireNonNull(detachedPlanningSnapshots,

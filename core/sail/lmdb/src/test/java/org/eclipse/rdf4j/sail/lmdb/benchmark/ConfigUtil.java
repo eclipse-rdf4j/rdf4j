@@ -23,10 +23,6 @@ final class ConfigUtil {
 	static final String DIRECT_ADJACENCY_MODE_PROPERTY = "rdf4j.lmdb.benchmark.directAdjacencyMode";
 	private static final String DEFAULT_TRIPLE_INDEXES = "spoc,ospc,psoc,posc";
 	private static final String ALL_TRIPLE_INDEXES = "spoc,psoc,sopc,opsc,posc,ospc";
-	private static final int THEME_SUBJECT_BUCKET_COUNT = 4096;
-	private static final int THEME_PREDICATE_BUCKET_COUNT = 64;
-	private static final int THEME_OBJECT_BUCKET_COUNT = 4096;
-	private static final int THEME_CONTEXT_BUCKET_COUNT = 16;
 
 	private ConfigUtil() {
 	}
@@ -41,15 +37,9 @@ final class ConfigUtil {
 
 	static LmdbStoreConfig createConfig(String tripleIndexes) {
 		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes);
-		config.setSketchEstimatorEnabled(true);
 		config.setForceSync(false);
 		config.setValueDBSize(1_073_741_824L); // 1 GiB
 		config.setTripleDBSize(config.getValueDBSize());
-		config.setSketchEstimatorSubjectBucketCount(THEME_SUBJECT_BUCKET_COUNT);
-		config.setSketchEstimatorPredicateBucketCount(THEME_PREDICATE_BUCKET_COUNT);
-		config.setSketchEstimatorObjectBucketCount(THEME_OBJECT_BUCKET_COUNT);
-		config.setSketchEstimatorContextBucketCount(THEME_CONTEXT_BUCKET_COUNT);
-		config.setSketchEstimatorContextPairSketchesEnabled(false);
 		String directAdjacencyMode = System.getProperty(DIRECT_ADJACENCY_MODE_PROPERTY);
 		if (directAdjacencyMode != null) {
 			config.setDirectAdjacencyMode(
@@ -75,8 +65,6 @@ final class ConfigUtil {
 	}
 
 	static LmdbStoreConfig createBulkLoadConfig() {
-		LmdbStoreConfig config = createConfig(DEFAULT_TRIPLE_INDEXES);
-		config.setSketchEstimatorEnabled(false);
-		return config;
+		return createConfig(DEFAULT_TRIPLE_INDEXES);
 	}
 }

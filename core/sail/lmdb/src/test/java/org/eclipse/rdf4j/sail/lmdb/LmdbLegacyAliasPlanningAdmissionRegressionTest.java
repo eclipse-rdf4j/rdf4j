@@ -97,7 +97,7 @@ class LmdbLegacyAliasPlanningAdmissionRegressionTest {
 						LanguageTagVariantMergePlan plan = values.planLanguageTagVariantMerge();
 						return new LmdbLanguageTagVariantMerge.Outcome(plan.variantGroups(), plan.loserCount(), 0L);
 					}
-					return LmdbLanguageTagVariantMerge.mergeIfRequired(values, backing.getTripleStore(), directory);
+					return LmdbLanguageTagVariantMerge.mergeIfRequired(values, backing.getTripleStore());
 				}
 			});
 			assertTrue(scanEntered.await(10, TimeUnit.SECONDS), "the native dictionary planning scan must be held");

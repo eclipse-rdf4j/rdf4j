@@ -12,7 +12,7 @@
 
 package org.eclipse.rdf4j.sail.lmdb;
 
-import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
@@ -57,17 +58,15 @@ class LmdbSparsePrefixCostTest {
 
 	@Test
 	void sparseDeepPathPrefixesHaveActualCountsAndOptimizedPlannedCosts(@TempDir File dataDir) throws Exception {
-		loadSparseBenchmarkDataWithSketchDisabled(dataDir);
+		loadSparseBenchmarkDataWithFrontierDisabled(dataDir);
 
 		LmdbStoreConfig storeConfig = sparseBenchmarkStoreConfig();
 		storeConfig.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(dataDir, storeConfig);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile(store);
 
 		try {
-			assertTrue(store.forceFlushSketchEstimator(), "Expected sketch estimator to rebuild before planning");
 			assertTrue(store.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY,
 					"Expected query-ready Frontier V2 statistics before accuracy assertions");
 
@@ -105,17 +104,15 @@ class LmdbSparsePrefixCostTest {
 
 	@Test
 	void sparseQ6OptimizedPlanDoesNotAcceptAstronomicalConnectedWork(@TempDir File dataDir) throws Exception {
-		loadSparseBenchmarkDataWithSketchDisabled(dataDir);
+		loadSparseBenchmarkDataWithFrontierDisabled(dataDir);
 
 		LmdbStoreConfig storeConfig = sparseBenchmarkStoreConfig();
 		storeConfig.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(dataDir, storeConfig);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile(store);
 
 		try {
-			assertTrue(store.forceFlushSketchEstimator(), "Expected sketch estimator to rebuild before planning");
 			assertTrue(store.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY,
 					"Expected query-ready Frontier V2 statistics before accuracy assertions");
 
@@ -137,9 +134,9 @@ class LmdbSparsePrefixCostTest {
 	}
 
 	@Test
-	void sparseQ6ReopenedAfterStaleSnapshotRebuildsBeforePlanning(@TempDir File dataDir) throws Exception {
+	void sparseQ6IgnoresRetiredMetadataAndRebuildsFrontier(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig loadConfig = sparseBenchmarkStoreConfig();
-		loadConfig.setSketchEstimatorEnabled(false);
+		loadConfig.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, loadConfig);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -150,22 +147,19 @@ class LmdbSparsePrefixCostTest {
 			repository.shutDown();
 		}
 
-		writeIncompatibleMetadata(dataDir.toPath().resolve("join-estimator.rjes").resolve("metadata.bin"));
+		Path retiredMetadata = dataDir.toPath().resolve("join-estimator.rjes").resolve("metadata.bin");
+		writeIncompatibleMetadata(retiredMetadata);
+		byte[] before = Files.readAllBytes(retiredMetadata);
 
 		LmdbStoreConfig storeConfig = sparseBenchmarkStoreConfig();
 		storeConfig.setExperimentalQueryOptimizations(true);
 		store = new LmdbStore(dataDir, storeConfig);
 		repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile(store);
 
 		try {
-			var estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			boolean ready = store.forceFlushSketchEstimator();
-			assertTrue(ready, "Expected stale snapshot reopen to force a rebuild, ready="
-					+ estimator.isReadyNonBlocking() + ", staleness=" + estimator.staleness());
 			assertTrue(store.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY,
-					"Expected query-ready Frontier V2 statistics after stale snapshot rebuild");
+					"Expected query-ready Frontier V2 statistics after reopening beside retired metadata");
 			try (SailRepositoryConnection connection = repository.getConnection();
 					LmdbBenchmarkQueryPlan plan = LmdbBenchmarkQueryPlan.prepare(store, connection,
 							ThemeQueryCatalog.queryFor(Theme.SPARSE, 6), 60, true)) {
@@ -174,10 +168,11 @@ class LmdbSparsePrefixCostTest {
 
 				assertTrue(Double.isFinite(plannedCostWorkRows)
 						&& plannedCostWorkRows < MAX_SPARSE_Q6_PLANNED_WORK_ROWS,
-						"SPARSE q6 should rebuild a stale persisted snapshot before planning, plannedCostWorkRows="
+						"SPARSE q6 should price the rebuilt Frontier statistics, plannedCostWorkRows="
 								+ plannedCostWorkRows + "\n" + query + "\n" + plan.optimizedDiagnostics()
 								+ "\n" + plan.optimizedPlan());
 			}
+			assertArrayEquals(before, Files.readAllBytes(retiredMetadata));
 		} finally {
 			repository.shutDown();
 		}
@@ -188,8 +183,6 @@ class LmdbSparsePrefixCostTest {
 		config.setForceSync(false);
 		config.setValueDBSize(1_073_741_824L);
 		config.setTripleDBSize(config.getValueDBSize());
-
-		config.setSketchEstimatorEnabled(true);
 
 		config.setOptimizerSamplingMaxMillis(30_000L);
 		return config;
@@ -213,9 +206,9 @@ class LmdbSparsePrefixCostTest {
 		}
 	}
 
-	private static void loadSparseBenchmarkDataWithSketchDisabled(File dataDir) {
+	private static void loadSparseBenchmarkDataWithFrontierDisabled(File dataDir) {
 		LmdbStoreConfig loadConfig = sparseBenchmarkStoreConfig();
-		loadConfig.setSketchEstimatorEnabled(false);
+		loadConfig.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, loadConfig);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -274,17 +267,4 @@ class LmdbSparsePrefixCostTest {
 		return Math.max(actual / planned, planned / actual);
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

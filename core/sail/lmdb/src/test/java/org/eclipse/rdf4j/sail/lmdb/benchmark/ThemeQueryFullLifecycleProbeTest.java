@@ -81,7 +81,6 @@ class ThemeQueryFullLifecycleProbeTest {
 
 		boolean capture = "plan".equals(mode);
 		System.setProperty("rdf4j.benchmark.profiling", "true");
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty("rdf4j.query.plan.capture.enabled", Boolean.toString(capture));
 		System.setProperty("rdf4j.query.plan.capture.gitBranch", "scratch-q12-full-lifecycle");
 		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(storeRoot.toFile(),
@@ -201,7 +200,7 @@ class ThemeQueryFullLifecycleProbeTest {
 
 	private static DatasetCensus publicDatasetCensus(Path storeRoot) throws Exception {
 		LmdbStoreConfig config = ThemeQueryBenchmark.ConfigUtil.createConfig();
-		config.setSketchEstimatorEnabled(false);
+
 		config.setValueOverlayEnabled(Boolean.getBoolean(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY));
 		LmdbStore store = new LmdbStore(storeRoot.toFile(), config);
 		SailRepository repository = new SailRepository(store);

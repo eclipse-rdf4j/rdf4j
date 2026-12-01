@@ -190,7 +190,7 @@ class LmdbExactFilterProbeCacheTest {
 								: rows()));
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(
 				dataDir.resolve("join-estimator.rjes"), tripleStore, valueStore, false, 0L, 0, false,
-				snapshotIdentity, 0, () -> false);
+				snapshotIdentity, () -> false);
 		LmdbSailStore.DatasetAdmission admission = mock(LmdbSailStore.DatasetAdmission.class);
 		LmdbSailStore.ReadView view = mock(LmdbSailStore.ReadView.class);
 		ValueStore.ReadSnapshot values = mock(ValueStore.ReadSnapshot.class);

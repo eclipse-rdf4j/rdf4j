@@ -48,11 +48,6 @@
          lmdb:predicateGuaranteeIndexAutoRebuild {%Predicate guarantee rebuild on startup|true|false%} ;
          lmdb:predicateGuaranteeExcludedPredicates "{%Predicate guarantee excluded predicates|%}" ;
          # @workbench.field len=80
-         lmdb:sketchEstimatorEnabled {%Sketch estimator enabled|false|true%} ;
-         # @workbench.field len=16
-         lmdb:sketchEstimatorThrottleEveryN {%Sketch estimator throttle every N|1048576%} ;
-         # @workbench.field len=16
-         lmdb:sketchEstimatorThrottleMillis {%Sketch estimator throttle millis|2%} ;
          lmdb:frontierEstimatorMode "{%Frontier estimator mode|AUTHORITATIVE|SHADOW|OFF%}" ;
          # @workbench.field len=16
          lmdb:frontierSynopsisBudgetBytes {%Frontier synopsis budget bytes|536870912%} ;

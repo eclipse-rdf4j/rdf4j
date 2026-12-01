@@ -155,8 +155,7 @@ public class QueryBenchmarkTest {
 
 	@BeforeEach
 	public void awaitOptimizerPipeline() {
-		store.forceFlushSketchEstimator();
-		LmdbPlannerAwait.awaitSketchesReady(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
+		LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 		LmdbPlannerAwait.awaitLmdbOptimizerPipeline(store, LmdbPlannerAwait.DEFAULT_PIPELINE_TIMEOUT);
 	}
 

@@ -68,7 +68,7 @@ class LmdbFullyBoundEdgeBehindOpaqueFilterPlanningTest {
 		repository.init();
 		try {
 			load(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {

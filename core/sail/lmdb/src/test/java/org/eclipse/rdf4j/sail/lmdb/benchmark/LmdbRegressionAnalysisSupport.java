@@ -104,10 +104,10 @@ final class LmdbRegressionAnalysisSupport {
 							targetQuery);
 					QueryPlanSnapshot snapshot = capture.readSnapshot(snapshotPath);
 					snapshots.add(new CapturedRegressionSnapshot(targetQuery, snapshotPath, snapshot));
-					BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
+
 				}
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 				BenchmarkJoinEstimatorSupport.deleteStoreDirectory(preparedStore.storeDirectory());
 			}
 		}
@@ -208,7 +208,7 @@ final class LmdbRegressionAnalysisSupport {
 								BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -278,14 +278,6 @@ final class LmdbRegressionAnalysisSupport {
 		TupleExprIRRenderer.Config config = new TupleExprIRRenderer.Config();
 		config.verifyRoundTrip = false;
 		return new TupleExprIRRenderer(config).render(tupleExpr);
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
 	}
 
 	private static String debugMetric(QueryPlanExplanation explanation, String key) {

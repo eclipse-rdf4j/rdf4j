@@ -22,7 +22,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
 import org.eclipse.rdf4j.sail.lmdb.estimation.QuadSnapshotIdentity;
 
 /** Builds immutable evidence contexts for one estimator runtime invocation. */
@@ -49,24 +48,15 @@ final class LmdbEstimateContextBuilder {
 		return finite == null ? context : context.withFiniteBindings(finite);
 	}
 
-	static EstimateContext root(TupleExpr expression, LmdbQuadSynopsisService synopsis, long dataRevision,
-			long snapshotVersion, long leoRevision, LmdbEstimatorOptimizationScope scope,
+	static EstimateContext root(TupleExpr expression, long dataRevision,
+			long leoRevision, LmdbEstimatorOptimizationScope scope,
 			boolean adaptiveEvidenceAllowed) {
-		if (synopsis == null) {
-			QuadSnapshotIdentity identity = new QuadSnapshotIdentity(0L, 0L, Math.max(0L, dataRevision));
-			EstimateContext context = scope == null
-					? EstimateContext.root(expression, identity, snapshotVersion, leoRevision)
-					: EstimateContext.root(scope.bindingUniverse(expression), identity, snapshotVersion, leoRevision);
-			context = context.withGraphDomain(PlanningGraphDomains.domain(expression));
-			return adaptiveEvidenceAllowed ? context
-					: context.withEvidencePolicy(EstimateContext.EvidencePolicy.SNAPSHOT_ONLY);
-		}
+		QuadSnapshotIdentity identity = new QuadSnapshotIdentity(0L, 0L, Math.max(0L, dataRevision));
 		EstimateContext context = scope == null
-				? EstimateContext.root(expression, synopsis.snapshotIdentity(), synopsis.snapshotVersion(), leoRevision)
-				: EstimateContext.root(scope.bindingUniverse(expression), synopsis.snapshotIdentity(),
-						synopsis.snapshotVersion(), leoRevision);
+				? EstimateContext.root(expression, identity, dataRevision, leoRevision)
+				: EstimateContext.root(scope.bindingUniverse(expression), identity, dataRevision, leoRevision);
 		context = context.withGraphDomain(PlanningGraphDomains.domain(expression));
-		return adaptiveEvidenceAllowed && synopsis.adaptiveEvidenceAllowed() ? context
+		return adaptiveEvidenceAllowed ? context
 				: context.withEvidencePolicy(EstimateContext.EvidencePolicy.SNAPSHOT_ONLY);
 	}
 

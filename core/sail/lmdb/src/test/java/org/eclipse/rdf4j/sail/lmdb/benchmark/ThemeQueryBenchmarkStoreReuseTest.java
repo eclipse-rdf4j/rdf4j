@@ -45,18 +45,15 @@ class ThemeQueryBenchmarkStoreReuseTest {
 	private static final String METADATA_FILE = "expected-db-file-sizes.properties";
 	private String previousProfiling;
 	private String previousWait;
-	private String previousSketchWait;
 	private String previousOverlayWait;
 
 	@BeforeEach
 	void configureTrial() {
 		previousProfiling = System.getProperty(PROFILING_PROPERTY);
 		previousWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY);
-		previousSketchWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY);
 		previousOverlayWait = System.getProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY);
 		System.setProperty(PROFILING_PROPERTY, "true");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, "true");
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false");
 	}
 
@@ -64,7 +61,6 @@ class ThemeQueryBenchmarkStoreReuseTest {
 	void restoreTrialProperties() {
 		restoreProperty(PROFILING_PROPERTY, previousProfiling);
 		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, previousWait);
-		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, previousSketchWait);
 		restoreProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, previousOverlayWait);
 	}
 

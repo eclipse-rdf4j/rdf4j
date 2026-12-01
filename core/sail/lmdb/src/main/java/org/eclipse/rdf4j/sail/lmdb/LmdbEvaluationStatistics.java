@@ -46,7 +46,6 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 
 /** Thin RDF4J interface adapter over the unified LMDB estimation runtime. */
 class LmdbEvaluationStatistics extends EvaluationStatistics
@@ -72,83 +71,82 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 	private volatile LmdbFeedbackReadAuthority readAuthority;
 	private TripleSource executionSource;
 
-	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator) {
-		this(valueStore, tripleStore, estimator, null,
+	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore) {
+		this(valueStore, tripleStore, null,
 				new LmdbStatementPatternCardinalitySource(valueStore, tripleStore));
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters) {
-		this(valueStore, tripleStore, estimator, filters,
+			LmdbFilterSelectivityStats filters) {
+		this(valueStore, tripleStore, filters,
 				new LmdbStatementPatternCardinalitySource(valueStore, tripleStore));
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbStatementPatternCardinalitySource cardinalities) {
-		this(valueStore, tripleStore, estimator, filters, null, cardinalities);
+		this(valueStore, tripleStore, filters, null, cardinalities);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, null);
+		this(valueStore, tripleStore, filters, feedback, cardinalities, null);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				LmdbFrontierPlannerSettings
 						.from(new LmdbStoreConfig().setFrontierEstimatorMode(FrontierEstimatorMode.OFF)),
 				() -> false);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, () -> true);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, null);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LmdbStatisticsService statistics) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache,
 				frontierSettings, mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics, null,
 				QueryExecutionPolicy.DEFAULT);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
 			BooleanSupplier adaptiveEvidenceAllowedSupplier, LmdbStatisticsService statistics,
 			LmdbLearnedFilterSelectivity learned, QueryExecutionPolicy policy) {
-		this(valueStore, tripleStore, estimator, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
+		this(valueStore, tripleStore, filters, feedback, cardinalities, cascadesPlanCache, frontierSettings,
 				mayHaveInferred, adaptiveEvidenceAllowedSupplier, statistics, learned, policy, null);
 	}
 
 	LmdbEvaluationStatistics(ValueStore valueStore, TripleStore tripleStore,
-			SketchBasedJoinEstimator estimator, LmdbFilterSelectivityStats filters,
+			LmdbFilterSelectivityStats filters,
 			LmdbOperatorFeedbackStats feedback, LmdbStatementPatternCardinalitySource cardinalities,
 			PackedPlanCache cascadesPlanCache,
 			LmdbFrontierPlannerSettings frontierSettings, BooleanSupplier mayHaveInferred,
@@ -160,11 +158,11 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 		requiresReadAuthority = providers != null;
 		LmdbLearnedFilterSelectivity qualifiedLearned = policy.experimentalQueryOptimizations() ? learned : null;
 		runtime = new LmdbEstimatorRuntime(valueStore, tripleStore,
-				estimator == null ? null : estimator.synopsisService(), filters, feedback, cardinalities,
+				filters, feedback, cardinalities,
 				cascadesPlanCache, frontierSettings, mayHaveInferred,
 				() -> adaptiveEvidenceAllowed.getAsBoolean() && readAuthorityAllowsEvidence(), statistics,
 				qualifiedLearned, providers);
-		filterServices = new LmdbEvaluationFilterServices(runtime, filters, estimator, adaptiveEvidenceAllowed,
+		filterServices = new LmdbEvaluationFilterServices(runtime, filters, adaptiveEvidenceAllowed,
 				qualifiedLearned, this::captureFeedbackAuthority);
 	}
 

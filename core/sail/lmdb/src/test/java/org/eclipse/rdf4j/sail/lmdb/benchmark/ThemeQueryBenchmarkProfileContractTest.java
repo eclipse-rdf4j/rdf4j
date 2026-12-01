@@ -28,6 +28,8 @@ import java.util.stream.Stream;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,7 +40,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-/** Benchmark engine selection is fixed while sketch and overlay service requests remain independent. */
+/** Benchmark engine selection is fixed while Frontier and overlay service requests remain independent. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class ThemeQueryBenchmarkProfileContractTest {
 
@@ -48,7 +50,7 @@ class ThemeQueryBenchmarkProfileContractTest {
 
 	@BeforeEach
 	void preserveProperties() {
-		for (String property : new String[] { PROFILING, ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY,
+		for (String property : new String[] { PROFILING,
 				ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY,
 				ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY }) {
 			previous.put(property, System.getProperty(property));
@@ -69,28 +71,27 @@ class ThemeQueryBenchmarkProfileContractTest {
 
 	@Test
 	void directWaitRetainsTheCurrentEngineProfile(@TempDir Path directory) throws Exception {
-		assertCompleteLoadAndReuse(directory, false, false, true, false, false);
+		assertCompleteLoadAndReuse(directory, false, true, false, false);
 	}
 
 	@Test
 	void overlayOnlyRequestRetainsTheCurrentEngineProfile(@TempDir Path directory) throws Exception {
-		assertCompleteLoadAndReuse(directory, false, false, false, true, false);
+		assertCompleteLoadAndReuse(directory, false, false, true, false);
 	}
 
 	@Test
-	void sketchParameterWithoutSketchWaitingKeepsItsSketchOwner(@TempDir Path directory)
+	void frontierRequestKeepsItsStatisticsOwner(@TempDir Path directory)
 			throws Exception {
-		assertCompleteLoadAndReuse(directory, true, false, false, false, false);
+		assertCompleteLoadAndReuse(directory, true, false, false, false);
 	}
 
 	@Test
 	void absentWaitRequestsAndFalseParameterKeepTheCurrentEngine(@TempDir Path directory) throws Exception {
-		assertCompleteLoadAndReuse(directory, false, false, false, false, true);
+		assertCompleteLoadAndReuse(directory, false, false, false, true);
 	}
 
 	@Test
-	void cachedDatasetCanAcquireSketchesWhenALaterTrialRequestsThem(@TempDir Path directory) throws Exception {
-		setRequest(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, false, false);
+	void cachedDatasetCanAcquireFrontierWhenALaterTrialRequestsIt(@TempDir Path directory) throws Exception {
 		setRequest(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, false, false);
 		setRequest(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, false, false);
 		int[] loads = { 0 };
@@ -104,43 +105,41 @@ class ThemeQueryBenchmarkProfileContractTest {
 		benchmark.themeName = "MEDICAL_RECORDS";
 		benchmark.z_queryIndex = 0;
 		benchmark.z_z_irMode = "disabled";
-		benchmark.sketchEstimatorEnabled = false;
+		benchmark.frontierEstimatorMode = FrontierEstimatorMode.OFF;
 		assertFalse(Files.exists(directory.resolve(METADATA)));
 		runTrial(benchmark);
-		Path synopsis = directory.resolve("join-estimator.rjes/synopsis-v8.bin");
-		assertFalse(Files.exists(synopsis));
-		setRequest(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, true, false);
+		Path manifest = directory.resolve("frontier-statistics-v2/CURRENT.fs2");
+		assertFalse(Files.exists(manifest));
+		benchmark.frontierEstimatorMode = FrontierEstimatorMode.AUTHORITATIVE;
 		runTrial(benchmark);
-		assertEquals(1, loads[0], "sketches can be built against the completed dataset");
-		assertTrue(Files.isRegularFile(synopsis));
+		assertEquals(1, loads[0], "Frontier can be built against the completed dataset");
+		assertTrue(Files.isRegularFile(manifest));
 	}
 
 	@ParameterizedTest
 	@MethodSource("profiles")
-	void requestedProfilesSurviveCompleteLoadReopenAndReuse(boolean sketchParameter, boolean waitForSketches,
+	void requestedProfilesSurviveCompleteLoadReopenAndReuse(boolean frontierEnabled,
 			boolean waitForDirect, boolean waitForOverlay, @TempDir Path directory) throws Exception {
-		assertCompleteLoadAndReuse(directory, sketchParameter, waitForSketches, waitForDirect, waitForOverlay, false);
+		assertCompleteLoadAndReuse(directory, frontierEnabled, waitForDirect, waitForOverlay, false);
 	}
 
 	private static Stream<Arguments> profiles() {
-		return IntStream.range(0, 16)
+		return IntStream.range(0, 8)
 				.mapToObj(bits -> Arguments.of((bits & 1) != 0, (bits & 2) != 0,
-						(bits & 4) != 0, (bits & 8) != 0));
+						(bits & 4) != 0));
 	}
 
-	private static void assertCompleteLoadAndReuse(Path directory, boolean sketchParameter,
-			boolean waitForSketches, boolean waitForDirect, boolean waitForOverlay, boolean absentWaitProperties)
+	private static void assertCompleteLoadAndReuse(Path directory, boolean frontierEnabled,
+			boolean waitForDirect, boolean waitForOverlay, boolean absentWaitProperties)
 			throws Exception {
-		setRequest(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, waitForSketches, absentWaitProperties);
 		setRequest(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, waitForDirect, absentWaitProperties);
 		setRequest(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, waitForOverlay, absentWaitProperties);
-		boolean sketchProfile = sketchParameter || waitForSketches;
 		int[] loads = { 0 };
 		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.toFile(), repository -> {
 			loads[0]++;
 			LmdbStore store = (LmdbStore) repository.getSail();
 			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations(),
-					"the current branch planner remains enabled independently of sketch intent");
+					"the current branch planner remains enabled independently of Frontier mode");
 			assertTrue(store.isNativeQueryEngineEnabled());
 			repository.init();
 			assertFalse("disabled".equals(store.getDirectAdjacencyReadinessDescription()),
@@ -154,8 +153,9 @@ class ThemeQueryBenchmarkProfileContractTest {
 				connection.commit();
 				assertEquals(2L, connection.size());
 			}
-			assertEquals(sketchProfile, store.forceFlushSketchEstimator(),
-					"the supported flush API must reach exactly the requested real sketch owner");
+			assertEquals(frontierEnabled,
+					store.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY,
+					"the configured Frontier mode controls actual statistics publication");
 			if (!waitForOverlay) {
 				try {
 					assertFalse(store.awaitValueOverlayReady(0L, TimeUnit.NANOSECONDS),
@@ -169,13 +169,14 @@ class ThemeQueryBenchmarkProfileContractTest {
 		benchmark.themeName = "MEDICAL_RECORDS";
 		benchmark.z_queryIndex = 0;
 		benchmark.z_z_irMode = "disabled";
-		benchmark.sketchEstimatorEnabled = sketchParameter;
+		benchmark.frontierEstimatorMode = frontierEnabled ? FrontierEstimatorMode.AUTHORITATIVE
+				: FrontierEstimatorMode.OFF;
 
 		runTrial(benchmark);
 		assertEquals(1, loads[0]);
 		assertTrue(Files.isRegularFile(directory.resolve(METADATA)));
-		assertEquals(sketchProfile, Files.isRegularFile(directory.resolve("join-estimator.rjes/synopsis-v8.bin")),
-				"a successful sketch load must preserve its current reusable quad synopsis");
+		assertEquals(frontierEnabled, Files.isRegularFile(directory.resolve("frontier-statistics-v2/CURRENT.fs2")),
+				"Frontier publishes a reusable manifest when enabled");
 		Properties metadata = new Properties();
 		try (var input = Files.newInputStream(directory.resolve(METADATA))) {
 			metadata.load(input);

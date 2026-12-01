@@ -66,8 +66,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { ?s ?p ?o }";
 				Set<Value> resultPredicates = new LinkedHashSet<>();
@@ -118,8 +118,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { ?s ?p ?o } ORDER BY ?o";
 				Explanation explanation = explain(connection, query);
@@ -152,8 +152,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { ?s ?p ?o }";
 				Set<Value> resultPredicates = new LinkedHashSet<>();
@@ -198,8 +198,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?o WHERE { ?s <urn:distinct:tag> ?o }";
 				Set<Value> resultObjects = new LinkedHashSet<>();
@@ -239,8 +239,8 @@ class LmdbDistinctCursorSkipTest {
 							VF.createIRI("urn:distinct:full:o:" + row));
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?s ?p ?o WHERE { ?s ?p ?o }";
 				int count = 0;
@@ -288,8 +288,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?s ?p WHERE { ?s ?p ?o }";
 				Set<String> resultPairs = new LinkedHashSet<>();
@@ -339,8 +339,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = """
 						SELECT DISTINCT ?p WHERE {
@@ -396,8 +396,8 @@ class LmdbDistinctCursorSkipTest {
 				connection.add(VF.createIRI("urn:distinct:minus:s:2"), disabled,
 						VF.createIRI("urn:distinct:minus:reason"));
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = """
 						SELECT DISTINCT ?s WHERE {
@@ -450,8 +450,8 @@ class LmdbDistinctCursorSkipTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { ?s ?p ?o . ?o <urn:distinct:join:usedBy> ?x }";
 				Explanation explanation = explain(connection, query);

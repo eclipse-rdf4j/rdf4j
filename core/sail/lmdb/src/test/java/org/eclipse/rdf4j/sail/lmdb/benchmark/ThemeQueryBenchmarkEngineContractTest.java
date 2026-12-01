@@ -23,7 +23,9 @@ import java.util.Map;
 
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,7 +45,6 @@ class ThemeQueryBenchmarkEngineContractTest {
 	void preserveProperties() {
 		for (String property : new String[] { "rdf4j.benchmark.profiling",
 				"rdf4j.lmdb.nativeQueryEngine.enabled", ThemeQueryBenchmark.FORCED_EXECUTION_STRATEGY_PROPERTY,
-				ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY,
 				ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY,
 				ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY }) {
 			previous.put(property, System.getProperty(property));
@@ -51,7 +52,6 @@ class ThemeQueryBenchmarkEngineContractTest {
 		System.setProperty("rdf4j.benchmark.profiling", "true");
 		System.clearProperty("rdf4j.lmdb.nativeQueryEngine.enabled");
 		System.clearProperty(ThemeQueryBenchmark.FORCED_EXECUTION_STRATEGY_PROPERTY);
-		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "false");
 		System.setProperty(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false");
 	}
 
@@ -72,13 +72,13 @@ class ThemeQueryBenchmarkEngineContractTest {
 		assertTrue(config.getNativeEvaluationEnabled());
 		assertTrue(config.isExperimentalQueryOptimizations());
 		assertTrue(config.getDirectAdjacencyEnabled());
-		assertEquals(Boolean.FALSE, config.getSketchEstimatorEnabled());
+		assertEquals(FrontierEstimatorMode.AUTHORITATIVE, config.getFrontierEstimatorMode());
 		assertFalse(config.getValueOverlayEnabled());
 	}
 
-	@ParameterizedTest(name = "sketch={0}, adjacency wait={1}")
+	@ParameterizedTest(name = "Frontier={0}, adjacency wait={1}")
 	@CsvSource({ "false,absent", "false,false", "false,true", "true,false", "true,true" })
-	void finalConfigurationKeepsEngineAndAdjacencyIndependentOfSketchAndWait(boolean sketches, String wait,
+	void finalConfigurationKeepsEngineAndAdjacencyIndependentOfFrontierAndWait(boolean frontierEnabled, String wait,
 			@TempDir Path directory) throws Exception {
 		if ("absent".equals(wait)) {
 			System.clearProperty(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY);
@@ -93,7 +93,7 @@ class ThemeQueryBenchmarkEngineContractTest {
 					"The final createStoreConfig, rather than another package's ConfigUtil, owns the factory");
 			assertTrue(actual.isNativeQueryEngineEnabled());
 			assertTrue(actual.getQueryExecutionPolicy().experimentalQueryOptimizations(),
-					"Disabling sketch estimation cannot turn off the current branch planner");
+					"Disabling Frontier statistics cannot turn off the current branch planner");
 			repository.init();
 			assertNotEquals("disabled", actual.getDirectAdjacencyReadinessDescription(),
 					"The wait property controls waiting, not allocation/maintenance of the direct index");
@@ -106,12 +106,14 @@ class ThemeQueryBenchmarkEngineContractTest {
 				connection.commit();
 				assertEquals(2L, connection.size());
 			}
-			assertEquals(sketches, actual.forceFlushSketchEstimator(),
-					"Actual sketch owner remains independent of engine selection");
+			assertEquals(frontierEnabled,
+					actual.rebuildFrontierStatistics().availability() == FrontierStatisticsAvailability.READY,
+					"Actual Frontier publication remains independent of engine selection");
 		});
 		benchmark.themeName = "MEDICAL_RECORDS";
 		benchmark.z_queryIndex = 0;
-		benchmark.sketchEstimatorEnabled = sketches;
+		benchmark.frontierEstimatorMode = frontierEnabled ? FrontierEstimatorMode.AUTHORITATIVE
+				: FrontierEstimatorMode.OFF;
 		benchmark.queryExplanationLevel = "Telemetry";
 		benchmark.z_z_irMode = "auto";
 		try {

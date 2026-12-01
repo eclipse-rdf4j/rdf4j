@@ -155,7 +155,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
+import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorSidecar.Channel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostModelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
@@ -180,16 +180,11 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsTier;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchFootprint;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSource;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSourceException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.event.Level;
 
-import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import jdk.jfr.Category;
 import jdk.jfr.Enabled;
 import jdk.jfr.Event;
@@ -2695,8 +2690,6 @@ class LmdbSailStore implements SailStore {
 
 	private static final Logger logger = LoggerFactory.getLogger(LmdbSailStore.class);
 	private static final String JOIN_ESTIMATOR_FILE_NAME = "join-estimator.rjes";
-	private static final int EXACT_ESTIMATOR_ADD_CHUNK_SIZE = 4096;
-	private static final int EXACT_ESTIMATOR_ADD_DEFER_THRESHOLD = 4096;
 	private static final int INITIAL_PENDING_APPROVE_CAPACITY = 32;
 	private static final boolean LMDB_STORE_PATH_EVENTS_ENABLED = Boolean.getBoolean("rdf4j.benchmark.profiling")
 			|| Boolean.getBoolean("rdf4j.lmdb.jfr");
@@ -2818,7 +2811,6 @@ class LmdbSailStore implements SailStore {
 	private volatile Thread initialRunImportThread;
 	private long initialRunImportsCompleted;
 	private final int bulkOperationSize;
-	private final int estimatorAddChunkSize;
 	private final LmdbFrontierPlannerSettings frontierPlannerSettings;
 	private final boolean legacyPlanningEvidenceRequiresFreshOwner;
 	private final Path frontierStatisticsDirectory;
@@ -2964,7 +2956,6 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private final SketchBasedJoinEstimator sketchBasedJoinEstimator;
 	private final EstimatorPersistenceLocation estimatorPersistenceLocation;
 	private volatile LmdbStatisticsService statisticsService;
 	private volatile FrontierStatisticsBuildConfig statisticsBuildConfig;
@@ -2998,7 +2989,6 @@ class LmdbSailStore implements SailStore {
 	private volatile String postReadyStatus = "NOT_STARTED";
 	private final AtomicBoolean postReadyStarted = new AtomicBoolean();
 	private final CompletableFuture<Void> postReadyInitializationCompletion = new CompletableFuture<>();
-	private final CompletableFuture<Boolean> sketchInitializationCompletion = new CompletableFuture<>();
 	private final CompletableFuture<Void> valueOverlayStartupScheduling = new CompletableFuture<>();
 	private final CompletableFuture<Void> adjacencyStartupScheduling = new CompletableFuture<>();
 	/** Advances on every committed store mutation; a component of the adaptive cost model's regime key. */
@@ -3007,7 +2997,7 @@ class LmdbSailStore implements SailStore {
 	private LmdbNativeCostModelContext costModelContext;
 	/**
 	 * Store-scoped learned filter selectivity accumulated by {@code RecordingNativeBooleanFilter} when the experimental
-	 * query profile is enabled. It accumulates across queries independently of the sketch estimator.
+	 * query profile is enabled. It accumulates across queries for the lifetime of the store.
 	 */
 	private final LmdbLearnedFilterSelectivity learnedFilterSelectivity;
 	private final QueryExecutionPolicy queryExecutionPolicy;
@@ -3031,7 +3021,7 @@ class LmdbSailStore implements SailStore {
 
 	private final LmdbStatementPatternCardinalitySource statementPatternCardinalitySource;
 	private final ScheduledExecutorService estimatorPersistExec = Executors.newSingleThreadScheduledExecutor(r -> {
-		Thread t = new Thread(r, "LmdbJoinEstimator-Persist");
+		Thread t = new Thread(r, "LmdbPlanningStatistics-Persist");
 		t.setDaemon(true);
 		return t;
 	});
@@ -3434,10 +3424,6 @@ class LmdbSailStore implements SailStore {
 			}
 			initialRunImportMonitor.notifyAll();
 		}
-		if (finished && sketchBasedJoinEstimator != null) {
-			// The import never fed the estimator; rebuild it from the store, which is authoritative.
-			sketchBasedJoinEstimator.discardAndMarkForRebuild();
-		}
 	}
 
 	void startTrackingTripleResizeChecks() {
@@ -3483,7 +3469,6 @@ class LmdbSailStore implements SailStore {
 		IRI pred;
 		Value obj;
 		Resource context;
-		Consumer<Statement> estimatorCallback;
 		Consumer<Statement> backupCallback;
 
 		@Override
@@ -3507,14 +3492,8 @@ class LmdbSailStore implements SailStore {
 				tripleStore.recordRdfTermDomain(p, obj);
 				recordNoneMutation(true);
 			}
-			if (added && (explicit && estimatorCallback != null || backupCallback != null)) {
-				Statement st = valueStore.createStatement(subj, pred, obj, context);
-				if (explicit && estimatorCallback != null) {
-					estimatorCallback.accept(st);
-				}
-				if (backupCallback != null) {
-					backupCallback.accept(st);
-				}
+			if (added && backupCallback != null) {
+				backupCallback.accept(valueStore.createStatement(subj, pred, obj, context));
 			}
 		}
 	}
@@ -3528,7 +3507,6 @@ class LmdbSailStore implements SailStore {
 		private final int limit;
 		private Statement[] statements = new Statement[1];
 		private int size;
-		private Consumer<Statement> estimatorCallback;
 		// Only mutation probes need this index; a no-listener load never allocates it.
 		private Map<PendingTriple, Map<Resource, Statement>> pendingLookup;
 
@@ -3563,7 +3541,6 @@ class LmdbSailStore implements SailStore {
 			pendingLookup = null;
 			BulkAddQuadsOperation prepared = new BulkAddQuadsOperation(explicit, size, owned);
 			prepared.size = size;
-			prepared.estimatorCallback = estimatorCallback;
 			return prepared;
 		}
 
@@ -3605,24 +3582,16 @@ class LmdbSailStore implements SailStore {
 		final long[] objects;
 		final long[] contexts;
 		final Value[] objectValues;
-		Statement[] statements;
+		final Statement[] statements;
 		final boolean explicit;
 		final int capacity;
 		private boolean reservationHeld;
 		private final int fullnessThreshold;
 		private final boolean lexicalBatch;
 		private final AtomicBoolean reservationReleased = new AtomicBoolean(false);
-		Consumer<Statement> estimatorCallback;
-		Consumer<List<Statement>> estimatorBatchCallback;
-		IntConsumer deferredEstimatorAddCallback;
-		int deferredEstimatorAddCount;
 		Future<TripleStore.PreparedSecondaryIndexes> preparedSecondaryIndexes;
 		Consumer<Statement> backupCallback;
 		int size;
-
-		BulkAddQuadsOperation(boolean explicit, boolean retainStatements, int capacity) {
-			this(explicit, capacity);
-		}
 
 		BulkAddQuadsOperation(boolean explicit, int capacity) {
 			this(explicit, capacity, new Statement[capacity]);
@@ -3646,20 +3615,6 @@ class LmdbSailStore implements SailStore {
 			this.contexts = new long[capacity];
 			this.statements = statements;
 			this.objectValues = new Value[capacity];
-		}
-
-		void reset() {
-			Arrays.fill(objectValues, 0, size, null);
-			Arrays.fill(statements, 0, size, null);
-			size = 0;
-			deferredEstimatorAddCount = 0;
-		}
-
-		void setEstimatorCallback(Consumer<Statement> estimatorCallback) {
-			this.estimatorCallback = estimatorCallback;
-			if (estimatorCallback != null && statements == null) {
-				statements = new Statement[capacity];
-			}
 		}
 
 		void prepareSecondaryIndexes() {
@@ -3695,9 +3650,6 @@ class LmdbSailStore implements SailStore {
 			System.arraycopy(statements, 0, expanded.statements, 0, size);
 			expanded.size = size;
 			System.arraycopy(objectValues, 0, expanded.objectValues, 0, size);
-			expanded.estimatorCallback = estimatorCallback;
-			expanded.estimatorBatchCallback = estimatorBatchCallback;
-			expanded.deferredEstimatorAddCallback = deferredEstimatorAddCallback;
 			expanded.backupCallback = backupCallback;
 			return expanded;
 		}
@@ -3781,20 +3733,12 @@ class LmdbSailStore implements SailStore {
 						unusedIds.remove(contexts[i]);
 					}
 				}
-				deferredEstimatorAddCount = 0;
-				ArrayList<Statement> addedStatements = explicit
-						&& (estimatorBatchCallback != null || estimatorCallback != null)
-								? new ArrayList<>(size)
-								: null;
 				if (!lexicalBatch && size == 1) {
 					boolean added = tripleStore.storeTriple(subjects[0], predicates[0], objects[0], contexts[0],
 							explicit);
 					if (added) {
 						tripleStore.recordRdfTermDomain(predicates[0], objectValues[0]);
 						recordNoneMutation(true);
-					}
-					if (added && explicit && estimatorCallback != null) {
-						estimatorCallback.accept(statements[0]);
 					}
 					if (added && backupCallback != null) {
 						backupCallback.accept(statements[0]);
@@ -3807,11 +3751,6 @@ class LmdbSailStore implements SailStore {
 						recordNoneMutation(true);
 					} catch (IOException failure) {
 						throw new UncheckedIOException(failure);
-					}
-					if (addedStatements != null) {
-						addedStatements.add(statements[statementIndex]);
-					} else if (deferredEstimatorAddCallback != null) {
-						deferredEstimatorAddCount++;
 					}
 					if (backupCallback != null) {
 						backupCallback.accept(statements[statementIndex]);
@@ -3829,7 +3768,6 @@ class LmdbSailStore implements SailStore {
 					tripleStore.storeTriplesAligned(subjects, predicates, objects, contexts, size, explicit,
 							LmdbSailStore.this.mayHaveInferred, addedIndexConsumer);
 				}
-				recordEstimatorAdditions(addedStatements);
 			} finally {
 				releaseReservation();
 			}
@@ -3870,17 +3808,6 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private void recordEstimatorAdditions(List<Statement> addedStatements) {
-			if (addedStatements != null && !addedStatements.isEmpty()) {
-				if (estimatorBatchCallback != null) {
-					estimatorBatchCallback.accept(addedStatements);
-				} else {
-					addedStatements.forEach(estimatorCallback);
-				}
-			} else if (deferredEstimatorAddCallback != null && deferredEstimatorAddCount > 0) {
-				deferredEstimatorAddCallback.accept(deferredEstimatorAddCount);
-			}
-		}
 	}
 
 	/** Keep physical language aliases from creating another copy of an RDF quad. */
@@ -4270,9 +4197,6 @@ class LmdbSailStore implements SailStore {
 			tripleStore.removeNativeChunkQuads(quads, explicit, index -> {
 				recordNoneMutation(false);
 				sink.queueBackupRemove(identities[index]);
-				if (explicit) {
-					sink.queueEstimatorRemove(identities[index]);
-				}
 				Set<Long> retiredIds = mutationUnusedIds();
 				for (long id : quads[index]) {
 					if (id != 0L && !ValueIds.isInlined(id)) {
@@ -4448,7 +4372,6 @@ class LmdbSailStore implements SailStore {
 	private final AtomicBoolean storeTxnStarted = new AtomicBoolean(false);
 	/** True after the active store transaction records its first genuine statement mutation. */
 	private final AtomicBoolean storeTxnDirty = new AtomicBoolean(false);
-	private final AtomicBoolean estimatorTouchedSinceStoreTxnStart = new AtomicBoolean(false);
 	/** Monotonic identity of the physical writer transaction, guarded by {@link #sinkStoreAccessLock}. */
 	private long storeTxnGeneration;
 
@@ -5287,46 +5210,11 @@ class LmdbSailStore implements SailStore {
 		return current == null ? List.of() : current.readViews();
 	}
 
-	private boolean ownsEstimatorReadResources() {
+	private boolean ownsPlanningReadResources() {
 		return activeReadResourceContext.get().active != null || currentWriterOwner() != null
 				|| preparedWriteContexts.containsKey(Thread.currentThread())
 				|| mapGrowthCoordinator.callbackAdmission.get() != null
 				|| replayRetirementOwner.get() != null || noneMutationReadOwner.get() != null;
-	}
-
-	private DatasetAdmission beginDatasetAdmissionForEstimator(ReadViewLease lease) {
-		ReadView current = activeReadView.get();
-		if (current != null) {
-			return beginDatasetAdmission(IsolationLevels.READ_COMMITTED, null);
-		}
-		ReadView retained;
-		mapGrowthCoordinator.lock.lock();
-		try {
-			lease.ensureNotInvalidated();
-			if (lease.closed || lease.view == null || !mapGrowthCoordinator.views.containsKey(lease)) {
-				throw deferredEstimatorStatementSource();
-			}
-			retained = lease.view.retain();
-		} finally {
-			mapGrowthCoordinator.lock.unlock();
-		}
-		try {
-			retained.ensureNativeSnapshotsValid();
-			activeReadView.set(retained);
-			return new DatasetAdmission(retained, null, true);
-		} catch (RuntimeException | Error failure) {
-			if (activeReadView.get() == retained) {
-				activeReadView.remove();
-			}
-			try {
-				retained.close();
-			} catch (RuntimeException | Error cleanup) {
-				if (cleanup != failure) {
-					failure.addSuppressed(cleanup);
-				}
-			}
-			throw failure;
-		}
 	}
 
 	SailClosable enterCapturedReadViews(ReadAttemptLease attempt, long generation, List<ReadViewLease> capturedViews,
@@ -7395,118 +7283,129 @@ class LmdbSailStore implements SailStore {
 	 */
 	public LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
 			throws IOException, SailException {
-		this(dataDir, properties, config, true);
-	}
-
-	public LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled)
-			throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		this(dataDir, properties, config, false,
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy());
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy)
+	/** @deprecated The historical sketch-synopsis flag is accepted for compatibility. */
+	@Deprecated
+	public LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
+			boolean ignoredSketchEstimatorEnabled)
 			throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy, null);
+		this(dataDir, properties, config);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy)
+			throws IOException, SailException {
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy, null);
+	}
+
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			boolean offlineReferenceCountMaintenance) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
 				offlineReferenceCountMaintenance, false);
 	}
 
 	/** Internal transaction deltas are disposable input, not independently recoverable backup generations. */
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			boolean offlineReferenceCountMaintenance, boolean temporaryOverflow) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, format, queryExecutionPolicy, offlineReferenceCountMaintenance,
+				temporaryOverflow, !temporaryOverflow);
+	}
+
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy, boolean offlineReferenceCountMaintenance,
+			boolean temporaryOverflow,
+			boolean classicLearnedServicesAllowed) throws IOException, SailException {
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				null, null, null, TripleStore::new, PersistentSetFactory::new, null, 1024,
-				offlineReferenceCountMaintenance, temporaryOverflow);
+				offlineReferenceCountMaintenance, temporaryOverflow, classicLearnedServicesAllowed);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, null);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest)
 			throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, null, TripleStore::new,
 				PersistentSetFactory::new, null);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
 				PersistentSetFactory::new, null);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, int asyncQueueCapacity) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
 				asyncQueueCapacity, false);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, int asyncQueueCapacity, boolean temporaryOverflow)
 			throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		this(dataDir, properties, config,
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy(), null, null,
 				valueStoreFactory, tripleStoreFactory, PersistentSetFactory::new, null,
-				asyncQueueCapacity, false, temporaryOverflow);
+				asyncQueueCapacity, false, temporaryOverflow, !temporaryOverflow);
 	}
 
 	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, PersistentSetFactoryFactory setFactoryFactory,
 			FilterSelectivityStatsFactory statsFactory) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled,
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy(), null, null,
 				valueStoreFactory, tripleStoreFactory, setFactoryFactory, statsFactory);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory)
 			throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, valueStoreFactory, tripleStoreFactory,
 				setFactoryFactory, statsFactory, 1024);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory,
 			int asyncQueueCapacity) throws IOException, SailException {
-		this(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, valueStoreFactory, tripleStoreFactory,
-				setFactoryFactory, statsFactory, asyncQueueCapacity, false, false);
+				setFactoryFactory, statsFactory, asyncQueueCapacity, false, false, true);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-			boolean sketchBasedJoinEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory,
-			int asyncQueueCapacity, boolean offlineReferenceCountMaintenance, boolean temporaryOverflow)
+			int asyncQueueCapacity, boolean offlineReferenceCountMaintenance, boolean temporaryOverflow,
+			boolean classicLearnedServicesAllowed)
 			throws IOException, SailException {
 		LmdbStoreConfig config = temporaryOverflow ? storeConfig.forTemporaryOverflow() : storeConfig;
 		this.opQueue = new ArrayBlockingQueue<>(asyncQueueCapacity);
@@ -7527,9 +7426,8 @@ class LmdbSailStore implements SailStore {
 		this.asyncValueCleanup = config.getAsyncValueCleanup();
 		this.mapGrowthCoordinator = new MapGrowthCoordinator(config.getMapGrowthReadDrainTimeoutMillis());
 		this.bulkOperationSize = config.getBulkOperationSize();
-		this.estimatorAddChunkSize = Math.max(EXACT_ESTIMATOR_ADD_CHUNK_SIZE, bulkOperationSize);
 		this.valueOverlayEnabled = config.getValueOverlayEnabled();
-		this.preparedStatementBatchesEnabled = bulkOperationSize > 0 && !sketchBasedJoinEstimatorEnabled;
+		this.preparedStatementBatchesEnabled = bulkOperationSize > 0;
 		this.alignedWriteBudget = new AlignedWriteBudget(
 				calculateAlignedWriteStatementLimit(Runtime.getRuntime().maxMemory()));
 		this.backgroundRawSamplingMaxMillisPerCycle = config.getBackgroundRawSamplingMaxMillisPerCycle();
@@ -7554,15 +7452,6 @@ class LmdbSailStore implements SailStore {
 					new File(dataDir, JOIN_ESTIMATOR_FILE_NAME).toPath(),
 					properties.hasResolvedOwnerIdentity() ? durableStoreId
 							: durableStoreId != null && durableStoreId.equals(savedStoreId) ? durableStoreId : null);
-			this.sketchBasedJoinEstimator = sketchBasedJoinEstimatorEnabled
-					? new SketchBasedJoinEstimator(new GuardedEstimatorStatementSource(), sketchEstimatorConfig(config),
-							derivedStateBuildExecutor)
-					: null;
-			if (sketchBasedJoinEstimator != null) {
-				// Publish the shutdown guard and persistence destination before any mutation or deferred work.
-				sketchBasedJoinEstimator.setRebuildAllowedSupplier(() -> !closing && !storeTxnStarted.get());
-				sketchBasedJoinEstimator.registerPersistencePath(estimatorPersistenceLocation);
-			}
 			RdfTermDomainQualification.beginPairedWriter(dataDir.toPath(), properties, config);
 			var valueStore = valueStoreFactory == null
 					? new ValueStore(new File(dataDir, "values"), properties, config, false,
@@ -7581,8 +7470,8 @@ class LmdbSailStore implements SailStore {
 			}
 			// Repair must reconstruct the original owner graph before normal startup can migrate its aliases.
 			if (!offlineReferenceCountMaintenance) {
-				// Before any estimator or statistics service opens: they must see the merged statements.
-				LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore, estimatorPersistenceLocation);
+				// Statistics services need to see the merged statements when they open.
+				LmdbLanguageTagVariantMerge.mergeIfRequired(valueStore, tripleStore);
 			}
 			valueStore.setResizeCheckpointListener(this::markDictionaryCheckpointPending);
 			valueStore.setMapGrowthAttemptSupplier(
@@ -7639,8 +7528,8 @@ class LmdbSailStore implements SailStore {
 			}
 			LeoRolloutProfile leoProfile = LeoRolloutProfile.fromSystemProperties();
 			boolean frontierEnabled = config.getFrontierEstimatorMode() != FrontierEstimatorMode.OFF;
-			boolean learnedServicesEnabled = sketchBasedJoinEstimator != null || frontierEnabled
-					|| leoProfile.observationEnabled();
+			boolean learnedServicesEnabled = frontierEnabled || leoProfile.observationEnabled()
+					|| classicLearnedServicesAllowed && queryExecutionPolicy.experimentalQueryOptimizations();
 			UUID learnedStoreId = durableStoreId;
 			LmdbDirectAdjacencyOptions directAdjacencyOptions = LmdbDirectAdjacencyOptions.resolve(config);
 			directAdjacency = directAdjacencyOptions.mode() != DirectAdjacencyMode.DISABLED
@@ -7714,7 +7603,6 @@ class LmdbSailStore implements SailStore {
 			} finally {
 				valueOverlayStartupScheduling.complete(null);
 				adjacencyStartupScheduling.complete(null);
-				completeSketchInitialization(false);
 				completeFrontierInitialization();
 				if (failure == null) {
 					postReadyInitializationCompletion.complete(null);
@@ -8244,45 +8132,26 @@ class LmdbSailStore implements SailStore {
 		}
 		if (learnedServicesEnabled) {
 			long generationBeforeLoad = costModelDataGeneration.get();
-			EstimatorPersistenceLocation.Resolved persistence = null;
-			try {
-				persistence = estimatorPersistenceLocation.resolve(true);
-			} catch (EstimatorPersistenceLocation.UnavailableException unavailable) {
-				logger.warn("Estimator persistence is unavailable; learned state remains in memory", unavailable);
-			}
-			Path estimatorPath = persistence == null ? null : persistence.directory();
-			boolean snapshotExists = estimatorPath != null
-					&& (Files.isRegularFile(estimatorPath.resolve("synopsis-v8.bin"))
-							|| Files.isRegularFile(estimatorPath.resolve("metadata.bin")));
-			if (sketchBasedJoinEstimator != null) {
-				if (legacyPlanningEvidenceRequiresFreshOwner) {
-					// Set the in-memory fence before persistence is configured or a loaded snapshot is exposed.
-					// The existing resolver then marks only its own recognized destination for a complete rebuild.
-					sketchBasedJoinEstimator.synopsisService().requestRebuild();
-				}
-				sketchBasedJoinEstimator.configurePersistence(estimatorPersistenceLocation.logicalPath(),
-						snapshotExists);
-			}
-			Supplier<SketchSnapshotIdentity> identitySupplier = sketchBasedJoinEstimator != null
-					? sketchBasedJoinEstimator::snapshotIdentity
-					: () -> learnedSnapshotIdentity(learnedStoreId);
-			EstimatorPersistenceLocation alternateLocation = persistence != null && persistence.alternate()
-					? estimatorPersistenceLocation
-					: null;
+			var filter = resolveLearnedSidecar(Channel.FILTER, learnedStoreId);
+			var operator = resolveLearnedSidecar(Channel.OPERATOR, learnedStoreId);
+			var leo = resolveLearnedSidecar(Channel.LEO, learnedStoreId);
+			Supplier<SketchSnapshotIdentity> identitySupplier = () -> learnedSnapshotIdentity(learnedStoreId);
 			LmdbFilterSelectivityStats loaded = statsFactory == null
-					? new LmdbFilterSelectivityStats(estimatorPath, tripleStore, valueStore,
+					? new LmdbFilterSelectivityStats(filter.directory(), tripleStore, valueStore,
 							config.getOptimizerSamplingEnabled(), config.getOptimizerSamplingMaxMillis(),
 							config.getOptimizerSamplingMaxRows(), config.getBackgroundRawSamplingEnabled(),
-							identitySupplier, config.getSketchEstimatorColdSynopsisCapacity(),
-							() -> adaptiveEvidenceAllowed, this::statementMutationStamp, alternateLocation,
-							!legacyPlanningEvidenceRequiresFreshOwner, !legacyPlanningEvidenceRequiresFreshOwner)
-					: statsFactory.create(alternateLocation == null ? estimatorPath : null, tripleStore, valueStore,
+							identitySupplier, () -> adaptiveEvidenceAllowed, this::statementMutationStamp,
+							filter.alternate() ? estimatorPersistenceLocation : null,
+							!legacyPlanningEvidenceRequiresFreshOwner)
+					: statsFactory.create(filter.alternate() ? null : filter.directory(), tripleStore, valueStore,
 							config.getOptimizerSamplingEnabled(), config.getOptimizerSamplingMaxMillis(),
 							config.getOptimizerSamplingMaxRows(), config.getBackgroundRawSamplingEnabled());
 			loaded.setSamplingViewSupplier(() -> beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
-			LmdbOperatorFeedbackStats loadedFeedback = new LmdbOperatorFeedbackStats(estimatorPath,
+			LmdbOperatorFeedbackStats loadedFeedback = new LmdbOperatorFeedbackStats(operator.directory(),
+					leo.directory(),
 					identitySupplier, () -> adaptiveEvidenceAllowed, this::statementMutationStamp,
-					alternateLocation, !legacyPlanningEvidenceRequiresFreshOwner);
+					operator.alternate() ? estimatorPersistenceLocation : null,
+					leo.alternate() ? estimatorPersistenceLocation : null, !legacyPlanningEvidenceRequiresFreshOwner);
 			loadedFeedback.setPlanExecutionPublisher(frontierPlannerSettings.pipelinePlanCache()::observeExecution);
 			beforeSketchProviderPublicationForTest();
 			boolean discarded = false;
@@ -8292,15 +8161,9 @@ class LmdbSailStore implements SailStore {
 					if (initialImportClosing) {
 						return;
 					}
-					// The same lock fences native commit publication; never expose stale loaded sidecars. When sketches
-					// are disabled, the other sidecars validate their own identity and statement stamp and do not
-					// depend
-					// on a separate synopsis file.
-					if (discarded || (sketchBasedJoinEstimator == null || snapshotExists)
-							&& costModelDataGeneration.get() == generationBeforeLoad) {
-						if (sketchBasedJoinEstimator != null) {
-							sketchBasedJoinEstimator.setRebuildObserver(loaded.coldSynopsisRebuildObserver());
-						}
+					// Native commit publication uses this lock. A provider loaded across a mutation must publish
+					// only after its sidecar evidence has been discarded and its mutation coordinates refreshed.
+					if (discarded || costModelDataGeneration.get() == generationBeforeLoad) {
 						operatorFeedbackStats = loadedFeedback;
 						filterSelectivityStats = loaded;
 						LmdbEstimatorRuntime.PublishedProviders previous = publishedProviders;
@@ -8311,23 +8174,15 @@ class LmdbSailStore implements SailStore {
 				} finally {
 					sinkStoreAccessLock.unlock();
 				}
-				// Cleanup may wait for a refresh and must remain outside the native commit fence.
-				if (sketchBasedJoinEstimator != null) {
-					sketchBasedJoinEstimator.discardAndMarkForRebuild();
-				}
 				loaded.recordStoreMutation();
 				loadedFeedback.reset();
 				loadedFeedback.recordStoreMutation();
 				discarded = true;
 			}
 			if (!initialImportClosing) {
-				if (sketchBasedJoinEstimator != null) {
-					sketchBasedJoinEstimator.startBackgroundRefresh(3);
-				}
 				startBackgroundFilterSampling();
 			}
 		}
-		completeSketchInitialization(!initialImportClosing && sketchBasedJoinEstimator != null);
 		try {
 			initializeFrontierStatisticsAfterReady(config);
 		} finally {
@@ -8335,10 +8190,16 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	private void completeSketchInitialization(boolean succeeded) {
-		synchronized (frontierStatisticsMonitor) {
-			sketchInitializationCompletion.complete(succeeded);
-			frontierStatisticsMonitor.notifyAll();
+	private EstimatorPersistenceLocation.Resolved resolveLearnedSidecar(Channel channel, UUID owner) {
+		try {
+			return estimatorPersistenceLocation.resolve(true, channel, input -> owner != null && switch (channel) {
+			case FILTER -> LmdbFilterSelectivityStats.hasSidecarOwner(input, owner);
+			case OPERATOR -> LmdbOperatorFeedbackStats.hasSidecarOwner(input, owner);
+			case LEO -> LmdbLeoFeedbackStore.hasSidecarOwner(input, owner);
+			});
+		} catch (IOException unavailable) {
+			logger.warn("{} sidecar persistence is unavailable; observations remain in memory", channel, unavailable);
+			return new EstimatorPersistenceLocation.Resolved(null, false);
 		}
 	}
 
@@ -8576,9 +8437,7 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private void initializeFrontierStatisticsAfterReady(LmdbStoreConfig config) throws IOException {
-		if (initialImportClosing || config.getFrontierEstimatorMode() == FrontierEstimatorMode.OFF
-				|| config.getFrontierSynopsisBudgetBytes() < 16L * 1024L * 1024L
-				|| config.getFrontierHeapBudgetBytes() < 1024L) {
+		if (initialImportClosing || !frontierStatisticsConfigured()) {
 			return;
 		}
 		FrontierStatisticsBuildConfig buildConfig;
@@ -8645,30 +8504,8 @@ class LmdbSailStore implements SailStore {
 		return postReadyStatus;
 	}
 
-	boolean awaitSketchesReady(long timeout, TimeUnit unit) throws InterruptedException {
-		if (sketchBasedJoinEstimator == null) {
-			return false;
-		}
-		long started = System.nanoTime();
-		long budget = unit.toNanos(timeout);
-		try {
-			postReadyInitializationCompletion.get(budget, TimeUnit.NANOSECONDS);
-		} catch (ExecutionException | TimeoutException incomplete) {
-			return false;
-		}
-		if (initialImportClosing || !postReadyStatus.equals("READY")) {
-			return false;
-		}
-		long remaining = Math.max(0L, budget - (System.nanoTime() - started));
-		return sketchBasedJoinEstimator.awaitReady(remaining, TimeUnit.NANOSECONDS);
-	}
-
 	/** Observational interleaving seam; no optional state has been published at this point. */
 	void beforeSketchProviderPublicationForTest() {
-	}
-
-	/** Observational interleaving seam for an actual refresh read. */
-	void beforeSketchRefreshReadForTest() {
 	}
 
 	/** The public static maintenance entry point owns the directory and exposes no concurrent connections. */
@@ -8803,17 +8640,10 @@ class LmdbSailStore implements SailStore {
 	private boolean isRebuildableEstimatorCache(Path child) throws IOException {
 		Path absolute = child.toAbsolutePath().normalize();
 		if (absolute.equals(estimatorPersistenceLocation.logicalPath())) {
-			// A legacy regular file in this slot is not owned by the current estimator and must be preserved.
+			// A regular file at this name is copied as an opaque supplementary file.
 			return Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS);
 		}
-		try {
-			var resolved = estimatorPersistenceLocation.resolve(false);
-			return resolved.alternate() && resolved.directory() != null
-					&& absolute.equals(resolved.directory().getParent());
-		} catch (EstimatorPersistenceLocation.UnavailableException unowned) {
-			// Unrecognized or conflicting paths do not give the estimator ownership of supplementary files.
-			return false;
-		}
+		return estimatorPersistenceLocation.ownsAlternateRoot(absolute);
 	}
 
 	private static void copyRecursively(Path source, Path target, Set<Path> excludedJournals) throws IOException {
@@ -8852,194 +8682,6 @@ class LmdbSailStore implements SailStore {
 		}
 	}
 
-	/**
-	 * Drains retirement records left over by a previous process at store open. No reader exists yet, so every record is
-	 * past the pinned-reader horizon regardless of its boot epoch; candidates are still re-checked for liveness against
-	 * the current TripleStore because the removal that motivated a record may never have committed (crash between the
-	 * two environments' commits) or the value may have been re-added.
-	 */
-	final class GuardedEstimatorStatementSource implements SketchStatementSource {
-
-		private final SketchStatementSource delegate;
-
-		GuardedEstimatorStatementSource() {
-			this(new LmdbSketchStatementSource(LmdbSailStore.this));
-		}
-
-		GuardedEstimatorStatementSource(SketchStatementSource delegate) {
-			this.delegate = Objects.requireNonNull(delegate, "delegate");
-		}
-
-		@Override
-		public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
-				Resource... contexts) {
-			boolean refreshThread = SketchBasedJoinEstimator.REFRESH_THREAD_NAME
-					.equals(Thread.currentThread().getName());
-			if (refreshThread) {
-				beforeSketchRefreshReadForTest();
-			}
-			boolean borrowedReadView = activeReadView.get() != null;
-			List<ReadViewLease> resourceViews = currentReadResourceViews();
-			ReadViewLease borrowedResourceView = !borrowedReadView && resourceViews.size() == 1
-					? resourceViews.getFirst()
-					: null;
-			boolean ownsResources = ownsEstimatorReadResources();
-			if (publicationContext.get() != null || sinkStoreAccessLock.isHeldByCurrentThread()
-					|| !borrowedReadView && ownsResources && borrowedResourceView == null) {
-				throw deferredEstimatorStatementSource();
-			}
-			boolean mayWaitForGuard = !refreshThread && !borrowedReadView && !ownsResources;
-			while (true) {
-				DatasetAdmission admission;
-				try {
-					admission = borrowedResourceView == null
-							? beginDatasetAdmission(IsolationLevels.READ_COMMITTED, null)
-							: beginDatasetAdmissionForEstimator(borrowedResourceView);
-				} catch (SailException failure) {
-					throw new SketchStatementSourceException(failure);
-				}
-				boolean locked = false;
-				CloseableIteration<? extends Statement> statements = null;
-				try {
-					locked = sinkStoreAccessLock.tryLock();
-					if (!locked) {
-						DatasetAdmission closingAdmission = admission;
-						admission = null;
-						closingAdmission.close();
-						if (!mayWaitForGuard) {
-							throw deferredEstimatorStatementSource();
-						}
-						// Admission, both native readers and the growth lease are gone before waiting for a writer.
-						awaitEstimatorStatementGuard();
-						continue;
-					}
-					if (storeTxnStarted.get() || !admission.view().isCurrentForStatistics()) {
-						// Immutable older rows remain valid query results, but cannot certify a global synopsis
-						// whose mutation sequence was captured after this read view's admission.
-						throw deferredEstimatorStatementSource();
-					}
-					statements = delegate.getStatements(subject, predicate, object, contexts);
-					DatasetAdmission closingAdmission = admission;
-					admission = null;
-					closingAdmission.close();
-					if (refreshThread) {
-						sinkStoreAccessLock.unlock();
-						return statements;
-					}
-					return new GuardedEstimatorStatementIteration(statements);
-				} catch (RuntimeException | Error failure) {
-					if (statements != null) {
-						try {
-							statements.close();
-						} catch (RuntimeException | Error cleanup) {
-							if (cleanup != failure) {
-								failure.addSuppressed(cleanup);
-							}
-						}
-					}
-					if (admission != null) {
-						try {
-							admission.close();
-						} catch (RuntimeException | Error cleanup) {
-							if (cleanup != failure) {
-								failure.addSuppressed(cleanup);
-							}
-						}
-					}
-					if (locked) {
-						try {
-							sinkStoreAccessLock.unlock();
-						} catch (RuntimeException | Error cleanup) {
-							if (cleanup != failure) {
-								failure.addSuppressed(cleanup);
-							}
-						}
-					}
-					throw failure;
-				}
-			}
-		}
-
-		private void awaitEstimatorStatementGuard() {
-			try {
-				sinkStoreAccessLock.lockInterruptibly();
-			} catch (InterruptedException interrupted) {
-				Thread.currentThread().interrupt();
-				throw new SketchStatementSourceException(new SailException(
-						"Interrupted while waiting for the LMDB estimator statement guard", interrupted));
-			}
-			sinkStoreAccessLock.unlock();
-		}
-
-	}
-
-	/**
-	 * Holds the native sink-access guard for one estimator scan. The estimator's four source call sites acquire, use,
-	 * and close the iteration in same-thread try-with-resources scopes. Closing is idempotent on that thread; this
-	 * wrapper does not support cross-thread use or close because the reentrant guard must be unlocked by its owner.
-	 */
-	private final class GuardedEstimatorStatementIteration implements CloseableIteration<Statement> {
-
-		private final CloseableIteration<? extends Statement> delegate;
-		private boolean closed;
-
-		private GuardedEstimatorStatementIteration(CloseableIteration<? extends Statement> delegate) {
-			this.delegate = delegate;
-		}
-
-		@Override
-		public boolean hasNext() {
-			boolean hasNext = delegate.hasNext();
-			if (!hasNext) {
-				close();
-			}
-			return hasNext;
-		}
-
-		@Override
-		public Statement next() {
-			return delegate.next();
-		}
-
-		@Override
-		public void remove() {
-			delegate.remove();
-		}
-
-		@Override
-		public void close() {
-			if (closed) {
-				return;
-			}
-			closed = true;
-			Throwable failure = null;
-			try {
-				delegate.close();
-			} catch (RuntimeException | Error closeFailure) {
-				failure = closeFailure;
-			}
-			try {
-				sinkStoreAccessLock.unlock();
-			} catch (RuntimeException | Error unlockFailure) {
-				if (failure == null) {
-					failure = unlockFailure;
-				} else if (unlockFailure != failure) {
-					failure.addSuppressed(unlockFailure);
-				}
-			}
-			if (failure instanceof RuntimeException runtimeFailure) {
-				throw runtimeFailure;
-			}
-			if (failure instanceof Error errorFailure) {
-				throw errorFailure;
-			}
-		}
-	}
-
-	private SketchStatementSourceException deferredEstimatorStatementSource() {
-		return new SketchStatementSourceException(new SailException("LMDB store transaction active"));
-	}
-
 	@Override
 	public ValueFactory getValueFactory() {
 		return valueStore;
@@ -9065,54 +8707,6 @@ class LmdbSailStore implements SailStore {
 			return Long.compare(leftId, rightId);
 		} catch (IOException e) {
 			throw new UncheckedIOException("Unable to compare LMDB values by store order", e);
-		}
-	}
-
-	SketchBasedJoinEstimator getSketchBasedJoinEstimator() {
-		return sketchBasedJoinEstimator;
-	}
-
-	Optional<SketchFootprint> getColdFilterSynopsisFootprint() {
-		return filterSelectivityStats == null ? Optional.empty() : filterSelectivityStats.coldSynopsisFootprint();
-	}
-
-	boolean forceFlushSketchEstimator() {
-		SketchBasedJoinEstimator estimator = sketchBasedJoinEstimator;
-		if (estimator == null || !canForceSketchFlush() || !awaitSketchInitialization() || !canForceSketchFlush()) {
-			return false;
-		}
-		// The synopsis rebuild mutex can wait before it reaches the statement source. Own neither a sink guard
-		// nor a native read view here; the source admits and guards its scan after that mutex is acquired.
-		boolean ready = estimator.forceFlush();
-		if (ready) {
-			scheduleEstimatorPersist();
-		}
-		return ready;
-	}
-
-	private boolean canForceSketchFlush() {
-		return !closing && !storeTxnStarted.get() && publicationContext.get() == null
-				&& !sinkStoreAccessLock.isHeldByCurrentThread() && activeReadView.get() == null
-				&& !ownsEstimatorReadResources();
-	}
-
-	private boolean awaitSketchInitialization() {
-		if (closing || !postReadyStarted.get() || Thread.currentThread() == postReadyThread) {
-			return false;
-		}
-		synchronized (frontierStatisticsMonitor) {
-			while (!closing && !sketchInitializationCompletion.isDone()) {
-				if (postReadyWriterDependentWorkStarted && storeTxnStarted.get()) {
-					return false;
-				}
-				try {
-					frontierStatisticsMonitor.wait();
-				} catch (InterruptedException interrupted) {
-					Thread.currentThread().interrupt();
-					return false;
-				}
-			}
-			return !closing && !storeTxnStarted.get() && sketchInitializationCompletion.getNow(false);
 		}
 	}
 
@@ -9166,9 +8760,7 @@ class LmdbSailStore implements SailStore {
 
 	private void awaitFrontierInitialization() {
 		if (closing || !postReadyStarted.get() || Thread.currentThread() == postReadyThread
-				|| domainQualificationConfig.getFrontierEstimatorMode() == FrontierEstimatorMode.OFF
-				|| domainQualificationConfig.getFrontierSynopsisBudgetBytes() < 16L * 1024L * 1024L
-				|| domainQualificationConfig.getFrontierHeapBudgetBytes() < 1024L) {
+				|| !frontierStatisticsConfigured()) {
 			return;
 		}
 		synchronized (frontierStatisticsMonitor) {
@@ -9201,15 +8793,6 @@ class LmdbSailStore implements SailStore {
 			return Optional.empty();
 		}
 		return tripleStore.getPersistedRdfTermDomain(predicateId);
-	}
-
-	private static SketchBasedJoinEstimator.Config sketchEstimatorConfig(LmdbStoreConfig config) {
-		return SketchBasedJoinEstimator.Config.defaults()
-				.withMemoryBudgetBytes(config.getSketchEstimatorMemoryBudgetBytes())
-				.withThrottleEveryN(config.getSketchEstimatorThrottleEveryN())
-				.withThrottleMillis(config.getSketchEstimatorThrottleMillis())
-				.withEvidenceMode(config.getSketchEstimatorEvidenceMode())
-				.withColdSynopsisCapacity(config.getSketchEstimatorColdSynopsisCapacity());
 	}
 
 	private StoreSnapshotCoordinates currentStoreSnapshotCoordinates() throws IOException {
@@ -9432,7 +9015,7 @@ class LmdbSailStore implements SailStore {
 			clearPendingBackupRecords();
 			tripleStoreException = null;
 			asyncRollbackException = null;
-			discardEstimatorStateTouchedByOpenTransaction();
+			discardLearnedStateTouchedByOpenTransaction();
 			if (noneWriteState != null && noneWriteState.owner == storeTransactionOwner) {
 				noneWriteState.nativeGeneration = 0L;
 				noneWriteState.publicationRequested = false;
@@ -9584,7 +9167,6 @@ class LmdbSailStore implements SailStore {
 		ensureNamespacePersistenceCertain();
 		sinkStoreAccessLock.lock();
 		Throwable publicationFailure = null;
-		LmdbQuadSynopsisService.StoreCommitFence estimatorFence = null;
 		try {
 			long transactionGeneration = storeTxnGeneration;
 			boolean activeTransaction = storeTxnStarted.get();
@@ -9614,13 +9196,6 @@ class LmdbSailStore implements SailStore {
 				}
 				if (activeTransaction) {
 					drainAsyncOperations();
-					if (tripleStore.hasPendingTripleMutation()) {
-						if (sketchBasedJoinEstimator == null) {
-							LmdbQuadSynopsisService.markExistingSnapshotForRebuild(estimatorPersistenceLocation);
-						} else {
-							estimatorFence = sketchBasedJoinEstimator.beginStoreCommit();
-						}
-					}
 					backupRecords = collectBackupRecords(previousNamespaces, currentNamespaces);
 					if (!backupRecords.isEmpty()) {
 						prepareBackupStage(previousRequiredTxn, backupRecords);
@@ -9679,11 +9254,7 @@ class LmdbSailStore implements SailStore {
 					storeTransactionOwner = null;
 					storeNativeTransaction = null;
 					markPublicationChanged();
-					estimatorTouchedSinceStoreTxnStart.set(false);
 					completeLearnedStateAfterCommit(nativeCommitGenerationBefore);
-					if (estimatorFence != null) {
-						estimatorFence.reconciled();
-					}
 				} else if (namespacesChanged) {
 					// This transaction changes no RDF or dictionary state. Commit the namespace DB in the TripleStore
 					// environment, but do not advance its data revision: retirement horizons are about RDF contents.
@@ -9714,7 +9285,6 @@ class LmdbSailStore implements SailStore {
 				}
 				if (activeTransaction) {
 					logLmdbStats(Level.TRACE, "after commit");
-					estimatorTouchedSinceStoreTxnStart.set(false);
 					multiThreadingActive = false;
 				}
 				clearDictionaryCheckpointPending(transactionGeneration);
@@ -9799,7 +9369,6 @@ class LmdbSailStore implements SailStore {
 						storeTransactionOwner = null;
 						storeNativeTransaction = null;
 						multiThreadingActive = false;
-						estimatorTouchedSinceStoreTxnStart.set(false);
 						clearDictionaryCheckpointPending(transactionGeneration);
 					}
 				} else {
@@ -9837,13 +9406,6 @@ class LmdbSailStore implements SailStore {
 		} finally {
 			Throwable cleanupFailure = null;
 			try {
-				if (estimatorFence != null) {
-					try {
-						estimatorFence.close();
-					} catch (RuntimeException | Error failure) {
-						cleanupFailure = failure;
-					}
-				}
 				try {
 					if (owner instanceof SourceWriterOwner && !storeTxnStarted.get()
 							&& namespaceTransactionOwner != owner) {
@@ -11197,7 +10759,6 @@ class LmdbSailStore implements SailStore {
 		LmdbSailSink aggregate = null;
 		try {
 			for (LmdbSailSink sink : learnedMutationSinks) {
-				sink.flushPendingEstimatorAddsAfterCommit();
 				if (aggregate == null) {
 					aggregate = sink;
 				} else {
@@ -11414,15 +10975,11 @@ class LmdbSailStore implements SailStore {
 	void afterAsyncValueCleanupAdmissionForTest(Object owner) {
 	}
 
-	private void discardEstimatorStateTouchedByOpenTransaction() {
+	private void discardLearnedStateTouchedByOpenTransaction() {
 		for (LmdbSailSink sink : learnedMutationSinks) {
-			sink.clearPendingEstimatorAdds();
 			sink.clearLeoTouchedPredicates();
 		}
 		learnedMutationSinks.clear();
-		if (estimatorTouchedSinceStoreTxnStart.getAndSet(false) && sketchBasedJoinEstimator != null) {
-			sketchBasedJoinEstimator.discardAndMarkForRebuild();
-		}
 	}
 
 	void rejectRetirementOwnerShutdown() {
@@ -11511,9 +11068,6 @@ class LmdbSailStore implements SailStore {
 		failure = attemptClose(failure, this::cancelAndDrainScheduledEstimatorPersist);
 		failure = attemptClose(failure, this::shutdownAndAwaitEstimatorPersistExecutor);
 		failure = attemptClose(failure, this::awaitFrontierRebuildShutdown);
-		if (sketchBasedJoinEstimator != null) {
-			failure = attemptClose(failure, sketchBasedJoinEstimator::close);
-		}
 		if (filterSelectivityStats != null) {
 			failure = attemptClose(failure, filterSelectivityStats::persistIfDirty);
 		}
@@ -11716,6 +11270,12 @@ class LmdbSailStore implements SailStore {
 		return failure;
 	}
 
+	boolean frontierStatisticsConfigured() {
+		return domainQualificationConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.OFF
+				&& domainQualificationConfig.getFrontierSynopsisBudgetBytes() >= 16L * 1024L * 1024L
+				&& domainQualificationConfig.getFrontierHeapBudgetBytes() >= 1024L;
+	}
+
 	FrontierStatisticsStatus frontierStatisticsStatus() {
 		if (statisticsService != null) {
 			return statisticsService.status();
@@ -11823,7 +11383,7 @@ class LmdbSailStore implements SailStore {
 		estimatorPersistExec.shutdown();
 		try {
 			while (!estimatorPersistExec.awaitTermination(1, TimeUnit.SECONDS)) {
-				logger.warn("Waiting for join estimator persist executor to terminate");
+				logger.warn("Waiting for planning statistics persist executor to terminate");
 			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -11867,7 +11427,7 @@ class LmdbSailStore implements SailStore {
 			Thread.currentThread().interrupt();
 			throw new InterruptedSailException(e);
 		} catch (ExecutionException e) {
-			logger.warn("Scheduled join estimator persistence failed during close", e.getCause());
+			logger.warn("Scheduled planning statistics persistence failed during close", e.getCause());
 		}
 	}
 
@@ -11938,9 +11498,6 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private void persistEstimatorState() {
-		if (sketchBasedJoinEstimator != null) {
-			sketchBasedJoinEstimator.persistIfDirty();
-		}
 		if (filterSelectivityStats != null) {
 			filterSelectivityStats.persistIfDirty();
 		}
@@ -12411,8 +11968,7 @@ class LmdbSailStore implements SailStore {
 	@Override
 	public EvaluationStatistics getEvaluationStatistics() {
 		LmdbEstimatorRuntime.PublishedProviders providers = publishedProviders;
-		return new LmdbStoreEvaluationStatistics(valueStore, tripleStore, sketchBasedJoinEstimator,
-				providers.filters(),
+		return new LmdbStoreEvaluationStatistics(valueStore, tripleStore, providers.filters(),
 				providers.feedback(), statementPatternCardinalitySource, cascadesPlanCache,
 				frontierPlannerSettings, () -> mayHaveInferred, () -> adaptiveEvidenceAllowed, providers.statistics(),
 				LmdbDetachedPlanningSnapshotProvider.forPlanes(this::openDetachedPlanningSnapshot),
@@ -12462,7 +12018,7 @@ class LmdbSailStore implements SailStore {
 	/** Direct statistics may borrow one immediate current pair only outside existing read/write ownership. */
 	private ReadView tryOpenDirectDomainReadView() {
 		if (closing || activeReadView.get() != null || sinkStoreAccessLock.isHeldByCurrentThread()
-				|| ownsEstimatorReadResources()) {
+				|| ownsPlanningReadResources()) {
 			return null;
 		}
 		long version = publicationVersion;
@@ -13587,7 +13143,7 @@ class LmdbSailStore implements SailStore {
 		@Override
 		protected List<Statement> bufferStatementsForBranch(Iterable<? extends Statement> statements, int expectedSize,
 				Consumer<Resource> contextConsumer) {
-			if (explicit && preparedStatementBatchesEnabled && sketchBasedJoinEstimator == null) {
+			if (explicit && preparedStatementBatchesEnabled) {
 				return PreparedStatementBatch.copyOf(statements, expectedSize, contextConsumer);
 			}
 			return super.bufferStatementsForBranch(statements, expectedSize, contextConsumer);
@@ -13682,7 +13238,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private boolean shouldProjectPreparedImport(Set<SailSource> statementContributors) {
-			if (!autoGrow || !preparedStatementBatchesEnabled || sketchBasedJoinEstimator != null || mayHaveInferred
+			if (!autoGrow || !preparedStatementBatchesEnabled || mayHaveInferred
 					|| storeTxnStarted.get()) {
 				return false;
 			}
@@ -14028,16 +13584,6 @@ class LmdbSailStore implements SailStore {
 	private final class LmdbSailSink implements SailSink {
 
 		private final boolean explicit;
-		private final boolean bufferEstimatorAdds;
-		private ArrayList<Statement> pendingEstimatorAdds;
-		private BatchValueCollector batchValueCollector;
-		private int[] batchSubjects;
-		private int[] batchPredicates;
-		private int[] batchObjects;
-		private int[] batchContexts;
-		private long[] batchValueIds;
-		private Statement[] batchStatements;
-		private volatile boolean estimatorTouchedInTransaction;
 		private HashSet<Long> touchedLeoPredicateIds;
 		/**
 		 * Statements approved or deprecated by the open transaction (an upper bound: re-adding an existing statement
@@ -14083,12 +13629,11 @@ class LmdbSailStore implements SailStore {
 				Object sourceWriterOwner) throws SailException {
 			this.directWriterOwner = sourceWriterOwner;
 			this.explicit = explicit;
-			this.bufferEstimatorAdds = level != null && level.isCompatibleWith(IsolationLevels.READ_COMMITTED);
 			this.freshImportEligible = !(requestedWriterOwner instanceof PrivateModelWriterOwner)
 					&& explicit && level != null
 					&& (IsolationLevels.NONE.equals(level) || IsolationLevels.READ_COMMITTED.equals(level));
-			this.adaptiveBulkWrites = bulkOperationSize > 0 && sketchBasedJoinEstimator == null
-					&& level != null && IsolationLevels.NONE.isCompatibleWith(level);
+			this.adaptiveBulkWrites = bulkOperationSize > 0 && level != null
+					&& IsolationLevels.NONE.isCompatibleWith(level);
 			this.fixedWriterOwner = requestedWriterOwner;
 			this.fixedWriteAttempt = requestedWriterOwner instanceof LmdbStoreConnection connection
 					? connection.writeAttempt()
@@ -14260,111 +13805,6 @@ class LmdbSailStore implements SailStore {
 			suspendedNativeContinuation = null;
 		}
 
-		private void queueEstimatorAdd(Statement st) {
-			if (!explicit || sketchBasedJoinEstimator == null) {
-				return;
-			}
-			try {
-				if (bufferEstimatorAdds) {
-					bufferEstimatorAdd(st);
-				} else {
-					submitEstimatorAdd(st);
-				}
-			} catch (RuntimeException e) {
-				recoverEstimatorAfterFailure("applying add", e);
-			}
-		}
-
-		private void queueEstimatorAdds(List<Statement> statements) {
-			if (!explicit || sketchBasedJoinEstimator == null || statements.isEmpty()) {
-				return;
-			}
-			try {
-				if (bufferEstimatorAdds) {
-					bufferEstimatorAdds(statements);
-				} else {
-					submitEstimatorAddChunk(statements);
-				}
-			} catch (RuntimeException e) {
-				recoverEstimatorAfterFailure("applying batched adds", e);
-			}
-		}
-
-		private void queueEstimatorRemove(long[] quad) throws IOException {
-			if (!explicit || sketchBasedJoinEstimator == null) {
-				return;
-			}
-			queueEstimatorRemove(quadToStatement(quad));
-		}
-
-		private void queueEstimatorRemove(Statement st) {
-			if (!explicit || sketchBasedJoinEstimator == null) {
-				return;
-			}
-			try {
-				flushPendingEstimatorAdds();
-				sketchBasedJoinEstimator.deleteStatement(st);
-				estimatorTouchedInTransaction = true;
-				estimatorTouchedSinceStoreTxnStart.set(true);
-			} catch (RuntimeException e) {
-				recoverEstimatorAfterFailure("applying delete", e);
-			}
-		}
-
-		private void bufferEstimatorAdd(Statement statement) {
-			if (pendingEstimatorAdds == null) {
-				pendingEstimatorAdds = new ArrayList<>(estimatorAddChunkSize);
-			}
-			pendingEstimatorAdds.add(statement);
-			if (pendingEstimatorAdds.size() == estimatorAddChunkSize) {
-				flushFullEstimatorAddChunk();
-			}
-		}
-
-		private void bufferEstimatorAdds(List<Statement> statements) {
-			int offset = 0;
-			while (offset < statements.size()) {
-				if (pendingEstimatorAdds == null) {
-					pendingEstimatorAdds = new ArrayList<>(estimatorAddChunkSize);
-				}
-				int remainingCapacity = estimatorAddChunkSize - pendingEstimatorAdds.size();
-				int copyCount = Math.min(remainingCapacity, statements.size() - offset);
-				pendingEstimatorAdds.addAll(statements.subList(offset, offset + copyCount));
-				offset += copyCount;
-				if (pendingEstimatorAdds.size() == estimatorAddChunkSize) {
-					flushFullEstimatorAddChunk();
-				}
-			}
-		}
-
-		private void flushFullEstimatorAddChunk() {
-			ArrayList<Statement> chunk = pendingEstimatorAdds;
-			pendingEstimatorAdds = null;
-			submitEstimatorAddChunk(chunk);
-		}
-
-		private void flushPendingEstimatorAdds() {
-			if (pendingEstimatorAdds == null || pendingEstimatorAdds.isEmpty()) {
-				pendingEstimatorAdds = null;
-				return;
-			}
-			ArrayList<Statement> chunk = pendingEstimatorAdds;
-			pendingEstimatorAdds = null;
-			submitEstimatorAddChunk(chunk);
-		}
-
-		private void flushPendingEstimatorAddsAfterCommit() {
-			try {
-				flushPendingEstimatorAdds();
-			} catch (RuntimeException e) {
-				recoverEstimatorAfterFailure("flushing buffered adds", e);
-			}
-		}
-
-		private void clearPendingEstimatorAdds() {
-			pendingEstimatorAdds = null;
-		}
-
 		private void clearPendingApproves() {
 			int count = pendingApproveCount;
 			if (count > 0) {
@@ -14404,96 +13844,6 @@ class LmdbSailStore implements SailStore {
 			mutatedStatementsInTransaction = 0L;
 		}
 
-		private final class BatchValueCollector {
-			private Object2IntOpenHashMap<Value> indexes;
-			private Value[] values;
-			private int count;
-
-			private BatchValueCollector(int statementCount) {
-				indexes = newValueIndexMap(statementCount);
-				values = new Value[Math.max(1, statementCount)];
-			}
-
-			private void reset(int statementCount) {
-				count = 0;
-				if (indexes == null) {
-					indexes = newValueIndexMap(statementCount);
-				} else {
-					indexes.clear();
-				}
-				int targetCapacity = Math.max(1, statementCount);
-				if (values == null || values.length < targetCapacity) {
-					values = new Value[targetCapacity];
-				}
-			}
-
-			private int add(Value value) {
-				int index = indexes.getInt(value);
-				if (index != -1) {
-					return index;
-				}
-				index = count;
-				ensureValueCapacity(index + 1);
-				indexes.put(value, index);
-				values[index] = value;
-				count++;
-				return index;
-			}
-
-			private void clear() {
-				if (indexes != null) {
-					indexes.clear();
-				}
-				if (values != null && count > 0) {
-					Arrays.fill(values, 0, count, null);
-				}
-				count = 0;
-			}
-
-			private void ensureValueCapacity(int capacity) {
-				if (capacity <= values.length) {
-					return;
-				}
-				int newCapacity = values.length + (values.length >> 1) + 1;
-				if (newCapacity < capacity) {
-					newCapacity = capacity;
-				}
-				values = Arrays.copyOf(values, newCapacity);
-			}
-		}
-
-		private void submitEstimatorAdd(Statement statement) {
-			sketchBasedJoinEstimator.addStatement(statement);
-			estimatorTouchedInTransaction = true;
-			estimatorTouchedSinceStoreTxnStart.set(true);
-		}
-
-		private void submitEstimatorAddChunk(List<Statement> statements) {
-			if (shouldDeferExactEstimatorAddChunk(statements)) {
-				submitDeferredEstimatorAddCount(statements.size());
-			} else {
-				sketchBasedJoinEstimator.addStatements(statements);
-				estimatorTouchedInTransaction = true;
-				estimatorTouchedSinceStoreTxnStart.set(true);
-			}
-		}
-
-		private void submitDeferredEstimatorAddCount(int statementCount) {
-			sketchBasedJoinEstimator.recordStoreSizeDelta(statementCount, 0L);
-			estimatorTouchedInTransaction = true;
-			estimatorTouchedSinceStoreTxnStart.set(true);
-		}
-
-		private boolean shouldDeferExactEstimatorAddChunk(List<Statement> statements) {
-			return shouldDeferExactEstimatorAddChunk(statements.size());
-		}
-
-		private boolean shouldDeferExactEstimatorAddChunk(int statementCount) {
-			return bufferEstimatorAdds
-					&& statementCount >= EXACT_ESTIMATOR_ADD_DEFER_THRESHOLD
-					&& !sketchBasedJoinEstimator.isReadyNonBlocking();
-		}
-
 		private void queueBackupAdd(Statement st) {
 			// Add work already owns lexical values captured before native admission; never open another writer epoch.
 			if (backupPublicationEnabled) {
@@ -14507,38 +13857,9 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private void discardEstimatorUpdatesIfTouched() {
+		private void discardUncommittedMutationEvidence() {
 			clearPendingApproves();
-			clearPendingEstimatorAdds();
 			clearLeoTouchedPredicates();
-			if (estimatorTouchedInTransaction && estimatorTouchedSinceStoreTxnStart.getAndSet(false)
-					&& sketchBasedJoinEstimator != null) {
-				sketchBasedJoinEstimator.discardAndMarkForRebuild();
-				estimatorTouchedInTransaction = false;
-				return;
-			}
-			estimatorTouchedInTransaction = false;
-		}
-
-		private void recoverEstimatorAfterFailure(String action, RuntimeException e) {
-			if (sketchBasedJoinEstimator != null) {
-				sketchBasedJoinEstimator.discardAndMarkForRebuild();
-			}
-			clearPendingEstimatorAdds();
-			// The statements still commit, so the learned-evidence decay of this commit must still cover all of them:
-			// the touched predicates and the mutation extent are store-mutation facts, not join-estimator state.
-			estimatorTouchedInTransaction = false;
-			estimatorTouchedSinceStoreTxnStart.set(false);
-			logger.warn("Discarded join estimator state after failure while {}; store data remains authoritative",
-					action,
-					e);
-		}
-
-		private void configureEstimatorAdd(AddQuadOperation operation) {
-			if (!explicit || sketchBasedJoinEstimator == null) {
-				return;
-			}
-			operation.estimatorCallback = this::queueEstimatorAdd;
 		}
 
 		private void rollbackAfterMutationFailure(Throwable failure) {
@@ -14553,7 +13874,7 @@ class LmdbSailStore implements SailStore {
 		private void rollbackAfterMutationFailureUnderLock(Throwable failure) {
 			assert sinkStoreAccessLock.isHeldByCurrentThread();
 			if (failure instanceof NativeContinuationAdmissionException) {
-				// An alias rejected before mutation must leave the suspended owner's generation, estimator and lease
+				// An alias rejected before mutation must leave the suspended owner's generation and lease
 				// intact.
 				if (!ownsActiveBackingTransaction()) {
 					// A distinct alias owns only a competing reservation, not the original retained native prefix.
@@ -14588,7 +13909,7 @@ class LmdbSailStore implements SailStore {
 			} finally {
 				backingTransactionGeneration = 0L;
 				try {
-					discardEstimatorUpdatesIfTouched();
+					discardUncommittedMutationEvidence();
 				} catch (RuntimeException | Error cleanupFailure) {
 					retainRollbackFailure(failure, cleanupFailure);
 				} finally {
@@ -14649,7 +13970,7 @@ class LmdbSailStore implements SailStore {
 					}
 					if (!nativeCheckpoints && ownsActiveBackingTransaction() && !flushRequested && !sharedNoneWork
 							&& !frozenReplayPublication(writerOwner())) {
-						discardEstimatorUpdatesIfTouched();
+						discardUncommittedMutationEvidence();
 						rollbackBackingTransaction();
 					}
 				} finally {
@@ -14794,9 +14115,8 @@ class LmdbSailStore implements SailStore {
 		 * Learned-state maintenance after a durable commit (filter selectivity invalidation, operator feedback decay,
 		 * Frontier Statistics bookkeeping, sidecar persistence). The data is already committed when this runs, so no
 		 * failure here may fail the commit, roll it back or stop the store: the caller would otherwise retry a write
-		 * that already landed and the estimator deltas of a durable commit would be discarded. Each service that fails
-		 * degrades toward "no evidence" (reset / refresh) rather than silently serving evidence that no longer matches
-		 * the committed store.
+		 * that already landed. Each service that fails degrades toward "no evidence" (reset / refresh) rather than
+		 * silently serving evidence that no longer matches the committed store.
 		 */
 		private void maintainLearnedStateAfterCommit(TripleStore.StatementCommitReceipt receipt) {
 			StoreSnapshotCoordinates committedSnapshot;
@@ -14859,11 +14179,11 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 
-			if (sketchBasedJoinEstimator != null || filterStats != null || operatorStats != null) {
+			if (filterStats != null || operatorStats != null) {
 				try {
 					scheduleEstimatorPersist();
 				} catch (RuntimeException e) {
-					logger.warn("Failed to schedule join estimator persistence after commit", e);
+					logger.warn("Failed to schedule planning statistics persistence after commit", e);
 				}
 			}
 		}
@@ -15062,7 +14382,6 @@ class LmdbSailStore implements SailStore {
 							int capacity = remainingHint > 0 ? Math.min(bulkOperationSize, remainingHint)
 									: bulkOperationSize;
 							bulk = new BulkAddQuadsOperation(explicit, capacity);
-							bulk.estimatorCallback = this::queueEstimatorAdd;
 							bulk.backupCallback = backupPublicationEnabled ? this::queueBackupAdd : null;
 						} else if (bulk.size == bulk.capacity) {
 							// A weakly consistent set's size is only an allocation hint. Expand before resolving this
@@ -15104,169 +14423,6 @@ class LmdbSailStore implements SailStore {
 				throw new SailException(e);
 			} finally {
 				sinkStoreAccessLock.unlock();
-			}
-		}
-
-		private BulkApproveStats approveAllBulkPipelined(Set<Statement> approved, int statementCount)
-				throws IOException {
-			int chunkCapacity = Math.max(1, Math.min(bulkOperationSize, statementCount));
-			ensureBatchStatementCapacity(chunkCapacity);
-			BatchValueCollector valueCollector = batchValueCollector(chunkCapacity);
-			BulkApproveStats stats = new BulkApproveStats();
-			int chunkSize = 0;
-			boolean collectStatements = explicit && sketchBasedJoinEstimator != null;
-
-			try {
-				for (Statement statement : approved) {
-					stats.last = statement;
-					Resource subj = statement.getSubject();
-					IRI pred = statement.getPredicate();
-					Value obj = statement.getObject();
-					Resource context = statement.getContext();
-
-					batchSubjects[chunkSize] = valueCollector.add(subj);
-					batchPredicates[chunkSize] = valueCollector.add(pred);
-					batchObjects[chunkSize] = valueCollector.add(obj);
-					batchContexts[chunkSize] = context == null ? -1 : valueCollector.add(context);
-					if (collectStatements) {
-						batchStatements[chunkSize] = statement;
-					}
-					chunkSize++;
-
-					if (chunkSize == chunkCapacity) {
-						submitPipelinedBulkChunk(valueCollector, batchSubjects, batchPredicates, batchObjects,
-								batchContexts, batchStatements, chunkSize, stats);
-						valueCollector.clear();
-						if (collectStatements) {
-							Arrays.fill(batchStatements, 0, chunkSize, null);
-						}
-						chunkSize = 0;
-					}
-				}
-
-				if (chunkSize > 0) {
-					submitPipelinedBulkChunk(valueCollector, batchSubjects, batchPredicates, batchObjects,
-							batchContexts, batchStatements, chunkSize, stats);
-				}
-			} finally {
-				if (collectStatements && chunkSize > 0) {
-					Arrays.fill(batchStatements, 0, chunkSize, null);
-				}
-				valueCollector.clear();
-			}
-
-			return stats;
-		}
-
-		private void submitPipelinedBulkChunk(BatchValueCollector valueCollector, int[] subjects, int[] predicates,
-				int[] objects, int[] contexts, Statement[] sourceStatements, int statementCount, BulkApproveStats stats)
-				throws IOException {
-			int valueCount = valueCollector.count;
-			long[] valueIds = ensureBatchValueIdCapacity(valueCount);
-			valueStore.storeValues(valueCollector.values, valueIds, valueCount);
-			stats.valueCount += valueCount;
-
-			BulkAddQuadsOperation bulk = newEstimatorBulkAddQuadsOperation(explicit, statementCount);
-			for (int i = 0; i < statementCount; i++) {
-				int contextIndex = contexts[i];
-				bulk.add(valueIds[subjects[i]], valueIds[predicates[i]], valueIds[objects[i]],
-						contextIndex < 0 ? 0 : valueIds[contextIndex]);
-				int batchIndex = bulk.size - 1;
-				bulk.objectValues[batchIndex] = valueCollector.values[objects[i]];
-				if (bulk.statements != null) {
-					bulk.statements[batchIndex] = sourceStatements[i];
-				}
-			}
-			submitOperation(bulk);
-			stats.operationCount++;
-		}
-
-		private void ensureBatchStatementCapacity(int capacity) {
-			if (batchSubjects == null || batchSubjects.length < capacity) {
-				batchSubjects = new int[capacity];
-				batchPredicates = new int[capacity];
-				batchObjects = new int[capacity];
-				batchContexts = new int[capacity];
-				if (explicit && sketchBasedJoinEstimator != null) {
-					batchStatements = new Statement[capacity];
-				}
-				return;
-			}
-			if (explicit && sketchBasedJoinEstimator != null
-					&& (batchStatements == null || batchStatements.length < capacity)) {
-				batchStatements = new Statement[capacity];
-			}
-		}
-
-		private long[] ensureBatchValueIdCapacity(int capacity) {
-			if (batchValueIds == null || batchValueIds.length < capacity) {
-				batchValueIds = new long[capacity];
-			}
-			return batchValueIds;
-		}
-
-		private final class BulkApproveStats {
-			private Statement last;
-			private int valueCount;
-			private int operationCount;
-		}
-
-		private Object2IntOpenHashMap<Value> newValueIndexMap(int statementCount) {
-			Object2IntOpenHashMap<Value> valueIndexes = new Object2IntOpenHashMap<>(Math.max(1, statementCount));
-			valueIndexes.defaultReturnValue(-1);
-			return valueIndexes;
-		}
-
-		private BatchValueCollector batchValueCollector(int statementCount) {
-			if (batchValueCollector == null) {
-				batchValueCollector = new BatchValueCollector(statementCount);
-			} else {
-				batchValueCollector.reset(statementCount);
-			}
-			return batchValueCollector;
-		}
-
-		private BulkAddQuadsOperation newEstimatorBulkAddQuadsOperation(boolean explicit, int expectedStatementCount) {
-			boolean hasEstimator = explicit && sketchBasedJoinEstimator != null;
-			boolean deferEstimatorAdds = hasEstimator && shouldDeferExactEstimatorAddChunk(expectedStatementCount);
-			boolean retainStatements = hasEstimator && !deferEstimatorAdds;
-			int capacity = Math.max(1, Math.min(bulkOperationSize, expectedStatementCount));
-			BulkAddQuadsOperation bulk = new BulkAddQuadsOperation(explicit, retainStatements, capacity);
-			configureBulkAddQuadsOperation(bulk, retainStatements, deferEstimatorAdds);
-			return bulk;
-		}
-
-		private BulkAddQuadsOperation reusableBulkAddQuadsOperation(BulkAddQuadsOperation bulk, boolean explicit,
-				int expectedStatementCount) {
-			boolean hasEstimator = explicit && sketchBasedJoinEstimator != null;
-			boolean deferEstimatorAdds = hasEstimator && shouldDeferExactEstimatorAddChunk(expectedStatementCount);
-			boolean retainStatements = hasEstimator && !deferEstimatorAdds;
-			int capacity = Math.max(1, Math.min(bulkOperationSize, expectedStatementCount));
-			if (bulk.explicit == explicit && bulk.capacity == capacity
-					&& (bulk.statements != null) == retainStatements) {
-				bulk.reset();
-				configureBulkAddQuadsOperation(bulk, retainStatements, deferEstimatorAdds);
-				return bulk;
-			}
-			return newEstimatorBulkAddQuadsOperation(explicit, expectedStatementCount);
-		}
-
-		private BulkAddQuadsOperation nextBulkAddQuadsOperation(BulkAddQuadsOperation bulk, boolean explicit,
-				int expectedStatementCount) {
-			if (multiThreadingActive) {
-				return newEstimatorBulkAddQuadsOperation(explicit, expectedStatementCount);
-			}
-			return reusableBulkAddQuadsOperation(bulk, explicit, expectedStatementCount);
-		}
-
-		private void configureBulkAddQuadsOperation(BulkAddQuadsOperation bulk, boolean retainStatements,
-				boolean deferEstimatorAdds) {
-			bulk.estimatorBatchCallback = null;
-			bulk.deferredEstimatorAddCallback = null;
-			if (retainStatements) {
-				bulk.estimatorBatchCallback = this::queueEstimatorAdds;
-			} else if (deferEstimatorAdds) {
-				bulk.deferredEstimatorAddCallback = this::submitDeferredEstimatorAddCount;
 			}
 		}
 
@@ -15355,7 +14511,6 @@ class LmdbSailStore implements SailStore {
 					q.subj = subj;
 					q.pred = pred;
 					q.obj = obj;
-					configureEstimatorAdd(q);
 					q.backupCallback = backupPublicationEnabled ? this::queueBackupAdd : null;
 
 					if (multiThreadingActive) {
@@ -15728,7 +14883,6 @@ class LmdbSailStore implements SailStore {
 			if (state.pending == null) {
 				state.pending = new PendingNoneBatch(explicit,
 						Math.max(1, Math.min(bulkOperationSize, NoneWriteState.MAX_CHUNK_ROWS)));
-				state.pending.estimatorCallback = this::queueEstimatorAdd;
 				state.pendingSink = this;
 				state.pendingBytes = state.pending.estimatedStorageBytes(0);
 			}
@@ -16391,7 +15545,6 @@ class LmdbSailStore implements SailStore {
 			q.subj = subj;
 			q.pred = pred;
 			q.obj = obj;
-			q.estimatorCallback = this::queueEstimatorAdd;
 			q.backupCallback = backupPublicationEnabled ? this::queueBackupAdd : null;
 			submitOperation(q);
 		}
@@ -16433,9 +15586,6 @@ class LmdbSailStore implements SailStore {
 									(stack, txn) -> captureBackupStatement(quadToStatement(quad)));
 							tripleStore.recordPredicateObjectRemoval(quad[1], removedStatement.getObject());
 							queueBackupRemove(removedStatement);
-							if (explicit) {
-								queueEstimatorRemove(removedStatement);
-							}
 						} catch (IOException e) {
 							throw new UncheckedIOException(e);
 						}
@@ -16748,7 +15898,7 @@ class LmdbSailStore implements SailStore {
 		private long approveAllPreparedNone(Iterable<? extends Statement> approved, Resource[] contexts) {
 			if (!(approved instanceof Collection<?> collection)
 					|| contexts.length != 0 || !explicit
-					|| mayHaveInferred || sketchBasedJoinEstimator != null || !preparedStatementBatchesEnabled
+					|| mayHaveInferred || !preparedStatementBatchesEnabled
 					|| collection.size() < PREPARED_BATCH_MIN_STATEMENTS
 					|| collection.size() > PREPARED_NONE_MAX_STATEMENTS) {
 				return -1;
@@ -17026,7 +16176,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private boolean shouldBufferPreparedApprovals() {
-			if (!explicit || !preparedStatementBatchesEnabled || sketchBasedJoinEstimator != null
+			if (!explicit || !preparedStatementBatchesEnabled
 					|| !freshImportEligible || freshValueSessionInvalidated || mayHaveInferred || nativeCheckpoints) {
 				return false;
 			}
@@ -17040,7 +16190,7 @@ class LmdbSailStore implements SailStore {
 
 		private PreparedStatementBatch preparedBatch(Iterable<? extends Statement> approved,
 				Resource[] overrideContexts, int expectedCount) {
-			if (!explicit || !preparedStatementBatchesEnabled || sketchBasedJoinEstimator != null
+			if (!explicit || !preparedStatementBatchesEnabled
 					|| overrideContexts.length != 0 || expectedCount < PREPARED_BATCH_MIN_STATEMENTS
 					|| !shouldBufferPreparedApprovals()) {
 				return null;
@@ -17302,9 +16452,6 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private void configureBulkCallbacks(BulkAddQuadsOperation bulk) {
-			if (explicit && sketchBasedJoinEstimator != null) {
-				bulk.setEstimatorCallback(this::queueEstimatorAdd);
-			}
 			if (backupPublicationEnabled) {
 				bulk.backupCallback = this::queueBackupAdd;
 			}
@@ -19573,10 +18720,8 @@ class LmdbSailStore implements SailStore {
 				? new LegacySemanticScope.Owner()
 				: null;
 		/**
-		 * Whether this dataset may consult derived adjacency: untracked estimator-refresh readers (arbitrarily old
-		 * snapshots) and SERIALIZABLE transactions (user policy: above SNAPSHOT bypasses derived adjacency) must not.
-		 * Pinned SNAPSHOT datasets are eligible — the direct index serves them through snapshot-exact read views keyed
-		 * by {@link #snapshotRevision}.
+		 * Derived adjacency is eligible for retained SNAPSHOT datasets through snapshot-exact read views keyed by
+		 * {@link #snapshotRevision}. SERIALIZABLE transactions bypass derived adjacency.
 		 */
 		private final boolean adjacencyEligible;
 		/** Data revision this dataset is pinned to for native SNAPSHOT isolation, or −1 (latest committed). */

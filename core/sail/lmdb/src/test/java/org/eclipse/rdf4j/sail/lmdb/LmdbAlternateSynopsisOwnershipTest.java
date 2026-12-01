@@ -12,117 +12,87 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.UUID;
+import java.nio.file.StandardCopyOption;
 import java.util.concurrent.TimeUnit;
 
-import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
-import org.eclipse.rdf4j.common.transaction.IsolationLevels;
-import org.eclipse.rdf4j.model.IRI;
-import org.eclipse.rdf4j.model.Statement;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbAlternateSynopsisOwnershipTest {
-	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
-	private static final IRI P = VF.createIRI("urn:alternate-owner:p");
-	private static final IRI O = VF.createIRI("urn:alternate-owner:o");
 
 	@Test
-	void validForeignSynopsisInOwnedAlternateIsNeverAdoptedOrOverwritten(
+	void validForeignLearnedSidecarInOwnedAlternateIsNeverAdoptedOrOverwritten(
 			@TempDir(cleanup = CleanupMode.NEVER) Path evidence) throws Exception {
-		Path directory = evidence.resolve("store");
-		Files.createDirectory(directory);
-		LmdbStore initial = new LmdbStore(directory.toFile(), config(false));
+		Path directory = Files.createDirectory(evidence.resolve("store"));
+		Path foreignDirectory = Files.createDirectory(evidence.resolve("foreign-store"));
+		Path target = prepareAlternate(directory).resolve("synopsis.leo");
+		Path foreign = prepareAlternate(foreignDirectory).resolve("synopsis.leo");
+		LeoSurfaceKey foreignKey = LeoSurfaceKey.fanout(33L, "object", 44L);
+
+		LmdbStore donor = new LmdbStore(foreignDirectory.toFile(), config());
+		try (AutoCloseable shutdown = donor::shutDown) {
+			donor.init();
+			LmdbTestUtil.awaitPostReadyInitialization(donor, 20, TimeUnit.SECONDS);
+			var feedback = feedback(donor);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 33L, 1L);
+			assertTrue(feedback.evidence(foreignKey).isPresent());
+			feedback.persistIfDirty();
+		}
+		assertTrue(Files.isRegularFile(foreign, LinkOption.NOFOLLOW_LINKS));
+		Files.copy(foreign, target, StandardCopyOption.REPLACE_EXISTING);
+		byte[] original = Files.readAllBytes(target);
+
+		LmdbStore store = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = store::shutDown) {
+			store.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
+			var feedback = feedback(store);
+			assertTrue(feedback.evidence(foreignKey).isEmpty(), "the other store's population is ineligible");
+			var localKey = LeoSurfaceKey.fanout(33L, "object", 55L);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 55L, 11L, 1L);
+			assertTrue(feedback.evidence(localKey).isPresent(), "current observations remain usable in memory");
+			feedback.persistIfDirty();
+		}
+		assertArrayEquals(original, Files.readAllBytes(target), "the foreign envelope remains intact");
+		LmdbLegacyV4TestFixture.assertUnchanged(directory);
+	}
+
+	private static Path prepareAlternate(Path directory) throws Exception {
+		LmdbStore initial = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = initial::shutDown) {
 			initial.init();
-			try (NotifyingSailConnection connection = initial.getConnection()) {
-				connection.begin(IsolationLevels.READ_COMMITTED);
-				connection.addStatement(subject(1), P, O);
-				connection.commit();
-			}
+			LmdbTestUtil.awaitPostReadyInitialization(initial, 20, TimeUnit.SECONDS);
 		}
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
+		LmdbStore ready = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = ready::shutDown) {
+			ready.init();
+			LmdbTestUtil.awaitPostReadyInitialization(ready, 20, TimeUnit.SECONDS);
+		}
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertTrue(properties.load());
-		UUID storeId = properties.getOrCreateStoreId();
-		Path alternate = directory.resolve(".rdf4j-estimator-" + storeId);
-		LmdbStore seed = new LmdbStore(directory.toFile(), config(false));
-		try (AutoCloseable shutdown = seed::shutDown) {
-			seed.init();
-			LmdbTestUtil.awaitPostReadyInitialization(seed, 20, TimeUnit.SECONDS);
-		}
-		assertTrue(Files.isDirectory(alternate, LinkOption.NOFOLLOW_LINKS),
-				"setup: the real resolver created its alternate");
-		assertTrue(Files.isRegularFile(alternate.resolve("owner"), LinkOption.NOFOLLOW_LINKS),
-				"setup: the real resolver created its owner record");
-
-		List<Statement> foreignRows = List.of(VF.createStatement(subject(2), P, O),
-				VF.createStatement(subject(3), P, O));
-		Path foreign = evidence.resolve("foreign-synopsis");
-		try (SketchBasedJoinEstimator estimator = new SketchBasedJoinEstimator(
-				(s, p, o, c) -> new CloseableIteratorIteration<>(foreignRows.iterator()),
-				SketchBasedJoinEstimator.Config.defaults().withMemoryBudgetBytes(4L * 1024L * 1024L))) {
-			estimator.configurePersistence(foreign, false);
-			estimator.synopsisService().requestRebuild();
-			assertTrue(estimator.forceFlush());
-			assertEquals(2.0d, rows(estimator).rows().estimate(), 0.0d);
-			estimator.persistIfDirty();
-		}
-		Path synopsis = alternate.resolve("synopsis");
-		if (!Files.exists(synopsis, LinkOption.NOFOLLOW_LINKS)) {
-			Files.createDirectory(synopsis);
-		}
-		Path foreignFile = synopsis.resolve("synopsis-v8.bin");
-		Files.copy(foreign.resolve("synopsis-v8.bin"), foreignFile);
-		byte[] original = Files.readAllBytes(foreignFile);
-		try (AutoCloseable preserve = () -> {
-			LmdbLegacyV4TestFixture.assertUnchanged(directory);
-			assertArrayEquals(original, Files.readAllBytes(foreignFile), "foreign valid synopsis remains untouched");
-		}) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(true));
-			try (AutoCloseable shutdown = store::shutDown) {
-				store.init();
-				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
-				assertTrue(store.awaitSketchesReady(20, TimeUnit.SECONDS));
-				SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-				QuadEvidence actual = rows(estimator);
-				assertTrue(actual.usable());
-				assertEquals(1.0d, actual.rows().estimate(), 0.0d, "the foreign two-row synopsis is not used");
-				assertFalse(Files.isSymbolicLink(foreignFile));
-			}
-		}
+		Path alternate = directory.resolve(".rdf4j-estimator-" + properties.getOrCreateStoreId());
+		assertTrue(Files.isRegularFile(alternate.resolve("owner"), LinkOption.NOFOLLOW_LINKS));
+		return alternate;
 	}
 
-	private static IRI subject(int value) {
-		return VF.createIRI("urn:alternate-owner:s" + value);
+	private static LmdbOperatorFeedbackStats feedback(LmdbStore store) {
+		return ((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+				.estimatorRuntime()
+				.feedback();
 	}
 
-	private static QuadEvidence rows(SketchBasedJoinEstimator estimator) {
-		return estimator.synopsisService()
-				.probe(new QuadProbe(QuadProbe.PREDICATE, QuadProbe.SUBJECT, 0L,
-						QuadValueHash.hash(P), 0L, 0L, estimator.quadSnapshotIdentity()));
-	}
-
-	private static LmdbStoreConfig config(boolean sketches) {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(sketches)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L)
-				.setBackgroundRawSamplingEnabled(false);
+	private static LmdbStoreConfig config() {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}

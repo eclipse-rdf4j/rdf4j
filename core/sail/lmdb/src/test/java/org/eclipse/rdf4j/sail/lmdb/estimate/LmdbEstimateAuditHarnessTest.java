@@ -22,7 +22,6 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -641,11 +640,6 @@ class LmdbEstimateAuditHarnessTest {
 						.allMatch(row -> Double.isFinite(row.snapshotOnly().plannedRows())
 								&& Double.isFinite(row.adaptive().plannedRows())));
 
-				List<LmdbEstimateAuditHarness.PairedAuditRow> worstRows = rows.stream()
-						.sorted(Comparator.comparingDouble((LmdbEstimateAuditHarness.PairedAuditRow row) -> Math.max(
-								row.snapshotOnly().qError(), row.adaptive().qError())).reversed())
-						.limit(10)
-						.toList();
 				double snapshotWorst = rows.stream().mapToDouble(row -> row.snapshotOnly().qError()).max().orElse(1.0d);
 				double adaptiveWorst = rows.stream().mapToDouble(row -> row.adaptive().qError()).max().orElse(1.0d);
 				double snapshotP95 = percentile(rows.stream()
@@ -668,12 +662,6 @@ class LmdbEstimateAuditHarnessTest {
 								+ "adaptiveP95=%.6f adaptiveWorst=%.6f adaptiveFalseExactZeros=%d%n",
 						snapshotP95, snapshotWorst, snapshotFalseExactZeros, adaptiveP95, adaptiveWorst,
 						adaptiveFalseExactZeros);
-				boolean promotionGateFailed = snapshotWorst > 10.0d || adaptiveWorst > 10.0d
-						|| snapshotFalseExactZeros > 0L || adaptiveFalseExactZeros > 0L;
-				if (promotionGateFailed) {
-					assertEquals(0, new LmdbStoreConfig().getSketchEstimatorColdSynopsisCapacity(),
-							() -> "Failed promotion gates require a disabled default: " + worstRows);
-				}
 			}
 		} finally {
 			snapshotOnly.repository().shutDown();
@@ -684,7 +672,8 @@ class LmdbEstimateAuditHarnessTest {
 
 	@Test
 	void auditsEntireGeneratedCorpusAcrossNestedPieces(@TempDir File dataDir) throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, scalarAuditConfig());
+		LmdbStore store = new LmdbStore(dataDir,
+				scalarAuditConfig().setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE));
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -692,8 +681,7 @@ class LmdbEstimateAuditHarnessTest {
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadMixedAuditData(connection);
-				assertTrue(store.forceFlushSketchEstimator(), "Expected full rebuild before the corpus audit");
-				assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "generated corpus audit");
 
 				List<LmdbEstimateAuditHarness.AuditRow> rows = LmdbEstimateAuditQueryCorpus.generatedQueries()
 						.stream()
@@ -734,8 +722,6 @@ class LmdbEstimateAuditHarnessTest {
 		try {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				loadMixedAuditData(connection);
-				assertTrue(store.forceFlushSketchEstimator(), "Expected full rebuild before the focused audit");
-				assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
 
 				LmdbEstimateAuditQueryCorpus.AuditQuery query = generatedQuery("audit-q14");
 				LmdbEstimateAuditHarness.AuditRow join = LmdbEstimateAuditHarness
@@ -801,8 +787,7 @@ class LmdbEstimateAuditHarnessTest {
 	void fullRebuildSnapshotOnlyQ7PreservesExactZeroBeforeRestart(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig loaderConfig = new LmdbStoreConfig()
 				.setTripleIndexes("spoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(false);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		SailRepository loader = new SailRepository(new LmdbStore(dataDir, loaderConfig));
 		loader.init();
 		try (SailRepositoryConnection connection = loader.getConnection()) {
@@ -817,8 +802,7 @@ class LmdbEstimateAuditHarnessTest {
 		repository.init();
 		assertExperimentalFixtureProfile(store);
 		try {
-			assertTrue(store.forceFlushSketchEstimator());
-			assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "snapshot-only Q7 audit");
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				LmdbEstimateAuditQueryCorpus.AuditQuery query = generatedQuery("audit-q7");
 				List<LmdbEstimateAuditHarness.AuditRow> rows = LmdbEstimateAuditHarness
@@ -1620,16 +1604,15 @@ class LmdbEstimateAuditHarnessTest {
 	@Test
 	void specificAssetThresholdBenchmarkTimedExplainStartsFromRatedPowerAnchor(@TempDir File dataDir)
 			throws Exception {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,ospc,psoc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true));
+		LmdbStore store = new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,ospc,psoc").setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE));
 		store.setExperimentalQueryOptimizations(true);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		assertExperimentalFixtureProfile(store);
 		try {
 			loadAasBenchmarkData(repository);
-			BenchmarkJoinEstimatorSupport.prepareStableEstimatorForBenchmark(store);
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "AAS audit setup");
 
 			String query = specificAssetThresholdQuery();
 			String timedPlan = timedExplainText(repository, query);
@@ -1724,16 +1707,14 @@ class LmdbEstimateAuditHarnessTest {
 
 	private static LmdbStoreConfig scalarAuditConfig() {
 		return new LmdbStoreConfig()
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 	}
 
 	private static EvidenceAuditRepository openEvidenceAuditRepository(File dataDir, String evidenceMode)
 			throws Exception {
 		LmdbStoreConfig loaderConfig = new LmdbStoreConfig()
 				.setTripleIndexes("spoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(false);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		SailRepository loader = new SailRepository(new LmdbStore(dataDir, loaderConfig));
 		loader.init();
 		try (SailRepositoryConnection connection = loader.getConnection()) {
@@ -1748,8 +1729,7 @@ class LmdbEstimateAuditHarnessTest {
 		builder.init();
 		assertExperimentalFixtureProfile(builderStore);
 		try {
-			assertTrue(builderStore.forceFlushSketchEstimator(), "Expected full rebuild for " + evidenceMode);
-			assertTrue(builderStore.awaitSketchesReady(10, TimeUnit.SECONDS));
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(builderStore, "paired audit setup for " + evidenceMode);
 		} finally {
 			builder.shutDown();
 		}
@@ -1759,17 +1739,15 @@ class LmdbEstimateAuditHarnessTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		assertExperimentalFixtureProfile(store);
-		assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
+		BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "paired audit reopen for " + evidenceMode);
 		return new EvidenceAuditRepository(repository, store);
 	}
 
 	private static LmdbStoreConfig evidenceAuditConfig(String evidenceMode) {
 		return new LmdbStoreConfig()
 				.setTripleIndexes("spoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setSketchEstimatorEvidenceMode(evidenceMode)
-				.setSketchEstimatorColdSynopsisCapacity(6_144)
 				.setBackgroundRawSamplingEnabled(false);
 	}
 
@@ -1998,7 +1976,7 @@ class LmdbEstimateAuditHarnessTest {
 	private static void assertThresholdPathDoesNotUseUnboundPropertyPathSeed(String plan) {
 		List<String> unboundPathHeaders = plan.lines()
 				.filter(line -> line.contains("ArbitraryLengthPath")
-						&& line.contains("plannedPropertyPathMethod=sketch-single-predicate-path,"))
+						&& line.contains("plannedPropertyPathEndpointMode=fullScan"))
 				.toList();
 		assertTrue(unboundPathHeaders.isEmpty(),
 				() -> "Connected AAS threshold query must not seed the connected plan with an unbound property "

@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -39,6 +38,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
@@ -47,7 +47,6 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -86,47 +85,32 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	}
 
 	@Test
-	void earlyCloseDoesNotLeaveAnOldSnapshotApparentlyCurrent(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
+	void earlyCloseDoesNotExposeStaleLearnedEvidence(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		seedSnapshot(directory);
-		Path snapshotDirectory = directory.resolve("join-estimator.rjes");
-		assertTrue(Files.isRegularFile(snapshotDirectory.resolve("synopsis-v8.bin")));
+		LeoSurfaceKey key = seedLearnedEvidence(directory);
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory, config(), gate);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		RuntimeException closeFailure = null;
 		try {
 			assertTrue(gate.entered.await(10, TimeUnit.SECONDS));
 			add(repository, "two");
-			try {
-				repository.shutDown();
-			} catch (RuntimeException failure) {
-				closeFailure = failure;
-			}
+			assertDoesNotThrow(repository::shutDown, "early close must complete without a new source read");
 		} finally {
 			gate.release.countDown();
+			repository.shutDown();
 		}
 
-		// Verify a copy so the read-only check cannot alter the evidence left by the owner.
-		Path copy = directory.resolveSibling(directory.getFileName() + "-snapshot-copy");
-		Files.createDirectories(copy);
-		Files.copy(snapshotDirectory.resolve("synopsis-v8.bin"), copy.resolve("synopsis-v8.bin"));
-		Path marker = snapshotDirectory.resolve("synopsis-v8.rebuild");
-		if (Files.exists(marker)) {
-			Files.copy(marker, copy.resolve("synopsis-v8.rebuild"));
-		}
-		try (SketchBasedJoinEstimator verifier = new SketchBasedJoinEstimator((s, p, o, c) -> {
-			throw new AssertionError("snapshot verification must not scan the source");
-		}, SketchBasedJoinEstimator.Config.defaults())) {
-			verifier.setRebuildAllowedSupplier(() -> false);
-			verifier.configurePersistence(copy, true);
-			if (verifier.isReadyNonBlocking()) {
-				assertEquals(2L, verifier.synopsisService().publishedRows(),
-						"a reusable snapshot must include the commit made before early close");
+		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
+		try (AutoCloseable shutdown = reopened::shutDown) {
+			reopened.init();
+			LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
+			try (var connection = reopened.getConnection()) {
+				assertEquals(2L, connection.size(), "the commit made before early close remains durable");
 			}
+			assertTrue(feedback(reopened).evidence(key).isEmpty(),
+					"a stale sidecar must not appear current after closing before provider startup");
 		}
-		assertEquals(null, closeFailure, "early close must complete without a source-read error");
 	}
 
 	@Test
@@ -134,7 +118,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			throws Exception {
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false)
+				config()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 						.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L),
 				gate);
@@ -184,7 +168,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			throws Exception {
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false)
+				config()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 						.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L),
 				gate);
@@ -234,10 +218,10 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void frontierStartupDoesNotHoldStoreLockWhileWaitingForReader(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		// A real reusable snapshot lets deferred setup pass the separate filter-stat invalidation read first.
-		seedSnapshot(directory);
+		// Supply a real learned-sidecar load before the test suspends provider publication.
+		seedLearnedEvidence(directory);
 		Gate gate = new Gate();
-		LmdbStoreConfig config = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig config = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), config) {
@@ -329,7 +313,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	void explicitFrontierRebuildDoesNotBlockSnapshotReleaseUnderReaderPressure(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -414,7 +398,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void frontierRebuildWithOneFreeReaderReleasesAllCapacityOnInterrupt(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -508,7 +492,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	void concurrentFrontierRebuildWaiterCanBeInterruptedWithoutHoardingReaders(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -591,7 +575,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void closingStoreWakesFrontierRebuildWaitingForReaders(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -670,7 +654,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 		CountDownLatch resumeWriter = new CountDownLatch(1);
 		CountDownLatch writerReaderAdmitted = new CountDownLatch(1);
 		AtomicReference<Thread> writerThread = new AtomicReference<>();
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L)
 				.setBulkOperationSize(0);
@@ -784,7 +768,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void frontierAdmissionDoesNotHoldSinkWhileNativeBarrierIsBusy(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -840,7 +824,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void interruptingFrontierAdmissionAtNativeBarrierReturnsReaders(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -878,7 +862,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void closeCancelsFrontierAdmissionAwaitingNativeBarrier(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LmdbStoreConfig settings = config().setSketchEstimatorEnabled(false)
+		LmdbStoreConfig settings = config()
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings);
@@ -1004,7 +988,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			throws Exception {
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false).setFrontierEstimatorMode(FrontierEstimatorMode.OFF), gate);
+				config().setFrontierEstimatorMode(FrontierEstimatorMode.OFF), gate);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
@@ -1026,7 +1010,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 		Gate gate = new Gate();
 		gate.failAfterRelease = true;
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false)
+				config()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 						.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L),
 				gate);
@@ -1055,7 +1039,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			throws Exception {
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false)
+				config()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 						.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L),
 				gate);
@@ -1099,7 +1083,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			throws Exception {
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory,
-				config().setSketchEstimatorEnabled(false)
+				config()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
 						.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L),
 				gate);
@@ -1153,7 +1137,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	}
 
 	private static LmdbStoreConfig config() {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setBackgroundRawSamplingEnabled(false)
 				.setDirectAdjacencyEnabled(false)
 				.setValueOverlayEnabled(false);
@@ -1168,22 +1152,29 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 		}
 	}
 
-	private static void seedSnapshot(Path directory) throws Exception {
+	private static LeoSurfaceKey seedLearnedEvidence(Path directory) throws Exception {
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			add(repository, "one");
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			assertNotNull(estimator);
-			estimator.stop();
-			estimator.rebuild();
-			assertTrue(estimator.isReadyNonBlocking());
-			estimator.persistIfDirty();
+			var feedback = feedback(store);
+			LeoSurfaceKey key = LeoSurfaceKey.fanout(33L, "object", 44L);
+			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 11L, 1L);
+			assertTrue(feedback.evidence(key).isPresent());
+			feedback.persistIfDirty();
+			assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.leo")));
+			return key;
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static LmdbOperatorFeedbackStats feedback(LmdbStore store) {
+		return ((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+				.estimatorRuntime()
+				.feedback();
 	}
 
 	private static final class Gate {

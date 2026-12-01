@@ -76,7 +76,7 @@ public class TxnSizeThroughputBenchmark {
 		try {
 			file = Files.newTemporaryFolder();
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc");
-			config.setSketchEstimatorEnabled(false);
+
 			config.setForceSync(false);
 			config.setTripleDBSize(4L * 1024 * 1024 * 1024);
 			config.setValueDBSize(4L * 1024 * 1024 * 1024);

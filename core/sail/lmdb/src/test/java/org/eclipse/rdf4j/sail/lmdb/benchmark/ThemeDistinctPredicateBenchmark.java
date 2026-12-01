@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.util.RDFInserter;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -85,7 +86,7 @@ public class ThemeDistinctPredicateBenchmark {
 	public String tripleIndexes;
 
 	@Param({ "true" })
-	public boolean sketchEstimatorEnabled;
+	public boolean frontierStatisticsEnabled;
 
 	private SailRepository repository;
 	private LmdbStore store;
@@ -103,7 +104,7 @@ public class ThemeDistinctPredicateBenchmark {
 		store = new LmdbStore(storeDirectory, storeConfig);
 		repository = new SailRepository(store);
 		ensureDataLoadedAndValidated();
-		waitForSketchesIfEnabled();
+		prepareFrontier();
 	}
 
 	@TearDown(Level.Trial)
@@ -156,17 +157,11 @@ public class ThemeDistinctPredicateBenchmark {
 		}
 	}
 
-	private void waitForSketchesIfEnabled() throws IOException {
-		if (!sketchEstimatorEnabled) {
-			return;
-		}
-		if (!Boolean.parseBoolean(System.getProperty(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, "true"))) {
-			return;
-		}
+	private void prepareFrontier() throws IOException {
 		repository.init();
-		long timeoutSeconds = Long.getLong(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_TIMEOUT_SECONDS_PROPERTY, 300L);
-		BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "theme distinct predicate benchmark setup",
-				timeoutSeconds, TimeUnit.SECONDS);
+		if (frontierStatisticsEnabled) {
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "theme distinct predicate benchmark setup");
+		}
 	}
 
 	private void rebuildStoreFromScratch() throws IOException {
@@ -198,7 +193,8 @@ public class ThemeDistinctPredicateBenchmark {
 
 	private LmdbStoreConfig createStoreConfig() {
 		LmdbStoreConfig config = ConfigUtil.createConfig(tripleIndexes);
-		config.setSketchEstimatorEnabled(sketchEstimatorEnabled);
+		config.setFrontierEstimatorMode(frontierStatisticsEnabled ? FrontierEstimatorMode.AUTHORITATIVE
+				: FrontierEstimatorMode.OFF);
 		return config;
 	}
 

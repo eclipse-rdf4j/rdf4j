@@ -70,11 +70,7 @@ import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -90,16 +86,6 @@ class LmdbSynchronousIngestTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI PREDICATE = VF.createIRI("urn:sync-ingest:predicate");
-
-	private static double predicateRows(SketchBasedJoinEstimator estimator, IRI predicate) {
-		return predicateEvidence(estimator, predicate).rows().estimate();
-	}
-
-	private static QuadEvidence predicateEvidence(SketchBasedJoinEstimator estimator, IRI predicate) {
-		QuadProbe probe = new QuadProbe(QuadProbe.PREDICATE, QuadProbe.OBJECT, 0L,
-				QuadValueHash.hash(predicate), 0L, 0L, estimator.quadSnapshotIdentity());
-		return estimator.synopsisService().probe(probe);
-	}
 
 	@Test
 	void singletonApprovalAvoidsBulkPreparation(@TempDir Path directory) throws Exception {
@@ -189,17 +175,14 @@ class LmdbSynchronousIngestTest {
 
 	@ParameterizedTest
 	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
-	void singletonPromotionDuplicatesAndReadditionPreserveEstimator(boolean namedContext, boolean nested,
+	void singletonPromotionDuplicatesAndReadditionPreserveRdfRows(boolean namedContext, boolean nested,
 			@TempDir Path directory) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc")
 				.setForceSync(false)
-				.setSketchEstimatorEnabled(true)
 				.setBulkOperationSize(4);
 		config.setExperimentalQueryOptimizations(true);
 		try (Fixture fixture = new Fixture(directory, config)) {
-			write(fixture, statements("estimator-warmup", 2));
-			SketchBasedJoinEstimator estimator = fixture.store.getBackingStore().getSketchBasedJoinEstimator();
-			assertEquals(2L, estimator.rebuild());
+			write(fixture, statements("promotion-seed", 2));
 			fixture.events.clearWrites();
 			IRI predicate = VF.createIRI("urn:singleton:predicate");
 			Resource context = namedContext ? VF.createIRI("urn:singleton:context") : null;
@@ -214,8 +197,6 @@ class LmdbSynchronousIngestTest {
 				sink.approveAll(input, Set.of());
 				sink.flush();
 			}
-			assertEquals(0d,
-					predicateRows(estimator, predicate));
 			try (RepositoryConnection observer = fixture.repository.getConnection()) {
 				assertTrue(observer.hasStatement(statement, true));
 				assertFalse(observer.hasStatement(statement, false));
@@ -229,8 +210,6 @@ class LmdbSynchronousIngestTest {
 			}
 			assertTrue(fixture.events.alignedWrites.isEmpty());
 			assertEquals(5, fixture.events.scalarWrites.size());
-			assertEquals(1d,
-					predicateRows(estimator, predicate));
 			try (RepositoryConnection observer = fixture.repository.getConnection()) {
 				assertVisible(observer, input);
 				assertEquals(3, observer.size());
@@ -542,23 +521,18 @@ class LmdbSynchronousIngestTest {
 
 	@ParameterizedTest
 	@CsvSource({ "2,5", "2,8", "5,2", "1,1", "8,1" })
-	void enabledSketchCallbacksSurviveHintGrowthTailsAndDuplicates(int initialCount, int actualCount,
+	void changingHintsAndDuplicateReplayPreserveCommittedRows(int initialCount, int actualCount,
 			@TempDir Path directory) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc")
 				.setForceSync(false)
-				.setSketchEstimatorEnabled(true)
 				.setBulkOperationSize(4);
 		config.setExperimentalQueryOptimizations(true);
 		try (Fixture fixture = new Fixture(directory, config);
 				ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-			SketchBasedJoinEstimator estimator = fixture.store.getBackingStore().getSketchBasedJoinEstimator();
-			assertNotNull(estimator);
 			try (SailSink seed = fixture.store.getBackingStore().getExplicitSailSource().sink(IsolationLevels.NONE)) {
-				seed.approveAll(statements("sketch-seed", 1), Set.of());
+				seed.approveAll(statements("duplicate-seed", 1), Set.of());
 				seed.flush();
 			}
-			assertEquals(1L, estimator.rebuild());
-			assertTrue(estimator.isReady());
 			fixture.events.clearWrites();
 			Set<Statement> expected = sizingHintStatements(actualCount);
 			Set<Statement> concurrent = ConcurrentHashMap.newKeySet();
@@ -588,20 +562,12 @@ class LmdbSynchronousIngestTest {
 				assertAlignedBatchDispatch(fixture.events, 4, expectedBatchCounts, false);
 				assertEquals(expectedScalarWriteCount(4, expectedBatchCounts, actualCount),
 						fixture.events.scalarWrites.size());
-				assertEquals((double) ((actualCount + 1) / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:0")));
-				assertEquals((double) (actualCount / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:1")));
 				try (SailSink duplicates = fixture.store.getBackingStore()
 						.getExplicitSailSource()
 						.sink(IsolationLevels.NONE)) {
 					duplicates.approveAll(expected, Set.of());
 					duplicates.flush();
 				}
-				assertEquals((double) ((actualCount + 1) / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:0")));
-				assertEquals((double) (actualCount / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:1")));
 				try (RepositoryConnection observer = fixture.repository.getConnection()) {
 					assertVisible(observer, expected);
 					assertEquals(actualCount + 1, observer.size());
@@ -609,90 +575,6 @@ class LmdbSynchronousIngestTest {
 			} finally {
 				supplied.contentsChanged.countDown();
 				changed.cancel(true);
-			}
-		}
-	}
-
-	@ParameterizedTest
-	@CsvSource({ "1,false", "5,false", "8,false", "1,true", "5,true", "8,true" })
-	void rebuildSnapshotCountsPriorCommittedMutationsOnce(int count, boolean remove, @TempDir Path directory)
-			throws Exception {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc")
-				.setForceSync(false)
-				.setSketchEstimatorEnabled(true)
-				.setBulkOperationSize(4);
-		config.setExperimentalQueryOptimizations(true);
-		try (Fixture fixture = new Fixture(directory, config);
-				ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-			SketchBasedJoinEstimator estimator = fixture.store.getBackingStore().getSketchBasedJoinEstimator();
-			Set<Statement> changed = sizingHintStatements(count);
-			try (SailSink seed = fixture.store.getBackingStore().getExplicitSailSource().sink(IsolationLevels.NONE)) {
-				seed.approveAll(statements("rebuild-seed", 1), Set.of());
-				if (remove) {
-					seed.approveAll(changed, Set.of());
-				}
-				seed.flush();
-			}
-			assertEquals(remove ? count + 1L : 1L, estimator.rebuild());
-			CountDownLatch refreshEntered = new CountDownLatch(1);
-			CountDownLatch releaseRefresh = new CountDownLatch(1);
-			fixture.events.beforeRefreshRead = () -> {
-				refreshEntered.countDown();
-				try {
-					if (!releaseRefresh.await(30, TimeUnit.SECONDS)) {
-						throw new AssertionError("Rebuild snapshot barrier was not released");
-					}
-				} catch (InterruptedException interrupted) {
-					Thread.currentThread().interrupt();
-					throw new AssertionError(interrupted);
-				}
-			};
-			Future<Long> refresh = executor.submit(() -> {
-				Thread.currentThread().setName(SketchBasedJoinEstimator.REFRESH_THREAD_NAME);
-				return estimator.rebuild();
-			});
-			try {
-				await(refreshEntered);
-				try (SailSink sink = fixture.store.getBackingStore()
-						.getExplicitSailSource()
-						.sink(IsolationLevels.NONE)) {
-					if (remove) {
-						for (Statement statement : changed) {
-							sink.deprecate(statement);
-						}
-					} else {
-						sink.approveAll(changed, Set.of());
-					}
-					sink.flush();
-				}
-				// The quad synopsis pins its rebuild snapshot before reading. A commit after that pin makes the
-				// rebuild stale: it may publish only the pinned rows and must not serve them as usable evidence.
-				releaseRefresh.countDown();
-				assertEquals(remove ? count + 1L : 1L, refresh.get(10, TimeUnit.SECONDS),
-						"the overtaken rebuild publishes the snapshot it pinned before the concurrent commit");
-				assertFalse(predicateEvidence(estimator, VF.createIRI("urn:sizing:predicate:0")).usable(),
-						"a rebuild overtaken by a commit must not serve its pinned counts");
-				assertTrue(estimator.hasPendingBackgroundRefresh(), "the overtaken rebuild must request a refresh");
-				assertEquals(remove ? 1L : count + 1L, estimator.rebuild(),
-						"the next rebuild counts the concurrent commit exactly once");
-				assertEquals(remove ? 0D : (double) ((count + 1) / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:0")));
-				try (SailSink sink = fixture.store.getBackingStore()
-						.getExplicitSailSource()
-						.sink(IsolationLevels.NONE)) {
-					sink.approveAll(changed, Set.of());
-					sink.flush();
-				}
-				assertEquals((double) ((count + 1) / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:0")));
-				assertEquals((double) (count / 2),
-						predicateRows(estimator, VF.createIRI("urn:sizing:predicate:1")));
-				try (RepositoryConnection observer = fixture.repository.getConnection()) {
-					assertVisible(observer, changed);
-					assertEquals(count + 1L, observer.size());
-				}
-			} finally {
-				releaseRefresh.countDown();
 			}
 		}
 	}
@@ -2088,7 +1970,6 @@ class LmdbSynchronousIngestTest {
 	}
 
 	private static final class Events {
-		private volatile Runnable beforeRefreshRead;
 		private final List<Thread> starts = Collections.synchronizedList(new ArrayList<>());
 		private final List<Thread> scalarWrites = Collections.synchronizedList(new ArrayList<>());
 		private final List<Thread> commits = Collections.synchronizedList(new ArrayList<>());
@@ -2244,15 +2125,7 @@ class LmdbSynchronousIngestTest {
 				boolean sketchEnabled) throws IOException {
 			return new LmdbSailStore(directory, properties, config, sketchEnabled,
 					(dir, props, cfg) -> new ObservedValues(dir, props, cfg, events),
-					(dir, props, cfg, values) -> triples = new ObservedTriples(dir, props, cfg, values, events)) {
-				@Override
-				void beforeSketchRefreshReadForTest() {
-					Runnable hook = events.beforeRefreshRead;
-					if (hook != null && Thread.currentThread().isVirtual()) {
-						hook.run();
-					}
-				}
-			};
+					(dir, props, cfg, values) -> triples = new ObservedTriples(dir, props, cfg, values, events));
 		}
 	}
 

@@ -34,7 +34,6 @@ class LmdbTrainOptimizedQueryRegressionIT {
 		RunQueryPlanState state = new RunQueryPlanState();
 		state.themeName = THEME.name();
 		state.z_queryIndex = 5;
-		state.sketchEstimatorEnabled = true;
 
 		state.setup();
 		try {

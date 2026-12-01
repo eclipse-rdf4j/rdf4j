@@ -73,7 +73,6 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -132,12 +131,6 @@ public class ThemeQueryBenchmark {
 
 	private static final String COUNT_BINDING_NAME = "count";
 
-	static final String WAIT_FOR_SKETCHES_PROPERTY = "rdf4j.lmdb.themeQueryBenchmark.waitForSketches";
-
-	static final String WAIT_FOR_SKETCHES_TIMEOUT_SECONDS_PROPERTY = "rdf4j.lmdb.themeQueryBenchmark.waitForSketchesTimeoutSeconds";
-
-	private static final long DEFAULT_WAIT_FOR_SKETCHES_TIMEOUT_SECONDS = 300L;
-
 	@Param({
 			"0",
 			"1",
@@ -168,12 +161,12 @@ public class ThemeQueryBenchmark {
 			"ANALYTICS",
 			"EXPLORATION",
 			"DATA_TRANSFORMATION",
-			 "SPARSE",
+			"SPARSE",
 	})
 	public String themeName;
 
-	@Param({ "false" })
-	public boolean sketchEstimatorEnabled;
+	@Param({ "AUTHORITATIVE" })
+	public FrontierEstimatorMode frontierEstimatorMode = FrontierEstimatorMode.AUTHORITATIVE;
 
 	@Param({ "Telemetry" })
 	public String queryExplanationLevel;
@@ -231,10 +224,8 @@ public class ThemeQueryBenchmark {
 			repository = new SailRepository(store);
 			ensureDataLoadedAndValidated();
 			System.out.println("ensureDataLoadedAndValidated: " + setupTime);
-			ensureSketchesAvailable(directory);
-			System.out.println("ensureSketchesAvailable: " + setupTime);
-			waitForSketchesIfEnabled();
-			System.out.println("waitForSketchesIfEnabled: " + setupTime);
+			prepareFrontier();
+			System.out.println("prepareFrontier: " + setupTime);
 			waitForDirectAdjacencyIfEnabled();
 			System.out.println("waitForDirectAdjacencyIfEnabled: " + setupTime);
 			waitForValueOverlayIfEnabled();
@@ -554,24 +545,11 @@ public class ThemeQueryBenchmark {
 		completedDbFileSizes = expectedDbFileSizes;
 	}
 
-	private void waitForSketchesIfEnabled() throws IOException {
+	private void prepareFrontier() throws IOException {
 		repository.init();
 		if (storeConfig.getFrontierEstimatorMode() != FrontierEstimatorMode.OFF) {
-			FrontierStatisticsAvailability frontierStatus = store.rebuildFrontierStatistics().availability();
-			if (frontierStatus != FrontierStatisticsAvailability.READY) {
-				throw new IOException("Frontier is not ready for Theme benchmark: " + frontierStatus);
-			}
+			BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "theme benchmark setup");
 		}
-		if (!sketchEstimatorEnabled && !waitForSketchesEnabled()) {
-			return;
-		}
-		if (sketchEstimatorEnabled && !Boolean.parseBoolean(System.getProperty(WAIT_FOR_SKETCHES_PROPERTY, "true"))) {
-			return;
-		}
-		long timeoutSeconds = Long.getLong(WAIT_FOR_SKETCHES_TIMEOUT_SECONDS_PROPERTY,
-				DEFAULT_WAIT_FOR_SKETCHES_TIMEOUT_SECONDS);
-		BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "theme benchmark setup", timeoutSeconds,
-				TimeUnit.SECONDS);
 	}
 
 	private void recordInitializedDbFileSizes() throws IOException {
@@ -603,16 +581,9 @@ public class ThemeQueryBenchmark {
 		}
 		storeConfig = createStoreConfig();
 		storeConfig.setIterationCacheSyncThreshold(0);
-		boolean buildSketches = storeConfig.getSketchEstimatorEnabled();
 		store = new LmdbStore(directory, storeConfig);
 		repository = new SailRepository(store);
-		if (buildSketches) {
-			BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
-		}
 		loadData();
-		if (buildSketches) {
-			BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
-		}
 		DatasetSignature signature = currentDatasetSignature();
 		repository.shutDown();
 		repository = null;
@@ -627,8 +598,7 @@ public class ThemeQueryBenchmark {
 
 	private LmdbStoreConfig createStoreConfig() {
 		LmdbStoreConfig config = ConfigUtil.createConfig();
-		boolean sketchProfile = sketchEstimatorEnabled || waitForSketchesEnabled();
-		config.setSketchEstimatorEnabled(sketchProfile);
+		config.setFrontierEstimatorMode(frontierEstimatorMode);
 		config.setValueOverlayEnabled(
 				Boolean.parseBoolean(System.getProperty(WAIT_FOR_VALUE_OVERLAY_PROPERTY, "false")));
 		// Only a run that captures plans keeps cached plans' optimizer diagnostics; timing runs use the store default.
@@ -791,7 +761,7 @@ public class ThemeQueryBenchmark {
 				.addReflectiveGetter("lmdbConfig.nativeEvaluationEnabled", storeConfig, "getNativeEvaluationEnabled")
 				.addReflectiveGetter("lmdbConfig.experimentalQueryOptimizations", storeConfig,
 						"isExperimentalQueryOptimizations")
-				.addReflectiveGetter("lmdbConfig.sketchEstimatorEnabled", storeConfig, "getSketchEstimatorEnabled")
+				.addValue("lmdbConfig.frontierEstimatorMode", storeConfig.getFrontierEstimatorMode().getConfigValue())
 				.addReflectiveGetter("lmdbConfig.directAdjacencyEnabled", storeConfig, "getDirectAdjacencyEnabled")
 				.addReflectiveGetter("lmdbStore.directAdjacencyReadiness", store,
 						"getDirectAdjacencyReadinessDescription")
@@ -993,7 +963,6 @@ public class ThemeQueryBenchmark {
 
 		static LmdbStoreConfig createConfig() {
 			LmdbStoreConfig config = new LmdbStoreConfig(DEFAULT_TRIPLE_INDEXES);
-			config.setSketchEstimatorEnabled(false);
 			config.setExperimentalQueryOptimizations(true);
 			config.setNativeEvaluationEnabled(true);
 			config.setDirectAdjacencyEnabled(true);
@@ -1004,10 +973,6 @@ public class ThemeQueryBenchmark {
 			return config;
 		}
 	}
-
-	private static final String JOIN_ESTIMATOR_METADATA_FILE = "join-estimator.rjes/metadata.bin";
-
-	private static final String JOIN_ESTIMATOR_SNAPSHOT_FILE = "join-estimator.rjes/synopsis-v8.bin";
 
 	private static final String STORE_METADATA_VERSION_PROPERTY = "store.metadata.version";
 
@@ -1171,10 +1136,6 @@ public class ThemeQueryBenchmark {
 		}
 	}
 
-	private boolean waitForSketchesEnabled() {
-		return Boolean.parseBoolean(System.getProperty(WAIT_FOR_SKETCHES_PROPERTY, "false"));
-	}
-
 	private void waitForDirectAdjacencyIfEnabled() throws IOException {
 		if (!Boolean.parseBoolean(System.getProperty(WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, "true"))) {
 			return;
@@ -1210,14 +1171,6 @@ public class ThemeQueryBenchmark {
 			throw new IOException("Interrupted while waiting for LMDB value overlay", e);
 		}
 		System.out.println("LMDB value overlay is ready for the benchmark trial.");
-	}
-
-	private void ensureSketchesAvailable(File storeDirectory) throws IOException {
-		if (waitForSketchesEnabled()
-				&& !new File(storeDirectory, JOIN_ESTIMATOR_SNAPSHOT_FILE).isFile()
-				&& !new File(storeDirectory, JOIN_ESTIMATOR_METADATA_FILE).isFile()) {
-			BenchmarkJoinEstimatorSupport.persistEstimatorAfterBulkLoad(repository, store);
-		}
 	}
 
 	static boolean hasCurrentDatasetRevision(Properties properties) {

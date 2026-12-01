@@ -541,7 +541,7 @@ class LmdbMappedOperatorLearningContextTest {
 	void legacyFilterCallbackCannotResurrectModernPopulationQualification(boolean qualified, boolean contractLost) {
 		Filter filter = populationFilter(qualified, contractLost);
 		RecordingFilterStatistics statistics = new RecordingFilterStatistics(temporary.resolve("filter-observer"));
-		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, null, () -> true);
+		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, () -> true);
 		services.recordFilterOutcome(filter, EvaluationStatistics.FilterOutcomeObservation.completed(3L, 2L));
 		assertEquals(qualified && !contractLost ? List.of(new RecordedFilterOutcome(filter, 3L, 2L)) : List.of(),
 				statistics.outcomes);
@@ -569,7 +569,7 @@ class LmdbMappedOperatorLearningContextTest {
 				.createLiteral(true)));
 		PlanningGraphDomains.capture(filter, PlanningGraphDomain.defaultGraph());
 		RecordingFilterStatistics statistics = new RecordingFilterStatistics(temporary.resolve("filter-observer"));
-		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, null, () -> true);
+		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, () -> true);
 		services.recordFilterOutcome(filter, EvaluationStatistics.FilterOutcomeObservation.completed(3L, 2L));
 		assertEquals(List.of(new RecordedFilterOutcome(filter, 3L, 2L)), statistics.outcomes);
 	}
@@ -617,7 +617,7 @@ class LmdbMappedOperatorLearningContextTest {
 		assertNotNull(restored.getStringMetricPlanned(LmdbRuntimeFeedbackDescriptor.SEMANTIC_POPULATION_STATUS));
 		PlanningGraphDomains.capture(restored, PlanningGraphDomain.defaultGraph());
 		RecordingFilterStatistics statistics = new RecordingFilterStatistics(temporary.resolve("filter-observer"));
-		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, null, () -> true);
+		var services = new LmdbEvaluationFilterServices(mock(LmdbEstimatorRuntime.class), statistics, () -> true);
 		services.recordFilterOutcome(restored, EvaluationStatistics.FilterOutcomeObservation.completed(3L, 2L));
 		assertEquals(List.of(), statistics.outcomes);
 	}
@@ -643,7 +643,7 @@ class LmdbMappedOperatorLearningContextTest {
 		private final List<RecordedFilterOutcome> outcomes = new ArrayList<>();
 
 		private RecordingFilterStatistics(Path path) {
-			super(path, mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> null, 0,
+			super(path, mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> null,
 					() -> false, () -> 0L);
 		}
 

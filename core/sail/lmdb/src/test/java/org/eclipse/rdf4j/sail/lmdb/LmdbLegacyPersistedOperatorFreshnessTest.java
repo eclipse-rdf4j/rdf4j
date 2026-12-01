@@ -31,7 +31,6 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.sail.base.FilterLearningFullReadView;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
@@ -67,7 +66,6 @@ class LmdbLegacyPersistedOperatorFreshnessTest {
 						CanonicalIriCompatibilityProcess.PREDICATE, CanonicalIriCompatibilityProcess.CURRENT_IRI);
 			}
 			LmdbStore store = (LmdbStore) first.getSail();
-			assertTrue(store.forceFlushSketchEstimator());
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 			try (Compiled compiled = compile(store)) {
@@ -83,7 +81,6 @@ class LmdbLegacyPersistedOperatorFreshnessTest {
 						0.0d, "a real selected/completed/qualified execution must create the test's persisted fact");
 				feedback.persistIfDirty();
 			}
-			store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
 			oldNativeTransaction = store.getBackingStore().getTripleStore().lastTransactionId();
 		} finally {
 			first.shutDown();
@@ -164,7 +161,6 @@ class LmdbLegacyPersistedOperatorFreshnessTest {
 			assertTrue(policy.load());
 			assertNotNull(policy.savedStoreId(),
 					"this freshly created modern store has its normal property UUID receipt");
-			assertTrue(store.forceFlushSketchEstimator());
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 			try (Compiled compiled = compile(store)) {
@@ -178,7 +174,6 @@ class LmdbLegacyPersistedOperatorFreshnessTest {
 						0.0d);
 				feedback.persistIfDirty();
 			}
-			store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
 		} finally {
 			first.shutDown();
 		}
@@ -260,7 +255,6 @@ class LmdbLegacyPersistedOperatorFreshnessTest {
 				.setValueDBSize(16L * 1024 * 1024)
 				.setTripleDBSize(16L * 1024 * 1024)
 				.setNativeEvaluationEnabled(false)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingEnabled(false)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)

@@ -100,7 +100,7 @@ class LmdbDetachedPlanRefreshAssumptionTest {
 		TripleStore tripleStore = mock(TripleStore.class);
 		when(tripleStore.getDataRevision()).thenReturn(dataRevision);
 		when(tripleStore.effectiveRdfTermDomainsVersion()).thenReturn("test-guarantee-schema");
-		return new LmdbEstimatorRuntime(null, tripleStore, null, null, null, null, null);
+		return new LmdbEstimatorRuntime(null, tripleStore, null, null, null, null);
 	}
 
 	private static LmdbDetachedPlanRefresh refresh(LmdbEstimatorRuntime runtime, AtomicInteger snapshotsOpened,

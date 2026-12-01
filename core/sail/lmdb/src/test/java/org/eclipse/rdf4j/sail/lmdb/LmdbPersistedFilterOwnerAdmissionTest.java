@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -65,7 +64,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 				descriptor = descriptor(recorded);
 				first.filters().persistIfDirty();
 			}
-			first.store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
+
 		}
 		Path file = directory.resolve("join-estimator.rjes.filters");
 		assertTrue(Files.isRegularFile(file));
@@ -144,7 +143,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 	}
 
 	@Test
-	void coldOnlyCompatibilityConstructorStillLoadsRealLearnedEvidence(@TempDir Path directory) throws Exception {
+	void authenticatedConstructorLoadsRealLearnedEvidence(@TempDir Path directory) throws Exception {
 		try (Fixture fixture = Fixture.modern(directory)) {
 			fixture.load();
 			Filter recorded;
@@ -154,17 +153,17 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 			}
 			var backing = fixture.store.getBackingStore();
 			var triples = backing.getTripleStore();
+			StoreProperties properties = new StoreProperties(directory.toFile());
+			assertTrue(properties.load());
+			var storeId = properties.savedStoreId();
+			assertNotNull(storeId);
+			long statementStamp = triples.latestFrontierMutationSequence();
 			var existingOverload = new LmdbFilterSelectivityStats(directory.resolve("join-estimator.rjes"),
 					triples, backing.valueStore(), false, 20L, 0, false,
-					backing.getSketchBasedJoinEstimator()::snapshotIdentity, 0, () -> true, () -> {
-						try {
-							return triples.latestFrontierMutationSequence();
-						} catch (java.io.IOException failure) {
-							throw new UncheckedIOException(failure);
-						}
-					}, null, false);
+					() -> new org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity(
+							storeId.getMostSignificantBits(), storeId.getLeastSignificantBits(), statementStamp),
+					() -> true, () -> statementStamp, null);
 			assertEstimate(existingOverload.estimateLearnedSurface(recorded), 8.0d / 11.0d, 11L, false);
-			assertTrue(existingOverload.coldSynopsisFootprint().isEmpty());
 			var diagnosticFactoryConstructor = new LmdbFilterSelectivityStats(directory.resolve("join-estimator.rjes"),
 					triples, backing.valueStore(), false, 20L, 0, false);
 			assertNull(diagnosticFactoryConstructor.estimateLearnedSurface(recorded),
@@ -184,7 +183,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 				recorded = first.teach(compiled, 11L, 8L);
 				first.filters().persistIfDirty();
 			}
-			first.store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
+
 		}
 		Path file = directory.resolve("join-estimator.rjes.filters");
 		byte[] bytes = Files.readAllBytes(file);
@@ -275,7 +274,6 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 					.setValueDBSize(16L * 1024 * 1024)
 					.setTripleDBSize(16L * 1024 * 1024)
 					.setNativeEvaluationEnabled(false)
-					.setSketchEstimatorEnabled(true)
 					.setOptimizerSamplingEnabled(false)
 					.setBackgroundRawSamplingEnabled(false)
 					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
@@ -321,7 +319,7 @@ class LmdbPersistedFilterOwnerAdmissionTest {
 		}
 
 		void ready() throws Exception {
-			assertTrue(store.forceFlushSketchEstimator());
+
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 		}

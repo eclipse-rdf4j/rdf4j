@@ -67,7 +67,7 @@ class LmdbAASPropertyProjectionPlanningTest {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				new AASGenerator().generateAndAdd(connection, 100, 100, 100);
 			}
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+			LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				Explanation explanation = connection.prepareTupleQuery(QUERY)

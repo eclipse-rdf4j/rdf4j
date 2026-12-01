@@ -15,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.benchmark.common.ThemeQueryCatalog;
 import org.eclipse.rdf4j.benchmark.rio.util.ThemeDataSetGenerator;
@@ -50,8 +49,7 @@ class LmdbPharmaQ2BoundJoinProductEstimateIT {
 			SailRepository repository = new SailRepository(store);
 			try {
 				repository.init();
-				BenchmarkJoinEstimatorSupport.awaitEstimatorReady(store, "pharma-q2 bound product", 60,
-						TimeUnit.SECONDS);
+				BenchmarkJoinEstimatorSupport.requireFrontierReady(store, "pharma-q2 bound product");
 				OptimizerSnapshot snapshot = explainOptimized(store, repository);
 
 				String diagnostics = "PHARMA q2 should cost the object-bound pharma:targets lookup below "
@@ -61,7 +59,7 @@ class LmdbPharmaQ2BoundJoinProductEstimateIT {
 				assertConnectedPlanDoesNotStartFromTargetsScan(snapshot.plan(), diagnostics);
 				assertExistsStartsFromBoundArmDrugLookup(snapshot.plan(), diagnostics);
 			} finally {
-				shutdownAndRelease(repository, store);
+				repository.shutDown();
 			}
 		} finally {
 			BenchmarkJoinEstimatorSupport.deleteStoreDirectory(themeDir);
@@ -160,14 +158,6 @@ class LmdbPharmaQ2BoundJoinProductEstimateIT {
 			System.clearProperty(name);
 		} else {
 			System.setProperty(name, value);
-		}
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
 		}
 	}
 

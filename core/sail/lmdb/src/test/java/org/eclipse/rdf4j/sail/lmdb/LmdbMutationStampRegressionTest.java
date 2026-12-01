@@ -84,7 +84,7 @@ class LmdbMutationStampRegressionTest {
 	void filterSelectivityStatsResetAndAdoptARegressedStamp(@TempDir Path tempDir) throws Exception {
 		Path estimatorPath = tempDir.resolve("join-estimator.rjes");
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class),
-				mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 0, () -> true, () -> 5L);
+				mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, () -> true, () -> 5L);
 		PatternKey key = new PatternKey(VF.createIRI("urn:test:stamp-regression:predicate"), 0);
 		stats.recordFilterOutcome(key, "BOUND(?value)", 1L, 1L);
 		assertTrue(stats.getFilterPassRatio(key, "BOUND(?value)") >= 0.0d,
@@ -104,7 +104,7 @@ class LmdbMutationStampRegressionTest {
 				"a negative stamp is still a programming error");
 		assertThrows(IllegalArgumentException.class,
 				() -> new LmdbFilterSelectivityStats(estimatorPath, mock(TripleStore.class), mock(ValueStore.class),
-						false, 0L, 0, false, () -> null, 0, () -> true, () -> -1L),
+						false, 0L, 0, false, () -> null, () -> true, () -> -1L),
 				"a negative live stamp at construction is still a programming error");
 	}
 

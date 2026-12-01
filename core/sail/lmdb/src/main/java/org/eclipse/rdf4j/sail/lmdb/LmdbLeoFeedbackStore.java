@@ -17,8 +17,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.util.UUID;
 
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorSidecar;
 
@@ -63,10 +64,10 @@ final class LmdbLeoFeedbackStore {
 				return readPayload(payload.input(), expectedRevision, expectedStatementMutationStamp, payload);
 			}
 		}
-		if (path == null || !Files.exists(path)) {
+		if (path == null || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
 			return new LmdbLeoSurfaceStats(config);
 		}
-		try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+		try (DataInputStream in = new DataInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))) {
 			return readPayload(in, expectedRevision, expectedStatementMutationStamp, null);
 		}
 	}
@@ -95,11 +96,43 @@ final class LmdbLeoFeedbackStore {
 		return persistedStatementMutationStamp == expectedStatementMutationStamp;
 	}
 
+	static boolean hasSidecarOwner(DataInputStream input, UUID owner) throws IOException {
+		if (!hasSidecarFormat(input)) {
+			return false;
+		}
+		String prefix = Long.toUnsignedString(owner.getMostSignificantBits(), 16) + ":"
+				+ Long.toUnsignedString(owner.getLeastSignificantBits(), 16) + ":";
+		int length = input.readInt();
+		if (length <= prefix.length() || length > prefix.length() + 19) {
+			return false;
+		}
+		String revision = new String(input.readNBytes(length), StandardCharsets.UTF_8);
+		if (!revision.startsWith(prefix)) {
+			return false;
+		}
+		try {
+			return Long.parseLong(revision.substring(prefix.length())) >= 0L && input.readLong() >= 0L;
+		} catch (NumberFormatException invalid) {
+			return false;
+		}
+	}
+
+	private static boolean hasSidecarFormat(DataInputStream input) throws IOException {
+		return input.readInt() == MAGIC.length()
+				&& MAGIC.equals(new String(input.readNBytes(MAGIC.length()), StandardCharsets.UTF_8))
+				&& input.readInt() == VERSION;
+	}
+
 	void persist(String revision, LmdbLeoSurfaceStats stats) throws IOException {
 		persist(revision, 0L, stats);
 	}
 
 	void persist(String revision, long statementMutationStamp, LmdbLeoSurfaceStats stats) throws IOException {
+		persist(revision, statementMutationStamp, stats, null);
+	}
+
+	void persist(String revision, long statementMutationStamp, LmdbLeoSurfaceStats stats, UUID owner)
+			throws IOException {
 		requireStatementMutationStamp(statementMutationStamp);
 		if (path == null || stats == null) {
 			return;
@@ -112,15 +145,9 @@ final class LmdbLeoFeedbackStore {
 		if (parent != null) {
 			Files.createDirectories(parent);
 		}
-		Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
-		try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(tmp))) {
-			writePayload(out, revision, statementMutationStamp, stats);
-		}
-		try {
-			Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-		} catch (IOException e) {
-			Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
-		}
+		EstimatorSidecar.writeDirect(path,
+				input -> owner == null ? hasSidecarFormat(input) : hasSidecarOwner(input, owner),
+				out -> writePayload(out, revision, statementMutationStamp, stats));
 	}
 
 	private static void writePayload(DataOutputStream out, String revision, long statementMutationStamp,

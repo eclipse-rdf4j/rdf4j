@@ -39,6 +39,25 @@ class LmdbPropertyPathEstimatorTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final QuadSnapshotIdentity IDENTITY = new QuadSnapshotIdentity(13L, 17L, 19L);
+	private static final LmdbPropertyPathEstimator.EndpointDomain UNKNOWN_DOMAIN = new LmdbPropertyPathEstimator.EndpointDomain(
+			Double.NaN, Double.NaN, 1.0d, Double.MAX_VALUE);
+
+	@Test
+	void zeroLengthDomainUsesFrontierPointAndRetainsPhysicalUpperBound() {
+		ZeroLengthPath path = new ZeroLengthPath(Var.of("s"), Var.of("o"));
+		EstimateContext context = EstimateContext.root(path, IDENTITY, 7L).withInvocationCount(2.0d);
+		LmdbPropertyPathEstimator estimator = new LmdbPropertyPathEstimator();
+		var mapped = estimator.candidates(path, context,
+				() -> new LmdbPropertyPathEstimator.EndpointDomain(3.0d, 5.0d, 35.0d, 50.0d)).getFirst();
+		var physical = estimator.candidates(path, context,
+				() -> new LmdbPropertyPathEstimator.EndpointDomain(Double.NaN, Double.NaN, 35.0d, 50.0d)).getFirst();
+		assertEquals(10.0d, mapped.estimate().rows());
+		assertEquals(70.0d, physical.estimate().rows());
+		assertEquals(200.0d, mapped.evidence().upperBound());
+		assertEquals(mapped.evidence().upperBound(), physical.evidence().upperBound());
+		assertFalse(mapped.evidence().complete());
+		assertFalse(physical.evidence().complete());
+	}
 
 	@Test
 	void oneBoundZeroLengthEndpointProducesOneRowPerInvocation() {
@@ -47,7 +66,8 @@ class LmdbPropertyPathEstimatorTest {
 				.withBoundNames(Set.of("s"))
 				.withInvocationCount(5.0d);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null).candidates(path, context).getFirst();
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator().candidates(path, context, () -> UNKNOWN_DOMAIN)
+				.getFirst();
 
 		assertEquals(5.0d, candidate.estimate().rows());
 		assertTrue(candidate.evidence().complete());
@@ -60,7 +80,8 @@ class LmdbPropertyPathEstimatorTest {
 				.withBoundNames(Set.of("s", "o"))
 				.withInvocationCount(5.0d);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null).candidates(path, context).getFirst();
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator().candidates(path, context, () -> UNKNOWN_DOMAIN)
+				.getFirst();
 
 		assertFalse(candidate.evidence().complete());
 		assertTrue(candidate.estimate().rows() > 0.0d);
@@ -80,7 +101,8 @@ class LmdbPropertyPathEstimatorTest {
 				.withFiniteBindings(bindings)
 				.withInvocationCount(3.0d);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null).candidates(path, context).getFirst();
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator().candidates(path, context, () -> UNKNOWN_DOMAIN)
+				.getFirst();
 
 		assertEquals(2.0d, candidate.estimate().rows());
 		assertTrue(candidate.evidence().complete());
@@ -99,8 +121,8 @@ class LmdbPropertyPathEstimatorTest {
 		EstimateCandidate direct = new EstimateCandidate(BagEstimate.heuristic(100.0d, "complete-rows"), rows,
 				EstimateCandidate.Kind.SYNOPSIS, 7L);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null)
-				.candidates(path, step, List.of(direct), context)
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator()
+				.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
 				.getFirst();
 
 		assertEquals(40.0d, candidate.estimate().rows());
@@ -122,8 +144,8 @@ class LmdbPropertyPathEstimatorTest {
 		EstimateCandidate direct = new EstimateCandidate(BagEstimate.heuristic(100.0d, "complete-rows"), rows,
 				EstimateCandidate.Kind.SYNOPSIS, 7L);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null)
-				.candidates(path, step, List.of(direct), context)
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator()
+				.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
 				.getFirst();
 
 		assertEquals(10.0d, candidate.estimate().variable("s").distinctRows(),
@@ -147,8 +169,8 @@ class LmdbPropertyPathEstimatorTest {
 				.withSketchRelation(Set.of("o"), new TokenSketch("edge-only", 100.0d));
 		EstimateCandidate direct = new EstimateCandidate(stepEstimate, rows, EstimateCandidate.Kind.SYNOPSIS, 7L);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null)
-				.candidates(path, step, List.of(direct), context)
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator()
+				.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
 				.getFirst();
 
 		assertEquals(10.0d, candidate.estimate().rows(),
@@ -169,8 +191,8 @@ class LmdbPropertyPathEstimatorTest {
 		EstimateCandidate direct = new EstimateCandidate(BagEstimate.exact(0.0d, "exact-empty"), noEdges,
 				EstimateCandidate.Kind.FINITE_RELATION, 7L);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null)
-				.candidates(path, step, List.of(direct), context)
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator()
+				.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
 				.getFirst();
 
 		assertEquals(10.0d, candidate.estimate().rows(),
@@ -195,8 +217,8 @@ class LmdbPropertyPathEstimatorTest {
 		EstimateCandidate direct = new EstimateCandidate(BagEstimate.heuristic(100.0d, "complete-rows"), rows,
 				EstimateCandidate.Kind.SYNOPSIS, 7L);
 
-		EstimateCandidate candidate = new LmdbPropertyPathEstimator(null)
-				.candidates(path, step, List.of(direct), context)
+		EstimateCandidate candidate = new LmdbPropertyPathEstimator()
+				.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
 				.getFirst();
 
 		assertEquals(0.4d, candidate.estimate().rows(), 1.0e-12,
@@ -242,7 +264,7 @@ class LmdbPropertyPathEstimatorTest {
 		EstimateCandidate direct = new EstimateCandidate(BagEstimate.heuristic(20.0d, "direct"),
 				new RowEvidence(20.0d, 10.0d, 30.0d, 0.5d, false, IDENTITY, 7L, "direct"),
 				EstimateCandidate.Kind.SYNOPSIS, 7L);
-		LmdbPropertyPathEstimator estimator = new LmdbPropertyPathEstimator(null);
+		LmdbPropertyPathEstimator estimator = new LmdbPropertyPathEstimator();
 		for (Set<String> names : List.of(Set.<String>of(), Set.of("s"), Set.of("o"), Set.of("s", "o"))) {
 			for (double invocations : new double[] { 0.0d, 0.5d, 1.0d, 6.0d }) {
 				for (long minimum : new long[] { 0L, 1L, 3L }) {
@@ -251,15 +273,21 @@ class LmdbPropertyPathEstimatorTest {
 							.withBoundNames(names)
 							.withInvocationCount(invocations);
 					assertEquals(names.isEmpty() ? RowScope.PER_INVOCATION : RowScope.FOR_CONTEXT,
-							estimator.candidates(path, step, List.of(direct), context).getFirst().rowScope());
+							estimator.candidates(path, step, List.of(direct), context, Double.NaN, Double.NaN)
+									.getFirst()
+									.rowScope());
 					assertEquals(RowScope.PER_INVOCATION,
-							estimator.candidates(path, null, List.of(), context).getFirst().rowScope());
+							estimator.candidates(path, null, List.of(), context, Double.NaN, Double.NaN)
+									.getFirst()
+									.rowScope());
 				}
 				ZeroLengthPath zero = new ZeroLengthPath(Var.of("s"), Var.of("o"));
 				assertEquals(RowScope.FOR_CONTEXT, estimator.candidates(zero,
 						EstimateContext.root(zero, IDENTITY, 7L)
 								.withBoundNames(names)
-								.withInvocationCount(invocations))
+								.withInvocationCount(invocations),
+						() -> new LmdbPropertyPathEstimator.EndpointDomain(Double.NaN, Double.NaN, 1.0d,
+								Double.MAX_VALUE))
 						.getFirst()
 						.rowScope());
 			}
@@ -270,7 +298,10 @@ class LmdbPropertyPathEstimatorTest {
 				Var.of("o", VF.createIRI("urn:b")));
 		for (ZeroLengthPath zero : List.of(equal, unequal)) {
 			assertEquals(RowScope.FOR_CONTEXT, estimator.candidates(zero,
-					EstimateContext.root(zero, IDENTITY, 7L).withInvocationCount(6.0d)).getFirst().rowScope());
+					EstimateContext.root(zero, IDENTITY, 7L).withInvocationCount(6.0d),
+					() -> new LmdbPropertyPathEstimator.EndpointDomain(Double.NaN, Double.NaN, 1.0d, Double.MAX_VALUE))
+					.getFirst()
+					.rowScope());
 		}
 	}
 }

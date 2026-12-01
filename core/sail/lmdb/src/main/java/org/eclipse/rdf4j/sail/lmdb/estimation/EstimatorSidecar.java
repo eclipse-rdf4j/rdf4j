@@ -32,6 +32,7 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
+import java.util.UUID;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
@@ -46,10 +47,8 @@ public final class EstimatorSidecar {
 
 	public enum Channel {
 		FILTER(1, ".filters"),
-		COLD(2, ".cold"),
 		OPERATOR(3, ".operators"),
-		LEO(4, ".leo"),
-		SYNOPSIS(5, null);
+		LEO(4, ".leo");
 
 		final int id;
 		final String suffix;
@@ -57,6 +56,10 @@ public final class EstimatorSidecar {
 		Channel(int id, String suffix) {
 			this.id = id;
 			this.suffix = suffix;
+		}
+
+		Path pathAt(Path anchor) {
+			return anchor.resolveSibling(anchor.getFileName() + suffix);
 		}
 	}
 
@@ -68,6 +71,11 @@ public final class EstimatorSidecar {
 	@FunctionalInterface
 	interface LinkInstaller {
 		void install(Path destination, Path temporary) throws IOException;
+	}
+
+	@FunctionalInterface
+	private interface TemporaryWrite {
+		void write(Path temporary) throws IOException;
 	}
 
 	private final EstimatorPersistenceLocation location;
@@ -84,8 +92,7 @@ public final class EstimatorSidecar {
 		this.location = Objects.requireNonNull(location, "location");
 		this.directory = Objects.requireNonNull(directory, "directory").toAbsolutePath().normalize();
 		this.channel = Objects.requireNonNull(channel, "channel");
-		this.target = channel == Channel.SYNOPSIS ? this.directory.resolve(LmdbQuadSynopsisService.SNAPSHOT_FILE)
-				: this.directory.resolveSibling(this.directory.getFileName() + channel.suffix);
+		this.target = channel.pathAt(this.directory);
 		this.installer = Objects.requireNonNull(installer, "installer");
 	}
 
@@ -106,8 +113,9 @@ public final class EstimatorSidecar {
 			if (header.readLong() != MAGIC || header.readInt() != VERSION) {
 				throw unavailable("Unrecognized sidecar envelope");
 			}
-			QuadSnapshotIdentity identity = location.alternateSynopsisIdentity(0L);
-			if (header.readLong() != identity.storeIdHigh() || header.readLong() != identity.storeIdLow()
+			UUID identity = location.alternateSidecarIdentity();
+			if (header.readLong() != identity.getMostSignificantBits()
+					|| header.readLong() != identity.getLeastSignificantBits()
 					|| header.readInt() != channel.id) {
 				throw unavailable("Sidecar envelope belongs to a different authority or channel");
 			}
@@ -130,26 +138,50 @@ public final class EstimatorSidecar {
 	/** Writes through an exclusive temporary and publishes only over an absent or fully recognized slot. */
 	public void write(PayloadWriter writer) throws IOException {
 		Claim claim = inspect();
-		Path temporary = null;
+		requireLocation();
+		withTemporary(target, temporary -> {
+			writeTemporary(temporary, writer);
+			synchronized (location) {
+				requireLocation();
+				publish(target, temporary, claim, installer);
+				EstimatorPersistenceLocation.forceDirectory(target.getParent());
+			}
+		});
+	}
+
+	/** Writes the existing direct codec without replacing a foreign occupant or opening a shared temporary name. */
+	public static void writeDirect(Path slot, EstimatorPersistenceLocation.DirectSidecarOwnership ownership,
+			PayloadWriter writer) throws IOException {
+		Path target = slot.toAbsolutePath().normalize();
+		BasicFileAttributes original = ownedDirectEntry(target, ownership);
+		withTemporary(target, temporary -> {
+			try (DataOutputStream output = new DataOutputStream(
+					Files.newOutputStream(temporary, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS))) {
+				writer.write(output);
+			}
+			if (original != null && !sameDirectEntry(original, ownedDirectEntry(target, ownership))) {
+				throw unavailable(target, "Sidecar changed before publication");
+			}
+			install(target, temporary, original == null, Files::createLink);
+		});
+	}
+
+	private static void withTemporary(Path target, TemporaryWrite action) throws IOException {
+		Path temporary = Files.createTempFile(target.getParent(), "." + target.getFileName() + "-", ".tmp");
 		Throwable failure = null;
 		try {
-			requireLocation();
-			temporary = Files.createTempFile(target.getParent(), "." + target.getFileName() + "-", ".tmp");
-			writeTemporary(temporary, writer);
-			publish(temporary, claim);
+			action.write(temporary);
 		} catch (IOException | RuntimeException | Error exception) {
 			failure = exception;
 			throw exception;
 		} finally {
-			if (temporary != null) {
-				try {
-					Files.deleteIfExists(temporary);
-				} catch (IOException cleanupFailure) {
-					if (failure != null) {
-						failure.addSuppressed(cleanupFailure);
-					} else {
-						throw cleanupFailure;
-					}
+			try {
+				Files.deleteIfExists(temporary);
+			} catch (IOException cleanupFailure) {
+				if (failure != null) {
+					failure.addSuppressed(cleanupFailure);
+				} else {
+					throw cleanupFailure;
 				}
 			}
 		}
@@ -163,7 +195,7 @@ public final class EstimatorSidecar {
 		}
 		synchronized (location) {
 			requireLocation();
-			requireUnchanged(claim);
+			requireUnchanged(target, claim);
 			Files.delete(target);
 			EstimatorPersistenceLocation.forceDirectory(target.getParent());
 		}
@@ -183,15 +215,38 @@ public final class EstimatorSidecar {
 		}
 	}
 
+	private static BasicFileAttributes ownedDirectEntry(Path target,
+			EstimatorPersistenceLocation.DirectSidecarOwnership ownership) throws IOException {
+		BasicFileAttributes entry = attributes(target);
+		if (entry == null) {
+			return null;
+		}
+		if (!entry.isRegularFile()) {
+			throw unavailable(target, "Sidecar is not a regular owned file");
+		}
+		try (var input = new DataInputStream(Files.newInputStream(target, LinkOption.NOFOLLOW_LINKS))) {
+			if (!ownership.owns(input)) {
+				throw unavailable(target, "Sidecar belongs to a different authority or format");
+			}
+		}
+		return entry;
+	}
+
+	private static boolean sameDirectEntry(BasicFileAttributes original, BasicFileAttributes current) {
+		return current != null && Objects.equals(original.fileKey(), current.fileKey())
+				&& original.size() == current.size() && original.creationTime().equals(current.creationTime())
+				&& original.lastModifiedTime().equals(current.lastModifiedTime());
+	}
+
 	private void writeTemporary(Path temporary, PayloadWriter writer) throws IOException {
 		Objects.requireNonNull(writer, "writer");
 		try (FileChannel file = FileChannel.open(temporary, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
 			DataOutputStream header = new DataOutputStream(Channels.newOutputStream(file));
-			QuadSnapshotIdentity identity = location.alternateSynopsisIdentity(0L);
+			UUID identity = location.alternateSidecarIdentity();
 			header.writeLong(MAGIC);
 			header.writeInt(VERSION);
-			header.writeLong(identity.storeIdHigh());
-			header.writeLong(identity.storeIdLow());
+			header.writeLong(identity.getMostSignificantBits());
+			header.writeLong(identity.getLeastSignificantBits());
 			header.writeInt(channel.id);
 			header.writeLong(0L);
 			MessageDigest payloadDigest = digest();
@@ -218,32 +273,35 @@ public final class EstimatorSidecar {
 		}
 	}
 
-	private void publish(Path temporary, Claim claim) throws IOException {
-		synchronized (location) {
-			requireLocation();
-			if (claim.absent) {
-				try {
-					installer.install(target, temporary);
-				} catch (UnsupportedOperationException unsupported) {
-					throw new IOException("Filesystem cannot install a sidecar without replacing an existing file",
-							unsupported);
-				}
-			} else {
-				requireUnchanged(claim);
-				try {
-					Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-				} catch (AtomicMoveNotSupportedException unsupported) {
-					Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-				}
+	private static void publish(Path target, Path temporary, Claim claim, LinkInstaller installer) throws IOException {
+		if (!claim.absent) {
+			requireUnchanged(target, claim);
+		}
+		install(target, temporary, claim.absent, installer);
+	}
+
+	private static void install(Path target, Path temporary, boolean absent, LinkInstaller installer)
+			throws IOException {
+		if (absent) {
+			try {
+				installer.install(target, temporary);
+			} catch (UnsupportedOperationException unsupported) {
+				throw new IOException("Filesystem cannot install a sidecar without replacing an existing file",
+						unsupported);
 			}
-			EstimatorPersistenceLocation.forceDirectory(target.getParent());
+		} else {
+			try {
+				Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+			} catch (AtomicMoveNotSupportedException unsupported) {
+				Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+			}
 		}
 	}
 
-	private void requireUnchanged(Claim claim) throws IOException {
+	private static void requireUnchanged(Path target, Claim claim) throws IOException {
 		BasicFileAttributes current = attributes(target);
 		if (current == null || !current.isRegularFile() || current.isSymbolicLink() || current.size() != claim.size) {
-			throw unavailable("Sidecar changed before publication");
+			throw unavailable(target, "Sidecar changed before publication");
 		}
 		MessageDigest digest = digest();
 		try (InputStream input = new DigestInputStream(Files.newInputStream(target, LinkOption.NOFOLLOW_LINKS),
@@ -253,31 +311,28 @@ public final class EstimatorSidecar {
 			while (remaining > 0L) {
 				int read = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
 				if (read < 0)
-					throw unavailable("Sidecar changed before publication");
+					throw unavailable(target, "Sidecar changed before publication");
 				remaining -= read;
 			}
 			if (input.read() != -1)
-				throw unavailable("Sidecar changed before publication");
+				throw unavailable(target, "Sidecar changed before publication");
 		}
 		if (!MessageDigest.isEqual(claim.fingerprint, digest.digest())) {
-			throw unavailable("Sidecar changed before publication");
+			throw unavailable(target, "Sidecar changed before publication");
 		}
 	}
 
 	private void requireLocation() throws IOException {
-		EstimatorPersistenceLocation.Resolved resolved = location.resolve(false);
-		if (!resolved.alternate() || resolved.directory() == null || !directory.equals(resolved.directory())) {
+		if (!location.ownsAlternateAnchor(directory)) {
 			throw unavailable("Alternate sidecar location changed");
-		}
-		if (channel == Channel.SYNOPSIS) {
-			BasicFileAttributes parent = attributes(directory);
-			if (parent == null || !parent.isDirectory() || parent.isSymbolicLink()) {
-				throw unavailable("Alternate synopsis directory changed");
-			}
 		}
 	}
 
 	private IOException unavailable(String message) {
+		return unavailable(target, message);
+	}
+
+	private static IOException unavailable(Path target, String message) {
 		return new IOException(message + ": " + target);
 	}
 

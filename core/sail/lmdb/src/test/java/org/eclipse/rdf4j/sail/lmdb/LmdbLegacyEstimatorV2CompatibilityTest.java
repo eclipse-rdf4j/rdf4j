@@ -22,24 +22,22 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
@@ -54,10 +52,13 @@ class LmdbLegacyEstimatorV2CompatibilityTest {
 	private static final IRI PREDICATE = VF.createIRI("urn:p");
 	private static final IRI OBJECT = VF.createIRI("urn:o");
 	private static final IRI CONTEXT = VF.createIRI("urn:legacy:context");
+	private static final IRI SECOND_SUBJECT = VF.createIRI("urn:legacy:second-subject");
 	private static final IRI SECOND_PREDICATE = VF.createIRI("urn:legacy:second-predicate");
+	private static final IRI SECOND_OBJECT = VF.createIRI("urn:legacy:second-object");
+	private static final IRI REPLACEMENT_OBJECT = VF.createIRI("urn:legacy:replacement-object");
 
 	@Test
-	void genuineV2CacheIsUnavailableUntilRebuiltFromItsOwnUpdatedStore(
+	void genuineV2CacheCannotOverrideCommittedRowsAfterReopening(
 			@TempDir(cleanup = CleanupMode.NEVER) Path evidence) throws Exception {
 		byte[] archive;
 		try (InputStream input = getClass().getResourceAsStream(FIXTURE)) {
@@ -69,76 +70,62 @@ class LmdbLegacyEstimatorV2CompatibilityTest {
 		// The captured native store is unreleased format 6. Generate the same base row through the supported format-7
 		// path, then graft the authentic v2 estimator files that no released writer could have paired with it.
 		generateStore(original);
-		assertFalse(Files.exists(original.resolve(LEGACY_DIRECTORY)),
+		Path legacy = original.resolve(LEGACY_DIRECTORY);
+		assertFalse(Files.exists(legacy),
 				"the generated store must not own estimator files before the v2 graft");
-		extract(archive, original, true);
-		byte[] metadata = Files.readAllBytes(original.resolve(LEGACY_DIRECTORY).resolve("metadata.bin"));
+		extractLegacyFiles(archive, original);
+		byte[] metadata = Files.readAllBytes(legacy.resolve("metadata.bin"));
 		assertEquals("RJED", new String(metadata, 0, 4, StandardCharsets.US_ASCII));
 		assertEquals(2, ByteBuffer.wrap(metadata, 4, Integer.BYTES).getInt());
-		Map<Path, String> originalLegacyFiles = legacyFileHashes(original.resolve(LEGACY_DIRECTORY));
+		Map<Path, LegacyFile> originalLegacyFiles = legacyFiles(legacy);
 		assertTrue(originalLegacyFiles.size() > 1, "the fixture must contain the actual upstream sketch parts");
 
-		// Add rows to the store that carries the v2 cache; that cache can no longer be current.
 		LmdbStore writer = new LmdbStore(original.toFile(), config(false));
 		writer.init();
 		try (NotifyingSailConnection connection = writer.getConnection()) {
+			assertEquals(1L, connection.size());
 			assertTrue(connection.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
 			connection.begin(IsolationLevels.READ_COMMITTED);
-			connection.addStatement(VF.createIRI("urn:legacy:second-subject"), PREDICATE, OBJECT, CONTEXT);
-			connection.addStatement(SUBJECT, SECOND_PREDICATE, VF.createIRI("urn:legacy:second-object"), CONTEXT);
+			connection.addStatement(SECOND_SUBJECT, PREDICATE, OBJECT, CONTEXT);
+			connection.addStatement(SUBJECT, SECOND_PREDICATE, SECOND_OBJECT, CONTEXT);
 			connection.commit();
+			assertRows(connection, SECOND_OBJECT);
 		} finally {
 			writer.shutDown();
 		}
-		assertLegacyFilesUnchanged(original.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
+		assertEquals(originalLegacyFiles, legacyFiles(legacy), "the first commit leaves the legacy files in place");
 
-		// Copy native data and properties after the commit, then restore the unchanged cache in a fresh directory.
-		// This excludes the rebuild marker created by the new commit without deleting any fixture file.
-		Path updated = evidence.resolve("updated-store");
-		copyNativeStore(original, updated);
-		extract(archive, updated, true);
-		assertLegacyFilesUnchanged(updated.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
-		Path verifier = evidence.resolve("verifier");
-		extract(archive, verifier, true);
-
-		LmdbStore backing = new LmdbStore(updated.toFile(), config(false));
-		backing.init();
-		try (SketchBasedJoinEstimator estimator = new SketchBasedJoinEstimator(
-				new LmdbSketchStatementSource(backing.getBackingStore()),
-				SketchBasedJoinEstimator.Config.defaults()
-						.withMemoryBudgetBytes(4L * 1024L * 1024L)
-						.withColdSynopsisCapacity(64))) {
-			estimator.setRebuildAllowedSupplier(() -> false);
-			estimator.configurePersistence(verifier.resolve(LEGACY_DIRECTORY), true);
-			assertLegacyFilesUnchanged(verifier.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
-			assertFalse(estimator.isReadyNonBlocking(), "v2 has no durable identity and must not be authorized");
-			assertFalse(evidence(estimator, PREDICATE, null, null).usable(),
-					"the stale v2 estimate must not be visible while rebuild is held");
-			estimator.setRebuildAllowedSupplier(() -> true);
-			assertTrue(estimator.forceFlush());
-			assertRebuiltRows(estimator);
-			estimator.persistIfDirty();
-		} finally {
-			backing.shutDown();
-		}
-		assertLegacyFilesUnchanged(verifier.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
-		assertLegacyFilesUnchanged(updated.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
-
-		// Exercise the actual store-open path separately, still with the untouched v2 cache.
-		LmdbStore reopened = new LmdbStore(updated.toFile(), config(true));
+		LmdbStore reopened = new LmdbStore(original.toFile(), config(true));
 		reopened.init();
-		try {
-			assertTrue(reopened.awaitSketchesReady(30, TimeUnit.SECONDS));
-			assertTrue(reopened.forceFlushSketchEstimator());
-			assertRebuiltRows(reopened.getBackingStore().getSketchBasedJoinEstimator());
-			try (NotifyingSailConnection reader = reopened.getConnection()) {
-				assertTrue(reader.hasStatement(SUBJECT, PREDICATE, OBJECT, false));
-				assertTrue(reader.hasStatement(SUBJECT, SECOND_PREDICATE, null, false, CONTEXT));
-			}
+		try (NotifyingSailConnection connection = reopened.getConnection()) {
+			assertRows(connection, SECOND_OBJECT);
+			connection.begin(IsolationLevels.READ_COMMITTED);
+			connection.removeStatements(SUBJECT, SECOND_PREDICATE, SECOND_OBJECT, CONTEXT);
+			connection.addStatement(SUBJECT, SECOND_PREDICATE, REPLACEMENT_OBJECT, CONTEXT);
+			connection.commit();
+			assertRows(connection, REPLACEMENT_OBJECT);
 		} finally {
 			reopened.shutDown();
 		}
-		assertLegacyFilesUnchanged(updated.resolve(LEGACY_DIRECTORY), originalLegacyFiles);
+		assertEquals(originalLegacyFiles, legacyFiles(legacy), "mixed RDF changes leave the legacy files in place");
+
+		LmdbStore verified = new LmdbStore(original.toFile(), config(false));
+		verified.init();
+		try (NotifyingSailConnection reader = verified.getConnection()) {
+			assertRows(reader, REPLACEMENT_OBJECT);
+			assertFalse(reader.hasStatement(SUBJECT, SECOND_PREDICATE, SECOND_OBJECT, false, CONTEXT));
+		} finally {
+			verified.shutDown();
+		}
+		assertEquals(originalLegacyFiles, legacyFiles(legacy), "reopening leaves the legacy files in place");
+	}
+
+	private static void assertRows(NotifyingSailConnection connection, IRI secondObject) {
+		assertEquals(3L, connection.size());
+		assertEquals(2L, connection.size(CONTEXT));
+		assertTrue(connection.hasStatement(SUBJECT, PREDICATE, OBJECT, false, (Resource) null));
+		assertTrue(connection.hasStatement(SECOND_SUBJECT, PREDICATE, OBJECT, false, CONTEXT));
+		assertTrue(connection.hasStatement(SUBJECT, SECOND_PREDICATE, secondObject, false, CONTEXT));
 	}
 
 	private static void generateStore(Path directory) throws Exception {
@@ -158,45 +145,16 @@ class LmdbLegacyEstimatorV2CompatibilityTest {
 
 	private static LmdbStoreConfig config(boolean enabled) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(enabled)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L)
-				.setSketchEstimatorColdSynopsisCapacity(64);
+				.setSketchEstimatorEnabled(enabled);
 		config.setExperimentalQueryOptimizations(true);
 		return config;
 	}
 
-	private static QuadEvidence evidence(SketchBasedJoinEstimator estimator, IRI predicate, IRI object, IRI context) {
-		int mask = QuadProbe.PREDICATE | (object == null ? 0 : QuadProbe.OBJECT)
-				| (context == null ? 0 : QuadProbe.CONTEXT);
-		return estimator.synopsisService()
-				.probe(new QuadProbe(mask, QuadProbe.SUBJECT, 0L,
-						QuadValueHash.hash(predicate), object == null ? 0L : QuadValueHash.hash(object),
-						context == null ? 0L : QuadValueHash.hash(context), estimator.quadSnapshotIdentity()));
-	}
-
-	private static void assertRebuiltRows(SketchBasedJoinEstimator estimator) {
-		QuadEvidence predicate = evidence(estimator, PREDICATE, null, null);
-		QuadEvidence pair = evidence(estimator, PREDICATE, OBJECT, null);
-		QuadEvidence context = evidence(estimator, PREDICATE, OBJECT, CONTEXT);
-		QuadEvidence second = evidence(estimator, SECOND_PREDICATE, null, null);
-		assertTrue(predicate.usable());
-		assertTrue(pair.usable());
-		assertTrue(context.usable());
-		assertTrue(second.usable());
-		assertEquals(2.0d, predicate.rows().estimate(), 0.0d);
-		assertEquals(2.0d, pair.rows().estimate(), 0.0d);
-		assertEquals(1.0d, context.rows().estimate(), 0.0d);
-		assertEquals(1.0d, predicate.distribution()
-				.orElseThrow()
-				.highQualityInnerProduct(second.distribution().orElseThrow())
-				.orElseThrow(), 0.0d);
-	}
-
-	private static void extract(byte[] archive, Path destination, boolean legacyOnly) throws Exception {
+	private static void extractLegacyFiles(byte[] archive, Path destination) throws Exception {
 		Files.createDirectories(destination);
 		try (ZipInputStream input = new ZipInputStream(new ByteArrayInputStream(archive))) {
 			for (ZipEntry entry; (entry = input.getNextEntry()) != null;) {
-				if (legacyOnly && !entry.getName().startsWith(LEGACY_DIRECTORY + "/")) {
+				if (!entry.getName().startsWith(LEGACY_DIRECTORY + "/")) {
 					continue;
 				}
 				Path target = destination.resolve(entry.getName()).normalize();
@@ -207,35 +165,20 @@ class LmdbLegacyEstimatorV2CompatibilityTest {
 		}
 	}
 
-	private static void copyNativeStore(Path source, Path destination) throws Exception {
-		try (var paths = Files.walk(source)) {
-			for (Path path : paths.filter(Files::isRegularFile).toList()) {
-				Path relative = source.relativize(path);
-				if (relative.startsWith(LEGACY_DIRECTORY) || path.getFileName().toString().equals("lock.mdb")) {
-					continue;
-				}
-				Path target = destination.resolve(relative);
-				Files.createDirectories(target.getParent());
-				Files.copy(path, target);
-			}
-		}
-	}
-
-	private static Map<Path, String> legacyFileHashes(Path directory) throws Exception {
-		Map<Path, String> hashes = new LinkedHashMap<>();
+	private static Map<Path, LegacyFile> legacyFiles(Path directory) throws Exception {
+		Map<Path, LegacyFile> files = new LinkedHashMap<>();
 		try (var paths = Files.walk(directory)) {
-			for (Path path : paths.filter(Files::isRegularFile).sorted().toList()) {
-				hashes.put(directory.relativize(path), sha256(Files.readAllBytes(path)));
+			for (Path path : paths.filter(file -> Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+					.sorted()
+					.toList()) {
+				files.put(directory.relativize(path), new LegacyFile(sha256(Files.readAllBytes(path)),
+						Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS)));
 			}
 		}
-		return hashes;
+		return files;
 	}
 
-	private static void assertLegacyFilesUnchanged(Path directory, Map<Path, String> expected) throws Exception {
-		for (Map.Entry<Path, String> entry : expected.entrySet()) {
-			assertEquals(entry.getValue(), sha256(Files.readAllBytes(directory.resolve(entry.getKey()))),
-					"the legacy fixture file must remain unchanged: " + entry.getKey());
-		}
+	private record LegacyFile(String sha256, FileTime modificationTime) {
 	}
 
 	private static String sha256(byte[] bytes) throws Exception {

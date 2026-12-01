@@ -1,6 +1,11 @@
 # LMDB query optimization and statistics
 
-LMDB planning combines a source-cardinality estimate, an optional sketch-based join-order planner, filter-pass estimates, and physical index-access costs. These are advisory planning inputs: missing, unready, or stale data reduces the planner's confidence and leads to conservative fallback; it does not make query evaluation depend on a statistics answer. The branch delta catalogued as Q8–Q9 covers LMDB planning rewrites and estimate consumers; the underlying statement/value statistics and generic optimizer contracts are included as dependencies, not attributed wholesale to this branch.
+LMDB planning combines a source-cardinality estimate, the packed Frontier planner, filter-pass estimates, and physical index-access costs. These are advisory planning inputs: missing, unready, or stale data reduces the planner's confidence and leads to conservative fallback; it does not make query evaluation depend on a statistics answer. The branch delta catalogued as Q8–Q9 covers LMDB planning rewrites and estimate consumers; the underlying statement/value statistics and generic optimizer contracts are included as dependencies, not attributed wholesale to this branch.
+
+The optional V8 quad synopsis has been retired. LMDB accepts older repository
+configurations that mention it and uses Frontier and the storage evidence available on
+the query's reader. Runtime-observed filters and bounded store sampling still supply
+independent estimates.
 
 ## Which optimizer pipeline is active
 
@@ -16,10 +21,10 @@ Pipeline selection occurs when the evaluation strategy is created. The estimatio
 
 | Input | What it estimates | Availability and consumer |
 |---|---|---|
-| Statement-pattern cardinality source | Candidate rows for a specific subject/predicate/object/context pattern, from LMDB page/index statistics where possible. | Used by `LmdbEvaluationStatistics` for statement patterns even when robust sketch join estimation is unavailable; generic RDF4J cardinality is the fallback when this source cannot answer. The on-disk page-estimate lifecycle is covered by storage guides. |
+| Statement-pattern cardinality source | Candidate rows for a specific subject/predicate/object/context pattern, from LMDB page/index statistics where possible. | `LmdbEvaluationStatistics` uses storage cardinality when the reader has no qualifying Frontier evidence. The on-disk page-estimate lifecycle is covered by the storage guides. |
 | Sketch join estimator | Join and filter cardinality, pattern relationships, and access-path shapes used by join enumeration and factor costs. | Store-owned, built/refreshed asynchronously. `supportsJoinEstimation` is true only when it exists and `isReadyNonBlocking()` is true. Its persisted snapshots, staleness and rebuild control belong to storage; see [storage overview](storage-overview.md). |
 | Predicate fan-out stats | Per-predicate statement count, estimated distinct subjects/objects, conditional mean fan-out, and estimated distinct probe keys. | A bounded store-lifetime advisory summary. Each tracked predicate uses two 64-register HLL sketches; admission uses a four-row, width-8,192 frequency sketch and a tracked-predicate cap of 4,096. Add/remove mutations update it; an aborted write clears advisory state. |
-| Filter selectivity sidecar | Persisted observations and bounded samples for filter-on-pattern and filter-template pass ratios. | `LmdbFilterSelectivityStats` is connected to the sketch estimator when enabled. Its sample reservoir has 256 entries; the sidecar and sampler lifecycle is described with estimator storage. |
+| Filter selectivity sidecar | Persisted observations and bounded samples for filter-on-pattern and filter-template pass ratios. | `LmdbFilterSelectivityStats` qualifies observations against the store's snapshot and mutation receipt. Its sample reservoir has 256 entries. The storage guides describe sidecar persistence and sampling. |
 | Learned filter selectivity | Volatile pass/reject counts keyed by exact filter, template, then unqualified pattern. | `LmdbLearnedFilterSelectivity` is per store, not per query. It caps each tier at 4,096 entries and requires 16 rows of evidence for one tier; evidence is reported with counts so the optimizer's Wilson interval can widen appropriately. It is not persisted. |
 | Node-domain synopsis/presence | Exact union of root nodes over a fixed-predicate SOC/OSC plane; one form preserves bag multiplicity, one is membership-only. | Query consumers use it to price or execute node-domain intersections, existence grouping, and selected aggregate routes. The synopsis may be refused by the shared adjacency-memory account; storage documents that budget and generation lifetime in [storage adjacency lifecycle](storage-adjacency-lifecycle.md). |
 

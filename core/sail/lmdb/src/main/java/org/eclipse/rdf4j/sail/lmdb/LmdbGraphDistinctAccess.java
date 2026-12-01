@@ -33,9 +33,9 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /** Invocation-only selected physical access; no logical GRAPH or semantic evidence authority. */
@@ -72,7 +72,7 @@ final class LmdbGraphDistinctAccess {
 	}
 
 	enum RepresentativeSource {
-		PUBLISHED_EXPLICIT_POINT,
+		FRONTIER_POINT,
 		PHYSICAL_UPPER,
 		PHYSICAL_EMPTY
 	}
@@ -210,87 +210,96 @@ final class LmdbGraphDistinctAccess {
 			}
 			LmdbValueIdFilter filter = LmdbValueIdFilter.fromStatementPattern(pattern);
 			LmdbPhysicalCostObjective objective = new LmdbPhysicalCostObjective(runtime);
-			LmdbGraphDistinctAccess best = null;
-			for (var path : triples.indexAccessPaths(transaction, 0)) {
-				var chosen = LmdbDistinctCursorSkipSupport.choosePlan(pattern, List.of(path));
-				if (chosen.isEmpty()) {
-					continue;
-				}
-				LmdbDistinctCursorSkipSupport.Plan plan = chosen.orElseThrow();
-				boolean currentPoint = validateOwners(runtime, occurrences, transaction, dictionary);
-				Optional<QuadEvidence> point = Optional.empty();
-				QuadProbe publishedProbe = null;
-				var synopsis = runtime.publishedSynopsisForPhysicalCost();
-				if (currentPoint && synopsis != null) {
-					int bound = (subject == null ? 0 : QuadProbe.SUBJECT)
-							| (predicate == null ? 0 : QuadProbe.PREDICATE) | (object == null ? 0 : QuadProbe.OBJECT);
-					publishedProbe = new QuadProbe(bound, plan.distinctComponentMask(),
-							QuadValueHash.hash(subject), QuadValueHash.hash(predicate), QuadValueHash.hash(object), 0L,
-							synopsis.snapshotIdentity());
-					point = synopsis.probePublishedCurrent(publishedProbe);
-				}
-				Map<Boolean, PlaneWork> byPlane = new HashMap<>();
-				List<PlaneWork> work = new ArrayList<>();
-				boolean available = true;
-				for (var occurrence : occurrences) {
-					PlaneWork plane = byPlane.get(occurrence.explicit());
-					if (plane == null) {
-						plane = estimatePlane(runtime, triples, transaction, plan, s, p, o, selected, filter,
-								selectors, domain.unrestricted(), occurrence.explicit(), point);
-						if (plane == null) {
-							available = false;
-							break;
-						}
-						byPlane.put(occurrence.explicit(), plane);
+			try (FrontierStatisticsView frontier = openFrontierView(runtime, occurrences, transaction, dictionary,
+					selected, filter)) {
+				LmdbGraphDistinctAccess best = null;
+				for (var path : triples.indexAccessPaths(transaction, 0)) {
+					var chosen = LmdbDistinctCursorSkipSupport.choosePlan(pattern, List.of(path));
+					if (chosen.isEmpty()) {
+						continue;
 					}
-					work.add(plane);
+					LmdbDistinctCursorSkipSupport.Plan plan = chosen.orElseThrow();
+					Map<Boolean, PlaneWork> byPlane = new HashMap<>();
+					List<PlaneWork> work = new ArrayList<>();
+					boolean available = true;
+					for (var occurrence : occurrences) {
+						PlaneWork plane = byPlane.get(occurrence.explicit());
+						if (plane == null) {
+							plane = estimatePlane(runtime, triples, transaction, plan, s, p, o, selected, filter,
+									selectors, domain.unrestricted(), occurrence.explicit(),
+									projectedDistinct(frontier, plan, s, p, o, selected, occurrence.explicit()));
+							if (plane == null) {
+								available = false;
+								break;
+							}
+							byPlane.put(occurrence.explicit(), plane);
+						}
+						work.add(plane);
+					}
+					if (!available) {
+						continue;
+					}
+					boolean stillCurrent = validateOwners(runtime, occurrences, transaction, dictionary);
+					if (!stillCurrent) {
+						work.replaceAll(LmdbGraphDistinctAccess::withoutFrontierPoint);
+					}
+					Work enumeration = contexts == null ? null
+							: new Work("contexts", contexts.profile(),
+									(double) contexts.rawContexts() * occurrences.size(), occurrences.size(),
+									occurrences.size(),
+									(double) contexts.namedContexts() * occurrences.size(),
+									(double) contexts.namedContexts() * occurrences.size());
+					double candidateScore = 0.0d;
+					double ordinaryScore = enumeration == null ? 0.0d : score(objective, enumeration);
+					for (PlaneWork plane : work) {
+						candidateScore = add(candidateScore, score(objective, plane.candidate()));
+						ordinaryScore = add(ordinaryScore, score(objective, plane.ordinary()));
+					}
+					if (candidateIsCheaper(candidateScore, ordinaryScore)
+							&& (best == null || candidateScore < best.costs.candidateScore())) {
+						best = new LmdbGraphDistinctAccess(runtime, occurrences, transaction, dictionary, s, p, o,
+								selected, filter, plan, pattern,
+								new CostComparison(work, enumeration, candidateScore, ordinaryScore));
+					}
 				}
-				if (!available) {
-					continue;
-				}
-				boolean stillCurrent = validateOwners(runtime, occurrences, transaction, dictionary);
-				if (point.isPresent()) {
-					var after = synopsis.probePublishedCurrent(publishedProbe);
-					stillCurrent &= after.isPresent()
-							&& after.orElseThrow()
-									.rows()
-									.snapshotIdentity()
-									.equals(point.orElseThrow().rows().snapshotIdentity())
-							&& after.orElseThrow().rows().snapshotVersion() == point.orElseThrow()
-									.rows()
-									.snapshotVersion();
-				}
-				if (!stillCurrent) {
-					work.replaceAll(LmdbGraphDistinctAccess::withoutPublishedPoint);
-				}
-				Work enumeration = contexts == null ? null
-						: new Work("contexts", contexts.profile(),
-								(double) contexts.rawContexts() * occurrences.size(), occurrences.size(),
-								occurrences.size(),
-								(double) contexts.namedContexts() * occurrences.size(),
-								(double) contexts.namedContexts() * occurrences.size());
-				double candidateScore = 0.0d;
-				double ordinaryScore = enumeration == null ? 0.0d : score(objective, enumeration);
-				for (PlaneWork plane : work) {
-					candidateScore = add(candidateScore, score(objective, plane.candidate()));
-					ordinaryScore = add(ordinaryScore, score(objective, plane.ordinary()));
-				}
-				if (candidateIsCheaper(candidateScore, ordinaryScore)
-						&& (best == null || candidateScore < best.costs.candidateScore())) {
-					best = new LmdbGraphDistinctAccess(runtime, occurrences, transaction, dictionary, s, p, o,
-							selected, filter, plan, pattern,
-							new CostComparison(work, enumeration, candidateScore, ordinaryScore));
-				}
+				return Optional.ofNullable(best);
 			}
-			return Optional.ofNullable(best);
 		} catch (IOException failure) {
 			throw new SailException("Unable to obtain retained physical GRAPH access metadata", failure);
 		}
 	}
 
+	private static FrontierStatisticsView openFrontierView(LmdbEstimatorRuntime runtime,
+			List<LmdbPhysicalReadComposition.PlaneOccurrence> occurrences, Txn transaction,
+			ValueStore.ReadSnapshot dictionary, Set<Long> selected, LmdbValueIdFilter filter) {
+		var statistics = runtime.statisticsService();
+		// Frontier can address the unrestricted named population or one fixed graph, per statement plane.
+		return statistics != null && runtime.frontierSettings().mode() == FrontierEstimatorMode.AUTHORITATIVE
+				&& filter.isEmpty() && (selected == null || selected.size() == 1)
+				&& validateOwners(runtime, occurrences, transaction, dictionary)
+						? statistics.openView(transaction.nativeTransactionId())
+						: null;
+	}
+
+	private static double projectedDistinct(FrontierStatisticsView frontier, LmdbDistinctCursorSkipSupport.Plan plan,
+			long subject, long predicate, long object, Set<Long> selected, boolean explicit) {
+		int projection = plan.distinctComponentMask();
+		if (frontier == null || !frontier.ready() || Integer.bitCount(projection) != 1) {
+			return Double.NaN;
+		}
+		int mask = (subject > 0L ? FrontierLeafProbe.SUBJECT : 0)
+				| (predicate > 0L ? FrontierLeafProbe.PREDICATE : 0)
+				| (object > 0L ? FrontierLeafProbe.OBJECT : 0)
+				| (selected != null ? FrontierLeafProbe.CONTEXT : 0);
+		FrontierLeafProbe probe = new FrontierLeafProbe(
+				explicit ? FrontierLeafProbe.EXPLICIT : FrontierLeafProbe.INFERRED,
+				mask, subject, predicate, object, selected == null ? 0L : selected.iterator().next(), 0, true);
+		return frontier.estimateProjectedDistinct(probe, Integer.numberOfTrailingZeros(projection));
+	}
+
 	private static PlaneWork estimatePlane(LmdbEstimatorRuntime runtime, TripleStore triples, Txn transaction,
 			LmdbDistinctCursorSkipSupport.Plan plan, long subject, long predicate, long object, Set<Long> selected,
-			LmdbValueIdFilter filter, long selectors, boolean allNamed, boolean explicit, Optional<QuadEvidence> point)
+			LmdbValueIdFilter filter, long selectors, boolean allNamed, boolean explicit, double projectedDistinct)
 			throws IOException {
 		QueryExecutionContext.checkpointReplaySafepoint();
 		var candidate = triples.graphRangeWork(transaction, plan.indexFieldSequence(), explicit, subject, predicate,
@@ -343,13 +352,11 @@ final class LmdbGraphDistinctAccess {
 		double budget = upper;
 		if (upper == 0.0d) {
 			distinct = 0.0d;
-		} else if (explicit && point.isPresent() && point.orElseThrow().distribution().isPresent()) {
-			double estimate = point.orElseThrow().distribution().orElseThrow().distinctRows();
-			if (Double.isFinite(estimate) && estimate >= 0.0d) {
-				distinct = Math.max(matching.lower() > 0.0d ? 1.0d : 0.0d, Math.min(matching.point(), estimate));
-				budget = distinct;
-				source = RepresentativeSource.PUBLISHED_EXPLICIT_POINT;
-			}
+		} else if (Double.isFinite(projectedDistinct) && projectedDistinct > 0.0d) {
+			distinct = Math.max(matching.lower() > 0.0d ? 1.0d : 0.0d,
+					Math.min(matching.point(), projectedDistinct));
+			budget = distinct;
+			source = RepresentativeSource.FRONTIER_POINT;
 		}
 		double rejected = Math.max(0.0d, range.raw().point() - matching.point());
 		double advances = Math.min(range.raw().upper(), add(rejected, budget));
@@ -384,8 +391,8 @@ final class LmdbGraphDistinctAccess {
 		};
 	}
 
-	private static PlaneWork withoutPublishedPoint(PlaneWork plane) {
-		if (plane.representativeSource() != RepresentativeSource.PUBLISHED_EXPLICIT_POINT) {
+	private static PlaneWork withoutFrontierPoint(PlaneWork plane) {
+		if (plane.representativeSource() != RepresentativeSource.FRONTIER_POINT) {
 			return plane;
 		}
 		double budget = plane.distinctPhysicalUpper();

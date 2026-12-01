@@ -67,8 +67,6 @@ import org.eclipse.rdf4j.sail.helpers.DirectoryLockManager;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchFootprint;
 import org.lwjgl.util.lmdb.MDBStat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -561,8 +559,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			properties.save();
 			properties.resolveOwnerIdentity(ownerIdentity);
 
-			boolean useSketchBasedJoinEstimator = shouldUseSketchBasedJoinEstimator();
-			backingStore = createBackingStore(dataDir, properties, config, useSketchBasedJoinEstimator);
+			backingStore = createBackingStore(dataDir, properties, config, false);
 			properties.completeNativeGenerationRecreation();
 			postCommitPublisher = backingStore.backupPublisher();
 			backupService = new LmdbBackupServiceImpl(this, backingStore, config, postCommitPublisher);
@@ -577,7 +574,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			this.store = new SnapshotSailStore(backingStore, () -> new MemoryOverflowModel() {
 				@Override
 				protected LmdbSailStore createSailStore(File dataDir) throws IOException, SailException {
-					return createOverflowStore(dataDir, useSketchBasedJoinEstimator);
+					return createOverflowStore(dataDir, false);
 				}
 			}) {
 
@@ -745,7 +742,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/** Creates the disk-backed transaction delta when its in-memory model reaches the overflow threshold. */
-	LmdbSailStore createOverflowStore(File directory, boolean useSketchBasedJoinEstimator) throws IOException {
+	LmdbSailStore createOverflowStore(File directory, boolean ignoredSketchEstimatorEnabled) throws IOException {
 		StoreProperties overflowProperties = new StoreProperties();
 		LmdbStoreFormat overflowFormat = getFormat();
 		if (overflowFormat.isLegacy()) {
@@ -755,7 +752,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			overflowFormat.initializeProperties(overflowProperties);
 		}
 		LmdbSailStore overflowStore = new LmdbSailStore(directory, overflowProperties, config,
-				useSketchBasedJoinEstimator, overflowFormat, getQueryExecutionPolicy(), false, true);
+				overflowFormat, getQueryExecutionPolicy(), false, true, false);
 		overflowStore.enableMultiThreading = false;
 		return overflowStore;
 	}
@@ -852,9 +849,10 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-		return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, format,
-				getQueryExecutionPolicy(), offlineMaintenance);
+			boolean ignoredSketchEstimatorEnabled) throws IOException, SailException {
+		return new LmdbSailStore(dataDir, properties, config, format,
+				getQueryExecutionPolicy(), offlineMaintenance, false,
+				!validationOnlyOpen && explicitEvalStratFactory == null);
 	}
 
 	LmdbSailStore getBackingStore() {
@@ -905,13 +903,14 @@ public class LmdbStore extends AbstractNotifyingSail
 		return factory;
 	}
 
+	/** @deprecated The historical sketch estimator has been retired. This method always returns false. */
+	@Deprecated
 	public boolean awaitSketchesReady(long timeout, TimeUnit unit) throws InterruptedException {
 		Objects.requireNonNull(unit, "unit");
 		if (timeout < 0L) {
 			throw new IllegalArgumentException("timeout must be non-negative");
 		}
-		LmdbSailStore current = backingStore;
-		return current != null && current.awaitSketchesReady(timeout, unit);
+		return false;
 	}
 
 	/** Bounded authority and maintenance information; obtaining it never walks native records. */
@@ -936,9 +935,7 @@ public class LmdbStore extends AbstractNotifyingSail
 					current.valueStore().hasDeferredValueMaintenance(),
 					current.getTripleStore().indexRebuildStatus(), current.valueStore().indexRebuildStatus(),
 					current.postReadyMaintenanceStatus(), current.valueStore().hasPendingValueOverlayMaintenance()
-							|| adjacency != null && adjacency.hasPendingMaintenance()
-							|| current.getSketchBasedJoinEstimator() != null
-									&& current.getSketchBasedJoinEstimator().hasPendingBackgroundRefresh());
+							|| adjacency != null && adjacency.hasPendingMaintenance());
 		} catch (IOException failure) {
 			throw new SailException("Could not inspect bounded value-maintenance metadata", failure);
 		}
@@ -1004,16 +1001,6 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/**
-	 * Forces committed LMDB state through to the sketch-based join estimator.
-	 *
-	 * @return {@code true} when the estimator is enabled and ready after the forced flush
-	 */
-	public boolean forceFlushSketchEstimator() {
-		LmdbSailStore backingStore = this.backingStore;
-		return backingStore != null && backingStore.forceFlushSketchEstimator();
-	}
-
-	/**
 	 * Builds and atomically publishes a snapshot-bound Frontier base generation.
 	 *
 	 * @return the resulting persistent Frontier availability status
@@ -1031,12 +1018,6 @@ public class LmdbStore extends AbstractNotifyingSail
 		} finally {
 			System.out.println(started.getTime(TimeUnit.MILLISECONDS) + " ms to rebuild Frontier statistics");
 		}
-	}
-
-	/** Returns exact primitive and serialized footprint diagnostics for the current cold filter synopsis. */
-	public Optional<SketchFootprint> getColdFilterSynopsisFootprint() {
-		LmdbSailStore backingStore = this.backingStore;
-		return backingStore == null ? Optional.empty() : backingStore.getColdFilterSynopsisFootprint();
 	}
 
 	/**
@@ -1114,29 +1095,6 @@ public class LmdbStore extends AbstractNotifyingSail
 				+ snapshot.emergencyGapFromRevision + ", buildsStarted=" + snapshot.buildsStarted
 				+ ", buildsCompleted=" + snapshot.buildsCompleted + ", buildsAborted=" + snapshot.buildsAborted
 				+ ", lastBuildFailure=" + adjacency.lastBuildFailureDescription() + adjacency.publicationDiagnostics();
-	}
-
-	private boolean shouldUseSketchBasedJoinEstimator() {
-		if (validationOnlyOpen) {
-			return false;
-		}
-		return shouldUseSketchBasedJoinEstimator(Runtime.getRuntime().maxMemory());
-	}
-
-	boolean shouldUseSketchBasedJoinEstimator(long ignoredMaxMemoryBytes) {
-		if (!getQueryExecutionPolicy().experimentalQueryOptimizations()) {
-			return false;
-		}
-		if (explicitEvalStratFactory != null) {
-			return false;
-		}
-
-		return Boolean.TRUE.equals(config.getSketchEstimatorEnabled());
-	}
-
-	private SketchBasedJoinEstimator getSketchBasedJoinEstimator() {
-		LmdbSailStore backingStore = this.backingStore;
-		return backingStore == null ? null : backingStore.getSketchBasedJoinEstimator();
 	}
 
 	private LmdbEvaluationStrategyFactory getAutomaticLmdbEvaluationStrategyFactory() {

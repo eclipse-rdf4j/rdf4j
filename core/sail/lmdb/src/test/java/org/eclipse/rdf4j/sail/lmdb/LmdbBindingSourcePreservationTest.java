@@ -39,7 +39,7 @@ class LmdbBindingSourcePreservationTest {
 	@Test
 	void repeatableSourcesRetainExactFactorCostsIncludingEmptyRelations() {
 		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(mock(ValueStore.class),
-				mock(TripleStore.class), null);
+				mock(TripleStore.class));
 		BindingSet row = new ListBindingSet(List.of("x"), SimpleValueFactory.getInstance().createLiteral(1));
 		for (List<BindingSet> rows : List.of(List.of(row), List.<BindingSet>of())) {
 			for (boolean marker : List.of(false, true)) {
@@ -56,7 +56,7 @@ class LmdbBindingSourcePreservationTest {
 	void factorCostingDoesNotOpenUnknownBindingSources() {
 		Source source = new Source("x");
 		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(mock(ValueStore.class),
-				mock(TripleStore.class), null);
+				mock(TripleStore.class));
 		assertThat(statistics.estimateFactorCost(source.assignment(), Set.of()))
 				.hasValueSatisfying(cost -> assertThat(cost.hasExactOutputRows()).isFalse());
 		assertThat(source.opens).hasValue(0);
@@ -69,7 +69,7 @@ class LmdbBindingSourcePreservationTest {
 		BindingSetAssignment assignment = source.assignment();
 		String[] names = { "x" };
 		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(mock(ValueStore.class),
-				mock(TripleStore.class), null);
+				mock(TripleStore.class));
 		assertThat(
 				statistics.estimateFactorCost(assignment, JoinFactorCostModel.CostContext.of(names, 0L, 1, 1, false)))
 						.hasValueSatisfying(cost -> assertThat(cost.hasExactOutputRows()).isFalse());
@@ -82,7 +82,7 @@ class LmdbBindingSourcePreservationTest {
 		for (boolean masked : List.of(false, true)) {
 			Source source = new Source("x");
 			LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(mock(ValueStore.class),
-					mock(TripleStore.class), null);
+					mock(TripleStore.class));
 			BindingSetAssignment assignment = source.assignment();
 			try (var ignored = statistics.beginQueryOptimizationScope()) {
 				if (masked) {

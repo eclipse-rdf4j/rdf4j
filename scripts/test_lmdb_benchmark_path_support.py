@@ -124,11 +124,11 @@ class LmdbBenchmarkPathSupportContractTest(unittest.TestCase):
         ):
             violations.append("smoke-store-cleanup")
         if (
-            "BenchmarkPathSupport.resolveTarget( "
-            '"lmdb-theme-query-benchmark", "complete", "join-estimator.rjes")'
+            "BenchmarkPathSupport.resolveTarget("
+            '"lmdb-theme-query-benchmark", "complete", "frontier-statistics-v2", "CURRENT.fs2")'
             not in smoke
         ):
-            violations.append("smoke-estimator-expectation")
+            violations.append("smoke-frontier-expectation")
         for name, java_source in (
             ("forced-medical-report", forced_report),
             ("regression-analysis-output", regression),

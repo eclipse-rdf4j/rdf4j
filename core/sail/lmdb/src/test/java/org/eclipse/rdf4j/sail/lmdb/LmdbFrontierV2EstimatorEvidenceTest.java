@@ -43,7 +43,6 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierJoinEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.mockito.Answers;
 
@@ -77,12 +76,11 @@ class LmdbFrontierV2EstimatorEvidenceTest {
 
 		Constructor<LmdbStorageEstimatorEvidence> constructor = LmdbStorageEstimatorEvidence.class
 				.getDeclaredConstructor(ValueStore.class, LmdbStatementPatternCardinalitySource.class,
-						org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService.class,
 						LmdbFilterSelectivityStats.class, LmdbOperatorFeedbackStats.class,
 						LmdbFiniteJoinSurfaceEstimator.class,
 						LmdbStorageEstimatorEvidence.ExactFiniteSurfaceProvider.class,
 						LmdbStatisticsService.class);
-		LmdbStorageEstimatorEvidence evidence = constructor.newInstance(valueStore, cardinalities, null, null, null,
+		LmdbStorageEstimatorEvidence evidence = constructor.newInstance(valueStore, cardinalities, null, null,
 				null, null, statistics);
 		EstimateContext context = EstimateContext.root(pattern, new QuadSnapshotIdentity(1L, 2L, 3L), 4L)
 				.withBoundNames(Set.of("s"));
@@ -104,12 +102,12 @@ class LmdbFrontierV2EstimatorEvidenceTest {
 		StatementPattern pattern = new StatementPattern(new Var("s"), new Var("p", PREDICATE), new Var("o"));
 		PlanningGraphDomains.capture(pattern, PlanningGraphDomain.defaultGraph());
 		Constructor<LmdbEvaluationStatistics> constructor = LmdbEvaluationStatistics.class
-				.getDeclaredConstructor(ValueStore.class, TripleStore.class, SketchBasedJoinEstimator.class,
+				.getDeclaredConstructor(ValueStore.class, TripleStore.class,
 						LmdbFilterSelectivityStats.class, LmdbOperatorFeedbackStats.class,
 						LmdbStatementPatternCardinalitySource.class, PackedPlanCache.class,
 						LmdbFrontierPlannerSettings.class,
 						BooleanSupplier.class, BooleanSupplier.class, LmdbStatisticsService.class);
-		LmdbEvaluationStatistics evaluation = constructor.newInstance(valueStore, null, null, null, null, null,
+		LmdbEvaluationStatistics evaluation = constructor.newInstance(valueStore, null, null, null, null,
 				null,
 				LmdbFrontierPlannerSettings.from(new LmdbStoreConfig()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)),
@@ -146,12 +144,12 @@ class LmdbFrontierV2EstimatorEvidenceTest {
 		StatementPattern left = new StatementPattern(new Var("s"), new Var("p1", PREDICATE), new Var("o1"));
 		StatementPattern right = new StatementPattern(new Var("s"), new Var("p2", OTHER_PREDICATE), new Var("o2"));
 		Constructor<LmdbEvaluationStatistics> constructor = LmdbEvaluationStatistics.class
-				.getDeclaredConstructor(ValueStore.class, TripleStore.class, SketchBasedJoinEstimator.class,
+				.getDeclaredConstructor(ValueStore.class, TripleStore.class,
 						LmdbFilterSelectivityStats.class, LmdbOperatorFeedbackStats.class,
 						LmdbStatementPatternCardinalitySource.class, PackedPlanCache.class,
 						LmdbFrontierPlannerSettings.class,
 						BooleanSupplier.class, BooleanSupplier.class, LmdbStatisticsService.class);
-		LmdbEvaluationStatistics evaluation = constructor.newInstance(valueStore, null, null, null, null, null,
+		LmdbEvaluationStatistics evaluation = constructor.newInstance(valueStore, null, null, null, null,
 				null,
 				LmdbFrontierPlannerSettings.from(new LmdbStoreConfig()
 						.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)),

@@ -101,7 +101,7 @@ class LmdbSocialCycleAccessComparisonIT {
 			System.setProperty(MODE, modes.getFirst());
 			state.themeName = Theme.SOCIAL_MEDIA.name();
 			state.z_queryIndex = queryIndex;
-			state.sketchEstimatorEnabled = true;
+
 			state.loadSelectedThemeOnly = true;
 			state.rebuildStoreBeforeSetup = true;
 			state.leoRolloutProfile = "safe-cardinality-correction";

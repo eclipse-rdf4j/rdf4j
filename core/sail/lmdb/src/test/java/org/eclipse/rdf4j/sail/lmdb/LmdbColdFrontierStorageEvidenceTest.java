@@ -61,6 +61,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsBuildPhase;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
+import org.eclipse.rdf4j.sail.lmdb.sketch.PatternFilterSampleEstimate;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -124,9 +125,9 @@ class LmdbColdFrontierStorageEvidenceTest {
 		lenient().when(statistics.estimateLeafCurrent(any(FrontierLeafProbe.class)))
 				.thenReturn(answered(4_000.0d));
 
-		LmdbStorageEstimatorEvidence off = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null, null,
+		LmdbStorageEstimatorEvidence off = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null,
 				null, null, null, null, FrontierEstimatorMode.OFF);
-		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null, null,
+		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null,
 				null, null, null, statistics, FrontierEstimatorMode.SHADOW);
 
 		EstimateContext context = EstimateContext.root(pattern, IDENTITY, 1L);
@@ -150,14 +151,13 @@ class LmdbColdFrontierStorageEvidenceTest {
 		lenient().when(valueStore.getId(PREDICATE)).thenReturn(7L);
 		lenient().when(statistics.estimateLeafCurrent(any(FrontierLeafProbe.class)))
 				.thenReturn(answered(4_000.0d));
-		filters.snapshotFilterPass = new EvaluationStatistics.FilterPassEstimate(0.25d,
-				EvaluationStatistics.FilterPassEstimate.Source.EXACT, 64L);
+		filters.cachedFilterPass = new PatternFilterSampleEstimate(0.25d, 64L);
 
-		LmdbStorageEstimatorEvidence off = new LmdbStorageEstimatorEvidence(valueStore, null, null, filters, null,
+		LmdbStorageEstimatorEvidence off = new LmdbStorageEstimatorEvidence(valueStore, null, filters, null,
 				null, null, null, FrontierEstimatorMode.OFF);
-		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, null, null, filters, null,
+		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, null, filters, null,
 				null, null, statistics, FrontierEstimatorMode.SHADOW);
-		EstimateContext context = snapshotOnlyContext(pattern);
+		EstimateContext context = EstimateContext.root(pattern, IDENTITY, 1L);
 
 		shadow.leafCandidates(pattern, context);
 		verify(statistics, times(1)).estimateLeafCurrent(any(FrontierLeafProbe.class));
@@ -183,7 +183,7 @@ class LmdbColdFrontierStorageEvidenceTest {
 		Join input = new Join(left, right);
 		PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
 		lenient().when(valueStore.getId(PREDICATE)).thenReturn(7L);
-		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null, null,
+		LmdbStorageEstimatorEvidence shadow = new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null,
 				null, null, null, statistics, FrontierEstimatorMode.SHADOW);
 
 		assertTrue(shadow.joinEvidence(left, right, snapshotOnlyContext(input)).isEmpty());
@@ -376,8 +376,7 @@ class LmdbColdFrontierStorageEvidenceTest {
 		lenient().when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(STORAGE_ROWS);
 		lenient().when(statistics.estimateLeafCurrent(any(FrontierLeafProbe.class)))
 				.thenReturn(answered(4_000.0d));
-		filters.snapshotFilterPass = new EvaluationStatistics.FilterPassEstimate(0.25d,
-				EvaluationStatistics.FilterPassEstimate.Source.EXACT, 64L);
+		filters.cachedFilterPass = new PatternFilterSampleEstimate(0.25d, 64L);
 
 		Optional<EvaluationStatistics.FilterPassEstimate> off = runtime(FrontierEstimatorMode.OFF, null)
 				.patternFilterPass(condition, pattern);
@@ -385,11 +384,11 @@ class LmdbColdFrontierStorageEvidenceTest {
 				.patternFilterPass(condition, pattern);
 
 		assertTrue(off.isPresent());
-		assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, off.get().getSource());
+		assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, off.get().getSource());
 		assertTrue(shadow.isPresent(), "SHADOW must keep the filter-pass evidence OFF mode provides");
 		assertEquals(off.get().getPassRatio(), shadow.get().getPassRatio(), 0.0d);
 		assertEquals(off.get().getSource(), shadow.get().getSource(),
-				"SHADOW must not downgrade the snapshot filter-pass evidence that OFF mode selects");
+				"SHADOW must not downgrade the retained sampled filter-pass evidence that OFF mode selects");
 		assertEquals(off.get().getConfidenceScore(), shadow.get().getConfidenceScore(), 0.0d);
 	}
 
@@ -509,9 +508,9 @@ class LmdbColdFrontierStorageEvidenceTest {
 	}
 
 	private LmdbEstimatorRuntime runtime(FrontierEstimatorMode mode, LmdbStatisticsService statistics) {
-		return new LmdbEstimatorRuntime(valueStore, null, null, filters, null, cardinalities, null,
+		return new LmdbEstimatorRuntime(valueStore, null, filters, null, cardinalities, null,
 				LmdbFrontierPlannerSettings.from(new LmdbStoreConfig().setFrontierEstimatorMode(mode)), () -> false,
-				() -> false, statistics);
+				() -> true, statistics);
 	}
 
 	private StatementPattern distinctSubjectPattern() {
@@ -534,7 +533,7 @@ class LmdbColdFrontierStorageEvidenceTest {
 	}
 
 	private LmdbStorageEstimatorEvidence authoritative(LmdbStatementPatternCardinalitySource cardinalities) {
-		return new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null, null, null, null, null, statistics,
+		return new LmdbStorageEstimatorEvidence(valueStore, cardinalities, null, null, null, null, statistics,
 				FrontierEstimatorMode.AUTHORITATIVE);
 	}
 

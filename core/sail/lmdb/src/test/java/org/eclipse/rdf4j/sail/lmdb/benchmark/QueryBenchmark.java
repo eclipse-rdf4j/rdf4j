@@ -143,7 +143,7 @@ public class QueryBenchmark {
 			file = Files.newTemporaryFolder();
 
 			repository = new SailRepository(
-					new LmdbStore(file, ConfigUtil.createConfig().setSketchEstimatorEnabled(false)));
+					new LmdbStore(file, ConfigUtil.createConfig()));
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.NONE);

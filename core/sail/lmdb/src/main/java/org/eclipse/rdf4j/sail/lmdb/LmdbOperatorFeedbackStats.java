@@ -17,8 +17,8 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -32,6 +32,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -356,12 +357,22 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LongSupplier statementMutationStampSupplier,
 			EstimatorPersistenceLocation alternateLocation, boolean loadPriorOwnerOperatorEvidence) {
-		this.sidecarPath = estimatorPath == null ? null
-				: estimatorPath.resolveSibling(estimatorPath.getFileName().toString() + SIDECAR_SUFFIX);
-		this.alternateOperatorSlot = alternateLocation == null ? null
-				: new EstimatorSidecar(alternateLocation, estimatorPath, EstimatorSidecar.Channel.OPERATOR);
-		this.alternateLeoSlot = alternateLocation == null ? null
-				: new EstimatorSidecar(alternateLocation, estimatorPath, EstimatorSidecar.Channel.LEO);
+		this(estimatorPath, estimatorPath, snapshotIdentitySupplier, adaptiveEvidenceAllowedSupplier,
+				statementMutationStampSupplier, alternateLocation, alternateLocation, loadPriorOwnerOperatorEvidence);
+	}
+
+	LmdbOperatorFeedbackStats(Path operatorAnchor, Path leoAnchor,
+			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
+			BooleanSupplier adaptiveEvidenceAllowedSupplier,
+			LongSupplier statementMutationStampSupplier,
+			EstimatorPersistenceLocation alternateOperatorLocation, EstimatorPersistenceLocation alternateLeoLocation,
+			boolean loadPriorOwnerOperatorEvidence) {
+		this.sidecarPath = operatorAnchor == null ? null
+				: operatorAnchor.resolveSibling(operatorAnchor.getFileName().toString() + SIDECAR_SUFFIX);
+		this.alternateOperatorSlot = alternateOperatorLocation == null ? null
+				: new EstimatorSidecar(alternateOperatorLocation, operatorAnchor, EstimatorSidecar.Channel.OPERATOR);
+		this.alternateLeoSlot = alternateLeoLocation == null ? null
+				: new EstimatorSidecar(alternateLeoLocation, leoAnchor, EstimatorSidecar.Channel.LEO);
 		this.snapshotIdentitySupplier = Objects.requireNonNull(snapshotIdentitySupplier, "snapshotIdentitySupplier");
 		this.adaptiveEvidenceAllowedSupplier = Objects.requireNonNull(adaptiveEvidenceAllowedSupplier,
 				"adaptiveEvidenceAllowedSupplier");
@@ -370,8 +381,8 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 				"statementMutationStampSupplier");
 		this.appliedStatementMutationStamp = requireStatementMutationStamp(statementMutationStampSupplier.getAsLong());
 		this.leoFeedbackConfig = LmdbLeoFeedbackConfig.defaultConfig();
-		this.leoSurfacePath = estimatorPath == null ? null
-				: estimatorPath.resolveSibling(estimatorPath.getFileName().toString() + LEO_SURFACE_SUFFIX);
+		this.leoSurfacePath = leoAnchor == null ? null
+				: leoAnchor.resolveSibling(leoAnchor.getFileName().toString() + LEO_SURFACE_SUFFIX);
 		this.leoFeedbackStore = new LmdbLeoFeedbackStore(leoSurfacePath, leoFeedbackConfig, alternateLeoSlot);
 		this.leoSurfaceStats = loadLeoSurfaceStats();
 		if (loadPriorOwnerOperatorEvidence) {
@@ -3117,26 +3128,21 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 				return false;
 			}
 		}
-		Path tempPath = sidecarPath.resolveSibling(sidecarPath.getFileName().toString() + ".tmp");
-		try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(tempPath))) {
-			writeOperatorPayload(out, snapshotIdentity);
+		UUID owner = new UUID(snapshotIdentity.storeIdHigh(), snapshotIdentity.storeIdLow());
+		try {
+			EstimatorSidecar.writeDirect(sidecarPath, input -> hasSidecarOwner(input, owner),
+					out -> writeOperatorPayload(out, snapshotIdentity));
+			return true;
 		} catch (IOException e) {
-			deleteIfExists(tempPath);
 			return false;
 		}
+	}
 
-		try {
-			Files.move(tempPath, sidecarPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-			return true;
-		} catch (IOException atomicMoveFailure) {
-			try {
-				Files.move(tempPath, sidecarPath, StandardCopyOption.REPLACE_EXISTING);
-				return true;
-			} catch (IOException moveFailure) {
-				deleteIfExists(tempPath);
-				return false;
-			}
-		}
+	static boolean hasSidecarOwner(DataInputStream input, UUID owner) throws IOException {
+		int schema = input.readInt();
+		return (schema == PERSIST_VERSION || schema == PHYSICAL_EVENT_PERSIST_SCHEMA)
+				&& input.readLong() == owner.getMostSignificantBits()
+				&& input.readLong() == owner.getLeastSignificantBits() && input.readLong() >= 0L;
 	}
 
 	private void writeOperatorPayload(DataOutputStream out, SketchSnapshotIdentity snapshotIdentity)
@@ -3145,8 +3151,7 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 				: PERSIST_VERSION;
 		out.writeInt(schema);
 		snapshotIdentity.writeTo(out);
-		// The sketch identity only changes when the async synopsis rebuild publishes. The journal sequence closes
-		// the intervening statement-commit window without treating metadata-only LMDB commits as data mutations.
+		// The journal sequence distinguishes statement changes from metadata-only LMDB commits.
 		out.writeLong(appliedStatementMutationStamp);
 		out.writeLong(feedbackEpoch);
 		out.writeLong(ruleSteeringCooldownUntilEpoch);
@@ -3210,7 +3215,8 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			return false;
 		}
 		try {
-			leoFeedbackStore.persist(snapshotIdentity.token(), appliedStatementMutationStamp, leoSurfaceStats);
+			leoFeedbackStore.persist(snapshotIdentity.token(), appliedStatementMutationStamp, leoSurfaceStats,
+					new UUID(snapshotIdentity.storeIdHigh(), snapshotIdentity.storeIdLow()));
 			return true;
 		} catch (IOException e) {
 			if (alternateLeoSlot != null && !alternateLeoFailureLogged) {
@@ -3234,7 +3240,8 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 	}
 
 	private void loadIfPresent() {
-		if (sidecarPath == null || (alternateOperatorSlot == null && !Files.isRegularFile(sidecarPath))) {
+		if (sidecarPath == null
+				|| (alternateOperatorSlot == null && !Files.isRegularFile(sidecarPath, LinkOption.NOFOLLOW_LINKS))) {
 			return;
 		}
 		SketchSnapshotIdentity currentIdentity = currentSnapshotIdentity();
@@ -3266,7 +3273,7 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		int loadedSteeringBadMisses = 0;
 		try (EstimatorSidecar.Payload envelope = alternateOperatorSlot == null ? null : alternateOperatorSlot.open();
 				DataInputStream in = alternateOperatorSlot == null
-						? new DataInputStream(Files.newInputStream(sidecarPath))
+						? new DataInputStream(Files.newInputStream(sidecarPath, LinkOption.NOFOLLOW_LINKS))
 						: envelope == null ? null : envelope.input()) {
 			if (in == null) {
 				return;
@@ -4661,14 +4668,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			return adaptiveEvidenceAllowedSupplier.getAsBoolean();
 		} catch (RuntimeException e) {
 			return false;
-		}
-	}
-
-	private static void deleteIfExists(Path path) {
-		try {
-			Files.deleteIfExists(path);
-		} catch (IOException ignored) {
-			// ignored
 		}
 	}
 

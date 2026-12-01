@@ -60,7 +60,7 @@ class LmdbFeedbackPublicationScopeTest {
 	@Test
 	void unboundStatisticsMustNotPublishFeedback(@TempDir Path tempDir) throws Exception {
 		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, feedback, null);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, feedback, null);
 
 		assertNoPublication(statistics, feedback, "an unbound statistics instance");
 	}
@@ -68,7 +68,7 @@ class LmdbFeedbackPublicationScopeTest {
 	@Test
 	void statisticsBoundToAnUncommittedOverlayMustNotPublishFeedback(@TempDir Path tempDir) throws Exception {
 		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, feedback, null);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, feedback, null);
 		statistics.bindExecutionSnapshot(OptionalLong.empty());
 
 		assertNoPublication(statistics, feedback, "a query reading an uncommitted changeset overlay");
@@ -77,7 +77,7 @@ class LmdbFeedbackPublicationScopeTest {
 	@Test
 	void statisticsBoundToACommittedSnapshotPublishFeedback(@TempDir Path tempDir) throws Exception {
 		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, feedback, null);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, feedback, null);
 		statistics.bindExecutionSnapshot(OptionalLong.of(7L));
 
 		Join join = join("s", "x", "o");
@@ -100,7 +100,7 @@ class LmdbFeedbackPublicationScopeTest {
 	@Test
 	void rebindingToACommittedSnapshotReopensPublication(@TempDir Path tempDir) throws Exception {
 		LmdbOperatorFeedbackStats feedback = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, null, feedback, null);
+		LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(null, null, null, feedback, null);
 		statistics.bindExecutionSnapshot(OptionalLong.empty());
 		assertFalse(statistics.feedbackPublicationAllowed());
 		statistics.bindExecutionSnapshot(OptionalLong.of(1L));

@@ -21,8 +21,6 @@ import java.nio.file.Path;
 import java.util.HexFormat;
 
 import org.eclipse.rdf4j.sail.lmdb.ValueStore.LanguageTagKeyMode;
-import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,7 +34,6 @@ import org.slf4j.LoggerFactory;
  * <ol>
  * <li>plans the merge from the value store ({@link ValueStore#planLanguageTagVariantMerge()}): each group of variants
  * keeps its smallest id, and triple terms that become equal keep theirs;</li>
- * <li>marks the persisted sketch synopsis for a rebuild (it is otherwise maintained only through the sail);</li>
  * <li>rewrites every statement that mentions a losing id ({@link TripleStore#rewriteStatementIds}), keeping context
  * counts, predicate guarantees and the Frontier mutation journal consistent;</li>
  * <li>deletes the losing values, establishes canonical RDF lookup with the format-specific physical keys, and switches
@@ -60,10 +57,10 @@ final class LmdbLanguageTagVariantMerge {
 
 	private static final int DEFAULT_STATEMENT_BATCH_ROWS = 100_000;
 
-	/** The durable steps of the migration, in order; reported to {@link #stepObserverForTesting}. */
+	/** Migration checkpoints reported to {@link #stepObserverForTesting}. */
 	enum Step {
 		PLANNED,
-		SKETCH_INVALIDATED,
+		BEFORE_STATEMENT_REWRITE,
 		STATEMENT_BATCH_COMMITTED,
 		STATEMENTS_REWRITTEN,
 		VALUES_MERGED
@@ -208,16 +205,8 @@ final class LmdbLanguageTagVariantMerge {
 	/**
 	 * Merges byte-exact variants and reconciles legacy format-2 owners after possible old-writer changes. A canonical
 	 * format-6 store keeps its existing no-scan shortcut.
-	 *
-	 * @param sketchDirectory the directory of the persisted sketch synopsis ({@code join-estimator.rjes})
 	 */
-	static Outcome mergeIfRequired(ValueStore valueStore, TripleStore tripleStore, Path sketchDirectory)
-			throws IOException {
-		return mergeIfRequired(valueStore, tripleStore, EstimatorPersistenceLocation.forStandalone(sketchDirectory));
-	}
-
-	static Outcome mergeIfRequired(ValueStore valueStore, TripleStore tripleStore,
-			EstimatorPersistenceLocation sketchLocation) throws IOException {
+	static Outcome mergeIfRequired(ValueStore valueStore, TripleStore tripleStore) throws IOException {
 		if (disabledForTesting || !valueStore.getFormat().isLegacy()
 				&& valueStore.languageTagKeyMode() == LanguageTagKeyMode.CANONICAL) {
 			return Outcome.NONE;
@@ -228,7 +217,6 @@ final class LmdbLanguageTagVariantMerge {
 		int groups;
 		int losers;
 		long rewritten = 0L;
-		boolean sketchInvalidated = false;
 		try (ValueStore.LanguageTagMigrationWriter writer = valueStore.beginLanguageTagMigration()) {
 			LanguageTagVariantMergePlan plan = valueStore.planLanguageTagVariantMerge();
 			reached(Step.PLANNED);
@@ -248,11 +236,7 @@ final class LmdbLanguageTagVariantMerge {
 							"Merging {} group(s) of language literals whose language tags differ only in case ({} value "
 									+ "id(s) merged into another id, triple terms included)",
 							plan.variantGroups(), plan.loserCount());
-					if (!sketchInvalidated) {
-						LmdbQuadSynopsisService.markRebuildRequired(sketchLocation);
-						sketchInvalidated = true;
-						reached(Step.SKETCH_INVALIDATED);
-					}
+					reached(Step.BEFORE_STATEMENT_REWRITE);
 					int batchRows = statementBatchRowsForTesting > 0 ? statementBatchRowsForTesting
 							: DEFAULT_STATEMENT_BATCH_ROWS;
 					rewritten += tripleStore.rewriteStatementIds(plan::resolve, batchRows,

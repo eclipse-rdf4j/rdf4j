@@ -21,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
@@ -63,11 +62,8 @@ class LmdbProviderCommittedFailureRegressionTest {
 				connection.add(values.createIRI("urn:provider-fence:first"), values.createIRI("urn:provider-fence:p"),
 						values.createLiteral(5));
 			}
-			assertTrue(store.forceFlushSketchEstimator());
-			store.getBackingStore().getSketchBasedJoinEstimator().stop();
-			store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
-			Path snapshot = directory.resolve("join-estimator.rjes/synopsis-v8.bin");
-			Files.copy(snapshot, evidence.resolve("original-v8-backup.bin"));
+			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
+					store.rebuildFrontierStatistics().availability());
 
 			LmdbEvaluationStatistics before = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
@@ -150,8 +146,7 @@ class LmdbProviderCommittedFailureRegressionTest {
 	}
 
 	private static LmdbStoreConfig config() {
-		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(true)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L)
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setBackgroundRawSamplingEnabled(false)
 				.setDirectAdjacencyEnabled(false)
 				.setValueOverlayEnabled(false);

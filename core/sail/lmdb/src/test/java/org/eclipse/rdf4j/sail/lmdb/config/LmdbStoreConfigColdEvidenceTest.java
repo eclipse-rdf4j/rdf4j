@@ -14,8 +14,6 @@ package org.eclipse.rdf4j.sail.lmdb.config;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
-import java.lang.reflect.Method;
-
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
@@ -24,47 +22,29 @@ import org.junit.jupiter.api.Test;
 class LmdbStoreConfigColdEvidenceTest {
 
 	@Test
-	void defaultsAreAdaptiveAndColdSynopsisIsDisabled() throws Exception {
+	void evidencePolicyDefaultsToAdaptive() {
 		LmdbStoreConfig config = new LmdbStoreConfig();
 
-		assertEquals("adaptive", invoke(config, "getSketchEstimatorEvidenceMode"));
-		assertEquals(0, invoke(config, "getSketchEstimatorColdSynopsisCapacity"));
+		assertEquals("adaptive", config.getSketchEstimatorEvidenceMode());
 	}
 
 	@Test
-	void settersNormalizeModeAndBoundCapacity() throws Exception {
+	void setterNormalizesTheEvidenceMode() {
 		LmdbStoreConfig config = new LmdbStoreConfig();
 
-		assertSame(config, invoke(config, "setSketchEstimatorEvidenceMode", String.class, "SNAPSHOT_ONLY"));
-		assertEquals("snapshot-only", invoke(config, "getSketchEstimatorEvidenceMode"));
-		assertSame(config, invoke(config, "setSketchEstimatorColdSynopsisCapacity", int.class, 10_000));
-		assertEquals(6_144, invoke(config, "getSketchEstimatorColdSynopsisCapacity"));
-		invoke(config, "setSketchEstimatorColdSynopsisCapacity", int.class, -1);
-		assertEquals(0, invoke(config, "getSketchEstimatorColdSynopsisCapacity"));
+		assertSame(config, config.setSketchEstimatorEvidenceMode("SNAPSHOT_ONLY"));
+		assertEquals("snapshot-only", config.getSketchEstimatorEvidenceMode());
 	}
 
 	@Test
-	void nonDefaultValuesRoundTripThroughRdfConfiguration() throws Exception {
-		LmdbStoreConfig source = new LmdbStoreConfig();
-		invoke(source, "setSketchEstimatorEvidenceMode", String.class, "snapshot-only");
-		invoke(source, "setSketchEstimatorColdSynopsisCapacity", int.class, 512);
+	void evidencePolicyRoundTrips() {
+		LmdbStoreConfig source = new LmdbStoreConfig().setSketchEstimatorEvidenceMode("snapshot-only");
 		Model model = new LinkedHashModel();
 		Resource node = source.export(model);
 
 		LmdbStoreConfig restored = new LmdbStoreConfig();
 		restored.parse(model, node);
 
-		assertEquals("snapshot-only", invoke(restored, "getSketchEstimatorEvidenceMode"));
-		assertEquals(512, invoke(restored, "getSketchEstimatorColdSynopsisCapacity"));
-	}
-
-	private static Object invoke(Object target, String methodName) throws Exception {
-		return target.getClass().getMethod(methodName).invoke(target);
-	}
-
-	private static Object invoke(Object target, String methodName, Class<?> parameterType, Object argument)
-			throws Exception {
-		Method method = target.getClass().getMethod(methodName, parameterType);
-		return method.invoke(target, argument);
+		assertEquals("snapshot-only", restored.getSketchEstimatorEvidenceMode());
 	}
 }

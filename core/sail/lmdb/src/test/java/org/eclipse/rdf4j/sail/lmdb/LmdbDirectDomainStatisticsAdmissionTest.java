@@ -258,7 +258,7 @@ class LmdbDirectDomainStatisticsAdmissionTest {
 			});
 			try {
 				int permits = independent.availableOrdinaryPermits();
-				var statistics = new LmdbStoreEvaluationStatistics(values, triples, null, null, null,
+				var statistics = new LmdbStoreEvaluationStatistics(values, triples, null, null,
 						new LmdbStatementPatternCardinalitySource(values, triples), null, settings,
 						() -> false, () -> true, null, () -> null, () -> () -> {
 						}, null,

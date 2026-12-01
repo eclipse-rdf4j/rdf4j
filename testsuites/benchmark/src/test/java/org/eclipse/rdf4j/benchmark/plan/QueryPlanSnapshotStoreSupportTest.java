@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.benchmark.plan;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,13 +25,50 @@ import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 class QueryPlanSnapshotStoreSupportTest {
+	@Test
+	void preparedStoreManifestAcceptsRetiredSettingsOnlyAfterVerifyingTheOriginalDigest(@TempDir Path directory)
+			throws Exception {
+		Path dataDirectory = Files.createDirectory(directory.resolve("lmdb"));
+		Path manifest = directory.resolve("fixture-manifest.json");
+		LmdbStoreConfig config = themeBenchmarkConfig("snapshot-only");
+		QueryPlanSnapshotStoreSupport.writeLmdbStoreManifest(dataDirectory, manifest, config);
+
+		ObjectMapper mapper = new ObjectMapper();
+		ObjectNode oldManifest = (ObjectNode) mapper.readTree(manifest.toFile());
+		ObjectNode settings = (ObjectNode) oldManifest.get("configuration");
+		assertFalse(settings.has("sketchEstimatorEnabled"));
+		assertTrue(settings.has("sketchEstimatorEvidenceMode"));
+		settings.put("sketchEstimatorEnabled", "true");
+		settings.put("sketchEstimatorMemoryBudgetBytes", "33554432");
+		TreeMap<String, String> historicalSettings = new TreeMap<>();
+		settings.fields().forEachRemaining(entry -> historicalSettings.put(entry.getKey(), entry.getValue().asText()));
+		MessageDigest digest = MessageDigest.getInstance("SHA-256");
+		historicalSettings.forEach((key, value) -> digest.update((key + '\0' + value + '\0' + '\n')
+				.getBytes(StandardCharsets.UTF_8)));
+		oldManifest.put("configurationSha256", HexFormat.of().formatHex(digest.digest()));
+		mapper.writeValue(manifest.toFile(), oldManifest);
+		assertDoesNotThrow(
+				() -> QueryPlanSnapshotStoreSupport.validateLmdbStoreManifest(dataDirectory, manifest, config));
+
+		settings.put("sketchEstimatorEnabled", "false");
+		mapper.writeValue(manifest.toFile(), oldManifest);
+		IOException mismatch = assertThrows(IOException.class,
+				() -> QueryPlanSnapshotStoreSupport.validateLmdbStoreManifest(dataDirectory, manifest, config));
+		assertTrue(mismatch.getMessage().contains("configuration digest mismatch"), mismatch.getMessage());
+	}
 
 	@Test
 	void immutableManifestRejectsSameSizeWrongFixture(@TempDir Path directory) throws Exception {

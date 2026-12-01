@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +38,47 @@ class EstimatorSidecarTest {
 	private static final byte[] FOREIGN = "unrelated sidecar".getBytes(StandardCharsets.UTF_8);
 
 	@Test
+	void retiredLogicalFileDoesNotSelectAlternate(@TempDir Path root) throws IOException {
+		Path legacy = Files.write(root.resolve("join-estimator.rjes"), LEGACY);
+		EstimatorPersistenceLocation location = EstimatorPersistenceLocation.forStandalone(legacy);
+
+		EstimatorPersistenceLocation.Resolved resolved = location.resolve(false, EstimatorSidecar.Channel.FILTER);
+
+		assertFalse(resolved.alternate(), "a retired entry cannot redirect live learned sidecars");
+		assertEquals(legacy, resolved.directory());
+		assertArrayEquals(LEGACY, Files.readAllBytes(legacy));
+	}
+
+	@Test
+	void failedDirectSerializationPreservesOwnedBytesAndAllowsRetry(@TempDir Path root) throws IOException {
+		Path target = root.resolve("join-estimator.rjes.filters");
+		int ownerHeader = 42;
+		EstimatorPersistenceLocation.DirectSidecarOwnership ownership = input -> input.readInt() == ownerHeader;
+		EstimatorSidecar.writeDirect(target, ownership, output -> {
+			output.writeInt(ownerHeader);
+			output.writeUTF("previous");
+		});
+		byte[] previous = Files.readAllBytes(target);
+
+		assertThrows(IOException.class, () -> EstimatorSidecar.writeDirect(target, ownership, output -> {
+			output.writeInt(ownerHeader);
+			output.writeUTF("partial replacement");
+			throw new IOException("serialization interrupted");
+		}));
+		assertArrayEquals(previous, Files.readAllBytes(target));
+
+		EstimatorSidecar.writeDirect(target, ownership, output -> {
+			output.writeInt(ownerHeader);
+			output.writeUTF("replacement");
+		});
+		try (var input = new DataInputStream(Files.newInputStream(target))) {
+			assertEquals(ownerHeader, input.readInt());
+			assertEquals("replacement", input.readUTF());
+			assertEquals(-1, input.read());
+		}
+	}
+
+	@Test
 	void unsupportedNoReplaceLeavesExistingPathsAndLegacyUntouched(
 			@TempDir(cleanup = CleanupMode.NEVER) Path root) throws Exception {
 		Fixture fixture = fixture(root);
@@ -53,21 +95,6 @@ class EstimatorSidecarTest {
 	}
 
 	@Test
-	void unsupportedSynopsisNoReplaceLeavesTargetAbsent(@TempDir(cleanup = CleanupMode.NEVER) Path root)
-			throws Exception {
-		Fixture fixture = fixture(root);
-		fixture.location.prepareDirectory(new EstimatorPersistenceLocation.Resolved(fixture.directory, true));
-		Path target = fixture.directory.resolve("synopsis-v8.bin");
-		EstimatorSidecar slot = new EstimatorSidecar(fixture.location, fixture.directory,
-				EstimatorSidecar.Channel.SYNOPSIS, (destination, temporary) -> {
-					throw new UnsupportedOperationException("hard links unavailable");
-				});
-		assertThrows(IOException.class, () -> slot.write(out -> out.writeUTF("payload")));
-		assertFalse(Files.exists(target, LinkOption.NOFOLLOW_LINKS));
-		assertArrayEquals(LEGACY, Files.readAllBytes(fixture.legacy));
-	}
-
-	@Test
 	void competingFirstOccupantIsNeverReplaced(@TempDir(cleanup = CleanupMode.NEVER) Path root)
 			throws Exception {
 		Fixture fixture = fixture(root);
@@ -78,22 +105,6 @@ class EstimatorSidecarTest {
 				});
 		assertThrows(IOException.class, () -> slot.write(out -> out.writeUTF("payload")));
 		assertArrayEquals(FOREIGN, Files.readAllBytes(fixture.target));
-		assertArrayEquals(LEGACY, Files.readAllBytes(fixture.legacy));
-	}
-
-	@Test
-	void competingFirstSynopsisOccupantIsNeverReplaced(@TempDir(cleanup = CleanupMode.NEVER) Path root)
-			throws Exception {
-		Fixture fixture = fixture(root);
-		fixture.location.prepareDirectory(new EstimatorPersistenceLocation.Resolved(fixture.directory, true));
-		Path target = fixture.directory.resolve("synopsis-v8.bin");
-		EstimatorSidecar slot = new EstimatorSidecar(fixture.location, fixture.directory,
-				EstimatorSidecar.Channel.SYNOPSIS, (destination, temporary) -> {
-					Files.write(destination, FOREIGN, StandardOpenOption.CREATE_NEW);
-					Files.createLink(destination, temporary);
-				});
-		assertThrows(IOException.class, () -> slot.write(out -> out.writeUTF("payload")));
-		assertArrayEquals(FOREIGN, Files.readAllBytes(target));
 		assertArrayEquals(LEGACY, Files.readAllBytes(fixture.legacy));
 	}
 
@@ -113,32 +124,6 @@ class EstimatorSidecarTest {
 		assertTrue(orphanBytes.length > 72, "the abandoned artifact is a completed envelope");
 		EstimatorSidecar reopened = new EstimatorSidecar(EstimatorPersistenceLocation.forStandalone(fixture.legacy),
 				fixture.directory, EstimatorSidecar.Channel.FILTER);
-		reopened.write(out -> out.writeUTF("new"));
-		try (EstimatorSidecar.Payload payload = reopened.open()) {
-			assertEquals("new", payload.input().readUTF());
-			payload.verify();
-		}
-		assertArrayEquals(orphanBytes, Files.readAllBytes(orphan));
-		assertArrayEquals(LEGACY, Files.readAllBytes(fixture.legacy));
-	}
-
-	@Test
-	void abandonedPreparedSynopsisIsIgnoredOnReopen(@TempDir(cleanup = CleanupMode.NEVER) Path root)
-			throws Exception {
-		Fixture fixture = fixture(root);
-		fixture.location.prepareDirectory(new EstimatorPersistenceLocation.Resolved(fixture.directory, true));
-		Path orphan = fixture.directory.resolve(".synopsis-v8.bin-abandoned.tmp");
-		Path target = fixture.directory.resolve("synopsis-v8.bin");
-		EstimatorSidecar failing = new EstimatorSidecar(fixture.location, fixture.directory,
-				EstimatorSidecar.Channel.SYNOPSIS, (destination, temporary) -> {
-					Files.copy(temporary, orphan);
-					throw new IOException("injected failure before publication");
-				});
-		assertThrows(IOException.class, () -> failing.write(out -> out.writeUTF("old")));
-		assertFalse(Files.exists(target, LinkOption.NOFOLLOW_LINKS));
-		byte[] orphanBytes = Files.readAllBytes(orphan);
-		EstimatorSidecar reopened = new EstimatorSidecar(EstimatorPersistenceLocation.forStandalone(fixture.legacy),
-				fixture.directory, EstimatorSidecar.Channel.SYNOPSIS);
 		reopened.write(out -> out.writeUTF("new"));
 		try (EstimatorSidecar.Payload payload = reopened.open()) {
 			assertEquals("new", payload.input().readUTF());
@@ -186,8 +171,9 @@ class EstimatorSidecarTest {
 		Files.createDirectories(root);
 		Path legacy = root.resolve("join-estimator.rjes");
 		Files.write(legacy, LEGACY, StandardOpenOption.CREATE_NEW);
+		Files.write(root.resolve("join-estimator.rjes.filters"), FOREIGN, StandardOpenOption.CREATE_NEW);
 		EstimatorPersistenceLocation location = EstimatorPersistenceLocation.forStandalone(legacy);
-		Path directory = location.resolve(true).directory();
+		Path directory = location.resolve(true, EstimatorSidecar.Channel.FILTER).directory();
 		return new Fixture(legacy, location, directory, directory.resolveSibling("synopsis.filters"));
 	}
 

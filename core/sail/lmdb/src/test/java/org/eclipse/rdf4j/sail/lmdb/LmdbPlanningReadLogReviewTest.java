@@ -479,7 +479,7 @@ class LmdbPlanningReadLogReviewTest {
 	void aRecheckDoesNotTakeAForegroundSampleAndMarksTheLogIncompleteWhereItWould(@TempDir Path directory) {
 		LmdbFilterSelectivityStats sampling = new LmdbFilterSelectivityStats(
 				directory.resolve("read-log-review-sampling.rjes"), mock(TripleStore.class), mock(ValueStore.class),
-				true, 2_000L, 1_000, false, () -> IDENTITY, 0, () -> true, () -> 0L);
+				true, 2_000L, 1_000, false, () -> IDENTITY, () -> true, () -> 0L);
 		LmdbFilterSelectivityStats notSampling = filters(directory);
 		Filter filter = rangeFilter();
 		StatementPattern pattern = (StatementPattern) filter.getArg();
@@ -731,7 +731,7 @@ class LmdbPlanningReadLogReviewTest {
 
 	private static LmdbFilterSelectivityStats filters(Path directory) {
 		return new LmdbFilterSelectivityStats(directory.resolve("read-log-review-filters.rjes"),
-				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, 0, () -> true,
+				mock(TripleStore.class), mock(ValueStore.class), false, 0L, 0, false, () -> IDENTITY, () -> true,
 				() -> 0L);
 	}
 }

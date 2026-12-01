@@ -69,8 +69,8 @@ class LmdbDistinctCursorSkipSafeScopeTest {
 				connection.add(VF.createIRI("urn:distinct:not-exists:s:2"), revoked,
 						VF.createIRI("urn:distinct:not-exists:revocation"));
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = """
 						SELECT DISTINCT ?s WHERE {
@@ -116,8 +116,8 @@ class LmdbDistinctCursorSkipSafeScopeTest {
 					}
 				}
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = "SELECT DISTINCT ?p WHERE { ?s ?p ?o } ORDER BY ?p LIMIT 3";
 				int rowCount = 0;

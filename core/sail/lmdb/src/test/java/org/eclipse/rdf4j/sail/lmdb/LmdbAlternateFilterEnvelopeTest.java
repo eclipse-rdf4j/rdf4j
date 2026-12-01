@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
+import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorSidecar.Channel;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -34,10 +35,11 @@ class LmdbAlternateFilterEnvelopeTest {
 			SimpleValueFactory.getInstance().createIRI("urn:alternate-envelope:p"), PatternKey.PREDICATE_BOUND);
 
 	@Test
-	void disabledSketchesPersistLargeValidFeedbackBeyondSynopsisBudget(
+	void largeLearnedFilterFeedbackSurvivesReopen(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		initialize(directory);
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.filters"), "foreign filter occupant");
 		String largeKey = "x".repeat(1_200_000);
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory)) {
 			LmdbStore first = new LmdbStore(directory.toFile(), config());
@@ -48,8 +50,8 @@ class LmdbAlternateFilterEnvelopeTest {
 				f.stats.recordFilterOutcome(KEY, largeKey, null, 20, 80);
 				assertEquals(100L, f.stats.getFilterObservationCount(KEY, largeKey));
 				f.stats.persistIfDirty();
-				assertTrue(Files.size(f.path) > config().getSketchEstimatorMemoryBudgetBytes(),
-						"the actual valid sidecar exceeds the separate synopsis memory budget");
+				assertTrue(Files.size(f.path) >= largeKey.length(),
+						"the persisted sidecar contains the full ASCII filter key");
 			}
 			LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 			try (AutoCloseable shutdown = reopened::shutDown) {
@@ -67,6 +69,7 @@ class LmdbAlternateFilterEnvelopeTest {
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		initialize(directory);
 		LmdbLegacyV4TestFixture.install(directory);
+		Files.writeString(directory.resolve("join-estimator.rjes.filters"), "foreign filter occupant");
 		String key = "filter-key";
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory)) {
 			LmdbStore first = new LmdbStore(directory.toFile(), config());
@@ -112,21 +115,20 @@ class LmdbAlternateFilterEnvelopeTest {
 		UUID id = properties.getOrCreateStoreId();
 		EstimatorPersistenceLocation location = EstimatorPersistenceLocation.forStore(
 				directory.resolve("join-estimator.rjes"), id);
-		Path estimatorPath = location.resolve(true).directory();
+		Path estimatorPath = location.resolve(true, Channel.FILTER).directory();
 		SketchSnapshotIdentity identity = new SketchSnapshotIdentity(id.getMostSignificantBits(),
 				id.getLeastSignificantBits(), revision);
 		AtomicLong statementStamp = new AtomicLong(revision);
 		LmdbSailStore backing = store.getBackingStore();
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(estimatorPath,
-				backing.getTripleStore(), backing.valueStore(), false, 0L, 0, false, () -> identity, 0,
+				backing.getTripleStore(), backing.valueStore(), false, 0L, 0, false, () -> identity,
 				() -> true, statementStamp::get, location);
 		return new Fixture(stats, estimatorPath.resolveSibling("synopsis.filters"));
 	}
 
 	private static LmdbStoreConfig config() {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(false)
-				.setBackgroundRawSamplingEnabled(false)
-				.setSketchEstimatorMemoryBudgetBytes(1024L * 1024L);
+				.setBackgroundRawSamplingEnabled(false);
 		config.setExperimentalQueryOptimizations(false);
 		return config;
 	}

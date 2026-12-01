@@ -146,7 +146,7 @@ class LmdbEngineeringThemeQueryRegressionIT {
 								primeLearnedFilterStats(repository, theme, REGRESSION_PRIME_QUERY_INDEXES);
 								BenchmarkJoinEstimatorSupport.persistStoreStatistics(store);
 							} finally {
-								shutdownAndRelease(repository, store);
+								repository.shutDown();
 							}
 						});
 		if (preparedStore.reused()) {
@@ -166,7 +166,7 @@ class LmdbEngineeringThemeQueryRegressionIT {
 		try {
 			assertion.assertWith(repository, store);
 		} finally {
-			shutdownAndRelease(repository, store);
+			repository.shutDown();
 		}
 	}
 
@@ -210,14 +210,6 @@ class LmdbEngineeringThemeQueryRegressionIT {
 			SnapshotAssertion assertion) throws Exception {
 		BenchmarkJoinEstimatorSupport.assertQueryRegressionPassesWithinThirtySeconds(theme.name() + ":" + queryIndex,
 				() -> assertion.assertSnapshot(explainOptimized(repository, theme, queryIndex)));
-	}
-
-	private static void shutdownAndRelease(SailRepository repository, LmdbStore store) throws IOException {
-		try {
-			BenchmarkJoinEstimatorSupport.releaseEstimatorMemory(store);
-		} finally {
-			repository.shutDown();
-		}
 	}
 
 	private static void assertEngineeringQ7DevelopPlanShape(String renderedQuery, String plan) {

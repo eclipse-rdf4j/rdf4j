@@ -61,7 +61,6 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 public class AASQueriesBenchmark {
 
-	static final String PREPARE_SKETCHES_PROPERTY = "rdf4j.lmdb.aasQueriesBenchmark.prepareSketches";
 	static final String PRINT_EXPLAIN_PROPERTY = "rdf4j.lmdb.aasQueriesBenchmark.printExplain";
 	static final String PRINT_OPTIMIZED_PLAN_PROPERTY = "rdf4j.lmdb.aasQueriesBenchmark.printOptimizedPlan";
 	static final String PRINT_FULL_EXPLAIN_PROPERTY = "rdf4j.lmdb.aasQueriesBenchmark.printFullExplain";
@@ -180,7 +179,6 @@ public class AASQueriesBenchmark {
 			System.out.println("Number of statements: " + connection.size());
 		}
 		awaitFrontierReady();
-		// prepareSketchesIfEnabled();
 
 		printExplanation("setup");
 
@@ -372,19 +370,6 @@ public class AASQueriesBenchmark {
 		if (status != FrontierStatisticsAvailability.READY) {
 			throw new IllegalStateException("Frontier statistics are not ready for benchmarking: " + status);
 		}
-	}
-
-	private void prepareSketchesIfEnabled() throws IOException {
-		if (!Boolean.parseBoolean(useCascades)) {
-			return;
-		}
-		if (!Boolean.parseBoolean(System.getProperty(PREPARE_SKETCHES_PROPERTY, "true"))) {
-			return;
-		}
-		if (!lmdbStore.forceFlushSketchEstimator()) {
-			return;
-		}
-		BenchmarkJoinEstimatorSupport.prepareStableEstimatorForBenchmark(lmdbStore);
 	}
 
 	// @Benchmark

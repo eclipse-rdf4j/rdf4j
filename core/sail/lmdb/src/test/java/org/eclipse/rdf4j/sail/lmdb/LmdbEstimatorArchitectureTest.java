@@ -44,7 +44,6 @@ class LmdbEstimatorArchitectureTest {
 	@Test
 	void estimatorFacadesAreThinAdapters() throws IOException {
 		assertLineLimit(source("LmdbEvaluationStatistics.java"), MAX_FACADE_LINES);
-		assertLineLimit(source("sketch/SketchBasedJoinEstimator.java"), MAX_FACADE_LINES);
 	}
 
 	@Test

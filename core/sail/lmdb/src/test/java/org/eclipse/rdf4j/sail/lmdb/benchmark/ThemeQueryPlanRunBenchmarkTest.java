@@ -779,7 +779,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 		String previousTimeout = System.getProperty(timeoutProperty);
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc")
 				.setNativeEvaluationEnabled(false)
-				.setSketchEstimatorEnabled(false)
 				.setBackgroundRawSamplingEnabled(false);
 		LmdbStore store = new LmdbStore(tempDir.resolve("budget-receipt").toFile(), config);
 		SailRepository repository = new SailRepository(store);
@@ -913,7 +912,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 	@Test
 	void createStoreConfigBudgetsOptimizerSamplingToHalfQueryTimeout() throws Exception {
 		ThemeQueryPlanRunBenchmark.BaseState state = new ThemeQueryPlanRunBenchmark.BaseState();
-		state.sketchEstimatorEnabled = true;
 
 		Method method = ThemeQueryPlanRunBenchmark.BaseState.class.getDeclaredMethod("createStoreConfig");
 		method.setAccessible(true);
@@ -973,7 +971,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 		ThemeQueryPlanRunBenchmark.ExecutionState state = new ThemeQueryPlanRunBenchmark.ExecutionState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 0;
-		state.sketchEstimatorEnabled = false;
 
 		state.query = "SELECT * WHERE { ?s ?p ?o }";
 		setTheme(state, Theme.MEDICAL_RECORDS);
@@ -1051,7 +1048,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 		ThemeQueryPlanRunBenchmark.BaseState state = new ThemeQueryPlanRunBenchmark.BaseState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 2;
-		state.sketchEstimatorEnabled = false;
 
 		state.query = "SELECT * WHERE { ?s ?p ?o }";
 		setTheme(state, Theme.MEDICAL_RECORDS);
@@ -1105,7 +1101,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 		ThemeQueryPlanRunBenchmark.ExecutionState state = new ThemeQueryPlanRunBenchmark.ExecutionState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 0;
-		state.sketchEstimatorEnabled = false;
 
 		state.query = "SELECT * WHERE { ?s ?p ?o }";
 		setTheme(state, Theme.MEDICAL_RECORDS);
@@ -1176,7 +1171,6 @@ class ThemeQueryPlanRunBenchmarkTest {
 		ThemeQueryPlanRunBenchmark.ExecutionState state = new ThemeQueryPlanRunBenchmark.ExecutionState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 0;
-		state.sketchEstimatorEnabled = false;
 
 		state.query = "SELECT * WHERE { ?s ?p ?o }";
 		setTheme(state, Theme.MEDICAL_RECORDS);

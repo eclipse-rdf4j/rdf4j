@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
@@ -28,9 +29,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.DistributionSke
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EstimateMath;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
-import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadEvidence;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
 import org.eclipse.rdf4j.sail.lmdb.estimation.RowEvidence;
 
 /** Uniform semantic model for property-path endpoint pairs. */
@@ -42,26 +40,20 @@ final class LmdbPropertyPathEstimator {
 	static final String PLANNED_PATH_STEP_LOOKUPS = "plannedPathStepLookups";
 	static final String PLANNED_PATH_EXPANSION_ITERATIONS = "plannedPathExpansionIterations";
 
-	private final LmdbQuadSynopsisService synopsis;
-
-	LmdbPropertyPathEstimator(LmdbQuadSynopsisService synopsis) {
-		this.synopsis = synopsis;
-	}
-
 	List<EstimateCandidate> candidates(ArbitraryLengthPath path, StatementPattern step,
-			List<EstimateCandidate> directCandidates, EstimateContext context) {
+			List<EstimateCandidate> directCandidates, EstimateContext context,
+			double subjectDistinct, double objectDistinct) {
 		if (step == null || directCandidates == null || directCandidates.isEmpty()) {
 			return List.of(heuristic(path, context));
 		}
-		double fallbackRows = directCandidates.getFirst().estimate().rows();
-		double distinctSubjects = endpointDistinct(step, context, QuadProbe.SUBJECT, fallbackRows);
-		double distinctObjects = endpointDistinct(step, context, QuadProbe.OBJECT, fallbackRows);
 		boolean subjectBound = bound(path.getSubjectVar(), context);
 		boolean objectBound = bound(path.getObjectVar(), context);
 		boolean identityGuaranteed = sameEndpoint(path.getSubjectVar(), path.getObjectVar());
 		List<EstimateCandidate> result = new ArrayList<>(directCandidates.size());
 		for (EstimateCandidate direct : directCandidates) {
 			RowEvidence directRows = direct.evidence();
+			double distinctSubjects = endpointPoint(subjectDistinct, directRows.estimate());
+			double distinctObjects = endpointPoint(objectDistinct, directRows.estimate());
 			OptionalDouble conditionedFirstStep = conditionedFirstStep(direct.estimate(), path, context, subjectBound,
 					objectBound);
 			double pointFirstStep = scaledFirstStep(conditionedFirstStep, directRows.estimate(),
@@ -99,7 +91,8 @@ final class LmdbPropertyPathEstimator {
 		return List.copyOf(result);
 	}
 
-	List<EstimateCandidate> candidates(ZeroLengthPath path, EstimateContext context) {
+	List<EstimateCandidate> candidates(ZeroLengthPath path, EstimateContext context,
+			Supplier<EndpointDomain> domainEvidence) {
 		Var subject = path.getSubjectVar();
 		Var object = path.getObjectVar();
 		double invocations = context.invocationCount();
@@ -116,19 +109,21 @@ final class LmdbPropertyPathEstimator {
 		if (subjectBound ^ objectBound || subjectBound && sameEndpoint(subject, object)) {
 			return List.of(exact(path, invocations, context));
 		}
+		EndpointDomain domain = domainEvidence.get();
 		if (subjectBound && objectBound) {
-			return List.of(uncertainEquality(path, context));
+			return List.of(uncertainEquality(path, context, domain));
 		}
-		double distinctSubjects = globalDistinct(QuadProbe.SUBJECT);
-		double distinctObjects = globalDistinct(QuadProbe.OBJECT);
+		double distinctSubjects = domain.subjectPoint();
+		double distinctObjects = domain.objectPoint();
 		double rowsPerInvocation = Math.max(1.0d, Math.max(distinctSubjects, distinctObjects));
-		double upperPerInvocation = Math.max(rowsPerInvocation, saturatingAdd(distinctSubjects, distinctObjects));
+		double upperPerInvocation = Math.max(rowsPerInvocation,
+				saturatingMultiply(2.0d, domain.statementUpper()));
 		double rows = saturatingMultiply(rowsPerInvocation, invocations);
 		double upper = saturatingMultiply(upperPerInvocation, invocations);
 		RowEvidence evidence = new RowEvidence(rows, 0.0d, upper, 0.35d, false, context.snapshotIdentity(),
 				context.snapshotVersion(), "lmdb-zero-length-path");
 		return List.of(new EstimateCandidate(bag(subject, object, rows, distinctSubjects, distinctObjects, false,
-				false, context, "lmdb-zero-length-path"), evidence, EstimateCandidate.Kind.SYNOPSIS,
+				false, context, "lmdb-zero-length-path"), evidence, domain.kind(),
 				context.snapshotVersion(), RowScope.FOR_CONTEXT));
 	}
 
@@ -151,43 +146,37 @@ final class LmdbPropertyPathEstimator {
 				RowScope.PER_INVOCATION);
 	}
 
-	private EstimateCandidate uncertainEquality(ZeroLengthPath path, EstimateContext context) {
+	private EstimateCandidate uncertainEquality(ZeroLengthPath path, EstimateContext context, EndpointDomain basis) {
 		double invocations = context.invocationCount();
-		double domain = Math.max(globalDistinct(QuadProbe.SUBJECT), globalDistinct(QuadProbe.OBJECT));
+		double domain = Math.max(basis.subjectPoint(), basis.objectPoint());
 		double rows = Math.min(invocations, positive(invocations / positive(domain)));
 		RowEvidence evidence = new RowEvidence(rows, 0.0d, invocations, 0.2d, false, context.snapshotIdentity(),
 				context.snapshotVersion(), "lmdb-zero-length-path");
 		BagEstimate estimate = bag(path.getSubjectVar(), path.getObjectVar(), rows, rows, rows, true, true, context,
 				"lmdb-zero-length-path");
 		return new EstimateCandidate(estimate, evidence,
-				synopsis == null ? EstimateCandidate.Kind.HEURISTIC : EstimateCandidate.Kind.SYNOPSIS,
+				basis.kind(),
 				context.snapshotVersion(), RowScope.FOR_CONTEXT);
 	}
 
-	private double endpointDistinct(StatementPattern step, EstimateContext context, int projectedComponent,
-			double fallbackRows) {
-		if (synopsis == null) {
-			return positive(fallbackRows);
-		}
-		QuadProbe base = LmdbStorageEstimatorEvidence.probe(step, context);
-		if (base.isBound(projectedComponent)) {
-			return 1.0d;
-		}
-		QuadProbe projection = new QuadProbe(base.boundMask(), projectedComponent, base.subjectId(),
-				base.predicateId(), base.objectId(), base.contextId(), base.snapshotIdentity());
-		QuadEvidence evidence = synopsis.probe(projection);
-		return evidence.distribution()
-				.map(distribution -> positive(distribution.distinctRows()))
-				.orElseGet(() -> positive(fallbackRows));
+	private static double endpointPoint(double mapped, double storageRows) {
+		return positive(Double.isFinite(mapped) ? Math.min(mapped, storageRows) : storageRows);
 	}
 
-	private double globalDistinct(int projectedComponent) {
-		if (synopsis == null) {
-			return 1.0d;
+	record EndpointDomain(double subjectEstimate, double objectEstimate, double statementPoint, double statementUpper) {
+		double subjectPoint() {
+			return positive(Double.isFinite(subjectEstimate) ? subjectEstimate : statementPoint);
 		}
-		QuadEvidence evidence = synopsis.probe(new QuadProbe(0, projectedComponent, 0L, 0L, 0L, 0L,
-				synopsis.snapshotIdentity()));
-		return evidence.distribution().map(distribution -> positive(distribution.distinctRows())).orElse(1.0d);
+
+		double objectPoint() {
+			return positive(Double.isFinite(objectEstimate) ? objectEstimate : statementPoint);
+		}
+
+		EstimateCandidate.Kind kind() {
+			return Double.isFinite(subjectEstimate) || Double.isFinite(objectEstimate)
+					? EstimateCandidate.Kind.SYNOPSIS
+					: EstimateCandidate.Kind.HEURISTIC;
+		}
 	}
 
 	private static double rows(double directRows, long minLength, double distinctSubjects, double distinctObjects,

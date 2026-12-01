@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorPersistenceLocation;
+import org.eclipse.rdf4j.sail.lmdb.estimation.EstimatorSidecar.Channel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -202,6 +203,7 @@ class LmdbSnapshotGrowthTest {
 			initial.init();
 			initial.shutDown();
 			Files.writeString(logical, "unowned legacy file");
+			Files.writeString(storeDirectory.resolve("join-estimator.rjes.filters"), "foreign filter occupant");
 		}
 		LmdbStore store = new LmdbStore(storeDirectory.toFile(), config);
 		store.init();
@@ -212,9 +214,9 @@ class LmdbSnapshotGrowthTest {
 			var storeId = saved.savedStoreId();
 			assertNotNull(storeId, "the alternate cache must be authenticated against the durable store identity");
 			EstimatorPersistenceLocation location = EstimatorPersistenceLocation.forStore(logical, storeId);
-			var resolved = location.resolve(true);
+			var resolved = location.resolve(true, Channel.FILTER);
 			assertEquals(alternate, resolved.alternate());
-			location.prepareDirectory(resolved);
+			Files.createDirectories(resolved.directory());
 			Files.writeString(resolved.directory().resolve("unfinished.tmp"), "partial derived state");
 			Path cacheRoot = alternate ? resolved.directory().getParent() : resolved.directory();
 			Path unrelated = Files.createDirectory(storeDirectory.resolve(".rdf4j-estimator-unowned"));

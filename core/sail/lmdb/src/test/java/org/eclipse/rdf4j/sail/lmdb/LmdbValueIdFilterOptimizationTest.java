@@ -62,8 +62,8 @@ class LmdbValueIdFilterOptimizationTest {
 				connection.add(VF.createIRI("http://example.com/s/literal"), MIXED_OBJECT, literalObject);
 				connection.add(VF.createIRI("http://example.com/s/bnode"), MIXED_OBJECT, bnodeObject);
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 				ValueStore valueStore = (ValueStore) store.getBackingStore().getValueFactory();
 				String idTypes = "idTypes: iri=" + ValueIds.getIdType(valueStore.getId(iriObject))
 						+ ", literal=" + ValueIds.getIdType(valueStore.getId(literalObject))
@@ -114,8 +114,8 @@ class LmdbValueIdFilterOptimizationTest {
 				connection.add(VF.createIRI("http://example.com/s/bnode"), MIXED_OBJECT, bnodeObject);
 				connection.add(VF.createIRI("http://example.com/s/driver"), IRI_OBJECT, iriObject);
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = String.join("\n",
 						"SELECT ?o WHERE {",
@@ -168,8 +168,8 @@ class LmdbValueIdFilterOptimizationTest {
 				connection.add(VF.createIRI("http://example.com/s/string"), MIXED_OBJECT, stringObject);
 				connection.add(VF.createIRI("http://example.com/s/iri"), MIXED_OBJECT, iriObject);
 				connection.commit();
-				LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-				LmdbPlannerAwait.awaitSketchesReady(store);
+				LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
+				LmdbPlannerAwait.awaitFrontierStatisticsIfConfigured(store);
 
 				String query = String.join("\n",
 						"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>",

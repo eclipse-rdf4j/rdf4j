@@ -251,7 +251,7 @@ class LmdbFrontierReadOwnershipContractTest {
 				Read read = fixture.read(FrontierLeafProbe.BOTH_PLANES, null, null)) {
 			LmdbEvaluationStatistics published = read.statistics;
 			LmdbEvaluationStatistics standalone = new LmdbEvaluationStatistics(read.runtime.valueStore(),
-					read.runtime.physicalTripleStore(), null, null, null,
+					read.runtime.physicalTripleStore(), null, null,
 					new LmdbStatementPatternCardinalitySource(read.runtime.valueStore(),
 							read.runtime.physicalTripleStore()),
 					null, read.runtime.frontierSettings(), () -> true, () -> true, read.runtime.statisticsService());
@@ -278,7 +278,7 @@ class LmdbFrontierReadOwnershipContractTest {
 		try (Fixture fixture = new Fixture(root, nativeEvaluation);
 				Read read = fixture.read(FrontierLeafProbe.BOTH_PLANES, null, null)) {
 			LmdbEvaluationStatistics standalone = new LmdbEvaluationStatistics(read.runtime.valueStore(),
-					read.runtime.physicalTripleStore(), null, null, null,
+					read.runtime.physicalTripleStore(), null, null,
 					new LmdbStatementPatternCardinalitySource(read.runtime.valueStore(),
 							read.runtime.physicalTripleStore()),
 					null, read.runtime.frontierSettings(), () -> true, () -> true, read.runtime.statisticsService());

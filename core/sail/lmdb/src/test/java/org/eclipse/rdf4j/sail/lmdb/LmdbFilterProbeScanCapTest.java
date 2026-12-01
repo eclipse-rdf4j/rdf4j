@@ -171,7 +171,7 @@ class LmdbFilterProbeScanCapTest {
 								: rows(delivered)));
 		LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(
 				dataDir.resolve("join-estimator.rjes"), tripleStore, valueStore, false, 0L, 0, false,
-				() -> SNAPSHOT, 0, () -> false);
+				() -> SNAPSHOT, () -> false);
 		LmdbSailStore.DatasetAdmission admission = mock(LmdbSailStore.DatasetAdmission.class);
 		LmdbSailStore.ReadView view = mock(LmdbSailStore.ReadView.class);
 		ValueStore.ReadSnapshot values = mock(ValueStore.ReadSnapshot.class);

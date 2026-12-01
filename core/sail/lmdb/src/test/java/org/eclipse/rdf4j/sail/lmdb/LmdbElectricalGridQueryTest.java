@@ -13,7 +13,6 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -30,12 +29,14 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Preserves the electrical-grid result regression through the replacement of the legacy sketch planner. */
+/** Preserves the electrical-grid result regression with and without mapped Frontier statistics. */
 class LmdbElectricalGridQueryTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
@@ -47,23 +48,21 @@ class LmdbElectricalGridQueryTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void optimizedElectricalGridQueryReturnsExpectedDistinctEntityCount(boolean estimatorEnabled,
+	void optimizedElectricalGridQueryReturnsExpectedDistinctEntityCount(boolean frontierEnabled,
 			@TempDir File directory) {
 		LmdbStore store = new LmdbStore(directory, new LmdbStoreConfig("spoc,ospc,psoc")
-				.setSketchEstimatorEnabled(estimatorEnabled)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L));
-		if (estimatorEnabled) {
+				.setFrontierEstimatorMode(
+						frontierEnabled ? FrontierEstimatorMode.AUTHORITATIVE : FrontierEstimatorMode.OFF));
+		if (frontierEnabled) {
 			store.setExperimentalQueryOptimizations(true);
 		}
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		if (estimatorEnabled) {
-			assertSketchFixtureProfile(store);
-		}
 		try {
 			loadGrid(repository);
-			if (estimatorEnabled) {
-				assertTrue(store.forceFlushSketchEstimator());
+			if (frontierEnabled) {
+				assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			}
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				String plan = connection.prepareTupleQuery(query()).explain(Explanation.Level.Optimized).toString();
@@ -126,17 +125,4 @@ class LmdbElectricalGridQueryTest {
 				""";
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

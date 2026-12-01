@@ -120,8 +120,7 @@ class LmdbOperatorFeedbackPlanningTest {
 	@Test
 	void secondPlanUsesLeftJoinOperatorFeedbackForBoundOptionalFanout(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -129,8 +128,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertEquals(EXPECTED_LEFT_JOIN_ROWS, count(connection, leftJoinFanoutQuery()));
@@ -149,19 +146,16 @@ class LmdbOperatorFeedbackPlanningTest {
 	@Test
 	void persistedOperatorFeedbackIgnoresMetadataTimestampChanges(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		config.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		awaitStartupMaintenance(store);
-		assertSketchFixtureProfile(store);
+		assertLearnedFeedbackFixture(store);
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertEquals(EXPECTED_LEFT_JOIN_ROWS, count(connection, leftJoinFanoutQuery()));
 				connection.prepareTupleQuery(leftJoinFanoutQuery()).explain(Explanation.Level.Telemetry);
@@ -173,7 +167,7 @@ class LmdbOperatorFeedbackPlanningTest {
 			repository.shutDown();
 		}
 
-		Path snapshot = dataDir.toPath().resolve("join-estimator.rjes").resolve("synopsis-v8.bin");
+		Path snapshot = dataDir.toPath().resolve("join-estimator.rjes.operators");
 		FileTime originalTimestamp = Files.getLastModifiedTime(snapshot);
 		Files.setLastModifiedTime(snapshot, FileTime.fromMillis(originalTimestamp.toMillis() + 5_000L));
 
@@ -181,9 +175,8 @@ class LmdbOperatorFeedbackPlanningTest {
 		SailRepository reopenedRepository = new SailRepository(reopened);
 		reopenedRepository.init();
 		awaitStartupMaintenance(reopened);
-		assertSketchFixtureProfile(reopened);
+		assertLearnedFeedbackFixture(reopened);
 		try {
-			LmdbPlannerAwait.awaitSketchesReady(reopened);
 			try (SailRepositoryConnection connection = reopenedRepository.getConnection()) {
 				assertFusedOperatorCostPath(
 						connection.prepareTupleQuery(leftJoinFanoutQuery())
@@ -201,7 +194,6 @@ class LmdbOperatorFeedbackPlanningTest {
 	void snapshotOnlyPlanningNeverConsultsOperatorFeedback(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true)
 				.setSketchEstimatorEvidenceMode("snapshot-only");
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
@@ -210,8 +202,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertEquals(EXPECTED_LEFT_JOIN_ROWS, count(connection, leftJoinFanoutQuery()));
 				connection.prepareTupleQuery(leftJoinFanoutQuery()).explain(Explanation.Level.Telemetry);
@@ -234,8 +224,7 @@ class LmdbOperatorFeedbackPlanningTest {
 	@Disabled("Disabled until we can verify if this test is correct or not")
 	void secondPlanUsesUnionOperatorFeedbackForOptionalUnionFanout(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -243,8 +232,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertEquals(EXPECTED_OPTIONAL_UNION_ROWS, count(connection, optionalUnionFanoutQuery()));
@@ -268,8 +255,7 @@ class LmdbOperatorFeedbackPlanningTest {
 	@Test
 	void operatorFeedbackPlanExposesLearnedQError(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -277,8 +263,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				assertEquals(EXPECTED_LEFT_JOIN_ROWS, count(connection, leftJoinFanoutQuery()));
@@ -308,8 +292,7 @@ class LmdbOperatorFeedbackPlanningTest {
 	@Disabled("Disabled until we can verify if this test is correct or not")
 	void operatorFeedbackFusionKeepsLearnedFilterSourcesInCostPath(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
-				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true);
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF);
 		LmdbStore store = new LmdbStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -317,8 +300,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 
 			String query = filteredLeftJoinFanoutQuery();
 			Filter filter = firstFilter(query);
@@ -357,7 +338,6 @@ class LmdbOperatorFeedbackPlanningTest {
 			throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,ospc,psoc,posc")
 				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
-				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingMaxMillisPerCycle(0L);
 		LmdbStore store = new LmdbStore(dataDir, config);
@@ -367,8 +347,6 @@ class LmdbOperatorFeedbackPlanningTest {
 
 		try {
 			loadSparseOptionalFanout(repository);
-			LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
-			LmdbPlannerAwait.awaitSketchesReady(store);
 
 			String query = filteredLeftJoinFanoutQuery();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -599,10 +577,12 @@ class LmdbOperatorFeedbackPlanningTest {
 		}
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
+	private static void assertLearnedFeedbackFixture(LmdbStore store) {
 		try {
 			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
+			assertNotNull(((LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics())
+					.estimatorRuntime()
+					.feedback());
 		} catch (AssertionError failure) {
 			try {
 				store.shutDown();

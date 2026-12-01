@@ -37,7 +37,7 @@ class LmdbFrontierMedicalLeafIT {
 		MedicalState state = new MedicalState();
 		state.themeName = Theme.MEDICAL_RECORDS.name();
 		state.z_queryIndex = 2;
-		state.sketchEstimatorEnabled = false;
+
 		state.loadSelectedThemeOnly = false;
 		state.rebuildStoreBeforeSetup = true;
 		state.frontierHeapBudgetBytes = 2L * 1024L * 1024L * 1024L;

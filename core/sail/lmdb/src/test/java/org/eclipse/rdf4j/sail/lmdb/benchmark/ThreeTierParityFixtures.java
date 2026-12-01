@@ -206,7 +206,7 @@ final class ThreeTierParityFixtures {
 	private static Fixture openTheme(ThreeTierRegime regime) {
 		// Sketch estimation stays off, matching ThemeQueryBenchmark's default, so the numbers are comparable with the
 		// recorded theme results and so this harness never writes estimator metadata into the shared store.
-		LmdbStoreConfig config = regime.applyTo(ConfigUtil.createConfig().setSketchEstimatorEnabled(false));
+		LmdbStoreConfig config = regime.applyTo(ConfigUtil.createConfig());
 		File storeDirectory = themeStoreDirectory();
 		verifyThemeStore(storeDirectory, config);
 		// No temporary directory: the theme store is shared and clean-protected, so it is never deleted here.

@@ -126,7 +126,7 @@ class LmdbStoreConfigTest {
 	}
 
 	@Test
-	void sketchEstimatorThrottleDefaultsToCurrentRebuildBudget() {
+	void retiredSketchEstimatorThrottleUsesCompatibilityDefaults() {
 		LmdbStoreConfig config = new LmdbStoreConfig();
 		assertThat(invokeLongGetter(config, "getSketchEstimatorThrottleEveryN")).isEqualTo(1024L * 1024L);
 		assertThat(invokeLongGetter(config, "getSketchEstimatorThrottleMillis")).isEqualTo(2L);
@@ -215,14 +215,14 @@ class LmdbStoreConfigTest {
 	@ValueSource(longs = { 0, 1, 2048 })
 	void testThatLmdbStoreConfigParseAndExportSketchEstimatorThrottleEveryN(final long throttleEveryN) {
 		testParseAndExportReflectiveLong(SKETCH_ESTIMATOR_THROTTLE_EVERY_N, Values.literal(throttleEveryN),
-				"getSketchEstimatorThrottleEveryN", throttleEveryN, true);
+				"getSketchEstimatorThrottleEveryN", LmdbStoreConfig.SKETCH_ESTIMATOR_THROTTLE_EVERY_N, false);
 	}
 
 	@ParameterizedTest
 	@ValueSource(longs = { 0, 1, 25 })
 	void testThatLmdbStoreConfigParseAndExportSketchEstimatorThrottleMillis(final long throttleMillis) {
 		testParseAndExportReflectiveLong(SKETCH_ESTIMATOR_THROTTLE_MILLIS, Values.literal(throttleMillis),
-				"getSketchEstimatorThrottleMillis", throttleMillis, true);
+				"getSketchEstimatorThrottleMillis", LmdbStoreConfig.SKETCH_ESTIMATOR_THROTTLE_MILLIS, false);
 	}
 
 	@ParameterizedTest

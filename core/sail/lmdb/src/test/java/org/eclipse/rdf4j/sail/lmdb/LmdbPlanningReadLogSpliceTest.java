@@ -183,7 +183,7 @@ class LmdbPlanningReadLogSpliceTest {
 
 	private static LmdbFilterSelectivityStats filters(Path directory) {
 		return new LmdbFilterSelectivityStats(directory.resolve("read-log-splice.rjes"), mock(TripleStore.class),
-				mock(ValueStore.class), false, 0L, 0, false, () -> new SketchSnapshotIdentity(1L, 2L, 3L), 0,
+				mock(ValueStore.class), false, 0L, 0, false, () -> new SketchSnapshotIdentity(1L, 2L, 3L),
 				() -> true, () -> 0L);
 	}
 }

@@ -39,15 +39,16 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * End-to-end activation tests for packed predicate-object range guarantees: stored ranges must drive packed planning
- * (contradiction, tautology, and anchor alternatives) with observable proof output, never silently.
+ * (contradiction, tautology, and anchor alternatives) with observable proof output. Exact search exercises the rule
+ * even when the query is cheap enough for automatic planning to keep its first safe plan.
  */
+@SetSystemProperty(key = LmdbCascadesOptimizer.MODE_PROPERTY, value = "exact")
 class LmdbPackedPredicateRangePlanningTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
@@ -58,7 +59,6 @@ class LmdbPackedPredicateRangePlanningTest {
 	private static final IRI RIGHT_PREDICATE = VF.createIRI("http://example.com/rightInt");
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void exhaustiveSubjectKeysRespectPredicateGraphAndChangingReadPlanes(@TempDir File dataDir) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -124,7 +124,6 @@ class LmdbPackedPredicateRangePlanningTest {
 	}
 
 	@Test
-	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void fixedObjectsRestrictSubjectsOfTheirPredicateAcrossContexts(@TempDir File dataDir) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -679,13 +678,6 @@ class LmdbPackedPredicateRangePlanningTest {
 		LmdbStore sail = (LmdbStore) repository.getSail();
 		// Stored-domain proofs become available when their audited table and qualifier finish publication.
 		LmdbTestUtil.awaitPostReadyInitialization(sail, 30, java.util.concurrent.TimeUnit.SECONDS);
-		SketchBasedJoinEstimator estimator = sail.getBackingStore().getSketchBasedJoinEstimator();
-		if (estimator != null) {
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
-		}
-		LmdbPlannerAwait.awaitSketchesReady(sail);
 	}
 
 	private static String explainOptimized(SailRepository repository, String query) {

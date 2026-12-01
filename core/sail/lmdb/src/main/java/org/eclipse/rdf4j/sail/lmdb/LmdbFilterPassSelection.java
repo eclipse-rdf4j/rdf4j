@@ -35,9 +35,6 @@ final class LmdbFilterPassSelection {
 		if (statistics == null) {
 			return best == null ? unknownFilterPass() : best;
 		}
-		if (pattern != null) {
-			best = prefer(validOrNull(statistics.estimateSnapshotFilterPass(filter, pattern)), best);
-		}
 		if (!adaptiveEvidenceAllowed) {
 			return best == null ? unknownFilterPass() : best;
 		}

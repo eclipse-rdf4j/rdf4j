@@ -59,7 +59,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
 import org.eclipse.rdf4j.sail.lmdb.estimation.QuadSnapshotIdentity;
 import org.eclipse.rdf4j.sail.lmdb.estimation.RowEvidence;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
@@ -244,7 +243,7 @@ class LmdbEstimationEngineTest {
 		JoinFactorCostModel.CostContext context = JoinFactorCostModel.CostContext.of(Set.of("value"), 1_000.0d,
 				40.0d, true);
 
-		var estimate = new LmdbEstimatorRuntime(null, null, null, null, null, null, null)
+		var estimate = new LmdbEstimatorRuntime(null, null, null, null, null, null)
 				.factorCost(values, context)
 				.orElseThrow();
 
@@ -272,7 +271,7 @@ class LmdbEstimationEngineTest {
 		left.setBindingSets(leftRows);
 		right.setBindingSets(rightRows);
 
-		var estimate = new LmdbEstimatorRuntime(null, null, null, null, null, null, null)
+		var estimate = new LmdbEstimatorRuntime(null, null, null, null, null, null)
 				.factorCost(new Join(left, right), JoinFactorCostModel.CostContext.of(Set.of(), 1.0d, 1.0d, false))
 				.orElseThrow();
 
@@ -579,34 +578,6 @@ class LmdbEstimationEngineTest {
 		assertEquals(7.0d, exact.rows());
 	}
 
-	@Test
-	void repeatedQuadVariablesBecomeOneCanonicalEqualityProbe() {
-		StatementPattern repeated = new StatementPattern(new Var("node"), new Var("p", P1), new Var("node"),
-				new Var("graph"));
-		QuadProbe probe = LmdbStorageEstimatorEvidence.probe(repeated,
-				EstimateContext.root(repeated, IDENTITY, 4L));
-
-		assertTrue(probe.isBound(QuadProbe.PREDICATE));
-		assertTrue(probe.hasEqualityConstraints());
-		assertEquals(probe.subjectId(), probe.objectId());
-		assertEquals(QuadProbe.SUBJECT | QuadProbe.OBJECT | QuadProbe.CONTEXT, probe.projectedMask());
-	}
-
-	@Test
-	void outerBoundJoinKeyRemainsProjectedWithoutConcreteValue() {
-		StatementPattern conditionedLookup = new StatementPattern(new Var("condition"), new Var("p", P1),
-				new Var("code", VF.createLiteral("DX-200")));
-		EstimateContext context = EstimateContext.root(conditionedLookup, IDENTITY, 4L)
-				.withBoundNames(Set.of("condition"));
-
-		QuadProbe probe = LmdbStorageEstimatorEvidence.probe(conditionedLookup, context);
-
-		assertEquals(QuadProbe.PREDICATE | QuadProbe.OBJECT, probe.boundMask());
-		assertEquals(QuadProbe.SUBJECT, probe.projectedMask(),
-				"An outer-bound variable has no concrete value in the synopsis probe, so its distribution must remain "
-						+ "projected for join-key cardinality and fanout estimation");
-	}
-
 	private static StatementPattern pattern(String subject, IRI predicate, String object) {
 		return new StatementPattern(new Var(subject), new Var("p", predicate), new Var(object));
 	}
@@ -743,8 +714,8 @@ class LmdbEstimationEngineTest {
 								new FrontierLeafEstimate(1.0d, 0.0d, Double.MAX_VALUE, 0.0d, "declined",
 										FrontierFallbackReason.GENERATION_TOO_STALE));
 					}
-					LmdbStorageEstimatorEvidence source = new LmdbStorageEstimatorEvidence(values, cardinalities,
-							null, null, null, null, null, statistics, mode);
+					LmdbStorageEstimatorEvidence source = new LmdbStorageEstimatorEvidence(values, cardinalities, null,
+							null, null, null, statistics, mode);
 					List<EstimateCandidate> candidates = source.leafCandidates(pattern, context);
 					assertEquals(1, candidates.size());
 					EstimateCandidate candidate = candidates.getFirst();

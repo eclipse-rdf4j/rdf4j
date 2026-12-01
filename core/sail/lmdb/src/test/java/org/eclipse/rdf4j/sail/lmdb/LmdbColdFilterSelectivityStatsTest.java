@@ -14,28 +14,22 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.math.BigInteger;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
-import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.ValueConstant;
-import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
@@ -44,12 +38,10 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchFootprint;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class LmdbColdFilterSelectivityStatsTest {
-	private static final String COLD_SYNOPSIS_FILE = "join-estimator.rjes.cold";
 	private static final String FILTER_SIDECAR_FILE = "join-estimator.rjes.filters";
 
 	private static final String QUERY = """
@@ -63,9 +55,8 @@ class LmdbColdFilterSelectivityStatsTest {
 	void snapshotOnlyPlanningNeverSamplesOrPersistsAdaptiveFilterEvidence(@TempDir File dataDir) {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setTripleIndexes("spoc")
-				.setSketchEstimatorEnabled(true)
 				.setSketchEstimatorEvidenceMode("snapshot-only")
-				.setSketchEstimatorColdSynopsisCapacity(0)
+
 				.setOptimizerSamplingEnabled(true)
 				.setOptimizerSamplingMaxMillis(1_000L)
 				.setOptimizerSamplingMaxRows(4_096)
@@ -73,7 +64,6 @@ class LmdbColdFilterSelectivityStatsTest {
 		LmdbStore store = initializedStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
 		try {
 			loadRows(repository, 64);
 			store.getBackingStore().getEvaluationStatistics().getCardinality(firstFilter(QUERY));
@@ -89,15 +79,13 @@ class LmdbColdFilterSelectivityStatsTest {
 	void snapshotOnlyPlanningNeverQueuesBackgroundFilterSampling(@TempDir File dataDir) {
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setTripleIndexes("spoc")
-				.setSketchEstimatorEnabled(true)
 				.setSketchEstimatorEvidenceMode("snapshot-only")
-				.setSketchEstimatorColdSynopsisCapacity(0)
+
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingEnabled(true);
 		LmdbStore store = initializedStore(dataDir, config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
 		try {
 			loadRows(repository, 64);
 			store.getBackingStore().getEvaluationStatistics().getCardinality(firstFilter(QUERY));
@@ -110,116 +98,12 @@ class LmdbColdFilterSelectivityStatsTest {
 	}
 
 	@Test
-	void completeColdSynopsisSurvivesRestartAndIsExactInSnapshotOnlyMode(@TempDir File dataDir) throws Exception {
-		LmdbStoreConfig config = coldSnapshotOnlyConfig(256);
-		LmdbStore writer = new LmdbStore(dataDir, config);
-		writer.setExperimentalQueryOptimizations(true);
-		SailRepository repository = new SailRepository(writer);
-		repository.init();
-		LmdbTestUtil.awaitPostReadyInitialization(writer, 30, TimeUnit.SECONDS);
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 64);
-			rebuildAndPersist(writer);
-			assertTrue(writer.forceFlushSketchEstimator());
-			assertTrue(writer.awaitSketchesReady(10, TimeUnit.SECONDS));
-		} finally {
-			repository.shutDown();
-		}
-
-		LmdbStore reopened = new LmdbStore(dataDir, coldSnapshotOnlyConfig(256));
-		reopened.setExperimentalQueryOptimizations(true);
-		reopened.init();
-		assertSketchFixtureProfile(reopened);
-		try {
-			assertTrue(reopened.awaitSketchesReady(10, TimeUnit.SECONDS));
-			EvaluationStatistics.FilterPassEstimate estimate = reopened.getBackingStore()
-					.getEvaluationStatistics()
-					.estimateFilterPass(firstFilter(QUERY));
-
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate.getSource());
-			assertEquals(0.5d, estimate.getPassRatio(), 0.000_001d);
-			assertEquals(64L, estimate.getEvidenceCount());
-			SketchFootprint footprint = reopened.getColdFilterSynopsisFootprint().orElseThrow();
-			assertEquals(64, footprint.retainedRows());
-			assertEquals(64L, footprint.totalRows());
-			assertTrue(footprint.complete());
-			assertTrue(footprint.serializedBytes() <= 512L * 1024L);
-			assertTrue(footprint.builderPlusPublishedPeakPrimitiveBytes() <= 1024L * 1024L);
-		} finally {
-			reopened.shutDown();
-		}
-	}
-
-	@Test
-	void fewerThanThirtyTwoMatchingRowsFallsBackToHeuristics(@TempDir File dataDir) throws Exception {
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(64));
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 31);
-			rebuildAndPersist(store);
-
-			EvaluationStatistics.FilterPassEstimate estimate = estimate(store, QUERY);
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate.getSource());
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource());
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
-	void incompleteZeroRequiresTwoHundredFiftySixMatchingRows(@TempDir File dataDir) throws Exception {
-		String zeroQuery = QUERY.replace("\"keep\"", "\"missing\"");
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(128));
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 300);
-			rebuildAndPersist(store);
-
-			EvaluationStatistics.FilterPassEstimate estimate = estimate(store, zeroQuery);
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate.getSource());
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource());
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
-	void incompleteZeroAtTwoHundredFiftySixRowsRetainsUncertainty(@TempDir File dataDir) throws Exception {
-		String zeroQuery = QUERY.replace("\"keep\"", "\"missing\"");
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(256));
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 300);
-			rebuildAndPersist(store);
-
-			EvaluationStatistics.FilterPassEstimate estimate = estimate(store, zeroQuery);
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource());
-			assertEquals(0.0d, estimate.getPassRatio(), 0.0d);
-			assertEquals(256L, estimate.getEvidenceCount());
-			assertTrue(estimate.isSampledZero());
-			assertTrue(estimate.getUpper95PassRatio() > 0.0d);
-			assertTrue(estimate.getPlanningPassRatio() > 0.0d);
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
 	void nondeterministicFunctionsCannotProduceExactFilterEvidence(@TempDir File dataDir) throws Exception {
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(64));
+		LmdbStore store = initializedStore(dataDir, snapshotOnlyConfig());
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
 		try {
 			loadRows(repository, 64);
-			rebuildAndPersist(store);
 
 			for (String condition : List.of(
 					"RAND() < 0.0",
@@ -238,84 +122,6 @@ class LmdbColdFilterSelectivityStatsTest {
 	}
 
 	@Test
-	void laterAdditionInvalidatesColdSynopsisWithoutForcingAnotherRebuild(@TempDir File dataDir) throws Exception {
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(256));
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 64);
-			rebuildAndPersist(store);
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate(store, QUERY).getSource());
-
-			try (var connection = repository.getConnection()) {
-				ValueFactory vf = repository.getValueFactory();
-				connection.add(vf.createIRI("urn:test:later"), vf.createIRI("urn:test:cold-value"),
-						vf.createLiteral("keep"));
-			}
-			assertTrue(store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty());
-
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate(store, QUERY).getSource());
-			assertFalse(Files.exists(dataDir.toPath().resolve(COLD_SYNOPSIS_FILE)));
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
-	void deletionInvalidatesColdSynopsis(@TempDir File dataDir) throws Exception {
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(256));
-		SailRepository repository = new SailRepository(store);
-		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 64);
-			rebuildAndPersist(store);
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate(store, QUERY).getSource());
-
-			try (var connection = repository.getConnection()) {
-				ValueFactory vf = repository.getValueFactory();
-				connection.remove(vf.createIRI("urn:test:row:0"), vf.createIRI("urn:test:cold-value"), null);
-			}
-
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate(store, QUERY).getSource());
-		} finally {
-			repository.shutDown();
-		}
-	}
-
-	@Test
-	void corruptPersistedSynopsisFailsClosedWithoutBlockingPrimarySnapshot(@TempDir File dataDir) throws Exception {
-		LmdbStore writer = initializedStore(dataDir, coldSnapshotOnlyConfig(256));
-		SailRepository repository = new SailRepository(writer);
-		repository.init();
-		LmdbTestUtil.awaitPostReadyInitialization(writer, 30, TimeUnit.SECONDS);
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
-		try {
-			loadRows(repository, 64);
-			rebuildAndPersist(writer);
-		} finally {
-			repository.shutDown();
-		}
-
-		Path synopsisPath = dataDir.toPath().resolve(COLD_SYNOPSIS_FILE);
-		byte[] corrupt = Files.readAllBytes(synopsisPath);
-		corrupt[corrupt.length / 2] ^= 0x01;
-		Files.write(synopsisPath, corrupt);
-
-		LmdbStore reopened = initializedStore(dataDir, coldSnapshotOnlyConfig(256));
-		reopened.init();
-		assertSketchFixtureProfile(reopened);
-		try {
-			assertTrue(reopened.awaitSketchesReady(10, TimeUnit.SECONDS));
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT,
-					estimate(reopened, QUERY).getSource());
-		} finally {
-			reopened.shutDown();
-		}
-	}
-
-	@Test
 	void longLegalLiteralPersistsWithoutModifiedUtfEncoding(@TempDir File dataDir) throws Exception {
 		String longValue = "x".repeat(70_000);
 		String query = """
@@ -324,10 +130,9 @@ class LmdbColdFilterSelectivityStatsTest {
 					FILTER(STRLEN(STR(?value)) > 65535)
 				}
 				""";
-		LmdbStore writer = initializedStore(dataDir, coldSnapshotOnlyConfig(64));
+		LmdbStore writer = initializedStore(dataDir, snapshotOnlyConfig());
 		SailRepository repository = new SailRepository(writer);
 		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
 		try {
 			ValueFactory vf = repository.getValueFactory();
 			try (var connection = repository.getConnection()) {
@@ -338,29 +143,27 @@ class LmdbColdFilterSelectivityStatsTest {
 				}
 				connection.commit();
 			}
-			rebuildAndPersist(writer);
 		} finally {
 			repository.shutDown();
 		}
 
-		LmdbStore reopened = initializedStore(dataDir, coldSnapshotOnlyConfig(64));
-		reopened.init();
-		assertSketchFixtureProfile(reopened);
+		LmdbStore reopened = initializedStore(dataDir, snapshotOnlyConfig());
+		SailRepository reopenedRepository = new SailRepository(reopened);
 		try {
-			assertTrue(reopened.awaitSketchesReady(10, TimeUnit.SECONDS));
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate(reopened, query).getSource());
-			assertEquals(1.0d, estimate(reopened, query).getPassRatio(), 0.0d);
+			try (var connection = reopenedRepository.getConnection();
+					var results = connection.prepareTupleQuery(query).evaluate()) {
+				assertEquals(32L, results.stream().count());
+			}
 		} finally {
-			reopened.shutDown();
+			reopenedRepository.shutDown();
 		}
 	}
 
 	@Test
 	void rdfExpressionSemanticsAndNamedContextsStayCorrelated(@TempDir File dataDir) throws Exception {
-		LmdbStore store = initializedStore(dataDir, coldSnapshotOnlyConfig(512));
+		LmdbStore store = initializedStore(dataDir, snapshotOnlyConfig());
 		SailRepository repository = new SailRepository(store);
 		repository.init();
-		assertSketchFixtureProfile((LmdbStore) repository.getSail());
 		try {
 			ValueFactory vf = repository.getValueFactory();
 			IRI numeric = vf.createIRI("urn:test:numeric");
@@ -392,20 +195,19 @@ class LmdbColdFilterSelectivityStatsTest {
 				connection.add(vf.createIRI("urn:test:default-only"), contextual, vf.createLiteral("value"));
 				connection.commit();
 			}
-			rebuildAndPersist(store);
 
-			assertExactHalf(store,
+			assertHalfOfFixtureMatches(repository,
 					"SELECT * WHERE { ?s <urn:test:numeric> ?value . FILTER(?value = 9007199254740993) }");
-			assertExactHalf(store,
+			assertHalfOfFixtureMatches(repository,
 					"SELECT * WHERE { ?s <urn:test:language> ?value . FILTER(LANGMATCHES(LANG(?value), \"en\")) }");
-			assertExactHalf(store,
+			assertHalfOfFixtureMatches(repository,
 					"""
 							SELECT * WHERE {
 								?s <urn:test:regex> ?value .
 								FILTER(REGEX(STR(?value), "^yes") || CONTAINS(STR(?value), "maybe") && STRENDS(STR(?value), "tail"))
 							}
 							""");
-			assertExactHalf(store,
+			assertHalfOfFixtureMatches(repository,
 					"SELECT * WHERE { ?s <urn:test:edge> ?o . FILTER(?s = ?o) }");
 			String graphQuery = """
 					SELECT * WHERE {
@@ -413,16 +215,15 @@ class LmdbColdFilterSelectivityStatsTest {
 						FILTER(?g = <urn:test:graph:one>)
 					}
 					""";
-			// Exercise the native provider's physical single-pattern contract without an ambient GRAPH wrapper.
-			StatementPattern named = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
-					Var.of("s"), Var.of("p", contextual), Var.of("value"), Var.of("g"));
-			Filter physical = new Filter(named,
-					new Compare(Var.of("g"), new ValueConstant(graphOne), Compare.CompareOp.EQ));
-			PlanningGraphDomains.capture(physical, PlanningGraphDomain.defaultGraph());
-			assertExactHalf(store, physical, graphQuery);
-
-			// The original parsed GRAPH remains ACTIVE and cannot borrow this physical provider's certainty.
-			Filter active = firstFilter(graphQuery);
+			// A filter inside GRAPH must respect its active named graph during planning.
+			Filter active = firstFilter("""
+					SELECT * WHERE {
+						GRAPH <urn:test:graph:one> {
+							?s <urn:test:contextual> ?value .
+							FILTER(?value = "value")
+						}
+					}
+					""");
 			assertEquals(PlanningGraphDomain.Kind.ACTIVE, PlanningGraphDomains.domain(active).kind());
 			EvaluationStatistics.FilterPassEstimate activeEstimate = store.getBackingStore()
 					.getEvaluationStatistics()
@@ -455,12 +256,10 @@ class LmdbColdFilterSelectivityStatsTest {
 		}
 	}
 
-	private static LmdbStoreConfig coldSnapshotOnlyConfig(int capacity) {
+	private static LmdbStoreConfig snapshotOnlyConfig() {
 		return new LmdbStoreConfig()
 				.setTripleIndexes("spoc")
-				.setSketchEstimatorEnabled(true)
 				.setSketchEstimatorEvidenceMode("snapshot-only")
-				.setSketchEstimatorColdSynopsisCapacity(capacity)
 				.setOptimizerSamplingEnabled(false)
 				.setBackgroundRawSamplingEnabled(false);
 	}
@@ -471,29 +270,15 @@ class LmdbColdFilterSelectivityStatsTest {
 		return store;
 	}
 
-	private static void rebuildAndPersist(LmdbStore store) throws Exception {
-		LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-		var estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-		estimator.rebuild();
-		assertTrue(estimator.persistIfDirty());
-		assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
+	private static void assertHalfOfFixtureMatches(SailRepository repository, String query) {
+		try (var connection = repository.getConnection();
+				var results = connection.prepareTupleQuery(query).evaluate()) {
+			assertEquals(32L, results.stream().count(), query);
+		}
 	}
 
 	private static EvaluationStatistics.FilterPassEstimate estimate(LmdbStore store, String query) {
 		return store.getBackingStore().getEvaluationStatistics().estimateFilterPass(firstFilter(query));
-	}
-
-	private static void assertExactHalf(LmdbStore store, String query) {
-		assertExactHalf(store, firstFilter(query), query);
-	}
-
-	private static void assertExactHalf(LmdbStore store, Filter filter, String query) {
-		EvaluationStatistics.FilterPassEstimate estimate = store.getBackingStore()
-				.getEvaluationStatistics()
-				.estimateFilterPass(filter);
-		assertEquals(EvaluationStatistics.FilterPassEstimate.Source.EXACT, estimate.getSource(), query);
-		assertEquals(0.5d, estimate.getPassRatio(), 0.000_001d, query);
-		assertEquals(64L, estimate.getEvidenceCount(), query);
 	}
 
 	private static void loadRows(SailRepository repository, int count) {
@@ -511,7 +296,8 @@ class LmdbColdFilterSelectivityStatsTest {
 
 	private static Filter firstFilter(String query) {
 		Filter[] found = new Filter[1];
-		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		TupleExpr root = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null,
+				QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.GRAPH)).getTupleExpr();
 		// These owned complete queries use the local default dataset; explicit GRAPH nodes retain ACTIVE scope.
 		PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -526,17 +312,4 @@ class LmdbColdFilterSelectivityStatsTest {
 		return found[0];
 	}
 
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
-		}
-	}
 }

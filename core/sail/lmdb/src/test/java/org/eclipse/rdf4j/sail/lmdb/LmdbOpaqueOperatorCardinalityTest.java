@@ -73,7 +73,7 @@ class LmdbOpaqueOperatorCardinalityTest {
 			}
 			connection.commit();
 		}
-		LmdbPlannerAwait.rebuildSketchesIfEnabled(store);
+		LmdbPlannerAwait.rebuildFrontierStatisticsIfConfigured(store);
 		statistics = store.getBackingStore().getEvaluationStatistics();
 	}
 
@@ -140,7 +140,7 @@ class LmdbOpaqueOperatorCardinalityTest {
 	@Test
 	void tripleReferenceProxyCannotPromoteUnknownOrActiveGraphAuthority() {
 		LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
-		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(null, null, null, null, null, cardinalities, null);
+		LmdbEstimatorRuntime runtime = new LmdbEstimatorRuntime(null, null, null, null, cardinalities, null);
 		TripleRef unknown = new TripleRef(new Var("s"), new Var("p", NAME),
 				new Var("o", VF.createLiteral("name1")), new Var("t"));
 		runtime.estimate(unknown);

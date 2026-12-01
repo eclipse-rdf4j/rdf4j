@@ -17,41 +17,23 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.DataOutputStream;
 import java.io.File;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.QueryLanguage;
-import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
-import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
-import org.eclipse.rdf4j.query.parser.QueryParserUtil;
-import org.eclipse.rdf4j.repository.sail.SailRepository;
-import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadProbe;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadSnapshotIdentity;
-import org.eclipse.rdf4j.sail.lmdb.estimation.QuadValueHash;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
@@ -63,75 +45,12 @@ class LmdbSailStoreEstimatorPersistenceTest {
 	private static final IRI PREDICATE = VF.createIRI("urn:persistence:predicate");
 
 	@Test
-	void versionEightSnapshotRestartsWithStableIdentity(@TempDir File dataDir) throws Exception {
-		QuadSnapshotIdentity writtenIdentity;
-		LmdbStore writer = open(dataDir);
-		try {
-			addRows(writer, 3);
-			assertTrue(writer.forceFlushSketchEstimator());
-			SketchBasedJoinEstimator estimator = writer.getBackingStore().getSketchBasedJoinEstimator();
-			assertEquals(3.0d, predicateRows(estimator));
-			writtenIdentity = estimator.quadSnapshotIdentity();
-		} finally {
-			writer.shutDown();
-		}
-		Path snapshot = snapshot(dataDir);
-		assertTrue(Files.isRegularFile(snapshot));
-		LmdbStore reader = open(dataDir);
-		try {
-			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(reader);
-			assertTrue(reader.awaitSketchesReady(10, TimeUnit.SECONDS));
-			SketchBasedJoinEstimator estimator = reader.getBackingStore().getSketchBasedJoinEstimator();
-			assertEquals(writtenIdentity.storeIdHigh(), estimator.quadSnapshotIdentity().storeIdHigh());
-			assertEquals(writtenIdentity.storeIdLow(), estimator.quadSnapshotIdentity().storeIdLow());
-			assertEquals(3.0d, predicateRows(estimator));
-			assertEquals(3L, exactStatementCount(reader));
-		} finally {
-			reader.shutDown();
-		}
-	}
-
-	@Test
-	void corruptPayloadRebuildsFromLmdbWithoutChangingResults(@TempDir File dataDir) throws Exception {
-		QuadSnapshotIdentity writtenIdentity;
-		LmdbStore writer = open(dataDir);
-		try {
-			addRows(writer, 4);
-			assertTrue(writer.forceFlushSketchEstimator());
-			writtenIdentity = writer.getBackingStore().getSketchBasedJoinEstimator().quadSnapshotIdentity();
-		} finally {
-			writer.shutDown();
-		}
-		Path snapshot = snapshot(dataDir);
-		byte[] bytes = Files.readAllBytes(snapshot);
-		bytes[bytes.length - Long.BYTES - 1] ^= 0x5a;
-		Files.write(snapshot, bytes);
-		LmdbStore reader = open(dataDir);
-		try {
-			assertTrue(reader.forceFlushSketchEstimator());
-			SketchBasedJoinEstimator estimator = reader.getBackingStore().getSketchBasedJoinEstimator();
-			assertNotNull(estimator);
-			assertEquals(writtenIdentity.storeIdHigh(), estimator.quadSnapshotIdentity().storeIdHigh());
-			assertEquals(writtenIdentity.storeIdLow(), estimator.quadSnapshotIdentity().storeIdLow());
-			assertEquals(4.0d, predicateRows(estimator));
-			assertEquals(4L, exactStatementCount(reader));
-		} finally {
-			reader.shutDown();
-		}
-	}
-
-	@Test
-	void noneIsolationRollbackKeepsReadyEstimatorWhenPendingRowNeverPublishes(@TempDir File dataDir)
+	void noneIsolationRollbackKeepsOnlyTheCommittedSeed(@TempDir File dataDir)
 			throws Exception {
 		LmdbStore store = open(dataDir);
 		try {
 			assertTrue(store.awaitIndexRebuild(30, TimeUnit.SECONDS));
 			addRows(store, 1);
-			assertTrue(store.forceFlushSketchEstimator());
-			SketchBasedJoinEstimator estimator = store.getBackingStore().getSketchBasedJoinEstimator();
-			estimator.stop();
-			estimator.setRebuildAllowedSupplier(() -> false);
-			assertTrue(estimator.isReadyNonBlocking());
 			long checkpointsBefore = store.getBackingStore().noneIngestionMetrics().checkpoints();
 			IRI pending = VF.createIRI("urn:persistence:pending-rollback");
 			try (NotifyingSailConnection connection = store.getConnection()) {
@@ -141,12 +60,9 @@ class LmdbSailStoreEstimatorPersistenceTest {
 						"a single default-bulk row must stay in the pending batch");
 				connection.rollback();
 			}
-			assertTrue(estimator.isReadyNonBlocking(),
-					"discarding an unpublished pending row must not invalidate the ready estimator");
-			assertEquals(1.0d, predicateRows(estimator), 0.0d,
-					"the ready unified snapshot must contain only the committed seed row");
 			try (NotifyingSailConnection connection = store.getConnection()) {
 				assertFalse(connection.hasStatement(pending, PREDICATE, null, false));
+				assertEquals(1L, connection.size());
 			}
 		} finally {
 			store.shutDown();
@@ -159,7 +75,6 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		try {
 			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			addRows(store, 1);
-			assertTrue(store.forceFlushSketchEstimator());
 			LmdbSailStore backingStore = store.getBackingStore();
 			IRI rolledBack = VF.createIRI("urn:persistence:direct-rollback");
 			IRI committed = VF.createIRI("urn:persistence:direct-after-rollback");
@@ -181,8 +96,6 @@ class LmdbSailStoreEstimatorPersistenceTest {
 				assertTrue(connection.hasStatement(committed, PREDICATE, null, false));
 				assertFalse(connection.hasStatement(rolledBack, PREDICATE, null, false));
 			}
-			assertTrue(store.forceFlushSketchEstimator());
-			assertEquals(2.0d, predicateRows(backingStore.getSketchBasedJoinEstimator()), 0.0d);
 			assertEquals(2L, exactStatementCount(store));
 		} finally {
 			store.shutDown();
@@ -190,12 +103,10 @@ class LmdbSailStoreEstimatorPersistenceTest {
 	}
 
 	private static LmdbStore open(File dataDir) {
-		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc").setSketchEstimatorEnabled(true)
-				.setSketchEstimatorMemoryBudgetBytes(4L * 1024L * 1024L));
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		store.setExperimentalQueryOptimizations(true);
 		store.init();
 		LmdbGcTestMaintenance.awaitPostReady(store);
-		assertSketchFixtureProfile(store);
 		return store;
 	}
 
@@ -222,30 +133,6 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		return count;
 	}
 
-	private static double predicateRows(SketchBasedJoinEstimator estimator) {
-		QuadProbe probe = new QuadProbe(QuadProbe.PREDICATE, QuadProbe.OBJECT, 0L, QuadValueHash.hash(PREDICATE), 0L,
-				0L, estimator.quadSnapshotIdentity());
-		return estimator.synopsisService().probe(probe).rows().estimate();
-	}
-
-	private static Path snapshot(File dataDir) {
-		return dataDir.toPath().resolve("join-estimator.rjes/synopsis-v8.bin");
-	}
-
-	private static final String ESTIMATOR_PROPERTY_PREFIX = "org.eclipse.rdf4j.query.algebra.evaluation.sketch.SketchBasedJoinEstimator.";
-
-	private static final String SNAPSHOT_FILE = "join-estimator.rjes";
-
-	private static final String SNAPSHOT_METADATA_FILE = "metadata.bin";
-
-	private static final String FILTER_SNAPSHOT_FILE = SNAPSHOT_FILE + ".filters";
-
-	private static final String LEARNED_FILTER_QUERY = "SELECT * WHERE { VALUES ?target { \"u0\" \"u1\" } "
-			+ "?s <urn:test:name> ?name . FILTER(?name = ?target) }";
-
-	private static final String SAMPLED_FILTER_QUERY = "SELECT * WHERE { ?s <urn:test:name> ?name . "
-			+ "FILTER(?name IN (\"u0\", \"u1\")) }";
-
 	@Test
 	void commitSucceedsWhenLegacyEstimatorFileIsIgnored(@TempDir(cleanup = CleanupMode.NEVER) File dataDir)
 			throws Exception {
@@ -257,11 +144,11 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		LmdbStore initialized = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		initialized.init();
 		initialized.shutDown();
-		Path legacy = dataDir.toPath().resolve(SNAPSHOT_FILE);
+		Path legacy = dataDir.toPath().resolve("join-estimator.rjes");
 		writeLegacySnapshot(legacy);
 		byte[] originalLegacyBytes = Files.readAllBytes(legacy);
 
-		LmdbStore store = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		try (AutoCloseable preserveLegacy = () -> {
 			assertTrue(Files.isRegularFile(legacy), "the legacy file must remain at its original path");
 			assertArrayEquals(originalLegacyBytes, Files.readAllBytes(legacy),
@@ -279,7 +166,7 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		assertArrayEquals(originalLegacyBytes, Files.readAllBytes(legacy),
 				"opening and closing the store must preserve every legacy byte");
 
-		LmdbStore reopened = new LmdbStore(dataDir, sketchEnabledConfig("spoc"));
+		LmdbStore reopened = new LmdbStore(dataDir, new LmdbStoreConfig("spoc"));
 		reopened.init();
 		try {
 			try (NotifyingSailConnection conn = reopened.getConnection()) {
@@ -287,151 +174,12 @@ class LmdbSailStoreEstimatorPersistenceTest {
 						"Committed data must remain visible after reopening the store");
 			}
 			LmdbTestUtil.awaitPostReadyInitialization(reopened, 10, TimeUnit.SECONDS);
-			assertTrue(reopened.forceFlushSketchEstimator());
-			reopened.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
 		} finally {
 			reopened.shutDown();
 		}
 		assertTrue(Files.isRegularFile(legacy));
 		assertArrayEquals(originalLegacyBytes, Files.readAllBytes(legacy),
-				"rebuild and persistence must not replace the original legacy file");
-	}
-
-	private static LmdbStoreConfig sketchEnabledConfig(String tripleIndexes) {
-		LmdbStoreConfig config = new LmdbStoreConfig(tripleIndexes).setNativeEvaluationEnabled(true)
-				.setSketchEstimatorEnabled(true);
-		config.setExperimentalQueryOptimizations(true);
-		return config;
-	}
-
-	private static Object invokeConfig(LmdbStoreConfig config, String methodName, Class<?> parameterType, Object value)
-			throws Exception {
-		Method method = LmdbStoreConfig.class.getMethod(methodName, parameterType);
-		return assertDoesNotThrow(() -> method.invoke(config, value));
-	}
-
-	private static Object objectField(Object target, String name) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		return field.get(target);
-	}
-
-	private static void assertNoDeclaredField(Object target, String name) {
-		assertThrows(NoSuchFieldException.class, () -> target.getClass().getDeclaredField(name),
-				"LMDB sinks should not retain estimator-owned state in field " + name);
-	}
-
-	private static void setObjectField(Object target, String name, Object value) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		field.set(target, value);
-	}
-
-	private static int pendingIncrementalStatementQueueSize(SketchBasedJoinEstimator estimator) throws Exception {
-		Object[] queues = (Object[]) objectField(estimator, "incrementalStatementQueues");
-		int pending = 0;
-		for (Object queue : queues) {
-			pending += ((List<?>) objectField(queue, "updates")).size();
-		}
-		return pending;
-	}
-
-	private static Object component(Object stateComponents, String component) throws Exception {
-		Field field = stateComponents.getClass().getDeclaredField(component);
-		field.setAccessible(true);
-		return field.get(stateComponents);
-	}
-
-	private static int componentArrayLength(Object stateComponents, String component) throws Exception {
-		return ((AtomicReferenceArray<?>) component(stateComponents, component)).length();
-	}
-
-	private static int configuredBucketCount(String propertyName, int configValue) {
-		String value = System.getProperty(ESTIMATOR_PROPERTY_PREFIX + propertyName);
-		return value == null ? configValue : Integer.parseInt(value);
-	}
-
-	private static void withEstimatorProperty(String name, String value, ThrowingRunnable runnable) throws Exception {
-		String key = ESTIMATOR_PROPERTY_PREFIX + name;
-		String previous = System.getProperty(key);
-		System.setProperty(key, value);
-		try {
-			runnable.run();
-		} finally {
-			if (previous == null) {
-				System.clearProperty(key);
-			} else {
-				System.setProperty(key, previous);
-			}
-		}
-	}
-
-	private static File estimatorStore(File dataDir) {
-		return new File(dataDir, SNAPSHOT_FILE);
-	}
-
-	private static File estimatorMetadata(File dataDir) {
-		return new File(estimatorStore(dataDir), SNAPSHOT_METADATA_FILE);
-	}
-
-	private static void loadNameData(SailRepository repository) {
-		SimpleValueFactory vf = SimpleValueFactory.getInstance();
-		IRI name = vf.createIRI("urn:test:name");
-		try (SailRepositoryConnection connection = repository.getConnection()) {
-			connection.begin(IsolationLevels.NONE);
-			for (int i = 0; i < 8; i++) {
-				connection.add(vf.createIRI("urn:test:user:" + i), name, vf.createLiteral("u" + i));
-			}
-			connection.commit();
-		}
-	}
-
-	private static void loadPredicateData(SailRepository repository, IRI predicate) {
-		SimpleValueFactory vf = SimpleValueFactory.getInstance();
-		try (SailRepositoryConnection connection = repository.getConnection()) {
-			connection.begin(IsolationLevels.NONE);
-			for (int i = 0; i < 4; i++) {
-				connection.add(vf.createIRI("urn:test:custom:subject:" + i), predicate, vf.createLiteral("value-" + i));
-			}
-			connection.commit();
-		}
-	}
-
-	private static void recordLearnedFilterPassRatio(LmdbStore store, Filter filter) {
-		store.getBackingStore().getEvaluationStatistics().recordFilterOutcome(filter, 2L, 6L);
-	}
-
-	private static Filter firstFilter(String query) {
-		ParsedTupleQuery parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
-		Filter[] found = new Filter[1];
-		parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
-
-			@Override
-			public void meet(Filter node) {
-				if (found[0] == null) {
-					found[0] = node;
-				}
-				super.meet(node);
-			}
-		});
-		return found[0];
-	}
-
-	private static StatementPattern firstStatementPattern(IRI predicate) {
-		ParsedTupleQuery parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
-				"SELECT * WHERE { ?s <" + predicate.stringValue() + "> ?o . }", null);
-		StatementPattern[] found = new StatementPattern[1];
-		parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
-
-			@Override
-			public void meet(StatementPattern node) {
-				if (found[0] == null) {
-					found[0] = node;
-				}
-				super.meet(node);
-			}
-		});
-		return found[0];
+				"the writer must preserve the original legacy file");
 	}
 
 	private static void writeLegacySnapshot(Path snapshot) throws Exception {
@@ -439,26 +187,6 @@ class LmdbSailStoreEstimatorPersistenceTest {
 		try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(snapshot))) {
 			out.write(new byte[] { 'R', 'J', 'E', 'S' });
 			out.writeByte(1);
-		}
-	}
-
-	@FunctionalInterface
-	private interface ThrowingRunnable {
-
-		void run() throws Exception;
-	}
-
-	private static void assertSketchFixtureProfile(LmdbStore store) {
-		try {
-			assertTrue(store.getQueryExecutionPolicy().experimentalQueryOptimizations());
-			assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator());
-		} catch (AssertionError failure) {
-			try {
-				store.shutDown();
-			} catch (RuntimeException | Error closeFailure) {
-				failure.addSuppressed(closeFailure);
-			}
-			throw failure;
 		}
 	}
 }

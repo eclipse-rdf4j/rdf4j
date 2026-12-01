@@ -43,7 +43,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 
 /**
  * Differential support for packed-rule semantics on LMDB: identical data is loaded into an LMDB store and the LMDB
@@ -103,13 +103,7 @@ final class LmdbPackedRuleDifferentialSupport {
 
 	static void makeReady(SailRepository repository) {
 		LmdbStore sail = (LmdbStore) repository.getSail();
-		SketchBasedJoinEstimator estimator = sail.getBackingStore().getSketchBasedJoinEstimator();
-		if (estimator != null) {
-			estimator.stop();
-			estimator.rebuild();
-			LmdbPlannerAwait.awaitEstimatorReady(estimator);
-		}
-		LmdbPlannerAwait.awaitSketchesReady(sail);
+		assertEquals(FrontierStatisticsAvailability.READY, sail.rebuildFrontierStatistics().availability());
 	}
 
 	static String explain(SailRepository repository, String query) {

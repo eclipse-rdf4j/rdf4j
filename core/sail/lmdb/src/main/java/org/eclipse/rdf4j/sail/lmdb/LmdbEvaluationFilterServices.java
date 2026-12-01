@@ -32,7 +32,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
-import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 
 /** Filter estimation and runtime-target policy behind the statistics interface adapter. */
 final class LmdbEvaluationFilterServices {
@@ -41,23 +40,22 @@ final class LmdbEvaluationFilterServices {
 	private LmdbFilterOutcomeFeedbackDescriptor.ReadIdentity readIdentity;
 	private final LmdbEstimatorRuntime runtime;
 	private final LmdbFilterSelectivityStats initialFilterStatistics;
-	private final SketchBasedJoinEstimator estimator;
 	private final BooleanSupplier adaptiveEvidenceAllowedSupplier;
 	private final Supplier<LmdbFeedbackReadAuthority.Publication> feedbackAuthority;
 
 	LmdbEvaluationFilterServices(LmdbEstimatorRuntime runtime, LmdbFilterSelectivityStats filterStatistics,
-			SketchBasedJoinEstimator estimator, BooleanSupplier adaptiveEvidenceAllowedSupplier) {
-		this(runtime, filterStatistics, estimator, adaptiveEvidenceAllowedSupplier, null);
+			BooleanSupplier adaptiveEvidenceAllowedSupplier) {
+		this(runtime, filterStatistics, adaptiveEvidenceAllowedSupplier, null);
 	}
 
 	LmdbEvaluationFilterServices(LmdbEstimatorRuntime runtime, LmdbFilterSelectivityStats filterStatistics,
-			SketchBasedJoinEstimator estimator, BooleanSupplier adaptiveEvidenceAllowedSupplier,
+			BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LmdbLearnedFilterSelectivity learned) {
-		this(runtime, filterStatistics, estimator, adaptiveEvidenceAllowedSupplier, learned, () -> () -> true);
+		this(runtime, filterStatistics, adaptiveEvidenceAllowedSupplier, learned, () -> () -> true);
 	}
 
 	LmdbEvaluationFilterServices(LmdbEstimatorRuntime runtime, LmdbFilterSelectivityStats filterStatistics,
-			SketchBasedJoinEstimator estimator, BooleanSupplier adaptiveEvidenceAllowedSupplier,
+			BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LmdbLearnedFilterSelectivity learned, Supplier<LmdbFeedbackReadAuthority.Publication> feedbackAuthority) {
 		this.learned = learned;
 		if (learned != null) {
@@ -65,7 +63,6 @@ final class LmdbEvaluationFilterServices {
 		}
 		this.runtime = runtime;
 		this.initialFilterStatistics = filterStatistics;
-		this.estimator = estimator;
 		this.adaptiveEvidenceAllowedSupplier = adaptiveEvidenceAllowedSupplier;
 		this.feedbackAuthority = feedbackAuthority;
 	}
@@ -181,8 +178,7 @@ final class LmdbEvaluationFilterServices {
 	}
 
 	private boolean nativeOutcomeAllowed() {
-		return adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed()
-				&& (estimator == null || estimator.adaptiveEvidenceAllowed());
+		return adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed();
 	}
 
 	private boolean optionalOutcomeAllowed() {
@@ -228,8 +224,7 @@ final class LmdbEvaluationFilterServices {
 		if (!LmdbPlanningGraphEvidence.allows(filter)) {
 			return heuristic;
 		}
-		boolean adaptiveEvidenceAllowed = adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed()
-				&& (estimator == null || estimator.adaptiveEvidenceAllowed());
+		boolean adaptiveEvidenceAllowed = adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed();
 		EvaluationStatistics.FilterPassEstimate best = LmdbFilterPassSelection.bestAvailable(filterStatistics(), filter,
 				pattern, heuristic,
 				adaptiveEvidenceAllowed);
@@ -279,7 +274,6 @@ final class LmdbEvaluationFilterServices {
 		LmdbFilterSelectivityStats filterStatistics = filterStatistics();
 		RuntimeFeedbackContract contract = filter == null ? null : filter.getRuntimeFeedbackContract();
 		if (learned != null && adaptiveEvidenceAllowed() && runtime.adaptiveEvidenceAllowed()
-				&& (estimator == null || estimator.adaptiveEvidenceAllowed())
 				&& filter != null && LmdbPlanningGraphEvidence.allows(filter)
 				&& contract != null && contract.admits(RuntimeFeedbackContract.ADMIT_FILTER)
 				&& contract.dataEpoch() == runtime.snapshotVersion()

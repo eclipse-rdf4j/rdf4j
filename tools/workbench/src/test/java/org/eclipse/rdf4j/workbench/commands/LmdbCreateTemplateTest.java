@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.repository.sail.config.SailRepositoryConfig;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.sail.config.DelegatingSailImplConfig;
 import org.eclipse.rdf4j.sail.config.SailImplConfig;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.shacl.ShaclSailValidationException;
 import org.eclipse.rdf4j.sail.shacl.config.ShaclSailConfig;
@@ -84,6 +85,15 @@ class LmdbCreateTemplateTest {
 
 	@ParameterizedTest(name = "{0}")
 	@MethodSource("lmdbTemplates")
+	void combinationsDoNotAdvertiseRetiredSketchSettings(String type) throws IOException {
+		CreateTemplateConfig template = CreateServlet.getCreateTemplate(type);
+		assertThat(template.getFields()).noneMatch(field -> field.getProperty() != null
+				&& field.getProperty().startsWith("lmdb:sketchEstimator"));
+		assertThat(template.render(defaultValues(template))).doesNotContain("lmdb:sketchEstimator");
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("lmdbTemplates")
 	void combinationsRetainLmdbFieldsAndApplySubmittedSettings(String type) throws Exception {
 		CreateTemplateConfig template = CreateServlet.getCreateTemplate(type);
 		CreateTemplateConfig baseline = CreateServlet.getCreateTemplate("lmdb");
@@ -117,7 +127,11 @@ class LmdbCreateTemplateTest {
 		values.put("Value DB size", "33554432");
 		values.put("Query Evaluation Mode", "STRICT");
 		values.put("Graph join optimization", "OFF");
-		values.put("Sketch estimator enabled", CreateTemplateConfig.UNSET_VALUE);
+		values.put("Frontier estimator mode", "SHADOW");
+		values.put("Frontier synopsis budget bytes", "67108864");
+		values.put("Predicate guarantee index", "false");
+		values.put("Predicate guarantee rebuild on startup", "false");
+		values.put("Predicate guarantee excluded predicates", "urn:workbench:volatile");
 
 		LocalRepositoryManager manager = new LocalRepositoryManager(dataDir.toFile());
 		try {
@@ -137,6 +151,11 @@ class LmdbCreateTemplateTest {
 			assertThat(lmdb.getValueDBSize()).isEqualTo(33554432L);
 			assertThat(lmdb.getGraphJoinOptimization()).isEqualTo(GraphJoinOptimization.OFF);
 			assertThat(lmdb.getDefaultQueryEvaluationMode()).contains(QueryEvaluationMode.STRICT);
+			assertThat(lmdb.getFrontierEstimatorMode()).isEqualTo(FrontierEstimatorMode.SHADOW);
+			assertThat(lmdb.getFrontierSynopsisBudgetBytes()).isEqualTo(67108864L);
+			assertThat(lmdb.getPredicateGuaranteeIndexEnabled()).isFalse();
+			assertThat(lmdb.getPredicateGuaranteeIndexAutoRebuild()).isFalse();
+			assertThat(lmdb.getPredicateGuaranteeExcludedPredicateSet()).containsExactly("urn:workbench:volatile");
 			assertThat(template.render(values)).doesNotContain("lmdb:sketchEstimatorEnabled");
 		} finally {
 			manager.shutDown();

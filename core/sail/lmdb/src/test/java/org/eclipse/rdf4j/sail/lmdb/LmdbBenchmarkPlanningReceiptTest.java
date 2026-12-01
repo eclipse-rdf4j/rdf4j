@@ -89,7 +89,7 @@ class LmdbBenchmarkPlanningReceiptTest {
 			LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
 			when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(10.0d);
 			LmdbEvaluationStatistics statistics = new LmdbEvaluationStatistics(
-					null, null, null, null, null, cardinalities, new PackedPlanCache(16, 1));
+					null, null, null, null, cardinalities, new PackedPlanCache(16, 1));
 			LmdbCascadesOptimizer optimizer = new LmdbCascadesOptimizer(statistics, false);
 			var cold = optimizer.optimizeWithResult(new QueryRoot(join()), null, EmptyBindingSet.getInstance());
 			assertNotNull(cold.cascadesPlan());
@@ -377,7 +377,7 @@ class LmdbBenchmarkPlanningReceiptTest {
 		String previousTimeout = System.setProperty(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY, "60000");
 		LmdbStatementPatternCardinalitySource cardinalities = mock(LmdbStatementPatternCardinalitySource.class);
 		when(cardinalities.estimateForPlanning(any(StatementPattern.class))).thenReturn(10.0d);
-		var statistics = new LmdbEvaluationStatistics(null, null, null, null, null, cardinalities,
+		var statistics = new LmdbEvaluationStatistics(null, null, null, null, cardinalities,
 				new PackedPlanCache(16, 1));
 		var optimizer = new LmdbCascadesOptimizer(statistics, false);
 		AtomicInteger optimizations = new AtomicInteger();

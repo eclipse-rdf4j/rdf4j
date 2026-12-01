@@ -19,7 +19,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -48,7 +47,7 @@ class LmdbLegacyLogicalIdentityTest {
 		Files.write(temporary.resolve("original-policy.bytes"), originalPolicy);
 		LmdbLegacyV4TestFixture.install(directory);
 		UUID identity;
-		Path alternate = null;
+
 		CapturingStore store = new CapturingStore(directory, config(estimation));
 		SailRepository first = open(store);
 		try {
@@ -60,23 +59,6 @@ class LmdbLegacyLogicalIdentityTest {
 			try (var connection = first.getConnection()) {
 				connection.add(CanonicalIriCompatibilityProcess.CURRENT_SUBJECT,
 						CanonicalIriCompatibilityProcess.PREDICATE, CanonicalIriCompatibilityProcess.CURRENT_IRI);
-			}
-			if (estimation) {
-				assertNotNull(store.getBackingStore().getSketchBasedJoinEstimator(),
-						"experimental query optimizations must admit the requested sketch estimator");
-				assertTrue(store.forceFlushSketchEstimator());
-				store.getBackingStore().getSketchBasedJoinEstimator().persistIfDirty();
-				try (var paths = Files.list(directory)) {
-					List<Path> owned = paths.filter(p -> p.getFileName().toString().startsWith(".rdf4j-estimator-"))
-							.toList();
-					assertEquals(1, owned.size());
-					alternate = owned.getFirst();
-				}
-				assertTrue(Files.isRegularFile(alternate.resolve("owner")));
-				assertTrue(Files.isRegularFile(alternate.resolve("synopsis/synopsis-v8.bin")));
-			} else {
-				assertNull(store.getBackingStore().getSketchBasedJoinEstimator(),
-						"ordinary-policy control keeps experimental estimator disabled");
 			}
 			LmdbLegacyV4TestFixture.assertUnchanged(directory);
 		} finally {
@@ -92,19 +74,6 @@ class LmdbLegacyLogicalIdentityTest {
 				assertTrue(connection.hasStatement(CanonicalIriCompatibilityProcess.CURRENT_SUBJECT,
 						CanonicalIriCompatibilityProcess.PREDICATE, CanonicalIriCompatibilityProcess.CURRENT_IRI,
 						false));
-			}
-			if (estimation) {
-				assertNotNull(secondStore.getBackingStore().getSketchBasedJoinEstimator(),
-						"reopened experimental owner must reconstruct the estimator");
-				assertTrue(secondStore.forceFlushSketchEstimator());
-				assertTrue(Files.isRegularFile(alternate.resolve("owner")));
-				try (var paths = Files.list(directory)) {
-					assertEquals(1,
-							paths.filter(p -> p.getFileName().toString().startsWith(".rdf4j-estimator-")).count());
-				}
-			} else {
-				assertNull(secondStore.getBackingStore().getSketchBasedJoinEstimator(),
-						"reopened ordinary-policy control keeps the estimator disabled");
 			}
 			LmdbLegacyV4TestFixture.assertUnchanged(directory);
 		} finally {
