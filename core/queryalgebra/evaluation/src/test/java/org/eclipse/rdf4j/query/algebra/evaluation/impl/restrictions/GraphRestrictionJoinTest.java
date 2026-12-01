@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
@@ -63,6 +64,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -961,6 +963,23 @@ class GraphRestrictionJoinTest {
 		source.resetObservations();
 		assertThat(evaluate(source, parse("?s ?size ?o", query))).containsExactly(expected);
 		assertThat(source.accesses).contains(new Access(witness, probe, null, List.of(GRAPH)));
+	}
+
+	@Test
+	void optionalStatementOverwriteSurvivesFilterInlining() {
+		IRI leftValue = iri("left");
+		var left = new BindingSetAssignment();
+		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
+		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
+		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
+		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
+			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
+					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
+			var expected = evaluate(source, query.clone());
+			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
+			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
+			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+		}
 	}
 
 	private static void assertAliasRoute(RecordingTripleSource source, String query, Dataset dataset,

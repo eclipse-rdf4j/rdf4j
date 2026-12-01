@@ -20,6 +20,7 @@ import static org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries.initialMapping
 import static org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries.unsupportedBindings;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -107,20 +108,27 @@ final class ServiceBindingRewriter {
 				|| hasUnassuredSilentOutput(root, shared))) {
 			throw unsupportedBindings("SERVICE binding is not assured in the outer scope");
 		}
-		planner.preserveWildcard(root, outside);
 		return outside;
 	}
 
-	private void preserveWildcard(ASTQuery root, Set<String> outside) {
-		if (!(root instanceof ASTSelectQuery select) || !select.getSelect().isWildcard() || outside.isEmpty()) {
-			return;
+	static Set<ASTVar> receivingRowReads(ASTQueryContainer container, BindingSet bindings, boolean includeRoot) {
+		Set<ASTVar> rowReads = Collections.newSetFromMap(new IdentityHashMap<>());
+		var planner = new ServiceBindingRewriter(null, container, bindings, bindings.getBindingNames(), Map.of(),
+				null, rowReads);
+		if (includeRoot && container.getQuery().getWhereClause() != null) {
+			planner.planGroupReads(container.getQuery().getWhereClause(), RowBindings.EMPTY, RowBindings.EMPTY, true);
 		}
-		Set<String> visible = WildcardProjectionProcessor.visibleVariables(select, true);
-		int wildcard = serviceSource().wildcard();
-		if (wildcard < 0 || !visible.containsAll(outside)) {
-			throw unsupportedBindings("SELECT * would expose an additional input binding");
+		planner.collectReceivingRowReads(container.getQuery());
+		return rowReads;
+	}
+
+	private void collectReceivingRowReads(Node node) {
+		if (node instanceof ASTServiceGraphPattern service) {
+			planGroupReads(service.jjtGetChild(1), RowBindings.EMPTY, RowBindings.EMPTY, true);
 		}
-		edits.add(new SourceEdit(wildcard, wildcard + 1, projection(visible)));
+		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
+			collectReceivingRowReads(node.jjtGetChild(i));
+		}
 	}
 
 	private void visit(Node node) {
@@ -428,7 +436,7 @@ final class ServiceBindingRewriter {
 					// A possible output or transported selector must be read from the actual row.
 					resolvedReads.add(read);
 				}
-			} else {
+			} else if (edits != null) {
 				Value value = bindings.getValue(name);
 				// An IRI is valid in every triple component position. A literal can only be an object.
 				if (value instanceof IRI || value instanceof Literal && !tripleComponents.contains(name)) {
@@ -661,7 +669,7 @@ final class ServiceBindingRewriter {
 		return false;
 	}
 
-	private static boolean containsBlankNode(Value value) {
+	static boolean containsBlankNode(Value value) {
 		return value instanceof BNode || value instanceof TripleTerm triple
 				&& (containsBlankNode(triple.getSubject()) || containsBlankNode(triple.getObject()));
 	}

@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTRDFLiteral;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTSelectQuery;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTTriplesSameSubjectPath;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTTrue;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTVar;
@@ -62,21 +63,37 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
 import org.eclipse.rdf4j.query.parser.sparql.ast.TokenMgrError;
 import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 
-/** Selects whole binding names that can be removed without removing an observable variable or changing its scope. */
+/** Selects query binding serialization by the scopes that read the supplied values. */
 final class QueryBindingRewriter {
 
 	private QueryBindingRewriter() {
 	}
 
 	static String rewrite(String source, BindingSet bindings) {
+		return rewrite(source, bindings, null, false);
+	}
+
+	static String rewrite(String source, BindingSet bindings, String baseURI, boolean whereOnly) {
+		return rewrite(source, bindings, baseURI, whereOnly, false);
+	}
+
+	static String rewrite(String source, BindingSet bindings, String baseURI, boolean whereOnly,
+			boolean receivingService) {
 		Objects.requireNonNull(source);
 		Objects.requireNonNull(bindings);
 		if (bindings.isEmpty()) {
 			return source;
 		}
+		if (baseURI != null && baseURI.isEmpty()) {
+			baseURI = null;
+		}
 		try {
 			ASTQueryContainer syntax = SyntaxTreeBuilder.parseQuery(source);
 			ASTQuery root = syntax.getQuery();
+			if (whereOnly || receivingService || hasScopedInput(root, root, bindings, false)) {
+				return ScopedQueryBindingRewriter.rewrite(source, syntax, bindings, baseURI, whereOnly,
+						receivingService);
+			}
 			Set<String> candidates = new LinkedHashSet<>(bindings.getBindingNames());
 			if (!(root instanceof ASTAskQuery || root instanceof ASTSelectQuery || root instanceof ASTConstructQuery)
 					|| root instanceof ASTSelectQuery select && select.getSelect().isWildcard()
@@ -88,7 +105,7 @@ final class QueryBindingRewriter {
 			inspect(syntax, root, bindings, candidates, mentioned, locallyOwned, false);
 			candidates.retainAll(mentioned);
 			if (!locallyOwned.isEmpty()) {
-				checkLocalValues(syntax, bindings, locallyOwned);
+				checkLocalValues(syntax, bindings, locallyOwned, baseURI);
 			}
 			Map<String, String> substitutions = new LinkedHashMap<>();
 			MapBindingSet remaining = new MapBindingSet();
@@ -109,6 +126,27 @@ final class QueryBindingRewriter {
 		} catch (ParseException | TokenMgrError | VisitorException failure) {
 			throw new MalformedQueryException(failure.getMessage(), failure);
 		}
+	}
+
+	private static boolean hasScopedInput(Node node, ASTQuery root, BindingSet bindings, boolean scoped) {
+		if (node instanceof ASTServiceGraphPattern) {
+			// The existing SERVICE-only path remains available for receiving scopes without GRAPH.
+			return SPARQLQueries.containsType(node, ASTGraphGraphPattern.class);
+		}
+		if (node instanceof ASTGraphGraphPattern) {
+			// GRAPH can change a surrounding expression's binding frame even when the use is outside its body.
+			return true;
+		}
+		scoped |= node instanceof ASTQuery && node != root;
+		if (scoped && node instanceof ASTVar variable && bindings.hasBinding(variable.getName())) {
+			return true;
+		}
+		for (int index = 0; index < node.jjtGetNumChildren(); index++) {
+			if (hasScopedInput(node.jjtGetChild(index), root, bindings, scoped)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static void inspect(Node node, ASTQuery root, BindingSet bindings, Set<String> candidates,
@@ -151,7 +189,7 @@ final class QueryBindingRewriter {
 				&& group.jjtGetParent() == root.getWhereClause();
 	}
 
-	private static boolean plainPredicates(ASTTriplesSameSubjectPath triples) {
+	static boolean plainPredicates(ASTTriplesSameSubjectPath triples) {
 		if (triples.jjtGetNumChildren() != 2 || !(triples.jjtGetChild(1) instanceof ASTPropertyListPath property)) {
 			return false;
 		}
@@ -231,13 +269,12 @@ final class QueryBindingRewriter {
 		return false;
 	}
 
-	private static void checkLocalValues(ASTQueryContainer syntax, BindingSet bindings, Set<String> locallyOwned)
-			throws VisitorException {
-		// Resolve syntax-level escapes and explicit declarations, but construct only relevant VALUES cells.
-		// The caller may supply an external base URI that this source-only API does not know. Unrelated relative
-		// terms must remain untouched; a relative value in a bound column cannot be compared safely without its base.
+	private static void checkLocalValues(ASTQueryContainer syntax, BindingSet bindings, Set<String> locallyOwned,
+			String baseURI) throws VisitorException {
+		// Resolve syntax-level escapes and declarations, but construct only relevant VALUES cells.
+		// Without a known base, unrelated relative terms stay untouched and bound cells cannot be compared safely.
 		StringEscapesProcessor.process(syntax);
-		BaseDeclProcessor.process(syntax, null);
+		BaseDeclProcessor.process(syntax, baseURI);
 		PrefixDeclProcessor.process(syntax, Map.of());
 		checkLocalValues(syntax, bindings, locallyOwned, new TupleExprBuilder(SimpleValueFactory.getInstance()));
 	}

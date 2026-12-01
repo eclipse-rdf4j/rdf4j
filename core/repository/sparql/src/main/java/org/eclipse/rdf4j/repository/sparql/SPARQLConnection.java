@@ -782,7 +782,8 @@ public class SPARQLConnection extends AbstractRepositoryConnection implements Ht
 	public Update prepareUpdate(QueryLanguage ql, String update, String baseURI)
 			throws RepositoryException, MalformedQueryException {
 		if (SPARQL.equals(ql)) {
-			QueryParserUtil.parseUpdate(ql, update, baseURI);
+			String validationBase = baseURI == null || baseURI.isEmpty() ? client.getUpdateURL() : baseURI;
+			QueryParserUtil.parseUpdate(ql, update, validationBase);
 			return new SPARQLUpdate(client, baseURI, update);
 		}
 		throw new UnsupportedQueryLanguageException("Unsupported query language " + ql);
