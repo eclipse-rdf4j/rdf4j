@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinOrderPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
@@ -79,7 +80,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationE
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
-import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -859,10 +859,44 @@ class LmdbEvaluationStatisticsMemoizationTest {
 	}
 
 	@Test
+	void medicalAggregateRepreparesAfterSampleArrivalWhenLogRetentionIsDisabled() throws Exception {
+		verifyMedicalSampleWithoutLog(LmdbPlanCacheRevalidation.MAX_BYTES_PROPERTY, "0");
+	}
+
+	@Test
+	void medicalAggregateRepreparesAfterSampleArrivalWhenReadLogValidationIsDisabled() throws Exception {
+		verifyMedicalSampleWithoutLog(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "false");
+	}
+
+	private void verifyMedicalSampleWithoutLog(String property, String value) throws Exception {
+		String previous = System.setProperty(property, value);
+		try {
+			verifyMedicalAggregateUsesBackgroundSample(FrontierEstimatorMode.OFF);
+			verifyMedicalAggregateUsesBackgroundSample(FrontierEstimatorMode.AUTHORITATIVE);
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@Test
 	void medicalAggregateInFilterUsesBackgroundSampledRecordedOnSelectivityWhenForegroundSamplingDisabled()
 			throws Exception {
+		verifyMedicalAggregateUsesBackgroundSample(FrontierEstimatorMode.OFF);
+	}
+
+	@Test
+	void medicalAggregateUsesPrefixScopedSelectivityWithAuthoritativeFrontier() throws Exception {
+		verifyMedicalAggregateUsesBackgroundSample(FrontierEstimatorMode.AUTHORITATIVE);
+	}
+
+	private void verifyMedicalAggregateUsesBackgroundSample(FrontierEstimatorMode mode) throws Exception {
 		File dataDir = Files.createTempDirectory(temporaryRoot, "lmdb-eval-stats-medical-background-vote").toFile();
 		LmdbStoreConfig config = new LmdbStoreConfig()
+				.setFrontierEstimatorMode(mode)
 				.setNativeEvaluationEnabled(true)
 				.setSketchEstimatorEnabled(true)
 				.setOptimizerSamplingEnabled(false)
@@ -880,24 +914,24 @@ class LmdbEvaluationStatisticsMemoizationTest {
 					?date IN ("2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date>,
 						"2024-02-01"^^<http://www.w3.org/2001/XMLSchema#date>)
 					""".strip());
-			String query = medicalAggregateQuery(
-					"?date < \"2024-03-01\"^^<http://www.w3.org/2001/XMLSchema#date>");
+			String dateRange = "?date < \"2024-03-01\"^^<http://www.w3.org/2001/XMLSchema#date>";
+			String query = medicalAggregateQuery(dateRange);
+			String localQuery = "SELECT * WHERE { ?enc <http://example.com/theme/medical/recordedOn> ?date . FILTER("
+					+ dateRange + ") }";
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				assertFiniteInDeclinesRawSampling(backingStore, qualifiedFirstFilter(temporalInQuery));
 			}
-			TupleExpr optimized;
-			try (SailRepositoryConnection connection = repository.getConnection()) {
-				Explanation explanation = connection.prepareTupleQuery(QueryLanguage.SPARQL, query)
-						.explain(Explanation.Level.Optimized);
-				optimized = (TupleExpr) explanation.tupleExpr();
-			}
+			Filter before = recordedOnRangeFilter((TupleExpr) optimizedExplanation(repository, query).tupleExpr());
+			assertEquals("heuristic", before.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE));
 
+			String rangeKey = FilterSelectivityKeys.filterKeyFor(before.getCondition());
 			List<?> requests = peekBackgroundSamplingRequests(extractFilterSelectivityStats(backingStore));
 			assertTrue(requests.stream()
 					.anyMatch(request -> {
 						try {
 							return "http://example.com/theme/medical/recordedOn"
-									.equals(invokeString(request, "predicateIri"));
+									.equals(invokeString(request, "predicateIri"))
+									&& rangeKey.equals(invokeString(request, "filterKey"));
 						} catch (Exception e) {
 							throw new RuntimeException(e);
 						}
@@ -905,39 +939,54 @@ class LmdbEvaluationStatisticsMemoizationTest {
 					"Expected optimizer to queue background sampling for the recordedOn nonfinite range filter; requests="
 							+ requests);
 
-			Filter recordedOnFilter = findRecordedOnFilter(optimized);
-			assertNotNull(recordedOnFilter,
-					"Expected optimized plan to retain the recordedOn date constraint as a local filter");
+			if (mode == FrontierEstimatorMode.AUTHORITATIVE) {
+				TupleExpr warmAggregate = (TupleExpr) optimizedExplanation(repository, query).tupleExpr();
+				assertEquals("true", warmAggregate.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			}
+			// Warm a cacheable plan over the exact statement population the aggregate requested a sample of.
+			optimizedExplanation(repository, localQuery);
+			TupleExpr warm = (TupleExpr) optimizedExplanation(repository, localQuery).tupleExpr();
+			assertEquals("true", warm.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			Filter samplePopulation = recordedOnRangeFilter(warm);
+			assertInstanceOf(StatementPattern.class, samplePopulation.getArg());
+			assertEquals("heuristic",
+					samplePopulation.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE));
 			try (PlanningStatisticsRead read = openPlanningStatistics(sail)) {
 				assertTrue(runBackgroundFilterSamplingUntilSampled(backingStore, read.statistics(),
-						recordedOnFilter) > 0,
+						samplePopulation) > 0,
 						"Expected background cycle to sample the queued recordedOn filter");
 
 				EvaluationStatistics.FilterPassEstimate estimate = read.statistics()
-						.estimateFilterPass(recordedOnFilter);
+						.estimateFilterPass(samplePopulation);
 				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.SAMPLED, estimate.getSource(),
 						"Expected background sampling to make the recordedOn nonfinite range filter available to planning");
 				assertTrue(estimate.getPassRatio() > 0.0d && estimate.getPassRatio() < 0.5d,
 						"Expected Jan-Feb date filter to be more selective than handledBy/rdf:type scans");
 
-				TupleExpr optimizedAfterSampling;
-				String optimizedTextAfterSampling;
-				try (SailRepositoryConnection connection = repository.getConnection()) {
-					Explanation explanation = connection.prepareTupleQuery(QueryLanguage.SPARQL, query)
-							.explain(Explanation.Level.Optimized);
-					optimizedAfterSampling = (TupleExpr) explanation.tupleExpr();
-					optimizedTextAfterSampling = explanation.toString();
+				Explanation explanation = optimizedExplanation(repository, query);
+				String optimizedTextAfterSampling = explanation.toString();
+				TupleExpr aggregate = (TupleExpr) explanation.tupleExpr();
+				assertEquals("false", aggregate.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
+						"sample arrival requires the aggregate to be prepared with current evidence");
+				Filter after = recordedOnRangeFilter(aggregate);
+				TupleExpr replanned = (TupleExpr) optimizedExplanation(repository, localQuery).tupleExpr();
+				assertEquals("false", replanned.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"),
+						"sample arrival invalidates the cached statement-filter preparation");
+				assertUsesSample(recordedOnRangeFilter(replanned), estimate);
+				String source = after.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE);
+				boolean joinedPopulation = after.getArg() instanceof Join;
+				if (joinedPopulation) {
+					assertEquals("connected-prefix-independence-fallback",
+							after.getStringMetricPlanned("plannedFilterPassApplicability"),
+							"the provider pass ratio is only an independence estimate on the joined bag");
 				}
-				Filter recordedOnFilterAfterSampling = findRecordedOnFilter(optimizedAfterSampling);
-				assertNotNull(recordedOnFilterAfterSampling,
-						"Expected sampled optimized plan to retain the recordedOn date constraint");
-				assertEquals("sampled",
-						recordedOnFilterAfterSampling
-								.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE),
-						"Expected optimized plan telemetry to show sampled background selectivity");
-				assertTrue(optimizedTextAfterSampling.contains("filterSelectivitySource=sampled"),
-						"Expected Workbench text explain to show sampled selectivity for recordedOn\n"
-								+ optimizedTextAfterSampling);
+				if (mode == FrontierEstimatorMode.AUTHORITATIVE && joinedPopulation) {
+					assertEquals("heuristic", source, "Frontier owns the joined population estimate");
+				} else {
+					assertUsesSample(after, estimate);
+				}
+				assertTrue(optimizedTextAfterSampling.contains("filterSelectivitySource=" + source),
+						"Expected Workbench text explain to expose the selectivity source");
 				assertFalse(optimizedTextAfterSampling.contains("Filter (filterSelectivitySource=unknown)"),
 						"Unsupported filters should not make Workbench text explain look like sampled selectivity was missed\n"
 								+ optimizedTextAfterSampling);
@@ -1779,24 +1828,43 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		return sampled;
 	}
 
-	private static Filter findRecordedOnFilter(TupleExpr tupleExpr) {
-		SimpleValueFactory vf = SimpleValueFactory.getInstance();
-		IRI recordedOn = vf.createIRI("http://example.com/theme/medical/recordedOn");
-		List<Filter> filters = new ArrayList<>(1);
-		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+	private static Explanation optimizedExplanation(SailRepository repository, String query) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			return connection.prepareTupleQuery(QueryLanguage.SPARQL, query).explain(Explanation.Level.Optimized);
+		}
+	}
 
+	private static void assertUsesSample(Filter filter, EvaluationStatistics.FilterPassEstimate estimate) {
+		assertEquals("sampled", filter.getStringMetricPlanned(TelemetryMetricNames.FILTER_SELECTIVITY_SOURCE));
+		assertEquals(estimate.getPassRatio(),
+				filter.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_FILTER_PASS_RATIO_RAW),
+				"the replanned filter uses the measured statement pass ratio");
+	}
+
+	private static Filter recordedOnRangeFilter(TupleExpr tupleExpr) {
+		List<Filter> filters = new ArrayList<>();
+		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(Filter node) {
-				if (filters.isEmpty() && node.getArg() instanceof StatementPattern statementPattern
-						&& statementPattern.getPredicateVar() != null
-						&& recordedOn.equals(statementPattern.getPredicateVar().getValue())
-						&& VarNameCollector.process(node.getCondition()).contains("date")) {
+				if (node.getCondition() instanceof Compare compare && compare.getOperator() == Compare.CompareOp.LT
+						&& compare.getLeftArg() instanceof Var var && "date".equals(var.getName())
+						&& compare.getRightArg() instanceof ValueConstant limit
+						&& VF.createLiteral("2024-03-01", XMLSchema.DATE).equals(limit.getValue())) {
 					filters.add(node);
 				}
 				super.meet(node);
 			}
 		});
-		return filters.isEmpty() ? null : filters.getFirst();
+		assertEquals(1, filters.size(), "the selected plan retains the date range predicate");
+		Filter range = filters.getFirst();
+		IRI recordedOn = VF.createIRI("http://example.com/theme/medical/recordedOn");
+		List<StatementPattern> providers = StatementPatternCollector.process(range.getArg())
+				.stream()
+				.filter(pattern -> recordedOn.equals(pattern.getPredicateVar().getValue())
+						&& "date".equals(pattern.getObjectVar().getName()))
+				.toList();
+		assertEquals(1, providers.size(), "the filter input binds the date from recordedOn");
+		return range;
 	}
 
 	private static String invokeString(Object target, String methodName) throws Exception {

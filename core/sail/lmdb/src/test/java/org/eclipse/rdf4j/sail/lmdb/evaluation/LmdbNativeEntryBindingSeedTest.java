@@ -131,9 +131,9 @@ public class LmdbNativeEntryBindingSeedTest {
 
 		List<String> generic = genericRows(query, "x", bound);
 		assertThat(generic)
-				.as("generic evaluator: the pattern still matches (the root projection drops the unmatched input"
-						+ " binding, but the row survives)")
-				.containsExactly("s=" + EX + "s2");
+				.as("generic evaluator: the pattern still matches and the root projection exports the request binding"
+						+ " that no operand produces, like the Memory store's public initial-binding contract")
+				.containsExactly("s=" + EX + "s2|x=\"zzz-absent-from-store\"");
 		assertThat(rows(query, "x", bound))
 				.as("native rows must match the generic evaluator for a store-absent projection-only binding")
 				.isEqualTo(generic);

@@ -38,7 +38,8 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
  * Replaces the tree the SPARQL parser builds for {@code ?s :p* ?s} in the default graph,
  * {@code Filter(sameTerm(?s, ?alias), ArbitraryLengthPath(?s, :p, ?alias))}, with {@code ZeroLengthPath(?s, ?alias)}.
  * <p>
- * This optimizer must run after join ordering, and directly after it so that every later pass reads the final operator.
+ * With generic evaluation this optimizer runs directly after join ordering so every later pass reads the final
+ * operator. Native physical planning instead costs the normalized operator and retains the resulting executable recipe.
  * {@code EvaluationStatistics} estimates a zero-length path between two variables at a small constant, and the filtered
  * star path at twice the number of statements. A planner that saw the zero-length path would therefore move it in front
  * of every pattern with more rows than that constant, where it enumerates all nodes of the store instead of probing the

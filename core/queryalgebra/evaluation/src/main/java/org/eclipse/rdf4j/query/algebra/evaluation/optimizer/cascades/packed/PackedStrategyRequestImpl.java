@@ -648,8 +648,7 @@ final class PackedStrategyRequestImpl implements PackedStrategyRequest {
 			double point = quantity.point();
 			double upper = quantity.upper();
 			PackedSearchBudget.checkCancellation();
-			if (!Double.isFinite(lower) || !Double.isFinite(point) || !Double.isFinite(upper)
-					|| lower < 0.0d || lower > point || point > upper) {
+			if (!PackedCostVectorArena.validInterval(dimension, lower, point, upper)) {
 				throw new IllegalArgumentException("cost interval must be finite, non-negative, ordered, and lineaged");
 			}
 			Lineage lineage = Objects.requireNonNull(quantity.lineage(), "lineage");

@@ -110,10 +110,13 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKey
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCacheMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedStatementPatternSemanticsCodec;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
@@ -236,7 +239,7 @@ public final class LmdbCacheValueCopies {
 
 		@Override
 		public TupleExpr emitCachePlan(TupleExpr plan) {
-			return copy(plan, true);
+			return copyForExecution(plan);
 		}
 
 		@Override
@@ -314,7 +317,7 @@ public final class LmdbCacheValueCopies {
 				}
 			}
 		}
-		return copy(source, true);
+		return copyForExecution(source);
 	}
 
 	/** No recursive generic semantic formatter receives an unready or arbitrary nested RDF graph. */
@@ -327,7 +330,7 @@ public final class LmdbCacheValueCopies {
 	}
 
 	private static boolean valuesCompatible(TupleExpr source, boolean requireFlatIdentity) {
-		List<QueryModelNode> nodes = ownedNodes(source);
+		List<QueryModelNode> nodes = ownedNodes(source, !requireFlatIdentity);
 		if (nodes == null) {
 			return false;
 		}
@@ -366,6 +369,14 @@ public final class LmdbCacheValueCopies {
 	}
 
 	static TupleExpr copy(TupleExpr source, boolean allowLoadedNative) {
+		return copy(source, allowLoadedNative, false);
+	}
+
+	static TupleExpr copyForExecution(TupleExpr source) {
+		return copy(source, true, true);
+	}
+
+	private static TupleExpr copy(TupleExpr source, boolean allowLoadedNative, boolean executing) {
 		List<QueryModelNode> originals = ownedNodes(source);
 		if (originals == null) {
 			return null;
@@ -386,6 +397,14 @@ public final class LmdbCacheValueCopies {
 		}
 		for (QueryModelNode node : originals) {
 			if (!node.canDetachPlanningState((key, payload) -> {
+				if (key instanceof String metadataKey
+						&& OriginalPathDescriptor.class.getName().equals(metadataKey)) {
+					return node instanceof TupleExpr region && payload instanceof OriginalPathDescriptor descriptor
+							&& descriptor.supportsDetachedCopy(region, value -> capture.of(value) != null);
+				}
+				if (key == PackedPhysicalStrategy.class) {
+					return payload instanceof PackedPhysicalStrategy;
+				}
 				if (PlanningGraphDomains.isPlanningMetadata(key)) {
 					return PlanningGraphDomains.canDetachMetadata(payload, value -> capture.of(value) != null);
 				}
@@ -426,6 +445,9 @@ public final class LmdbCacheValueCopies {
 			QueryModelNode target = copies.get(original);
 			if (target == null) {
 				return null;
+			}
+			if (target instanceof FunctionCall call) {
+				QueryEvaluationUtility.setExecutionOwnership(call, executing);
 			}
 			if (original instanceof StatementPattern pattern) {
 				StatementPattern copy = (StatementPattern) target;
@@ -468,6 +490,27 @@ public final class LmdbCacheValueCopies {
 		}
 		for (QueryModelNode original : originals) {
 			if (!original.copyDetachedPlanningStateTo(copies.get(original), (key, payload, target) -> {
+				if (key instanceof String metadataKey
+						&& OriginalPathDescriptor.class.getName().equals(metadataKey)) {
+					if (!(original instanceof TupleExpr sourceRegion) || !(target instanceof TupleExpr targetRegion)
+							|| !(payload instanceof OriginalPathDescriptor)) {
+						return false;
+					}
+					OriginalPathDescriptor detached = OriginalPathDescriptor.copyForDetachedRegion(sourceRegion,
+							targetRegion, value -> {
+								LmdbQueryValueIdentity identity = capture.of(value);
+								return identity == null ? null : materializer.of(identity);
+							});
+					if (detached == null) {
+						return false;
+					}
+					target.setQueryModelMetadata(metadataKey, detached);
+					return true;
+				}
+				if (key == PackedPhysicalStrategy.class && payload instanceof PackedPhysicalStrategy) {
+					target.setQueryModelMetadata(key, payload);
+					return true;
+				}
 				if (PlanningGraphDomains.isPlanningMetadata(key)) {
 					return PlanningGraphDomains.copyDetachedMetadata(payload, target, value -> {
 						LmdbQueryValueIdentity identity = capture.of(value);
@@ -558,6 +601,7 @@ public final class LmdbCacheValueCopies {
 
 	private static boolean known(QueryModelNode node) {
 		return node != null && (BUILTIN_NODES.contains(node.getClass()) || node.getClass() == LmdbValueVar.class
+				|| node instanceof FunctionCall call && QueryEvaluationUtility.isDetachedPinnedFunction(call)
 				|| node.getClass() == LmdbGraphDistinctAccess.Carrier.class);
 	}
 
@@ -580,6 +624,10 @@ public final class LmdbCacheValueCopies {
 
 	/** Identity-keyed DAG traversal; parent pointers are not owned edges and are never retained. */
 	private static List<QueryModelNode> ownedNodes(TupleExpr root) {
+		return ownedNodes(root, false);
+	}
+
+	private static List<QueryModelNode> ownedNodes(TupleExpr root, boolean allowInvocationFunctions) {
 		if (root == null) {
 			return null;
 		}
@@ -601,7 +649,8 @@ public final class LmdbCacheValueCopies {
 				}
 				continue;
 			}
-			if (!known(node)) {
+			if (!known(node) && !(allowInvocationFunctions && node instanceof FunctionCall call
+					&& QueryEvaluationUtility.isPinnedFunction(call))) {
 				return null;
 			}
 			if (node instanceof BindingSetAssignment assignment) {
@@ -666,6 +715,14 @@ public final class LmdbCacheValueCopies {
 				return false;
 			}
 			if (!node.accountDetachedPlanningState(account, (key, payload, ledger) -> {
+				if (key instanceof String metadataKey
+						&& OriginalPathDescriptor.class.getName().equals(metadataKey)) {
+					return node instanceof TupleExpr region && accountPathDescriptor(region, payload, ledger);
+				}
+				if (key == PackedPhysicalStrategy.class && payload instanceof PackedPhysicalStrategy strategy) {
+					strategy.accountRetainedMemory(ledger);
+					return true;
+				}
 				if (PlanningGraphDomains.isPlanningMetadata(key)) {
 					return PlanningGraphDomains.accountDetachedMetadata(payload, ledger,
 							LmdbQueryValueIdentity::accountModel);
@@ -685,6 +742,9 @@ public final class LmdbCacheValueCopies {
 			}
 			if (node instanceof FunctionCall value) {
 				text(account, value.getURI());
+				if (QueryEvaluationUtility.isPinnedFunction(value)) {
+					QueryEvaluationUtility.functionBinding(value).accountRetainedMemory(account);
+				}
 			}
 			if (node instanceof AggregateFunctionCall value) {
 				text(account, value.getIRI());
@@ -713,6 +773,7 @@ public final class LmdbCacheValueCopies {
 			}
 			if (node instanceof StatementPattern value) {
 				text(account, value.getIndexName());
+				text(account, value.getSelectedStatementIndex());
 			}
 			if (node instanceof BinaryTupleOperator value) {
 				text(account, value.getAlgorithmName());
@@ -742,6 +803,63 @@ public final class LmdbCacheValueCopies {
 					}
 				}
 			}
+		}
+		return true;
+	}
+
+	private static boolean accountPathDescriptor(TupleExpr region, Object payload, RetainedMemoryAccount account) {
+		if (!(payload instanceof OriginalPathDescriptor descriptor)
+				|| OriginalPathDescriptor.forRegion(region) != descriptor) {
+			return false;
+		}
+		if (!account.add(descriptor, 96L)) {
+			return true;
+		}
+		accountSyntaxTree(descriptor.syntax(), account);
+		account.add(descriptor.summary(), 32L);
+		if (!accountPathEndpoint(descriptor.start(), account)
+				|| !accountPathEndpoint(descriptor.end(), account)) {
+			return false;
+		}
+		List<OriginalPathDescriptor.Shape> lowering = descriptor.lowering();
+		account.add(lowering, 24L + 8L * lowering.size());
+		for (OriginalPathDescriptor.Shape shape : lowering) {
+			account.add(shape, 56L);
+			text(account, shape.signature());
+			if (shape.value() != null && !LmdbQueryValueIdentity.accountModel(shape.value(), account)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static void accountSyntaxTree(OriginalPathDescriptor.Syntax root, RetainedMemoryAccount account) {
+		ArrayDeque<OriginalPathDescriptor.Syntax> pending = new ArrayDeque<>();
+		IdentityHashMap<OriginalPathDescriptor.Syntax, Boolean> seen = new IdentityHashMap<>();
+		pending.push(root);
+		while (!pending.isEmpty()) {
+			OriginalPathDescriptor.Syntax syntax = pending.pop();
+			if (seen.put(syntax, Boolean.TRUE) != null || !account.add(syntax, 56L)) {
+				continue;
+			}
+			List<OriginalPathDescriptor.Syntax> children = syntax.children();
+			account.add(children, 24L + 8L * children.size());
+			List<String> predicates = syntax.predicates();
+			account.add(predicates, 24L + 8L * predicates.size());
+			for (String predicate : predicates) {
+				text(account, predicate);
+			}
+			for (OriginalPathDescriptor.Syntax child : children) {
+				pending.push(child);
+			}
+		}
+	}
+
+	private static boolean accountPathEndpoint(OriginalPathDescriptor.Endpoint endpoint,
+			RetainedMemoryAccount account) {
+		if (account.add(endpoint, 40L)) {
+			text(account, endpoint.name());
+			return endpoint.fixed() == null || LmdbQueryValueIdentity.accountModel(endpoint.fixed(), account);
 		}
 		return true;
 	}

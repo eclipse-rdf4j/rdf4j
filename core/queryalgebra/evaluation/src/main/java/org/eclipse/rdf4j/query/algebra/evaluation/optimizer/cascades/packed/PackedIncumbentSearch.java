@@ -36,6 +36,9 @@ final class PackedIncumbentSearch {
 	private final int[] lastLogicalInputWinnerIds;
 	private final int[] lastLogicalInputMetadataIds;
 	private final int[] lastLogicalInputContinuationGenerations;
+	// Per logical occurrence: default child, parent incumbent, and last consecutively priced continuation.
+	private static final int UNARY_CHECKPOINT_WIDTH = 3;
+	private int[] unaryContinuationCheckpoints;
 	private final PackedJoinEnumerator joinEnumerator;
 	private final PackedSearchBudget budget;
 	private final boolean exploreReorderings;
@@ -61,7 +64,11 @@ final class PackedIncumbentSearch {
 	private final boolean hasCorrelatedPredicates;
 	private final int singleCanonicalJoinRegionRoot;
 	private boolean resumingDetachedCheckpoint;
+	private boolean comparingInitialRootMinusImplementations;
+	private int estimatedRootWinner;
+	private long lastRootNanos = -1L;
 	private int workUnits;
+	private int mandatoryIncumbentOffers;
 	private PackedCascadesPlanner.ProviderWorkBinding providerWork;
 
 	PackedIncumbentSearch(PackedQuery query, PackedMemo memo, PackedSearchBudget budget,
@@ -77,6 +84,7 @@ final class PackedIncumbentSearch {
 		this.budget = budget;
 		this.exploreReorderings = exploreReorderings;
 		this.costSession = costSession;
+		memo.registerPhysicalObservers(costSession);
 		costContext = costSession == null ? null : new PackedCostContext();
 		costEstimate = costSession == null ? null : new PackedCostEstimate();
 		inheritedEvidenceContext = costSession == null ? null : new PackedEvidenceContext();
@@ -119,6 +127,11 @@ final class PackedIncumbentSearch {
 		boolean[] prioritizedCanonicalJoinRegions = null;
 		int prioritizedCanonicalJoinRegion = 0;
 		boolean[] prioritizedCanonicalCorrelatedRegions = null;
+		if (budget.autoSearchEnabled() && exploreReorderings && !hasLogicalAlternatives) {
+			// Cost one whole canonical plan before region enumeration. Only a complete executable root can
+			// supply execution time. Prepared groups are reused below until their inputs change.
+			prepareLogicalGroup(logicalGroupId(query.rootRelId()), anyPropertyId);
+		}
 		if (exploreReorderings && !hasLogicalAlternatives) {
 			/*
 			 * With no generated alternatives, maximal hypergraph regions own their internal topology immediately. A
@@ -207,6 +220,10 @@ final class PackedIncumbentSearch {
 				rootWinnerId = preparedWinnerId != 0
 						? preparedWinnerId
 						: offerLogicalImplementation(logicalExpressionId, anyPropertyId, false);
+				if (budget.autoSearchEnabled() && query.relRuleMask(logicalExpressionId) != 0L
+						&& !isGeneratedFiniteJoin(logicalExpressionId)) {
+					budget.finishOpportunity();
+				}
 			}
 			seedAccessEnablingAlternatives();
 			boolean[] prioritizedCorrelatedRegions = hasCorrelatedPredicates
@@ -233,7 +250,7 @@ final class PackedIncumbentSearch {
 				boolean continuationInputsChanged = !logicalInputContinuationsAreCurrent(logicalExpressionId);
 				boolean offerPriced = true;
 				if (logicalInputsChanged
-						|| query.relOperator(logicalExpressionId) != PackedRelOp.JOIN && continuationInputsChanged
+						|| consumesChildContinuations(logicalExpressionId) && continuationInputsChanged
 						|| correlatedPredicate && !prioritizedCorrelatedRegions[logicalExpressionId]) {
 					rootWinnerId = offerLogicalImplementation(logicalExpressionId, anyPropertyId);
 					offerPriced = lastOfferFullyPriced;
@@ -359,6 +376,27 @@ final class PackedIncumbentSearch {
 
 	int retainedRootWinnerId() {
 		return memo.findWinner(logicalGroupId(query.rootRelId()), memo.anyPropertyId(), 0, 0, 0);
+	}
+
+	/** Root winner rows are immutable. An improvement installs a new row in the default group slot. */
+	long estimatedRootExecutionNanos() {
+		if (comparingInitialRootMinusImplementations) {
+			return -1L;
+		}
+		int current = retainedRootWinnerId();
+		if (current == estimatedRootWinner) {
+			return lastRootNanos;
+		}
+		estimatedRootWinner = current;
+		lastRootNanos = -1L;
+		if (current != 0 && !memo.winnerUsesExecutableFallback(current)) {
+			double objective = memo.winnerTotalCost(current);
+			double rows = memo.winnerOutputRows(current);
+			if (finiteNonNegative(objective) && finiteNonNegative(rows)) {
+				lastRootNanos = costSession.estimatedRootExecutionNanos(objective, rows);
+			}
+		}
+		return lastRootNanos;
 	}
 
 	/** Whether the root group already retains a complete plan with a finite price (the budget's deadline probe). */
@@ -801,6 +839,10 @@ final class PackedIncumbentSearch {
 		return workUnits;
 	}
 
+	int mandatoryIncumbentOffers() {
+		return mandatoryIncumbentOffers;
+	}
+
 	int correlatedLatticeBuilds() {
 		return joinEnumerator.correlatedLatticeBuilds();
 	}
@@ -848,14 +890,23 @@ final class PackedIncumbentSearch {
 		}
 		long absorbedStopsBefore = budget.absorbedProviderStops();
 		defaultOfferRefused = false;
+		int previousParent = childCount == 1
+				? memo.findWinner(logicalGroupId(logicalExpressionId), anyPropertyId, 0, 0, 0)
+				: 0;
 		int winnerId = offerAdmittedLogicalImplementation(logicalExpressionId, anyPropertyId,
 				costContextualCorrelatedImplementation);
 		System.arraycopy(defaultChildWinnerIds, 0, childWinnerIds, 0, childCount);
 		if (costSession != null && childCount != 0
-				&& query.relOperator(logicalExpressionId) != PackedRelOp.JOIN && !budget.exhausted()) {
+				&& consumesChildContinuations(logicalExpressionId)
+				&& !budget.exhausted()) {
 			try {
-				offerLogicalContinuationCombinations(logicalExpressionId, anyPropertyId,
-						costContextualCorrelatedImplementation, childCount, 0, false);
+				if (childCount == 1 && !PackedDependentSubqueryCosting.hasSubquery(query, logicalExpressionId)) {
+					offerUnaryContinuations(logicalExpressionId, anyPropertyId, costContextualCorrelatedImplementation,
+							previousParent, absorbedStopsBefore);
+				} else {
+					offerLogicalContinuationCombinations(logicalExpressionId, anyPropertyId,
+							costContextualCorrelatedImplementation, childCount, 0, false);
+				}
 			} catch (PackedProviderWork.Exhausted refused) {
 				// Optional continuation candidates only; the incumbent offered above stays complete.
 				if (!budget.isProviderRefusal(refused)) {
@@ -880,6 +931,16 @@ final class PackedIncumbentSearch {
 		int selectedWinnerId = memo.findWinner(logicalGroupId(logicalExpressionId), anyPropertyId, 0, 0, 0);
 		if (selectedWinnerId != 0) {
 			selectedRowsByGroup[logicalGroupId(logicalExpressionId)] = memo.winnerOutputRows(selectedWinnerId);
+			if (hasLogicalAlternatives && budget.allowsEarlyAccessOpportunities() && costSession != null
+					&& query.relOperator(logicalExpressionId) == PackedRelOp.DIFFERENCE && lastOfferFullyPriced
+					&& finiteNonNegative(memo.winnerTotalCost(defaultChildWinnerIds[0]))) {
+				try {
+					return seedCorrelatedMinus(logicalExpressionId, anyPropertyId, selectedWinnerId);
+				} finally {
+					// The comparison is an offer in the same group, with its own input bookkeeping.
+					lastOfferFullyPriced = true;
+				}
+			}
 			return selectedWinnerId;
 		}
 		return winnerId;
@@ -893,12 +954,19 @@ final class PackedIncumbentSearch {
 	 */
 	private int offerAdmittedLogicalImplementation(int logicalExpressionId, int anyPropertyId,
 			boolean costContextualCorrelatedImplementation) {
+		int groupId = logicalGroupId(logicalExpressionId);
+		int incumbent = memo.findWinner(groupId, anyPropertyId, 0, 0, 0);
+		boolean mandatory = incumbent == 0;
+		if (mandatory) {
+			mandatoryIncumbentOffers++;
+		} else if (!budget.tryOptionalLogicalOffer()) {
+			defaultOfferRefused = true;
+			return incumbent;
+		}
 		if (costSession == null) {
 			return offerSelectedLogicalImplementation(logicalExpressionId, anyPropertyId,
 					costContextualCorrelatedImplementation, false);
 		}
-		int groupId = logicalGroupId(logicalExpressionId);
-		boolean mandatory = memo.findWinner(groupId, anyPropertyId, 0, 0, 0) == 0;
 		boolean scoped = mandatory && providerWork != null;
 		boolean previousScope = scoped && providerWork.enterMandatoryCompletion();
 		try {
@@ -1006,12 +1074,20 @@ final class PackedIncumbentSearch {
 				}
 			}
 		}
-		if (costSession != null && !exploreReorderings && childCount == 2
-				&& query.relOperator(logicalExpressionId) == PackedRelOp.JOIN) {
+		// The appended RHS winner prices execution over the left. Keep the standalone operand for the
+		// provider's two input populations and its independently scoped evidence.
+		int rightOperand = childCount > 1 ? childWinnerIds[1] : 0;
+		if (costSession != null && childCount == 2 && query.relOperator(logicalExpressionId) == PackedRelOp.JOIN
+				&& (!exploreReorderings || memo.winnerChildCount(childWinnerIds[1]) == 0
+						&& memo.winnerHasExplicitPhysicalCost(childWinnerIds[1]))) {
+			// A physical RHS scan can have a different price for this left prefix. Enumeration also compares the
+			// written implementation, so give it the same opportunity to obtain a paid, contextual access. A
+			// composite RHS's isolated join vector is not evidence that the provider priced its correlated execution.
 			boolean previousScope = suspendMandatoryScope();
 			int contextualRightWinnerId;
 			try {
-				contextualRightWinnerId = contextualizeJoinRight(logicalExpressionId, childWinnerIds[0]);
+				contextualRightWinnerId = contextualizeJoinRight(logicalExpressionId, childWinnerIds[0],
+						childWinnerIds[1]);
 			} finally {
 				resumeMandatoryScope(previousScope);
 			}
@@ -1050,7 +1126,11 @@ final class PackedIncumbentSearch {
 		if (costSession != null) {
 			estimate(logicalExpressionId);
 		}
-		double outputRows = outputRows(logicalExpressionId, childCount);
+		boolean completeAppend = rightOperand != 0 && rightOperand != childWinnerIds[1]
+				&& memo.winnerHasContextualOutputRows(childWinnerIds[1])
+				&& !memo.winnerHasComponentOutputRows(childWinnerIds[1]);
+		double outputRows = completeAppend ? childRows(1) : outputRows(logicalExpressionId, childCount);
+		int joinEvidence = completeAppend ? winnerEvidenceStateId(childWinnerIds[1]) : 0;
 		double totalCost = saturatedAdd(childCost, localWork(logicalExpressionId, outputRows));
 		if (costSession != null && childCount == 0 && costEstimate.hasExplicitPhysicalCost()) {
 			totalCost = costSession.objectiveScore(costEstimate);
@@ -1059,7 +1139,17 @@ final class PackedIncumbentSearch {
 		boolean physicalJoinCostRefined = false;
 		if (childCount != 0 && costSession != null) {
 			double unrefinedTotalCost = totalCost;
-			refineOperator(logicalExpressionId, childCount, outputRows, totalCost);
+			refineOperator(logicalExpressionId, childCount, outputRows, totalCost, rightOperand, joinEvidence);
+			int boundaryWinner = 0;
+			if (costEstimate.unaryBoundaryRelationId() != 0) {
+				boundaryWinner = childCount == 1 ? memo.unaryBoundaryWinner(logicalExpressionId, childWinnerIds[0],
+						costEstimate.unaryBoundaryRelationId()) : 0;
+				if (boundaryWinner == 0) {
+					// The provider recognized the written spine, but this physical child implements a different one.
+					estimate(logicalExpressionId);
+					costEstimate.setRows(outputRows, unrefinedTotalCost);
+				}
+			}
 			boolean logicalComponentRefinement = costEstimate.hasComponentOutputRows();
 			if (!logicalComponentRefinement && finiteNonNegative(costEstimate.outputRows())) {
 				outputRows = costEstimate.outputRows();
@@ -1074,8 +1164,8 @@ final class PackedIncumbentSearch {
 				physicalJoinCost = joinEnumerator.refineWrittenJoinCandidate(
 						physicalJoinPrefix, physicalJoinPrefixCount, query.relChild(logicalExpressionId, 1),
 						childRows(0), memo.winnerTotalCost(childWinnerIds[0]),
-						childRows(1), memo.winnerTotalCost(childWinnerIds[1]), outputRows,
-						winnerEvidenceStateId(childWinnerIds[0]), winnerEvidenceStateId(childWinnerIds[1]),
+						childRows(1, rightOperand), memo.winnerTotalCost(childWinnerIds[1]), outputRows,
+						winnerEvidenceStateId(childWinnerIds[0]), winnerEvidenceStateId(rightOperand),
 						childWinnerIds[1], costEstimate);
 			}
 			scalarOperatorCostRefined = !costSession.supportsPhysicalJoinRefinement()
@@ -1107,7 +1197,12 @@ final class PackedIncumbentSearch {
 						 * local objective to the certified child objective before composing the child vectors.
 						 */
 						double localObjective = costSession.objectiveScore(costEstimate);
-						memo.addWinnerPhysicalCosts(childWinnerIds, 0, childCount, costEstimate);
+						if (boundaryWinner != 0) {
+							childCost = memo.winnerTotalCost(boundaryWinner);
+							memo.addWinnerPhysicalCost(boundaryWinner, costEstimate, 0, 1.0d);
+						} else {
+							memo.addWinnerPhysicalCosts(childWinnerIds, 0, childCount, costEstimate);
+						}
 						totalCost = saturatedAdd(childCost, localObjective);
 					} else {
 						totalCost = costSession.objectiveScore(costEstimate);
@@ -1239,6 +1334,66 @@ final class PackedIncumbentSearch {
 		}
 	}
 
+	/**
+	 * A unary input has no Cartesian product with siblings. Its goal's continuation list is append-only and its winner
+	 * rows are immutable. Within this cost session keep the fully priced prefix for the same logical occurrence,
+	 * default child and parent incumbent. An embedded subquery has additional memo dependencies and uses the general
+	 * enumeration. A skipped member can become observable later, so it ends the reusable prefix.
+	 */
+	private void offerUnaryContinuations(int relation, int property, boolean contextual, int previousParent,
+			long absorbedStopsBefore) {
+		int child = defaultChildWinnerIds[0];
+		int start = 0;
+		int slot = relation * UNARY_CHECKPOINT_WIDTH;
+		if (unaryContinuationCheckpoints != null) {
+			if (unaryContinuationCheckpoints[slot] == child && unaryContinuationCheckpoints[slot + 1] == previousParent
+					&& previousParent == memo.findWinner(logicalGroupId(relation), property, 0, 0, 0)) {
+				start = unaryContinuationCheckpoints[slot + 2];
+			}
+			// Only a completed optional pass may issue the next certificate.
+			unaryContinuationCheckpoints[slot + 2] = 0;
+		}
+		int member = start == 0 ? memo.firstUnboundContinuation(childGroupIds[0], property)
+				: memo.nextContinuationMember(start);
+		boolean contiguous = true;
+		int last = start;
+		for (; member != 0; member = memo.nextContinuationMember(member)) {
+			if (budget.exhausted()) {
+				budget.recordExhaustedWorkStop();
+				return;
+			}
+			if (!memo.eligibleContinuationMember(member)) {
+				contiguous = false;
+				continue;
+			}
+			if (member != child) {
+				if (!budget.tryConsume()) {
+					return;
+				}
+				childWinnerIds[0] = member;
+				offerSelectedLogicalImplementation(relation, property, contextual, true);
+			}
+			if (contiguous) {
+				last = member;
+			}
+		}
+		if (last == 0 || defaultOfferRefused || budget.exhausted() || budget.providerWorkLimitReached()
+				|| budget.absorbedProviderStops() != absorbedStopsBefore) {
+			return;
+		}
+		if (unaryContinuationCheckpoints == null) {
+			long length = ((long) query.relationCount() + 1) * UNARY_CHECKPOINT_WIDTH;
+			long bytes = 16L + Integer.BYTES * length;
+			if (length > Integer.MAX_VALUE || !budget.canReserveBytes(bytes) || !budget.tryReserveBytes(bytes)) {
+				return;
+			}
+			unaryContinuationCheckpoints = new int[(int) length];
+		}
+		unaryContinuationCheckpoints[slot] = child;
+		unaryContinuationCheckpoints[slot + 1] = memo.findWinner(logicalGroupId(relation), property, 0, 0, 0);
+		unaryContinuationCheckpoints[slot + 2] = last;
+	}
+
 	private void offerLogicalContinuationCombinations(int logicalExpressionId, int anyPropertyId,
 			boolean costContextualCorrelatedImplementation, int childCount, int childOrdinal,
 			boolean containsContinuation) {
@@ -1316,6 +1471,9 @@ final class PackedIncumbentSearch {
 			}
 			resources = memoizedRightResources;
 		}
+		if (!budget.tryOptionalLogicalOffer()) {
+			return incumbentWinnerId;
+		}
 		PackedCostEstimate optionalEstimate = memoizedOptionalEstimate();
 		optionalEstimate.copyCandidateFrom(costEstimate);
 		optionalEstimate.putPlannedDoubleMetric(
@@ -1383,6 +1541,9 @@ final class PackedIncumbentSearch {
 			return incumbentWinnerId;
 		}
 
+		if (!budget.tryOptionalLogicalOffer()) {
+			return incumbentWinnerId;
+		}
 		int dependentRightWinnerId = childWinnerIds[1];
 		childWinnerIds[1] = independentRightWinnerId;
 		try {
@@ -1392,7 +1553,7 @@ final class PackedIncumbentSearch {
 			double outputRows = outputRows(logicalExpressionId, 2);
 			double logicalTotalCost = saturatedAdd(childCost,
 					localWork(logicalExpressionId, outputRows));
-			refineOperator(logicalExpressionId, 2, outputRows, logicalTotalCost);
+			refineOperator(logicalExpressionId, 2, outputRows, logicalTotalCost, childWinnerIds[1], 0);
 			boolean componentRefinement = costEstimate.hasComponentOutputRows();
 			if (!componentRefinement && finiteNonNegative(costEstimate.outputRows())) {
 				outputRows = costEstimate.outputRows();
@@ -1557,6 +1718,41 @@ final class PackedIncumbentSearch {
 		}
 	}
 
+	private boolean isGeneratedFiniteJoin(int relation) {
+		return !isCanonicalRelation(relation) && query.relOperator(relation) == PackedRelOp.JOIN
+				&& (query.relRuleMask(relation) & PackedRuleProofs.FINITE_FILTER_VALUES) != 0L;
+	}
+
+	/**
+	 * Compare the independent and proven bound implementations before refreshing their consumers. An earlier offer may
+	 * have had an unpriced left input. A later join search can price that input and then propagate the written MINUS
+	 * into a complete root, allowing AUTO to stop before a separate visit to the bound alternative.
+	 */
+	private int seedCorrelatedMinus(int differenceId, int anyPropertyId, int incumbentWinnerId) {
+		int leftGroupId = query.relChild(differenceId, 0);
+		for (int alternative = memo
+				.firstLogicalExpression(logicalGroupId(differenceId)); alternative != 0; alternative = memo
+						.nextLogicalExpression(alternative)) {
+			if (alternative > query.relationCount() || query.relOperator(alternative) != PackedRelOp.FILTER
+					|| query.relChild(alternative, 0) != leftGroupId
+					|| (query.relSemanticFlags(alternative)
+							& PackedNodeMetadataArena.SEMANTIC_ASSURED_SHARED_MINUS_FILTER) == 0) {
+				continue;
+			}
+			// A root MINUS is still building its initial implementation choice. Its incomplete comparison cannot
+			// shorten the economic window, but the absolute AUTO maximum and the other limits still apply.
+			boolean previousRootComparison = comparingInitialRootMinusImplementations;
+			comparingInitialRootMinusImplementations |= logicalGroupId(differenceId) == logicalGroupId(
+					query.rootRelId());
+			try {
+				return offerLogicalImplementation(alternative, anyPropertyId, true);
+			} finally {
+				comparingInitialRootMinusImplementations = previousRootComparison;
+			}
+		}
+		return incumbentWinnerId;
+	}
+
 	private void seedAccessEnablingAlternatives() {
 		boolean[] seededGroups = new boolean[query.relationCount() + 1];
 		/*
@@ -1579,6 +1775,9 @@ final class PackedIncumbentSearch {
 			int operator = query.relOperator(logicalExpressionId);
 			int groupId = logicalGroupId(logicalExpressionId);
 			if (seededGroups[groupId]) {
+				if (budget.autoSearchEnabled() && isGeneratedFiniteJoin(logicalExpressionId)) {
+					budget.finishOpportunity();
+				}
 				continue;
 			}
 			PackedJoinEnumerator seedEnumerator = null;
@@ -1589,6 +1788,9 @@ final class PackedIncumbentSearch {
 				seedEnumerator = PackedJoinEnumerator.forSession(query, memo, selectedRowsByGroup, budget,
 						costSession);
 				emittedWork = seedEnumerator.seedAnchored(logicalExpressionId);
+				if (budget.autoSearchEnabled() && isGeneratedFiniteJoin(logicalExpressionId)) {
+					budget.finishOpportunity();
+				}
 			} else if (isCorrelatedPredicateOperator(operator)
 					&& (operator != PackedRelOp.FILTER || !hasTypedSemiAntiAlternative(logicalExpressionId))) {
 				/*
@@ -1643,6 +1845,11 @@ final class PackedIncumbentSearch {
 			// Canonical rows own their same-numbered group; alternatives retain an earlier source group.
 			if (query.relGroup(logicalExpressionId) != logicalExpressionId) {
 				features |= FEATURE_LOGICAL_ALTERNATIVES;
+				if (budget.autoSearchEnabled() && query.relRuleMask(logicalExpressionId) != 0L) {
+					// The encoder only installs alternatives after their semantic preconditions have passed.
+					// Keep the access seed for a generated finite join pending until its physical order was tried.
+					budget.queueOpportunity();
+				}
 			}
 			if (isCorrelatedPredicateOperator(query.relOperator(logicalExpressionId))) {
 				features |= FEATURE_CORRELATED_PREDICATES;
@@ -1658,6 +1865,11 @@ final class PackedIncumbentSearch {
 
 	private int logicalGroupId(int logicalExpressionId) {
 		return hasLogicalAlternatives ? memo.logicalGroupId(logicalExpressionId) : logicalExpressionId;
+	}
+
+	private boolean consumesChildContinuations(int relationId) {
+		return query.relOperator(relationId) != PackedRelOp.JOIN
+				|| memo.physicallyObservedGroup(logicalGroupId(relationId));
 	}
 
 	private boolean isCanonicalRelation(int logicalExpressionId) {
@@ -1733,7 +1945,7 @@ final class PackedIncumbentSearch {
 			memo.beginWinnerChangeBatch();
 			boolean offerPriced = true;
 			if (!logicalInputsCurrent
-					|| query.relOperator(logicalExpressionId) != PackedRelOp.JOIN && !continuationInputsCurrent) {
+					|| consumesChildContinuations(logicalExpressionId) && !continuationInputsCurrent) {
 				rootWinnerId = offerLogicalImplementation(logicalExpressionId, anyPropertyId);
 				offerPriced = lastOfferFullyPriced;
 			}
@@ -1867,6 +2079,9 @@ final class PackedIncumbentSearch {
 
 	private double outputRows(int logicalExpressionId, int childCount) {
 		int operator = query.relOperator(logicalExpressionId);
+		if (operator == PackedRelOp.SLICE && childCount == 1) {
+			return query.sliceOutputRows(query.relPayload(logicalExpressionId), childRows(0));
+		}
 		if (query.isKeylessGroup(logicalExpressionId)) {
 			return 1.0d;
 		}
@@ -2013,19 +2228,30 @@ final class PackedIncumbentSearch {
 				costContext, costEstimate, "Estimate");
 	}
 
-	private void refineOperator(int logicalExpressionId, int childCount, double outputRows, double totalWorkRows) {
+	private void refineOperator(int logicalExpressionId, int childCount, double outputRows, double totalWorkRows,
+			int rightOperand, int joinEvidence) {
 		costEstimate.setRows(outputRows, totalWorkRows);
 		int leftEvidenceStateId = winnerEvidenceStateId(childWinnerIds[0]);
-		int rightEvidenceStateId = childCount > 1
-				? winnerEvidenceStateId(childWinnerIds[1])
-				: 0;
-		costContext.reset(EMPTY_PREFIX, 0, 0, 1.0d, childCount == 1 ? leftEvidenceStateId : 0);
-		costContext.setOperatorInputs(childRows(0),
-				childCount > 1 ? childRows(1) : Double.NaN,
-				leftEvidenceStateId,
-				rightEvidenceStateId);
+		if (joinEvidence != 0) {
+			costEstimate.setEvidenceStateId(joinEvidence);
+		}
+		costContext.reset(EMPTY_PREFIX, 0, 0, 1.0d, childCount == 1 ? leftEvidenceStateId : joinEvidence);
+		costContext.setOperatorInputs(childRows(0), rightOperand == 0 ? Double.NaN : childRows(1, rightOperand),
+				leftEvidenceStateId, rightOperand == 0 ? 0 : winnerEvidenceStateId(rightOperand));
+		if (childCount == 1 && costSession.wantsSelectedInput(logicalExpressionId)) {
+			costContext.setSelectedInput(PackedPhysicalInput.captureConsumer(memo, query, childWinnerIds[0], budget,
+					costSession.wantsSelectedInputAlternatives(logicalExpressionId), providerWork));
+		}
 		PackedDependentSubqueryCosting.publishDefaultPlanInputs(
 				query, memo, logicalExpressionId, costEstimate);
+		if (query.relOperator(logicalExpressionId) == PackedRelOp.DIFFERENCE && rightOperand != 0) {
+			if (costSession.wantsIndependentRightCost()) {
+				memo.publishIndependentRightCost(rightOperand, costContext);
+			}
+		} else {
+			PackedDependentSubqueryCosting.publishIndependentMinusRight(query, memo, logicalExpressionId, costContext,
+					costSession);
+		}
 		costSession.refineOperator(logicalExpressionId, costContext, costEstimate);
 		ProofAwarePackedCostSession.constrainIsolatedKeylessGroup(query.isKeylessGroup(logicalExpressionId),
 				costContext, costEstimate, "Refinement");
@@ -2068,7 +2294,7 @@ final class PackedIncumbentSearch {
 		return ((long) inputContextId << 32) | (winnerId & 0xffffffffL);
 	}
 
-	private int contextualizeJoinRight(int logicalExpressionId, int leftWinnerId) {
+	private int contextualizeJoinRight(int logicalExpressionId, int leftWinnerId, int isolatedRightWinnerId) {
 		int leftRelationId = query.relChild(logicalExpressionId, 0);
 		int rightRelationId = query.relChild(logicalExpressionId, 1);
 		/*
@@ -2086,13 +2312,26 @@ final class PackedIncumbentSearch {
 			return 0;
 		}
 		int leftAssuredMaskId = query.relAssuredMaskId(leftRelationId);
+		// The canonical JOIN starts from unbound children. Its left bindings form the RHS lookup layout,
+		// while the prefix population still belongs to the enclosing uncorrelated input.
 		inheritedEvidenceContext.reset(inheritedPrefix, null, 0, inheritedPrefixCount,
 				memo.winnerOutputRows(leftWinnerId),
-				winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, leftAssuredMaskId,
+				winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId, 0,
 				query.relSemanticScope(logicalExpressionId), winnerCostEventId(leftWinnerId));
+		int expectedContext = memo.internEvidenceContext(inheritedPrefix, null, 0, inheritedPrefixCount,
+				memo.winnerOutputRows(leftWinnerId), winnerEvidenceStateId(leftWinnerId), leftAssuredMaskId,
+				0, query.relSemanticScope(logicalExpressionId), winnerCostEventId(leftWinnerId));
 		int winnerId = joinEnumerator.optimizeWithInheritedPrefix(rightRelationId, inheritedEvidenceContext);
 		workUnits += joinEnumerator.contextualWorkUnits();
-		return memo.winnerInputContextId(winnerId) == 0 ? 0 : winnerId;
+		if (memo.winnerInputContextId(winnerId) != expectedContext
+				|| !finiteNonNegative(memo.winnerTotalCost(winnerId))) {
+			return 0;
+		}
+		// The factor callback starts with the isolated scalar mirror. An unanswered callback must not convert
+		// the unbound physical scan to a bound quote merely by associating that mirror with the left context.
+		return !memo.winnerHasExplicitPhysicalCost(isolatedRightWinnerId)
+				|| memo.winnerHasExplicitPhysicalCost(winnerId)
+				|| winnerHasMeasuredContextualRows(winnerId) ? winnerId : 0;
 	}
 
 	private boolean winnerHasMeasuredContextualRows(int winnerId) {
@@ -2124,7 +2363,11 @@ final class PackedIncumbentSearch {
 	}
 
 	private double childRows(int ordinal) {
-		double rows = memo.winnerOutputRows(childWinnerIds[ordinal]);
+		return childRows(ordinal, childWinnerIds[ordinal]);
+	}
+
+	private double childRows(int ordinal, int winnerId) {
+		double rows = memo.winnerOutputRows(winnerId);
 		return finiteNonNegative(rows) ? rows : selectedRowsByGroup[childGroupIds[ordinal]];
 	}
 

@@ -26,12 +26,15 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -74,7 +77,25 @@ final class PackedQueryCacheIdentity {
 
 	static PackedQueryCacheIdentity createPlanIdentity(TupleExpr source, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec) {
+		return planIdentity(source, rangeProvider, semanticsCodec, IdentitySurface.collect(source));
+	}
+
+	record PreparedPlanSource(TupleExpr source, PackedQueryCacheIdentity identity, boolean containsFunctions) {
+	}
+
+	/** The cache key, live proof and materialization see the same registration snapshot. */
+	static PreparedPlanSource preparePlanSource(TupleExpr source, PackedPredicateRangeProvider rangeProvider,
+			PackedStatementPatternSemanticsCodec semanticsCodec) {
 		IdentitySurface surface = IdentitySurface.collect(source);
+		TupleExpr owned = surface.unpinnedFunctions
+				? QueryEvaluationUtility.capturePlanningFunctions(semanticsCodec.cloneWithSemantics(source))
+				: source;
+		return new PreparedPlanSource(owned, planIdentity(owned, rangeProvider, semanticsCodec, surface),
+				surface.containsFunctions);
+	}
+
+	private static PackedQueryCacheIdentity planIdentity(TupleExpr source, PackedPredicateRangeProvider rangeProvider,
+			PackedStatementPatternSemanticsCodec semanticsCodec, IdentitySurface surface) {
 		Map<String, Integer> canonicalNames = surface.safeToCanonicalize(source)
 				? surface.anonymousNames
 				: Map.of();
@@ -154,6 +175,11 @@ final class PackedQueryCacheIdentity {
 			sink.append(query.relProtectedInputNames(relationId));
 			sink.append(query.relNullableInputNames(relationId));
 			sink.append(query.relIndependentOutputNames(relationId));
+			int pathCertificate = query.relPathCertificate(relationId);
+			if (pathCertificate != 0) {
+				sink.append(0x50415448L);
+				sink.append(pathCertificate);
+			}
 			int writes = query.relOrdinaryWriteNames(relationId);
 			if (writes != 0) {
 				// Preserve the existing identity stream for queries without ordinary writes. The tagged extension
@@ -258,6 +284,10 @@ final class PackedQueryCacheIdentity {
 		} else if (object instanceof CanonicalAnonymousName canonical) {
 			sink.append("anonymous-name");
 			sink.append(canonical.ordinal());
+		} else if (object instanceof QueryEvaluationUtility.FunctionBinding binding) {
+			sink.append("scalar-function-implementation");
+			sink.append(binding.uri());
+			sink.append(binding.learningIdentity());
 		} else if (object instanceof String string) {
 			sink.append("string");
 			sink.append(string);
@@ -345,6 +375,8 @@ final class PackedQueryCacheIdentity {
 		private final Set<String> bindingAssignmentNames = new LinkedHashSet<>();
 		private final Set<String> projectionCallerNames = new LinkedHashSet<>();
 		private boolean serviceBoundary;
+		private boolean containsFunctions;
+		private boolean unpinnedFunctions;
 
 		private static IdentitySurface collect(TupleExpr source) {
 			IdentitySurface surface = new IdentitySurface();
@@ -373,6 +405,13 @@ final class PackedQueryCacheIdentity {
 					projectionCallerNames.add(caller.getName());
 					extensionInputConflicts.add(caller.getName());
 				}
+			} else if (node instanceof ProjectionElem element) {
+				var functions = QueryEvaluationUtility.projectionSourceFunctions(element);
+				containsFunctions |= functions != QueryEvaluationUtility.ProjectionSourceFunctions.NONE;
+				unpinnedFunctions |= functions == QueryEvaluationUtility.ProjectionSourceFunctions.REQUIRES_CAPTURE;
+			} else if (node instanceof FunctionCall call) {
+				containsFunctions = true;
+				unpinnedFunctions |= QueryEvaluationUtility.requiresPlanningCapture(call);
 			} else if (node instanceof Service) {
 				serviceBoundary = true;
 			}

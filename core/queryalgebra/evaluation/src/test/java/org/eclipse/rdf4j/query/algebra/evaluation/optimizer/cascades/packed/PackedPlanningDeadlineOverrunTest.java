@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -23,13 +24,20 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
@@ -40,7 +48,11 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * A wall-clock planning deadline stops a work-bounded search only when stopping would publish a priced plan for the
@@ -57,6 +69,374 @@ class PackedPlanningDeadlineOverrunTest {
 	private static final long NO_DEADLINE = Long.MAX_VALUE;
 	/** A deadline length (= grace) no test search reaches: one nanosecond per work unit past the deadline. */
 	private static final long LONG_GRACE = 1_000_000L;
+
+	@Test
+	void autoStopsWhenACompleteRootCostsLessThanMorePlanning() {
+		PackedCostModel model = calibratedModel(1_000_000L);
+		OptimizationGoal auto = autoGoal();
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(budget -> (budget.workUnits() + budget.providerWorkUnits())
+				* 1_000_000L);
+		try {
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(filteredChain(), auto, model);
+			assertTrue(result.totalPrice().isPresent(), "a complete priced physical root survives the stop");
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, result.completionStatus(),
+					"A cheap calibrated incumbent should stop optional search");
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "true, false", "false, false", "true, true", "false, true" })
+	void autoPricesAssuredMinusProbeBeforeItsParentExhaustsTheEffortAllowance(boolean projected,
+			boolean cheapMaterialization) {
+		BindingSetAssignment entities = new BindingSetAssignment();
+		entities.setBindingNames(Set.of("entity"));
+		entities.setBindingSets(List.of(new ListBindingSet(List.of("entity"), VALUES.createIRI("urn:entity"))));
+		StatementPattern diagonal = pattern("entity", "urn:p1", "entity");
+		Difference difference = new Difference(entities, diagonal);
+		TupleExpr source = projected
+				? new Projection(difference, new ProjectionElemList(new ProjectionElem("entity")))
+				: difference;
+		AtomicLong elapsed = new AtomicLong();
+		PackedCostModel costs = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return query.isStatementPattern(relationId) ? 0.0d : Double.NaN;
+			}
+
+			@Override
+			public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isStatementPattern(relationId)) {
+					boolean bound = query.prefixBindsStatementComponent(context, relationId, 0);
+					double work = bound != cheapMaterialization ? 1.0d : 100_000.0d;
+					if (bound) {
+						output.setContextualRows(0.0d, work);
+					} else {
+						output.setRows(0.0d, work);
+					}
+					output.setLocalPhysicalCost(work, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				}
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.materializeRelation(relationId) instanceof Difference) {
+					// Pricing the written scan consumed the opportunity window. The search can still complete
+					// its initial executable plan within the absolute maximum.
+					elapsed.set(30_000_000L);
+				}
+			}
+		};
+		PackedCostModel calibrated = calibratedModel(100_000_000L, false, costs, PackedAutoSearchPolicy.DEFAULT);
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(budget -> elapsed.get());
+		try {
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(source, autoGoal(), calibrated);
+			TupleExpr clause = projected ? assertInstanceOf(Projection.class, result.selectedPlan()).getArg()
+					: result.selectedPlan();
+			if (cheapMaterialization) {
+				assertInstanceOf(Difference.class, clause, result.selectedPlan()::toString);
+			} else {
+				Filter anti = assertInstanceOf(Filter.class, clause, result.selectedPlan()::toString);
+				Not not = assertInstanceOf(Not.class, anti.getCondition());
+				assertInstanceOf(Exists.class, not.getArg());
+			}
+			assertTrue(result.totalCost() < 100.0d,
+					() -> "Expected the cheaper implementation: " + result.selectedPlan());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void automaticMinusRepricesItsProbeWhenJoinEnumerationFirstPricesTheLeft() {
+		BindingSetAssignment entities = new BindingSetAssignment();
+		entities.setBindingNames(Set.of("entity"));
+		entities.setBindingSets(List.of(new ListBindingSet(List.of("entity"), VALUES.createIRI("urn:entity"))));
+		Filter tail = new Filter(pattern("entity", "urn:p1", "neighbor"),
+				new And(new Compare(Var.of("entity"), Var.of("neighbor"), Compare.CompareOp.NE),
+						new Exists(pattern("neighbor", "urn:p2", "entity"))));
+		TupleExpr source = new Projection(
+				new Difference(new Join(entities, tail), pattern("entity", "urn:p3", "entity")),
+				new ProjectionElemList(new ProjectionElem("entity")));
+		AtomicLong elapsed = new AtomicLong();
+		PackedCostModel costs = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return query.isStatementPattern(relationId) ? 10_000.0d : Double.NaN;
+			}
+
+			@Override
+			public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isStatementPattern(relationId)) {
+					boolean bound = query.prefixBindsStatementComponent(context, relationId, 0);
+					double work = bound ? 1.0d : 10_000.0d;
+					if (bound) {
+						output.setContextualRows(1.0d, work);
+					} else {
+						output.setRows(10_000.0d, work);
+					}
+					output.setLocalPhysicalCost(work, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, 1.0d, 0.0d, 0.0d);
+				}
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relationId, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isFilter(relationId)) {
+					double rows = output.outputRows();
+					output.setLocalPhysicalCost(0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d);
+				} else if (query.isAntiJoin(relationId)) {
+					double rows = output.outputRows();
+					output.setLocalPhysicalCost(1.0d, 1.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, rows, 0.0d, 0.0d);
+					output.setDependentSubqueriesCosted(true);
+				} else if (query.materializeRelation(relationId) instanceof Difference) {
+					elapsed.set(30_000_000L);
+				}
+			}
+		};
+		PackedCostModel calibrated = calibratedModel(100_000_000L, true, costs, PackedAutoSearchPolicy.DEFAULT);
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(budget -> elapsed.get());
+		try {
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(source, autoGoal(), calibrated);
+			Projection root = assertInstanceOf(Projection.class, result.selectedPlan());
+			Filter anti = assertInstanceOf(Filter.class, root.getArg(), result.selectedPlan()::toString);
+			assertInstanceOf(Exists.class, assertInstanceOf(Not.class, anti.getCondition()).getArg());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	private static OptimizationGoal autoGoal() {
+		return new OptimizationGoal(null, null, null, null, null, OptimizationGoal.SearchMode.AUTO,
+				Long.MAX_VALUE, 10_000, null, null);
+	}
+
+	@Test
+	void modesAndUncalibratedProvidersRetainTheirExplicitSearchContract() {
+		PackedCostModel calibrated = calibratedModel(0L, true);
+		PackedSearchBudget.CLOCK_FOR_TESTS
+				.set(budget -> (budget.workUnits() + budget.providerWorkUnits()) * 1_000_000L);
+		try {
+			PackedPlanningResult exact = PackedCascadesPlanner.optimize(projectedChain(), OptimizationGoal.root(),
+					calibrated);
+			assertTrue(exact.exactComplete());
+			assertTrue(
+					PackedCascadesPlanner.optimize(projectedChain(), OptimizationGoal.root().asBudgeted(null, 10_000),
+							calibrated).exactComplete());
+			assertTrue(PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), pricedModel()).exactComplete(),
+					"a scalar work score supplies no execution time");
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_WORK_LIMIT,
+					PackedCascadesPlanner
+							.optimize(projectedChain(), autoGoal(), new PackedPlannerLimits(0L, NO_DEADLINE),
+									calibrated)
+							.completionStatus());
+			PackedPlanningResult cheap = PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), calibrated);
+			assertTrue(cheap.totalPrice().isPresent());
+			assertTrue(cheap.metrics().providerWorkUnits() < exact.metrics().providerWorkUnits(),
+					"one calibrated complete projection avoids provider calls inside the optional join search");
+			assertEquals("cheap-execution", cheap.selectedPlan().getStringMetricPlanned("optimizer.cascadesAutoStop"));
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void absoluteMaximumCanReturnExecutableUnpricedRootBeforeAnyProviderWork() {
+		AtomicLong clock = new AtomicLong();
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(budget -> clock.getAndAdd(3_000_000_000L));
+		try {
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(projectedChain(), autoGoal(),
+					calibratedModel(-1L));
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, result.completionStatus());
+			assertEquals("maximum", result.selectedPlan().getStringMetricPlanned("optimizer.cascadesAutoStop"));
+			assertFalse(result.totalPrice().isPresent());
+			assertEquals(0L, result.metrics().providerWorkUnits());
+			assertEquals(projectedChain(), result.selectedPlan());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void economicIncumbentReplaysUnderSamePolicyAndExactReopensSearch() {
+		PackedPlanCache cache = new PackedPlanCache(32, 4);
+		PackedPlanCache.Context context = new PackedPlanCache.Context(1L, 0L, 0L, 4L, 5L, 6L, 7L);
+		PackedCostModel calibrated = calibratedModel(1_000_000L, true);
+		PackedSearchBudget.CLOCK_FOR_TESTS
+				.set(budget -> (budget.workUnits() + budget.providerWorkUnits()) * 1_000_000L);
+		try {
+			PackedPlanningResult first = PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), cache, context,
+					calibrated);
+			assertTrue(first.totalPrice().isPresent());
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, first.completionStatus());
+			PackedPlanningResult hot = PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), cache, context,
+					calibrated);
+			assertTrue(hot.metrics().planCacheHit());
+			assertEquals(first.completionStatus(), hot.completionStatus());
+			assertEquals(first.decisionSummary().physicalFingerprint(), hot.decisionSummary().physicalFingerprint());
+			var work = PackedCascadesPlanner.detachedRefreshWork(projectedChain(), autoGoal(), first.decisionSummary())
+					.orElseThrow();
+			PackedPlanningResult refinement = PackedCascadesPlanner.refresh(work, cache, context, calibrated, null)
+					.refreshedPlan();
+			assertFalse(refinement.metrics().planCacheHit(), "a stronger detached tier reopens the search");
+			PackedPlanningResult exact = PackedCascadesPlanner.optimize(projectedChain(), OptimizationGoal.root(),
+					cache, context, calibrated);
+			assertFalse(exact.metrics().planCacheHit());
+			assertTrue(exact.exactComplete());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void generatedFiniteLookupHasATurnBeforeOptionalEnumeration() {
+		var needle = Var.of("needle");
+		var first = new Compare(needle, new ValueConstant(VALUES.createIRI("urn:a")), Compare.CompareOp.EQ);
+		var second = new Compare(needle.clone(), new ValueConstant(VALUES.createIRI("urn:b")), Compare.CompareOp.EQ);
+		var source = new Filter(pattern("subject", "urn:p1", "needle"), new Or(first, second));
+		PackedQuery encoded = PackedQueryCodec.encodeForPlanning(source);
+		boolean generated = false;
+		for (int i = 1; i <= encoded.relationCount(); i++) {
+			generated |= (encoded.relRuleMask(i) & PackedRuleProofs.FINITE_FILTER_VALUES) != 0L;
+		}
+		assertTrue(generated, "the finite-domain rewrite passed its semantic checks");
+		assertEquals(0, finiteLookups(source, 0L));
+		assertTrue(finiteLookups(source, 100_000_000L) > 0,
+				"a generated VALUES prefix reaches the access provider before further enumeration");
+	}
+
+	@Test
+	void promisingMinusProbeRequiresAnAssuredSharedBinding() {
+		var entity = new ListBindingSet(List.of("entity"), VALUES.createIRI("urn:patient:1"));
+		var right = new Filter(pattern("entity", "urn:p1", "dose"),
+				new Compare(Var.of("dose"), new ValueConstant(VALUES.createLiteral("x")), Compare.CompareOp.NE));
+		var assured = new BindingSetAssignment();
+		assured.setBindingNames(Set.of("entity"));
+		assured.setBindingSets(List.of(entity));
+		var nullable = new BindingSetAssignment();
+		nullable.setBindingNames(Set.of("entity"));
+		nullable.setBindingSets(List.of(entity, EmptyBindingSet.getInstance()));
+		assertEquals(0, antiProbes(new Difference(assured.clone(), right.clone()), 0L));
+		assertTrue(antiProbes(new Difference(assured, right.clone()), 100_000_000L) > 0,
+				"a proven correlated MINUS alternative receives a turn with protected effort");
+		assertEquals(0, antiProbes(new Difference(nullable, right), 100_000_000L),
+				"granting time cannot admit a rewrite with an unbound shared variable");
+	}
+
+	private static long antiProbes(TupleExpr source, long opportunityNanos) {
+		AtomicLong probes = new AtomicLong();
+		PackedCostModel prices = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relation) {
+				return 100d;
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relation, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isAntiJoin(relation)) {
+					probes.incrementAndGet();
+				}
+			}
+		};
+		planWithOpportunity(source, prices, opportunityNanos);
+		return probes.get();
+	}
+
+	private static long finiteLookups(TupleExpr source, long opportunityNanos) {
+		AtomicLong lookups = new AtomicLong();
+		PackedCostModel prices = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relation) {
+				return query.isStatementPattern(relation) ? 1000d : Double.NaN;
+			}
+
+			@Override
+			public void estimate(PackedQueryView query, int relation, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (query.isStatementPattern(relation)) {
+					boolean bound = query.prefixBindsStatementComponent(context, relation, 2);
+					if (bound) {
+						lookups.incrementAndGet();
+					}
+					double rows = bound ? 1d : 1000d;
+					output.setContextualRows(rows, rows);
+				}
+			}
+		};
+		planWithOpportunity(source, prices, opportunityNanos);
+		return lookups.get();
+	}
+
+	private static void planWithOpportunity(TupleExpr source, PackedCostModel prices, long opportunityNanos) {
+		var policy = new PackedAutoSearchPolicy(0L, 2_000_000_000L, 1_000_000L, 0.01d, opportunityNanos);
+		PackedSearchBudget.CLOCK_FOR_TESTS
+				.set(budget -> (budget.workUnits() + budget.providerWorkUnits()) * 1_000_000L);
+		try {
+			PackedCascadesPlanner.optimize(source.clone(), autoGoal(),
+					calibratedModel(150_000_000L, true, prices, policy));
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	private static PackedCostModel calibratedModel(long rootNanos) {
+		return calibratedModel(rootNanos, false);
+	}
+
+	private static PackedCostModel calibratedModel(long rootNanos, boolean physicalJoinRefinement) {
+		return calibratedModel(rootNanos, physicalJoinRefinement, pricedModel(), PackedAutoSearchPolicy.DEFAULT);
+	}
+
+	private static PackedCostModel calibratedModel(long rootNanos, boolean physicalJoinRefinement,
+			PackedCostModel prices, PackedAutoSearchPolicy policy) {
+		return new PackedCostModel() {
+			@Override
+			public PackedAutoSearchPolicy autoSearchPolicy() {
+				return policy;
+			}
+
+			@Override
+			public double estimateRows(PackedQueryView query, int relationId) {
+				return prices.estimateRows(query, relationId);
+			}
+
+			@Override
+			public PackedCostSession openSession(PackedQueryView query) {
+				PackedCostSession delegate = prices.openSession(query);
+				return new PackedCostSession() {
+					@Override
+					public long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
+						return rootNanos;
+					}
+
+					@Override
+					public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
+						delegate.estimateLeaf(relationId, context, output);
+					}
+
+					@Override
+					public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+						delegate.appendFactor(relationId, context, output);
+					}
+
+					@Override
+					public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+						delegate.refineOperator(relationId, context, output);
+					}
+
+					@Override
+					public boolean supportsPhysicalJoinRefinement() {
+						return physicalJoinRefinement;
+					}
+				};
+			}
+		};
+	}
 
 	@Test
 	void deadlineBeforeAnyPricedRootContinuesToTheFirstPricedRoot() {

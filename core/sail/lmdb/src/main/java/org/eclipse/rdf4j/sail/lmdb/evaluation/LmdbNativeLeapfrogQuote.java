@@ -28,7 +28,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeLeapfrogJoin.Shape;
 final class LmdbNativeLeapfrogQuote {
 
 	/** The quote and the rows it expects the join to produce. */
-	record Quote(LmdbNativeCostVector vector, double rows) {
+	record Quote(LmdbNativeCostVector vector, double rows, double peakFrontierRows) implements java.io.Serializable {
 	}
 
 	/**
@@ -77,7 +77,7 @@ final class LmdbNativeLeapfrogQuote {
 		}
 		total = total.plus(LmdbNativeCostVectors.perRow(Feature.INTERPRETED_ROW,
 				rows * Math.max(1, shape.chained().length + 1)));
-		return new Quote(total, rows);
+		return new Quote(total, rows, core.peakFrontierRows() + shape.before().length + shape.after().length);
 	}
 
 	/** The core's levels, entered {@code entries} times from the chain before it. */
@@ -88,8 +88,8 @@ final class LmdbNativeLeapfrogQuote {
 			freeMask |= pattern.producedMask();
 		}
 		freeMask &= ~boundMask;
-		if (freeMask == 0L) {
-			return new Quote(LmdbNativeCostVector.zero(), entries);
+		if (freeMask == 0L || entries == 0d) {
+			return new Quote(LmdbNativeCostVector.zero(), entries, 0d);
 		}
 		int[] order = LmdbNativeLeapfrogJoin.LeapfrogCursor.chooseOrder(patterns, freeMask);
 		// prefixes[d]: distinct prefixes after level d, per entry of level 0
@@ -97,13 +97,18 @@ final class LmdbNativeLeapfrogQuote {
 		LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 		long boundSoFar = boundMask;
 		double tuples = 1D;
+		double retained = 0D;
+		boolean[] initialized = new boolean[patterns.length];
+		var profile = source.indexAccessProfile();
+		int sources = profile == null ? 1 : Math.max(1, profile.sources());
 		for (int d = 0; d < order.length; d++) {
 			int slot = order[d];
 			double domain = Double.NaN;
 			double product = 1D;
 			double smallest = Double.POSITIVE_INFINITY;
 			int members = 0;
-			for (PatternPlan member : patterns) {
+			for (int m = 0; m < patterns.length; m++) {
+				PatternPlan member = patterns[m];
 				if ((member.producedMask() & (1L << slot)) == 0L) {
 					continue;
 				}
@@ -129,12 +134,19 @@ final class LmdbNativeLeapfrogQuote {
 					}
 				}
 				LmdbNativeCostVector frontierCost;
-				boolean served = bySubject != null && !member.contexts.isFixed() && !member.namedContextScope
-						&& source.adjacencyKeyDomainCardinality(member.p.constant, bySubject).isPresent();
+				// Enumerating a free target scans the directory keyed by that target. Binding its other
+				// endpoint opens the reverse directory's neighbor run, as in adjacencyFrontier.
+				boolean keyBound = false;
+				boolean served = false;
+				if (bySubject != null && LmdbNativeLeapfrogJoin.directFrontiersEnabled()
+						&& !member.contexts.isFixed() && !member.namedContextScope && !member.c.hasSlot()
+						&& !member.c.isConstant() && member.statementOrder == null && member.range == null) {
+					Term other = bySubject ? member.o : member.s;
+					keyBound = other.isConstant() || other.hasSlot() && (boundSoFar & 1L << other.slot) != 0L;
+					boolean keyBySubject = keyBound ? !bySubject : bySubject;
+					served = source.adjacencyKeyDomainCardinality(member.p.constant, keyBySubject).isPresent();
+				}
 				if (served) {
-					long otherEnd = bySubject ? (member.o.hasSlot() ? 1L << member.o.slot : 0L)
-							: member.s.hasSlot() ? 1L << member.s.slot : 0L;
-					boolean keyBound = otherEnd == 0L || (otherEnd & boundSoFar) != 0L;
 					frontierCost = keyBound
 							// one bind of the key's run, its neighbours read
 							? LmdbNativeCostVector.point(Feature.INDEX_SEEK, 1D)
@@ -147,7 +159,15 @@ final class LmdbNativeLeapfrogQuote {
 							.plus(LmdbNativeCostVectors.perRow(Feature.SORT_N_LOG2_N,
 									PRIMITIVE_SORT_SHARE * rows * (Math.log(Math.max(2D, rows)) / Math.log(2D))));
 				}
+				if (!initialized[m] && paid > 0d) {
+					// The cursor retains a NativeProbe per participating occurrence, across levels/restarts.
+					total = total.plus(LmdbNativeCostVector.bounds(Feature.OPEN, 0d,
+							Math.min(1d, entries * tuples) * sources, sources));
+					initialized[m] = true;
+				}
 				total = total.plus(frontierCost.scale(paid));
+				retained += frontier; // One current frontier per active member and level.
+
 				double memberDomain = Double.isNaN(keys) ? frontier : keys;
 				domain = Double.isNaN(domain) ? memberDomain : Math.max(domain, memberDomain);
 				product *= frontier;
@@ -163,6 +183,7 @@ final class LmdbNativeLeapfrogQuote {
 			// the galloping merge walks the smallest frontier against every other
 			total = total.plus(LmdbNativeCostVectors.perRow(Feature.MEMBERSHIP_TEST,
 					entries * tuples * smallest * (members - 1)));
+			retained += smallest; // The current level holds its evolving intersection.
 			tuples *= intersection;
 			prefixes[d] = tuples;
 			long afterLevel = boundSoFar | (1L << slot);
@@ -173,6 +194,6 @@ final class LmdbNativeLeapfrogQuote {
 			}
 			boundSoFar = afterLevel;
 		}
-		return new Quote(total, entries * tuples);
+		return new Quote(total, entries * tuples, retained);
 	}
 }

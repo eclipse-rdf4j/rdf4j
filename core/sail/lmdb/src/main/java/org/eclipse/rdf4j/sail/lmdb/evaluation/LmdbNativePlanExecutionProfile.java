@@ -35,9 +35,8 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeScalarCosts.Execution;
  * </ul>
  * {@link Mode#BATCH} charges a batch row per produced row and, where the batch cursor falls back to a row cursor
  * (MINUS, OPTIONAL, an unplannable filter), an interpreted row plus a batch row per converted row. {@link Mode#KERNEL}
- * prices EXISTS and MINUS bodies the lowering accepts as witnesses: one seek per pattern and one record per outer row,
- * with no cursor open, memo or membership structure; OPTIONAL as a correlated probe per left row; anything the lowering
- * hands to a native operator at the sequential charge.
+ * prices the first matching record of a single-pattern EXISTS or MINUS from its actual index prefix. OPTIONAL uses a
+ * correlated probe per left row. Operators delegated by kernel lowering use the sequential charge.
  */
 final class LmdbNativePlanExecutionProfile {
 
@@ -141,7 +140,8 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
-		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan || isIsland(plan)) {
+		if (plan instanceof MaterializedMinusPlan || plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+				|| isIsland(plan)) {
 			return true;
 		}
 		if (plan instanceof JoinPlan join) {
@@ -224,6 +224,29 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof MinusPlan minus) {
 			return minus(minus, mask, assuredMask);
 		}
+		if (plan instanceof MaterializedMinusPlan minus) {
+			if (!MaterializedMinusPlan.eligibleAt(row, mask)) {
+				return island(minus.compatibility, mask);
+			}
+			double outputRows = rows(minus, mask);
+			double leftRows = rows(minus.left, mask);
+			// MINUS emits a subsequence of its left bag. Independent estimates cannot price fewer probes than
+			// surviving rows, even when the left estimate was obtained from a different physical representation.
+			double probeRows = Double.isNaN(leftRows) ? outputRows
+					: Double.isNaN(outputRows) ? leftRows : Math.max(leftRows, outputRows);
+			// Kernel lowering delegates the complete materialized producer to row cursors. The children therefore
+			// execute their own cursor filters and scans even when the surrounding GROUP runs as generated IR.
+			LmdbNativeCostVector children = mode == Mode.SEQUENTIAL
+					? price(minus.left, mask, assuredMask).plus(price(minus.right, mask, assuredMask))
+					: profile(minus.left, row, mask, Mode.SEQUENTIAL)
+							.plus(profile(minus.right, row, mask, Mode.SEQUENTIAL))
+							.plus(perRow(Feature.BATCH_ROW, outputRows));
+			// No hard bound: empty left input skips the RHS entirely, and runtime ledger pressure may select
+			// the spill-backed or ordinary compatibility realization.
+			return LmdbNativeCostVectors.expectationOnly(children
+					.plus(perRow(Feature.HASH_BUILD_ROW, rows(minus.right, mask)))
+					.plus(perRow(Feature.HASH_PROBE, probeRows)));
+		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
 			return leftJoin(leftJoin, mask, assuredMask);
 		}
@@ -265,7 +288,40 @@ final class LmdbNativePlanExecutionProfile {
 		if (isIsland(plan)) {
 			return island(plan, mask);
 		}
+		if (mode == Mode.KERNEL && plan instanceof PatternPlan pattern) {
+			var keyRuns = unboundPredicateKeyRuns(pattern, mask);
+			if (keyRuns != null) {
+				return keyRuns;
+			}
+		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	private LmdbNativeCostVector unboundPredicateKeyRuns(PatternPlan pattern, long mask) {
+		if (row.source == null || pattern.accessProfile == null || !pattern.accessProfile.adjacencyPossible()
+				|| pattern.accessProfile.sources() != 1 || !pattern.p.isConstant()
+				|| pattern.s.isConstant() || !pattern.s.hasSlot() || pattern.o.isConstant() || !pattern.o.hasSlot()
+				|| pattern.c.hasSlot() || pattern.c.isConstant() || pattern.hasRepeatedSlot()
+				|| pattern.hasFieldEqualities()
+				|| pattern.hasEntryDependentFields() || pattern.contexts.isFixed() || pattern.namedContextScope
+				|| pattern.statementOrder != null || pattern.range != null || (mask & pattern.producedMask()) != 0L) {
+			return null;
+		}
+		var keys = row.source.flatPredicateKeyRuns(pattern.p.constant, true);
+		if (keys.isEmpty()) {
+			return null;
+		}
+		// EnumerateAdjKeys advances one header per outgoing key and reads the run's neighbors in order.
+		// The scan retry reads a B-tree prefix instead, if the view cannot bind at execution time.
+		var access = LmdbNativeAccessFacts.forPattern(pattern, row.source).quote(LmdbNativeAccessFacts.PREDICATE);
+		double emitted = access.outputRows();
+		var keyRuns = LmdbNativeCostVector.builder()
+				.add(Feature.SCANNED_ROW, keys.getAsLong())
+				.add(Feature.DECODED_ROW, 0d, emitted, Math.max(emitted, access.sourceRowsHigh()))
+				.build();
+		var fallback = access.withoutAdjacency().vector(pattern.accessProfile.sources(), 1);
+		return withFallbackBounds(keyRuns, fallback).plus(LmdbNativeCostVectors.boundedRows(rowFeature(), emitted,
+				LmdbNativeCostVectors.rowBounds(pattern, row, mask)));
 	}
 
 	/**
@@ -333,6 +389,18 @@ final class LmdbNativePlanExecutionProfile {
 
 	/** An island's own work estimate, or the sweep where it has none. */
 	private LmdbNativeCostVector island(SlotPlan plan, long mask) {
+		if (plan instanceof GenericEvalPlan island && island.materializedDifference != null) {
+			var minus = island.materializedDifference;
+			var source = row == null ? null : row.source;
+			double rightRows = LmdbNativeCostVectors.algebraRows(minus.getRightArg(), source);
+			double leftRows = LmdbNativeCostVectors.algebraRows(minus.getLeftArg(), source);
+			// Each invocation reads the RHS independently after its first left row. Candidate row estimates
+			// describe expected work only: nullable compatibility and bounded spill can require more probes.
+			return LmdbNativeCostVectors.expectationOnly(perRow(Feature.HASH_BUILD_ROW, rightRows)
+					.plus(perRow(Feature.HASH_PROBE, leftRows))
+					.plus(perRow(Feature.INTERPRETED_ROW, rightRows))
+					.plus(perRow(Feature.INTERPRETED_ROW, leftRows)));
+		}
 		LmdbNativeWork work = plan.estimateWork(row, mask);
 		return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
 				: LmdbNativeCostVectors.unpriced(plan, row, mask, rowFeature());
@@ -363,7 +431,8 @@ final class LmdbNativePlanExecutionProfile {
 	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
-		if (isIsland(plan) && !correlated(plan, mask)) {
+		if (isIsland(plan) && !correlated(plan, mask)
+				&& !(plan instanceof GenericEvalPlan island && island.materializedDifference != null)) {
 			double replayed = rows(plan, mask);
 			LmdbNativeCostVector replay = Double.isFinite(replayed)
 					? LmdbNativeCostVectors.boundedRows(Feature.DECODED_ROW, replayed,
@@ -444,30 +513,34 @@ final class LmdbNativePlanExecutionProfile {
 					.plus(witness(combination.right, rows, mask, assuredMask, directWitness));
 		}
 		if (filter instanceof StatementPatternExistsFilter exists) {
+			var profile = row == null || row.source == null ? null : row.source.indexAccessProfile();
 			PatternPlan pattern = new PatternPlan(exists.s, exists.p, exists.o, exists.c, exists.contexts,
-					exists.namedContextScope, 1D);
+					exists.namedContextScope, null, "", null, 1D, profile);
 			if (directWitness) {
-				return kernelWitness(pattern, rows, mask);
+				return kernelWitness(pattern, rows, mask, assuredMask);
 			}
-			// one probe per row (memoised on the varying slots; consecutive repeats are free), one record each
-			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask)).scale(rows)
+			// The membership cache keys probes on the varying slots. A miss needs the first matching record.
+			return LmdbNativeCostVectors.firstMatch(pattern, row, mask)
+					.scale(rows)
 					.plus(perRow(Feature.MEMBERSHIP_TEST, rows));
 		}
 		if (filter instanceof ExistsFilter exists) {
-			SlotPlan subPlan = exists.subPlan;
+			long visible = mask & retainedMask(exists);
 			if (directWitness) {
-				return kernelWitness(subPlan, rows, mask);
+				return kernelWitness(exists.subPlan, rows, visible, assuredMask & visible);
 			}
+			SlotPlan subPlan = exists.witnessInput(row, visible & assuredMask);
 			if (subPlan instanceof PatternPlan pattern && PatternMembershipProbe.tryCreate(pattern) != null) {
-				return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask)).scale(rows)
+				return LmdbNativeCostVectors.firstMatch(pattern, row, visible)
+						.scale(rows)
 						.plus(perRow(Feature.MEMBERSHIP_TEST, rows));
 			}
 			if (memoReadMask(subPlan) >= 0L) {
 				// the subplan's first match per distinct key, a memo lookup per row
-				return firstMatchPlan(subPlan, mask, assuredMask).scale(rows)
+				return firstMatchPlan(subPlan, visible, assuredMask & visible).scale(rows)
 						.plus(perRow(Feature.MEMBERSHIP_TEST, rows));
 			}
-			return firstMatchPlan(subPlan, mask, assuredMask).scale(rows);
+			return firstMatchPlan(subPlan, visible, assuredMask & visible).scale(rows);
 		}
 		return LmdbNativeCostVector.zero();
 	}
@@ -640,8 +713,28 @@ final class LmdbNativePlanExecutionProfile {
 		return true;
 	}
 
-	/** A kernel witness: one seek per pattern of the body and one record per outer row, no structure around it. */
-	private LmdbNativeCostVector kernelWitness(SlotPlan body, double rows, long mask) {
+	/** Price a direct scan from its lookup prefix. The compound kernel estimate retains its per-pattern seeks. */
+	private LmdbNativeCostVector kernelWitness(SlotPlan body, double rows, long mask, long assuredMask) {
+		if (body instanceof PatternPlan pattern) {
+			return LmdbNativeCostVectors.firstMatch(pattern, row, mask).scale(rows);
+		}
+		if (body instanceof MultiValuePatternPlan finite && finite.exactFilterRewrite && finite.membershipEquivalent) {
+			return LmdbNativeCostVectors.plan(finite, row, mask, Feature.GENERATED_ROW).scale(rows);
+		}
+		if (body instanceof MultiJoinPlan multi) {
+			long inputs = multi.finiteWitnessInputs();
+			if (inputs != 0L && row != null) {
+				long entry = inputs & assuredMask;
+				var selected = entry != 0L && !row.encounterOrderRequired ? multi.priceFiniteWitness(row, entry) : multi;
+				// A global posting list can be exhausted for each unsuccessful witness. Preserve that
+				// entire-chain cost whenever the invocation's bindings do not reach the leading producer.
+				SlotPlan[] order = selected.derivedPlan(entry).order;
+				if ((memoReadMask(order[0]) & entry) == 0L) {
+					return LmdbNativeCostVectors.plan(selected, row, mask, Feature.GENERATED_ROW).scale(rows);
+				}
+				return firstMatchPlan(selected, mask, assuredMask).scale(rows);
+			}
+		}
 		int patterns = Math.max(1, patternCount(body));
 		return LmdbNativeCostVectors.perRowProduct(Feature.INDEX_SEEK, rows, patterns, row)
 				.plus(perRow(Feature.SCANNED_ROW, rows))
@@ -677,24 +770,6 @@ final class LmdbNativePlanExecutionProfile {
 		return 1;
 	}
 
-	/** A pattern's first returned record may follow many scanned index keys or directory entries. */
-	private static LmdbNativeCostVector firstMatch(LmdbNativeCostVector access) {
-		LmdbNativeCostVector.Builder builder = LmdbNativeCostVector.builder();
-		for (Feature feature : Feature.values()) {
-			double high = access.high(feature);
-			if (high <= 0D) {
-				continue;
-			}
-			if (feature == Feature.SCANNED_ROW || feature == Feature.DECODED_ROW) {
-				builder.add(feature, Math.min(1D, access.low(feature)), Math.min(1D, access.expected(feature)),
-						feature == Feature.SCANNED_ROW ? high : Math.min(1D, high));
-			} else {
-				builder.add(feature, access.low(feature), access.expected(feature), high);
-			}
-		}
-		return builder.build();
-	}
-
 	/**
 	 * A subplan opened and read to its first row: the nominal expectation seeks each pattern once, while a filtered or
 	 * joining body's ceiling retains all candidate and predicate work needed to find an accepted row. Other shapes are
@@ -702,7 +777,7 @@ final class LmdbNativePlanExecutionProfile {
 	 */
 	private LmdbNativeCostVector firstMatchPlan(SlotPlan plan, long mask, long assuredMask) {
 		if (plan instanceof PatternPlan pattern) {
-			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, mask))
+			return LmdbNativeCostVectors.firstMatch(pattern, row, mask)
 					.plus(LmdbNativeCostVector.point(Feature.BRANCH_OPEN, 1D));
 		}
 		if (plan instanceof FilterPlan filter) {
@@ -788,13 +863,15 @@ final class LmdbNativePlanExecutionProfile {
 					&& LmdbNativeKernelLowering.minusWitnessEligible(minus, availableMask, adjacencyUnavailable())) {
 				// Possible adjacency is not proof that every view will bind. Keep the likely witness price, but
 				// allow the native PlanRows producer used by a scan retry in the complete feature bounds.
-				return withFallbackBounds(kernelWitness(right, leftRows, correlatedMask), nativeProducer);
+				return withFallbackBounds(kernelWitness(right, leftRows, correlatedMask,
+						assuredAfter(minus.left, mask, assuredMask) & correlatedMask), nativeProducer);
 			}
 			return nativeProducer;
 		}
 		if (right instanceof PatternPlan pattern && PatternMembershipProbe.tryCreate(pattern) != null) {
 			// a single pattern: an existence probe per left row while the membership structure warms up
-			return firstMatch(LmdbNativeCostVectors.pattern(pattern, row, correlatedMask)).scale(leftRows)
+			return LmdbNativeCostVectors.firstMatch(pattern, row, correlatedMask)
+					.scale(leftRows)
 					.plus(perRow(Feature.MEMBERSHIP_TEST, leftRows))
 					.plus(conversion);
 		}

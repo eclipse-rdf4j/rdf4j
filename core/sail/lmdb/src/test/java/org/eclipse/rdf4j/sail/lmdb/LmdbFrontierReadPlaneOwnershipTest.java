@@ -30,8 +30,10 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -40,13 +42,59 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Post-production API controls: authenticated physical source planes are separate from mapped Dataset support. */
 class LmdbFrontierReadPlaneOwnershipTest {
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled", value = "true")
+	void detachedAndPackedPlansIncludeIndependentAggregateCapabilities(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true);
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			read.entry(null, (prepared, cascades) -> {
+				var enabled = LmdbDetachedPlanRefresh.EnginePolicy.capture(read.strategy, read.source);
+				long enabledProvider = read.model().providerVersion();
+				System.setProperty("rdf4j.lmdb.directAdjacency.scanAggregates.enabled", "false");
+				var disabled = LmdbDetachedPlanRefresh.EnginePolicy.capture(read.strategy, read.source);
+				assertNotEquals(enabled, disabled, "detached native planning includes adjacency aggregate enablement");
+				assertNotEquals(enabledProvider, read.model().providerVersion(),
+						"packed physical offers must use the same native capability identity");
+				assertThrows(IllegalStateException.class,
+						() -> enabled.bind(null, read.source, LmdbQueryOptimizerPipeline.Finalization.NATIVE),
+						"a refresh cannot publish work computed under different native options");
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void packedProviderIdentityIncludesNativeRecipeCapability(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true);
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			read.entry(null, (prepared, cascades) -> {
+				var generic = new DefaultEvaluationStrategy(read.source, null, null);
+				var withoutNativeRegions = new LmdbPackedCostModel(read.runtime, read.source.getSnapshotEpoch(), true,
+						read.source, generic);
+				assertNotEquals(read.model().providerVersion(), withoutNativeRegions.providerVersion(),
+						"a generic refresh cannot share a native strategy champion in the same read scope");
+				return null;
+			});
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { FrontierLeafProbe.EXPLICIT, FrontierLeafProbe.INFERRED, FrontierLeafProbe.BOTH_PLANES })
 	void successiveDetachedRefreshesPreserveTheQueryReadPlanes(int plane, @TempDir Path root) throws Exception {
-		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, false);
+		assertSuccessiveRefreshes(plane, root, false);
+	}
+
+	@Test
+	void detachedRefreshRetainsNativePlanningOnSuccessiveReaders(@TempDir Path root) throws Exception {
+		assertSuccessiveRefreshes(FrontierLeafProbe.EXPLICIT, root, true);
+	}
+
+	private void assertSuccessiveRefreshes(int plane, Path root, boolean nativeEvaluation) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, nativeEvaluation);
 				var read = fixture.read(plane, null, null)) {
 			read.entry(null, (prepared, cascades) -> {
 				var bindings = LmdbPipelinePlanCache.BindingIdentity.of(EmptyBindingSet.getInstance());
@@ -82,10 +130,22 @@ class LmdbFrontierReadPlaneOwnershipTest {
 						LmdbPipelinePlanCache.DatasetIdentity.of(null), bindings, false, false, false,
 						read.strategy.getQueryEvaluationMode(), outcome.mode(), read.runtime.predicateRangeVersion(),
 						range,
-						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(), true, null, null, plane);
+						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(),
+						LmdbDetachedPlanRefresh.EnginePolicy.capture(read.strategy, read.source), null, null, plane);
 				var first = refresh.execute();
 				assertNotNull(first.nextRefreshWork());
-				first.nextRefreshWork().execute();
+				var second = first.nextRefreshWork().execute();
+				if (nativeEvaluation) {
+					String foregroundIndex = StatementPatternCollector.process(outcome.installedPlan())
+							.getFirst()
+							.getSelectedStatementIndex();
+					assertNotNull(foregroundIndex, "the foreground native planner selected a usable index");
+					for (var result : List.of(first, second)) {
+						assertEquals(foregroundIndex, StatementPatternCollector.process(result.executableTemplate())
+								.getFirst()
+								.getSelectedStatementIndex(), "refresh compares the same native implementations");
+					}
+				}
 				assertEquals(List.of(plane, plane), requestedPlanes,
 						"both refresh generations must open the query's exact physical source population");
 				return null;
@@ -228,7 +288,8 @@ class LmdbFrontierReadPlaneOwnershipTest {
 						LmdbPipelinePlanCache.DatasetIdentity.of(null), bindings, false, false, false,
 						read.strategy.getQueryEvaluationMode(), outcome.mode(), read.runtime.predicateRangeVersion(),
 						range,
-						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(), true, null, null, 0);
+						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(),
+						LmdbDetachedPlanRefresh.EnginePolicy.capture(read.strategy, read.source), null, null, 0);
 				assertThrows(IllegalStateException.class, unknown::execute);
 				assertEquals(0, legacyOpens.get(), "unqualified query work cannot open the legacy explicit snapshot");
 				assertEquals(0, qualifiedOpens.get());
@@ -236,7 +297,8 @@ class LmdbFrontierReadPlaneOwnershipTest {
 						LmdbPipelinePlanCache.DatasetIdentity.of(null), bindings, false, false, false,
 						read.strategy.getQueryEvaluationMode(), outcome.mode(), read.runtime.predicateRangeVersion(),
 						range,
-						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(), true, null, null,
+						true, LmdbPlanAssumptions.NONE, revisions.dataRevision(),
+						LmdbDetachedPlanRefresh.EnginePolicy.capture(read.strategy, read.source), null, null,
 						FrontierLeafProbe.BOTH_PLANES);
 				assertThrows(IllegalStateException.class, mismatch::execute);
 				assertEquals(1, qualifiedOpens.get(), "the test must reach the real wrong-plane snapshot owner");

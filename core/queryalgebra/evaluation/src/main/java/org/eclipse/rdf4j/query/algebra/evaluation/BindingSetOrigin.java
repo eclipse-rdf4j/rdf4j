@@ -391,6 +391,72 @@ public final class BindingSetOrigin implements Serializable {
 		return new BindingSetOrigin(this, names);
 	}
 
+	/**
+	 * Exact local writes above an input, or the equivalent additions of a flattened origin. A flattened result must
+	 * preserve all input authority outside its permitted writes, including hidden parameter representatives. Returns
+	 * null when the transfer cannot be proved within the caller's metadata budget.
+	 */
+	@InternalUseOnly
+	public Set<String> localWritesSince(BindingSetOrigin input, Set<String> allowedNames, int nameBudget) {
+		Set<String> first = Set.of();
+		Set<String> union = null;
+		for (BindingSetOrigin layer = this; layer != input; layer = layer.parent) {
+			if (layer.parent == null) {
+				return flattenedLocalWritesSince(input, allowedNames, nameBudget);
+			}
+			nameBudget -= 1 + layer.produced.size();
+			if (nameBudget < 0) {
+				return null;
+			}
+			if (!allowedNames.containsAll(layer.produced)) {
+				return flattenedLocalWritesSince(input, allowedNames, nameBudget);
+			}
+			if (first.isEmpty()) {
+				first = layer.produced;
+			} else if (first != layer.produced) {
+				if (union == null) {
+					union = new HashSet<>(first);
+				}
+				union.addAll(layer.produced);
+			}
+		}
+		return union == null ? first : Set.copyOf(union);
+	}
+
+	private Set<String> flattenedLocalWritesSince(BindingSetOrigin input, Set<String> allowedNames, int budget) {
+		budget = input.remainingNameBudget(budget);
+		if (budget < 0 || remainingNameBudget(budget) < 0
+				|| !sameParameterRepresentatives(input.parameters, parameters, () -> {
+				})) {
+			return null;
+		}
+		Set<String> previous = input.localNames();
+		Set<String> current = localNames();
+		if (!current.containsAll(previous)) {
+			return null;
+		}
+		Set<String> added = new HashSet<>(current);
+		added.removeAll(previous);
+		if (!allowedNames.containsAll(added)) {
+			return null;
+		}
+		Set<String> remainingRequests = new HashSet<>(input.requestNames());
+		remainingRequests.removeAll(added);
+		return remainingRequests.equals(requestNames()) ? Set.copyOf(added) : null;
+	}
+
+	private int remainingNameBudget(int budget) {
+		budget -= parameters.size();
+		for (BindingSetOrigin layer = this; budget >= 0 && layer != null; layer = layer.parent) {
+			long cost = 1L + layer.requests.size() + layer.locals.size() + layer.produced.size();
+			if (cost > budget) {
+				return -1;
+			}
+			budget -= (int) cost;
+		}
+		return budget;
+	}
+
 	/** Copies only the immutable metadata handle; native/array value copies keep their existing implementation. */
 	public static void copy(BindingSet source, BindingSet target) {
 		set(target, tracked(source) ? of(source) : null);
@@ -457,6 +523,118 @@ public final class BindingSetOrigin implements Serializable {
 
 	public static BindingSet produced(BindingSet bindings, Collection<String> names) {
 		return with(bindings, of(bindings).producing(names));
+	}
+
+	/**
+	 * The row an external producer (a SERVICE) returned for one input row. The producer hands back a new mapping
+	 * without provenance, so the row takes the facts of its input row, and every candidate name the row binds is a
+	 * local name. A candidate the producer left unbound is not written and keeps the input's facts. An input row
+	 * without provenance whose mapping the producer did not extend stays the producer's own row, without provenance.
+	 */
+	public static BindingSet externalRow(BindingSet row, BindingSet input, Collection<String> candidates) {
+		Set<String> written = null;
+		for (String name : candidates) {
+			if (row.getValue(name) != null) {
+				if (written == null) {
+					written = new HashSet<>();
+				}
+				written.add(name);
+			}
+		}
+		if (written == null) {
+			return tracked(input) ? with(row, of(input)) : row;
+		}
+		return with(row, of(input).producing(written));
+	}
+
+	/**
+	 * The facts of an input row which a batched external producer cannot return with its rows: it receives many input
+	 * rows and gives back joined mappings without saying which input each one extends. Every fact that the joined
+	 * mapping itself does not show is kept here, so input rows with {@link #sameAs equal} facts can share one
+	 * invocation and {@link #extended} still gives each row exactly the facts {@link #externalRow} gives it.
+	 */
+	public static final class ExternalInput {
+		private static final ExternalInput UNTRACKED = new ExternalInput(false, Set.of(), Set.of(), Set.of(),
+				Map.of());
+		private final boolean tracked;
+		private final Set<String> requests;
+		/** Local names without a value, as after an assignment whose expression failed. */
+		private final Set<String> unboundLocals;
+		/** Bound names that are not local: a request value, or a value of unknown origin. */
+		private final Set<String> boundForeign;
+		private final Map<String, Value> parameters;
+
+		private ExternalInput(boolean tracked, Set<String> requests, Set<String> unboundLocals,
+				Set<String> boundForeign, Map<String, Value> parameters) {
+			this.tracked = tracked;
+			this.requests = requests;
+			this.unboundLocals = unboundLocals;
+			this.boundForeign = boundForeign;
+			this.parameters = parameters;
+		}
+
+		public static ExternalInput of(BindingSet input) {
+			if (!BindingSetOrigin.tracked(input)) {
+				return UNTRACKED;
+			}
+			BindingSetOrigin origin = BindingSetOrigin.of(input);
+			Set<String> locals = origin.localNames();
+			Set<String> unboundLocals = Set.of();
+			for (String name : locals) {
+				if (input.getValue(name) == null) {
+					if (unboundLocals.isEmpty()) {
+						unboundLocals = new HashSet<>();
+					}
+					unboundLocals.add(name);
+				}
+			}
+			Set<String> boundForeign = Set.of();
+			for (String name : input.getBindingNames()) {
+				if (!locals.contains(name) && input.getValue(name) != null) {
+					if (boundForeign.isEmpty()) {
+						boundForeign = new HashSet<>();
+					}
+					boundForeign.add(name);
+				}
+			}
+			return new ExternalInput(true, origin.requestNames(), unboundLocals, boundForeign, origin.parameters);
+		}
+
+		/** Parameter payloads are compared by identity: rows of one invocation share the frame's map. */
+		public boolean sameAs(ExternalInput other) {
+			return this == other || tracked == other.tracked && parameters == other.parameters
+					&& requests.equals(other.requests) && unboundLocals.equals(other.unboundLocals)
+					&& boundForeign.equals(other.boundForeign);
+		}
+
+		/** A mapping the producer returned for an input row with these facts; see {@link #externalRow}. */
+		public BindingSet extended(BindingSet row, Collection<String> candidates) {
+			Set<String> locals = new HashSet<>(unboundLocals);
+			Set<String> remaining = requests;
+			boolean written = false;
+			for (String name : row.getBindingNames()) {
+				if (row.getValue(name) == null) {
+					continue;
+				}
+				if (candidates.contains(name)) {
+					written = true;
+					locals.add(name);
+					if (remaining.contains(name)) {
+						if (remaining == requests) {
+							remaining = new HashSet<>(requests);
+						}
+						remaining.remove(name);
+					}
+				} else if (tracked && !boundForeign.contains(name)) {
+					// The producer cannot bind this name, so the input row did, as a local name.
+					locals.add(name);
+				}
+			}
+			if (!tracked && !written) {
+				return row;
+			}
+			return with(row, new BindingSetOrigin(remaining, locals, parameters));
+		}
 	}
 
 	/** Keeps the prepared step's concrete type, including the native statement guard capabilities. */
@@ -702,7 +880,7 @@ public final class BindingSetOrigin implements Serializable {
 		BindingSetOrigin sourceOrigin = of(source);
 		Set<String> fallbackNames = new HashSet<>();
 		for (String name : sources) {
-			if (!source.hasBinding(name) && !sourceOrigin.isLocal(name) && parent.hasBinding(name)) {
+			if (parent.hasBinding(name) && !sourceOrigin.isLocal(name) && !source.hasBinding(name)) {
 				fallbackNames.add(name);
 			}
 		}

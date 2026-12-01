@@ -20,7 +20,8 @@ import java.util.function.ToDoubleFunction;
  * latency only after every non-zero feature has a supported machine coefficient. Lower and expected counts are finite;
  * only an upper count may be positive infinity, denoting an absent or overflowed ceiling.
  */
-final class LmdbNativeCostVector {
+final class LmdbNativeCostVector implements java.io.Serializable {
+	private static final long serialVersionUID = 1L;
 
 	enum Feature {
 		OPEN,
@@ -87,6 +88,19 @@ final class LmdbNativeCostVector {
 
 	double high(Feature feature) {
 		return high[feature.ordinal()];
+	}
+
+	/** Retains producer work when an enclosing operator owns the named consumer operation. */
+	LmdbNativeCostVector without(Feature feature) {
+		int index = feature.ordinal();
+		if (high[index] == 0d) {
+			return this;
+		}
+		double[] remainingLow = low.clone();
+		double[] remainingExpected = expected.clone();
+		double[] remainingHigh = high.clone();
+		remainingLow[index] = remainingExpected[index] = remainingHigh[index] = 0d;
+		return new LmdbNativeCostVector(remainingLow, remainingExpected, remainingHigh);
 	}
 
 	boolean isZero() {

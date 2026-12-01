@@ -16,6 +16,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -53,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRest
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -235,9 +237,8 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 		// The pinned LMDB catalog includes every non-null context of a matching statement. On a pure
 		// positive statement, an empty graph contributes no solutions. With an unbound selector, a single
 		// named-context lookup therefore produces the same bag as visiting every graph separately.
-		StatementPattern physical = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
-				body.getSubjectVar().clone(), body.getPredicateVar().clone(), body.getObjectVar().clone(),
-				name.clone());
+		StatementPattern physical = GraphScopeOptimizer.namedContextStatement(body, name, true,
+				LmdbValueIdFilter::copySemanticKinds);
 		QueryEvaluationStep ordinary = super.prepare(expr, context);
 		// Compiled once, on the snapshot this strategy pins, exactly like the generic step beside it. The
 		// validator only fails a stale snapshot; it never moves a prepared step onto a newer one. The lookup's
@@ -393,7 +394,8 @@ public class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 			return natural;
 		}
 		return partitionBinding == null ? prepareDistinct(node, context, child, null)
-				: LmdbPartitionedDistinctSteps.partitioned(child, partitionBinding, getCollectionFactory());
+				: distinctOutput(node,
+						LmdbPartitionedDistinctSteps.partitioned(child, partitionBinding, getCollectionFactory()));
 	}
 
 	private Optional<String> partitionBindingName(TupleExpr arg, Dataset dataset) {

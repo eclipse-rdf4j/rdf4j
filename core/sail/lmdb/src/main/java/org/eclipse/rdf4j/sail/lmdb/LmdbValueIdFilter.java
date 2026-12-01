@@ -19,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -33,12 +35,14 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
 /**
  * Raw LMDB value-id filter attached to a statement-pattern scan.
  */
-final class LmdbValueIdFilter {
+@InternalUseOnly
+public final class LmdbValueIdFilter {
 
 	static final String PLANNED_ID_FILTER = "optimizer.idFilter";
 
@@ -137,7 +141,9 @@ final class LmdbValueIdFilter {
 		copy.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(FunctionCall function) {
-				function.setURI("urn:rdf4j:lmdb:learning:USER:" + LearningKeyCodec.encode(function.getURI()));
+				var binding = QueryEvaluationUtility.functionBinding(function);
+				function.setURI("urn:rdf4j:lmdb:learning:USER:" + LearningKeyCodec.encode(binding.uri()) + ':'
+						+ LearningKeyCodec.encode(binding.learningIdentity()));
 				super.meet(function);
 			}
 		});
@@ -221,16 +227,24 @@ final class LmdbValueIdFilter {
 		return NAMED_GRAPHS_ONLY;
 	}
 
-	static LmdbValueIdFilter fromStatementPattern(StatementPattern pattern) {
+	public static LmdbValueIdFilter fromStatementPattern(StatementPattern pattern) {
 		if (pattern == null) {
 			return NONE;
 		}
+		String statement = pattern.getStringMetricPlanned(PLANNED_ID_FILTER);
+		String subject = metric(pattern.getSubjectVar());
+		String predicate = metric(pattern.getPredicateVar());
+		String object = metric(pattern.getObjectVar());
+		String context = metric(pattern.getContextVar());
+		if (statement == null && subject == null && predicate == null && object == null && context == null) {
+			return NONE;
+		}
 		EnumMap<Component, Kind> kinds = new EnumMap<>(Component.class);
-		collectSpecs(kinds, pattern.getStringMetricPlanned(PLANNED_ID_FILTER));
-		collectSpecs(kinds, metric(pattern.getSubjectVar()));
-		collectSpecs(kinds, metric(pattern.getPredicateVar()));
-		collectSpecs(kinds, metric(pattern.getObjectVar()));
-		collectSpecs(kinds, metric(pattern.getContextVar()));
+		collectSpecs(kinds, statement);
+		collectSpecs(kinds, subject);
+		collectSpecs(kinds, predicate);
+		collectSpecs(kinds, object);
+		collectSpecs(kinds, context);
 		if (kinds.isEmpty()) {
 			return NONE;
 		}
@@ -239,13 +253,44 @@ final class LmdbValueIdFilter {
 
 	/** Canonicalizes semantic kind restrictions before generic planning or array preparation replaces Vars. */
 	static void preserveEffectiveKinds(TupleExpr expression) {
-		if (expression != null) {
-			expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-				@Override
-				public void meet(StatementPattern pattern) {
-					preserveEffectiveKinds(pattern, pattern);
-				}
-			});
+		preserveEffectiveKindsAndFindUnpinnedFunctions(expression);
+	}
+
+	static boolean preserveEffectiveKindsAndFindUnpinnedFunctions(TupleExpr expression) {
+		if (expression == null) {
+			return false;
+		}
+		class InputVisitor extends AbstractQueryModelVisitor<RuntimeException> {
+			private boolean unpinnedFunctions;
+
+			@Override
+			public void meet(StatementPattern pattern) {
+				preserveEffectiveKinds(pattern, pattern);
+			}
+
+			@Override
+			public void meet(ProjectionElem element) {
+				unpinnedFunctions |= QueryEvaluationUtility.projectionSourceFunctions(
+						element) == QueryEvaluationUtility.ProjectionSourceFunctions.REQUIRES_CAPTURE;
+				super.meet(element);
+			}
+
+			@Override
+			public void meet(FunctionCall call) {
+				unpinnedFunctions |= QueryEvaluationUtility.requiresPlanningCapture(call);
+				super.meet(call);
+			}
+		}
+		var input = new InputVisitor();
+		expression.visit(input);
+		return input.unpinnedFunctions;
+	}
+
+	/** Reapply the source scan's selection and discard advisory kind annotations from the graph selector. */
+	public static void copySemanticKinds(StatementPattern source, StatementPattern target) {
+		LmdbValueIdFilter restriction = fromStatementPattern(source);
+		if (restriction != NONE || fromStatementPattern(target) != NONE) {
+			restoreSemanticKinds(target, restriction.semanticKindWord());
 		}
 	}
 
@@ -289,7 +334,19 @@ final class LmdbValueIdFilter {
 		}
 	}
 
-	boolean accept(long subject, long predicate, long object, long context) {
+	/** S/P/O/C bit mask of the raw statement fields this restriction observes. */
+	public int componentMask() {
+		int mask = namedDomain ? 8 : 0;
+		if (requiredKinds.isEmpty()) {
+			return mask;
+		}
+		for (Component component : requiredKinds.keySet()) {
+			mask |= 1 << component.ordinal();
+		}
+		return mask;
+	}
+
+	public boolean accept(long subject, long predicate, long object, long context) {
 		if (namedDomain && (context <= 0L || selectedContexts != null && !selectedContexts.contains(context))) {
 			return false;
 		}
@@ -303,6 +360,26 @@ final class LmdbValueIdFilter {
 
 	boolean isEmpty() {
 		return requiredKinds.isEmpty() && !namedDomain;
+	}
+
+	/** Whether the only pushed selection is the same literal test already evaluated by a whole-plane aggregate. */
+	public static boolean coveredByLiteralTest(StatementPattern pattern, String literalVariable) {
+		var filter = fromStatementPattern(pattern);
+		if (filter.isEmpty()) {
+			return true;
+		}
+		if (literalVariable == null || filter.namedDomain || filter.requiredKinds.size() != 1) {
+			return false;
+		}
+		var required = filter.requiredKinds.entrySet().iterator().next();
+		var variable = switch (required.getKey()) {
+		case SUBJECT -> pattern.getSubjectVar();
+		case PREDICATE -> pattern.getPredicateVar();
+		case OBJECT -> pattern.getObjectVar();
+		case CONTEXT -> pattern.getContextVar();
+		};
+		return required.getValue() == Kind.LITERAL && variable != null && !variable.hasValue()
+				&& literalVariable.equals(variable.getName());
 	}
 
 	private enum Component {

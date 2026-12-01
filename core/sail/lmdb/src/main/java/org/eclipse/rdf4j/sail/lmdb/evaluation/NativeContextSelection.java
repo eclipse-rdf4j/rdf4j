@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -32,7 +33,88 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
 /** Proof that a selector can use the existing physical context-array grammar for every input row. */
 final class NativeContextSelection {
+	/**
+	 * Selector variables of a fused GRAPH body whose compiled step is wrapped by {@link NativeGraphAliasGuardStep}: an
+	 * invocation binding of a default-graph alias is routed to the semantic alternative before the fused step runs, so
+	 * the physical grammar only ever sees ordinary resource ids for them.
+	 */
+	private static final ThreadLocal<Guard> GUARD = new ThreadLocal<>();
+
+	/** The guarded selectors of one fused compile, and whether a nested unit had to decline the fusion. */
+	static final class Guard {
+		private final Set<String> selectors;
+		private boolean declined;
+
+		private Guard(Set<String> selectors) {
+			this.selectors = selectors;
+		}
+
+		static Guard of(Set<String> selectors) {
+			return selectors.isEmpty() ? null : new Guard(selectors);
+		}
+
+		boolean declined() {
+			return declined;
+		}
+	}
+
 	private NativeContextSelection() {
+	}
+
+	/** Runs the compiler under the guard; a null guard leaves an enclosing compile's guard in force. */
+	static <T> T withGuard(Guard guard, Supplier<T> compiler) {
+		if (guard == null) {
+			return compiler.get();
+		}
+		Guard previous = GUARD.get();
+		GUARD.set(guard);
+		try {
+			return compiler.get();
+		} finally {
+			if (previous == null) {
+				GUARD.remove();
+			} else {
+				GUARD.set(previous);
+			}
+		}
+	}
+
+	static <T> T withGuardedSelectors(Set<String> selectors, Supplier<T> compiler) {
+		return withGuard(Guard.of(selectors), compiler);
+	}
+
+	/**
+	 * The selectors guarded for the compile in progress on this thread. A recipe that is compiled later (a worker's
+	 * copy of a nested unit, a LATERAL scope) captures them and compiles under the same guard.
+	 */
+	static Set<String> guardedSelectors() {
+		Guard guard = GUARD.get();
+		return guard == null ? Set.of() : guard.selectors;
+	}
+
+	/**
+	 * A nested unit of a fused body receives a guarded selector through its frame. The alias guard wraps the step of
+	 * the level that fused the body and reads that level's invocation bindings only, so nothing would route a
+	 * default-graph alias arriving through the frame to the semantic GRAPH. The unit declines, and the level that fused
+	 * the body compiles its semantic alternative instead.
+	 */
+	static boolean frameSuppliesGuardedSelector(Set<String> frameInputs, Set<String> lateralFrameInputs) {
+		Guard guard = GUARD.get();
+		if (guard == null) {
+			return false;
+		}
+		for (String selector : guard.selectors) {
+			if (frameInputs.contains(selector) || lateralFrameInputs.contains(selector)) {
+				guard.declined = true;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static boolean guardedSelector(Var operand) {
+		Guard guard = GUARD.get();
+		return guard != null && guard.selectors.contains(operand.getName());
 	}
 
 	static boolean supports(TupleExpr expression, QueryEvaluationContext context) {
@@ -99,12 +181,21 @@ final class NativeContextSelection {
 		}
 		boolean selected = graphs != null && !graphs.isEmpty();
 		if (operand != null && operand.hasValue()) {
+			// Without an explicit selected graph, a default alias probes physical context zero. A named API
+			// producer also needs its logical IRI for sibling compatibility; a raw statement field cannot supply it.
+			if (!selected && operand.hasApiInputOrigin() && !operand.isConstant()
+					&& isDefaultAlias(operand.getValue())) {
+				return false;
+			}
 			// Paths resolve the original context independently of their statement-step normalization.
 			return !path || !isDefaultAlias(operand.getValue());
 		}
 		if (operand != null) {
 			// A runtime value needs RDF membership before normalization. An ordinary selected graph set proves
 			// that every admitted value is an unchanged resource ID; aliases/absence need a two-branch selector.
+			if (!path && !selected && guardedSelector(operand)) {
+				return true;
+			}
 			return selected && graphs.stream().allMatch(NativeContextSelection::ordinaryGraph);
 		}
 		if (!selected) {

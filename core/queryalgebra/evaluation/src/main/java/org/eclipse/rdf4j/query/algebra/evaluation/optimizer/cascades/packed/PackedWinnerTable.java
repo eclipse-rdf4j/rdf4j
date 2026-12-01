@@ -21,6 +21,8 @@ final class PackedWinnerTable {
 
 	static final int COSTED = 0;
 	static final int EXECUTABLE_FALLBACK = 1;
+	private static final byte IN_CONTINUATION_CHAIN = 1;
+	private static final byte PHYSICALLY_OBSERVED = 2;
 
 	private final int defaultPropertyId;
 	private final PackedSearchBudget budget;
@@ -461,12 +463,20 @@ final class PackedWinnerTable {
 		return winnerId;
 	}
 
+	boolean isPhysicallyObserved(int winnerId) {
+		return (continuationMembership[winnerId] & PHYSICALLY_OBSERVED) != 0;
+	}
+
+	void markPhysicallyObserved(int winnerId) {
+		continuationMembership[winnerId] |= PHYSICALLY_OBSERVED;
+	}
+
 	boolean markContinuation(int winnerId) {
 		checkWinnerId(winnerId);
-		if (continuationMembership[winnerId] != 0) {
+		if ((continuationMembership[winnerId] & IN_CONTINUATION_CHAIN) != 0) {
 			return false;
 		}
-		continuationMembership[winnerId] = 1;
+		continuationMembership[winnerId] |= IN_CONTINUATION_CHAIN;
 		int groupId = groupIds[winnerId];
 		ensureGroupCapacity(groupId);
 		int previousWinnerId = lastContinuationByGroup[groupId];

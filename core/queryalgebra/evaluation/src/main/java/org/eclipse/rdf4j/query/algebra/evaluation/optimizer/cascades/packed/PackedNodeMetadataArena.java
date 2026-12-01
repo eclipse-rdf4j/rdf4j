@@ -30,6 +30,7 @@ final class PackedNodeMetadataArena {
 	static final int INDEPENDENT_INPUT_SCOPE = 1 << 6;
 	static final int CONTEXT_BINDING_ORIGIN_INHERITED = 1 << 7;
 	static final int SEMANTIC_ASSURED_SHARED_MINUS_FILTER = 1;
+	static final int PROJECTED_DISTINCT_WITNESS_CONSIDERED = 1 << 1;
 
 	/** Input observations retain their own admission facts; they do not create a structural scope boundary. */
 	static int structuralScopeFlags(int flags) {
@@ -40,6 +41,7 @@ final class PackedNodeMetadataArena {
 	private final Columns scalars;
 	private final Columns terms;
 	private boolean frozen;
+	private int[] pathCertificates;
 
 	PackedNodeMetadataArena(int expectedRelations, int expectedScalars, int expectedTerms) {
 		relations = new Columns(expectedRelations);
@@ -57,6 +59,24 @@ final class PackedNodeMetadataArena {
 			return;
 		}
 		relations.copy(sourceRelationId, targetRelationId);
+	}
+
+	// Only original relations carry parser-issued certificates. Rewrites must not copy them to derived nodes.
+	void attachPathCertificate(int id, int payload) {
+		if (frozen) {
+			throw new IllegalStateException("packed node metadata is frozen");
+		}
+		relations.checkId(id);
+		if (pathCertificates == null) {
+			pathCertificates = new int[relations.present.length];
+		} else if (id >= pathCertificates.length) {
+			pathCertificates = Arrays.copyOf(pathCertificates, relations.present.length);
+		}
+		pathCertificates[id] = payload;
+	}
+
+	int pathCertificate(int id) {
+		return pathCertificates == null || id >= pathCertificates.length ? 0 : pathCertificates[id];
 	}
 
 	void attachRelationGraphDomain(int id, PlanningGraphDomain domain) {
@@ -117,9 +137,32 @@ final class PackedNodeMetadataArena {
 		return relations.nullableInputNames[id];
 	}
 
+	boolean hasRelationInputContract(int id) {
+		relations.checkId(id);
+		return relations.inputContractsPresent[id] != 0;
+	}
+
 	int relationOrdinaryWriteNames(int id) {
 		relations.checkId(id);
 		return relations.ordinaryWriteNames[id];
+	}
+
+	boolean isPureRewriteInput(PackedExpressionInterner relations, int expressionId, boolean entry) {
+		int flags = PackedNodeMetadataArena.structuralScopeFlags(relations.semanticScopeId(expressionId));
+		if (entry) {
+			// Moving this entire pure subtree preserves its entry marker. Nested scope boundaries are not crossed.
+			flags &= ~PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE;
+		}
+		return flags == 0 && relations.executionDomainId(expressionId) == 0
+				&& relations.occurrenceId(expressionId) == 0
+				&& relationRequiredInputNames(expressionId) == 0
+				&& relationProtectedInputNames(expressionId) == 0
+				&& relationNullableInputNames(expressionId) == 0
+				&& relationIndependentOutputNames(expressionId) == 0
+				&& relationOrdinaryWriteNames(expressionId) == 0
+				// Original encoded rows carry an explicit replay audit. Rewalking an over-cap OPTIONAL spine would
+				// otherwise add quadratic work before the bounded chain traversal can reject it.
+				&& relationReplaySafety(expressionId) == 2;
 	}
 
 	void attachRelationReplaySafety(int id, boolean safe) {
@@ -283,6 +326,7 @@ final class PackedNodeMetadataArena {
 
 	boolean hasSameStructuralFlags(PackedNodeMetadataArena other) {
 		return other != null
+				&& Arrays.equals(pathCertificates, other.pathCertificates)
 				&& relations.hasSameFlags(other.relations)
 				&& scalars.hasSameFlags(other.scalars)
 				&& terms.hasSameFlags(other.terms);
@@ -549,7 +593,11 @@ final class PackedNodeMetadataArena {
 	}
 
 	boolean accountRetainedMemory(RetainedMemoryAccount account, PackedStatementPatternSemanticsCodec codec) {
-		return !account.add(this, 48L) || relations.accountRetainedMemory(account, codec)
+		if (!account.add(this, 56L)) {
+			return true;
+		}
+		PackedCacheMemory.array(account, pathCertificates);
+		return relations.accountRetainedMemory(account, codec)
 				&& scalars.accountRetainedMemory(account, codec) && terms.accountRetainedMemory(account, codec);
 	}
 }

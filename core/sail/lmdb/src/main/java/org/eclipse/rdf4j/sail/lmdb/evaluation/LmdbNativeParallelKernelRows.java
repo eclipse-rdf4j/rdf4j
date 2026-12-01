@@ -244,7 +244,8 @@ final class LmdbNativeParallelKernelRows {
 					LmdbNativeKernelPartitions.rootScanNode(lowered.kernel.pipeline), bindings, row);
 			try {
 				scanPartitions = row.source.planRootScanPartitions(quad[0], quad[1], quad[2], quad[3],
-						LmdbNativeParallelPipelines.rangePartitionTarget(desiredWorkers, totalWork));
+						LmdbNativeParallelPipelines.rangePartitionTarget(desiredWorkers, totalWork),
+						bindings.scanSites[rootScan].selectedAccess());
 			} catch (IOException e) {
 				// split planning is best-effort, exactly as it is for the interpreted engine
 				return debugDecline(explainTarget, "root-scan-unplannable-" + e);

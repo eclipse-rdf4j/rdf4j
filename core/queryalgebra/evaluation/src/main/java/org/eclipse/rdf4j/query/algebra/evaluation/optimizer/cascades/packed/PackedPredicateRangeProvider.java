@@ -13,13 +13,13 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 
 /**
- * Backend-neutral source of stored predicate-object range guarantees for packed planning. A provider translates its
- * store-specific domain facts into the reusable {@link PackedPredicateRange} slot; returning {@code false}, or filling
- * the slot with {@link PackedPredicateRange#STATE_UNKNOWN} or {@link PackedPredicateRange#STATE_UNRESTRICTED}, all mean
- * that no proof is available and planning must not assume anything about the predicate's objects.
+ * Backend-neutral source of stored subject-domain and object-range guarantees for packed planning. A provider
+ * translates its store-specific facts into the reusable {@link PackedPredicateRange} slot. Returning {@code false},
+ * {@link PackedPredicateRange#STATE_UNKNOWN}, or {@link PackedPredicateRange#STATE_UNRESTRICTED} declines the proof.
  */
 public interface PackedPredicateRangeProvider {
 
@@ -55,6 +55,19 @@ public interface PackedPredicateRangeProvider {
 	 * @return {@code true} when the slot now carries a usable proof
 	 */
 	boolean describeObjectRange(IRI predicate, PackedPredicateRange output);
+
+	/**
+	 * Complete possible subjects of the predicate, optionally restricted by the occurrence's fixed object or subject.
+	 */
+	default boolean describeSubjectDomain(IRI predicate, Value fixedSubject, Value fixedObject,
+			PackedPredicateRange output) {
+		return false;
+	}
+
+	/** Returns the provider for one bounded encoding operation. Neither borrowed admission outlives that call. */
+	default PackedPredicateRangeProvider withProofBudget(PackedProviderWork work, PackedProviderMemory memory) {
+		return this;
+	}
 
 	/**
 	 * Version stamp covering the encoding and semantics of the ranges this provider produces, including any store-side

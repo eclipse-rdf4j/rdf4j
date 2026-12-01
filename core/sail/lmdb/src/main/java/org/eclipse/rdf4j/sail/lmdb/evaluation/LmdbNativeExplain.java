@@ -47,6 +47,8 @@ final class LmdbNativeExplain {
 	/** A point that dispatches per entry row keeps its first decisions; the rest would only repeat them. */
 	private static final int MAX_DECISIONS_PER_POINT = 8;
 	static final String RUNTIME_ENTRY_PLAN = "nativeRuntimeEntryPlan";
+	/** Planned: the first reason a root projection was not sealed around a native body (see NativeSealedProjection). */
+	static final String SEALED_REFUSAL = "nativeSealedProjectionRefusal";
 	static final String INITIAL_BOUND_MASK = "nativeInitialBoundMask";
 
 	private LmdbNativeExplain() {
@@ -69,7 +71,7 @@ final class LmdbNativeExplain {
 		return logicalOrigin(expression) == expression;
 	}
 
-	private static TupleExpr logicalOrigin(TupleExpr expression) {
+	static TupleExpr logicalOrigin(TupleExpr expression) {
 		if (expression == null) {
 			return null;
 		}
@@ -239,6 +241,24 @@ final class LmdbNativeExplain {
 	}
 
 	/**
+	 * {@link #addRuntimeMetric} for three counters of one node; the node is resolved once, which a per-row caller
+	 * needs.
+	 */
+	static void addRuntimeMetrics(TupleExpr expr, String first, String second, String third, long delta) {
+		expr = logicalOrigin(expr);
+		if (expr == null || !expr.isRuntimeTelemetryEnabled() || delta == 0L) {
+			return;
+		}
+		TupleExpr arg = expr instanceof QueryRoot ? ((QueryRoot) expr).getArg() : null;
+		for (String metricName : new String[] { first, second, third }) {
+			addRuntimeMetricNode(expr, metricName, delta);
+			if (arg != null) {
+				addRuntimeMetricNode(arg, metricName, delta);
+			}
+		}
+	}
+
+	/**
 	 * Adds a successfully completed count, including an observed zero, without replacing earlier completed counts.
 	 */
 	static void addCompletedRuntimeCount(TupleExpr expr, String metricName, long count) {
@@ -283,6 +303,27 @@ final class LmdbNativeExplain {
 		return expr != null && expr.isRuntimeTelemetryEnabled();
 	}
 
+	/** Per logical MINUS: native membership memory, spills, builds, and rows offered to the hash input. */
+	static void recordMaterializedMinusBuild(TupleExpr expr, NativeBoundedDistinct membership, boolean built,
+			long hashInputRows) {
+		expr = logicalOrigin(expr);
+		if (!recordsExecutionPaths(expr)) {
+			return;
+		}
+		synchronized (expr) {
+			String peak = TelemetryMetricNames.NATIVE_MINUS_PEAK_RETAINED_BYTES;
+			String spills = TelemetryMetricNames.NATIVE_MINUS_SPILL_COUNT;
+			String builds = TelemetryMetricNames.NATIVE_MINUS_INDEPENDENT_BUILD_COUNT;
+			String inputs = TelemetryMetricNames.NATIVE_MINUS_HASH_INPUT_ROWS;
+			expr.setLongMetricActual(peak, Math.max(expr.getLongMetricActual(peak), membership.canonicalMembershipPeakBytes()));
+			expr.setLongMetricActual(spills,
+					Math.max(0L, expr.getLongMetricActual(spills)) + (membership.membershipSpilled() ? 1L : 0L));
+			expr.setLongMetricActual(builds, Math.max(0L, expr.getLongMetricActual(builds)) + (built ? 1L : 0L));
+			expr.setLongMetricActual(inputs,
+					Math.max(0L, expr.getLongMetricActual(inputs)) + Math.max(0L, hashInputRows));
+		}
+	}
+
 	private static void initializeRuntimeMetricNode(TupleExpr expr, String metricName) {
 		synchronized (expr) {
 			if (expr.getLongMetricActual(metricName) < 0L) {
@@ -318,6 +359,23 @@ final class LmdbNativeExplain {
 		synchronized (expr) {
 			long current = expr.getLongMetricActual(metricName);
 			expr.setLongMetricActual(metricName, Math.max(0L, current) + delta);
+		}
+	}
+
+	/** Publishes why the root projection keeps the semantic route, on the explained root and its argument. */
+	static void recordSealedRefusal(TupleExpr expr, String reason) {
+		expr = logicalOrigin(expr);
+		if (expr == null || reason == null || !recordsExecutionPaths(expr)) {
+			return;
+		}
+		synchronized (expr) {
+			expr.setStringMetricPlanned(SEALED_REFUSAL, reason);
+		}
+		if (expr instanceof QueryRoot) {
+			TupleExpr arg = ((QueryRoot) expr).getArg();
+			synchronized (arg) {
+				arg.setStringMetricPlanned(SEALED_REFUSAL, reason);
+			}
 		}
 	}
 
@@ -511,7 +569,15 @@ final class LmdbNativeExplain {
 		if (plan instanceof PathPlan) {
 			return "Path";
 		}
+		if (plan instanceof MaterializedMinusPlan minus) {
+			return "MaterializedMinus(algorithm=bounded-native-hash, right=independent, keys="
+					+ describeSlots(minus.keys, slotNames) + ", fallback=bounded-hash)";
+		}
 		if (plan instanceof GenericEvalPlan island) {
+			if (island.materializedDifference != null) {
+				return "MaterializedMinus(algorithm=bounded-hash, right=independent, outSlots="
+						+ describeSlots(island.outSlots, slotNames) + ")";
+			}
 			return "GenericEvalPlan(node=" + island.nodeName + ", outSlots="
 					+ describeSlots(island.outSlots, slotNames) + ")";
 		}
@@ -538,7 +604,12 @@ final class LmdbNativeExplain {
 	}
 
 	private static String describePattern(PatternPlan pattern, String[] slotNames) {
-		String index = pattern.indexName.isEmpty() ? "" : ", indexName=" + pattern.indexName;
+		String selectedIndex = pattern.selectedAccess == null ? null
+				: pattern.selectedAccess.getSelectedStatementIndex();
+		String index = selectedIndex != null
+				? ", indexName=" + selectedIndex + ", lookupMask="
+						+ pattern.selectedAccess.getSelectedStatementIndexLookupMask()
+				: pattern.indexName.isEmpty() ? "" : ", indexName=" + pattern.indexName;
 		String range = pattern.range == null ? ""
 				: ", range=" + pattern.range.indexFieldSeq() + "[low=" + Arrays.toString(pattern.range.lowKey())
 						+ ", high=" + Arrays.toString(pattern.range.highKeyExclusive()) + "]"

@@ -60,10 +60,15 @@ final class LmdbNativeFactorProjections implements NativeFactorProjections {
 
 	static NativeFactorProjections open(SlotPlan plan, RowState row, int[][] outputs, boolean[] exact)
 			throws IOException {
+		return open(plan, row, outputs, exact, LmdbNativeFactorAlgebra::open);
+	}
+
+	static NativeFactorProjections open(SlotPlan plan, RowState row, int[][] outputs, boolean[] exact,
+			LmdbNativeFactorAlgebra.OpenBranch producer) throws IOException {
 		if (!LmdbNativeFactorAlgebra.candidate(plan) || row.encounterOrderRequired
 				|| !SlotPlan.encounterOrderReplaySafe(plan))
 			return null;
-		LmdbNativeFactorCursor input = LmdbNativeFactorAlgebra.open(plan, row);
+		LmdbNativeFactorCursor input = producer.open(plan, row);
 		try {
 			return new LmdbNativeFactorProjections(input, row, outputs, exact);
 		} catch (RuntimeException | Error failure) {
@@ -75,8 +80,13 @@ final class LmdbNativeFactorProjections implements NativeFactorProjections {
 	/** Final projection bridge: no intermediate bindings escape the private trail. */
 	static FactorizedRowCursor openRows(SlotPlan plan, RowState target, int[] slots, boolean exact)
 			throws IOException {
+		return openRows(plan, target, slots, exact, LmdbNativeFactorAlgebra::open);
+	}
+
+	static FactorizedRowCursor openRows(SlotPlan plan, RowState target, int[] slots, boolean exact,
+			LmdbNativeFactorAlgebra.OpenBranch producer) throws IOException {
 		RowState scratch = target.fork();
-		LmdbNativeFactorCursor input = LmdbNativeFactorAlgebra.open(plan, scratch);
+		LmdbNativeFactorCursor input = producer.open(plan, scratch);
 		try {
 			return new Rows(new LmdbNativeFactorProjections(input, scratch, new int[][] { slots },
 					new boolean[] { exact }), target, slots);

@@ -48,7 +48,6 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
@@ -168,8 +167,25 @@ final class NativeRootPipeline {
 		QueryEvaluationStep child = EvaluationScopedSubtree.prepare(projection.getArg(),
 				strategy.exactOriginView(source), context, scopedKeys);
 		QueryEvaluationStep projected = new NativeBindingSetProjectionStep(child, projection, context);
-		projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source, projected);
-		QueryEvaluationStep result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy);
+		QueryEvaluationStep result = null;
+		// An ORDER BY over projected variables directly above the projection, with the slice above it, can run
+		// inside the sealed row step: it sorts slot rows (or keeps the best offset+limit of them) instead of turning
+		// every row into a binding set for the sort stage. The ordinary component keeps the same modifiers.
+		int absorbable = NativeSealedProjection.absorbableModifiers(wrappers, projection);
+		if (absorbable > 0) {
+			List<TupleExpr> inner = wrappers.subList(wrappers.size() - absorbable, wrappers.size());
+			List<TupleExpr> outer = wrappers.subList(0, wrappers.size() - absorbable);
+			QueryEvaluationStep ordered = NativeSealedProjection.tryCompileOrdered(expression, projection, context,
+					strategy, source, compose(projected, inner, keys, strategy, false), inner);
+			if (ordered != null) {
+				result = outer.isEmpty() ? ordered : compose(ordered, outer, keys, strategy);
+			}
+		}
+		if (result == null) {
+			projected = NativeSealedProjection.tryCompile(expression, projection, context, strategy, source,
+					projected);
+			result = wrappers.isEmpty() ? projected : compose(projected, wrappers, keys, strategy);
+		}
 		return new ProjectionBoundary(result, expression, source, strategy);
 	}
 
@@ -188,7 +204,7 @@ final class NativeRootPipeline {
 				&& needsSemanticProjection(projection);
 	}
 
-	private static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection) {
+	static boolean needsSemanticProjection(org.eclipse.rdf4j.query.algebra.Projection projection) {
 		if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
 			return true;
 		}
@@ -320,6 +336,12 @@ final class NativeRootPipeline {
 
 	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
 			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy) {
+		return compose(step, wrappers, compiledOrderKeys, strategy, true);
+	}
+
+	/** @param counted false for the ordinary alternative of a step that runs these modifiers itself */
+	private static QueryEvaluationStep compose(QueryEvaluationStep step, List<TupleExpr> wrappers,
+			Map<Order, OrderSpec> compiledOrderKeys, LmdbNativeEvaluationStrategy strategy, boolean counted) {
 		StringBuilder stages = new StringBuilder();
 		boolean strict = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		boolean topK = false;
@@ -358,9 +380,11 @@ final class NativeRootPipeline {
 			}
 			stages.insert(0, description);
 		}
-		LmdbNativeAggregateCompiler.PIPELINE_ROOTS.incrementAndGet();
-		if (topK) {
-			LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
+		if (counted) {
+			LmdbNativeAggregateCompiler.PIPELINE_ROOTS.incrementAndGet();
+			if (topK) {
+				LmdbNativeAggregateCompiler.TOP_K_ROOTS.incrementAndGet();
+			}
 		}
 		String innerPlan = step instanceof LmdbNativePhysicalPlan physical ? physical.nativePhysicalPlan()
 				: step.getClass().getSimpleName();
@@ -387,11 +411,9 @@ final class NativeRootPipeline {
 		boolean stableKeys = true;
 		for (int i = 0; i < keys.length; i++) {
 			OrderElem element = order.getElements().get(i);
-			if (element.getExpr() instanceof FunctionCall functionCall) {
-				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
-				if (function instanceof OrderByHint hint) {
-					throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
-				}
+			if (element.getExpr() instanceof FunctionCall call
+					&& QueryEvaluationUtility.resolveFunction(call).orElse(null) instanceof OrderByHint hint) {
+				throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
 			}
 			// Use ordinary preparation's policy on the original node. Pinning an unpinned call here must not
 			// silently promote the selected volatile comparison boundary to the stable one.
@@ -890,6 +912,17 @@ final class NativeRootPipeline {
 		}
 
 		OrderEntry capture(BindingSet row, long sequence) {
+			// Stable keys (variables and constants) allocate no blank node, and while the allocation scope tracks no
+			// solution occurrence this row has no labelled blank node to carry through the sort either.
+			if (spec.stableKeys() && !scope.tracksSolutions()) {
+				Value[] keys = new Value[spec.keys().length];
+				for (int i = 0; i < keys.length; i++) {
+					checkpoint.run();
+					keys[i] = spec.keys()[i].value(row, executionContext);
+					checkpoint.run();
+				}
+				return new OrderEntry(row, keys, sequence, null, integerKeys);
+			}
 			try (var ignored = scope.visitSolutionOccurrence(row, boundary)) {
 				Value[] keys = new Value[spec.keys().length];
 				for (int i = 0; i < keys.length; i++) {
@@ -942,7 +975,9 @@ final class NativeRootPipeline {
 		}
 
 		void restore(OrderEntry entry) {
-			scope.restoreSolution(entry.row, entry.labels);
+			if (entry.labels != null) {
+				scope.restoreSolution(entry.row, entry.labels);
+			}
 		}
 	}
 

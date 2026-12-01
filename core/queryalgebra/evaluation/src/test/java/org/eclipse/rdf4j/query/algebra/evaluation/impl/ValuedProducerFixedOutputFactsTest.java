@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.CoreDatatypeSimpleLiteralTestFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
@@ -916,6 +918,23 @@ class ValuedProducerFixedOutputFactsTest {
 	}
 
 	@Test
+	void valuesCompatibilityUsesApplicationDefinedEqualityAtExecution() {
+		RuntimeException failure = new IllegalStateException("application-defined equality");
+		Literal custom = new SimpleLiteral("custom") {
+			@Override
+			public boolean equals(Object other) {
+				throw failure;
+			}
+		};
+		BindingSetAssignment values = values(custom, VF.createLiteral("other"));
+		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(values,
+				EmptyBindingSet.getInstance());
+		assertThat(analysis.outputFacts(values).fixedValues()).doesNotContainKey("x");
+		assertThatThrownBy(() -> bindingSets(new Source(new LinkedHashModel()), values,
+				bindings("x", VF.createLiteral("custom")))).isSameAs(failure);
+	}
+
+	@Test
 	void distinctNestedTripleTermsDoNotRequireRecursiveEqualityForFixedFacts() {
 		Value nestedFirst = S;
 		Value nestedSecond = S;
@@ -1559,7 +1578,10 @@ class ValuedProducerFixedOutputFactsTest {
 		assertThat(ordinary).containsExactlyInAnyOrder(
 				Map.of("s", S, "o", middle, "marker", S),
 				Map.of("s", middle, "o", finish, "marker", middle),
-				Map.of("s", S, "o", finish));
+				// the expanded hop renames the projection source with the frontier, so the alias carries the frontier
+				Map.of("s", S, "o", finish, "marker", middle));
+		assertThat(ordinary).as("marker does not always equal s across endpoint expansion")
+				.anySatisfy(row -> assertThat(row.get("marker")).isNotEqualTo(row.get("s")));
 
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(path,
 				EmptyBindingSet.getInstance());

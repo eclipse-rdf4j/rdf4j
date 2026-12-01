@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
@@ -71,8 +72,8 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
-import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -92,10 +93,10 @@ class LmdbReflexivePathTest {
 		when(data.hasStatementsInSource()).thenReturn(true);
 		doAnswer(inv -> {
 			Object[] args = inv.getRawArguments();
-			return source.getStatements((Resource) args[0], (IRI) args[1], (Value) args[2], (Resource[]) args[3]);
+			return source.getStatements((Resource) args[1], (IRI) args[2], (Value) args[3], (Resource[]) args[4]);
 		})
 				.when(data)
-				.getStatements(nullable(Resource.class),
+				.getStatements(nullable(StatementPattern.class), nullable(Resource.class),
 						nullable(IRI.class),
 						nullable(Value.class),
 						any(Resource[].class));
@@ -248,6 +249,27 @@ class LmdbReflexivePathTest {
 	}
 
 	@Test
+	void nativePathsKeepExternalSeedsOutOfTheStoredIndex(@TempDir Path dataDir) {
+		var nativeStore = new SailRepository(lmdb(dataDir, true));
+		var memory = new SailRepository(new MemoryStore());
+		try {
+			for (String path : List.of("?s :p* ?o", "?o ^:p* ?s", "?s :p+ ?o", "?o ^:p+ ?s")) {
+				String query = "SELECT ?s ?o WHERE { VALUES ?s { :missing :q :a :a \"absent\" } " + path + " }";
+				assertEquals(rows(memory, query, null), rows(nativeStore, query, null), query);
+			}
+			for (String body : List.of(":missing :p* ?o", "?o :p* :missing",
+					"VALUES ?s { :missing :a } FILTER EXISTS { ?s :p* ?s }",
+					"VALUES (?s ?o) { (:missing :missing) (:a :a) } ?s :p* ?o")) {
+				String query = "SELECT * WHERE { " + body + " }";
+				assertEquals(rows(memory, query, null), rows(nativeStore, query, null), query);
+			}
+		} finally {
+			memory.shutDown();
+			nativeStore.shutDown();
+		}
+	}
+
+	@Test
 	void storesAgreeOnReflexiveStarsAtEveryTreePosition(@TempDir Path dataDir) {
 		List<String> selects = List.of(
 				"SELECT ?s WHERE { ?s :p* ?s }",
@@ -274,25 +296,12 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// The native engine answers these eight combinations of a query and a value supplied for ?s differently
-			// from the MemoryStore; the rows listed are what it returns today. The differences are older than the
-			// reflexive-star rewrite and do not depend on it: the native engine returns the same rows when
-			// ReflexiveStarPathOptimizer is not registered in the LMDB pipelines. Every other combination has to
-			// agree with the MemoryStore on both engines, and a pinned one has to keep the rows pinned here.
+			// The native route still applies the request value to a join fed by VALUES. The remaining
+			// projection, graph and correlated-existence cases must agree with MemoryStore.
 			String missing = "urn:ref:missing";
-			String existsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER EXISTS { ?s :p* ?s } }";
-			String notExistsOverValues = "SELECT ?s WHERE { VALUES ?s { :a :missing } FILTER NOT EXISTS { ?s :p* ?s } }";
 			Map<String, List<String>> nativeDifferences = Map.of(
-					existsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:a}"),
-					existsOverValues + " | ?s=" + missing, List.of(),
-					notExistsOverValues + " | ?s=" + source.a, List.of("{s=urn:ref:missing}"),
-					notExistsOverValues + " | ?s=" + missing, List.of("{s=urn:ref:a}", "{s=urn:ref:missing}"),
 					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
-					List.of("{s=urn:ref:a}"),
-					"SELECT ?s FROM :g WHERE { ?s :p* ?s } | ?s=" + source.a, List.of("{s=urn:ref:a}"),
-					"SELECT ?s ?g WHERE { GRAPH ?g { ?s :p* ?s } } | ?s=" + source.a,
-					List.of("{g=urn:ref:g, s=urn:ref:a}", "{g=urn:ref:h, s=urn:ref:a}"),
-					"SELECT ?s WHERE { GRAPH :g { ?s :p* ?s } } | ?s=" + source.a, List.of("{s=urn:ref:a}"));
+					List.of("{s=urn:ref:a}"));
 			Set<String> pinnedDifferencesSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
@@ -362,15 +371,6 @@ class LmdbReflexivePathTest {
 				valuesBeforeOptionalStar);
 		// The same star path written with two query variables. ReflexiveStarPathOptimizer never touches it.
 		String namedEndpoints = "SELECT ?s WHERE { VALUES ?s { :a :missing } ?s :p* ?o FILTER sameTerm(?s, ?o) }";
-		String varintDefect = "Negative value can not be encoded as varint";
-		// The one combination that does not return the rows of the MemoryStore: it throws. This is a defect of the
-		// native engine that does not depend on the rewrite. The native path cursor is started from :missing, a term
-		// the store has no id for, and fails when it writes that id into an index key. It gets there whenever a star
-		// path is left in the plan below such a row. Here one is left: on the sketch pipeline isIRI(?s) is merged
-		// into the sameTerm filter before the rewrite runs, and the rewrite declines a filter that holds more than
-		// the comparison. The named-endpoints query below shows the same exception where the rewrite has nothing to
-		// recognise, on every native pipeline.
-		Set<String> nativePathCursorThrows = Set.of("sketch-native | " + valuesBeforeOptionalStar);
 		var memory = new SailRepository(new MemoryStore());
 		Map<String, SailRepository> stores = new LinkedHashMap<>();
 		try {
@@ -385,7 +385,6 @@ class LmdbReflexivePathTest {
 					planWithThePipeline(store, pipeline, name);
 				}
 			}
-			Set<String> pinnedSeen = new HashSet<>();
 			List<String> mismatches = new ArrayList<>();
 			for (String select : selects) {
 				List<String> expected = rows(memory, select, null);
@@ -394,16 +393,6 @@ class LmdbReflexivePathTest {
 				}
 				for (Map.Entry<String, SailRepository> store : stores.entrySet()) {
 					String key = store.getKey() + " | " + select;
-					if (nativePathCursorThrows.contains(key)) {
-						pinnedSeen.add(key);
-						IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-								() -> rows(store.getValue(), select, null), key);
-						assertTrue(thrown.getMessage().startsWith(varintDefect), () -> key + ": " + thrown);
-						String plan = plan(store.getValue(), select);
-						assertTrue(plan.contains("ArbitraryLengthPath") && !plan.contains("ZeroLengthPath"),
-								() -> key + "\n" + plan);
-						continue;
-					}
 					try {
 						List<String> actual = rows(store.getValue(), select, null);
 						if (!expected.equals(actual)) {
@@ -414,12 +403,9 @@ class LmdbReflexivePathTest {
 					}
 				}
 			}
-			assertEquals(nativePathCursorThrows, pinnedSeen);
 			assertEquals(List.of(), mismatches);
 
-			// The control. With two query variables there is nothing for the rewrite to recognise, and the star path
-			// stays in every plan. The generic engine returns the rows of the MemoryStore on all three pipelines, and
-			// the native engine throws the same exception on all three.
+			// With distinct endpoint variables, the physical path still has to handle a store-absent seed.
 			List<String> expected = rows(memory, namedEndpoints, null);
 			assertEquals(List.of("{s=urn:ref:a}"), expected);
 			for (Map.Entry<String, SailRepository> store : stores.entrySet()) {
@@ -427,13 +413,7 @@ class LmdbReflexivePathTest {
 				String plan = plan(store.getValue(), namedEndpoints);
 				assertTrue(plan.contains("ArbitraryLengthPath") && !plan.contains("ZeroLengthPath"),
 						() -> key + "\n" + plan);
-				if (store.getKey().endsWith("-native")) {
-					IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
-							() -> rows(store.getValue(), namedEndpoints, null), key);
-					assertTrue(thrown.getMessage().startsWith(varintDefect), () -> key + ": " + thrown);
-				} else {
-					assertEquals(expected, rows(store.getValue(), namedEndpoints, null), key);
-				}
+				assertEquals(expected, rows(store.getValue(), namedEndpoints, null), key);
 				// Started only from :a, a term of the store, the same path returns the same row on both engines.
 				assertEquals(expected, rows(store.getValue(), namedEndpoints.replace(":a :missing", ":a"), null), key);
 			}
@@ -638,7 +618,7 @@ class LmdbReflexivePathTest {
 										.toList();
 						List<QueryOptimizer> joinOptimizers = optimizers.stream()
 								.filter(optimizer -> optimizer instanceof QueryJoinOptimizer
-									|| optimizer instanceof LmdbCascadesOptimizer)
+										|| optimizer instanceof LmdbCascadesOptimizer)
 								.toList();
 						assertEquals(1, joinOptimizers.size(), description);
 						int rewrite = indexOf(optimizers, ReflexiveStarPathOptimizer.class);
@@ -764,7 +744,7 @@ class LmdbReflexivePathTest {
 			estimator.rebuild();
 			assertTrue(estimator.isReadyNonBlocking(), name);
 		}
-		assertEquals(sketch, store.getBackingStore().getEvaluationStatistics().supportsJoinEstimation(), name);
+		assertEquals(sketch, store.getBackingStore().getSketchBasedJoinEstimator() != null, name);
 		assertEquals(!pipeline.equals("standard"), store.getQueryExecutionPolicy().experimentalQueryOptimizations(),
 				name);
 	}

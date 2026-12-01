@@ -289,8 +289,8 @@ final class LmdbEstimatorStorageAccess {
 					return null;
 				}
 				if (LmdbFrontierLeafAnswer.answered(statisticsMode, estimate)) {
-					return LmdbPlanningCardinality.calibrated(estimate.pointRows(), estimate.lowerRows(),
-							estimate.upperRows());
+					return LmdbPlanningCardinality.fromFrontier(estimate.guarantee(), estimate.pointRows(),
+							estimate.lowerRows(), estimate.upperRows());
 				}
 				if (statisticsMode == FrontierEstimatorMode.AUTHORITATIVE) {
 					return null;

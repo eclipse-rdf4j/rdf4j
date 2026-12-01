@@ -231,6 +231,12 @@ public interface SailDataset extends SailClosable {
 		throw new SailException("Statement ordering not supported by " + this.getClass().getSimpleName());
 	}
 
+	/** Reads this physical statement occurrence in the requested order. */
+	default CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern, StatementOrder order,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
+		return getStatements(order, subj, pred, obj, contexts);
+	}
+
 	/**
 	 * Gets all RDF 1.2 triples that have a specific subject, predicate and/or object. All three parameters may be null
 	 * to indicate wildcards.

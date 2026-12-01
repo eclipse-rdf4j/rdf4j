@@ -627,6 +627,11 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		}
 
 		@Override
+		public int groupCount() {
+			return representativeIds.length;
+		}
+
+		@Override
 		public GroupCursor cursor() {
 			return new GroupCursor() {
 				private int position = -1;

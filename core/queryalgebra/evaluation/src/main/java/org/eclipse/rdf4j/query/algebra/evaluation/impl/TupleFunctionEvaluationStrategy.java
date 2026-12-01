@@ -96,6 +96,11 @@ public class TupleFunctionEvaluationStrategy extends StrictEvaluationStrategy {
 		return prepareTupleFunction(expr, context, tupleFuncRegistry);
 	}
 
+	@Override
+	boolean marksTupleFunctionResultsLocal() {
+		return false;
+	}
+
 	public static CloseableIteration<BindingSet> evaluate(TupleFunction func,
 			final List<Var> resultVars, final BindingSet bindings, ValueFactory valueFactory, Value... argValues)
 			throws QueryEvaluationException {

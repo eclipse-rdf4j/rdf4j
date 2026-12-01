@@ -461,7 +461,13 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 		@Override
 		public void meet(StatementPattern node) throws RuntimeException {
-			node.setResultSizeEstimate(Math.max(statistics.getCardinality(node), node.getResultSizeEstimate()));
+			double cardinality = statistics.getCardinality(node);
+			node.setResultSizeEstimate(Math.max(cardinality, node.getResultSizeEstimate()));
+			if (!estimateOnly && node.getParentNode() instanceof Join && node.getCostEstimate() < 0) {
+				// A retained join order still has an access cost in the actual operand's binding scope.
+				node.setCostEstimate(normalizeCost(getTupleExprCost(node, Map.of(node, cardinality),
+						Map.of(node, node.getVarList()), Map.of())));
+			}
 		}
 
 		private void optimizePriorityJoin(Set<String> origBoundVars, TupleExpr join) {
@@ -1169,8 +1175,14 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				if (cached != null) {
 					return cached;
 				}
-				double c = statistics.getCardinality(new Join(a, b))
-						* filterCostMultiplier(a) * filterCostMultiplier(b);
+				// Path expressions can declare private variables through getBindingNames(). Only their
+				// endpoints and context are join keys. Price a disjoint path as a Cartesian product.
+				boolean disjointPath = (a instanceof ArbitraryLengthPath || b instanceof ArbitraryLengthPath)
+						&& !connectedByRealBinding(a, b);
+				double cardinality = disjointPath
+						? statistics.getCardinality(a) * statistics.getCardinality(b)
+						: statistics.getCardinality(new Join(a, b));
+				double c = cardinality * filterCostMultiplier(a) * filterCostMultiplier(b);
 				inner.put(b, c);
 				cardCache.computeIfAbsent(b, k -> new HashMap<>()).put(a, c);
 				return c;
@@ -1248,32 +1260,20 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					}
 
 					double candidateCost = Double.POSITIVE_INFINITY;
-					boolean candidateConnected = connectedToPrefix;
-					if (connectedToPrefix) {
+					if (connectedToPrefix || !startingRun) {
 						for (TupleExpr prev : ret) {
 							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
 						}
 						if (Double.isInfinite(candidateCost)) {
-							candidateCost = normalizeCost(
-									statistics.getCardinality(cand) * filterCostMultiplier(cand));
-						}
-					} else if (!startingRun) {
-						// Nothing left is connected to the prefix, so a cross product is unavoidable here. The cheapest
-						// candidate starts the next group of connected arguments.
-						for (TupleExpr prev : ret) {
-							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
-						}
-						if (Double.isInfinite(candidateCost)) {
-							candidateCost = normalizeCost(
-									statistics.getCardinality(cand) * filterCostMultiplier(cand));
+							candidateCost = normalizeCost(statistics.getCardinality(cand) * filterCostMultiplier(cand));
 						}
 					}
 
-					if (bestCandidate == null || isBetterCandidate(candidateCost, candidateConnected, bestCost,
+					if (bestCandidate == null || isBetterCandidate(candidateCost, connectedToPrefix, bestCost,
 							bestCandidateConnected)) {
 						bestCost = candidateCost;
 						bestCandidate = cand;
-						bestCandidateConnected = candidateConnected;
+						bestCandidateConnected = connectedToPrefix;
 					}
 				}
 
@@ -2601,7 +2601,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				if (nonConstantVarCount > 0) {
 					cost /= nonConstantVarCount;
 				}
-			} else {
+			} else if (!varFreqMap.isEmpty()) {
 				// Prefer patterns that bind variables from other tuple expressions
 				int foreignVarFreq = getForeignVarFreq(unboundVars, varFreqMap);
 				if (foreignVarFreq > 0) {

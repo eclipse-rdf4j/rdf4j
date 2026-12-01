@@ -30,7 +30,8 @@ import java.util.Set;
  *                   admitted, the dominated one is eliminated regardless of price
  */
 record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates, LmdbNativeStrategyProposal<T> proposal) {
+		boolean lastResort, Set<String> dominates, LmdbNativeStrategyProposal<T> proposal)
+		implements LmdbNativePricedStrategy {
 
 	@FunctionalInterface
 	interface Opener<T> {
@@ -44,6 +45,11 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 		release = release == null ? () -> {
 		} : release;
 		dominates = dominates == null ? Set.of() : Set.copyOf(dominates);
+	}
+
+	@Override
+	public double inputObjective() {
+		return proposal == null ? -1d : proposal.selectedInputObjective;
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener) {

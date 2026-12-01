@@ -16,7 +16,6 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
-import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -25,7 +24,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 
 /** The standard evaluator with LMDB's physical join planning. */
 @InternalUseOnly
-final class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrategyFactory {
+class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrategyFactory {
 
 	LmdbDefaultEvaluationStrategyFactory(FederatedServiceResolver resolver) {
 		super(resolver);
@@ -55,7 +54,9 @@ final class LmdbDefaultEvaluationStrategyFactory extends DefaultEvaluationStrate
 		DefaultEvaluationStrategy strategy = createStrategy(dataset, source, effective);
 		strategy.setQueryExecutionPolicy(policy);
 		strategy.setOptimizerPipeline(getOptimizerPipeline()
-				.orElseGet(() -> new LmdbQueryOptimizerPipeline(strategy, source, effective)));
+				.orElseGet(() -> effective.supportsJoinEstimation()
+						? new LmdbQueryOptimizerPipeline(strategy, source, effective)
+						: new LmdbStandardQueryOptimizerPipeline(strategy, source, effective, false, true)));
 		strategy.setCollectionFactory(getCollectionFactorySupplier());
 		return strategy;
 	}

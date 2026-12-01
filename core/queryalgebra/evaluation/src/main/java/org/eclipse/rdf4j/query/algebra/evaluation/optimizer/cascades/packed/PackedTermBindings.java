@@ -38,8 +38,12 @@ final class PackedTermBindings {
 	/** Possible parameter reification is never an assurance without the actual invocation authority. */
 	static boolean assuredOutput(int operator, int ordinal, int valueId, int flags) {
 		return switch (operator) {
-		case PackedRelOp.TUPLE_FUNCTION -> true;
-		case PackedRelOp.ARBITRARY_LENGTH_PATH -> ordinal < 2;
+		case PackedRelOp.TUPLE_FUNCTION -> valueId != 0;
+		// A physical default graph has no RDF term for the context slot, including in a named dataset selected
+		// through a default-graph alias. The packed term alone cannot prove a non-null context.
+		case PackedRelOp.STATEMENT_PATTERN -> ordinal < 3 && producesTupleBinding(flags);
+		// PathIteration binds only variable endpoints; a constant endpoint is a filter, not an output row binding.
+		case PackedRelOp.ARBITRARY_LENGTH_PATH -> ordinal < 2 && producesTupleBinding(flags);
 		case PackedRelOp.ZERO_LENGTH_PATH -> valueId == 0 && producesTupleBinding(flags);
 		case PackedRelOp.TRIPLE_REF, PackedRelOp.REIFIED_TRIPLE_REF, PackedRelOp.ANNOTATION_TRIPLE_REF ->
 			ordinal < 4 && valueId == 0;

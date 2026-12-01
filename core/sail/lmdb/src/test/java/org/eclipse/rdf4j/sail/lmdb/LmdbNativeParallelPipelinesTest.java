@@ -312,9 +312,7 @@ public class LmdbNativeParallelPipelinesTest {
 		NativeSlotLayout layout = twoSlotLayout();
 		RepeatedSlotSource source = new RepeatedSlotSource(new long[0][]);
 		PatternPlan root = pattern(Term.slot(0), 7L, Term.constant(8L), 1D);
-		PatternPlan fallback = pattern(Term.slot(0), 9L, Term.slot(1), 1D);
-		MultiValuePatternPlan child = new MultiValuePatternPlan(source, 0, new long[] { 7L },
-				new PatternPlan[] { fallback }, fallback);
+		MultiValuePatternPlan child = storedObjectDomain(source, 7L, 11L);
 		TrackingForkFilter first = new TrackingForkFilter(false);
 		TrackingForkFilter failing = new TrackingForkFilter(true);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root, child }, new MaskedFilter[] {
@@ -334,7 +332,7 @@ public class LmdbNativeParallelPipelinesTest {
 				.as("a filter that failed before returning a worker copy remains template-owned")
 				.hasValue(0);
 		RowState row = emptyNativeRow(source, layout);
-		row.slots[0] = 7L;
+		row.slots[1] = 7L;
 		row.recomputeBoundMask();
 		assertThat(child.fallbackFilter.accept(row))
 				.as("a failed child bind must leave the immutable template child usable")
@@ -844,28 +842,35 @@ public class LmdbNativeParallelPipelinesTest {
 		RepeatedSlotSource workerSource = new RepeatedSlotSource(new long[0][], Map.of(),
 				Map.of(101L, vf.createLiteral("worker-equal"), 202L, vf.createLiteral("worker-equal")));
 		PatternPlan root = pattern(Term.slot(0), 7L, Term.constant(8L), 1D);
-		PatternPlan fallback = pattern(Term.slot(0), 9L, Term.slot(1), 1D);
-		MultiValuePatternPlan original = new MultiValuePatternPlan(querySource, 0, new long[] { 202L },
-				new PatternPlan[] { fallback }, fallback);
-		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root, original }, new MaskedFilter[0]);
+		MultiValuePatternPlan original = storedObjectDomain(querySource, 202L, 204L);
+		ValueSetFilter valueEquality = new ValueSetFilter(querySource, 1, new long[] { 202L });
+		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { root, original },
+				new MaskedFilter[] { new MaskedFilter(valueEquality, 1L << 1) });
 
 		MultiJoinPlan[] workers = LmdbNativeParallelPipelines.forkWorkerPlans(plan, 2);
 		MultiValuePatternPlan first = (MultiValuePatternPlan) workers[0].children[1];
 		MultiValuePatternPlan second = (MultiValuePatternPlan) workers[1].children[1];
 		assertThat(first).isNotSameAs(original);
 		assertThat(second).isNotSameAs(original).isNotSameAs(first);
-		assertThat(first.fallbackFilter).isNotSameAs(original.fallbackFilter);
-		assertThat(second.fallbackFilter).isNotSameAs(original.fallbackFilter)
-				.isNotSameAs(first.fallbackFilter);
+		NativeBooleanFilter firstEquality = workers[0].filters[0].filter;
+		NativeBooleanFilter secondEquality = workers[1].filters[0].filter;
+		assertThat(firstEquality).isNotSameAs(valueEquality);
+		assertThat(secondEquality).isNotSameAs(valueEquality).isNotSameAs(firstEquality);
 
 		RowState row = emptyNativeRow(workerSource, layout);
-		row.slots[0] = 101L;
+		row.slots[1] = 202L;
 		row.recomputeBoundMask();
 		assertThat(first.fallbackFilter.accept(row)).isTrue();
-		assertThat(workerSource.lazyValueCalls).isEqualTo(2L);
-		assertThat(first.fallbackFilter.accept(row)).isTrue();
-		assertThat(workerSource.lazyValueCalls).as("the first worker owns its memo").isEqualTo(2L);
 		assertThat(second.fallbackFilter.accept(row)).isTrue();
+		row.slots[1] = 101L;
+		assertThat(first.fallbackFilter.accept(row)).isFalse();
+		assertThat(second.fallbackFilter.accept(row)).isFalse();
+		assertThat(workerSource.lazyValueCalls).as("exact stored-key membership resolves no RDF values").isZero();
+		assertThat(firstEquality.accept(row)).isTrue();
+		assertThat(workerSource.lazyValueCalls).isEqualTo(2L);
+		assertThat(firstEquality.accept(row)).isTrue();
+		assertThat(workerSource.lazyValueCalls).as("the first worker owns its memo").isEqualTo(2L);
+		assertThat(secondEquality.accept(row)).isTrue();
 		assertThat(workerSource.lazyValueCalls).as("the second worker starts with an empty memo").isEqualTo(4L);
 		assertThat(querySource.lazyValueCalls).as("worker filters must resolve through RowState.source").isZero();
 	}
@@ -1649,6 +1654,15 @@ public class LmdbNativeParallelPipelinesTest {
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("left", 0, "right", 1), null);
 		layout.freeze(List.of("left", "right"));
 		return layout;
+	}
+
+	/** Mirrors the compiler's stored-key probes, which preserve both projected slots. */
+	private static MultiValuePatternPlan storedObjectDomain(NativeLmdbQuerySource source, long... keys) {
+		PatternPlan fallback = pattern(Term.slot(0), 9L, Term.slot(1), 1D);
+		PatternPlan[] probes = Arrays.stream(keys)
+				.mapToObj(key -> pattern(Term.slot(0), 9L, Term.constantSlot(1, key), 1D))
+				.toArray(PatternPlan[]::new);
+		return new MultiValuePatternPlan(source, 1, keys, probes, fallback, false, 0, true);
 	}
 
 	private static PatternPlan pattern(Term subject, long predicate, Term object, double estimate) {

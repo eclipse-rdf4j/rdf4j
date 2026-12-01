@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.query.algebra.helpers;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
@@ -114,11 +116,28 @@ public final class OriginalPathDescriptor {
 	}
 
 	private OriginalPathDescriptor(Syntax syntax, Endpoint start, Endpoint end, TupleExpr region) {
+		this(syntax, syntax.summary(), start, end, shape(region));
+	}
+
+	private OriginalPathDescriptor(Syntax syntax, Summary summary, Endpoint start, Endpoint end, List<Shape> lowering) {
 		this.syntax = syntax;
-		summary = syntax.summary();
+		this.summary = summary;
 		this.start = start;
 		this.end = end;
-		lowering = shape(region);
+		this.lowering = lowering;
+	}
+
+	private static Endpoint copyEndpoint(Endpoint endpoint, Function<Value, Value> copyValue) {
+		Value fixed = copyDescriptorValue(endpoint.fixed(), copyValue);
+		return endpoint.fixed() != null && fixed == null ? null : new Endpoint(endpoint.name(), fixed);
+	}
+
+	private static Value copyDescriptorValue(Value value, Function<Value, Value> copyValue) {
+		if (value == null) {
+			return null;
+		}
+		Value copy = copyValue.apply(value);
+		return copy == value ? null : copy;
 	}
 
 	public static void attach(TupleExpr region, Syntax syntax, Var start, Var end) {
@@ -144,6 +163,62 @@ public final class OriginalPathDescriptor {
 				: null;
 	}
 
+	/**
+	 * Checks that this current occurrence's certificate contains only values accepted by a cache ownership boundary.
+	 * The values are the descriptor's retained endpoint constants and the constants in its lowering certificate.
+	 */
+	public boolean supportsDetachedCopy(TupleExpr region, Predicate<Value> acceptedValue) {
+		Objects.requireNonNull(acceptedValue);
+		if (forRegion(region) != this) {
+			return false;
+		}
+		if (start.fixed() != null && !acceptedValue.test(start.fixed())) {
+			return false;
+		}
+		if (end.fixed() != null && !acceptedValue.test(end.fixed())) {
+			return false;
+		}
+		for (Shape shape : lowering) {
+			if (shape.value() != null && !acceptedValue.test(shape.value())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Copies a current path certificate onto its detached algebra occurrence, remapping every retained RDF value. A
+	 * stale source certificate, uncopyable value, or target whose copied shape differs from the source is refused.
+	 */
+	public static OriginalPathDescriptor copyForDetachedRegion(TupleExpr source, TupleExpr target,
+			Function<Value, Value> copyValue) {
+		Objects.requireNonNull(source);
+		Objects.requireNonNull(target);
+		Objects.requireNonNull(copyValue);
+		OriginalPathDescriptor original = forRegion(source);
+		if (original == null || source == target) {
+			return null;
+		}
+		Endpoint start = copyEndpoint(original.start, copyValue);
+		Endpoint end = copyEndpoint(original.end, copyValue);
+		if (start == null || end == null) {
+			return null;
+		}
+		List<Shape> expected = new ArrayList<>(original.lowering.size());
+		for (Shape shape : original.lowering) {
+			Value value = copyDescriptorValue(shape.value(), copyValue);
+			if (shape.value() != null && value == null) {
+				return null;
+			}
+			expected.add(new Shape(shape.type(), shape.signature(), shape.attributes(), shape.depth(), value));
+		}
+		List<Shape> actual = shape(target);
+		if (!expected.equals(actual)) {
+			return null;
+		}
+		return new OriginalPathDescriptor(original.syntax, original.summary, start, end, actual);
+	}
+
 	public Syntax syntax() {
 		return syntax;
 	}
@@ -160,7 +235,23 @@ public final class OriginalPathDescriptor {
 		return end;
 	}
 
-	private record Shape(Class<?> type, String signature, long attributes, int depth, Value value) {
+	/** Logical fingerprint of one occurrence. Runtime measurements and physical index order do not participate. */
+	public record Shape(Class<?> type, String signature, long attributes, int depth, Value value) {
+	}
+
+	public List<Shape> lowering() {
+		return lowering;
+	}
+
+	/**
+	 * Restores parser provenance after a physical transformation only if every original lowering node still matches.
+	 */
+	public static void attachIfEquivalent(TupleExpr region, Syntax syntax, Endpoint start, Endpoint end,
+			Predicate<List<Shape>> equivalent) {
+		OriginalPathDescriptor descriptor = new OriginalPathDescriptor(syntax, start, end, region);
+		if (equivalent.test(descriptor.lowering)) {
+			region.setQueryModelMetadata(OriginalPathDescriptor.class.getName(), descriptor);
+		}
 	}
 
 	private static List<Shape> shape(TupleExpr region) {

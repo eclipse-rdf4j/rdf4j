@@ -264,6 +264,15 @@ final class NativeFilterLease {
 		}
 	}
 
+	/** The prefix predicate combines the same filters already borrowed from the input plan. */
+	NativeBooleanFilter borrowPrefixRunFilter(NativeBooleanFilter filter) {
+		if (filter instanceof BooleanCombinationFilter combination && combination.conjunction) {
+			return new BooleanCombinationFilter(borrowPrefixRunFilter(combination.left),
+					borrowPrefixRunFilter(combination.right), true);
+		}
+		return filter == null ? null : borrow(filter);
+	}
+
 	synchronized NativeBooleanFilter borrow(NativeBooleanFilter original) {
 		if (finished) {
 			throw new IllegalStateException("native filter lease is already finalized");
@@ -358,16 +367,17 @@ final class NativeFilterLease {
 			return new EntryBindingCompatibilityPlan(borrow(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias) {
-			return alias.clonePlan(borrow(alias.original.left), borrow(alias.original.right));
+			return alias.clonePlan(new JoinPlan(borrow(alias.original.left), borrow(alias.original.right), this));
 		}
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
-			return new NativeAliasJoinMemoPlan(new JoinPlan(borrow(memo.original.left), borrow(memo.original.right)));
+			return new NativeAliasJoinMemoPlan(
+					new JoinPlan(borrow(memo.original.left), borrow(memo.original.right), this));
 		}
 		if (plan instanceof JoinPlan join) {
 			// Reapply relational identity/flattening while cloning the attempt. Otherwise an unused VALUES
 			// table that was folded to SingletonPlan can be resurrected as a nested JoinPlan barrier here,
 			// after the planner already produced a Janino-lowerable flat shape.
-			return SlotPlan.join(borrow(join.left), borrow(join.right));
+			return SlotPlan.join(borrow(join.left), borrow(join.right), this);
 		}
 		if (plan instanceof LeftJoinPlan leftJoin) {
 			return new LeftJoinPlan(borrow(leftJoin.left), borrow(leftJoin.right), leftJoin.lexicalSharedSlots,
@@ -410,7 +420,7 @@ final class NativeFilterLease {
 			MaskedFilter filter = plan.filters[i];
 			filters[i] = new MaskedFilter(borrow(filter.filter), filter.mask, filter.adaptive, filter.plannedDepth);
 		}
-		MultiJoinPlan result = new MultiJoinPlan(children, filters);
+		MultiJoinPlan result = new MultiJoinPlan(children, filters, this);
 		plans.put(plan, result);
 		return result;
 	}

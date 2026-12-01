@@ -59,31 +59,145 @@ final class LmdbNativeMergeJoin {
 	private LmdbNativeMergeJoin() {
 	}
 
+	static boolean enabled() {
+		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+	}
+
+	static long minimumRows() {
+		return Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+	}
+
+	static int maximumRunRows() {
+		return Math.max(1, Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS));
+	}
+
 	static BatchCursor tryOpen(MultiJoinPlan plan, RowState row, int capacity) {
 		Candidate candidate = tryPlan(plan, row);
 		return candidate == null ? null : candidate.open(plan, row);
 	}
 
 	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity) {
+		return propose(plan, row, capacity, null);
+	}
+
+	static LmdbNativeStrategyProposal<BatchCursor> propose(MultiJoinPlan plan, RowState row, int capacity,
+			Forecast retained) {
 		Candidate candidate = tryPlan(plan, row);
 		if (candidate == null) {
 			return null;
 		}
-		// both relations are read once in key order under the entry bindings (no probes), a batch row per row
-		// read, and the joined rows are emitted
+		var quote = retained != null && retained.matches(candidate, row) ? retained.quote()
+				: quote(candidate, plan, row);
+		return new LmdbNativeStrategyProposal<>(filters -> candidate.open(filters.borrow(plan), row), candidate.estCost,
+				LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN)
+						.withCostQuote(quote);
+	}
+
+	private static LmdbNativeCostQuote quote(Candidate candidate, MultiJoinPlan plan, RowState row) {
 		long boundMask = row.boundMask();
-		LmdbNativeCostVector streaming = LmdbNativeCostVectors
+		var streaming = LmdbNativeCostVectors
 				.plan(candidate.left.plan, row, boundMask, LmdbNativeCostVector.Feature.BATCH_ROW)
 				.plus(LmdbNativeCostVectors.plan(candidate.right.plan, row, boundMask,
-						LmdbNativeCostVector.Feature.BATCH_ROW));
-		return new LmdbNativeStrategyProposal<>(filters -> candidate.open(filters.borrow(plan), row), candidate.estCost,
-				LmdbNativeAttemptMetrics.PATH_BATCH)
-						.withCostQuote(
-								LmdbNativeCostQuote.streaming(streaming, LmdbNativeWork.rowsOut(plan, row, boundMask)));
+						LmdbNativeCostVector.Feature.BATCH_ROW))
+				.plus(LmdbNativeCostVectors.perInputRow(LmdbNativeCostVector.Feature.BATCH_ROW, 1D, plan, row,
+						boundMask));
+		return LmdbNativeCostQuote.streaming(streaming, LmdbNativeWork.rowsOut(plan, row, boundMask));
 	}
 
 	private static Candidate tryPlan(MultiJoinPlan plan, RowState row) {
-		Admission admission = admit(plan, row, true);
+		return tryPlan(plan, row, true);
+	}
+
+	/** Source-qualified key order and full scalar batch work, without a cursor or a run allocation. */
+	record Forecast(String leftIndex, String rightIndex, java.util.List<String> keys, int sources,
+			int runCapacity, LmdbNativeCostQuote quote, double peakRows) implements java.io.Serializable {
+		boolean matches(Candidate candidate, RowState row) {
+			var profile = row.source.indexAccessProfile();
+			if (profile == null || profile.sources() != sources || !leftIndex.equals(candidate.left.plan.indexName)
+					|| !rightIndex.equals(candidate.right.plan.indexName) || runCapacity != candidate.maxRunRows
+					|| keys.size() != candidate.keySeqSlots.length) {
+				return false;
+			}
+			for (int i = 0; i < keys.size(); i++) {
+				if (!keys.get(i).equals(row.layout.slotName(candidate.keySeqSlots[i]))) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		boolean admits(MultiJoinPlan join, RowState row) {
+			Candidate candidate = tryPlan(join, row, false);
+			return candidate != null && matches(candidate, row);
+		}
+
+		String identity() {
+			StringBuilder id = new StringBuilder().append(sources).append('/').append(runCapacity);
+			LmdbStoredUnion.encode(id, leftIndex);
+			LmdbStoredUnion.encode(id, rightIndex);
+			for (String key : keys) {
+				LmdbStoredUnion.encode(id, key);
+			}
+			return id.toString();
+		}
+	}
+
+	static Forecast forecast(MultiJoinPlan join, RowState row, java.util.List<LmdbFrontierRowProgram.Leg> legs,
+			double outputs) {
+		var candidate = tryPlan(join, row, false);
+		var profile = row.source.indexAccessProfile();
+		if (candidate == null || profile == null || profile.adjacencyPossible() || profile.sources() <= 0
+				|| !Double.isFinite(outputs) || outputs < 0d) {
+			return null;
+		}
+		var keys = new java.util.ArrayList<String>();
+		for (int slot : candidate.keySeqSlots) {
+			keys.add(row.layout.slotName(slot));
+		}
+		double firstRun = expectedRun(legs.get(0), keys);
+		double secondRun = expectedRun(legs.get(1), keys);
+		if (!Double.isFinite(firstRun) || !Double.isFinite(secondRun)) {
+			return null;
+		}
+		int cap = candidate.maxRunRows;
+		// When both sides overflow, the opened cursor rescans the right run for each remaining left row.
+		double repeats = Math.min(firstRun, secondRun) > cap
+				? Math.max(0d, legs.get(0).rows() * (1d - 1d / Math.max(1d, firstRun)))
+				: 0d;
+		double extraVisits = repeats * secondRun;
+		if (!Double.isFinite(extraVisits)) {
+			return null;
+		}
+		var feature = LmdbNativeCostVector.Feature.BATCH_ROW;
+		var scan = LmdbNativeCostVectors.plan(candidate.left.plan, row, 0L, feature)
+				.plus(LmdbNativeCostVectors.plan(candidate.right.plan, row, 0L, feature));
+		var extra = LmdbNativeCostVector.builder()
+				.add(LmdbNativeCostVector.Feature.OPEN, 2d * profile.sources())
+				.add(LmdbNativeCostVector.Feature.INDEX_SEEK, 0d, repeats, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.add(LmdbNativeCostVector.Feature.SCANNED_ROW, 0d, extraVisits, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.add(LmdbNativeCostVector.Feature.DECODED_ROW, 0d, extraVisits, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.add(feature, 0d, outputs, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+				.build();
+		return new Forecast(candidate.left.plan.indexName, candidate.right.plan.indexName, java.util.List.copyOf(keys),
+				profile.sources(), candidate.maxRunRows, LmdbNativeCostQuote.streaming(scan.plus(extra), outputs),
+				Math.min(cap, firstRun) + Math.min(cap, secondRun) + 2d);
+	}
+
+	private static double expectedRun(LmdbFrontierRowProgram.Leg leg, java.util.List<String> keys) {
+		double domain = 1d;
+		for (String key : keys) {
+			int component = leg.terms().indexOf("?" + key);
+			if (component < 0 || !(leg.distinct().get(component) >= 0d)) {
+				return Double.NaN;
+			}
+			// One component supplies a conservative modeled domain when joint statistics are unavailable.
+			domain = Math.max(domain, leg.distinct().get(component));
+		}
+		return leg.rows() / domain;
+	}
+
+	private static Candidate tryPlan(MultiJoinPlan plan, RowState row, boolean record) {
+		Admission admission = admit(plan, row, record);
 		if (admission == null) {
 			return null;
 		}
@@ -109,7 +223,7 @@ final class LmdbNativeMergeJoin {
 			rightSide = candidateRight;
 		}
 		if (leftSide == null) {
-			return reject(row, "key-order-unavailable");
+			return record ? reject(row, "key-order-unavailable") : null;
 		}
 		return candidate(admission, row, leftSide, rightSide);
 	}
@@ -120,7 +234,7 @@ final class LmdbNativeMergeJoin {
 	 * probed under several order signatures.
 	 */
 	private static Admission admit(MultiJoinPlan plan, RowState row, boolean record) {
-		if (!Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"))) {
+		if (!enabled()) {
 			return rejectAdmission(row, "disabled", record);
 		}
 		if (plan.children.length != 2) {
@@ -160,7 +274,7 @@ final class LmdbNativeMergeJoin {
 			// fixed multi-context scans concatenate or merge per-context ranges: context-major, not key-major
 			return rejectAdmission(row, "multi-context", record);
 		}
-		long minimumRows = Long.getLong(MIN_ROWS_PROPERTY, DEFAULT_MIN_ROWS);
+		long minimumRows = minimumRows();
 		if (left.staticEstimate < minimumRows || right.staticEstimate < minimumRows) {
 			return rejectAdmission(row, "below-min-rows", record);
 		}
@@ -184,7 +298,7 @@ final class LmdbNativeMergeJoin {
 				admission.left.estimateForBoundMask(row.boundMask(), row.source),
 				admission.right.estimateForBoundMask(row.boundMask(), row.source));
 		return new Candidate(admission.keyMask, leftSide.keySeqSlots, leftSide, rightSide,
-				Integer.getInteger(MAX_RUN_ROWS_PROPERTY, DEFAULT_MAX_RUN_ROWS), estCost);
+				maximumRunRows(), estCost);
 	}
 
 	/**
@@ -455,7 +569,7 @@ final class MergeJoinBatchCursor implements BatchCursor {
 		this.keyWidth = keySeqSlots.length;
 		this.left = left;
 		this.right = right;
-		this.maxRunRows = Math.max(1, maxRunRows);
+		this.maxRunRows = maxRunRows;
 		this.runKey = new long[keyWidth];
 		this.targetKey = new long[keyWidth];
 	}

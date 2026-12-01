@@ -357,7 +357,7 @@ final class FilterCursor implements FactorizedRowCursor {
 				}
 			}
 		}
-		if (!row.cancellation.isCancellationRequested()) {
+		if (row == null || !row.cancellation.isCancellationRequested()) {
 			filter.inputExhausted();
 		}
 		return false;

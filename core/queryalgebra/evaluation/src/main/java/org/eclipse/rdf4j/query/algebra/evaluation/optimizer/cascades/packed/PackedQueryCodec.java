@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
@@ -113,13 +114,16 @@ import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PackedInputFrameNormalizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Lossless TupleExpr boundary encoder for the packed Cascades representation. */
@@ -154,8 +158,14 @@ final class PackedQueryCodec {
 	 */
 	static PackedQuery encodeForPlanning(TupleExpr root, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames) {
+		return encodeForPlanning(root, rangeProvider, semanticsCodec, canonicalNames, true);
+	}
+
+	static PackedQuery encodeForPlanning(TupleExpr root, PackedPredicateRangeProvider rangeProvider,
+			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames,
+			boolean projectedWitness) {
 		return encode(root, true, rangeProvider, Map.of(), true, false, semanticsCodec,
-				Objects.requireNonNull(canonicalNames, "canonicalNames"));
+				Objects.requireNonNull(canonicalNames, "canonicalNames"), projectedWitness);
 	}
 
 	/** Encodes the executable source and validates its semantics without optional rules or store evidence. */
@@ -195,8 +205,14 @@ final class PackedQueryCodec {
 
 	static PackedQuery encodeForParameterizedPlanning(TupleExpr root, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames) {
+		return encodeForParameterizedPlanning(root, rangeProvider, semanticsCodec, canonicalNames, true);
+	}
+
+	static PackedQuery encodeForParameterizedPlanning(TupleExpr root, PackedPredicateRangeProvider rangeProvider,
+			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames,
+			boolean projectedWitness) {
 		return encode(root, true, rangeProvider, Map.of(), true, true, semanticsCodec,
-				Objects.requireNonNull(canonicalNames, "canonicalNames"));
+				Objects.requireNonNull(canonicalNames, "canonicalNames"), projectedWitness);
 	}
 
 	private static PackedQuery encode(TupleExpr root, boolean normalizeFiniteFilters,
@@ -223,6 +239,16 @@ final class PackedQueryCodec {
 			PackedPredicateRangeProvider rangeProvider, Map<String, Integer> anonymousNames,
 			boolean retainAnnotations, boolean parameterizeValues,
 			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames) {
+		return encode(root, normalizeFiniteFilters, rangeProvider, anonymousNames, retainAnnotations,
+				parameterizeValues,
+				semanticsCodec, canonicalNames, true);
+	}
+
+	private static PackedQuery encode(TupleExpr root, boolean normalizeFiniteFilters,
+			PackedPredicateRangeProvider rangeProvider, Map<String, Integer> anonymousNames,
+			boolean retainAnnotations, boolean parameterizeValues,
+			PackedStatementPatternSemanticsCodec semanticsCodec, Map<String, Integer> canonicalNames,
+			boolean projectedWitness) {
 		Objects.requireNonNull(root, "root");
 		if (!semanticsCodec.supportsPackedValueRepresentations(root)) {
 			throw new UnsupportedCascadesOperatorException(root.getClass(), "root.packedValueRepresentation");
@@ -239,7 +265,7 @@ final class PackedQueryCodec {
 				prepared.sourceOrder(), graphDomains, semanticsCodec, canonicalNames);
 		int rootRelId = builder.relation(root, "root");
 		builder.finishParameterization();
-		builder.deriveFactsAndSaturateRules(rootRelId);
+		builder.deriveFactsAndSaturateRules(rootRelId, projectedWitness);
 		return new PackedQuery(rootRelId, builder.relations, builder.scalars, builder.payloads, builder.bindingSets,
 				builder.metadata, builder.objects, builder.symbols,
 				Arrays.copyOf(builder.originalBindingSetRelations, builder.relations.size() + 1),
@@ -360,7 +386,7 @@ final class PackedQueryCodec {
 	}
 
 	private static final class Builder {
-		private static final int MAX_FINITE_FILTER_VALUES = 64;
+		private static final int MAX_FINITE_FILTER_VALUES = PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES;
 		private static final byte CONSTANT_LABEL = 1;
 		private static final byte VARIABLE_TERM = 2;
 
@@ -379,6 +405,7 @@ final class PackedQueryCodec {
 		private final PackedPredicateRange rangeSlot;
 		private final PackedPredicateRangeArena rangeArena;
 		private final PackedDomainFacts domainFacts;
+		private final int[] roleRanges;
 		private final Map<String, Integer> anonymousNames;
 		private final boolean retainAnnotations;
 		private final PackedParameterSchema.Builder parameters;
@@ -427,6 +454,8 @@ final class PackedQueryCodec {
 					: Objects.requireNonNull(this.rangeProvider.predicateRangeApplicability(), "range applicability");
 			rangeSlot = this.rangeProvider == null ? null : new PackedPredicateRange();
 			rangeArena = this.rangeProvider == null ? null : new PackedPredicateRangeArena();
+			roleRanges = this.rangeProvider == null ? null
+					: new int[(PackedPredicateRange.KIND_IRI | PackedPredicateRange.KIND_BNODE) + 1];
 			domainFacts = this.rangeProvider == null ? null : new PackedDomainFacts(rangeArena, objects);
 			logicalRules = normalizeFiniteFilters
 					? new PackedLogicalRuleProgram(relations, scalars, payloads, bindingSets, metadata, objects,
@@ -447,6 +476,21 @@ final class PackedQueryCodec {
 
 		private PlanningGraphDomain sourceGraphDomain = PlanningGraphDomain.unknown();
 		private int sourceGraphDomainId;
+		private PathTemplate pathTemplate;
+
+		/** The executor can rebind either endpoint of any enclosing path on a later traversal step. */
+		private record PathTemplate(ArbitraryLengthPath path, PathTemplate outer) {
+		}
+
+		private Var stableProofTerm(Var term) {
+			for (PathTemplate scope = pathTemplate; scope != null && term != null; scope = scope.outer()) {
+				if (PathIteration.matchesExpansionEndpoint(scope.path().getSubjectVar(), term)
+						|| PathIteration.matchesExpansionEndpoint(scope.path().getObjectVar(), term)) {
+					return null;
+				}
+			}
+			return term;
+		}
 
 		private int relation(TupleExpr expression, String path) {
 			int flags = nodeFlags(expression);
@@ -464,9 +508,14 @@ final class PackedQueryCodec {
 			sourceGraphDomainId = sourceGraphDomain.kind() == PlanningGraphDomain.Kind.ACTIVE
 					? objects.intern(sourceGraphDomain)
 					: 0;
-			// Structural equality alone cannot merge caller-owned inputs or effectful evaluation occurrences.
+			// A path step and an identical ordinary scan can have different valid predicate proofs.
+			// Structural equality alone also cannot merge caller-owned inputs or effectful occurrences.
 			// The ordinal is invocation-local and stable across cache-equivalent clones, unlike object identity.
-			sourceOccurrenceId = replaySafety.getOrDefault(expression, false) ? 0 : sourceOrder.get(expression).first();
+			OriginalPathDescriptor certificate = OriginalPathDescriptor.forRegion(expression);
+			boolean pathScan = pathTemplate != null && expression instanceof StatementPattern;
+			sourceOccurrenceId = certificate == null && !pathScan && replaySafety.getOrDefault(expression, false)
+					? 0
+					: sourceOrder.get(expression).first();
 			int relationId;
 			try {
 				relationId = relationStructure(expression, path, flags);
@@ -482,6 +531,9 @@ final class PackedQueryCodec {
 					retainAnnotations ? expression.getResultSizeEstimate() : 0.0d,
 					retainAnnotations ? expression.getCostEstimate() : 0.0d,
 					retainAnnotations ? algorithmNameId : 0);
+			if (certificate != null) {
+				metadata.attachPathCertificate(relationId, pathCertificate(certificate));
+			}
 			if (!metadata.attachRelationInputContract(relationId,
 					contract.required().isEmpty() ? 0 : nameSetPayload(contract.required()),
 					contract.protectedInputs().isEmpty() ? 0 : nameSetPayload(contract.protectedInputs()),
@@ -536,11 +588,11 @@ final class PackedQueryCodec {
 		 * advances; structural interning makes rediscovered alternatives no-ops. The query is frozen only after neither
 		 * facts nor relations change during a complete pass.
 		 */
-		private void deriveFactsAndSaturateRules(int rootRelationId) {
+		private void deriveFactsAndSaturateRules(int rootRelationId, boolean projectedWitness) {
 			if (logicalRules == null) {
 				return;
 			}
-			logicalRules.setRootExpression(rootRelationId);
+			logicalRules.setRootExpression(rootRelationId, projectedWitness);
 			if (domainFacts != null) {
 				logicalRules.attachDomainFacts(domainFacts);
 			}
@@ -940,33 +992,75 @@ final class PackedQueryCodec {
 			if (rangeProvider == null || serviceDepth != 0 || !rangeApplicability.permits(sourceGraphDomain)) {
 				return;
 			}
-			Var predicateVar = pattern.getPredicateVar();
-			Var objectVar = pattern.getObjectVar();
-			if (predicateVar == null || objectVar == null
+			int group = relations.groupId(relationId);
+			Var subject = stableProofTerm(pattern.getSubjectVar());
+			Var predicateVar = stableProofTerm(pattern.getPredicateVar());
+			Var object = stableProofTerm(pattern.getObjectVar());
+			Var context = stableProofTerm(pattern.getContextVar());
+			seedRole(group, subject, 0);
+			seedRole(group, predicateVar, PackedPredicateRange.KIND_IRI);
+			if (pattern.getScope() == StatementPattern.Scope.NAMED_CONTEXTS) {
+				seedRole(group, context, PackedPredicateRange.KIND_IRI | PackedPredicateRange.KIND_BNODE);
+			}
+			if (domainFacts.isProvenEmpty(group) || predicateVar == null || context != pattern.getContextVar()
 					|| !(predicateVar.getValue() instanceof org.eclipse.rdf4j.model.IRI predicate)) {
 				return;
 			}
-			if (objectVar.hasValue()) {
+			if (subject != null) {
 				rangeSlot.reset();
-				if (rangeProvider.describeObjectRange(predicate, rangeSlot) && rangeSlot.isProof()
-						&& !rangeAdmitsTerm(rangeSlot, objectVar.getValue())) {
-					domainFacts.markProvenEmpty(relations.groupId(relationId));
+				if (rangeProvider.describeSubjectDomain(predicate, subject.getValue(),
+						object == null ? null : object.getValue(), rangeSlot)
+						&& rangeSlot.isProof()) {
+					seedProof(group, subject);
+				}
+			}
+			if (object != null && !domainFacts.isProvenEmpty(group)) {
+				rangeSlot.reset();
+				if (rangeProvider.describeObjectRange(predicate, rangeSlot) && rangeSlot.isProof()) {
+					seedProof(group, object);
+				}
+			}
+		}
+
+		private void seedRole(int group, Var term, int kinds) {
+			if (term == null) {
+				return;
+			}
+			if (term.hasValue()) {
+				Value value = term.getValue();
+				if (value.isLiteral() || kinds == PackedPredicateRange.KIND_IRI && !value.isIRI()
+						|| kinds != 0 && !value.isResource()) {
+					domainFacts.markProvenEmpty(group);
 				}
 				return;
 			}
-			int symbolId = symbols.symbolId(objects.intern(objectVar.getName()));
-			if (symbolId == 0) {
-				return;
+			int rangeId = roleRanges[kinds];
+			if (rangeId == 0) {
+				rangeSlot.reset();
+				rangeSlot.setState(PackedPredicateRange.STATE_KNOWN);
+				rangeSlot.setKindBits(kinds);
+				// A legacy RDF-star reader can expose a quoted triple as a subject. The intrinsic role
+				// excludes literals while leaving its positive kinds to the actual reader's proof.
+				rangeId = rangeArena.intern(rangeSlot, objects, kinds == 0);
+				roleRanges[kinds] = rangeId;
 			}
-			rangeSlot.reset();
-			if (rangeProvider.describeObjectRange(predicate, rangeSlot) && rangeSlot.isProof()) {
-				domainFacts.put(relations.groupId(relationId), symbolId, rangeArena.intern(rangeSlot, objects));
+			domainFacts.put(group, symbols.symbolId(objects.intern(term.getName())), rangeId);
+		}
+
+		private void seedProof(int group, Var term) {
+			if (rangeSlot.state() == PackedPredicateRange.STATE_EMPTY
+					|| term.hasValue() && !rangeAdmitsTerm(rangeSlot, term.getValue())) {
+				domainFacts.markProvenEmpty(group);
+			} else if (!term.hasValue()) {
+				domainFacts.put(group, symbols.symbolId(objects.intern(term.getName())),
+						rangeArena.intern(rangeSlot, objects));
 			}
 		}
 
 		/** Whether a constant object term can possibly exist inside the proven range, under term equality. */
 		private static boolean rangeAdmitsTerm(PackedPredicateRange range, Value value) {
-			if (range.state() == PackedPredicateRange.STATE_EMPTY) {
+			if (range.state() == PackedPredicateRange.STATE_EMPTY
+					|| PackedPredicateRange.excludesCalendarTerm(range.universalBits(), value)) {
 				return false;
 			}
 			int kinds = range.kindBits();
@@ -1190,12 +1284,22 @@ final class PackedQueryCodec {
 			statementTerms[1] = term(path.getObjectVar());
 			statementTerms[2] = resultTerm(path.getContextVar());
 			int payload = payloads.internCanonical(PackedPayloadOp.ZERO_LENGTH_PATH,
-					path.getScope().ordinal() + 1, 0, 0, statementTerms, 0, 3);
+					path.getScope().ordinal() + 1, path.rejectsExplicitNullEndpoints() ? 1 : 0, 0, statementTerms, 0,
+					3);
 			return internRelation(PackedRelOp.ZERO_LENGTH_PATH, payload, nodeFlags, 0, NO_CHILDREN, 0, 0);
 		}
 
 		private int arbitraryLengthPath(ArbitraryLengthPath path, String operatorPath, int nodeFlags) {
-			int pathExpression = relation(path.getPathExpression(), operatorPath + ".pathExpression");
+			PathTemplate enclosing = pathTemplate;
+			if (domainFacts != null) {
+				pathTemplate = new PathTemplate(path, enclosing);
+			}
+			int pathExpression;
+			try {
+				pathExpression = relation(path.getPathExpression(), operatorPath + ".pathExpression");
+			} finally {
+				pathTemplate = enclosing;
+			}
 			statementTerms[0] = resultTerm(path.getSubjectVar());
 			statementTerms[1] = resultTerm(path.getObjectVar());
 			statementTerms[2] = resultTerm(path.getContextVar());
@@ -1555,12 +1659,23 @@ final class PackedQueryCodec {
 				return scalars.internCanonical(PackedScalarOp.IF, 0, 0, 0, ternary, 0, 3);
 			}
 			if (expression instanceof FunctionCall call) {
+				if (call.getClass() != FunctionCall.class && !QueryEvaluationUtility.isPinnedFunction(call)) {
+					throw new UnsupportedCascadesOperatorException(call.getClass(), path + ".functionArguments");
+				}
 				int count = call.getArgs().size();
 				int start = reserveScratch(count);
 				for (int ordinal = 0; ordinal < count; ordinal++) {
 					scratch[start + ordinal] = scalar(call.getArgs().get(ordinal), path + ".arg[" + ordinal + ']');
 				}
-				int scalarId = scalars.internCanonical(PackedScalarOp.FUNCTION_CALL, objects.intern(call.getURI()), 0,
+				var binding = QueryEvaluationUtility.functionBinding(call);
+				if (!retainAnnotations && !binding.detachable()) {
+					throw new UnsupportedCascadesOperatorException(call.getClass(), path + ".functionRegistration");
+				}
+				int bindingId = objects.intern(binding);
+				if (retainAnnotations) {
+					objects.retainInvocationOwner(bindingId, binding.invocationOwner());
+				}
+				int scalarId = scalars.internCanonical(PackedScalarOp.FUNCTION_CALL, bindingId, 0,
 						0, scratch, start, count);
 				releaseScratch(start);
 				return scalarId;
@@ -1742,6 +1857,45 @@ final class PackedQueryCodec {
 			return parameters == null || value == null
 					? value
 					: parameters.add(value, sourceKind, bindingName, rowOrdinal, columnOrdinal);
+		}
+
+		private int pathCertificate(OriginalPathDescriptor certificate) {
+			int[] lowering = new int[certificate.lowering().size()];
+			for (int i = 0; i < lowering.length; i++) {
+				var node = certificate.lowering().get(i);
+				int signature = node.type() == Var.class || node.type() == Projection.class
+						? nameObject(node.signature())
+						: objects.intern(node.signature());
+				int[] fields = { (int) node.attributes(), (int) (node.attributes() >>> 32), pathValue(node.value()) };
+				lowering[i] = payloads.internCanonical(PackedPayloadOp.PATH_LOWERING_NODE,
+						objects.intern(node.type().getName()), signature, node.depth(), fields, 0, fields.length);
+			}
+			return payloads.internCanonical(PackedPayloadOp.PATH_CERTIFICATE, pathSyntax(certificate.syntax()),
+					pathEndpoint(certificate.start()), pathEndpoint(certificate.end()), lowering, 0, lowering.length);
+		}
+
+		private int pathEndpoint(OriginalPathDescriptor.Endpoint endpoint) {
+			return payloads.internCanonical(PackedPayloadOp.PATH_ENDPOINT, nameObject(endpoint.name()),
+					pathValue(endpoint.fixed()), 0, NO_CHILDREN, 0, 0);
+		}
+
+		private int pathSyntax(OriginalPathDescriptor.Syntax syntax) {
+			int children = syntax.children().size();
+			int[] items = new int[children + syntax.predicates().size()];
+			for (int i = 0; i < children; i++) {
+				items[i] = pathSyntax(syntax.children().get(i));
+			}
+			for (int i = 0; i < syntax.predicates().size(); i++) {
+				items[children + i] = pathValue(
+						SimpleValueFactory.getInstance().createLiteral(syntax.predicates().get(i)));
+			}
+			return payloads.internCanonical(PackedPayloadOp.PATH_SYNTAX, syntax.operator().ordinal(), children,
+					0, items, 0, items.length);
+		}
+
+		private int pathValue(Value value) {
+			return objects
+					.intern(parameterValue(value, PackedParameterSchema.SourceKind.PATH_PROVENANCE, null, -1, -1));
 		}
 
 		private int plannedMetricsPayload(QueryModelNode node) {

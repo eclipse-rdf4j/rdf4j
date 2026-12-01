@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.OptionalDouble;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAccessQuantityQuote;
 import org.eclipse.rdf4j.sail.lmdb.LmdbIndexAccessFeatures;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.IndexAccessProfile;
@@ -154,17 +155,26 @@ final class LmdbNativeAccessFacts {
 	private final PatternPlan pattern;
 	private final NativeLmdbQuerySource source;
 	private final IndexAccessProfile profile;
+	private final boolean encounterOrder;
 
-	private LmdbNativeAccessFacts(PatternPlan pattern, NativeLmdbQuerySource source, IndexAccessProfile profile) {
+	private LmdbNativeAccessFacts(PatternPlan pattern, NativeLmdbQuerySource source, IndexAccessProfile profile,
+			boolean encounterOrder) {
 		this.pattern = pattern;
 		this.source = source;
 		this.profile = profile;
+		this.encounterOrder = encounterOrder;
 	}
 
 	/** Facts for {@code pattern}; the pattern's compiled access profile is used, or {@code null} when it has none. */
 	static LmdbNativeAccessFacts forPattern(PatternPlan pattern, NativeLmdbQuerySource source) {
+		return forPattern(pattern, source, false);
+	}
+
+	static LmdbNativeAccessFacts forPattern(PatternPlan pattern, NativeLmdbQuerySource source, boolean encounterOrder) {
 		Objects.requireNonNull(pattern, "pattern");
-		return pattern.accessProfile == null ? null : new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile);
+		return pattern.accessProfile == null ? null
+				: new LmdbNativeAccessFacts(pattern, source, pattern.accessProfile,
+						encounterOrder);
 	}
 
 	/** Prices the pattern with the given physical fields bound; constant terms are always bound. */
@@ -174,8 +184,9 @@ final class LmdbNativeAccessFacts {
 		if (pattern.contexts.isFixed()) {
 			mask |= CONTEXT;
 		}
-		double rows = rows(mask);
-		int prefix = profile.prefixMask(pattern.statementOrder, mask);
+		int prefix = pattern.pricedPrefix(mask, source, encounterOrder);
+		double retainedVisits = retainedVisits(mask, prefix);
+		double rows = Double.isFinite(retainedVisits) && retainedVisits >= 0d ? retainedVisits : rows(mask);
 		long features = LmdbIndexAccessFeatures.of(mask, prefix);
 		double seek = LmdbNativeWork.SEEK * profile.sources() * scans;
 		double entries = (double) profile.entries() * scans;
@@ -237,6 +248,20 @@ final class LmdbNativeAccessFacts {
 				RESIDUAL_SEEK_SHARE);
 		return new Quote(mask, prefix, residualFields, rows, scanned, lmdb, adjacency, entries, directoryHigh,
 				quantities);
+	}
+
+	/** Only a complete, unaffected lookup has the same physical visits and output grain as the retained forecast. */
+	private double retainedVisits(int mask, int prefix) {
+		if (pattern.selectedAccess == null || source != pattern.accessSource || source == null
+				|| mask != prefix || mask != pattern.selectedAccess.getSelectedStatementIndexLookupMask()
+				|| mask != constantMask() || encounterOrder || pattern.statementOrder != null || pattern.range != null
+				|| pattern.namedContextScope || pattern.contexts.isFixed() || pattern.hasRepeatedSlot()
+				|| pattern.hasFieldEqualities() || pattern.hasEntryDependentFields()
+				|| PackedPhysicalStrategy.selected(pattern.selectedAccess) == null) {
+			return Double.NaN;
+		}
+		return source.selectedStatementVisits(pattern.selectedAccess, pattern.s.constant, pattern.p.constant,
+				pattern.o.constant);
 	}
 
 	/**

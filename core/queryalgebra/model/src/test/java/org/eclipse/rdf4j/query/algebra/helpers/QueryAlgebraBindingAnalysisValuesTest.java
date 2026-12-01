@@ -110,30 +110,27 @@ class QueryAlgebraBindingAnalysisValuesTest {
 	}
 
 	@Test
-	void equalsUsesFirstTermInObservationOrderAndStillThrowsAfterVariation() {
+	void readsRowsInOrderWithoutInvokingApplicationDefinedEquality() {
 		List<String> seen = new ArrayList<>();
-		RuntimeException late = new IllegalStateException("late equals");
 		Value first = new SimpleLiteral("first") {
 			@Override
 			public boolean equals(Object other) {
-				String value = ((Value) other).stringValue();
-				seen.add("equals:" + value);
-				if (value.equals("throw")) {
-					throw late;
-				}
-				return super.equals(other);
+				throw new AssertionError("fixed-value analysis must not invoke user-defined equality");
 			}
 		};
+		RuntimeException late = new IllegalStateException("late row read");
 		BindingSetAssignment assignment = new BindingSetAssignment();
 		assignment.setBindingSets(List.of(
 				new ObservedRow(Map.of("x", first), name -> seen.add("read:first:" + name)),
 				new ObservedRow(Map.of("x", VF.createLiteral("different")), name -> seen.add("read:second:" + name)),
 				new ObservedRow(Map.of("x", VF.createLiteral("first")), name -> seen.add("read:third:" + name)),
-				new ObservedRow(Map.of("x", VF.createLiteral("throw")), name -> seen.add("read:fourth:" + name)),
+				new ObservedRow(Map.of("x", VF.createLiteral("fourth")), name -> {
+					seen.add("read:fourth:" + name);
+					throw late;
+				}),
 				new ObservedRow(Map.of("x", VF.createLiteral("unreached")), name -> seen.add("read:last:" + name))));
 		assertSame(late, assertThrows(IllegalStateException.class, () -> analyze(assignment)));
-		assertThat(seen).containsExactly("read:first:x", "read:second:x", "equals:different", "read:third:x",
-				"equals:first", "read:fourth:x", "equals:throw");
+		assertThat(seen).containsExactly("read:first:x", "read:second:x", "read:third:x", "read:fourth:x");
 	}
 
 	private static void checkFacts(List<Map<String, Value>> rows, List<String> names, Map<Value, ValueKind> terms) {

@@ -895,7 +895,8 @@ public final class QueryAlgebraBindingAnalysis {
 			return withOutput(input, outputFacts(join.getLeftArg(), input));
 		}
 		return algorithm == null || algorithm.isEmpty() || INPUT_ONLY_JOIN_ALGORITHMS.contains(algorithm)
-				? input : input.withUnknownDomain();
+				? input
+				: input.withUnknownDomain();
 	}
 
 	private boolean joinRightInputUsesLeftFrame(Join join, ReadOnlyContext input) {
@@ -1554,10 +1555,12 @@ public final class QueryAlgebraBindingAnalysis {
 				return OutputFacts.unknown(input);
 			}
 			Set<String> possible = unionOf(left.possibleOutputs, right.possibleOutputs);
-			boolean dependentWrites = !right.overwrittenInputNames.isEmpty() && joinRightInputUsesLeftFrame(join, input);
+			boolean dependentWrites = !right.overwrittenInputNames.isEmpty()
+					&& joinRightInputUsesLeftFrame(join, input);
 			Set<String> guaranteed = dependentWrites ? union(left.guaranteedOutputs, right.guaranteedOutputs)
 					: left.guaranteedOutputs == left.possibleOutputs && right.guaranteedOutputs == right.possibleOutputs
-							? possible : unionOf(left.guaranteedOutputs, right.guaranteedOutputs);
+							? possible
+							: unionOf(left.guaranteedOutputs, right.guaranteedOutputs);
 			Map<String, Value> fixed = joinFixedValues(left, right, guaranteed);
 			Map<String, Set<ValueKind>> kinds = joinKindsForRelationalOutputs(left, right, guaranteed);
 			if (dependentWrites) {
@@ -1607,7 +1610,8 @@ public final class QueryAlgebraBindingAnalysis {
 					.withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof TupleFunctionCall call) {
-			return OutputFacts.known(variableNames(call.getResultVars()), Set.of(), Map.of(), Map.of(), input, true);
+			return OutputFacts.known(call.getBindingNames(), call.getAssuredBindingNames(), Map.of(), Map.of(), input,
+					true);
 		}
 		if (expression instanceof Service service) {
 			OutputFacts child = outputFacts(service.getServiceExpr(),
@@ -1641,9 +1645,8 @@ public final class QueryAlgebraBindingAnalysis {
 				Value value = row.getValue(name);
 				if (value != null) {
 					AssignmentColumn column = columns.computeIfAbsent(name, ignored -> new AssignmentColumn(value));
-					if (column.rows != 0) {
-						// Preserve application-defined equality observations even after a column has varied.
-						column.varying |= !column.firstValue.equals(value) || !sameExactValue(column.firstValue, value);
+					if (column.rows != 0 && !column.varying) {
+						column.varying = !sameExactValue(column.firstValue, value);
 					}
 					column.rows++;
 					column.kinds.add(valueKind(value));
@@ -2056,7 +2059,10 @@ public final class QueryAlgebraBindingAnalysis {
 			possible.add(name);
 			// Subject, predicate, and object are non-null RDF values. Contexts may be absent (including a
 			// dataset-selected default graph), unless this row already carries a binding for that name.
-			if (position < 3 || nullableContextBinding(statement) == null || input.guaranteedNames.contains(name)) {
+			// A valued context is a lookup restriction, and a default-graph alias may select the physical
+			// default even in a NAMED pattern. Only an unvalued context can use the enumeration guarantee.
+			if (position < 3 || input.guaranteedNames.contains(name)
+					|| !var.hasValue() && nullableContextBinding(statement) == null) {
 				guaranteed.add(name);
 			}
 			// A valued nonconstant Var is only a lookup restriction. If the caller already has the name, the

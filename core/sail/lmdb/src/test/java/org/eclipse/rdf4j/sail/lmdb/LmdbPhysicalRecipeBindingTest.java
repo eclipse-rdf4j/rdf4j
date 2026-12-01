@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
@@ -25,13 +27,17 @@ import java.util.Map;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -48,8 +54,48 @@ class LmdbPhysicalRecipeBindingTest {
 	private static final String QUERY = "SELECT ?s ?o WHERE { ?s <" + PREDICATE + "> ?o }";
 
 	@Test
+	void revalidationAuditDistinguishesPhysicalChoicesAndBindingRequirements() {
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p", PREDICATE), Var.of("o"));
+		pattern.setSelectedStatementIndex("posc", 2);
+		var group = new Group(pattern);
+		group.setQueryModelMetadata(PackedPhysicalStrategy.class,
+				new PackedPhysicalStrategy("lmdb", "group", "streaming", 3, 2));
+		var other = group.clone();
+		other.setQueryModelMetadata(PackedPhysicalStrategy.class,
+				new PackedPhysicalStrategy("lmdb", "group", "materialized", 3, 2));
+		String original = LmdbPlanCacheRevalidation.structure(group);
+		assertNotEquals(original, LmdbPlanCacheRevalidation.structure(other));
+		other.setQueryModelMetadata(PackedPhysicalStrategy.class,
+				new PackedPhysicalStrategy("lmdb", "group", "streaming", 4, 3));
+		assertEquals(original, LmdbPlanCacheRevalidation.structure(other));
+		((StatementPattern) other.getArg()).setSelectedStatementIndex("posc", 6);
+		assertNotEquals(original, LmdbPlanCacheRevalidation.structure(other));
+	}
+
+	@Test
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
-	void cachedRecipeRebindsAndSeesTheNextCommittedSnapshot(@TempDir Path root) throws Exception {
+	void aForcedQueryCannotInheritAnAutomaticPhysicalSelection(@TempDir Path root) {
+		SailRepository repository = repository(root);
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.add(VF.createIRI("urn:physical-rebind:s"), PREDICATE, VF.createLiteral(1));
+			LmdbStore store = (LmdbStore) repository.getSail();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			Observed cold = observe(connection);
+			assertNotNull(cold.selected());
+			assertNotNull(observe(connection).selected());
+			var query = connection.prepareTupleQuery(QUERY);
+			((SailQuery) query).setForcedLmdbExecutionStrategy("nestedLoop");
+			Observed forced = observe(query.explain(Explanation.Level.Telemetry));
+			assertNull(forced.pattern.getSelectedStatementIndex(),
+					"a query with an explicit strategy cannot replay the automatically priced index arm");
+			assertEquals(cold.selected(), observe(connection).selected(),
+					"the automatic family remains reusable after a forced query");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static SailRepository repository(Path root) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,pocs")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false)
@@ -61,6 +107,14 @@ class LmdbPhysicalRecipeBindingTest {
 		LmdbStore store = new LmdbStore(root.toFile(), config);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		return repository;
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void cachedRecipeRebindsAndSeesTheNextCommittedSnapshot(@TempDir Path root) throws Exception {
+		SailRepository repository = repository(root);
+		LmdbStore store = (LmdbStore) repository.getSail();
 		try {
 			Map<List<Value>, Integer> expected = new HashMap<>();
 			try (RepositoryConnection writer = repository.getConnection()) {
@@ -95,7 +149,18 @@ class LmdbPhysicalRecipeBindingTest {
 				} else {
 					assertFalse(Boolean.parseBoolean(
 							afterCommit.root.getStringMetricPlanned("optimizer.pipelinePlanCacheHit")),
-							"without the retained recipe this must be a newly planned fallback, not a silent cache hit");
+							() -> "Cached statement lost its selection. Lookup "
+									+ afterCommit.root.getStringMetricPlanned("optimizer.planCacheLookupOutcome")
+									+ ", refresh "
+									+ afterCommit.root.getStringMetricPlanned("optimizer.planCacheRefreshReason")
+									+ ", plan version "
+									+ afterCommit.root.getDoubleMetricPlanned("optimizer.planCachePlanVersion")
+									+ ", typed index " + afterCommit.pattern.getSelectedStatementIndex()
+									+ ", planned index "
+									+ afterCommit.pattern
+											.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_NAME)
+									+ ", actual " + afterCommit.pattern
+											.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
 					assertNotNull(afterCommit.runtime);
 					assertTrue(afterCommit.runtime.contains("rowsMatchedActual: 5"), afterCommit.runtime);
 				}
@@ -126,7 +191,10 @@ class LmdbPhysicalRecipeBindingTest {
 	}
 
 	private static Observed observe(RepositoryConnection connection) {
-		Explanation explanation = connection.prepareTupleQuery(QUERY).explain(Explanation.Level.Telemetry);
+		return observe(connection.prepareTupleQuery(QUERY).explain(Explanation.Level.Telemetry));
+	}
+
+	private static Observed observe(Explanation explanation) {
 		TupleExpr root = (TupleExpr) explanation.tupleExpr();
 		List<StatementPattern> patterns = new ArrayList<>();
 		String[] runtime = { null };

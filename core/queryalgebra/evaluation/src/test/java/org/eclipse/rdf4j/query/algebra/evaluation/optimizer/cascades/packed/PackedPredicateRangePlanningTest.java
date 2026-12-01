@@ -131,6 +131,91 @@ class PackedPredicateRangePlanningTest {
 	}
 
 	@Test
+	void observingParentCanPreferLocallyDearerAnchorInsideUnion() {
+		for (boolean nested : List.of(false, true)) {
+			TupleExpr input = statementPattern();
+			if (nested) {
+				input = new org.eclipse.rdf4j.query.algebra.Union(input, new SingletonSet());
+			}
+			TupleExpr root = projection(input, "s");
+			Set<Boolean> priced = new LinkedHashSet<>();
+			var costs = new PackedCostModel() {
+				@Override
+				public double estimateRows(PackedQueryView query, int relationId) {
+					return query.isStatementPattern(relationId) ? 1 : Double.NaN;
+				}
+
+				@Override
+				public void estimate(PackedQueryView query, int relationId, PackedCostContext context,
+						PackedCostEstimate output) {
+					if (query.isStatementPattern(relationId)) {
+						if (context.prefixRelationCount() == 0) {
+							output.setRows(1, 1);
+						} else {
+							output.setContextualRows(1, 100);
+						}
+					}
+				}
+
+				@Override
+				public boolean wantsSelectedInput(PackedQueryView query, int relationId) {
+					return query.isProjection(relationId);
+				}
+
+				@Override
+				public void refineOperator(PackedQueryView query, int relationId, PackedCostContext context,
+						PackedCostEstimate output) {
+					if (query.isProjection(relationId) && context.selectedInput() != null) {
+						var selected = context.selectedInput();
+						boolean anchored = false;
+						for (int node = 0; node < selected.size(); node++) {
+							anchored |= selected.isJoin(node);
+						}
+						priced.add(anchored);
+						output.setLocalPhysicalCost(anchored ? 1 : 10_000, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+					}
+				}
+			};
+			var selected = PackedCascadesPlanner.optimize(localQuery(root.clone()), OptimizationGoal.root(root, null),
+					costs, INT_SEVEN_PROVIDER).selectedPlan();
+			assertEquals(Set.of(false, true), priced, "price the consumer over both legal physical inputs");
+			assertEquals(List.of(Set.of(VF.createLiteral("7", CoreDatatype.XSD.INT))), finiteDomains(selected, "o"),
+					"the parent's savings exceed the anchored scan's extra work: " + selected);
+		}
+	}
+
+	@Test
+	void independentStoredSubjectAndObjectDomainsBothOfferAnchors() {
+		var subject = VF.createIRI("urn:catalog:maker");
+		var provider = new PackedPredicateRangeProvider() {
+			@Override
+			public boolean describeSubjectDomain(IRI predicate, Value fixedSubject, Value fixedObject,
+					PackedPredicateRange output) {
+				output.setState(PackedPredicateRange.STATE_KNOWN);
+				output.setKindBits(PackedPredicateRange.KIND_IRI);
+				output.setFinite(true);
+				output.addFiniteValue(subject);
+				return true;
+			}
+
+			@Override
+			public boolean describeObjectRange(IRI predicate, PackedPredicateRange output) {
+				return INT_SEVEN_PROVIDER.describeObjectRange(predicate, output);
+			}
+
+			@Override
+			public long predicateRangeVersion() {
+				return 1L;
+			}
+		};
+		TupleExpr root = projection(statementPattern(), "s");
+		var packed = PackedQueryCodec.encodeForPlanning(localQuery(root), provider);
+		assertEquals(List.of(Set.of(subject)), packedFiniteDomains(packed, "s"),
+				"the subject domain can drive the index lookup");
+		assertEquals(List.of(Set.of(VF.createLiteral("7", CoreDatatype.XSD.INT))), packedFiniteDomains(packed, "o"));
+	}
+
+	@Test
 	void lateAliasCommutationReactivatesRangeFactsBeforeHypergraphConstruction() {
 		StatementPattern ranged = statementPattern();
 		StatementPattern sibling = new StatementPattern(new Var("s"),
@@ -847,6 +932,24 @@ class PackedPredicateRangePlanningTest {
 
 		assertTrue(containsNode(selected, EmptySet.class),
 				"the contradiction must also win when a cost model contextualizes the plan: " + selected);
+	}
+
+	@Test
+	void subjectAndPredicateRolesIntersectStoredObjectDomainsBySharedBinding() {
+		for (String name : List.of("s", "p")) {
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+			var impossible = projection(new Filter(pattern, new IsLiteral(Var.of(name))), name);
+			assertTrue(containsNode(optimize(impossible, INT_SEVEN_PROVIDER), EmptySet.class),
+					"the statement role of " + name + " excludes literals");
+		}
+		var repeated = new StatementPattern(Var.of("node"), Var.of("p", PREDICATE), Var.of("node"));
+		assertTrue(containsNode(optimize(projection(repeated, "node"), INT_SEVEN_PROVIDER), EmptySet.class),
+				"a subject cannot be an object restricted to integers on the same occurrence");
+		var literalBranch = new Extension(new SingletonSet(),
+				new ExtensionElem(new ValueConstant(VF.createLiteral(7)), "s"));
+		var mixed = new org.eclipse.rdf4j.query.algebra.Union(statementPattern(), literalBranch);
+		assertFalse(containsNode(optimize(projection(new Filter(mixed, new IsLiteral(Var.of("s"))), "s"),
+				INT_SEVEN_PROVIDER), EmptySet.class), "the literal branch survives widening");
 	}
 
 	@Test

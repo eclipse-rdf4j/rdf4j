@@ -42,6 +42,9 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
@@ -60,6 +63,24 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class CompositeNativeLmdbQuerySourceOrderTest {
+
+	@Test
+	void selectedIndexFallbackPreservesOrderAndResidualRange() throws Exception {
+		var source = new OrderedSource(new Object(), "spoc", new long[][] {
+				{ 10, 7, 10, 0 }, { 11, 7, 30, 0 }, { 12, 7, 5, 0 } });
+		var range = new LmdbKeyRange(null, TripleIndex.encodeKey("posc", 0, 7, 20, 0), "posc",
+				TripleIndex.OBJ_IDX);
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		pattern.setSelectedStatementIndex("posc", 2);
+		pattern.setRuntimeTelemetryEnabled(true);
+		try (var rows = source.statementsUsingIndex(pattern, StatementOrder.S, range, false, -1, 7, -1, -1, null)) {
+			assertThat(rows.next()).containsExactly(10, 7, 10, 0);
+			assertThat(rows.next()).containsExactly(12, 7, 5, 0);
+			assertThat(rows.next()).isNull();
+			assertThat(rows.getIndexName()).isEqualTo("spoc");
+			assertThat(pattern.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)).isEqualTo("spoc");
+		}
+	}
 
 	@Test
 	void mergedPrefixRepresentativesStayLazyAndValidThroughSeekAndStop(@TempDir Path directory) throws Exception {

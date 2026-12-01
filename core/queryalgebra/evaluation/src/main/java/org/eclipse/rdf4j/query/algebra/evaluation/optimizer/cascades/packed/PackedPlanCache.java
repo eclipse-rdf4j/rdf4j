@@ -31,9 +31,12 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
@@ -281,10 +284,16 @@ public final class PackedPlanCache {
 	}
 
 	static void stripProviderPayload(TupleExpr snapshot) {
-		// These snapshots authenticate source structure, not feedback. The decision is the sole cache payload owner.
+		// Snapshots authenticate source structure. An extension registration and provider feedback retain their own
+		// lifetime, independent of the cache.
 		snapshot.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			protected void meetNode(QueryModelNode node) {
+				if (node instanceof FunctionCall call) {
+					QueryEvaluationUtility.setExecutionOwnership(call, false);
+				} else if (node instanceof ProjectionElem projection && projection.getSourceExpression() != null) {
+					QueryEvaluationUtility.setExecutionOwnership(projection, false);
+				}
 				if (PackedPlanRecipe.retainsProviderPayload(node.getRuntimeFeedbackContract())) {
 					node.setRuntimeFeedbackContract(null);
 					if (node.getStringMetricPlanned("optimizer.frontierSemanticPopulation") == null) {
@@ -307,7 +316,24 @@ public final class PackedPlanCache {
 	public record Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
 			long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
 			long predicateRangeVersion, long leoRevision, long frontierRevision,
-			PackedProviderCacheIdentity providerCacheIdentity) {
+			PackedProviderCacheIdentity providerCacheIdentity, boolean projectedDistinctWitness) {
+
+		public Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
+				long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
+				long predicateRangeVersion, long leoRevision, long frontierRevision,
+				PackedProviderCacheIdentity providerCacheIdentity) {
+			this(datasetFingerprint, bindingShapeFingerprint, parameterVariant, goalFingerprint, catalogVersion,
+					providerVersion, dataRevision, predicateRangeVersion, leoRevision, frontierRevision,
+					providerCacheIdentity, false);
+		}
+
+		Context withProjectedDistinctWitness(boolean supported) {
+			return projectedDistinctWitness == supported ? this
+					: new Context(datasetFingerprint, bindingShapeFingerprint,
+							parameterVariant, goalFingerprint, catalogVersion, providerVersion, dataRevision,
+							predicateRangeVersion,
+							leoRevision, frontierRevision, providerCacheIdentity, supported);
+		}
 
 		public Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
 				long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
@@ -340,11 +366,11 @@ public final class PackedPlanCache {
 			return providerCacheIdentity == null ? this
 					: new Context(datasetFingerprint, bindingShapeFingerprint,
 							parameterVariant, goalFingerprint, catalogVersion, providerVersion, dataRevision,
-							predicateRangeVersion, leoRevision, frontierRevision);
+							predicateRangeVersion, leoRevision, frontierRevision, null, projectedDistinctWitness);
 		}
 
 		long planHash() {
-			long hash = mix64(datasetFingerprint);
+			long hash = mix64(projectedDistinctWitness ? ~datasetFingerprint : datasetFingerprint);
 			hash = mix64(hash ^ bindingShapeFingerprint);
 			hash = mix64(hash ^ parameterVariant);
 			hash = mix64(hash ^ goalFingerprint);
@@ -357,7 +383,7 @@ public final class PackedPlanCache {
 		}
 
 		long queryHash() {
-			long hash = mix64(datasetFingerprint);
+			long hash = mix64(projectedDistinctWitness ? ~datasetFingerprint : datasetFingerprint);
 			hash = mix64(hash ^ bindingShapeFingerprint);
 			hash = mix64(hash ^ parameterVariant);
 			hash = mix64(hash ^ catalogVersion);
@@ -368,7 +394,7 @@ public final class PackedPlanCache {
 		}
 
 		long structuralQueryHash() {
-			long hash = mix64(datasetFingerprint);
+			long hash = mix64(projectedDistinctWitness ? ~datasetFingerprint : datasetFingerprint);
 			hash = mix64(hash ^ bindingShapeFingerprint);
 			hash = mix64(hash ^ parameterVariant);
 			hash = mix64(hash ^ catalogVersion);
@@ -381,6 +407,7 @@ public final class PackedPlanCache {
 					&& bindingShapeFingerprint == other.bindingShapeFingerprint
 					&& parameterVariant == other.parameterVariant
 					&& goalFingerprint == other.goalFingerprint
+					&& projectedDistinctWitness == other.projectedDistinctWitness
 					&& catalogVersion == other.catalogVersion
 					&& providerVersion == other.providerVersion
 					&& predicateRangeVersion == other.predicateRangeVersion
@@ -609,12 +636,10 @@ public final class PackedPlanCache {
 			}
 			// An unpriced exact-source recipe is executable, but cannot stand in for a request with different search
 			// resources or become an exact ranking certificate. The original decision and price state remain attached.
-			return (completionStatus == PackedSearchCompletionStatus.INCOMPLETE_WORK_LIMIT || exactComplete())
-					&& planningLimits.deadlineNanos() == Long.MAX_VALUE
-					&& requestedLimits.deadlineNanos() == Long.MAX_VALUE
-					&& planningLimits.workLimit() == requestedLimits.workLimit()
-					&& planningLimits.providerWorkLimit() == requestedLimits.providerWorkLimit()
-					&& planningLimits.maxRetainedBytes() == requestedLimits.maxRetainedBytes();
+			return (completionStatus == PackedSearchCompletionStatus.INCOMPLETE_WORK_LIMIT
+					|| completionStatus == PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT || exactComplete())
+					&& planningLimits.equals(requestedLimits)
+					&& planningLimits.deadlineNanos() == Long.MAX_VALUE;
 		}
 
 		private boolean matches(Fingerprint candidateFingerprint, Context candidateContext, TupleExpr source,
@@ -853,7 +878,7 @@ public final class PackedPlanCache {
 			account.add(fingerprint, 32L);
 			account.add(context, 112L);
 			if (limits != null) {
-				account.add(limits, 48L);
+				limits.accountRetainedMemory(account);
 			}
 			return (context.providerCacheIdentity() == null
 					|| context.providerCacheIdentity().accountRetainedMemory(account))
@@ -1255,6 +1280,7 @@ public final class PackedPlanCache {
 		return left.datasetFingerprint() == right.datasetFingerprint()
 				&& left.bindingShapeFingerprint() == right.bindingShapeFingerprint()
 				&& left.parameterVariant() == right.parameterVariant()
+				&& left.projectedDistinctWitness() == right.projectedDistinctWitness()
 				&& left.catalogVersion() == right.catalogVersion()
 				&& left.dataRevision() == right.dataRevision()
 				&& left.predicateRangeVersion() == right.predicateRangeVersion()

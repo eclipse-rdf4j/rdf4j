@@ -735,6 +735,42 @@ class LmdbPlanCacheRevalidationTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "IDENTICAL", "WITHIN_TOLERANCE", "CHANGED" })
+	void aPricedIncompleteAutoIncumbentReusesOnlyIdenticalLearnedReads(String verdict,
+			@TempDir Path directory) throws Exception {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		setProperty(LmdbPlanningReadLog.TOLERANCE_PROPERTY, "0.1");
+		try (Harness harness = new Harness()) {
+			LmdbOperatorFeedbackStats stats = feedback(directory);
+			LmdbPipelinePlanCache.Context start = learned(17L, 3L);
+			LmdbPipelinePlanCache.Context end = learned(17L, 4L);
+			QueryRoot original = query("_anon_1");
+			harness.cache.getOrComputePlan(original, start, start::revision, () -> {
+				LmdbPlanningReadLog.exactFact(stats, logical("cached-exact-input"), APPLICABILITY,
+						"cached-exact-input", Double.NaN);
+				harness.computations.incrementAndGet();
+				return new LmdbPipelinePlanCache.PlanComputation(planned(original), exactInputIncumbentSummary(), null);
+			});
+
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.valueOf(verdict));
+			LmdbPipelinePlanCache.Result next = harness.lookup(end, false, validator);
+			boolean identical = "IDENTICAL".equals(verdict);
+			assertEquals(identical, next.cacheHit(), "only a proof of identical planner reads can preserve the price");
+			assertEquals(1, validator.calls.get());
+			assertEquals(0.0d, validator.tolerance.get(), 0.0d);
+			assertEquals(identical ? 1 : 2, harness.computations.get());
+			if (identical) {
+				assertEquals("EXACT_INPUT_INCUMBENT",
+						next.plan().getStringMetricPlanned("optimizer.planCacheAuthority"));
+				assertEquals(LmdbPlanCacheRevalidation.REVALIDATED,
+						next.plan().getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+				assertTrue(harness.lookup(end, false, validator).cacheHit());
+				assertEquals(1, validator.calls.get(), "the same exact revision uses the revalidated incumbent");
+			}
+		}
+	}
+
 	// ---------------------------------------------------------------- B3: publication rescue (test 4)
 
 	@Test
@@ -763,6 +799,50 @@ class LmdbPlanCacheRevalidationTest {
 							"the next lookup at the end capture is an ordinary exact hit"),
 					() -> assertEquals(1, validator.calls.get(), "without a replay"),
 					() -> assertEquals(1L, harness.revalidation().publicationsRescued()));
+		}
+	}
+
+	@Test
+	void aPricedIncompleteAutoIncumbentIsNotRestampedAfterLearnedEvidenceMoves(@TempDir Path directory)
+			throws Exception {
+		setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		try (Harness harness = new Harness()) {
+			LmdbOperatorFeedbackStats stats = feedback(directory);
+			LmdbPipelinePlanCache.Context start = learned(17L, 3L);
+			LmdbPipelinePlanCache.Context end = learned(17L, 4L);
+			StubValidator validator = new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL,
+					LmdbPlanningReadLog.EXACT_FACT);
+			AtomicReference<LmdbPipelinePlanCache.Revision> current = new AtomicReference<>(start.revision());
+			AtomicReference<LmdbPlanningReadLog.Log> completedLog = new AtomicReference<>();
+			java.util.function.Consumer<LmdbPlanningReadLog.Log> previousObserver = LmdbPlanningReadLog
+					.setCompletedPlanningObserver(completedLog::set);
+			try {
+				QueryRoot source = query("_anon_1");
+				LmdbPipelinePlanCache.Result planned = harness.cache.getOrComputePlan(source, start, current::get,
+						() -> {
+							LmdbPlanningReadLog.exactFact(stats, logical("exact-input-incumbent"), APPLICABILITY,
+									"exact-input-incumbent", Double.NaN);
+							current.set(end.revision());
+							harness.computations.incrementAndGet();
+							source.setStringMetricPlanned(LmdbCascadesOptimizer.APPLIED_METRIC, "true");
+							source.setStringMetricPlanned(COST_COMPARISON_METRIC, "UNAVAILABLE_COST");
+							return new LmdbPipelinePlanCache.PlanComputation(source, exactInputIncumbentSummary(),
+									null);
+						}, () -> Long.MIN_VALUE, validator);
+
+				assertAll(
+						() -> assertFalse(planned.cacheHit()),
+						() -> assertNotNull(completedLog.get(), "the planning completed its captured read log"),
+						() -> assertTrue(completedLog.get().complete(), "the captured exact-fact read is complete"),
+						() -> assertEquals(1, completedLog.get().count(LmdbPlanningReadLog.EXACT_FACT)),
+						() -> assertEquals(0, validator.calls.get(),
+								"an unranked incumbent must not use B3 learned-state rescue"),
+						() -> assertEquals(0, harness.cache.entryCount(),
+								"the old learned-evidence price is not restamped"),
+						() -> assertEquals(0L, harness.revalidation().publicationsRescued()));
+			} finally {
+				LmdbPlanningReadLog.setCompletedPlanningObserver(previousObserver);
+			}
 		}
 	}
 
@@ -868,6 +948,80 @@ class LmdbPlanCacheRevalidationTest {
 					() -> assertFalse(result.cacheHit(), "a variant retired meanwhile is never re-stamped"),
 					() -> assertEquals(0L, harness.revalidation().restamps()),
 					() -> assertEquals(1L, harness.revalidation().restampCasLost()));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void anUnrankedRefreshCannotReleaseAForegroundRestamp(boolean restampAtCommit) throws Exception {
+		try (Harness harness = new Harness()) {
+			var started = new CountDownLatch(1);
+			var release = new CountDownLatch(1);
+			var refreshedAt = learned(17L, 30L);
+			var revalidatedAt = learned(17L, 31L);
+			harness.refreshWork = harness.blockingRefreshWork(refreshedAt, started, release, true);
+			harness.publish(learned(17L, 3L), true);
+			var stale = harness.lookup(refreshedAt, true,
+					new StubValidator(LmdbPlanningReadLog.Verdict.CHANGED, LmdbPlanningReadLog.LOGICAL));
+			assertEquals("USE_AND_REFRESH", stale.plan().getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
+			var revalidated = new AtomicReference<LmdbPipelinePlanCache.Result>();
+			Runnable restamp = () -> revalidated.set(harness.lookup(revalidatedAt, true,
+					new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL)));
+			Runnable previous = restampAtCommit ? harness.decisions().setBeforeRefreshCommitForTest(restamp) : null;
+			try {
+				assertTrue(started.await(30, TimeUnit.SECONDS));
+				if (!restampAtCommit) {
+					restamp.run();
+				}
+				release.countDown();
+				harness.awaitRefreshTasks();
+			} finally {
+				release.countDown();
+				if (restampAtCommit) {
+					harness.decisions().setBeforeRefreshCommitForTest(previous);
+				}
+			}
+			assertEquals(LmdbPlanCacheRevalidation.REVALIDATED,
+					revalidated.get().plan().getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+			assertEquals(LmdbPipelinePlanCache.evidence(revalidatedAt.revision().planningRevisions()),
+					harness.variant().evidenceSnapshot(), "the foreground validator established a newer serving stamp");
+			assertEquals(recomputedCharges(harness.decisions()), harness.cache.retainedBytes());
+		}
+	}
+
+	@Test
+	void aChangedPreparationCannotRetireAnIndependentlyRestampedFamily() {
+		try (Harness harness = new Harness()) {
+			var later = learned(17L, 31L);
+			var independentlyServed = new AtomicReference<LmdbPipelinePlanCache.Result>();
+			harness.refreshWork = new LmdbPlanDecisionCache.DetachedRefreshWork() {
+				@Override
+				public LmdbPlanDecisionCache.PreparationStatus preparationStatus(
+						LmdbPlanDecisionCache.EvidenceSnapshot evidence) {
+					// A second reader establishes an exact full-log re-stamp during the first reader's prefix replay.
+					independentlyServed.set(harness.lookup(later, true,
+							new StubValidator(LmdbPlanningReadLog.Verdict.IDENTICAL)));
+					return LmdbPlanDecisionCache.PreparationStatus.CHANGED;
+				}
+
+				@Override
+				public LmdbPlanDecisionCache.RefreshComputation execute() {
+					throw new AssertionError("a mismatching prepared input cannot schedule detached work");
+				}
+
+				@Override
+				public long retainedBytes() {
+					return 0L;
+				}
+			};
+			harness.publish(learned(17L, 3L), true);
+			var changed = harness.lookup(learned(17L, 30L), true,
+					new StubValidator(LmdbPlanningReadLog.Verdict.CHANGED, LmdbPlanningReadLog.SAMPLE));
+			assertFalse(changed.cacheHit(), "the request whose preparation changed plans from its original algebra");
+			assertTrue(independentlyServed.get().cacheHit());
+			assertEquals(LmdbPipelinePlanCache.evidence(later.revision().planningRevisions()),
+					harness.variant().evidenceSnapshot(), "the concurrent reader's authoritative stamp survives");
+			assertEquals(2, harness.computations.get());
 		}
 	}
 
@@ -1184,6 +1338,16 @@ class LmdbPlanCacheRevalidationTest {
 				1.0d, 0L, 10L, 256L);
 	}
 
+	private static PackedPlanDecisionSummary exactInputIncumbentSummary() {
+		PackedPlanDecisionSummary.CostInterval interval = new PackedPlanDecisionSummary.CostInterval(3.0d, 3.0d,
+				3.0d);
+		return new PackedPlanDecisionSummary("exact-input-incumbent", interval,
+				List.of(new PackedPlanDecisionSummary.CandidateSummary("exact-input-incumbent", interval)), Set.of(),
+				PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT,
+				PackedPlanDecisionSummary.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, 0L, 10L, 256L,
+				PackedPlanDecisionSummary.ComparisonCompleteness.UNAVAILABLE_COST);
+	}
+
 	static PackedPlanDecisionSummary replayOnlySummary() {
 		var interval = new PackedPlanDecisionSummary.CostInterval(Double.NaN, Double.NaN, Double.NaN);
 		return new PackedPlanDecisionSummary("unavailable-comparison", interval,
@@ -1400,6 +1564,11 @@ class LmdbPlanCacheRevalidationTest {
 
 		LmdbPlanDecisionCache.DetachedRefreshWork blockingRefreshWork(LmdbPipelinePlanCache.Context refreshedAt,
 				CountDownLatch started, CountDownLatch release) {
+			return blockingRefreshWork(refreshedAt, started, release, false);
+		}
+
+		LmdbPlanDecisionCache.DetachedRefreshWork blockingRefreshWork(LmdbPipelinePlanCache.Context refreshedAt,
+				CountDownLatch started, CountDownLatch release, boolean confirmedUnranked) {
 			TupleExpr detached = query("_anon_r");
 			return new LmdbPlanDecisionCache.DetachedRefreshWork() {
 				@Override
@@ -1415,6 +1584,14 @@ class LmdbPlanCacheRevalidationTest {
 					refreshed.setStringMetricPlanned(LmdbCascadesOptimizer.APPLIED_METRIC, "true");
 					LmdbPlanDecisionCache.EvidenceSnapshot evidence = LmdbPipelinePlanCache
 							.evidence(refreshedAt.revision().planningRevisions());
+					if (confirmedUnranked) {
+						var incumbent = new LmdbPlanDecisionCache.EstimatedCostInterval(1.0d, 1.0d);
+						var summary = rankedSummary();
+						return new LmdbPlanDecisionCache.RefreshComputation(evidence, evidence, refreshed,
+								summary.physicalFingerprint(), incumbent, incumbent,
+								LmdbPipelinePlanCache.unrankedCertificate(summary, evidence.globalEpoch()),
+								LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(evidence), 1024L, 1L, false, null);
+					}
 					return new LmdbPlanDecisionCache.RefreshComputation(evidence, evidence, refreshed,
 							"refreshed-physical", new LmdbPlanDecisionCache.EstimatedCostInterval(0.5d, 0.5d),
 							new LmdbPlanDecisionCache.EstimatedCostInterval(1.0d, 1.0d),

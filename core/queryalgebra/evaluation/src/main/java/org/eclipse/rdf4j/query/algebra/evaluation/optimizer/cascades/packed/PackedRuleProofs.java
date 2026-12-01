@@ -42,6 +42,7 @@ public final class PackedRuleProofs {
 	static final long UNION_COMMON_BGP_FACTOR = 1L << 17;
 	static final long OPTIONAL_BRANCH_REORDER = 1L << 18;
 	static final long OPTIONAL_BGP_INJECTION = 1L << 19;
+	static final long PROJECTED_DISTINCT_WITNESS = 1L << 20;
 
 	private PackedRuleProofs() {
 	}
@@ -72,6 +73,7 @@ public final class PackedRuleProofs {
 		case 1018 -> UNION_COMMON_BGP_FACTOR;
 		case 1019 -> OPTIONAL_BRANCH_REORDER;
 		case 1020 -> OPTIONAL_BGP_INJECTION;
+		case 1021 -> PROJECTED_DISTINCT_WITNESS;
 		default -> 0L;
 		};
 	}
@@ -81,7 +83,7 @@ public final class PackedRuleProofs {
 			return 0;
 		}
 		int ordinal = Long.numberOfTrailingZeros(proofBit);
-		return ordinal < 20 ? 1001 + ordinal : 0;
+		return ordinal < 21 ? 1001 + ordinal : 0;
 	}
 
 	public static List<RuleProof> materialize(long ruleMask) {
@@ -130,6 +132,8 @@ public final class PackedRuleProofs {
 				"conditionless OPTIONAL branches share only assured base bindings and introduce disjoint bindings");
 		add(proofs, ruleMask, OPTIONAL_BGP_INJECTION, "packed-optional-bgp-injection", "duplicateFreeFullDomainBgp",
 				"a fully exposed duplicate-free basic graph pattern in a fixed graph constrains its OPTIONAL body");
+		add(proofs, ruleMask, PROJECTED_DISTINCT_WITNESS, "packed-projected-distinct-witness", "hiddenWitnessBindings",
+				"only the existence of a correlated statement factor is observable after projection and DISTINCT");
 		return List.copyOf(proofs);
 	}
 

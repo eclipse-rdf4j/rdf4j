@@ -179,14 +179,19 @@ class PackedFilterConditionScopeTest {
 					argument = new Projection(argument,
 							new ProjectionElemList(new ProjectionElem("r"), new ProjectionElem("o")), false);
 				}
-				Filter gate = scoped(argument, scope);
-				TupleExpr optional = new LeftJoin(values("x", "1", "1", "2"), gate);
-				boolean seesCaller = !closingProjection && (scope.retainsAllBindings() || scope.allows("x"));
-				List<String> rows = seesCaller
-						? List.of("o=\"optional\"|r=\"right\"|x=\"1\"", "o=\"optional\"|r=\"right\"|x=\"1\"",
-								"o=\"optional\"|r=\"right\"|x=\"2\"")
-						: List.of("x=\"1\"", "x=\"1\"", "x=\"2\"");
-				assertPackedRoutes(PackedPlanDifferentialSupport.model(), optional, rows);
+				for (boolean independentScope : List.of(false, true)) {
+					Filter gate = scoped(argument.clone(), scope);
+					gate.setVariableScopeChange(independentScope);
+					TupleExpr optional = new LeftJoin(values("x", "1", "1", "2"), gate);
+					// A condition can project the bindings its argument received. A new scope has no sibling x.
+					boolean seesCaller = !independentScope && !closingProjection
+							&& FilterBindingScope.resolve(gate).allows("x");
+					List<String> rows = seesCaller
+							? List.of("o=\"optional\"|r=\"right\"|x=\"1\"", "o=\"optional\"|r=\"right\"|x=\"1\"",
+									"o=\"optional\"|r=\"right\"|x=\"2\"")
+							: List.of("x=\"1\"", "x=\"1\"", "x=\"2\"");
+					assertPackedRoutes(PackedPlanDifferentialSupport.model(), optional, rows);
+				}
 			}
 		}
 	}

@@ -329,7 +329,8 @@ final class NativeAggregateDistinctPlan {
 	}
 
 	boolean specialized() {
-		return eliminatedHashChannels > 0;
+		// A contiguous group prefix bounds the active group tables even when their DISTINCT channels still hash.
+		return eliminatedHashChannels > 0 || (groupPrefixSlots.length > 0 && channels.channelCount() > 0);
 	}
 }
 
@@ -375,15 +376,56 @@ final class LmdbNativeOrderPlanner {
 				without(keySlots, bestPrefix, best.order.fixedMask));
 	}
 
+	/**
+	 * The same relation with every finite value domain on the join spine expressed as its unrestricted pattern plus a
+	 * membership filter, which is the shape the order search can promote and reorder. Returns {@code plan} itself when
+	 * there is no such domain.
+	 */
+	static SlotPlan valueDomainsAsFilters(SlotPlan plan) {
+		if (plan instanceof MultiJoinPlan multi) {
+			return multi.withValueDomainsAsFilters();
+		}
+		if (plan instanceof LeftJoinPlan join) {
+			SlotPlan left = valueDomainsAsFilters(join.left);
+			return left == join.left ? plan : join.withChildren(left, join.right);
+		}
+		if (plan instanceof JoinPlan join) {
+			SlotPlan left = valueDomainsAsFilters(join.left);
+			SlotPlan right = valueDomainsAsFilters(join.right);
+			return left == join.left && right == join.right ? plan : new JoinPlan(left, right);
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			SlotPlan input = valueDomainsAsFilters(extension.arg);
+			return input == extension.arg ? plan : new ExtensionPlan(input, extension.copies);
+		}
+		return MultiValuePatternPlan.asMembershipRestriction(plan);
+	}
+
 	static NativeAggregateDistinctPlan aggregate(SlotPlan arg, int[] groupSlots, AggregateSpec[] specs,
 			RowState row) {
+		return aggregate(arg, arg, groupSlots, specs, row);
+	}
+
+	/**
+	 * Orders the operands that {@code row} actually opens: input guards resolve to the branch selected by the
+	 * invocation's entry bindings. Only valid for the invocation that owns {@code row}; a plan that is not specialized
+	 * keeps the declared tree (its guards and alternatives intact).
+	 */
+	static NativeAggregateDistinctPlan aggregateAtEntry(SlotPlan declared, int[] groupSlots, AggregateSpec[] specs,
+			RowState row) {
+		return aggregate(declared, NativeValuesFoldPlan.atRow(declared, row), groupSlots, specs, row);
+	}
+
+	private static NativeAggregateDistinctPlan aggregate(SlotPlan declared, SlotPlan arg, int[] groupSlots,
+			AggregateSpec[] specs, RowState row) {
 		AggregateDistinctChannels base = AggregateDistinctChannels.sequential(specs);
 		if (!SlotPlan.encounterOrderReplaySafe(arg)) {
-			return new NativeAggregateDistinctPlan(arg, NativeSlotOrder.NONE, base, new int[0], 0);
+			return new NativeAggregateDistinctPlan(declared, NativeSlotOrder.NONE, base, new int[0], 0);
 		}
-		NativeAggregateDistinctPlan fallback = assess(new NativeOrderedPlan(arg, NativeSlotOrder.NONE), groupSlots,
+		NativeAggregateDistinctPlan bestPlan = assess(new NativeOrderedPlan(arg, NativeSlotOrder.NONE), groupSlots,
 				base, row);
-		NativeAggregateDistinctPlan bestPlan = fallback;
+		NativeAggregateDistinctPlan fallback = declared == arg ? bestPlan
+				: assess(new NativeOrderedPlan(declared, NativeSlotOrder.NONE), groupSlots, base, row);
 		for (int[] groupOrder : permutations(unique(groupSlots))) {
 			for (int prefixLength = 0; prefixLength <= groupOrder.length; prefixLength++) {
 				int[] groupPrefix = Arrays.copyOf(groupOrder, prefixLength);

@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.Optimizatio
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanDecisionSummary;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
@@ -102,6 +103,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	private final EvaluationStatistics invocationStatistics;
 	private final boolean preserveSerializableObservationOrder;
 	private final boolean nativeEngine;
+	private final Finalization finalization;
 	private final LmdbEstimatorRuntime runtime;
 	private final LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots;
 	private final LmdbPipelinePlanCache planCache;
@@ -133,6 +135,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			boolean nativeEngine) {
 		this.preserveSerializableObservationOrder = preserveSerializableObservationOrder;
 		this.nativeEngine = nativeEngine;
+		this.finalization = Finalization.forEngine(nativeEngine, preserveSerializableObservationOrder);
 		this.strategy = strategy;
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
@@ -188,11 +191,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		if (evaluationStatistics instanceof LmdbEvaluationStatistics lmdbStatistics) {
 			lmdbStatistics.bindOptimizerDataset(tripleSource, dataset);
 		}
-		LmdbValueIdFilter.preserveEffectiveKinds(tupleExpr);
-		if (tupleExpr != null) {
-			// This is the connection's real query entry; detached planner fragments must retain their own proof.
-			PlanningGraphDomains.capture(tupleExpr, PlanningGraphDomain.defaultGraph());
-		}
+		prepareQueryEntry(tupleExpr);
 		// Every planner-time storage read of this pipeline run (request-bound optimizers, cascades, filter sampling)
 		// reuses the query's own dataset lease; the pin is released before the dataset is, on this thread.
 		try (TripleStore.PlanningReadPin ignored = pinPlanningReads();
@@ -352,7 +351,20 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 
 	private LmdbPipelinePlanCache.PlanComputation computePlan(TupleExpr tupleExpr, Dataset dataset,
 			BindingSet bindings, LmdbPipelinePlanCache.Context context, int readPlanes) {
-		prepareRequestBoundInput(tupleExpr, dataset, bindings);
+		// Packed refresh starts at the prepared tree. It can reproduce downstream prices, but cannot redo the
+		// preceding rewrites. Keep their learned reads as a separate, exact precondition for detached reuse.
+		LmdbPlanningReadLog.Log preparation = null;
+		if (detachedPlanningSnapshots != null && readPlanes != 0 && runtime.cascadesPlanCache() != null) {
+			var captured = new LmdbPlanningReadLog.Log[1];
+			LmdbPlanningReadLog.recordSlice(() -> {
+				prepareRequestBoundInput(tupleExpr, dataset, bindings);
+				return null;
+			}, captured);
+			preparation = captured[0];
+		} else {
+			prepareRequestBoundInput(tupleExpr, dataset, bindings);
+		}
+		final LmdbPlanningReadLog.Log preparedReads = preparation;
 		// Collect the rewrite certificates before Cascades rebuilds the tree: the request-bound optimizers stamp
 		// their data-dependent assumptions on the nodes they create, and PackedPlanMaterializer does not carry
 		// source-node metrics into the materialized plan.
@@ -360,7 +372,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		LmdbCascadesOptimizer cascades = cascadesOptimizer(tupleExpr, dataset, bindings, context.filterReadIdentity());
 		LmdbCascadesOptimizer.PlanningOutcome outcome = cascades.optimizeWithResult(tupleExpr, dataset, bindings);
 		TupleExpr optimized = finalizeOrderAndLimit(outcome.installedPlan(), dataset, bindings, tripleSource,
-				strategy.getQueryExecutionPolicy().experimentalQueryOptimizations(), !nativeEngine && !preserveSerializableObservationOrder);
+				strategy.getQueryExecutionPolicy().experimentalQueryOptimizations(),
+				finalization);
 		if (assertsEnabled) {
 			new ParentReferenceChecker(ORDER_LIMIT_OPTIMIZER).optimize(optimized, dataset, bindings);
 		}
@@ -383,8 +396,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 												.map(LmdbPipelinePlanCache.BoundValue::name)
 												.collect(Collectors.toUnmodifiableSet())));
 		LmdbPlanDecisionCache.DetachedRefreshWork refreshWork = summary == null || detachedPrepared == null
-				|| runtime.cascadesPlanCache() == null
-				|| detachedPlanningSnapshots == null || readPlanes == 0
+				|| preparedReads == null || !preparedReads.complete()
+				|| preparedReads.retainedBytes() > LmdbPlanCacheRevalidation.maxBytes()
 						? null
 						: PackedCascadesPlanner
 								.detachedRefreshWork(detachedPrepared, detachedGoal, summary,
@@ -398,9 +411,10 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 										context.predicateRangeIdentity(),
 										executionSnapshotEpoch.isPresent(), assumptions,
 										context.revision().planningRevisions().dataRevision(),
-										strategy.getQueryExecutionPolicy().experimentalQueryOptimizations(),
+										LmdbDetachedPlanRefresh.EnginePolicy.capture(strategy, tripleSource),
 										context.filterReadIdentity(),
-										context.inputIdentity(), readPlanes, !nativeEngine && !preserveSerializableObservationOrder))
+										context.inputIdentity(), readPlanes, preparedReads,
+										finalization))
 								.orElse(null);
 		boolean deadlineBounded = outcome.goal() != null && outcome.goal().deadlineNanos() != Long.MAX_VALUE;
 		return new LmdbPipelinePlanCache.PlanComputation(optimized, summary, refreshWork, assumptions,
@@ -414,8 +428,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	 */
 	<T> T withPreparedQueryEntry(TupleExpr completeQuery, Dataset dataset, BindingSet bindings,
 			BiFunction<TupleExpr, LmdbCascadesOptimizer, T> planner) {
-		LmdbValueIdFilter.preserveEffectiveKinds(completeQuery);
-		PlanningGraphDomains.capture(completeQuery, PlanningGraphDomain.defaultGraph());
+		prepareQueryEntry(completeQuery);
 		try (TripleStore.PlanningReadPin ignored = pinPlanningReads();
 				var population = runtime == null
 						? (org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope) () -> {
@@ -424,6 +437,18 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			LmdbFilterReadContext.FamilyIdentity entry = filterReadIdentity(completeQuery, dataset, bindings);
 			prepareRequestBoundInput(completeQuery, dataset, bindings);
 			return planner.apply(completeQuery, cascadesOptimizer(completeQuery, dataset, bindings, entry));
+		}
+	}
+
+	/**
+	 * An entire query entry captures scalar registrations and graph/operand authority before cache lookup or folding.
+	 */
+	private static void prepareQueryEntry(TupleExpr query) {
+		if (query != null) {
+			if (LmdbValueIdFilter.preserveEffectiveKindsAndFindUnpinnedFunctions(query)) {
+				QueryEvaluationUtility.capturePlanningFunctions(query);
+			}
+			PlanningGraphDomains.capture(query, PlanningGraphDomain.defaultGraph());
 		}
 	}
 
@@ -465,10 +490,10 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	}
 
 	static TupleExpr finalizeOrderAndLimit(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings,
-			TripleSource source, boolean experimental, boolean genericDistinct) {
+			TripleSource source, boolean experimental, Finalization finalization) {
 		if (tupleExpr != null) {
 			List<QueryOptimizer> optimizers = new ArrayList<>(6);
-			addFinalOptimizers(optimizers, source, experimental, genericDistinct);
+			addFinalOptimizers(optimizers, source, experimental, finalization);
 			for (QueryOptimizer optimizer : optimizers) {
 				optimizer.optimize(tupleExpr, dataset, optimizerInputBindings(optimizer, bindings));
 			}
@@ -476,10 +501,22 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		return tupleExpr;
 	}
 
+	enum Finalization {
+		NATIVE,
+		GENERIC,
+		GENERIC_SERIALIZABLE;
+
+		static Finalization forEngine(boolean nativeEngine, boolean preserveObservationOrder) {
+			return nativeEngine ? NATIVE : preserveObservationOrder ? GENERIC_SERIALIZABLE : GENERIC;
+		}
+	}
+
 	private static void addFinalOptimizers(List<QueryOptimizer> optimizers, TripleSource source, boolean experimental,
-			boolean genericDistinct) {
-		optimizers.add(REFLEXIVE_STAR_PATH_OPTIMIZER);
-		if (genericDistinct) {
+			Finalization finalization) {
+		if (finalization != Finalization.NATIVE) {
+			optimizers.add(REFLEXIVE_STAR_PATH_OPTIMIZER);
+		}
+		if (finalization == Finalization.GENERIC) {
 			optimizers.add(new LmdbDistinctOrderMarkingOptimizer(source));
 		}
 		optimizers.add(StandardQueryOptimizerPipeline.getFilterInValuesOptimizer());
@@ -487,7 +524,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		if (experimental) {
 			optimizers.add(new LmdbOrderByOptimizer(source));
 		}
-		if (genericDistinct) {
+		if (finalization == Finalization.GENERIC) {
 			optimizers.add(new LmdbDistinctWitnessOptimizer());
 		}
 	}
@@ -569,8 +606,12 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				.append(';');
 		signature.append("query.policy.experimental=")
 				.append(strategy.getQueryExecutionPolicy().experimentalQueryOptimizations())
+				.append(";query.policy.graphJoin=")
+				.append(strategy.getQueryExecutionPolicy().graphJoinOptimization())
 				.append(";native.engine=")
 				.append(nativeEngine)
+				.append(";native.physicalPlanning=")
+				.append(LmdbDetachedPlanRefresh.EnginePolicy.capture(strategy, tripleSource).physicalPlanning())
 				.append(';');
 		for (String name : names) {
 			String value = properties.getProperty(name, "");
@@ -632,7 +673,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 
 	private static BindingSet optimizerInputBindings(QueryOptimizer optimizer, BindingSet initialBindings) {
 		if (optimizer instanceof LmdbDistinctWitnessOptimizer) {
-			return initialBindings;
+			return initialBindings == null ? EmptyBindingSet.getInstance() : initialBindings;
 		}
 		return StandardQueryOptimizerPipeline.preparedPlanInputBindings(optimizer, initialBindings);
 	}
@@ -641,8 +682,9 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	public Iterable<QueryOptimizer> getOptimizers() {
 		List<QueryOptimizer> optimizers = requestBoundOptimizerList();
 		optimizers.add(cascadesOptimizer());
-		addFinalOptimizers(optimizers, tripleSource, strategy.getQueryExecutionPolicy().experimentalQueryOptimizations(),
-				!nativeEngine && !preserveSerializableObservationOrder);
+		addFinalOptimizers(optimizers, tripleSource,
+				strategy.getQueryExecutionPolicy().experimentalQueryOptimizations(),
+				finalization);
 		return withParentChecks(optimizers);
 	}
 
@@ -653,7 +695,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	private List<QueryOptimizer> requestBoundOptimizerList() {
 		List<QueryOptimizer> optimizers = new ArrayList<>();
 		optimizers.add(BINDING_ASSIGNER);
-		optimizers.add(new GraphScopeOptimizer(strategy.getQueryExecutionPolicy()));
+		optimizers
+				.add(new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(), LmdbValueIdFilter::copySemanticKinds));
 		optimizers.add(StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER);
 		optimizers.add(new ConstantOptimizer(strategy, EmptyBindingSet.getInstance()));
 		optimizers.add(new RegexAsStringFunctionOptimizer(tripleSource.getValueFactory()));
@@ -679,6 +722,11 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		}
 		optimizers.add(new LmdbFilterSimplifierOptimizer(invocationStatistics, executionSnapshotEpoch.isPresent()));
 		optimizers.add(new LmdbFilterHoistOptimizer());
+		if (nativeEngine) {
+			// Price the canonical operator. Rewriting after selection can discard a priced physical access
+			// inside the star path while retaining the estimate for a plan that will never execute.
+			optimizers.add(REFLEXIVE_STAR_PATH_OPTIMIZER);
+		}
 		return optimizers;
 	}
 

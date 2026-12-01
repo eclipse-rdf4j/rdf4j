@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTe
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,11 +24,13 @@ import java.util.OptionalDouble;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -63,6 +66,303 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 				System.setProperty(key, value);
 			}
 		});
+	}
+
+	@Test
+	void correlatedFiniteDomainWitnessUsesTheBoundEntryToAvoidGlobalRescans() {
+		CountingSource source = new CountingSource(INPUT_ROWS);
+		RowState row = row(source);
+		try {
+			PatternPlan edge = pattern(source, 0, EDGE, 1, INPUT_ROWS);
+			PatternPlan flag = pattern(source, 1, FLAG, 2, FLAG_ROWS);
+			long[] terms = { VALUE, iri(7201) };
+			var filtered = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { edge, flag },
+					new MaskedFilter[] { new MaskedFilter(ValueSetFilter.uniqueStoredIds(2, terms), 1L << 2) }));
+			var domain = flagDomain(source, flag, terms);
+			// The exact-domain compiler promotes its producer ahead of the linked statement on an unbound entry.
+			var anchored = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { domain, edge }, new MaskedFilter[0]));
+			long absentRoot = iri(8901);
+			List<Long> inputBag = List.of(absentRoot, ROOT, absentRoot);
+			List<Long> expected = withoutWitness(filtered, row, inputBag);
+			int referenceReads = source.recordReads;
+			int referenceSeeks = source.opens + source.pointProbes;
+			assertThat(expected).containsExactly(absentRoot, absentRoot);
+			assertThat(withoutWitness(anchored, row, inputBag)).containsExactlyElementsOf(expected);
+			assertThat(source.recordReads - referenceReads)
+					.as("a bound driving endpoint can reach only its matched neighbors; filter read %d", referenceReads)
+					.isLessThanOrEqualTo(referenceReads);
+			assertThat(source.opens + source.pointProbes - referenceSeeks)
+					.as("finite membership need not reopen the whole FLAG relation for each outer endpoint")
+					.isLessThanOrEqualTo(referenceSeeks);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "true,false", "false,true" })
+	void finiteAccessPricesDomainSeeksAgainstBoundEndpointFanout(boolean sparseEndpoint, boolean enumerate)
+			throws Exception {
+		CountingSource source = new CountingSource(INPUT_ROWS);
+		RowState row = row(source);
+		try {
+			long predicate = sparseEndpoint ? FLAG : EDGE;
+			long[] terms = sparseEndpoint ? new long[] { VALUE, OTHER } : new long[] { candidate(1), candidate(2) };
+			double rows = sparseEndpoint ? FLAG_ROWS : INPUT_ROWS;
+			PatternPlan fallback = new PatternPlan(Term.slot(0), Term.constant(predicate), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, rows, source.indexAccessProfile());
+			PatternPlan[] probes = new PatternPlan[terms.length];
+			for (int i = 0; i < terms.length; i++) {
+				probes[i] = new PatternPlan(Term.slot(0), Term.constant(predicate), Term.constantSlot(1, terms[i]),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "", null,
+						sparseEndpoint ? FLAG_ROWS : 1D, source.indexAccessProfile());
+			}
+			var finite = new MultiValuePatternPlan(source, 1, terms, probes, fallback, true, terms.length, true);
+			row.slots[0] = sparseEndpoint ? candidate(INPUT_ROWS) : ROOT;
+			row.recomputeBoundMask();
+			var lowered = LmdbNativeKernelLowering.lowerRows(finite, row, null, false);
+			assertThat(lowered).isNotNull();
+			assertThat(lowered.kernel.pipeline.stream().anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance))
+					.as("generated membership should win only when the bound endpoint is cheap to read")
+					.isEqualTo(!enumerate);
+			assertThat(finite.shouldUseFallback(row)).as("the cursor and generated kernel agree").isEqualTo(!enumerate);
+			// The prefix will bind the subject, although the sample row is still empty while compiling the join.
+			row.slots[0] = LmdbNativeAggregateCompiler.UNKNOWN;
+			row.recomputeBoundMask();
+			assertThat(finite.useMembership(row, 1L, false)).as("assured future bindings use the same price")
+					.isEqualTo(!enumerate);
+			var prefix = outer(source, OUTER);
+			var witnessInput = new FilterPlan(prefix, new ExistsFilter(finite), 1L);
+			var loweredWitness = LmdbNativeKernelLowering.lowerRows(witnessInput, row, null, false);
+			assertThat(loweredWitness).isNotNull();
+			var witness = loweredWitness.kernel.pipeline.stream().filter(LmdbNativeKernelIr.Exists.class::isInstance)
+					.map(LmdbNativeKernelIr.Exists.class::cast).findFirst().orElseThrow();
+			assertThat(witness.pipeline.stream().anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance))
+					.as("an EXISTS witness uses the entry shape supplied by its enclosing producer")
+					.isEqualTo(!enumerate);
+			var vector = LmdbNativePlanExecutionProfile.kernelVector(witnessInput, row, 0L, Feature.GENERATED_ROW);
+			assertThat(vector.expected(Feature.MEMBERSHIP_TEST) > 0D)
+					.as("the generated witness quote charges exactly the membership route its kernel uses")
+					.isEqualTo(!enumerate);
+			assertThat(source.opens).as("quoting and lowering never open a source iterator").isZero();
+			row.slots[0] = sparseEndpoint ? candidate(INPUT_ROWS) : ROOT;
+			row.recomputeBoundMask();
+			int matches = 0;
+			try (RowCursor cursor = finite.open(row)) {
+				while (cursor.next()) {
+					matches++;
+				}
+			}
+			assertThat(matches).isEqualTo(sparseEndpoint ? 1 : 2);
+			assertThat(source.recordReads).as("do not read the 100-edge neighborhood to find two known objects")
+					.isLessThanOrEqualTo(2);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void nullableEndpointChoosesFiniteAccessAfterEachEntryBindingIsKnown() {
+		CountingSource source = new CountingSource(INPUT_ROWS, 4000, 200, false);
+		RowState row = row(source);
+		try {
+			var bound = new ValuesRow(new int[] { 1 }, new long[] { candidate(INPUT_ROWS) });
+			var undef = new ValuesRow(new int[0], new long[0]);
+			var prefix = new ValuesPlan(new ValuesRow[] { bound, undef });
+			var finite = flagDomain(source, pattern(source, 1, FLAG, 2, source.flagRows),
+					new long[] { VALUE, iri(7201) });
+			var lowered = LmdbNativeKernelLowering.lowerRows(new JoinPlan(prefix, finite), row, null, false);
+			assertThat(lowered).isNotNull();
+			assertThat(Arrays.stream(lowered.bindings.planRequests).anyMatch(request -> request.plan == finite))
+					.as("the finite cursor must see each row's bound or UNDEF endpoint before choosing its access")
+					.isTrue();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void missingEndpointStatisticsKeepTheSameConnectedAccessAcrossRowAndWitnessQuotes() {
+		CountingSource source = new CountingSource(INPUT_ROWS, FLAG_ROWS, FLAG_ROWS, false);
+		RowState row = row(source);
+		try {
+			var finite = flagDomain(source, pattern(source, 1, FLAG, 2, source.flagRows), new long[] { VALUE, OTHER });
+			assertThat(finite.useMembership(row, 1L << 1, false))
+					.as("a known bound endpoint is the common fallback even when mean degree is unavailable").isTrue();
+			assertThat(finite.useMembership(row, 0L, false)).as("an unbound entry retains domain enumeration").isFalse();
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "1,false", "1000,true" })
+	void generatedWitnessPricesFinitePostingsAgainstTheEntireConnectedPath(int matchingPostings, boolean edgeFirst) {
+		CountingSource source = new CountingSource(INPUT_ROWS, FLAG_ROWS, matchingPostings, true);
+		RowState row = row(source);
+		try {
+			PatternPlan edge = new PatternPlan(Term.slot(0), Term.constant(EDGE), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, INPUT_ROWS, source.indexAccessProfile());
+			PatternPlan flag = new PatternPlan(Term.slot(1), Term.constant(FLAG), Term.slot(2), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "", null, FLAG_ROWS, source.indexAccessProfile());
+			long[] terms = { VALUE, iri(7201) };
+			PatternPlan[] probes = new PatternPlan[terms.length];
+			for (int i = 0; i < terms.length; i++) {
+				probes[i] = new PatternPlan(Term.slot(1), Term.constant(FLAG), Term.constantSlot(2, terms[i]),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "", null,
+						i == 0 ? matchingPostings : 0D, source.indexAccessProfile());
+			}
+			var finite = new MultiValuePatternPlan(source, 2, terms, probes, flag, true, terms.length, true);
+			var body = new MultiJoinPlan(new SlotPlan[] { finite, edge }, new MaskedFilter[0]);
+			var plan = new FilterPlan(outer(source, OUTER), new ExistsFilter(body), 1L);
+			var lowered = LmdbNativeKernelLowering.lowerRows(plan, row, null, false);
+			assertThat(lowered).isNotNull();
+			var first = Arrays.stream(lowered.bindings.adjacencies)
+					.filter(request -> request.predicate == EDGE || request.predicate == FLAG)
+					.findFirst().orElseThrow();
+			assertThat(first.predicate).as("the same finite domain can have one posting or a thousand")
+					.isEqualTo(edgeFirst ? EDGE : FLAG);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void selectiveFiniteDriverSurvivesCorrelatedAndUnboundWitnessEntries() {
+		CountingSource source = new CountingSource(-1, 1);
+		RowState row = row(source);
+		try {
+			PatternPlan edge = pattern(source, 0, EDGE, 1, INPUT_ROWS);
+			PatternPlan flag = pattern(source, 1, FLAG, 2, source.flagRows);
+			var domain = flagDomain(source, flag, new long[] { VALUE, iri(7201) });
+			var relation = new MultiJoinPlan(new SlotPlan[] { domain, edge }, new MaskedFilter[0]);
+			var witness = new ExistsFilter(relation);
+			// A single stored FLAG row has no matching edge; probing it wins even with an occupied meter slot.
+			assertThat(witness.exists(row)).isFalse();
+			assertThat(source.recordReads).isOne();
+			assertThat(withoutWitness(witness, row, List.of(ROOT, ROOT))).containsExactly(ROOT, ROOT);
+			assertThat(source.edgeReads).as("the unselective 100-edge direction never drives").isZero();
+			assertThat(source.recordReads).isEqualTo(3);
+			row.slots[2] = iri(7201);
+			row.recomputeBoundMask();
+			assertThat(witness.exists(row)).isFalse();
+			assertThat(row.slots[2]).isEqualTo(iri(7201));
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void aBoundStoredPrefixDoesNotPayForAnUnboundScanWhenMeanDegreeIsUnavailable() {
+		CountingSource source = new CountingSource(INPUT_ROWS, 4000, 200, false);
+		RowState row = row(source);
+		try {
+			PatternPlan edge = pattern(source, 0, EDGE, 1, INPUT_ROWS);
+			PatternPlan flag = pattern(source, 1, FLAG, 2, source.flagRows);
+			long[] terms = { VALUE, iri(7201) };
+			var finite = flagDomain(source, flag, terms);
+			var witness = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { finite, edge }, new MaskedFilter[0]));
+			long absent = iri(9001);
+			assertThat(withoutWitness(witness, row, List.of(absent, ROOT, absent))).containsExactly(absent, absent);
+			assertThat(source.recordReads).as("every successful stored EDGE binds the FLAG lookup subject")
+					.isLessThanOrEqualTo(INPUT_ROWS + 1);
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	@Test
+	void optionalAndUndefPrefixesRetainTheCostOfAnUnboundLookup() throws Exception {
+		CountingSource source = new CountingSource(INPUT_ROWS, 4000, 200, false);
+		RowState row = row(source);
+		try {
+			ValuesRow bound = new ValuesRow(new int[] { 1 }, new long[] { candidate(INPUT_ROWS) });
+			ValuesRow absent = new ValuesRow(new int[0], new long[0]);
+			var pairs = new ValuesPlan(new ValuesRow[] { bound, bound });
+			var undef = new ValuesPlan(new ValuesRow[] { bound, absent });
+			var optional = new LeftJoinPlan(new ValuesPlan(new ValuesRow[] { absent }),
+					new FilterPlan(pairs, ignored -> false, 0));
+			PatternPlan flag = pattern(source, 1, FLAG, 2, source.flagRows);
+			var finite = flagDomain(source, flag, new long[] { VALUE, iri(7201) });
+			double assured = LmdbNativeWork.chain(new SlotPlan[] { pairs, finite }, 2, row, 0L).estimatedWork();
+			for (SlotPlan prefix : List.of(undef, optional)) {
+				assertThat(SlotPlan.assuredMask(prefix) & flag.producedMask()).isZero();
+				var plan = new MultiJoinPlan(new SlotPlan[] { prefix, finite }, new MaskedFilter[0]);
+				assertThat(LmdbNativeWork.chain(plan.children, 2, row, 0L).estimatedWork())
+						.as("the prefix can leave its lookup subject unbound")
+						.isGreaterThan(assured);
+				int count = 0;
+				try (RowCursor cursor = plan.open(row)) {
+					while (cursor.next()) {
+						count++;
+					}
+				}
+				assertThat(count).isEqualTo(prefix == undef ? 201 : 200);
+				assertThat(row.boundMask()).isZero();
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static MultiValuePatternPlan flagDomain(CountingSource source, PatternPlan fallback, long[] terms) {
+		PatternPlan[] probes = new PatternPlan[terms.length];
+		for (int i = 0; i < terms.length; i++) {
+			probes[i] = new PatternPlan(Term.slot(1), Term.constant(FLAG), Term.constantSlot(2, terms[i]),
+					Term.constant(GRAPH), ContextConstraint.UNRESTRICTED, true, null, "", null,
+					terms[i] == VALUE ? source.acceptedFlagRows : 0D, source.indexAccessProfile());
+		}
+		return new MultiValuePatternPlan(source, 2, terms, probes, fallback, true, terms.length, true);
+	}
+
+	@Test
+	void multiHopAndNestedFiniteWitnessesRestoreTheirOuterBindings() {
+		CountingSource source = new CountingSource(INPUT_ROWS);
+		long entry = iri(8), route = iri(9), absent = iri(8901);
+		source.records.add(new long[] { entry, route, ROOT, GRAPH });
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("root", 0, "load", 1, "value", 2, "meter", 3), null);
+		layout.freeze(List.of("root", "load", "value", "meter"));
+		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, LmdbNativeAggregateCompiler.UNKNOWN);
+		row.recomputeBoundMask();
+		try {
+			PatternPlan bridge = pattern(source, 0, route, 3, 1D);
+			PatternPlan edge = pattern(source, 3, EDGE, 1, INPUT_ROWS);
+			PatternPlan flag = pattern(source, 1, FLAG, 2, FLAG_ROWS);
+			long[] terms = { VALUE, iri(7201) };
+			List<Long> entries = List.of(entry, absent, absent, entry);
+			var reference = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { bridge, edge, flag },
+					new MaskedFilter[] { new MaskedFilter(ValueSetFilter.uniqueStoredIds(2, terms), 1L << 2) }));
+			List<Long> expected = withoutWitness(reference, row, entries);
+			int referenceReads = source.recordReads;
+			assertThat(expected).containsExactly(absent, absent);
+			var domain = flagDomain(source, flag, terms);
+			var throughBridge = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { domain, edge, bridge },
+					new MaskedFilter[0]));
+			var inner = new ExistsFilter(new MultiJoinPlan(new SlotPlan[] { domain, edge }, new MaskedFilter[0]));
+			var nested = new ExistsFilter(new FilterPlan(bridge, inner, 1L << 3));
+			for (ExistsFilter witness : List.of(throughBridge, nested)) {
+				int before = source.recordReads;
+				assertThat(withoutWitness(witness, row, entries)).containsExactlyElementsOf(expected);
+				assertThat(source.recordReads - before).isLessThanOrEqualTo(referenceReads);
+				assertThat(row.boundMask()).isEqualTo(1L);
+			}
+		} finally {
+			row.memoryScope.close();
+		}
+	}
+
+	private static List<Long> withoutWitness(ExistsFilter exists, RowState row, List<Long> roots) {
+		List<Long> accepted = new ArrayList<>();
+		for (long root : roots) {
+			row.slots[0] = root;
+			row.recomputeBoundMask();
+			if (!exists.exists(row)) {
+				accepted.add(root);
+			}
+			assertThat(row.slots[0]).isEqualTo(root);
+		}
+		return accepted;
 	}
 
 	@ParameterizedTest
@@ -114,6 +414,7 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 			assertThat(source.edgeReads).as("actual left rows examined before a joined witness").isEqualTo(examined);
 			assertThat(source.flagOpens).as("every rejected left binding opens its right lookup").isEqualTo(examined);
 			assertThat(source.recordReads).isEqualTo(examined + (acceptedOrdinal > 0 ? 1 : 0));
+			assertThat(source.pointProbes).as("both witness patterns produce a fresh slot").isZero();
 			assertThat(source.closes).isEqualTo(source.opens);
 			assertThat(row.slots[0]).isEqualTo(ROOT);
 			System.out.printf("binaryJoin=%s hit=%d leftReads=%d rightOpens=%d records=%d scanHigh=%.3f%n",
@@ -176,18 +477,33 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 
 	private static final class CountingSource implements NativeLmdbQuerySource {
 		private final List<long[]> records = new ArrayList<>();
-		private final IndexAccessProfile profile = coveringProfile(INPUT_ROWS + FLAG_ROWS + 2);
-		int recordReads, edgeReads, flagOpens, opens, closes;
+		private final IndexAccessProfile profile;
+		private final int flagRows;
+		private final int acceptedFlagRows;
+		private final boolean meanAvailable;
+		int recordReads, edgeReads, flagOpens, opens, closes, pointProbes;
 
 		CountingSource(int acceptedOrdinal) {
+			this(acceptedOrdinal, FLAG_ROWS);
+		}
+
+		CountingSource(int acceptedOrdinal, int flagRows) {
+			this(acceptedOrdinal, flagRows, flagRows, true);
+		}
+
+		CountingSource(int acceptedOrdinal, int flagRows, int acceptedFlagRows, boolean meanAvailable) {
+			this.flagRows = flagRows;
+			this.acceptedFlagRows = acceptedFlagRows;
+			this.meanAvailable = meanAvailable;
+			this.profile = coveringProfile(INPUT_ROWS + flagRows + 2);
 			for (int i = 1; i <= INPUT_ROWS; i++) {
 				records.add(new long[] { ROOT, EDGE, candidate(i), GRAPH });
 			}
 			// All statistics describe actual records. The sparse overlap is between two real key domains, not
 			// a fabricated low fan-out: FLAG has 1000 one-value subjects, only one (or none) shared with EDGE.
-			for (int i = 0; i < FLAG_ROWS; i++) {
+			for (int i = 0; i < flagRows; i++) {
 				long subject = i == 0 && acceptedOrdinal > 0 ? candidate(acceptedOrdinal) : iri(2000 + i);
-				records.add(new long[] { subject, FLAG, VALUE, GRAPH });
+				records.add(new long[] { subject, FLAG, i < acceptedFlagRows ? VALUE : OTHER, GRAPH });
 			}
 			records.add(new long[] { ROOT, OUTER, VALUE, GRAPH });
 			records.add(new long[] { ROOT, OTHER, VALUE, GRAPH });
@@ -200,8 +516,10 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 
 		@Override
 		public OptionalDouble meanFanOut(long predicate, boolean bySubject) {
-			return OptionalDouble.of(predicate == EDGE ? bySubject ? INPUT_ROWS : 1D
-					: predicate == FLAG ? bySubject ? 1D : FLAG_ROWS : 1D);
+			return meanAvailable
+					? OptionalDouble.of(predicate == EDGE ? bySubject ? INPUT_ROWS : 1D
+							: predicate == FLAG ? bySubject ? 1D : flagRows : 1D)
+					: OptionalDouble.empty();
 		}
 
 		@Override
@@ -264,12 +582,18 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 
 		@Override
 		public boolean has(long subject, long predicate, long object, long context) {
-			throw new AssertionError("both witness patterns produce a fresh slot and require a record cursor");
+			pointProbes++;
+			for (long[] record : records) {
+				if (subject == record[0] && predicate == record[1] && object == record[2] && context == record[3]) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		@Override
 		public double estimate(long subject, long predicate, long object, long context) {
-			return predicate == EDGE ? INPUT_ROWS : predicate == FLAG ? FLAG_ROWS : 1D;
+			return predicate == EDGE ? INPUT_ROWS : predicate == FLAG ? flagRows : 1D;
 		}
 
 		@Override

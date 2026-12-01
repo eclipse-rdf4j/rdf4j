@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
 
@@ -118,7 +119,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierEvidenceBundle;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -179,14 +182,33 @@ final class PackedPlanMaterializer {
 		root.setDoubleMetricPlanned("optimizer.planCacheFrontierRevision", event.frontierRevision());
 	}
 
+	static TupleExpr selectedOperator(PackedQuery query, int relation, TupleExpr left, TupleExpr right) {
+		int arity = switch (query.relOperator(relation)) {
+		case PackedRelOp.STATEMENT_PATTERN, PackedRelOp.BINDING_SET_ASSIGNMENT -> 0;
+		case PackedRelOp.FILTER, PackedRelOp.SEMI_JOIN, PackedRelOp.ANTI_JOIN, PackedRelOp.EXTENSION,
+				PackedRelOp.GROUP -> 1;
+		case PackedRelOp.JOIN -> 2;
+		default -> throw new IllegalArgumentException("unsupported selected-input operator");
+		};
+		if ((left != null) != (arity > 0) || (right != null) != (arity > 1)) {
+			throw new IllegalArgumentException("selected children differ from the operator arity");
+		}
+		return relation(query, null, relation, left, right);
+	}
+
 	private static TupleExpr relation(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
+		return relation(query, recipe, nodeId, null, null);
+	}
+
+	private static TupleExpr relation(PackedQuery query, PackedPlanRecipe recipe, int nodeId,
+			TupleExpr selectedLeft, TupleExpr selectedRight) {
 		int payloadId = relPayload(query, recipe, nodeId);
 		int sourceRelId = recipe == null ? nodeId : recipe.sourceLogicalExpressionId(nodeId);
 		TupleExpr result = switch (relOperator(query, recipe, nodeId)) {
 		case PackedRelOp.STATEMENT_PATTERN -> statementPattern(query, payloadId);
-		case PackedRelOp.JOIN -> new Join(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
-				relation(query, recipe, relChild(query, recipe, nodeId, 1)));
-		case PackedRelOp.FILTER -> filter(query, recipe, nodeId, payloadId);
+		case PackedRelOp.JOIN -> new Join(child(query, recipe, nodeId, 0, selectedLeft),
+				child(query, recipe, nodeId, 1, selectedRight));
+		case PackedRelOp.FILTER -> filter(query, recipe, nodeId, payloadId, selectedLeft);
 		case PackedRelOp.QUERY_ROOT -> new QueryRoot(
 				relation(query, recipe, relChild(query, recipe, nodeId, 0)));
 		case PackedRelOp.GRAPH -> new Graph(term(query, query.payloadChild(payloadId, 0)),
@@ -201,7 +223,7 @@ final class PackedPlanMaterializer {
 		case PackedRelOp.MULTI_PROJECTION -> multiProjection(query, recipe, nodeId);
 		case PackedRelOp.PROJECTION -> projection(query, recipe, nodeId);
 		case PackedRelOp.ORDER -> order(query, recipe, nodeId);
-		case PackedRelOp.EXTENSION -> extension(query, recipe, nodeId);
+		case PackedRelOp.EXTENSION -> extension(query, recipe, nodeId, selectedLeft);
 		case PackedRelOp.LATERAL -> new Lateral(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
 				relation(query, recipe, relChild(query, recipe, nodeId, 1)), nameSet(query, payloadId));
 		case PackedRelOp.INTERSECTION -> new Intersection(
@@ -221,33 +243,28 @@ final class PackedPlanMaterializer {
 		case PackedRelOp.TRIPLE_REF -> tripleRef(query, payloadId);
 		case PackedRelOp.REIFIED_TRIPLE_REF -> reifiedTripleRef(query, payloadId, false);
 		case PackedRelOp.ANNOTATION_TRIPLE_REF -> reifiedTripleRef(query, payloadId, true);
-		case PackedRelOp.GROUP -> group(query, recipe, nodeId);
+		case PackedRelOp.GROUP -> group(query, recipe, nodeId, selectedLeft);
 		case PackedRelOp.BINDING_SET_ASSIGNMENT -> bindingSetAssignment(query, payloadId, sourceRelId);
 		case PackedRelOp.SERVICE -> service(query, recipe, nodeId);
 		case PackedRelOp.TUPLE_FUNCTION -> tupleFunction(query, payloadId);
-		case PackedRelOp.SEMI_JOIN, PackedRelOp.ANTI_JOIN -> semiAntiJoin(query, recipe, nodeId);
+		case PackedRelOp.SEMI_JOIN, PackedRelOp.ANTI_JOIN -> semiAntiJoin(query, recipe, nodeId, selectedLeft);
 		case PackedRelOp.UNSUPPORTED -> unsupportedBoundary(query, payloadId);
 		default -> throw new PackedMemoInvariantException(
 				"unknown packed relational opcode " + relOperator(query, recipe, nodeId));
 		};
 		if (sourceRelId > 0 && sourceRelId <= query.relationCount()) {
 			applyRelationMetadata(query, sourceRelId, result);
+			if (recipe != null && result instanceof Distinct distinct
+					&& (query.relSemanticFlags(query.relGroup(sourceRelId))
+							& PackedNodeMetadataArena.PROJECTED_DISTINCT_WITNESS_CONSIDERED) != 0) {
+				PackedDistinctWitness.markConsidered(distinct);
+			}
 		} else {
 			PlanningGraphDomains.compose(result);
 		}
 		if (recipe != null) {
 			int sourceFlags = recipe.continuationSeed().logicalSemanticScopeId(nodeId);
-			result.setIndependentInputScope((sourceFlags & PackedNodeMetadataArena.INDEPENDENT_INPUT_SCOPE) != 0);
-			if (result instanceof VariableScopeChange scopeChange) {
-				scopeChange.setVariableScopeChange((sourceFlags & PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE) != 0);
-			}
-			if (result instanceof Graph graph) {
-				graph.setVariableScopeChange((sourceFlags & PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE) != 0);
-			}
-			if (result instanceof StatementPattern statement) {
-				statement.setContextBindingOriginInherited(
-						(sourceFlags & PackedNodeMetadataArena.CONTEXT_BINDING_ORIGIN_INHERITED) != 0);
-			}
+			applyLogicalScope(result, sourceFlags);
 		}
 		if (recipe != null && recipe.hasPhysicalMetadata(nodeId)) {
 			applyPhysicalMetadata(recipe, nodeId, result);
@@ -262,7 +279,68 @@ final class PackedPlanMaterializer {
 							(PackedStatementPatternSemanticsCodec.Content) query
 									.objectValue(query.payloadFlags(options)));
 		}
+		if (sourceRelId > 0 && sourceRelId <= query.relationCount()) {
+			int certificate = query.relPathCertificate(sourceRelId);
+			if (certificate != 0) {
+				OriginalPathDescriptor.attachIfEquivalent(result, pathSyntax(query, query.payloadPrimary(certificate)),
+						pathEndpoint(query, query.payloadSecondary(certificate)),
+						pathEndpoint(query, query.payloadFlags(certificate)),
+						shape -> matchesLowering(query, certificate, shape));
+			}
+		}
 		return result;
+	}
+
+	static void applyLogicalScope(TupleExpr result, int sourceFlags) {
+		result.setIndependentInputScope((sourceFlags & PackedNodeMetadataArena.INDEPENDENT_INPUT_SCOPE) != 0);
+		if (result instanceof VariableScopeChange scopeChange) {
+			scopeChange.setVariableScopeChange((sourceFlags & PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE) != 0);
+		}
+		if (result instanceof Graph graph) {
+			graph.setVariableScopeChange((sourceFlags & PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE) != 0);
+		}
+		if (result instanceof StatementPattern statement) {
+			statement.setContextBindingOriginInherited(
+					(sourceFlags & PackedNodeMetadataArena.CONTEXT_BINDING_ORIGIN_INHERITED) != 0);
+		}
+	}
+
+	private static boolean matchesLowering(PackedQuery query, int certificate,
+			List<OriginalPathDescriptor.Shape> shape) {
+		if (shape.size() != query.payloadChildCount(certificate)) {
+			return false;
+		}
+		for (int i = 0; i < shape.size(); i++) {
+			var node = shape.get(i);
+			int packed = query.payloadChild(certificate, i);
+			if (node.depth() != query.payloadFlags(packed)
+					|| node.attributes() != longValue(query.payloadChild(packed, 0), query.payloadChild(packed, 1))
+					|| !node.type().getName().equals(query.objectValue(query.payloadPrimary(packed)))
+					|| !Objects.equals(node.signature(), query.objectValue(query.payloadSecondary(packed)))
+					|| !Objects.equals(node.value(), query.objectValue(query.payloadChild(packed, 2)))) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static OriginalPathDescriptor.Endpoint pathEndpoint(PackedQuery query, int endpoint) {
+		return new OriginalPathDescriptor.Endpoint((String) query.objectValue(query.payloadPrimary(endpoint)),
+				(Value) query.objectValue(query.payloadSecondary(endpoint)));
+	}
+
+	private static OriginalPathDescriptor.Syntax pathSyntax(PackedQuery query, int syntax) {
+		int childCount = query.payloadSecondary(syntax);
+		List<OriginalPathDescriptor.Syntax> children = new ArrayList<>(childCount);
+		List<String> predicates = new ArrayList<>(query.payloadChildCount(syntax) - childCount);
+		for (int i = 0; i < childCount; i++) {
+			children.add(pathSyntax(query, query.payloadChild(syntax, i)));
+		}
+		for (int i = childCount; i < query.payloadChildCount(syntax); i++) {
+			predicates.add(((Value) query.objectValue(query.payloadChild(syntax, i))).stringValue());
+		}
+		return new OriginalPathDescriptor.Syntax(OriginalPathDescriptor.Operator.values()[query.payloadPrimary(syntax)],
+				children, predicates);
 	}
 
 	private static TupleExpr unsupportedBoundary(PackedQuery query, int payloadId) {
@@ -293,10 +371,10 @@ final class PackedPlanMaterializer {
 				+ trace.prefixRows(rightEventId));
 	}
 
-	private static Filter semiAntiJoin(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
+	private static Filter semiAntiJoin(PackedQuery query, PackedPlanRecipe recipe, int nodeId, TupleExpr selectedLeft) {
 		int payloadId = requirePayload(query, relPayload(query, recipe, nodeId), PackedPayloadOp.SEMI_ANTI_JOIN);
 		Filter filter = new Filter(
-				relation(query, recipe, relChild(query, recipe, nodeId, 0)),
+				child(query, recipe, nodeId, 0, selectedLeft),
 				scalar(query, recipe, nodeId, query.payloadPrimary(payloadId)));
 		setConditionScope(filter, query, query.payloadChild(payloadId, 1));
 		String algorithm = switch (query.payloadFlags(payloadId)) {
@@ -317,6 +395,11 @@ final class PackedPlanMaterializer {
 		return filter;
 	}
 
+	private static TupleExpr child(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int ordinal,
+			TupleExpr selected) {
+		return selected == null ? relation(query, recipe, relChild(query, recipe, nodeId, ordinal)) : selected;
+	}
+
 	private static int relOperator(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
 		return recipe == null ? query.relOperator(nodeId) : recipe.operatorTag(nodeId);
 	}
@@ -333,7 +416,7 @@ final class PackedPlanMaterializer {
 		requirePayload(query, payloadId, PackedPayloadOp.ZERO_LENGTH_PATH);
 		return new ZeroLengthPath(StatementPattern.Scope.values()[query.payloadPrimary(payloadId) - 1],
 				term(query, query.payloadChild(payloadId, 0)), term(query, query.payloadChild(payloadId, 1)),
-				term(query, query.payloadChild(payloadId, 2)));
+				term(query, query.payloadChild(payloadId, 2)), query.payloadSecondary(payloadId) != 0);
 	}
 
 	private static ArbitraryLengthPath arbitraryLengthPath(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
@@ -367,8 +450,8 @@ final class PackedPlanMaterializer {
 
 	private static Slice slice(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
 		int payloadId = requirePayload(query, relPayload(query, recipe, nodeId), PackedPayloadOp.SLICE);
-		long offset = longValue(query.payloadPrimary(payloadId), query.payloadSecondary(payloadId));
-		long limit = longValue(query.payloadChild(payloadId, 0), query.payloadChild(payloadId, 1));
+		long offset = query.sliceOffset(payloadId);
+		long limit = query.sliceLimit(payloadId);
 		return new Slice(relation(query, recipe, relChild(query, recipe, nodeId, 0)), offset, limit);
 	}
 
@@ -424,9 +507,9 @@ final class PackedPlanMaterializer {
 		return order;
 	}
 
-	private static Extension extension(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
+	private static Extension extension(PackedQuery query, PackedPlanRecipe recipe, int nodeId, TupleExpr selectedLeft) {
 		int payloadId = requirePayload(query, relPayload(query, recipe, nodeId), PackedPayloadOp.EXTENSION);
-		Extension extension = new Extension(relation(query, recipe, relChild(query, recipe, nodeId, 0)));
+		Extension extension = new Extension(child(query, recipe, nodeId, 0, selectedLeft));
 		for (int ordinal = 0; ordinal < query.payloadChildCount(payloadId); ordinal++) {
 			extension.addElement(extensionElement(query, query.payloadChild(payloadId, ordinal)));
 		}
@@ -441,12 +524,12 @@ final class PackedPlanMaterializer {
 		return element;
 	}
 
-	private static Filter filter(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId) {
-		Filter filter = new Filter(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
+	private static Filter filter(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId, TupleExpr selectedLeft) {
+		Filter filter = new Filter(child(query, recipe, nodeId, 0, selectedLeft),
 				scalar(query, recipe, nodeId, query.filterConditionFromPayload(payloadId)));
 		// A selected recipe may have changed the argument's structural position. Its original visible frame stays
 		// fixed.
-		int scope = query.payloadSecondary(recipe == null ? payloadId : query.relocatedFilterPayload(payloadId));
+		int scope = query.payloadSecondary(recipe == null && selectedLeft == null ? payloadId : query.relocatedFilterPayload(payloadId));
 		setConditionScope(filter, query, scope);
 		return filter;
 	}
@@ -475,9 +558,9 @@ final class PackedPlanMaterializer {
 		return names;
 	}
 
-	private static Group group(PackedQuery query, PackedPlanRecipe recipe, int nodeId) {
+	private static Group group(PackedQuery query, PackedPlanRecipe recipe, int nodeId, TupleExpr selectedLeft) {
 		int payloadId = requirePayload(query, relPayload(query, recipe, nodeId), PackedPayloadOp.GROUP);
-		Group group = new Group(relation(query, recipe, relChild(query, recipe, nodeId, 0)),
+		Group group = new Group(child(query, recipe, nodeId, 0, selectedLeft),
 				nameSet(query, query.payloadPrimary(payloadId)));
 		for (int ordinal = 0; ordinal < query.payloadChildCount(payloadId); ordinal++) {
 			int elementId = requirePayload(query, query.payloadChild(payloadId, ordinal),
@@ -503,6 +586,10 @@ final class PackedPlanMaterializer {
 			return assignment;
 		}
 		if ((query.payloadFlags(payloadId) & 1) != 0) {
+			// Rows the planner derived itself from a finite filter domain: one variable, distinct values, and the
+			// filter they replace is gone. An engine may fold such an assignment into exact per-value probes, which
+			// it must not do for a VALUES block of the query (duplicate rows there are solutions).
+			assignment.setLongMetricPlanned(TelemetryMetricNames.OPTIMIZER_EXACT_VALUES, 1L);
 			boolean stableRows = sourceRelId > 0 && sourceRelId <= query.relationCount()
 					&& query.relationReplayIsSafe(sourceRelId);
 			List<BindingSet> rows = new ArrayList<>(query.payloadChildCount(payloadId));
@@ -734,8 +821,8 @@ final class PackedPlanMaterializer {
 
 	private static FunctionCall functionCall(PackedQuery query, PackedPlanRecipe recipe, int ownerRecipeId,
 			int scalarId) {
-		FunctionCall call = new FunctionCall();
-		call.setURI((String) query.objectValue(query.scalarPayload(scalarId)));
+		var binding = (QueryEvaluationUtility.FunctionBinding) query.objectValue(query.scalarPayload(scalarId));
+		FunctionCall call = binding.newCall();
 		for (int ordinal = 0; ordinal < query.scalarChildCount(scalarId); ordinal++) {
 			call.addArg(scalarChild(query, recipe, ownerRecipeId, scalarId, ordinal));
 		}
@@ -846,6 +933,10 @@ final class PackedPlanMaterializer {
 	}
 
 	private static void applyPhysicalMetadata(PackedPlanRecipe recipe, int recipeId, TupleExpr node) {
+		PackedPhysicalStrategy strategy = recipe.selectedStrategy(recipeId);
+		if (strategy != null) {
+			strategy.install(node);
+		}
 		node.setRuntimeFeedbackContract(recipe.runtimeFeedbackContract(recipeId));
 		double rows = recipe.outputRows(recipeId);
 		double work = recipe.workRows(recipeId);
@@ -877,6 +968,18 @@ final class PackedPlanMaterializer {
 			node.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_PREFIX_LENGTH, indexPrefixLength);
 		}
 		String indexName = recipe.indexName(recipeId);
+		if (node instanceof StatementPattern pattern) {
+			var selection = recipe.selectedStatementIndex(recipeId);
+			if (selection != null) {
+				pattern.setSelectedStatementIndex(selection.indexName(), selection.lookupMask());
+				if (selection.source() == null) {
+					pattern.setStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE,
+							selection.indexName());
+					pattern.setLongMetricPlanned(TelemetryMetricNames.PHYSICAL_CANDIDATE_COUNT, selection.considered());
+					pattern.setLongMetricPlanned(TelemetryMetricNames.PHYSICAL_QUOTE_COUNT, selection.quoted());
+				}
+			}
+		}
 		if (indexName != null && !indexName.isEmpty()) {
 			node.setStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_NAME, indexName);
 		}
@@ -936,6 +1039,15 @@ final class PackedPlanMaterializer {
 		int eventId = recipe.costEventId(recipeId);
 		PackedCostingTrace trace = recipe.costingTrace();
 		if (eventId <= 0 || eventId > trace.eventCount()) {
+			var selected = recipe.selectedCost(recipeId);
+			if (selected != null) {
+				applyCostVector(node, selected.scope(), selected.objective(), selected.sequentialRows(),
+						selected.randomSeeks(),
+						selected.iteratorOpens(), selected.expressionEvaluations(), selected.hashBuildRows(),
+						selected.hashProbeRows(),
+						selected.pathExpansions(), selected.resultRows(), selected.remoteCalls(),
+						selected.peakMemoryRows());
+			}
 			return;
 		}
 		for (int ordinal = 0; ordinal < trace.stringMetricCount(eventId); ordinal++) {
@@ -958,16 +1070,10 @@ final class PackedPlanMaterializer {
 			node.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_WORK_ROWS, workRows);
 			node.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_COST_WORK_ROWS, workRows);
 		}
-		setFiniteMetric(node, "plannedCostSequentialRows", trace.sequentialRows(eventId));
-		setFiniteMetric(node, "plannedCostRandomSeeks", trace.randomSeeks(eventId));
-		setFiniteMetric(node, "plannedCostIteratorOpens", trace.iteratorOpens(eventId));
-		setFiniteMetric(node, "plannedCostExpressionEvaluations", trace.expressionEvaluations(eventId));
-		setFiniteMetric(node, "plannedCostHashBuildRows", trace.hashBuildRows(eventId));
-		setFiniteMetric(node, "plannedCostHashProbeRows", trace.hashProbeRows(eventId));
-		setFiniteMetric(node, "plannedCostPathExpansions", trace.pathExpansions(eventId));
-		setFiniteMetric(node, "plannedCostResultRows", trace.resultRows(eventId));
-		setFiniteMetric(node, "plannedCostRemoteCalls", trace.remoteCalls(eventId));
-		setFiniteMetric(node, "plannedCostPeakMemoryRows", trace.peakMemoryRows(eventId));
+		applyCostVector(node, trace.costScope(eventId), trace.objectiveCost(eventId), trace.sequentialRows(eventId),
+				trace.randomSeeks(eventId), trace.iteratorOpens(eventId), trace.expressionEvaluations(eventId),
+				trace.hashBuildRows(eventId), trace.hashProbeRows(eventId), trace.pathExpansions(eventId),
+				trace.resultRows(eventId), trace.remoteCalls(eventId), trace.peakMemoryRows(eventId));
 		setFiniteMetric(node, TelemetryMetricNames.PLANNED_ACCESS_ROWS, trace.accessRows(eventId));
 		setFiniteMetric(node, "plannedRepeatedInvocations", trace.invocations(eventId));
 		setStringMetric(node, TelemetryMetricNames.PLANNED_INDEX_NAME, trace.indexName(eventId));
@@ -975,8 +1081,6 @@ final class PackedPlanMaterializer {
 		setStringMetric(node, TelemetryMetricNames.PLANNED_ESTIMATE_SOURCE, trace.estimateSource(eventId));
 		setStringMetric(node, "plannedEstimateFusion", trace.estimateFusion(eventId));
 		node.setDoubleMetricPlanned("optimizer.costEventOrdinal", eventId);
-		node.setStringMetricPlanned("optimizer.costEventCostScope",
-				trace.costScope(eventId) == PackedCostEstimate.CostScope.INCLUSIVE ? "inclusive" : "local");
 		node.setStringMetricPlanned("optimizer.costEventPhase", trace.phase(eventId).metricValue());
 		node.setStringMetricPlanned("optimizer.costEventContextFingerprint",
 				Long.toUnsignedString(trace.contextFingerprint(eventId), 16));
@@ -984,7 +1088,6 @@ final class PackedPlanMaterializer {
 		node.setStringMetricPlanned("optimizer.costEventDigest", trace.digest(eventId));
 		setFiniteMetric(node, "optimizer.costEventRows", rows);
 		setFiniteMetric(node, "optimizer.costEventWorkRows", workRows);
-		setFiniteMetric(node, "optimizer.costEventObjective", trace.objectiveCost(eventId));
 		setFiniteMetric(node, "optimizer.costEventSequentialRows", trace.sequentialRows(eventId));
 		setFiniteMetric(node, "optimizer.costEventRandomSeeks", trace.randomSeeks(eventId));
 		setFiniteMetric(node, "optimizer.costEventIteratorOpens", trace.iteratorOpens(eventId));
@@ -1019,6 +1122,25 @@ final class PackedPlanMaterializer {
 
 	private static boolean finiteNonNegative(double value) {
 		return Double.isFinite(value) && value >= 0.0d;
+	}
+
+	private static void applyCostVector(TupleExpr node, PackedCostEstimate.CostScope scope, double objective,
+			double sequentialRows, double randomSeeks, double iteratorOpens, double expressionEvaluations,
+			double hashBuildRows, double hashProbeRows, double pathExpansions, double resultRows, double remoteCalls,
+			double peakMemoryRows) {
+		node.setStringMetricPlanned("optimizer.costEventCostScope",
+				scope == PackedCostEstimate.CostScope.INCLUSIVE ? "inclusive" : "local");
+		setFiniteMetric(node, "optimizer.costEventObjective", objective);
+		setFiniteMetric(node, "plannedCostSequentialRows", sequentialRows);
+		setFiniteMetric(node, "plannedCostRandomSeeks", randomSeeks);
+		setFiniteMetric(node, "plannedCostIteratorOpens", iteratorOpens);
+		setFiniteMetric(node, "plannedCostExpressionEvaluations", expressionEvaluations);
+		setFiniteMetric(node, "plannedCostHashBuildRows", hashBuildRows);
+		setFiniteMetric(node, "plannedCostHashProbeRows", hashProbeRows);
+		setFiniteMetric(node, "plannedCostPathExpansions", pathExpansions);
+		setFiniteMetric(node, "plannedCostResultRows", resultRows);
+		setFiniteMetric(node, "plannedCostRemoteCalls", remoteCalls);
+		setFiniteMetric(node, "plannedCostPeakMemoryRows", peakMemoryRows);
 	}
 
 	private static void setFiniteMetric(TupleExpr node, String name, double value) {

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import java.util.Arrays;
+import java.util.HashMap;
 
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -77,6 +78,7 @@ final class PackedPlanRecipe {
 	private final byte[] evidenceGuarantees;
 	private final byte[] evidenceDispositions;
 	private final int[] costEventIds;
+	private final SelectedCost[] selectedCosts;
 	private final Object[] providerObjects;
 	private final long ruleProofMask;
 	private final PackedStatementPatternSemanticsCodec semanticsCodec;
@@ -98,7 +100,7 @@ final class PackedPlanRecipe {
 			PackedCacheValidationEvent cacheValidationEvent, PackedPlanContinuationSeed continuationSeed,
 			int[] frontierBundleOrdinals, byte[] evidenceGuarantees,
 			byte[] evidenceDispositions, int[] costEventIds, Object[] providerObjects,
-			long ruleProofMask, PackedStatementPatternSemanticsCodec semanticsCodec) {
+			long ruleProofMask, PackedStatementPatternSemanticsCodec semanticsCodec, SelectedCost[] selectedCosts) {
 		this.semanticsCodec = semanticsCodec;
 		this.rootRecipeId = rootRecipeId;
 		this.operatorTags = operatorTags;
@@ -143,12 +145,13 @@ final class PackedPlanRecipe {
 		this.evidenceGuarantees = evidenceGuarantees;
 		this.evidenceDispositions = evidenceDispositions;
 		this.costEventIds = costEventIds;
+		this.selectedCosts = selectedCosts;
 		this.providerObjects = providerObjects;
 		this.ruleProofMask = ruleProofMask;
 	}
 
 	boolean accountCacheStructure(RetainedMemoryAccount account) {
-		if (!account.add(this, 384L)) {
+		if (!account.add(this, 392L)) {
 			return true;
 		}
 		PackedCacheMemory.array(account, operatorTags);
@@ -188,6 +191,14 @@ final class PackedPlanRecipe {
 		PackedCacheMemory.array(account, evidenceGuarantees);
 		PackedCacheMemory.array(account, evidenceDispositions);
 		PackedCacheMemory.array(account, costEventIds);
+		if (selectedCosts != null) {
+			PackedCacheMemory.array(account, selectedCosts);
+			for (SelectedCost selected : selectedCosts) {
+				if (selected != null) {
+					account.add(selected, 112L);
+				}
+			}
+		}
 		PackedCacheMemory.array(account, providerObjects);
 		for (Object value : providerObjects) {
 			if (!PackedCacheMemory.object(value, account, semanticsCodec)) {
@@ -280,7 +291,20 @@ final class PackedPlanRecipe {
 		identity.append(lookupMasks[recipeId]);
 		identity.append(missingLookupMasks[recipeId]);
 		identity.append(indexPrefixLengths[recipeId]);
-		identity.append(providerString(indexNameIds[recipeId]));
+		identity.append(indexName(recipeId));
+		if (selectedStatementIndex(recipeId) != null) {
+			identity.append(0x494e4445585f5345L);
+		}
+		PackedPhysicalStrategy strategy = selectedStrategy(recipeId);
+		if (strategy != null) {
+			identity.append(strategy.provider());
+			identity.append(strategy.strategy());
+			identity.append(strategy.variant());
+			if (strategy.payload() != null) {
+				identity.append(strategy.payload().getClass().getName());
+				identity.append(strategy.payload().executableProgramIdentity());
+			}
+		}
 		identity.append(providerString(accessModeIds[recipeId]));
 
 		int childCount = childCounts[recipeId];
@@ -480,7 +504,22 @@ final class PackedPlanRecipe {
 	}
 
 	String indexName(int recipeId) {
-		return providerString(indexNameIds[recipeId]);
+		return PackedCostEstimate.AccessDeclaration.indexName(indexMetadata(recipeId));
+	}
+
+	PackedCostEstimate.StatementIndexSelection selectedStatementIndex(int recipeId) {
+		return indexMetadata(recipeId) instanceof PackedCostEstimate.StatementIndexSelection selected
+				? selected
+				: null;
+	}
+
+	private Object indexMetadata(int recipeId) {
+		int objectId = indexNameIds[recipeId];
+		return objectId == 0 ? null : providerObjects[objectId];
+	}
+
+	PackedPhysicalStrategy selectedStrategy(int recipeId) {
+		return PackedCostEstimate.AccessDeclaration.strategy(indexMetadata(recipeId));
 	}
 
 	String estimateSource(int recipeId) {
@@ -928,6 +967,7 @@ final class PackedPlanRecipe {
 			validatedCosts[index] = validation.candidateCost(index);
 		}
 		PackedCostingTrace validatedTrace = validation.costingTrace();
+		boolean refreshAccess = false;
 		if (validatedTrace.eventCount() == 0) {
 			for (int index = 0; index < validatedCosts.length; index++) {
 				if (Double.doubleToLongBits(validatedCosts[index]) != Double
@@ -938,9 +978,26 @@ final class PackedPlanRecipe {
 			validatedTrace = costingTrace;
 		} else if (validatedTrace.eventCount() != costingTrace.eventCount()) {
 			throw new IllegalArgumentException("validated costing trace changed event alignment");
+		} else {
+			// The recipe keeps its original access descriptors. Repricing must still select them at each
+			// executable occurrence before a certificate for its new prices can authorize reuse.
+			for (int recipeId = 1; recipeId < costEventIds.length; recipeId++) {
+				int eventId = costEventIds[recipeId];
+				if (eventId == 0) {
+					continue;
+				}
+				Object retained = indexMetadata(recipeId);
+				Object current = validatedTrace.indexMetadata(eventId);
+				if (!PackedCostEstimate.AccessDeclaration.sameExecutableAccess(retained, current)) {
+					throw new IllegalArgumentException("certified-validation-changed-executable-access");
+				}
+				refreshAccess |= retained instanceof PackedCostEstimate.AccessDeclaration && !retained.equals(current);
+			}
 		}
 		PackedDecisionCertificate.ValidationUpdate certificateUpdate = decisionCertificate.withValidatedCosts(
 				validatedCosts, costingTrace, validatedTrace);
+		AccessPool access = refreshAccess ? refreshedAccessPool(validatedTrace)
+				: new AccessPool(providerObjects, indexNameIds);
 		String changedDimensions = describeDimensions(certificateUpdate.changedDimensionMask());
 		int eventOrdinal = costingTrace.eventCount() + 1;
 		String digest = validationDigest(eventOrdinal, context, validation, changedDimensions);
@@ -966,7 +1023,7 @@ final class PackedPlanRecipe {
 		return new PackedPlanRecipe(rootRecipeId, operatorTags, payloadIds, deliveredPropertyIds,
 				implementationForms, sourcePhysicalExpressionIds, sourceLogicalExpressionIds, childStarts, childCounts,
 				childRecipeIds, physicalMetadataPresent, outputRows, workRows, accessRows, invocations, lookupMasks,
-				missingLookupMasks, indexPrefixLengths, indexNameIds, estimateSourceIds, estimateFusionIds,
+				missingLookupMasks, indexPrefixLengths, access.ids(), estimateSourceIds, estimateFusionIds,
 				accessModeIds, runtimeFeedbackContractIds, plannedStringMetricStarts, plannedStringMetricCounts,
 				plannedStringMetricNameIds,
 				plannedStringMetricValueIds, plannedDoubleMetricStarts, plannedDoubleMetricCounts,
@@ -974,7 +1031,49 @@ final class PackedPlanRecipe {
 				dependentSubqueryPayloadIds, dependentRootRecipeIds, validation.evidenceBundle(), validatedTrace,
 				certificateUpdate.certificate(), event, continuationSeed, validatedStateOrdinals,
 				validatedGuarantees,
-				validatedDispositions, costEventIds, providerObjects, ruleProofMask, semanticsCodec);
+				validatedDispositions, costEventIds, access.objects(), ruleProofMask, semanticsCodec,
+				validatedTrace.eventCount() == 0 ? selectedCosts : null);
+	}
+
+	private record AccessPool(Object[] objects, int[] ids) {
+	}
+
+	/** Retain refreshed quotes even if a cache later drops its trace. Preserve IDs shared by all other metadata. */
+	private AccessPool refreshedAccessPool(PackedCostingTrace trace) {
+		Object[] objects = providerObjects.clone();
+		int[] ids = indexNameIds.clone();
+		for (int id = 1; id < objects.length; id++) {
+			if (objects[id] instanceof PackedCostEstimate.AccessDeclaration) {
+				objects[id] = null;
+			}
+		}
+		var interned = new HashMap<Object, Integer>();
+		int next = 1;
+		for (int recipeId = 1; recipeId < ids.length; recipeId++) {
+			Object choice = indexMetadata(recipeId);
+			if (!(choice instanceof PackedCostEstimate.AccessDeclaration)) {
+				continue;
+			}
+			int event = costEventIds[recipeId];
+			if (event != 0) {
+				choice = trace.indexMetadata(event);
+			}
+			Integer shared = interned.get(choice);
+			if (shared != null) {
+				ids[recipeId] = shared;
+				continue;
+			}
+			while (next < objects.length && objects[next] != null) {
+				next++;
+			}
+			if (next == objects.length) {
+				objects = Arrays.copyOf(objects, next + ids.length - recipeId);
+			}
+			objects[next] = choice;
+			ids[recipeId] = next;
+			interned.put(choice, next++);
+		}
+		return new AccessPool(objects, ids);
 	}
 
 	long detachedEvidenceBytes() {
@@ -1057,7 +1156,7 @@ final class PackedPlanRecipe {
 				dependentSubqueryPayloadIds, dependentRootRecipeIds, frontierEvidenceBundle, costingTrace, stripped,
 				cacheValidationEvent, continuationSeed, frontierBundleOrdinals, evidenceGuarantees,
 				evidenceDispositions,
-				costEventIds, providerObjects, ruleProofMask, semanticsCodec);
+				costEventIds, providerObjects, ruleProofMask, semanticsCodec, selectedCosts);
 	}
 
 	boolean hasDetachedEvidence() {
@@ -1069,7 +1168,8 @@ final class PackedPlanRecipe {
 	PackedPlanRecipe withoutProviderRuntimeState() {
 		Object[] safeObjects = providerObjects.clone();
 		for (int objectId = 1; objectId < safeObjects.length; objectId++) {
-			if (!(safeObjects[objectId] instanceof String)) {
+			Object value = safeObjects[objectId];
+			if (!(value instanceof String) && !(value instanceof PackedCostEstimate.AccessDeclaration)) {
 				safeObjects[objectId] = null;
 			}
 		}
@@ -1085,7 +1185,7 @@ final class PackedPlanRecipe {
 				PackedDecisionCertificate.empty(), PackedCacheValidationEvent.NONE, continuationSeed,
 				new int[frontierBundleOrdinals.length], new byte[evidenceGuarantees.length],
 				new byte[evidenceDispositions.length], new int[costEventIds.length], safeObjects, ruleProofMask,
-				semanticsCodec);
+				semanticsCodec, retainSelectedCosts());
 	}
 
 	PackedPlanRecipe withoutDetachedEvidence() {
@@ -1127,7 +1227,43 @@ final class PackedPlanRecipe {
 				continuationSeed,
 				new int[frontierBundleOrdinals.length], evidenceGuarantees, evidenceDispositions,
 				new int[costEventIds.length],
-				retainedProviderObjects, ruleProofMask, semanticsCodec);
+				retainedProviderObjects, ruleProofMask, semanticsCodec, retainSelectedCosts());
+	}
+
+	/**
+	 * Selected scalar work survives trace eviction. No candidate events, provider references or proof state are kept.
+	 */
+	record SelectedCost(PackedCostEstimate.CostScope scope, double objective, double sequentialRows, double randomSeeks,
+			double iteratorOpens, double expressionEvaluations, double hashBuildRows, double hashProbeRows,
+			double pathExpansions, double resultRows, double remoteCalls, double peakMemoryRows) {
+	}
+
+	SelectedCost selectedCost(int recipeId) {
+		return selectedCosts == null ? null : selectedCosts[recipeId];
+	}
+
+	private SelectedCost[] retainSelectedCosts() {
+		if (selectedCosts != null || costingTrace.eventCount() == 0) {
+			return selectedCosts;
+		}
+		SelectedCost[] retained = null;
+		for (int node = 1; node < costEventIds.length; node++) {
+			int event = costEventIds[node];
+			if (event == 0 || !hasPhysicalMetadata(node)) {
+				continue;
+			}
+			if (retained == null) {
+				retained = new SelectedCost[costEventIds.length];
+			}
+			retained[node] = new SelectedCost(costingTrace.costScope(event), costingTrace.objectiveCost(event),
+					costingTrace.sequentialRows(event), costingTrace.randomSeeks(event),
+					costingTrace.iteratorOpens(event),
+					costingTrace.expressionEvaluations(event), costingTrace.hashBuildRows(event),
+					costingTrace.hashProbeRows(event),
+					costingTrace.pathExpansions(event), costingTrace.resultRows(event), costingTrace.remoteCalls(event),
+					costingTrace.peakMemoryRows(event));
+		}
+		return retained;
 	}
 
 	int evidenceStateOrdinal(int recipeId) {
@@ -1700,7 +1836,7 @@ final class PackedPlanRecipe {
 					continuationSeed,
 					take(frontierBundleOrdinals, rowCount), take(evidenceGuarantees, rowCount),
 					take(evidenceDispositions, rowCount), take(costEventIds, rowCount), snapshotProviderObjects(),
-					ruleProofMask, memo.semanticsCodec());
+					ruleProofMask, memo.semanticsCodec(), null);
 		}
 
 		private void captureContinuationStructuralLogicalState() {

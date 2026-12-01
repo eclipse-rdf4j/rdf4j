@@ -138,14 +138,26 @@ final class LmdbNativeKernelScanner implements KernelScanner, Closeable {
 					previous.close();
 				}
 				RecordIterator current = source.partitionStatements(subj, pred, obj, context, rootPartition,
-						cancellation);
+						scanSites[scanId].selectedAccess(), observer, cancellation);
 				orderedIterators[scanId] = current;
 				cursor.reset(current);
 				return cursor;
 			}
 			LmdbNativeKernelBindings.ScanSite site = scanSites[scanId];
 			LmdbKeyRange range = site.range();
-			if (site.forceLmdb()) {
+			if (site.selectedAccess() != null) {
+				if (range != null) {
+					verifyRange(range, subj, pred, obj, context);
+				}
+				RecordIterator previous = orderedIterators[scanId];
+				if (previous != null) {
+					previous.close();
+				}
+				RecordIterator current = source.statementsUsingIndex(site.selectedAccess(), site.order(), range,
+						site.forceLmdb(), subj, pred, obj, context, observer);
+				orderedIterators[scanId] = current;
+				cursor.reset(current);
+			} else if (site.forceLmdb()) {
 				RecordIterator previous = orderedIterators[scanId];
 				if (previous != null) {
 					previous.close();

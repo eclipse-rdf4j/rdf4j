@@ -16,6 +16,8 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRangeProvider;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 
 /**
  * Translation boundary from the stored LMDB {@link RdfTermDomain} guarantees to the backend-neutral packed
@@ -24,9 +26,31 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 final class LmdbPackedPredicateRangeProvider implements PackedPredicateRangeProvider {
 
 	private final LmdbEstimatorRuntime runtime;
+	private final PackedProviderWork work;
+	private final PackedProviderMemory memory;
 
 	LmdbPackedPredicateRangeProvider(LmdbEstimatorRuntime runtime) {
+		this(runtime, null, null);
+	}
+
+	private LmdbPackedPredicateRangeProvider(LmdbEstimatorRuntime runtime, PackedProviderWork work,
+			PackedProviderMemory memory) {
 		this.runtime = runtime;
+		this.work = work;
+		this.memory = memory;
+	}
+
+	@Override
+	public PackedPredicateRangeProvider withProofBudget(PackedProviderWork work, PackedProviderMemory memory) {
+		return new LmdbPackedPredicateRangeProvider(runtime, work, memory);
+	}
+
+	@Override
+	public boolean describeSubjectDomain(IRI predicate, Value fixedSubject, Value fixedObject,
+			PackedPredicateRange output) {
+		var selection = runtime.currentFrontierReadSelection();
+		return work != null && selection != null
+				&& selection.describeSubjectDomain(predicate, fixedSubject, fixedObject, work, memory, output);
 	}
 
 	@Override
@@ -89,6 +113,13 @@ final class LmdbPackedPredicateRangeProvider implements PackedPredicateRangeProv
 		if (domain.has(RdfTermDomain.Fact.CANONICAL_BOOLEAN)) {
 			universal |= PackedPredicateRange.UNIVERSAL_CANONICAL_BOOLEAN;
 		}
+		// These flags are accumulated by union over observed terms. Other offsets and ill-typed calendars
+		// need not set either flag, so only the absent recorded class is excluded.
+		if (domain.has(RdfTermDomain.Fact.DATE_UTC) && !domain.has(RdfTermDomain.Fact.DATE_WITHOUT_TIMEZONE)) {
+			universal |= PackedPredicateRange.EXCLUDES_UNZONED_CALENDAR;
+		} else if (domain.has(RdfTermDomain.Fact.DATE_WITHOUT_TIMEZONE) && !domain.has(RdfTermDomain.Fact.DATE_UTC)) {
+			universal |= PackedPredicateRange.EXCLUDES_UTC_CALENDAR;
+		}
 		output.setUniversalBits(universal);
 		domain.integerRange()
 				.ifPresent(range -> output.setIntegerBounds(range.minInclusive(), range.maxInclusive()));
@@ -104,6 +135,12 @@ final class LmdbPackedPredicateRangeProvider implements PackedPredicateRangeProv
 
 	@Override
 	public long predicateRangeVersion() {
-		return runtime.predicateRangeVersion();
+		long version = runtime.predicateRangeVersion();
+		var selection = runtime.currentFrontierReadSelection();
+		var domain = selection == null ? null : selection.subjectDomainRead();
+		return domain == null ? version
+				: LmdbEstimatorRevisionSupport.mixRevision(
+						LmdbEstimatorRevisionSupport.mixRevision(version, domain.snapshotRevision()),
+						domain.planeMask());
 	}
 }

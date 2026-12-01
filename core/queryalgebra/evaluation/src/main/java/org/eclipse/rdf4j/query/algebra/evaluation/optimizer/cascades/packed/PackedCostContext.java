@@ -31,6 +31,9 @@ public final class PackedCostContext {
 	private int hashLookupMaskId;
 	private int hashCompatibilityMaskId;
 	private int physicalJoinImplementation;
+	private PackedPhysicalInput selectedInput;
+	private PackedCostEstimate independentRightCost;
+	private PackedPhysicalInput independentRightInput;
 	private boolean prefixRelationsDescribeRows;
 	private double prefixRows;
 	private double unrelatedPrefixRows;
@@ -65,6 +68,9 @@ public final class PackedCostContext {
 		hashLookupMaskId = 0;
 		hashCompatibilityMaskId = 0;
 		physicalJoinImplementation = 0;
+		selectedInput = null;
+		independentRightCost = null;
+		independentRightInput = null;
 		prefixRelationsDescribeRows = true;
 		prefixRows = Double.isFinite(rows) && rows >= 0.0d ? rows : 1.0d;
 		unrelatedPrefixRows = Double.NaN;
@@ -86,6 +92,9 @@ public final class PackedCostContext {
 		hashLookupMaskId = context.hashLookupMaskId;
 		hashCompatibilityMaskId = context.hashCompatibilityMaskId;
 		physicalJoinImplementation = 0;
+		selectedInput = context.selectedInput;
+		independentRightCost = context.independentRightCost;
+		independentRightInput = context.independentRightInput;
 		prefixRelationsDescribeRows = context.prefixRelationsDescribeRows;
 		prefixRows = context.prefixRows;
 		unrelatedPrefixRows = context.unrelatedPrefixRows;
@@ -136,6 +145,15 @@ public final class PackedCostContext {
 
 	void setOperatorInputs(double leftRows, double rightRows) {
 		setOperatorInputs(leftRows, rightRows, 0, 0);
+	}
+
+	/** The actual winning child supplied for this operator, when requested and admitted by the search budget. */
+	public PackedPhysicalInput selectedInput() {
+		return selectedInput;
+	}
+
+	void setSelectedInput(PackedPhysicalInput input) {
+		this.selectedInput = input;
 	}
 
 	void setOperatorInputs(double leftRows, double rightRows, int leftEvidenceStateId, int rightEvidenceStateId) {
@@ -254,6 +272,28 @@ public final class PackedCostContext {
 	/** Returns the second child's output rows for a non-leaf refinement, or {@link Double#NaN} when unavailable. */
 	public double rightInputRows() {
 		return rightInputRows;
+	}
+
+	void setIndependentRightCost(PackedCostEstimate cost) {
+		setIndependentRightCost(cost, null);
+	}
+
+	void setIndependentRightCost(PackedCostEstimate cost, PackedPhysicalInput input) {
+		independentRightCost = cost;
+		independentRightInput = input;
+	}
+
+	PackedPhysicalInput independentRightInput() {
+		return independentRightInput;
+	}
+
+	/**
+	 * The complete price of opening the right operand once without the outer row, when available. The estimate is
+	 * borrowed for this costing callback and must not be modified or retained.
+	 */
+	@InternalUseOnly
+	public PackedCostEstimate independentRightCost() {
+		return independentRightCost;
 	}
 
 	/** Returns the first child's query-local evidence state, or zero when it has no composable state. */

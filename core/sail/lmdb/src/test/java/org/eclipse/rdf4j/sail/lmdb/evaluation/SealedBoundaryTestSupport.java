@@ -186,11 +186,20 @@ final class SealedBoundaryTestSupport {
 		assertTrue(false, "actual nonfallback sealed OPTIONAL owner, after exact results and source closure");
 	}
 
+	/**
+	 * The root's ORDER BY (with its slice for {@code topK}) has a native owner: the sort stage of the root pipeline, or
+	 * the sealed row step when it runs the order itself (its own {@code orderSlots}, and its own limit).
+	 */
 	static void orderStage(TupleExpr root, boolean topK) {
 		String plan = root.getStringMetricPlanned(LmdbNativeExplain.PHYSICAL_PLAN),
 				path = root.getStringMetricActual("nativeExecutionPath");
 		assertNotNull(plan, "actual prepared stage owner");
-		assertTrue(plan.contains("RootPipeline(stages=[") && plan.contains(topK ? "TopK(" : "Order(keys="), plan);
+		boolean pipeline = plan.contains("RootPipeline(stages=[") && plan.contains(topK ? "TopK(" : "Order(keys=");
+		// The outermost row step renders its modifiers after its argument, so they are the last ones in the line.
+		int keys = plan.lastIndexOf("orderSlots=["), limit = plan.lastIndexOf("limit=");
+		boolean rowStep = plan.startsWith("SealedProjection(NativeRows(") && keys >= 0
+				&& !plan.startsWith("orderSlots=[]", keys) && (!topK || !plan.startsWith("limit=-1", limit));
+		assertTrue(pipeline || rowStep, plan);
 		assertNotNull(path, "the same public root was evaluated and fully drained");
 		assertFalse(path.contains(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK), path);
 		// Source trace: projectionBoundary returns this fixed composed stage; only its child may be semantic.

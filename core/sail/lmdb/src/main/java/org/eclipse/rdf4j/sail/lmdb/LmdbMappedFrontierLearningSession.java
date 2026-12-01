@@ -122,6 +122,13 @@ final class LmdbMappedFrontierLearningSession {
 
 	LmdbMappedFrontierLearningSession(LmdbEstimatorRuntime runtime, PackedQueryView query,
 			boolean datasetUsesStoreDefaults, LmdbPhysicalEventOrigins physicalOrigins, int planeMask) {
+		this(runtime, query, datasetUsesStoreDefaults, physicalOrigins, planeMask,
+				new LmdbPhysicalCostObjective(runtime));
+	}
+
+	LmdbMappedFrontierLearningSession(LmdbEstimatorRuntime runtime, PackedQueryView query,
+			boolean datasetUsesStoreDefaults, LmdbPhysicalEventOrigins physicalOrigins, int planeMask,
+			LmdbPhysicalCostObjective physicalCostObjective) {
 		this.planeMask = planeMask;
 		this.physicalOrigins = physicalOrigins;
 		this.runtime = runtime;
@@ -131,7 +138,7 @@ final class LmdbMappedFrontierLearningSession {
 		this.revisions = captured == null
 				? new LmdbEstimatorRuntime.PlanningRevisions(0L, 0L, 0L, 0L)
 				: captured;
-		this.physicalCostObjective = new LmdbPhysicalCostObjective(runtime);
+		this.physicalCostObjective = physicalCostObjective;
 		this.logicalBases = new LogicalBasis[query.relationCount() + 1];
 		this.learningKeys = new LeoOperatorKey[logicalBases.length];
 		this.learningKeysComputed = new boolean[logicalBases.length];
@@ -284,13 +291,16 @@ final class LmdbMappedFrontierLearningSession {
 				logicalPopulationQualified ? "qualified" : "unavailable");
 		stamp(relationId, identity, output, exactFactEligible && unconditioned(identity), logicalPopulationQualified);
 		LmdbOperatorFeedbackStats feedback = runtime.feedback();
-		if (feedback == null || output.evidenceGuarantee() == EvidenceGuarantee.DATABASE_EXACT) {
+		boolean exactRows = output.evidenceGuarantee() == EvidenceGuarantee.DATABASE_EXACT;
+		if (feedback == null || exactRows && !(output.workRows() > 0d)) {
 			refresh(output);
 			return;
 		}
-		if (!logicalOutputMatchesIdentity) {
+		if (!logicalOutputMatchesIdentity || exactRows) {
 			output.putPlannedStringMetric("optimizer.frontierLeo.output_rows.admission",
-					logicalPopulationQualified ? "retained-logical-estimate" : "rejected-logical-origin-mismatch");
+					exactRows ? "retained-exact-population"
+							: logicalPopulationQualified ? "retained-logical-estimate"
+									: "rejected-logical-origin-mismatch");
 			int physicalCorrections = applyPhysicalCorrections(identity, output, feedback);
 			if (physicalCorrections > 0) {
 				output.putPlannedStringMetric("optimizer.frontierLeoModel", "hierarchical-nig");
@@ -304,16 +314,16 @@ final class LmdbMappedFrontierLearningSession {
 		}
 
 		double rawRows = output.outputRows();
-		double exactRows = output.plannedStringMetric("optimizer.frontierLogicalGroupKey") == null
+		double learnedExactRows = output.plannedStringMetric("optimizer.frontierLogicalGroupKey") == null
 				? Double.NaN
 				: feedback.exactCardinalityFact(identity.logicalKey(), identity.applicability());
-		if (finiteNonNegative(exactRows)) {
-			setOutputRows(output, exactRows);
+		if (finiteNonNegative(learnedExactRows)) {
+			setOutputRows(output, learnedExactRows);
 			output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
 			output.setEstimateProvenance("frontier-v2-exact-fact", "frontier_v2_exact_fact");
 			output.putPlannedStringMetric("optimizer.frontierLeo.output_rows.source", "exact-fact");
 			output.putPlannedDoubleMetric("optimizer.frontierLeo.output_rows.raw", rawRows);
-			output.putPlannedDoubleMetric("optimizer.frontierLeo.output_rows.corrected", exactRows);
+			output.putPlannedDoubleMetric("optimizer.frontierLeo.output_rows.corrected", learnedExactRows);
 		} else {
 			FrontierLearningModel.DimensionEstimate estimate = logicalEstimate(
 					feedback, identity, FrontierCostDimension.OUTPUT_ROWS, rawRows, output);
@@ -522,14 +532,15 @@ final class LmdbMappedFrontierLearningSession {
 				: cacheCapacity <= 64.0d ? "small" : cacheCapacity <= 4096.0d ? "medium" : "large";
 		String parameterDomain = normalized.contains("material") ? bucket : "none";
 		long layout = layoutFingerprint(relations, context);
+		String kernel = learningAccessKernel(output);
 		PhysicalResidualKey physicalKey = PhysicalResidualKey.of(algorithm,
-				learningAccessKernel(output),
+				kernel,
 				firstNonBlank(output.indexName(), "none") + ':' + firstNonBlank(output.accessMode(), "none"),
 				reopenMode, cacheMode, cacheCapacityClass, parameterDomain,
 				"layout:" + Long.toUnsignedString(layout, 16) + "|execution:" + EXECUTION_MODE);
 		FrontierLearningKey legacy = FrontierLearningKey.of(basis.operator(),
 				"MAPPED_V2@" + fixedHex(fnv(basis.canonicalExpression())), layout, correlationFingerprint,
-				learningAccessKernel(output), output.indexName(), output.accessMode());
+				kernel, output.indexName(), output.accessMode());
 		boolean completeRightResources = context != null && context.hasMemoizedJoinResourcePrediction();
 		FrontierLearningKey legacyPhysical = legacy;
 		if (completeRightResources) {
@@ -652,7 +663,8 @@ final class LmdbMappedFrontierLearningSession {
 			return 0;
 		}
 		double retainedPrice = output.objectivePoint();
-		if (identity.completeRightResources()) {
+		boolean independentlyPriced = output.pricedStrategy() != null;
+		if (identity.completeRightResources() && !independentlyPriced) {
 			double oldProjection = physicalCostObjective.score(output);
 			double correctedProjection = physicalCostObjective.score(output.indexName(), sequential, seeks, opens,
 					expressions, hashBuild, hashProbe, paths, results, remote, output.peakMemoryRows());
@@ -674,7 +686,11 @@ final class LmdbMappedFrontierLearningSession {
 			output.setLocalPhysicalCost(sequential, seeks, opens, expressions, hashBuild, hashProbe, paths,
 					results, remote, output.peakMemoryRows());
 		}
-		if (identity.completeRightResources()) {
+		if (independentlyPriced) {
+			// Learned marginal counters cannot reconstruct the native quote's startup, row grain or parallel terms.
+			// Repricing the executable offer supplies its time estimate. Keep corrected counters for that scope.
+			output.setSelectedStrategyObjective(retainedPrice);
+		} else if (identity.completeRightResources()) {
 			output.setObjectivePricePreservingPhysicalCost(retainedPrice);
 		}
 		return corrections;
@@ -748,7 +764,8 @@ final class LmdbMappedFrontierLearningSession {
 		if (!output.hasExplicitPhysicalCost() || !finiteNonNegative(output.objectivePoint())) {
 			return;
 		}
-		double point = identity.completeRightResources() ? output.objectivePoint()
+		boolean independentlyPriced = output.pricedStrategy() != null;
+		double point = identity.completeRightResources() || independentlyPriced ? output.objectivePoint()
 				: physicalCostObjective.score(output);
 		if (!finiteNonNegative(point)) {
 			return;
@@ -768,6 +785,10 @@ final class LmdbMappedFrontierLearningSession {
 			double center = Math.log1p(point);
 			lower = inverseLog1p(Math.max(0.0d, center - spread));
 			upper = inverseLog1p(center + spread);
+		}
+		if (independentlyPriced) {
+			lower = Math.min(lower, output.objectiveLower());
+			upper = Math.max(upper, output.objectiveUpper());
 		}
 		output.setObjectiveInterval(lower, point, upper);
 		PlanLifecycleStore.Decision decision = feedback.planLifecycleDecision(identity.logicalKey(),
@@ -838,6 +859,14 @@ final class LmdbMappedFrontierLearningSession {
 	}
 
 	static String learningAccessKernel(PackedCostEstimate output) {
+		var strategy = output.selectedStrategy();
+		if (strategy != null) {
+			// Physical residuals from an ordinary cursor, or from a different native arm, have another predictor.
+			String key = (output.pricedStrategy() != null ? "native-row-work-v1/" : "native-guarded-v1/")
+					+ strategy.provider() + "/" + strategy.strategy() + "/" + strategy.variant();
+			return strategy.payload() == null ? key
+					: key + "/" + LearningKeyCodec.digest(strategy.payload().executableProgramIdentity());
+		}
 		String implementation = output.plannedStringMetric("plannedPhysicalImplementation");
 		if (implementation == null || implementation.isBlank()) {
 			implementation = "unspecified";

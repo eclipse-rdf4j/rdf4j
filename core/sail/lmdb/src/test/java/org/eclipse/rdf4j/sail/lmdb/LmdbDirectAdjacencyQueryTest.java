@@ -3317,15 +3317,45 @@ class LmdbDirectAdjacencyQueryTest {
 	@Test
 	void flaggedExactEmptyPruningKillsJoinSubtreeBeforeExecution() throws IOException {
 		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		System.setProperty(EXACT_EMPTY_PRUNING_PROPERTY, "true");
 		openPreferStore();
+		// Both predicates have O1 as an object. Only the missing edge at S2 proves the first pattern empty.
+		String query = "SELECT ?x ?y WHERE { <%s> <%s> ?x . ?y <%s> ?x }";
+		assertThat(queryRows(query.formatted(S1, P2, P1), "x", "y"))
+				.containsExactly(O1 + "=" + S1, O1 + "=" + S2);
+		String missingEdge = query.formatted(S2, P2, P1);
 		long prunesBefore = JoinDispatchTestAccess.exactEmptyPrunes();
-		// s2 has no p3 edges: the adjacency NOT_FOUND proof must fold the whole join to an empty plan
-		List<String> rows = queryRows("SELECT ?x ?y WHERE { <" + S2 + "> <" + P3 + "> ?x . ?x <" + P1 + "> ?y }",
-				"x", "y");
-		assertThat(rows).isEmpty();
+		assertThat(queryRows(missingEdge, "x", "y")).isEmpty();
 		assertThat(JoinDispatchTestAccess.exactEmptyPrunes())
 				.as("the compile-time NOT_FOUND proof must prune the pattern before execution")
 				.isGreaterThan(prunesBefore);
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(missingEdge)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+		}
+	}
+
+	@Test
+	void literalOnlyPredicateRangePrunesJoinBeforeStatementAccess() throws IOException {
+		System.setProperty("rdf4j.lmdb.nativeQueryEngine.enabled", "true");
+		openPreferStore();
+		String query = "SELECT ?x ?y WHERE { <" + S2 + "> <" + P3 + "> ?x . ?x <" + P1 + "> ?y }";
+		assertThat(queryRows(query, "x", "y")).isEmpty();
+		try (RepositoryConnection connection = repo.getConnection()) {
+			GenericPlanNode plan = connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(plan.getStringMetricPlanned("optimizer.cascadesProofs"))
+					.contains("packed-predicate-range-empty");
+			assertThat(plan.getPlans()).extracting(GenericPlanNode::getType).contains("EmptySet");
+			assertThat(plan.getPhysicalPlanPrelude()).contains("NO_STATEMENT_ACCESS_REACHED");
+
+			// An IRI in P3's range can now bind the subject of the second pattern on the next snapshot.
+			connection.add(S2, P3, S1);
+			assertThat(queryRows(connection, query, "x", "y")).containsExactly(S1 + "=" + O1, S1 + "=" + O2);
+		}
 	}
 
 	@Test

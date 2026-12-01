@@ -142,33 +142,33 @@ public class ThemeQueryBenchmark {
 			"0",
 			"1",
 			"2",
-//			"3",
-//			"4",
-//			"5",
-//			"6",
-//			"7",
-//			"8",
-//			"9",
-//			"10",
-//			"11",
-//			"12"
+			"3",
+			"4",
+			"5",
+			"6",
+			"7",
+			"8",
+			"9",
+			"10",
+			"11",
+			"12"
 	})
 	public int z_queryIndex;
 
 	@Param({
 			"MEDICAL_RECORDS",
-//			"SOCIAL_MEDIA",
-//			"LIBRARY",
-//			"ENGINEERING",
-//			"HIGHLY_CONNECTED",
-//			"TRAIN",
-//			"ELECTRICAL_GRID",
-//			"PHARMA",
-//			"ADAPTIVE_FILTER_PLACEMENT",
-//			"ANALYTICS",
-//			"EXPLORATION",
-//			"DATA_TRANSFORMATION"
-			// "SPARSE",
+			"SOCIAL_MEDIA",
+			"LIBRARY",
+			"ENGINEERING",
+			"HIGHLY_CONNECTED",
+			"TRAIN",
+			"ELECTRICAL_GRID",
+			"PHARMA",
+			"ADAPTIVE_FILTER_PLACEMENT",
+			"ANALYTICS",
+			"EXPLORATION",
+			"DATA_TRANSFORMATION",
+			 "SPARSE",
 	})
 	public String themeName;
 
@@ -228,7 +228,6 @@ public class ThemeQueryBenchmark {
 			configureIrExecution();
 			storeConfig = createStoreConfig();
 			store = new LmdbStore(directory, storeConfig);
-			store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 			repository = new SailRepository(store);
 			ensureDataLoadedAndValidated();
 			System.out.println("ensureDataLoadedAndValidated: " + setupTime);
@@ -604,10 +603,8 @@ public class ThemeQueryBenchmark {
 		}
 		storeConfig = createStoreConfig();
 		storeConfig.setIterationCacheSyncThreshold(0);
-		boolean buildSketches = sketchEstimatorEnabled || waitForSketchesEnabled();
-		storeConfig.setSketchEstimatorEnabled(buildSketches);
+		boolean buildSketches = storeConfig.getSketchEstimatorEnabled();
 		store = new LmdbStore(directory, storeConfig);
-		store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 		repository = new SailRepository(store);
 		if (buildSketches) {
 			BenchmarkJoinEstimatorSupport.prepareEstimatorForBulkLoad(repository, store);
@@ -624,7 +621,6 @@ public class ThemeQueryBenchmark {
 			System.gc();
 		}
 		store = new LmdbStore(directory, storeConfig);
-		store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 		repository = new SailRepository(store);
 		return signature;
 	}

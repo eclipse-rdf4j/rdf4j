@@ -226,6 +226,29 @@ class PackedCostCompletionContractTest {
 	}
 
 	@Test
+	void anUnauthenticatedBinaryFrameKeepsOnlyAConditionalLocalPeak() {
+		Fixture f = new Fixture();
+		var local = physical(1, 0, 0);
+		local.setPeakMemoryBytes(4096, 8192, 12288);
+		int left = f.program(0, 1, 1);
+		int right = f.program(0, 1, 1);
+		int completed = f.completions.completeBinary(f.vectors.importEstimate(local), local, left, right,
+				0, 0, PackedPhysicalJoinCosting.DEPENDENT_ITERATION, 1, 2);
+		int vector = f.completions.vectorId(completed);
+		int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		assertTrue(f.vectors.isKnown(vector, peak));
+		assertEquals(0, f.vectors.lower(vector, peak));
+		assertEquals(8192, f.vectors.point(vector, peak));
+		assertEquals(Double.POSITIVE_INFINITY, f.vectors.upper(vector, peak));
+		assertFalse(f.vectors.isKnown(vector, PackedCostDimensionRegistry.SOURCE_ROW_EVENTS));
+		int wrapper = f.completions.completeUnary(0, completed, false, 3);
+		int inherited = f.completions.vectorId(wrapper);
+		assertEquals(8192, f.vectors.point(inherited, peak));
+		assertEquals(0, f.vectors.lower(inherited, peak));
+		assertEquals(Double.POSITIVE_INFINITY, f.vectors.upper(inherited, peak));
+	}
+
+	@Test
 	void standaloneDependentRecipeCannotClaimAWholeLeftResourceDomain() {
 		Fixture f = new Fixture();
 		int left = f.program(0, 1.0d, 0.0d);

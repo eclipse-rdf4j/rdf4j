@@ -14,7 +14,12 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,13 +34,17 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostTestSupport;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -61,6 +70,191 @@ import org.junit.jupiter.api.io.TempDir;
 class LmdbAccessQuoteExecutionRegressionTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void onePlaneAccessPaysOnlyThatReadersBtreeTraversal(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true,
+				FrontierEstimatorMode.AUTHORITATIVE, "posc")) {
+			LmdbTestUtil.awaitPostReadyInitialization(fixture.store, 30L, java.util.concurrent.TimeUnit.SECONDS);
+			for (int plane : new int[] { FrontierLeafProbe.EXPLICIT, FrontierLeafProbe.INFERRED }) {
+				try (var read = fixture.read(plane, null, null)) {
+					StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE), Var.of("o"));
+					var call = PackedCostTestSupport.unaryOperator(PlanningGraphDomain.defaultGraph(),
+							new Filter(pattern, new ValueConstant(VF.createLiteral(true))));
+					double[] price = read.entry(null, (prepared, cascades) -> {
+						try (var session = read.model().openSession(call.query())) {
+							var selected = new PackedCostEstimate();
+							session.estimateLeaf(call.inputRelationId(), call.emptyContext(), selected);
+							TripleStore triples = read.runtime.physicalTripleStore();
+							var profile = triples.indexCostProfile(triples.borrowedPlanningTxn(), selected.indexName(),
+									plane == FrontierLeafProbe.EXPLICIT);
+							double expected = selected.sequentialRows() * profile.sequentialWorkPerRow()
+									+ selected.randomSeeks() * profile.randomSeekWork()
+									+ selected.iteratorOpens() + selected.resultRows();
+							assertNotNull(read.runtime.feedback(),
+									"the learned lifecycle must be active on this reader");
+							assertNotNull(selected.plannedStringMetric("optimizer.lifecycleState"),
+									"the lifecycle published its objective");
+							return new double[] { expected, selected.workRows(), selected.objectivePoint() };
+						} catch (java.io.IOException failure) {
+							throw new java.io.UncheckedIOException(failure);
+						}
+					});
+					assertEquals(price[0], price[1], "price uses the retained plane " + plane);
+					assertEquals(price[0], price[2], "memo objective prices the retained plane " + plane);
+				}
+			}
+		}
+	}
+
+	@Test
+	void optionalIndexComparisonKeepsTheIncumbentWhenWorkOrMemoryRunsOut(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true,
+				FrontierEstimatorMode.AUTHORITATIVE, "pocs,posc,spoc");
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			read.entry(null, (prepared, cascades) -> {
+				for (long limit : new long[] { 0L, 1L, 4L, Long.MAX_VALUE }) {
+					PackedProviderWork work = new PackedProviderWork() {
+						long remaining = limit;
+
+						@Override
+						public boolean tryReserve(long units) {
+							if (units > remaining) {
+								return false;
+							}
+							remaining -= units;
+							return true;
+						}
+
+						@Override
+						public long remainingWorkUnits() {
+							return remaining;
+						}
+					};
+					// The last case has ample work and refuses only retention.
+					var selector = new LmdbStatementIndexSelection(read.runtime, FrontierLeafProbe.EXPLICIT,
+							work, bytes -> limit != Long.MAX_VALUE);
+					var incumbent = new PackedCostEstimate();
+					incumbent.setRows(2D, 6D);
+					incumbent.setAccess(2, 0, 1, 2D, 1D, "posc", "fixture", "prefixScan");
+					incumbent.setLocalPhysicalCost(2D, 1D, 1D, 0D, 0D, 0D, 0D, 2D, 0D, 0D);
+					selector.select(2, incumbent);
+					assertEquals("posc", incumbent.indexName());
+					assertEquals(6D, incumbent.workRows());
+					selector.close();
+				}
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void qualifiedPrefixWithTooFewMismatchesForASkipCanBeatACoveringIndex(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true,
+				FrontierEstimatorMode.AUTHORITATIVE, "spoc,posc");
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE), Var.of("o"));
+			var call = PackedCostTestSupport.unaryOperator(PlanningGraphDomain.defaultGraph(),
+					new Filter(pattern, new ValueConstant(VF.createLiteral(true))));
+			for (String cheap : List.of("spoc", "posc")) {
+				LmdbEstimatorRuntime runtime = spy(read.runtime);
+				doAnswer(invocation -> new TripleStore.IndexCostProfile(
+						cheap.equals(invocation.getArgument(0)) ? 1.0d : 40.0d, 1.0d, 1))
+								.when(runtime)
+								.indexCostProfile(anyString(), eq(FrontierLeafProbe.EXPLICIT));
+				read.entry(null, (prepared, cascades) -> {
+					var model = new LmdbPackedCostModel(runtime, read.source.getSnapshotEpoch(), true, read.source,
+							read.strategy);
+					try (var session = model.openSession(call.query())) {
+						var selected = new PackedCostEstimate();
+						session.estimateLeaf(call.inputRelationId(), call.emptyContext(), selected);
+						assertEquals(cheap, selected.indexName(), "two explicit rows match on either traversal");
+						assertEquals(cheap.equals("spoc") ? 2 : 0, selected.missingLookupComponentMask());
+						assertEquals(2.0d, selected.sequentialRows());
+						assertEquals(1.0d, selected.randomSeeks());
+						assertEquals(2.0d, selected.outputRows());
+					}
+					return null;
+				});
+			}
+		}
+	}
+
+	@Test
+	void orderedStatementPricesOnlyPermutationsWithItsDeliveredOrder(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true,
+				FrontierEstimatorMode.AUTHORITATIVE, "opsc,posc,pocs");
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE),
+					Var.of("o", VF.createIRI("urn:population-owner:Patient")));
+			pattern.setOrder(pattern.getSubjectVar());
+			var call = PackedCostTestSupport.unaryOperator(PlanningGraphDomain.defaultGraph(),
+					new Filter(pattern, new ValueConstant(VF.createLiteral(true))));
+			for (String cheapCompatible : List.of("posc", "opsc")) {
+				LmdbEstimatorRuntime runtime = spy(read.runtime);
+				doAnswer(invocation -> {
+					String name = invocation.getArgument(0);
+					double price = name.equals("pocs") ? 1.0d : name.equals(cheapCompatible) ? 2.0d : 40.0d;
+					return new TripleStore.IndexCostProfile(price, 1.0d, 1);
+				}).when(runtime).indexCostProfile(anyString(), eq(FrontierLeafProbe.EXPLICIT));
+				read.entry(null, (prepared, cascades) -> {
+					var model = new LmdbPackedCostModel(runtime, read.source.getSnapshotEpoch(), true, read.source,
+							read.strategy);
+					try (var session = model.openSession(call.query())) {
+						var selected = new PackedCostEstimate();
+						session.estimateLeaf(call.inputRelationId(), call.emptyContext(), selected);
+						assertEquals(cheapCompatible, selected.indexName(),
+								"cheapest path retaining S,C encounter order");
+						assertEquals(2.0d, selected.outputRows());
+					}
+					return null;
+				});
+			}
+		}
+	}
+
+	@Test
+	void physicalPricesChooseBetweenEquallySelectiveConfiguredIndexes(@TempDir Path root) throws Exception {
+		try (var fixture = new LmdbFrontierReadOwnershipContractTest.Fixture(root, true,
+				FrontierEstimatorMode.AUTHORITATIVE, "spoc,posc,pocs");
+				var read = fixture.read(FrontierLeafProbe.EXPLICIT, null, null)) {
+			StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("p", RDF.TYPE), Var.of("o"));
+			var call = PackedCostTestSupport.unaryOperator(PlanningGraphDomain.defaultGraph(),
+					new Filter(pattern, new ValueConstant(VF.createLiteral(true))));
+			for (String cheap : List.of("pocs", "posc")) {
+				LmdbEstimatorRuntime priced = spy(read.runtime);
+				doAnswer(invocation -> {
+					String name = invocation.getArgument(0);
+					return new TripleStore.IndexCostProfile(cheap.equals(name) ? 1.0d : 40.0d, 1.0d, 1);
+				}).when(priced).indexCostProfile(anyString(), eq(FrontierLeafProbe.EXPLICIT));
+				PackedCostEstimate selected = read.entry(null, (prepared, cascades) -> {
+					var model = new LmdbPackedCostModel(priced, read.source.getSnapshotEpoch(), true,
+							read.source, read.strategy);
+					try (var session = model.openSession(call.query())) {
+						PackedCostEstimate estimate = new PackedCostEstimate();
+						session.estimateLeaf(call.inputRelationId(), call.emptyContext(), estimate);
+						return estimate;
+					}
+				});
+				assertEquals(2.0d, selected.outputRows(), "unchanged explicit-plane Frontier estimate");
+				assertEquals(cheap, selected.indexName(), "equal prefixes compete on their own storage work");
+				read.entry(null, (prepared, cascades) -> {
+					var generic = new DefaultEvaluationStrategy(read.source, null, null);
+					var model = new LmdbPackedCostModel(priced, read.source.getSnapshotEpoch(), true, read.source,
+							generic);
+					try (var session = model.openSession(call.query())) {
+						PackedCostEstimate ordinary = new PackedCostEstimate();
+						session.estimateLeaf(call.inputRelationId(), call.emptyContext(), ordinary);
+						String required = read.runtime.physicalTripleStore()
+								.preferredIndexAccessPath(2)
+								.indexFieldSequence();
+						assertEquals(required, ordinary.indexName(), "generic reader preserves its encounter order");
+					}
+					return null;
+				});
+			}
+		}
+	}
 
 	@Test
 	void isolatedFactorIsScannedForEveryUnrelatedInput(@TempDir Path root) throws Exception {

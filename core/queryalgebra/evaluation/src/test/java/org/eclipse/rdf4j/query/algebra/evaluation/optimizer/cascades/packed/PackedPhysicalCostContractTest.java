@@ -241,16 +241,62 @@ class PackedPhysicalCostContractTest {
 				result.decisionSummary().comparisonCompleteness());
 	}
 
-	@Test
-	void knownDependentWorkStillCompetesWithIndependentAlternatives() {
+	@ParameterizedTest
+	@ValueSource(ints = { 100, 1000 })
+	void knownDependentWorkStillCompetesWithIndependentAlternatives(int rightRows) {
 		int[] contextualCalls = { 0 };
-		PackedPlanningResult result = planJoinWithContextualWork(false, contextualCalls);
+		var fixture = joinWithContextualWork(false, contextualCalls, rightRows, false, true, true, false, false);
+		var hashBuilds = new java.util.ArrayList<Double>();
+		var hashProbes = new java.util.ArrayList<Double>();
+		PackedCostModel tracedCosts = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView view, int relation) {
+				return fixture.costs().estimateRows(view, relation);
+			}
+
+			@Override
+			public PackedCostSession openSession(PackedQueryView view) {
+				var scalar = fixture.costs().openSession(view);
+				return new PackedCostSession() {
+					@Override
+					public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+						scalar.estimateLeaf(relation, context, output);
+					}
+
+					@Override
+					public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+						scalar.appendFactor(relation, context, output);
+					}
+
+					@Override
+					public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+						scalar.refineOperator(relation, context, output);
+					}
+
+					@Override
+					public void refineIntermediateJoin(PackedCostContext context, PackedCostEstimate output) {
+						if ("independent-hash"
+								.equals(output.plannedStringMetric("optimizer.physicalJoinImplementation"))) {
+							hashBuilds.add(output.hashBuildRows());
+							hashProbes.add(output.hashProbeRows());
+						}
+					}
+				};
+			}
+		};
+		var result = PackedCascadesPlanner.optimize(fixture.source(), OptimizationGoal.root(), tracedCosts);
 		assertTrue(contextualCalls[0] > 0);
 		assertTrue(result.exactComplete());
-		assertEquals(PackedPlanDecisionSummary.ComparisonCompleteness.UNAVAILABLE_COST,
+		assertEquals(PackedPlanDecisionSummary.ComparisonCompleteness.COMPLETE,
 				result.decisionSummary().comparisonCompleteness());
-		assertEquals(PackedPlanDecisionSummary.BoundKind.BEST_KNOWN_UNBOUNDED,
+		assertEquals(PackedPlanDecisionSummary.BoundKind.VALID_LOWER_BOUND,
 				result.decisionSummary().boundKind());
+		if (rightRows == 100) {
+			assertTrue(hashBuilds.isEmpty(), "102 independent input rows fall below hash admission");
+		} else {
+			assertTrue(hashBuilds.contains(2d), "the independent alternative prices its smaller build side");
+			assertTrue(hashProbes.contains(3000d), "1,000 probe rows and 2,000 candidate pairs are priced");
+		}
 		assertTrue(result.totalPrice().isPresent());
 		assertEquals("dependent-iteration",
 				result.selectedPlan().getStringMetricPlanned("optimizer.physicalJoinImplementation"));
@@ -452,6 +498,17 @@ class PackedPhysicalCostContractTest {
 	private static PackedPlanningResult planJoinWithContextualWork(boolean unknown, int[] contextualCalls,
 			double secondRows, boolean optional, boolean optionalCondition, boolean explicitPhysicalCost,
 			boolean isolatedFactorContext, boolean disconnected) {
+		var fixture = joinWithContextualWork(unknown, contextualCalls, secondRows, optional, optionalCondition,
+				explicitPhysicalCost, isolatedFactorContext, disconnected);
+		return PackedCascadesPlanner.optimize(fixture.source(), OptimizationGoal.root(), fixture.costs());
+	}
+
+	private record JoinWork(TupleExpr source, PackedCostModel costs) {
+	}
+
+	private static JoinWork joinWithContextualWork(boolean unknown, int[] contextualCalls,
+			double secondRows, boolean optional, boolean optionalCondition, boolean explicitPhysicalCost,
+			boolean isolatedFactorContext, boolean disconnected) {
 		SimpleValueFactory values = SimpleValueFactory.getInstance();
 		StatementPattern first = new StatementPattern(Var.of("joinKey"),
 				Var.of("firstPredicate", values.createIRI("urn:first"), true, true), Var.of("firstValue"));
@@ -514,7 +571,7 @@ class PackedPhysicalCostContractTest {
 								new ValueConstant(values.createIRI("urn:firstValue")), Compare.CompareOp.EQ))
 						: new LeftJoin(first, second)
 				: new Join(first, second);
-		return PackedCascadesPlanner.optimize(source, OptimizationGoal.root(), model);
+		return new JoinWork(source, model);
 	}
 
 	@Test

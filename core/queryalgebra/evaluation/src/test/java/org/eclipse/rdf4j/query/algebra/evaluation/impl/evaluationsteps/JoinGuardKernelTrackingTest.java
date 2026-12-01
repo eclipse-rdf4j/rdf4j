@@ -43,19 +43,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
 
-/**
- * Review finding 3.7.5 (c), the "observer effect": a join whose runtime telemetry or cost-feedback tracking is enabled
- * never selects the count-only bound-statement guard kernels ({@code BoundStatementPattern*JoinIteration}); it runs the
- * generic {@code JoinIterator} instead. Cost-feedback tracking is enabled on every packed-plan node with a finite
- * contract prediction, so exactly the executions LEO learns from run the iterating kernel.
- * <p>
- * These tests pin the two facts the LEO-side assessment rests on: (1) the kernel switch happens (characterisation of
- * the current executor behaviour, owned by the execution-operator work package), and (2) it is result-neutral - the
- * tracked and untracked kernels return the same multiset, including duplicate statements in several contexts - while
- * the generic join evaluates its prepared right operand and reports its returned rows. A fully bound statement step may
- * independently obtain those rows from its count/cache path; declining a join guard does not require a physical
- * statement cursor or turn returned-row telemetry into a source-scan quantity.
- */
+/** Verifies that telemetry retains the streaming statement lookups, cached rows, and full join multiplicity. */
 class JoinGuardKernelTrackingTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -74,31 +62,25 @@ class JoinGuardKernelTrackingTest {
 	private static final int LEFT_ROWS = 3;
 
 	@Test
-	void rightBoundStatementGuardIsDeclinedUnderCostFeedbackTrackingWithoutChangingResults() {
+	void rightBoundStatementRetainsLookupsAndMultiplicityUnderTracking() {
 		Supplier<Join> join = () -> new Join(boundLeft(false), sp("s", "p", "o"));
 
 		Execution untracked = execute(join.get(), false, false, EmptyBindingSet.getInstance());
 		Execution costFeedback = execute(join.get(), true, false, EmptyBindingSet.getInstance());
 		Execution resultSize = execute(join.get(), false, true, EmptyBindingSet.getInstance());
 
-		assertEquals("BoundStatementPatternJoinIteration", untracked.algorithm);
-		assertEquals("JoinIterator", costFeedback.algorithm, "observer effect: tracking declines the guard kernel");
-		assertEquals("JoinIterator", resultSize.algorithm, "observer effect: tracking declines the guard kernel");
 		assertEquals(LEFT_ROWS * 2, untracked.rows.values().stream().mapToInt(Integer::intValue).sum(),
 				"every left row joins the two stored copies of (s p o)");
-		assertEquals(untracked.rows, costFeedback.rows, "the kernel switch must be result-neutral");
-		assertEquals(untracked.rows, resultSize.rows, "the kernel switch must be result-neutral");
-		assertEquals(0, untracked.statementLookups, "the guard kernel only counts");
-		assertEquals(0, costFeedback.statementLookups,
-				"the generic join still permits the statement step's independent fully bound count path");
-		assertEquals(1, costFeedback.statementCounts, "identical fully bound statements reuse one cached count");
-		assertEquals(1, resultSize.statementCounts, "result-size tracking retains the same statement count path");
+		for (Execution run : List.of(untracked, costFeedback, resultSize)) {
+			assertStreamingReads(run, 1);
+			assertEquals(untracked.rows, run.rows);
+		}
 		assertEquals(LEFT_ROWS * 2L, resultSize.rightResultSizeActual,
-				"only the iterating kernel reports the right operand's rows to the telemetry");
+				"returned-row telemetry includes cached duplicate rows");
 	}
 
 	@Test
-	void leftBoundStatementGuardIsDeclinedUnderCostFeedbackTrackingWithoutChangingResults() {
+	void leftBoundStatementRetainsLookupsAndMultiplicityUnderTracking() {
 		QueryBindingSet input = new QueryBindingSet();
 		input.addBinding("s", S);
 		input.addBinding("p", P);
@@ -108,25 +90,31 @@ class JoinGuardKernelTrackingTest {
 		Execution untracked = execute(join.get(), false, false, input);
 		Execution costFeedback = execute(join.get(), true, false, input);
 
-		assertEquals("BoundStatementPatternLeftJoinIteration", untracked.algorithm);
-		assertEquals("JoinIterator", costFeedback.algorithm, "observer effect: tracking declines the guard kernel");
+		assertStreamingReads(untracked, 1);
+		assertStreamingReads(costFeedback, 1);
 		assertEquals(2 * 2, untracked.rows.values().stream().mapToInt(Integer::intValue).sum(),
 				"two stored copies of the bound left statement times two right rows");
-		assertEquals(untracked.rows, costFeedback.rows, "the kernel switch must be result-neutral");
+		assertEquals(untracked.rows, costFeedback.rows);
 	}
 
 	@Test
-	void guardChainIsDeclinedUnderCostFeedbackTrackingWithoutChangingResults() {
+	void boundStatementChainRetainsLookupsAndMultiplicityUnderTracking() {
 		Supplier<Join> join = () -> new Join(boundLeft(true), new Join(sp("s", "p", "o"), sp("s", "p2", "o2")));
 
 		Execution untracked = execute(join.get(), false, false, EmptyBindingSet.getInstance());
 		Execution costFeedback = execute(join.get(), true, false, EmptyBindingSet.getInstance());
 
-		assertEquals("BoundStatementPatternGuardJoinIteration", untracked.algorithm);
-		assertEquals("JoinIterator", costFeedback.algorithm, "observer effect: tracking declines the guard kernel");
+		assertStreamingReads(untracked, 2);
+		assertStreamingReads(costFeedback, 2);
 		assertEquals(LEFT_ROWS * 2, untracked.rows.values().stream().mapToInt(Integer::intValue).sum(),
 				"each left row: two copies of (s p o) times one (s p2 o2)");
-		assertEquals(untracked.rows, costFeedback.rows, "the kernel switch must be result-neutral");
+		assertEquals(untracked.rows, costFeedback.rows);
+	}
+
+	private static void assertStreamingReads(Execution execution, int lookups) {
+		assertEquals("JoinIterator", execution.algorithm);
+		assertEquals(lookups, execution.statementLookups, "each distinct bound lookup opens one statement cursor");
+		assertEquals(0, execution.statementCounts);
 	}
 
 	private static Execution execute(Join join, boolean costFeedbackTracking, boolean trackResultSize,

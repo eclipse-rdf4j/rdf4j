@@ -257,7 +257,7 @@ final class LmdbPropertyPathEstimator {
 		return finiteNonNegative(result);
 	}
 
-	private static ArbitraryPathWork pathWork(double directRows, long minLength, double distinctSubjects,
+	static ArbitraryPathWork pathWork(double directRows, long minLength, double distinctSubjects,
 			double distinctObjects, boolean subjectBound, boolean objectBound, double invocationCount,
 			double conditionedFirstStep) {
 		double direct = finiteNonNegative(directRows);
@@ -302,10 +302,55 @@ final class LmdbPropertyPathEstimator {
 				saturatingAdd(identityIterations, stepLookups));
 	}
 
+	/**
+	 * Forecasts the direct-edge scan and expansion of the smaller current frontier over the same finite model horizon
+	 * as single-source costing.
+	 */
+	static ArbitraryPathWork bidirectionalWork(double firstOutgoing, double firstIncoming, double rows,
+			double distinctSubjects, double distinctObjects, long minLength, int steps, boolean directEdge,
+			double invocations) {
+		double candidateRows = firstOutgoing;
+		double lookups = steps;
+		double expansions = 1d;
+		if (!directEdge) {
+			double forward = 1d;
+			double reverse = 1d;
+			double visitedForward = 1d;
+			double visitedReverse = 1d;
+			boolean firstForward = true;
+			boolean firstReverse = true;
+			for (int depth = 0; depth < modelledDepth(minLength) && forward > 0d && reverse > 0d; depth++) {
+				if (forward <= reverse) {
+					double edges = firstForward ? firstOutgoing : forward * rows / distinctSubjects;
+					candidateRows += edges;
+					expansions += forward;
+					lookups += steps * forward;
+					forward = Math.min(edges, Math.max(0d, distinctObjects - visitedForward));
+					visitedForward += forward;
+					firstForward = false;
+				} else {
+					double edges = firstReverse ? firstIncoming : reverse * rows / distinctObjects;
+					candidateRows += edges;
+					expansions += reverse;
+					lookups += steps * reverse;
+					reverse = Math.min(edges, Math.max(0d, distinctSubjects - visitedReverse));
+					visitedReverse += reverse;
+					firstReverse = false;
+				}
+			}
+		}
+		return new ArbitraryPathWork(saturatingMultiply(candidateRows, invocations),
+				saturatingMultiply(lookups, invocations), saturatingMultiply(expansions, invocations));
+	}
+
+	private static long modelledDepth(long minLength) {
+		return Math.min(MAX_MODELLED_DEPTH, Math.max(4L, minLength + 3L));
+	}
+
 	private static double reachableCandidateRows(double firstStep, double fanout, long minLength, double cap) {
 		double candidates = 0.0d;
 		double depthRows = finiteNonNegative(firstStep);
-		long finalDepth = Math.min(MAX_MODELLED_DEPTH, Math.max(4L, minLength + 3L));
+		long finalDepth = modelledDepth(minLength);
 		for (long depth = 1L; depth <= finalDepth; depth++) {
 			candidates = saturatingAdd(candidates, depthRows);
 			depthRows = saturatingMultiply(depthRows, fanout);
@@ -502,6 +547,6 @@ final class LmdbPropertyPathEstimator {
 		return finiteNonNegative(left * right);
 	}
 
-	private record ArbitraryPathWork(double candidateRows, double stepLookups, double expansionIterations) {
+	record ArbitraryPathWork(double candidateRows, double stepLookups, double expansionIterations) {
 	}
 }

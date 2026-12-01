@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierEvidenceBundle;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierMemoryLimitException;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDisposition;
@@ -29,6 +30,15 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDi
  */
 @Experimental
 public interface PackedCostSession extends AutoCloseable {
+
+	/**
+	 * Converts a complete comparable physical root's objective to predicted execution nanoseconds, or returns -1 when
+	 * its units or coverage are unknown. Called during AUTO admission. Must be a pure constant-time conversion, with no
+	 * provider queries or allocations.
+	 */
+	default long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
+		return -1L;
+	}
 
 	/**
 	 * Binds the current search's borrowed optional retention owner before any provider callback. Old providers ignore
@@ -69,6 +79,28 @@ public interface PackedCostSession extends AutoCloseable {
 
 	/** Refines a completed non-leaf operator after its input estimates are available. */
 	void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output);
+
+	/** Opts in to the independent MINUS RHS quote and its replay lineage. */
+	@InternalUseOnly
+	default boolean wantsIndependentRightCost() {
+		return false;
+	}
+
+	/**
+	 * Opt in to the actual physical child for a unary region. This hot-path capability check reads operator tags and
+	 * session configuration only. The subsequent refinement owns the work and memory for obtaining store evidence.
+	 */
+	default boolean wantsSelectedInput(int relationId) {
+		return false;
+	}
+
+	default boolean wantsSelectedInputAlternatives(int relationId) {
+		return wantsSelectedInput(relationId);
+	}
+
+	default boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return wantsSelectedInputAlternatives(relationId);
+	}
 
 	/**
 	 * Retains query-local evidence across a physical join introduced by enumeration rather than backed by a source
@@ -189,6 +221,21 @@ final class ScalarPackedCostSession implements PackedCostSession {
 	ScalarPackedCostSession(PackedCostModel model, PackedQueryView query) {
 		this.model = model;
 		this.query = query;
+	}
+
+	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return model.wantsSelectedInput(query, relationId);
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return model.wantsSelectedInputAlternatives(query, relationId);
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return model.wantsCorrelatedInputAlternatives(query, relationId);
 	}
 
 	@Override
@@ -314,9 +361,29 @@ final class WorkAdmittedPackedCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return delegate.wantsSelectedInput(relationId);
+	}
+
+	@Override
+	public boolean wantsIndependentRightCost() {
+		return delegate.wantsIndependentRightCost();
+	}
+
+	@Override
 	public double objectiveScore(PackedCostEstimate estimate) {
 		work.require(1L);
 		return delegate.objectiveScore(estimate);
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return delegate.wantsSelectedInputAlternatives(relationId);
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return delegate.wantsCorrelatedInputAlternatives(relationId);
 	}
 
 	@Override
@@ -341,6 +408,11 @@ final class WorkAdmittedPackedCostSession implements PackedCostSession {
 	public FrontierEvidenceBundle detachEvidence(int[] evidenceStateIds) {
 		work.require(1L);
 		return delegate.detachEvidence(evidenceStateIds);
+	}
+
+	@Override
+	public long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
+		return delegate.estimatedRootExecutionNanos(rootObjective, rootRows);
 	}
 
 	@Override
@@ -518,6 +590,26 @@ final class EventSourcingPackedCostSession implements PackedCostSession {
 		return delegate.supportsPhysicalJoinRefinement();
 	}
 
+	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return delegate.wantsSelectedInput(canonicalContextualOperatorRelationId(relationId));
+	}
+
+	@Override
+	public boolean wantsIndependentRightCost() {
+		return delegate.wantsIndependentRightCost();
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return delegate.wantsSelectedInputAlternatives(canonicalContextualOperatorRelationId(relationId));
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return delegate.wantsCorrelatedInputAlternatives(canonicalContextualOperatorRelationId(relationId));
+	}
+
 	void refinePhysicalJoin(int implementation, PackedCostContext context, PackedCostEstimate output) {
 		/*
 		 * Replay reconstructs the provider input vector rather than the derived physical annotations. Re-stamp the
@@ -599,6 +691,11 @@ final class EventSourcingPackedCostSession implements PackedCostSession {
 		} catch (FrontierMemoryLimitException insufficientMemory) {
 			throw resourceLimit(insufficientMemory);
 		}
+	}
+
+	@Override
+	public long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
+		return delegate.estimatedRootExecutionNanos(rootObjective, rootRows);
 	}
 
 	@Override
@@ -757,8 +854,28 @@ final class ProofAwarePackedCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return delegate.wantsSelectedInput(relationId);
+	}
+
+	@Override
+	public boolean wantsIndependentRightCost() {
+		return delegate.wantsIndependentRightCost();
+	}
+
+	@Override
 	public double objectiveScore(PackedCostEstimate estimate) {
 		return delegate.objectiveScore(estimate);
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return delegate.wantsSelectedInputAlternatives(relationId);
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return delegate.wantsCorrelatedInputAlternatives(relationId);
 	}
 
 	@Override
@@ -779,6 +896,11 @@ final class ProofAwarePackedCostSession implements PackedCostSession {
 	@Override
 	public FrontierEvidenceBundle detachEvidence(int[] evidenceStateIds) {
 		return delegate.detachEvidence(evidenceStateIds);
+	}
+
+	@Override
+	public long estimatedRootExecutionNanos(double rootObjective, double rootRows) {
+		return delegate.estimatedRootExecutionNanos(rootObjective, rootRows);
 	}
 
 	@Override

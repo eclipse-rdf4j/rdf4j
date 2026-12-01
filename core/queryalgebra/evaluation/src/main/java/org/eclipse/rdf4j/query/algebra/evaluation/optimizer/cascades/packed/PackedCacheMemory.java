@@ -19,6 +19,7 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
 /**
@@ -83,6 +84,15 @@ public final class PackedCacheMemory {
 		}
 	}
 
+	static void statementIndex(RetainedMemoryAccount account, PackedCostEstimate.StatementIndexSelection selected) {
+		if (account.add(selected, 40L)) {
+			string(account, selected.indexName());
+			if (selected.source() != null) {
+				selected.source().accountRetainedMemory(account);
+			}
+		}
+	}
+
 	static boolean object(Object value, RetainedMemoryAccount account, PackedStatementPatternSemanticsCodec codec) {
 		if (value == null) {
 			return true;
@@ -90,8 +100,38 @@ public final class PackedCacheMemory {
 		if (value instanceof Value model) {
 			return codec.accountCacheValue(model, account);
 		}
+		if (value instanceof QueryEvaluationUtility.FunctionBinding binding) {
+			if (!binding.detachable()) {
+				return false;
+			}
+			binding.accountRetainedMemory(account);
+			return true;
+		}
 		if (value instanceof String text) {
 			string(account, text);
+			return true;
+		}
+		if (value instanceof PackedCostEstimate.StatementIndexSelection selected) {
+			statementIndex(account, selected);
+			return true;
+		}
+		if (value instanceof PackedPhysicalInput.Invocation input) {
+			if (account.add(input, 32L)) {
+				if (input.child() != null) {
+					input.child().accountRetainedMemory(account);
+				}
+				if (input.independentRight() != null) {
+					input.independentRight().accountRetainedMemory(account);
+				}
+				return object(input.accessMetadata(), account, codec);
+			}
+			return true;
+		}
+		if (value instanceof PackedCostEstimate.OperatorAccess region) {
+			if (account.add(region, 32L)) {
+				string(account, region.indexName());
+				region.choice().accountRetainedMemory(account);
+			}
 			return true;
 		}
 		if (value instanceof PackedStatementPatternSemanticsCodec.Content content) {

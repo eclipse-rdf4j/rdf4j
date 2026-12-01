@@ -133,6 +133,11 @@ class NativeSealedPathProjectionTest {
 
 	static Stream<Arguments> admitted() {
 		return Stream.of(
+				// An object-only key: both operands are stored values of one dictionary, compared by id on both routes.
+				Arguments.of("object-only join of path object with pattern object",
+						"SELECT ?o ?x WHERE { :n0 :p+ ?o . ?x :q ?o }"),
+				Arguments.of("zero-length path object joined on a pattern object only",
+						"SELECT ?o ?x WHERE { :n0 :p* ?o . ?x :q ?o }"),
 				Arguments.of("<c> :p+ ?o", "SELECT ?o WHERE { :n0 :p+ ?o }"),
 				Arguments.of("<c> :p+ ?o (cycle)", "SELECT ?o WHERE { :n1 :p+ ?o }"),
 				Arguments.of("?s :p+ <c>", "SELECT ?s WHERE { ?s :p+ :n4 }"),
@@ -152,26 +157,20 @@ class NativeSealedPathProjectionTest {
 						"SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }"));
 	}
 
-	static Stream<Arguments> refused() {
+	/** An endpoint the store does not hold has an id of the plan's own catalog; the rows decode through it. */
+	static Stream<Arguments> absentEndpoint() {
 		return Stream.of(
-				Arguments.of("?s :p* ?o", "SELECT ?s ?o WHERE { ?s :p* ?o }"),
 				Arguments.of("<absent> :p* ?o", "SELECT ?o WHERE { :absent :p* ?o }"),
 				Arguments.of("?s :p* <absent>", "SELECT ?s WHERE { ?s :p* :absent }"),
-				Arguments.of("<n9> :p* ?o (stored only as an object)", "SELECT ?o WHERE { :n9 :p* ?o }"),
-				Arguments.of("<c> (:p|^:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }"),
-				Arguments.of("<c> (:p/:q)+ ?o", "SELECT ?o WHERE { :n0 (:p/:q)+ ?o }"),
-				Arguments.of("?s (:p|:q)+ <d>", "SELECT ?s WHERE { ?s (:p|:q)+ :n4 }"),
-				Arguments.of("<c> :p* <c>", "SELECT * WHERE { :n3 :p* :n3 }"),
+				Arguments.of("absent constant endpoint", "SELECT ?o WHERE { :absent :p+ ?o }"));
+	}
+
+	static Stream<Arguments> refused() {
+		return Stream.of(
 				Arguments.of("<c> :p? ?o", "SELECT ?o WHERE { :n0 :p? ?o }"),
 				Arguments.of("GRAPH <g>", "SELECT ?o WHERE { GRAPH :g { :n2 :p+ ?o } }"),
-				Arguments.of("GRAPH ?g", "SELECT ?g ?o WHERE { GRAPH ?g { :n2 :p+ ?o } }"),
-				Arguments.of("absent constant endpoint", "SELECT ?o WHERE { :absent :p+ ?o }"),
 				Arguments.of("literal constant endpoint", "SELECT ?s WHERE { ?s :p+ \"leaf\" }"),
 				Arguments.of("FROM", "SELECT ?o FROM :g WHERE { :n2 :p+ ?o }"),
-				Arguments.of("object-only join of path object with pattern object",
-						"SELECT ?o ?x WHERE { :n0 :p+ ?o . ?x :q ?o }"),
-				Arguments.of("zero-length path object joined on a pattern object only",
-						"SELECT ?o ?x WHERE { :n0 :p* ?o . ?x :q ?o }"),
 				Arguments.of("FROM NAMED", "SELECT ?o FROM NAMED :g WHERE { :n2 :p+ ?o }"));
 	}
 
@@ -185,6 +184,15 @@ class NativeSealedPathProjectionTest {
 		String line = explain.substring(at,
 				explain.indexOf('\n', at) < 0 ? explain.length() : explain.indexOf('\n', at));
 		assertTrue(line.contains("Path"), "a native path plan inside the sealed projection: " + line);
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("absentEndpoint")
+	void anEndpointTheStoreDoesNotHoldIsSealedWithTheOrdinaryBagAndFacts(String label, String query) {
+		assertEquals(bag(query, false, null), bag(query, true, null), "native bag equals ordinary bag: " + label);
+		assertTrue(explain(query, null).contains("SealedProjection("), "sealed: " + label);
+		assertEquals(rowsWithProvenance(repository, query, false), rowsWithProvenance(repository, query, true),
+				"row provenance: " + label);
 	}
 
 	@ParameterizedTest(name = "{0}")
@@ -244,6 +252,16 @@ class NativeSealedPathProjectionTest {
 	/** Shapes whose route is reported rather than prescribed: the bag and the provenance must match either way. */
 	static Stream<Arguments> reported() {
 		return Stream.of(
+				// General paths of a real dictionary (zero-length with a variable or object-only endpoint, mixed
+				// directions, a closure of a sequence, alternatives ending in a constant) and a GRAPH variable.
+				Arguments.of("?s :p* ?o", "SELECT ?s ?o WHERE { ?s :p* ?o }"),
+				Arguments.of("<n9> :p* ?o (stored only as an object)", "SELECT ?o WHERE { :n9 :p* ?o }"),
+				Arguments.of("<c> (:p|^:q)+ ?o", "SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }"),
+				Arguments.of("<c> (:p/:q)+ ?o", "SELECT ?o WHERE { :n0 (:p/:q)+ ?o }"),
+				Arguments.of("?s (:p|:q)+ <d>", "SELECT ?s WHERE { ?s (:p|:q)+ :n4 }"),
+				Arguments.of("GRAPH ?g", "SELECT ?g ?o WHERE { GRAPH ?g { :n2 :p+ ?o } }"),
+				// Two constant endpoints: the planner may prove the pattern empty or a single row before any path runs.
+				Arguments.of("<c> :p* <c>", "SELECT * WHERE { :n3 :p* :n3 }"),
 				Arguments.of("inverse ?s ^:p+ ?o", "SELECT ?s ?o WHERE { ?s ^:p+ ?o }"),
 				Arguments.of("inverse <c> ^:p+ ?o", "SELECT ?o WHERE { :n4 ^:p+ ?o }"),
 				Arguments.of("OPTIONAL path", "SELECT ?s ?v ?o WHERE { ?s :q ?v OPTIONAL { ?s :p+ ?o } }"),

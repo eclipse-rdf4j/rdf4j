@@ -55,9 +55,62 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private Charge labelSynopsisRoutingCharge;
 	private static final Object LABEL_SYNOPSIS_REFUSED = new Object();
 	private Object[] nodeDomainSynopsisStates;
+	// Published by an executing reader. Planning can observe an already-built summary without claiming its budget,
+	// waiting for an in-flight construction or touching the immutable root/quad data.
+	private volatile int explicitIncomingDatatypeGroups = -1;
+	private volatile int inferredIncomingDatatypeGroups = -1;
 	private Charge nodeDomainSynopsisRoutingCharge;
 	private static final Object NODE_DOMAIN_SYNOPSIS_REFUSED = new Object();
 	private Object[] nodeDomainPresenceStates;
+
+	private record DomainWork(long outOut, long outIn, long inOut, long inIn) {
+		long at(boolean leftSubject, boolean rightSubject) {
+			return leftSubject ? rightSubject ? outOut : outIn : rightSubject ? inOut : inIn;
+		}
+	}
+
+	private volatile DomainWork explicitDomainWork, inferredDomainWork;
+
+	long retainedDomainWork(boolean explicit, boolean leftSubject, boolean rightSubject) {
+		DomainWork work = explicit ? explicitDomainWork : inferredDomainWork;
+		return work == null ? -1L : work.at(leftSubject, rightSubject);
+	}
+
+	/** Called under the existing build lock once a retained read view has actually become available. */
+	private void publishDomainWork(int plane) {
+		boolean explicit = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
+				|| plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		int out = explicit ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT : LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED;
+		int in = explicit ? LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT : LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
+		var outgoing = retainedSynopsis(out);
+		var incoming = retainedSynopsis(in);
+		DomainWork work = new DomainWork(LmdbNodeDomainIntersection.retainedWork(outgoing, outgoing),
+				LmdbNodeDomainIntersection.retainedWork(outgoing, retainedPresence(in, incoming)),
+				LmdbNodeDomainIntersection.retainedWork(incoming, retainedPresence(out, outgoing)),
+				LmdbNodeDomainIntersection.retainedWork(incoming, incoming));
+		if (explicit) {
+			explicitDomainWork = work;
+		} else {
+			inferredDomainWork = work;
+		}
+	}
+
+	private LmdbNodeDomainSynopsis retainedSynopsis(int plane) {
+		return nodeDomainSynopsisStates != null && nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis s
+				? s
+				: null;
+	}
+
+	private NativeLmdbQuerySource.NodeDomainPresence retainedPresence(int plane, LmdbNodeDomainSynopsis synopsis) {
+		if (synopsis != null) {
+			return synopsis;
+		}
+		return nodeDomainPresenceStates != null
+				&& nodeDomainPresenceStates[plane] instanceof LmdbNodeDomainPresence presence
+						? presence
+						: null;
+	}
+
 	private Charge nodeDomainPresenceRoutingCharge;
 	private static final Object NODE_DOMAIN_PRESENCE_REFUSED = new Object();
 
@@ -237,6 +290,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		LmdbNodeDomainSynopsis synopsis = remaining <= 0L ? null
 				: LmdbNodeDomainSynopsis.build(this, plane, account, remaining);
 		nodeDomainSynopsisStates[plane] = synopsis == null ? NODE_DOMAIN_SYNOPSIS_REFUSED : synopsis;
+		if (synopsis != null) {
+			publishDomainWork(plane);
+		}
 		return synopsis;
 	}
 
@@ -264,6 +320,9 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		LmdbNodeDomainPresence presence = remaining <= 0L ? null
 				: LmdbNodeDomainPresence.build(this, plane, account, remaining);
 		nodeDomainPresenceStates[plane] = presence == null ? NODE_DOMAIN_PRESENCE_REFUSED : presence;
+		if (presence != null) {
+			publishDomainWork(plane);
+		}
 		return presence;
 	}
 
@@ -275,7 +334,19 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 			return null;
 		}
 		long remaining = remainingSynopsisBytes(account);
-		return synopsis.datatypeSummary(lookup, observer, account, remaining);
+		var summary = synopsis.datatypeSummary(lookup, observer, account, remaining);
+		if (summary != null) {
+			if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT) {
+				explicitIncomingDatatypeGroups = summary.groupCount();
+			} else if (plane == LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED) {
+				inferredIncomingDatatypeGroups = summary.groupCount();
+			}
+		}
+		return summary;
+	}
+
+	int retainedIncomingDatatypeGroups(boolean explicit) {
+		return explicit ? explicitIncomingDatatypeGroups : inferredIncomingDatatypeGroups;
 	}
 
 	private boolean allocateNodeDomainSynopsisRouting(LmdbAdjacencyMemoryAccount account) {

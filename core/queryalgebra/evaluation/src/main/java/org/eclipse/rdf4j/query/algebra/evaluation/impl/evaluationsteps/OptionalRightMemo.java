@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -53,6 +54,8 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
  * cell budgets. When almost every key is new the memo disables itself, because capturing could never pay off.
  */
 final class OptionalRightMemo {
+	private static final Runnable NO_POLL = () -> {
+	};
 	private static final int MAX_CELLS_PER_RUN = 1 << 14;
 	// Completed runs are retained in two independent pools so that large runs never evict small ones.
 	private static final int MAX_RETAINED_SMALL_CELLS = 1 << 16;
@@ -78,17 +81,23 @@ final class OptionalRightMemo {
 		}
 	}
 
-	private record Entry(Key key, List<Value[]> rows, int cells, Object replayOwner) {
+	private record CapturedRow(Value[] additions, Set<String> localWrites, boolean tracked) {
+	}
+
+	private record Entry(Key key, List<CapturedRow> rows, int cells, Object replayOwner) {
 	}
 
 	/** Stored keys own immutable values; the reusable probe borrows a left row's values for one lookup. */
 	private static final class Key {
 		private final Object[] values;
+		private final byte[] origins;
+		private boolean tracked;
 		private int hash;
 		private boolean indexable;
 
-		Key(int width) {
+		Key(int width, int originWidth) {
 			values = new Object[width];
+			origins = new byte[originWidth];
 		}
 
 		@Override
@@ -98,11 +107,15 @@ final class OptionalRightMemo {
 
 		@Override
 		public boolean equals(Object other) {
-			return this == other || other instanceof Key key && Arrays.equals(values, key.values);
+			return this == other || other instanceof Key key && tracked == key.tracked
+					&& Arrays.equals(origins, key.origins) && Arrays.equals(values, key.values);
 		}
 	}
 
 	private final Slot[] slots;
+	private final String[] originNames;
+	private final Set<String> allowedWrites;
+	private final int cellsPerRow;
 	private final QueryEvaluationContext context;
 	private final Runnable checkSnapshot;
 	private final Function<Value, Value> captureValue;
@@ -120,9 +133,11 @@ final class OptionalRightMemo {
 	private Key probe;
 	private long published;
 
-	private OptionalRightMemo(Set<String> names, QueryEvaluationContext context, Runnable checkSnapshot,
-			Function<Value, Value> captureValue, LeftJoin join) {
+	private OptionalRightMemo(Set<String> names, Set<String> originNames, QueryEvaluationContext context,
+			Runnable checkSnapshot, Function<Value, Value> captureValue, LeftJoin join) {
 		this.context = context;
+		this.originNames = originNames.toArray(String[]::new);
+		this.allowedWrites = Set.copyOf(originNames);
 		this.checkSnapshot = checkSnapshot;
 		this.captureValue = captureValue;
 		this.canonicalKeys = captureValue instanceof ReplayValueCapturer keys ? keys : null;
@@ -132,7 +147,9 @@ final class OptionalRightMemo {
 		this.slots = names.stream()
 				.map(name -> new Slot(context.getValue(name), context.hasBinding(name), context.setBinding(name)))
 				.toArray(Slot[]::new);
-		this.maxRows = MAX_CELLS_PER_RUN / (slots.length + ROW_OVERHEAD_CELLS);
+		// Charge the result carrier, its value array and an immutable name set even when adjacent rows share it.
+		this.cellsPerRow = ROW_OVERHEAD_CELLS + 4 + slots.length + 2 * originNames.size();
+		this.maxRows = MAX_CELLS_PER_RUN / cellsPerRow;
 	}
 
 	private static int[] replaySlots(IndexedLayout layout, Set<String> names) {
@@ -159,10 +176,11 @@ final class OptionalRightMemo {
 			return null;
 		}
 		Set<String> observedNames = new LinkedHashSet<>();
-		if (!collectPureOperandNames(right, observedNames) || observedNames.size() > MAX_CELLS_PER_RUN) {
+		Set<String> originNames = new LinkedHashSet<>();
+		if (!collectPureOperandNames(right, observedNames, originNames) || originNames.size() > MAX_CELLS_PER_RUN) {
 			return null;
 		}
-		return new OptionalRightMemo(observedNames, context, checkSnapshot, captureValue, join);
+		return new OptionalRightMemo(observedNames, originNames, context, checkSnapshot, captureValue, join);
 	}
 
 	/**
@@ -170,7 +188,7 @@ final class OptionalRightMemo {
 	 * preserve incoming bindings, including unrelated passthrough values. An arm's graph and dataset must be completely
 	 * supplied by the unchanged evaluation context.
 	 */
-	private static boolean collectPureOperandNames(TupleExpr operand, Set<String> names) {
+	private static boolean collectPureOperandNames(TupleExpr operand, Set<String> names, Set<String> originNames) {
 		if (TupleExprs.isVariableScopeChange(operand)) {
 			return false;
 		}
@@ -178,6 +196,8 @@ final class OptionalRightMemo {
 			if (pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null) {
 				return false;
 			}
+			// Even a constant statement operand can own a hidden origin name.
+			originNames.addAll(pattern.getBindingNames());
 			for (Var var : pattern.getVarList()) {
 				if (!var.isConstant()) {
 					names.add(var.getName());
@@ -186,12 +206,12 @@ final class OptionalRightMemo {
 			return true;
 		}
 		if (operand instanceof Join inner) {
-			return collectPureOperandNames(inner.getLeftArg(), names)
-					&& collectPureOperandNames(inner.getRightArg(), names);
+			return collectPureOperandNames(inner.getLeftArg(), names, originNames)
+					&& collectPureOperandNames(inner.getRightArg(), names, originNames);
 		}
 		if (operand instanceof LeftJoin optional && !optional.hasCondition()) {
-			return collectPureOperandNames(optional.getLeftArg(), names)
-					&& collectPureOperandNames(optional.getRightArg(), names);
+			return collectPureOperandNames(optional.getLeftArg(), names, originNames)
+					&& collectPureOperandNames(optional.getRightArg(), names, originNames);
 		}
 		return false;
 	}
@@ -213,7 +233,7 @@ final class OptionalRightMemo {
 		return LeftJoinIterator.getInstance(left, bindings, new Scope(right));
 	}
 
-	private void readKey(Key key, BindingSet row) {
+	private void readKey(Key key, BindingSet row, Scope scope) {
 		boolean indexable = canonicalKeys != null;
 		int hash = 1;
 		for (int column = 0; column < slots.length; column++) {
@@ -230,26 +250,36 @@ final class OptionalRightMemo {
 			}
 		}
 		// This is only a bucket selector. Key.equals still checks every RDF term and unbound slot exactly.
-		key.hash = hash;
+		key.tracked = BindingSetOrigin.isTrackedInput(row);
+		System.arraycopy(scope.origins(row), 0, key.origins, 0, originNames.length);
+		key.hash = 31 * hash + Arrays.hashCode(key.origins);
 		key.indexable = indexable;
 	}
 
-	private static boolean matches(Slot[] slots, Object[] key, BindingSet row) {
+	private static byte authority(BindingSetOrigin origin, String name) {
+		return origin.isLocal(name) ? (byte) 1 : origin.isRequest(name) ? (byte) 2 : 0;
+	}
+
+	private boolean matches(Key key, BindingSet row, Scope scope) {
+		if (key.tracked != BindingSetOrigin.isTrackedInput(row)) {
+			return false;
+		}
 		for (int column = 0; column < slots.length; column++) {
-			if (!Objects.equals(key[column], slots[column].readKey(row))) {
+			if (!Objects.equals(key.values[column], slots[column].readKey(row))) {
 				return false;
 			}
 		}
-		return true;
+		return Arrays.equals(key.origins, scope.origins(row));
+
 	}
 
-	private Entry findCompleted(BindingSet row) {
+	private Entry findCompleted(BindingSet row, Scope scope) {
 		synchronized (lock) {
 			if (probe == null) {
 				return null;
 			}
 			try {
-				readKey(probe, row);
+				readKey(probe, row, scope);
 				if (!probe.indexable) {
 					return null;
 				}
@@ -267,7 +297,7 @@ final class OptionalRightMemo {
 		}
 	}
 
-	private void publish(Key key, List<Value[]> rows, Object replayOwner) {
+	private void publish(Key key, List<CapturedRow> rows, Object replayOwner) {
 		synchronized (lock) {
 			if (disabled) {
 				return;
@@ -281,14 +311,14 @@ final class OptionalRightMemo {
 				probe = null;
 				return;
 			}
-			int cells = ENTRY_OVERHEAD_CELLS + slots.length
-					+ (rows == null ? 0 : rows.size() * (slots.length + ROW_OVERHEAD_CELLS));
+			int cells = ENTRY_OVERHEAD_CELLS + slots.length + originNames.length
+					+ (rows == null ? 0 : rows.size() * cellsPerRow);
 			Entry next = new Entry(key, rows, cells, replayOwner);
 			if (key.indexable) {
 				if (probe == null) {
 					small = new Pool(MAX_RETAINED_SMALL_CELLS);
 					large = new Pool(MAX_RETAINED_LARGE_CELLS);
-					probe = new Key(slots.length);
+					probe = new Key(slots.length, originNames.length);
 				}
 				// Admission is split by size so that many large runs can never evict small, cheap-to-keep entries.
 				(cells <= SMALL_ENTRY_MAX_CELLS ? small : large).add(next);
@@ -334,9 +364,40 @@ final class OptionalRightMemo {
 		}
 	}
 
+	/** A hidden parameter can constrain a statement without appearing in its visible-value key. */
+	private boolean observesParameter(BindingSetOrigin origin) {
+		if (origin.hasParameters()) {
+			for (String name : originNames) {
+				if (origin.parameterValue(name) != null) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	/** Per-open view; the completed runs live in the enclosing memo so that they outlive a single open. */
 	private final class Scope implements QueryEvaluationStep {
 		private final QueryEvaluationStep right;
+		private BindingSetOrigin lastOrigin;
+		private byte[] flags;
+
+		// The current open alone may borrow this handle. Published entries keep just the bounded name flags.
+		private byte[] origins(BindingSet row) {
+			BindingSetOrigin origin = BindingSetOrigin.of(row);
+			if (origin != lastOrigin) {
+				if (flags == null) {
+					flags = new byte[originNames.length];
+				}
+				if (lastOrigin == null || !origin.sameTransportAuthority(lastOrigin, NO_POLL)) {
+					for (int i = 0; i < originNames.length; i++) {
+						flags[i] = authority(origin, originNames[i]);
+					}
+				}
+				lastOrigin = origin.hasParameters() ? null : origin;
+			}
+			return flags;
+		}
 
 		Scope(QueryEvaluationStep right) {
 			this.right = right;
@@ -344,14 +405,15 @@ final class OptionalRightMemo {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			if (disabled || GraphFrameBindings.from(bindings) != GraphFrameBindings.EMPTY) {
+			if (disabled || GraphFrameBindings.from(bindings) != GraphFrameBindings.EMPTY
+					|| observesParameter(BindingSetOrigin.of(bindings))) {
 				return right.evaluate(bindings);
 			}
 			Entry current = recent;
 			if (current != null) {
 				checkSnapshot.run();
-				if (!matches(slots, current.key().values, bindings)) {
-					current = findCompleted(bindings);
+				if (!matches(current.key(), bindings, this)) {
+					current = findCompleted(bindings, this);
 				}
 			}
 			if (current != null) {
@@ -368,8 +430,8 @@ final class OptionalRightMemo {
 				}
 				return new Replay(bindings, current);
 			}
-			Key key = new Key(slots.length);
-			readKey(key, bindings);
+			Key key = new Key(slots.length, originNames.length);
+			readKey(key, bindings, this);
 			for (int column = 0; column < slots.length; column++) {
 				if (key.values[column] instanceof Value value) {
 					key.values[column] = captureValue.apply(value);
@@ -380,17 +442,21 @@ final class OptionalRightMemo {
 				publish(key, List.of(), null);
 				return input;
 			}
-			return new Capture(key, input);
+			return new Capture(key, input, BindingSetOrigin.of(bindings));
 		}
 	}
 
 	private final class Capture extends LookAheadIteration<BindingSet> {
 		private final Key key;
+		private final BindingSetOrigin inputOrigin;
 		private final CloseableIteration<BindingSet> input;
 		private final Object replayOwner;
-		private List<Value[]> pending = new ArrayList<>();
+		private List<CapturedRow> pending = new ArrayList<>();
+		private Set<String> lastEvents = Set.of();
+		private Set<String> lastWrites = Set.of();
 
-		Capture(Key key, CloseableIteration<BindingSet> input) {
+		Capture(Key key, CloseableIteration<BindingSet> input, BindingSetOrigin inputOrigin) {
+			this.inputOrigin = inputOrigin;
 			this.key = key;
 			this.input = input;
 			this.replayOwner = replaySlots == null ? null : canonicalKeys.replayOwnershipToken();
@@ -404,7 +470,7 @@ final class OptionalRightMemo {
 			try {
 				if (!input.hasNext()) {
 					if (!isClosed() && !isCancellationRequested() && !Thread.currentThread().isInterrupted()) {
-						List<Value[]> rows = pending;
+						List<CapturedRow> rows = pending;
 						close();
 						if (!isCancellationRequested() && !Thread.currentThread().isInterrupted()) {
 							Object owner = rows != null && replayOwner != null
@@ -417,7 +483,7 @@ final class OptionalRightMemo {
 					return null;
 				}
 				BindingSet row = input.next();
-				List<Value[]> rows = pending;
+				List<CapturedRow> rows = pending;
 				if (rows != null) {
 					if (rows.size() == maxRows || GraphFrameBindings.from(row) != GraphFrameBindings.EMPTY) {
 						pending = null;
@@ -432,7 +498,7 @@ final class OptionalRightMemo {
 			}
 		}
 
-		private void captureRow(BindingSet row, List<Value[]> rows) {
+		private void captureRow(BindingSet row, List<CapturedRow> rows) {
 			Value[] additions = new Value[slots.length];
 			for (int column = 0; column < slots.length; column++) {
 				Object incoming = key.values[column];
@@ -445,7 +511,32 @@ final class OptionalRightMemo {
 					return;
 				}
 			}
-			rows.add(additions);
+			boolean tracked = BindingSetOrigin.isTrackedInput(row);
+			if (key.tracked && !tracked) {
+				// A foreign result discarded the caller's entire origin. Rebuilding it on a copy would graft it back.
+				pending = null;
+				return;
+			}
+			Set<String> writes = BindingSetOrigin.of(row)
+					.localWritesSince(inputOrigin, allowedWrites,
+							MAX_CELLS_PER_RUN);
+			if (writes == null) {
+				pending = null;
+				return;
+			}
+			if (!lastEvents.equals(writes)) {
+				lastEvents = writes;
+				// The key already proves each observed input name's authority. Repeating an idempotent write
+				// would only deepen the provenance chain inspected by subsequent operators.
+				Set<String> changed = new LinkedHashSet<>();
+				for (int i = 0; i < originNames.length; i++) {
+					if (key.origins[i] != 1 && writes.contains(originNames[i])) {
+						changed.add(originNames[i]);
+					}
+				}
+				lastWrites = Set.copyOf(changed);
+			}
+			rows.add(new CapturedRow(additions, lastWrites, tracked));
 		}
 
 		@Override
@@ -464,26 +555,31 @@ final class OptionalRightMemo {
 	private final class Replay extends LookAheadIteration<BindingSet> {
 		private final BindingSet left;
 		private final Object replayOwner;
-		private volatile List<Value[]> rows;
+		private final BindingSetOrigin leftOrigin;
+		private Set<String> lastWrites;
+		private BindingSetOrigin replayOrigin;
+		private volatile List<CapturedRow> rows;
 		private int position;
 
 		Replay(BindingSet left, Entry entry) {
 			this.left = left;
+			this.leftOrigin = BindingSetOrigin.of(left);
 			this.replayOwner = entry.replayOwner();
 			this.rows = entry.rows();
 		}
 
 		@Override
 		protected BindingSet getNextElement() {
-			List<Value[]> available = rows;
+			List<CapturedRow> available = rows;
 			if (available == null || isCancellationRequested() || position == available.size()) {
 				return null;
 			}
-			Value[] additions = available.get(position++);
+			CapturedRow row = available.get(position++);
+			Value[] additions = row.additions();
 			if (replayOwner != null) {
 				ArrayBindingSet merged = indexedLayout.replay(left, replaySlots, additions, replayOwner);
 				if (merged != null) {
-					return merged;
+					return applyOrigin(merged, row);
 				}
 			}
 			MutableBindingSet merged = context.createBindingSet(left);
@@ -493,7 +589,20 @@ final class OptionalRightMemo {
 					slots[column].write().accept(value, merged);
 				}
 			}
-			return merged;
+			return applyOrigin(merged, row);
+		}
+
+		private BindingSet applyOrigin(MutableBindingSet merged, CapturedRow row) {
+			if (!row.tracked()) {
+				return merged;
+			}
+			if (row.localWrites() != lastWrites) {
+				lastWrites = row.localWrites();
+				replayOrigin = leftOrigin.producing(lastWrites);
+			}
+			MutableBindingSet carrier = BindingSetOrigin.mutable(merged);
+			BindingSetOrigin.set(carrier, replayOrigin);
+			return carrier;
 		}
 
 		@Override

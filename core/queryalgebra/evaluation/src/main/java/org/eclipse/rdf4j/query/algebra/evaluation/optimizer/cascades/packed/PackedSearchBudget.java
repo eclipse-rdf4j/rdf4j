@@ -15,9 +15,11 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import java.util.Arrays;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
+import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 
 /**
  * Deterministic work budget with a wall-clock deadline checked between candidate-costing operations. Search steps and
@@ -54,6 +56,17 @@ final class PackedSearchBudget {
 	private static final long NO_OVERRUN = Long.MIN_VALUE;
 
 	private final ToLongFunction<PackedSearchBudget> clock = CLOCK_FOR_TESTS.get();
+	private final PackedAutoSearchPolicy autoPolicy;
+	private final boolean autoSearch;
+	private final long autoStartNanos;
+	private LongSupplier executionEstimate;
+	private long estimatedExecutionNanos = -1L;
+	private long planningAllowanceNanos;
+	private long autoElapsedNanos;
+	private String autoStop;
+	private boolean searchEnded;
+	private int pendingOpportunities;
+	private long opportunityEndElapsed = Long.MAX_VALUE;
 	private BooleanSupplier pricedRootProbe;
 	private IntPredicate pricedOnceRegionPublishes;
 	private int[] regionRoots = new int[2];
@@ -130,7 +143,7 @@ final class PackedSearchBudget {
 	 */
 	void recordAbsorbedProviderStop() {
 		absorbedProviderStops++;
-		if (!deadlineReached && !resourceLimitReached && !unsupportedSemantics && !workLimitReached
+		if (autoStop == null && !deadlineReached && !resourceLimitReached && !unsupportedSemantics && !workLimitReached
 				&& !providerWorkLimitReached) {
 			providerStopRecorded = true;
 		}
@@ -174,6 +187,9 @@ final class PackedSearchBudget {
 		}
 		workLimit = limits.workLimit();
 		deadlineNanos = limits.deadlineNanos();
+		autoPolicy = limits.autoSearchPolicy();
+		autoSearch = limits.searchTier() != PackedPlannerLimits.SearchTier.EXPLICIT;
+		autoStartNanos = autoPolicy == null ? 0L : now();
 		graceEndNanos = deadlineNanos == Long.MAX_VALUE ? Long.MAX_VALUE : graceEnd(deadlineNanos, now());
 		retainedByteLimit = limits.maxRetainedBytes();
 		providerWorkLimit = limits.providerWorkLimit();
@@ -184,18 +200,23 @@ final class PackedSearchBudget {
 		return tryReserve(1L);
 	}
 
+	/** AUTO budgets each optional physical offer. Explicit work schedules retain their original replay boundaries. */
+	boolean tryOptionalLogicalOffer() {
+		return !autoSearch || tryConsume();
+	}
+
 	/**
 	 * Samples the hard deadline at an outer phase boundary without charging deterministic work. Use this before a
 	 * multi-step phase that may publish memo state incrementally.
 	 */
 	boolean sampleDeadline() {
-		if (deadlineReached || resourceLimitReached || unsupportedSemantics) {
+		if (autoStop != null || deadlineReached || resourceLimitReached || unsupportedSemantics) {
 			return false;
 		}
 		if (deadlineNanos != Long.MAX_VALUE && deadlineStops()) {
 			return false;
 		}
-		return true;
+		return autoPolicy == null || !autoEffortStops();
 	}
 
 	/**
@@ -207,7 +228,7 @@ final class PackedSearchBudget {
 	 * latch the budget; a smaller optional block or a mandatory completion that still fits is admitted afterwards.
 	 */
 	boolean tryReserve(long units) {
-		if (deadlineReached || resourceLimitReached || unsupportedSemantics) {
+		if (autoStop != null || deadlineReached || resourceLimitReached || unsupportedSemantics) {
 			return false;
 		}
 		if (units < 0L) {
@@ -220,8 +241,79 @@ final class PackedSearchBudget {
 		if (deadlineNanos != Long.MAX_VALUE && deadlineStops()) {
 			return false;
 		}
+		if (autoPolicy != null && units > 0 && autoEffortStops()) {
+			return false;
+		}
 		workUnits += units;
 		return true;
+	}
+
+	/** Returns true only at a checked operation boundary. Mandatory evidence-free extraction remains available. */
+	private boolean autoEffortStops() {
+		if (autoStop != null) {
+			return true;
+		}
+		if (searchEnded || constructingFallback) {
+			return false;
+		}
+		long elapsed = now() - autoStartNanos;
+		if (elapsed < autoPolicy.minimumPlanningNanos()) {
+			return false;
+		}
+		estimatedExecutionNanos = executionEstimate == null ? -1L : executionEstimate.getAsLong();
+		planningAllowanceNanos = autoPolicy.allowance(estimatedExecutionNanos);
+		if (elapsed < planningAllowanceNanos) {
+			return false;
+		}
+		if (pendingOpportunities > 0 && estimatedExecutionNanos > autoPolicy.cheapExecutionNanos()) {
+			// Count from the ordinary allowance, even if the first price arrived late. A cheaper incumbent
+			// can shorten this invocation's window; another move cannot extend or restart it.
+			long savings = estimatedExecutionNanos - autoPolicy.cheapExecutionNanos();
+			long extra = Math.min(Math.min(savings, autoPolicy.opportunityNanos()),
+					autoPolicy.maximumPlanningNanos() - planningAllowanceNanos);
+			opportunityEndElapsed = Math.min(opportunityEndElapsed, planningAllowanceNanos + extra);
+			if (elapsed < opportunityEndElapsed) {
+				return false;
+			}
+		}
+		checkCancellation();
+		autoElapsedNanos = elapsed;
+		autoStop = elapsed >= autoPolicy.maximumPlanningNanos() ? "maximum"
+				: estimatedExecutionNanos <= autoPolicy.cheapExecutionNanos() ? "cheap-execution" : "execution-ratio";
+		return true;
+	}
+
+	boolean autoSearchEnabled() {
+		return autoPolicy != null;
+	}
+
+	boolean allowsEarlyAccessOpportunities() {
+		return autoPolicy != null && autoPolicy.opportunityNanos() > 0;
+	}
+
+	void watchExecutionEstimate(LongSupplier estimate) {
+		executionEstimate = estimate;
+	}
+
+	void queueOpportunity() {
+		pendingOpportunities++;
+	}
+
+	void finishOpportunity() {
+		assert pendingOpportunities > 0;
+		pendingOpportunities--;
+	}
+
+	void annotateAutoEffort(TupleExpr selected) {
+		if (autoStop != null) {
+			selected.setStringMetricPlanned("optimizer.cascadesAutoStop", autoStop);
+			if (estimatedExecutionNanos >= 0) {
+				selected.setDoubleMetricPlanned("optimizer.cascadesAutoEstimatedExecutionNanos",
+						estimatedExecutionNanos);
+			}
+			selected.setDoubleMetricPlanned("optimizer.cascadesAutoPlanningAllowanceNanos", planningAllowanceNanos);
+			selected.setDoubleMetricPlanned("optimizer.cascadesAutoElapsedNanos", autoElapsedNanos);
+		}
 	}
 
 	/**
@@ -233,7 +325,7 @@ final class PackedSearchBudget {
 	 * ({@link #providerWorkLimitReached()}) without latching; a smaller block that fits is admitted afterwards.
 	 */
 	boolean tryReserveProviderWork(long units) {
-		if (deadlineReached || unsupportedSemantics) {
+		if (autoStop != null || deadlineReached || unsupportedSemantics) {
 			return false;
 		}
 		if (units < 0L) {
@@ -244,6 +336,9 @@ final class PackedSearchBudget {
 			return false;
 		}
 		if (deadlineNanos != Long.MAX_VALUE && deadlineStops()) {
+			return false;
+		}
+		if (autoPolicy != null && units > 0 && autoEffortStops()) {
 			return false;
 		}
 		providerWorkUnits += units;
@@ -264,6 +359,9 @@ final class PackedSearchBudget {
 			providerWorkLimitReached = true;
 			return false;
 		}
+		if (autoPolicy != null && units > 0 && autoEffortStops()) {
+			return false;
+		}
 		providerWorkUnits += units;
 		return true;
 	}
@@ -275,7 +373,7 @@ final class PackedSearchBudget {
 	 * remains authoritative.
 	 */
 	boolean tryReserveMandatoryCompletion(long units) {
-		if (resourceLimitReached || unsupportedSemantics || units < 0L) {
+		if (autoStop != null || resourceLimitReached || unsupportedSemantics || units < 0L) {
 			return false;
 		}
 		if (units > workLimit - workUnits) {
@@ -292,7 +390,8 @@ final class PackedSearchBudget {
 	 * begins; {@link #tryReserveMandatoryCompletion(long)} remains the operation which charges admitted work.
 	 */
 	boolean canReserveMandatoryCompletion(long units) {
-		return !resourceLimitReached && !unsupportedSemantics && units >= 0L && units <= workLimit - workUnits;
+		return autoStop == null && !resourceLimitReached && !unsupportedSemantics && units >= 0L
+				&& units <= workLimit - workUnits;
 	}
 
 	/**
@@ -302,7 +401,8 @@ final class PackedSearchBudget {
 	 * partial incumbent.
 	 */
 	boolean canBeginMandatoryCompletion(long maximumUnits) {
-		return !deadlineReached && !resourceLimitReached && !unsupportedSemantics && maximumUnits >= 0L
+		return autoStop == null && !deadlineReached && !resourceLimitReached && !unsupportedSemantics
+				&& maximumUnits >= 0L
 				&& maximumUnits <= workLimit - workUnits && sampleDeadline();
 	}
 
@@ -321,7 +421,14 @@ final class PackedSearchBudget {
 	 * {@link Long#MAX_VALUE} without a deadline. A plan-cache flight carries its owner's hard stop for its waiters.
 	 */
 	long hardStopNanos() {
-		return workLimit == Long.MAX_VALUE ? deadlineNanos : graceEndNanos;
+		long hardStop = workLimit == Long.MAX_VALUE ? deadlineNanos : graceEndNanos;
+		if (autoPolicy == null) {
+			return hardStop;
+		}
+		long duration = autoPolicy.maximumPlanningNanos();
+		long autoHardStop = autoStartNanos > Long.MAX_VALUE - 1L - duration ? Long.MAX_VALUE - 1L
+				: autoStartNanos + duration;
+		return Math.min(hardStop, autoHardStop);
 	}
 
 	/** The current reading of this budget's clock ({@link System#nanoTime()} unless a test clock is installed). */
@@ -438,6 +545,8 @@ final class PackedSearchBudget {
 	 * before any limit refused it.
 	 */
 	void endSearch() {
+		searchEnded = true;
+		executionEstimate = null;
 		pricedRootProbe = null;
 		pricedOnceRegionPublishes = null;
 		if (overrunStartNanos == NO_OVERRUN || overrunStopReason != null) {
@@ -557,6 +666,9 @@ final class PackedSearchBudget {
 		if (deadlineReached) {
 			return PackedSearchCompletionStatus.INCOMPLETE_DEADLINE;
 		}
+		if (autoStop != null) {
+			return PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT;
+		}
 		return PackedSearchCompletionStatus.EXACT_COMPLETE;
 	}
 
@@ -570,17 +682,18 @@ final class PackedSearchBudget {
 	}
 
 	boolean canConsume(long units) {
-		return !deadlineReached && !resourceLimitReached && !unsupportedSemantics && units >= 0L
+		return autoStop == null && !deadlineReached && !resourceLimitReached && !unsupportedSemantics && units >= 0L
 				&& workUnits <= workLimit - units;
 	}
 
 	long remainingWorkUnits() {
-		return deadlineReached || resourceLimitReached || unsupportedSemantics ? 0L : workLimit - workUnits;
+		return autoStop != null || deadlineReached || resourceLimitReached || unsupportedSemantics ? 0L
+				: workLimit - workUnits;
 	}
 
 	/** The allowance {@link #tryReserveProviderWork(long)} can still admit; a retained-byte stop does not reduce it. */
 	long remainingProviderWorkUnits() {
-		return deadlineReached || unsupportedSemantics ? 0L : providerWorkLimit - providerWorkUnits;
+		return autoStop != null || deadlineReached || unsupportedSemantics ? 0L : providerWorkLimit - providerWorkUnits;
 	}
 
 	/** The allowance {@link #tryReserveMandatoryProviderWork(long)} can still admit. */
@@ -593,7 +706,8 @@ final class PackedSearchBudget {
 	 * does not make a search incomplete, and other hard-stop causes retain their own classification.
 	 */
 	void recordExhaustedWorkStop() {
-		if (!deadlineReached && !resourceLimitReached && !unsupportedSemantics && workUnits >= workLimit) {
+		if (autoStop == null && !deadlineReached && !resourceLimitReached && !unsupportedSemantics
+				&& workUnits >= workLimit) {
 			workLimitReached = true;
 		}
 	}
@@ -605,7 +719,8 @@ final class PackedSearchBudget {
 	 * is incomplete, which stays true after any refused block even while smaller work is still admitted.
 	 */
 	boolean exhausted() {
-		return deadlineReached || resourceLimitReached || unsupportedSemantics || workUnits >= workLimit;
+		return autoStop != null || deadlineReached || resourceLimitReached || unsupportedSemantics
+				|| workUnits >= workLimit;
 	}
 
 	/**
@@ -620,6 +735,11 @@ final class PackedSearchBudget {
 	/** Reports whether some provider work was refused at the provider-work limit; a status flag, not a gate. */
 	boolean providerWorkLimitReached() {
 		return providerWorkLimitReached;
+	}
+
+	/** Whether a search traversal can return early for an admitted search, time or arena limit. */
+	boolean traversalLimitReached() {
+		return workLimitReached || deadlineReached || resourceLimitReached || autoStop != null;
 	}
 
 	boolean deadlineReached() {

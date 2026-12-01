@@ -21,11 +21,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -36,6 +38,8 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
@@ -43,7 +47,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -56,7 +63,9 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.NativeProposalFeatures;
 import org.eclipse.rdf4j.sail.lmdb.NativeQuerySourceAccess;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -64,6 +73,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
@@ -186,6 +196,336 @@ public class LmdbTypeMatrixTest {
 		long before = LmdbNativeTypeMatrix.RUNS.get();
 		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected);
 		assertThat(LmdbNativeTypeMatrix.RUNS.get()).isGreaterThan(before);
+	}
+
+	@Test
+	public void requiredLinkagePricesBothTypeRolesWithARefusedWorkerPool() {
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		Expected data = openRepository(0, true, true);
+		String query = LINKAGE_MATRIX.substring(0, LINKAGE_MATRIX.indexOf("ORDER BY"));
+		try (var conn = repository.getConnection()) {
+			var prepared = prepare(conn, query, null);
+			var group = findGroup((TupleExpr) prepared.explain(Explanation.Level.Telemetry).tupleExpr());
+			assertThat(group.getStringMetricPlanned("optimizer.nativeGroupPricedArms")).contains("typeMatrix",
+					"nestedLoop");
+			assertThat(group.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows")).isEqualTo(13d);
+			assertThat(group.getStringMetricActual("nativeBoundPlanningOffers")).contains("typeMatrix", "nestedLoop");
+			assertThat(matrix(query, "sourceType", "targetType", "links")).isEqualTo(data.linkage);
+		}
+	}
+
+	@Test
+	public void aPlainSubjectIndexPricesUsageWithoutAnAdjacencyTypeCensus() {
+		openRepository(0, false, true);
+		String query = USAGE_MATRIX.substring(0, USAGE_MATRIX.indexOf("ORDER BY"))
+				.replace("FILTER(?p != rdf:type)", "");
+		try (var connection = repository.getConnection()) {
+			var prepared = prepare(connection, query, null);
+			var group = findGroup((TupleExpr) prepared.explain(Explanation.Level.Telemetry).tupleExpr());
+			assertThat(group.getStringMetricPlanned("optimizer.nativeGroupPricedArms")).contains("typeMatrix",
+					"nestedLoop");
+			assertThat(group.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows")).isEqualTo(13d);
+			assertThat(group.getStringMetricActual("nativeBoundPlanningOffers")).contains("typeMatrix", "nestedLoop");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "o", "sourceType", "targetType" })
+	public void aMatrixCannotSweepPastRawObjectRestrictions(String role) {
+		openRepository(0, true, true);
+		String query = "o".equals(role) ? USAGE_MATRIX : LINKAGE_MATRIX;
+		var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
+		parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				if (role.equals(pattern.getObjectVar().getName())) {
+					pattern.setStringMetricPlanned("optimizer.idFilter", "object:LITERAL");
+				}
+			}
+		});
+		try (var connection = repository.getConnection()) {
+			var prepared = new SailTupleQuery(parsed, connection);
+			var result = QueryResults.asList(prepared.evaluate());
+			if ("o".equals(role)) {
+				assertThat(result).singleElement().satisfies(row -> {
+					assertThat(row.getValue("p").stringValue()).isEqualTo(EX + "name");
+					assertThat(((Literal) row.getValue("statements")).longValue()).isOne();
+				});
+			} else {
+				assertThat(result).isEmpty();
+			}
+			assertThat(LmdbTypeMatrixGroupArm.shape(findGroup(parsed.getTupleExpr())))
+					.as("whole-plane matrix formulas do not filter raw IDs on the %s role", role)
+					.isNull();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	public void compiledAndInterpretedRowsKeepTheLocalRawFilter(boolean compiled) {
+		enableTypeMatrixIr(compiled);
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		openRepository(0, true, true);
+		String query = USAGE_MATRIX.substring(0, USAGE_MATRIX.indexOf("ORDER BY"));
+		var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
+		parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				if (!pattern.getPredicateVar().hasValue()) {
+					pattern.getObjectVar().setStringMetricPlanned("optimizer.idFilter", "object:LITERAL");
+				}
+			}
+		});
+		try (var connection = repository.getConnection()) {
+			var prepared = new SailTupleQuery(parsed, connection);
+			String strategy = compiled ? "irAggregate" : "irAggregateInterpreted";
+			prepared.setForcedLmdbExecutionStrategy(strategy);
+			assertThat(QueryResults.asList(prepared.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("p").stringValue()).isEqualTo(EX + "name");
+				assertThat(((Literal) row.getValue("statements")).longValue()).isOne();
+			});
+			var explanation = prepared.explain(Explanation.Level.Telemetry);
+			assertThat(explanation.toString()).contains("nativeDecisionOutcome=winner=" + strategy)
+					.contains("nativeExecutionPath=irAggregate")
+					.doesNotContain("nativeExecutionPath=irAggregateTypeMatrix");
+			assertThat(explanation.toString()).containsPattern("outputRowsActual=1(?:,|\\))");
+		}
+	}
+
+	@Test
+	public void aHiddenRawGraphConstraintReadsTheActualStoredQuad() {
+		openRepository(0, true, true);
+		var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, USAGE_MATRIX, null);
+		parsed.getTupleExpr().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				if (!pattern.getPredicateVar().hasValue()) {
+					pattern.setStringMetricPlanned("optimizer.idFilter", "context:BNODE");
+				}
+			}
+		});
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.add(vf.createIRI(EX, "a"), vf.createIRI(EX, "named"), vf.createLiteral("quad"),
+					vf.createBNode("selectedGraph"));
+			var prepared = new SailTupleQuery(parsed, connection);
+			assertThat(QueryResults.asList(prepared.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("p").stringValue()).isEqualTo(EX + "named");
+				assertThat(((Literal) row.getValue("statements")).longValue()).isOne();
+			});
+		}
+	}
+
+	@Test
+	public void aFixedDatasetKeepsMatrixReadsInsideTheSelectedGraph() {
+		openRepository(0, true, true);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var graph = vf.createIRI(EX, "selectedGraph");
+			var instance = vf.createIRI(EX, "instance");
+			connection.add(instance, RDF.TYPE, vf.createIRI(EX, "SelectedType"), graph);
+			connection.add(instance, vf.createIRI(EX, "selected"), vf.createLiteral(7), graph);
+			var dataset = new org.eclipse.rdf4j.query.impl.SimpleDataset();
+			dataset.addDefaultGraph(graph);
+			var prepared = connection.prepareTupleQuery(USAGE_MATRIX);
+			prepared.setDataset(dataset);
+			assertThat(QueryResults.asList(prepared.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("p").stringValue()).isEqualTo(EX + "selected");
+				assertThat(((Literal) row.getValue("statements")).longValue()).isOne();
+			});
+			var group = findGroup((TupleExpr) prepared.explain(Explanation.Level.Telemetry).tupleExpr());
+			assertThat(group.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows")).isEqualTo(-1d);
+		}
+	}
+
+	@Test
+	public void scopedPredicateFiltersMustSeeTheMatrixEdge() {
+		openRepository(0, true, true);
+		String open = "SELECT ?type ?p (COUNT(*) AS ?occurrences) WHERE { ";
+		String close = " ?x ?p ?y } GROUP BY ?type ?p";
+		String scoped = open + "{ ?x a ?type FILTER (!BOUND(?p)) }" + close;
+		String equivalent = open + "?x a ?type ." + close;
+		assertThat(matrix(scoped, "type", "p", "occurrences"))
+				.isEqualTo(matrix(equivalent, "type", "p", "occurrences"));
+		var group = findGroup(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, scoped, null).getTupleExpr());
+		assertThat(LmdbTypeMatrixGroupArm.shape(group))
+				.as("the inner filter observes an unbound ?p before the outer edge introduces it")
+				.isNull();
+
+		String both = open + "{ ?x a ?type FILTER(?type = <" + EX + "Person> || BOUND(?p)) } "
+				+ "{ ?x ?p ?y FILTER(?p = <" + EX + "visits>) } } GROUP BY ?type ?p";
+		String repeated = open + "?x a ?type . ?x ?p ?y . ?x ?p ?other } GROUP BY ?type ?p";
+		try (var conn = repository.getConnection()) {
+			for (String query : List.of(both, repeated)) {
+				var parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null);
+				assertThat(LmdbTypeMatrixGroupArm.shape(findGroup(parsed.getTupleExpr()))).as(query).isNull();
+				var executed = (TupleExpr) prepare(conn, query, null).explain(Explanation.Level.Telemetry).tupleExpr();
+				assertThat(findGroup(executed).getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows"))
+						.as(query)
+						.isEqualTo(-1d);
+			}
+		}
+		assertThat(matrix(both, "type", "p", "occurrences"))
+				.containsExactlyEntriesOf(Map.of(EX + "Person|" + EX + "visits", 2L));
+		// Each of the three knows edges out of a joins with all three edges on the second occurrence.
+		assertThat(matrix(repeated, "type", "p", "occurrences")).containsEntry(EX + "Person|" + EX + "knows", 9L);
+	}
+
+	@Test
+	public void aMatrixScanCanLoseToACheapSelectedInput() {
+		openRepository(0, true, true);
+		var group = findGroup(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, USAGE_MATRIX, null).getTupleExpr());
+		try (var ds = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = ds.unwrap(NativeLmdbQuerySource.class).orElseThrow();
+			var reducer = LmdbGroupDecisionProgram.prepareStructural(group, 13d, 3d, ignored -> true, ignored -> true);
+			assertThat(reducer).isNotNull();
+			var cheapInput = LmdbStructuralGroupProgram.plan(group, source, reducer, 0d, ignored -> true);
+			var expensiveInput = LmdbStructuralGroupProgram.plan(group, source, reducer, 1_000_000d, ignored -> true);
+			assertThat(cheapInput.pricedArms()).contains("typeMatrix", "nestedLoop");
+			assertThat(cheapInput.incumbent()).isEqualTo("nestedLoop");
+			assertThat(expensiveInput.incumbent()).isEqualTo("typeMatrix");
+		}
+	}
+
+	@Test
+	public void outerTypeJoinKeepsItsUntypedGroupsWhenWorkersAreUnavailable() {
+		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		openRepository(0, true, true);
+		String query = LINKAGE_MATRIX.substring(0, LINKAGE_MATRIX.indexOf("ORDER BY"))
+				.replace("?target a ?targetType .", "OPTIONAL { ?target a ?targetType }");
+		try (var conn = repository.getConnection()) {
+			var prepared = prepare(conn, query, null);
+			var explanation = (TupleExpr) prepared.explain(Explanation.Level.Telemetry).tupleExpr();
+			assertThat(findGroup(explanation).getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows"))
+					.isEqualTo(-1d);
+			var unmatched = QueryResults.asList(prepared.evaluate())
+					.stream()
+					.filter(row -> !row.hasBinding("targetType"))
+					.toList();
+			assertThat(unmatched).singleElement().satisfies(row -> {
+				assertThat(row.getValue("sourceType").stringValue()).isEqualTo(EX + "Person");
+				assertThat(((Literal) row.getValue("links")).longValue()).isEqualTo(2L);
+			});
+		}
+	}
+
+	private static Group findGroup(TupleExpr root) {
+		var groups = new ArrayList<Group>();
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Group group) {
+				groups.add(group);
+			}
+		});
+		assertThat(groups).hasSize(1);
+		return groups.getFirst();
+	}
+
+	@Test
+	public void usageGroupPricesItsSnapshotInputs() {
+		Expected data = openRepository(0, true, true);
+		String query = USAGE_MATRIX.substring(0, USAGE_MATRIX.indexOf("ORDER BY"));
+		try (var connection = repository.getConnection()) {
+			var prepared = prepare(connection, query, null);
+			Group usage = findGroup((TupleExpr) prepared.explain(Explanation.Level.Telemetry).tupleExpr());
+			assertThat(usage.getStringMetricPlanned("optimizer.nativeGroupPricedArms"))
+					.as("the usage co-scan competes with the physical child at the GROUP")
+					.contains("typeMatrix", "nestedLoop");
+			assertThat(usage.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows"))
+					.isEqualTo(13d);
+			assertThat(usage.getStringMetricActual("nativeBoundPlanningOffers"))
+					.contains("typeMatrix", "nestedLoop");
+			assertThat(matrix(query, "type", "p", "statements")).isEqualTo(data.usage);
+		}
+	}
+
+	@Test
+	public void usageAndLinkagePriceTheirStoredInputsAgainstTheSelectedRowProducer() {
+		captureProperty("rdf4j.optimizer.lmdb.cascades.mode");
+		System.setProperty("rdf4j.optimizer.lmdb.cascades.mode", "exact");
+		System.setProperty(SYNOPSIS_PROPERTY, "false");
+		Expected data = openRepository(0, true, true);
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(data.usage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(data.linkage);
+		String optional = LINKAGE_MATRIX.replace("?target a ?targetType .", "OPTIONAL { ?target a ?targetType }");
+		try (var conn = repository.getConnection()) {
+			for (String sparql : List.of(USAGE_MATRIX, LINKAGE_MATRIX, optional)) {
+				var query = prepare(conn, sparql, null);
+				var groups = new ArrayList<Group>();
+				((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
+						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+							@Override
+							public void meet(Group group) {
+								groups.add(group);
+								super.meet(group);
+							}
+						});
+				assertThat(groups).hasSize(1);
+				Group group = groups.getFirst();
+				if (sparql.equals(optional)) {
+					assertThat(group.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows")).isEqualTo(-1d);
+					var untyped = QueryResults.asList(query.evaluate())
+							.stream()
+							.filter(row -> !row.hasBinding("targetType"))
+							.toList();
+					assertThat(untyped).singleElement().satisfies(row -> {
+						assertThat(row.getValue("sourceType").stringValue()).isEqualTo(EX + "Person");
+						assertThat(((Literal) row.getValue("links")).longValue()).isEqualTo(2L);
+					});
+				} else {
+					assertThat(group.getStringMetricPlanned("optimizer.nativeGroupPricedArms"))
+							.as("the group prices its edge and type inputs alongside the selected join")
+							.contains("nestedLoop", "typeMatrix");
+					assertThat(group.getDoubleMetricPlanned("optimizer.nativeTypeMatrixEdgeRows")).isPositive();
+					assertThat(group.getStringMetricActual("nativeBoundPlanningOffers")).contains("nestedLoop",
+							"typeMatrix");
+				}
+			}
+		}
+	}
+
+	@Test
+	public void linkageAndOrdinaryGroupingRetainTheirReaderBoundDecisions() {
+		captureProperty("rdf4j.optimizer.lmdb.cascades.mode");
+		System.setProperty("rdf4j.optimizer.lmdb.cascades.mode", "exact");
+		System.setProperty(SYNOPSIS_PROPERTY, "false");
+		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		Expected data = openRepository(4000, true, true);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(data.linkage);
+		String ordinary = "SELECT ?type (COUNT(DISTINCT ?s) AS ?resources) WHERE { ?s a ?type } GROUP BY ?type";
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (String sparql : List.of(LINKAGE_MATRIX, ordinary)) {
+				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(sparql);
+				for (Explanation.Level level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+					var groups = new ArrayList<Group>();
+					((TupleExpr) query.explain(level).tupleExpr())
+							.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+								@Override
+								public void meet(Group group) {
+									groups.add(group);
+									super.meet(group);
+								}
+							});
+					assertThat(groups).hasSize(1);
+					Group group = groups.getFirst();
+					PackedPhysicalStrategy program = PackedPhysicalStrategy.selected(group);
+					assertThat(program).as("the group carries its qualified reader-bound physical decision")
+							.isNotNull();
+					String site = sparql.equals(ordinary) ? "GROUP_PHYSICAL" : "TYPE_MATRIX_MORSEL";
+					assertThat(program.payload().executableProgramIdentity()).contains(site);
+					if (level == Explanation.Level.Telemetry) {
+						assertThat(group.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE))
+								.isEqualTo(program.strategy());
+						assertThat(group.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT))
+								.isNotBlank();
+						if (sparql.equals(LINKAGE_MATRIX)) {
+							assertThat(group.getStringMetricActual("nativeTypeMatrixMorselArbitration"))
+									.contains("winner=typeMatrix(");
+						}
+					}
+				}
+			}
+		}
 	}
 
 	@Test
@@ -440,6 +780,95 @@ public class LmdbTypeMatrixTest {
 	}
 
 	@Test
+	public void retainedNodePredicateMatrixPricesPerInstanceAndTargetLookups() {
+		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", "true");
+		System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY, "true");
+		Expected expected = openRepository(4000, true, true);
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(expected.usage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var usage = retainedNodePredicateQuote(connection, USAGE_MATRIX);
+			var linkage = retainedNodePredicateQuote(connection, LINKAGE_MATRIX);
+			long typeAssertions = Iterations.asList(connection.getStatements(null, RDF.TYPE, null, false)).size();
+			assertThat(usage.getOrDefault("INDEX_SEEK", 0D))
+					.as("the retained usage matrix looks up outgoing predicates for each typed instance")
+					.isGreaterThanOrEqualTo(typeAssertions);
+			assertThat(linkage.getOrDefault("INDEX_SEEK", 0D))
+					.as("the retained linkage matrix also probes the type of each merged target")
+					.isGreaterThan(usage.get("INDEX_SEEK"));
+			assertThat(usage.getOrDefault("BRANCH_OPEN", 0D))
+					.as("the retained usage matrix visits the predicate runs of each typed instance")
+					.isPositive();
+			assertThat(linkage.getOrDefault("DECODED_ROW", 0D))
+					.as("linkage also decodes neighbors in the outgoing runs it merges")
+					.isGreaterThan(usage.get("DECODED_ROW"));
+		}
+	}
+
+	private static Map<String, Double> retainedNodePredicateQuote(SailRepositoryConnection connection, String query) {
+		var explanation = prepare(connection, query, null).explain(Explanation.Level.Telemetry);
+		Group group = findGroup((TupleExpr) explanation.tupleExpr());
+		assertThat(group.getStringMetricActual("nativeBoundPlanningOffers")).contains("typeMatrix");
+		assertThat(group.getStringMetricActual("nativeAdjacencyOptimizationSummary"))
+				.contains("source=NODE_PREDICATE_ROOT_SCAN");
+		return NativeProposalFeatures.offering(explanation.toGenericPlanNode(), "typeMatrix").get("typeMatrix");
+	}
+
+	@Test
+	public void incompleteNodePredicateFactsKeepTheOrdinaryMatrixForecast() throws Exception {
+		System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_PROJECTION_PROPERTY, "true");
+		System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY, "true");
+		openRepository(0, true, true);
+		var group = findGroup(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, USAGE_MATRIX, null).getTupleExpr());
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset((LmdbStore) repository.getSail())) {
+			var source = dataset.unwrap(NativeLmdbQuerySource.class).orElseThrow();
+			var arm = LmdbTypeMatrixGroupArm.prepare(group, source, 10D, 5D);
+			assertThat(arm).isNotNull();
+			var incomplete = new SyntheticValueSource(source, PlanValueCatalog.EMPTY) {
+				@Override
+				public OptionalLong adjacencyKeyDomainCardinality(long predicate, boolean bySubject) {
+					return OptionalLong.empty();
+				}
+			};
+			try (var probe = incomplete.newProbe()) {
+				assertThat(probe.nodePredicates(true)).isNotNull();
+			}
+			assertThat(arm.matches(group, incomplete)).isTrue();
+			assertThat(arm.bind(group, incomplete))
+					.as("an unpriced applicable node-predicate backend must leave the ordinary forecast in place")
+					.isNull();
+
+			System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY, "false");
+			assertThat(arm.bind(group, incomplete))
+					.as("a disabled projection can retain the bulk replay forecast")
+					.isSameAs(arm);
+		}
+	}
+
+	@ParameterizedTest(name = "workers={0}, extraEdges={1}")
+	@CsvSource({ "1,4000", "15,0" })
+	public void nodePredicateMatricesStaySerialWithOneWorkerOrSmallInput(int workers, int extraEdges) {
+		enableTypeMatrixIr(true);
+		System.setProperty("rdf4j.lmdb.parallel.threads", Integer.toString(workers));
+		System.setProperty("rdf4j.lmdb.parallel.maxTasks", Integer.toString(workers));
+		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", "true");
+		System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY, "true");
+		Expected expected = openRepository(extraEdges, true, true);
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(expected.usage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (String query : List.of(USAGE_MATRIX, LINKAGE_MATRIX)) {
+				var explanation = prepare(connection, query, null).explain(Explanation.Level.Telemetry);
+				Group group = findGroup((TupleExpr) explanation.tupleExpr());
+				assertThat(group.getStringMetricActual(TelemetryMetricNames.NATIVE_EXECUTION_PATH))
+						.isNotBlank()
+						.doesNotStartWith("irAggregateTypeMatrixParallel");
+			}
+		}
+	}
+
+	@Test
 	public void parallelTypeMatrixMergeIsPricedByTheGroupDomainNotTheJoinedRows() {
 		enableTypeMatrixIr(true);
 		System.setProperty(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
@@ -592,12 +1021,12 @@ public class LmdbTypeMatrixTest {
 	public void matricesRemainExactWithDirectAdjacencyPreferred() throws Exception {
 		forceProjectionFreeSubjectSweep();
 		Expected expected = openRepository(0, true);
+		assertMatrixBags(expected, null);
 
 		long before = LmdbNativeTypeMatrix.RUNS.get();
 		long adjacencyBefore = LmdbNativeTypeMatrix.ADJACENCY_RUNS.get();
 		long predicateRootsBefore = LmdbNativeTypeMatrix.PREDICATE_ROOTS_VISITED.get();
-		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(expected.usage);
-		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+		assertMatrixBags(expected, "typeMatrix");
 		assertThat(LmdbNativeTypeMatrix.RUNS.get())
 				.as("direct adjacency must serve the type matrices without relying on an unordered statement scan")
 				.isGreaterThan(before + 1);
@@ -734,11 +1163,11 @@ public class LmdbTypeMatrixTest {
 		System.setProperty("rdf4j.lmdb.parallel.threads", "2");
 		System.setProperty("rdf4j.lmdb.parallel.maxTasks", "2");
 		Expected expected = openRepository(0, true);
+		assertMatrixBags(expected, null);
 
 		long parallelBefore = LmdbNativeTypeMatrix.PARALLEL_RUNS.get();
 		long adjacencyBefore = LmdbNativeTypeMatrix.ADJACENCY_RUNS.get();
-		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements")).isEqualTo(expected.usage);
-		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected.linkage);
+		assertMatrixBags(expected, "typeMatrix");
 		assertThat(LmdbNativeTypeMatrix.PARALLEL_RUNS.get()).isEqualTo(parallelBefore);
 		assertThat(LmdbNativeTypeMatrix.ADJACENCY_RUNS.get()).isGreaterThan(adjacencyBefore + 1L);
 	}
@@ -746,6 +1175,11 @@ public class LmdbTypeMatrixTest {
 	private static void forceProjectionFreeSubjectSweep() {
 		System.setProperty("rdf4j.lmdb.directAdjacency.nodePredicateProjection.enabled", "false");
 		System.setProperty(AdjacencyEngagementTestAccess.NODE_PREDICATE_SERVE_PROPERTY, "false");
+	}
+
+	private void assertMatrixBags(Expected expected, String strategy) {
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements", strategy)).isEqualTo(expected.usage);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links", strategy)).isEqualTo(expected.linkage);
 	}
 
 	@Test
@@ -759,10 +1193,19 @@ public class LmdbTypeMatrixTest {
 				+ "}\n"
 				+ "GROUP BY ?type ?p";
 
+		var expected = Map.of(EX + "Person|" + EX + "knows", 3L);
+		assertThat(matrix(query, "type", "p", "statements"))
+				.containsExactlyEntriesOf(expected);
+		try (var conn = repository.getConnection()) {
+			var group = findGroup(
+					(TupleExpr) prepare(conn, query, null).explain(Explanation.Level.Telemetry).tupleExpr());
+			assertThat(group.getStringMetricPlanned("optimizer.nativeGroupPricedArms")).contains("typeMatrix",
+					"nestedLoop");
+			assertThat(group.getStringMetricActual("nativeBoundPlanningOffers")).contains("typeMatrix", "nestedLoop");
+		}
 		long matrixBefore = LmdbNativeTypeMatrix.RUNS.get();
 		long adjacencyBefore = LmdbNativeTypeMatrix.ADJACENCY_RUNS.get();
-		assertThat(matrix(query, "type", "p", "statements"))
-				.containsExactlyEntriesOf(Map.of(EX + "Person|" + EX + "knows", 3L));
+		assertThat(matrix(query, "type", "p", "statements", "typeMatrix")).containsExactlyEntriesOf(expected);
 		assertThat(LmdbNativeTypeMatrix.RUNS.get()).isGreaterThan(matrixBefore);
 		assertThat(LmdbNativeTypeMatrix.ADJACENCY_RUNS.get()).isGreaterThan(adjacencyBefore);
 	}
@@ -798,13 +1241,20 @@ public class LmdbTypeMatrixTest {
 		}
 		assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 
-		long adjacencyBefore = LmdbNativeTypeMatrix.ADJACENCY_RUNS.get();
-		long lookupsBefore = LmdbNativeTypeMatrix.TARGET_TYPE_LOOKUPS.get();
-		long nodeRowsBefore = LmdbNativeTypeMatrix.NODE_PREDICATE_ROWS_VISITED.get();
 		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements"))
 				.containsEntry(EX + "SourceType|" + EX + "p", 6L)
 				.containsEntry(EX + "SourceType|" + EX + "q", 2L);
 		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links"))
+				.containsExactlyEntriesOf(Map.of(EX + "SourceType|" + EX + "TargetType", 16L));
+
+		// The ordinary reducer can win on this eight-statement fixture. Exercise the CSR co-scan as well.
+		long adjacencyBefore = LmdbNativeTypeMatrix.ADJACENCY_RUNS.get();
+		long lookupsBefore = LmdbNativeTypeMatrix.TARGET_TYPE_LOOKUPS.get();
+		long nodeRowsBefore = LmdbNativeTypeMatrix.NODE_PREDICATE_ROWS_VISITED.get();
+		assertThat(matrix(USAGE_MATRIX, "type", "p", "statements", "typeMatrix"))
+				.containsEntry(EX + "SourceType|" + EX + "p", 6L)
+				.containsEntry(EX + "SourceType|" + EX + "q", 2L);
+		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links", "typeMatrix"))
 				.containsExactlyEntriesOf(Map.of(EX + "SourceType|" + EX + "TargetType", 16L));
 		assertThat(LmdbNativeTypeMatrix.ADJACENCY_RUNS.get()).isGreaterThan(adjacencyBefore + 1L);
 		assertThat(LmdbNativeTypeMatrix.TARGET_TYPE_LOOKUPS.get() - lookupsBefore)
@@ -849,7 +1299,15 @@ public class LmdbTypeMatrixTest {
 	}
 
 	private Expected openRepository(int extraRandomEdges, boolean preferAdjacency) {
+		return openRepository(extraRandomEdges, preferAdjacency, false);
+	}
+
+	private Expected openRepository(int extraRandomEdges, boolean preferAdjacency, boolean physicalPlanning) {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc,psoc").setNativeEvaluationEnabled(true);
+		if (physicalPlanning) {
+			config.setExperimentalQueryOptimizations(true);
+			config.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		}
 		if (preferAdjacency) {
 			config.setDirectAdjacencyEnabled(true)
 					.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
@@ -907,6 +1365,10 @@ public class LmdbTypeMatrixTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store))
 					.as(store.getDirectAdjacencyReadinessDescription())
 					.isTrue();
+		}
+		if (physicalPlanning) {
+			assertThat(store.rebuildFrontierStatistics().availability())
+					.isEqualTo(FrontierStatisticsAvailability.READY);
 		}
 		for (String[] edge : edges) {
 			for (String sourceType : typesOf.getOrDefault(edge[0], List.of())) {

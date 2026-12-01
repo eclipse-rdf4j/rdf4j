@@ -4076,6 +4076,7 @@ public class ValueStoreTest {
 			evictRetiredValues();
 			valueStore.startTransaction(true);
 			long newLiteralId = valueStore.storeValue(Values.literal("new literal", newDatatype));
+			long siblingLiteralId = valueStore.storeValue(Values.literal("sibling literal", newDatatype));
 			long newDatatypeId = valueStore.getId(newDatatype);
 			valueStore.commit();
 			assertEquals("the real native dictionary must reuse the retired datatype ID", oldDatatypeId, newDatatypeId);
@@ -4091,10 +4092,13 @@ public class ValueStoreTest {
 					((LmdbValue) old.getDatatype()).getValueStoreRevision());
 			assertNull("a late old-view cache entry cannot serve the current dictionary",
 					valueStore.cachedDatatype(newDatatypeId));
-			valueStore.getValue(newDatatypeId);
 			Literal freshAgain = (Literal) valueStore.getValue(newLiteralId);
 			assertEquals(newDatatype, freshAgain.getDatatype());
-			assertSame(freshAgain.getDatatype(), valueStore.cachedDatatype(newDatatypeId));
+			// A completed literal may retain its datatype without consulting the dictionary again.
+			// Decode a second literal to exercise datatype admission after the old view filled its slot.
+			Literal sibling = (Literal) valueStore.getValue(siblingLiteralId);
+			assertEquals(newDatatype, sibling.getDatatype());
+			assertSame(sibling.getDatatype(), valueStore.cachedDatatype(newDatatypeId));
 		}
 	}
 

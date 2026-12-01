@@ -368,7 +368,7 @@ final class PackedBindingFacts {
 			case PackedRelOp.GROUP -> addGroupNames(query, query.relPayload(relationId));
 			case PackedRelOp.BINDING_SET_ASSIGNMENT -> addNameSet(query,
 					query.payloadPrimary(query.relPayload(relationId)));
-			case PackedRelOp.TUPLE_FUNCTION -> addTupleFunctionResults(query, query.relPayload(relationId));
+			case PackedRelOp.TUPLE_FUNCTION -> addTupleFunctionResults(query, query.relPayload(relationId), false);
 			default -> {
 			}
 			}
@@ -399,7 +399,7 @@ final class PackedBindingFacts {
 				addAssuredChild(query, relationId, 0);
 				addGraphName(query, query.relPayload(relationId));
 			}
-			case PackedRelOp.TUPLE_FUNCTION -> addTupleFunctionResults(query, query.relPayload(relationId));
+			case PackedRelOp.TUPLE_FUNCTION -> addTupleFunctionResults(query, query.relPayload(relationId), true);
 			case PackedRelOp.BINDING_SET_ASSIGNMENT -> addNameSet(query,
 					query.payloadSecondary(query.relPayload(relationId)));
 			case PackedRelOp.JOIN, PackedRelOp.LATERAL -> {
@@ -635,12 +635,12 @@ final class PackedBindingFacts {
 		}
 	}
 
-	private void addTupleFunctionResults(PackedQuery query, int payloadId) {
+	private void addTupleFunctionResults(PackedQuery query, int payloadId, boolean assured) {
 		int argumentCount = query.payloadSecondary(payloadId);
 		int resultCount = query.payloadFlags(payloadId);
 		for (int ordinal = 0; ordinal < resultCount; ordinal++) {
 			addTupleOutputTerm(query, PackedRelOp.TUPLE_FUNCTION, ordinal,
-					query.payloadChild(payloadId, argumentCount + ordinal), true);
+					query.payloadChild(payloadId, argumentCount + ordinal), assured);
 		}
 	}
 

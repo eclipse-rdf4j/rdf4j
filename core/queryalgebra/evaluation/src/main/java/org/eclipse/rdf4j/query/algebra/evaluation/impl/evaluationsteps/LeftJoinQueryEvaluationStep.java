@@ -28,6 +28,7 @@ import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
@@ -142,7 +143,11 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 				: null;
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(leftJoin,
 				EmptyBindingSet.getInstance());
-		boolean independent = TupleExprs.requiresIndependentEvaluation(rightArg)
+		// A scoped positive pattern can still use a bounded hash build and probe on overflow.
+		// Its statements, joins and unions cannot observe the caller except through their join keys.
+		boolean independent = (TupleExprs.requiresIndependentEvaluation(rightArg)
+				&& !(isIndependentEvaluationSafe(rightArg)
+						&& QueryEvaluationUtility.permitsBindingInjection(rightArg, leftNames)))
 				|| TupleExprs.containsResultSetModifier(rightArg, analysis)
 				|| JoinQueryEvaluationStep.subqueryObservesInjectedBindings(rightArg, leftNames)
 				|| graphInputs != null && graphInputs.parameters().isEmpty();
@@ -221,7 +226,8 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 			optionalVars.removeAll(lateralSubstitutedNames);
 		}
 		LeftJoinQueryEvaluationStep standard = new LeftJoinQueryEvaluationStep(
-				right, condition, left, leftJoin, optionalVars, OptionalRightMemo.prepare(leftJoin, context, checkReplaySnapshot, captureReplayValue));
+				right, condition, left, leftJoin, optionalVars,
+				OptionalRightMemo.prepare(leftJoin, context, checkReplaySnapshot, captureReplayValue));
 		if (!bindingAnalysis.requiredInputBindingNames(leftJoin.getRightArg()).isEmpty()) {
 			if (!bindingAnalysis.canReceiveSiblingBindings(leftJoin.getRightArg(),
 					leftJoin.getLeftArg().getBindingNames(),
@@ -603,7 +609,6 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		};
 	}
 
-
 	/**
 	 * Positive graph-pattern trees can reuse a memoized result for the same complete set of RHS-visible correlations.
 	 * Any operator that can observe boundness, hide scope, assign values, aggregate, limit, or subtract mappings
@@ -884,8 +889,8 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 
 	/**
 	 * Tries the independent left-outer hash implementation without allowing an unexpectedly large optional branch to
-	 * consume unbounded memory. The left input is inspected before opening the RHS, and neither input has been consumed
-	 * when a bounded build overflows, so the established correlated implementation can be reopened as a safe fallback.
+	 * consume unbounded memory. Only the right input is drained for the build. The adaptive iterator owns the left
+	 * cursor, including any row prefetched by hasNext(), across the switch to correlated evaluation.
 	 */
 	private static final class AdaptiveHashLeftJoinIteration extends LookAheadIteration<BindingSet> {
 		private final QueryEvaluationStep left;
@@ -925,14 +930,15 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 					return next(current);
 				} catch (MaterializationLimitExceededException ignored) {
 					current.close();
-					if (closing) {
-						return null;
+					synchronized (lifecycleLock) {
+						if (closing) {
+							return null;
+						}
+						leftJoin.setAlgorithm(LeftJoinIterator.class.getSimpleName());
+						current = new LeftJoinIterator(activeLeft, input -> openInput(right, input, false));
+						delegate = current;
 					}
-					leftJoin.setAlgorithm(LeftJoinIterator.class.getSimpleName());
-					current = publishDelegate(LeftJoinIterator.getInstance(
-							input -> openInput(left, input, true), bindings,
-							input -> openInput(right, input, false)));
-					return current == null ? null : next(current);
+					return next(current);
 				}
 			} catch (RuntimeException | Error failure) {
 				try {
@@ -970,7 +976,8 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 				return null;
 			}
 			CloseableIteration<BindingSet> hash = new BoundedHashJoinIteration(
-					ignored -> leftIter,
+					// Closing a failed hash build releases its own resources. The outer owner closes the probe cursor.
+					ignored -> new CloseableIteratorIteration<>(leftIter),
 					input -> openInput(right, input, false),
 					bindings, contract, context, leftJoin, maxMaterializedRightRows);
 			leftJoin.setAlgorithm(HashJoinIteration.class.getSimpleName());

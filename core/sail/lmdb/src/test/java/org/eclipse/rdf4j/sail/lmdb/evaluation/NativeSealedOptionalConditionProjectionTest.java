@@ -186,11 +186,19 @@ class NativeSealedOptionalConditionProjectionTest {
 	static Stream<Arguments> relocated() {
 		return Stream.of(
 				Arguments.of("lang(?w) = en (right-only)", opt("lang(?w) = \"en\"")),
+				Arguments.of("regex(str(?w), a) (right-only)", opt("regex(str(?w), \"a\")")),
+				Arguments.of("?w > 5 (right-only)", opt("?w > 5")));
+	}
+
+	/**
+	 * A split conjunction: the right-only conjunct is relocated into the right arm as a Filter node and the other
+	 * conjunct stays the LeftJoin condition. With FILTER nodes admitted these run sealed, with exact origin facts.
+	 */
+	static Stream<Arguments> relocatedSplit() {
+		return Stream.of(
 				Arguments.of("datatype(?w) = xsd:integer && ?w != ?v (split)",
 						opt("datatype(?w) = xsd:integer && ?w != ?v")),
-				Arguments.of("regex(str(?w), a) (right-only)", opt("regex(str(?w), \"a\")")),
-				Arguments.of("isNumeric(?w) && ?w + 1 > ?v (split)", opt("isNumeric(?w) && ?w + 1 > ?v")),
-				Arguments.of("?w > 5 (right-only)", opt("?w > 5")));
+				Arguments.of("isNumeric(?w) && ?w + 1 > ?v (split)", opt("isNumeric(?w) && ?w + 1 > ?v")));
 	}
 
 	static Stream<Arguments> refused() {
@@ -265,6 +273,13 @@ class NativeSealedOptionalConditionProjectionTest {
 	void relocatedRightArmFiltersKeepTheBagAndAreNotSealed(String label, String query) {
 		assertEquals(bag(query, false, null), bag(query, true, null), "native bag equals ordinary bag: " + label);
 		assertFalse(explain(query, null).contains("SealedProjection("), "not sealed: " + label);
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("relocatedSplit")
+	void splitConditionsKeepBagAndOriginFactsAndAreSealed(String label, String query) {
+		assertDifferential(label, query);
+		assertTrue(sealedLine(explain(query, null)) != null, "sealed: " + label);
 	}
 
 	@Test

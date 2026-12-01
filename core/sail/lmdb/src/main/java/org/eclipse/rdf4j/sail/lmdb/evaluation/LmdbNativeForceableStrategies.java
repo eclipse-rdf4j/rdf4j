@@ -126,6 +126,9 @@ public final class LmdbNativeForceableStrategies {
 		d.put(LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_PARALLEL_INTERPRETED,
 				"Morsel-parallel rung of " + LmdbNativeAttemptMetrics.PATH_IR_KERNEL_DISTINCT_INTERPRETED + ".");
 		// ORDER BY fusion (NativeRowsStep.evaluateAllInitialized).
+		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
+				"Bounded native sort retaining the first offset + limit rows.");
+		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "Stable native sort of the complete row input.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_SORT,
 				"Factorized ORDER BY without a LIMIT, avoiding materialization of Cartesian rows before sorting.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_FACTORIZED_TOP_K,

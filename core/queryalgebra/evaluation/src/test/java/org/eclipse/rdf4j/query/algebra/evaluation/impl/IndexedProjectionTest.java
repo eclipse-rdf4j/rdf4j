@@ -84,7 +84,7 @@ class IndexedProjectionTest {
 	}
 
 	@Test
-	void outerProjectionRetainsParentLookupAndLastBoundAliasPrecedence() {
+	void outerProjectionResolvesTheFinalAliasFromItsSourceOrParent() {
 		var context = context("first", "second", "target", "hidden");
 		var source = context.createBindingSet();
 		var parent = context.createBindingSet();
@@ -100,7 +100,7 @@ class IndexedProjectionTest {
 
 		BindingSet withoutLater = project(projection(new ProjectionElem("first", "target"),
 				new ProjectionElem("second", "target")), source, NO_PARENT, context);
-		assertSame(earlier, withoutLater.getValue("target"));
+		assertTrue(withoutLater.isEmpty());
 	}
 
 	@Test

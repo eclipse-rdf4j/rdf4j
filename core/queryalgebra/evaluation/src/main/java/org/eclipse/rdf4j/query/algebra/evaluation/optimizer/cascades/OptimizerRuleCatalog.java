@@ -276,6 +276,12 @@ public final class OptimizerRuleCatalog {
 				"one candidate per original OPTIONAL; fully exposed duplicate-free BGP in a fixed graph; "
 						+ "at most 64 statement occurrences across both operands and depth 64"));
 
+		entries.add(productionRule(1021, "projected-distinct-witness", "packed-projected-distinct-witness",
+				"DISTINCT projection of BGP", "DISTINCT projection of correlated EXISTS", "hiddenWitnessBindings",
+				"LmdbDistinctStableOrderPlanningTest#selectiveJoinAndHiddenFanoutChooseDifferentDistinctDrivers",
+				"PackedDistinctWitnessAlternativesTest#observableProbeBindingsKeepJoinMultiplicity",
+				"one candidate per hidden correlated statement factor of each original projected DISTINCT"));
+
 		for (RewriteRuleCatalog.Entry entry : RewriteRuleCatalog.entries()) {
 			entries.add(researchRule(entry));
 		}
@@ -439,7 +445,7 @@ public final class OptimizerRuleCatalog {
 				"SERVICE", "SERVICE_OPTIONS", "SERVICE_REFERENCE_METADATA", "PREFIX_ENTRY", "TUPLE_FUNCTION",
 				"PLANNED_METRICS", "LONG_METRIC",
 				"DOUBLE_METRIC", "STRING_METRIC", "SEMI_ANTI_JOIN", "GRAPH", "UNSUPPORTED", "FILTER",
-				"CONDITION_BINDING_SCOPE");
+				"CONDITION_BINDING_SCOPE", "PATH_ENDPOINT", "PATH_SYNTAX", "PATH_LOWERING_NODE", "PATH_CERTIFICATE");
 
 		add(entries, Category.LOGICAL_RULE_REGISTRATION, "rules:packed-logical-program", LOGICAL_RULE_PROGRAM,
 				"all packed logical alternatives", Status.IMPLEMENTED);

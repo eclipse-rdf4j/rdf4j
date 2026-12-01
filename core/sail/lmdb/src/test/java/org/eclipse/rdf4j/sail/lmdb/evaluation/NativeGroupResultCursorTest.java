@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -49,6 +51,25 @@ import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 
 class NativeGroupResultCursorTest {
+	@Test
+	void orderedGroupPrefixPartitionsDistinctValuesThatStillRequireHashing() {
+		var source = mockScanSource(NativeLmdbQuerySource.class, CALLS_REAL_METHODS);
+		when(source.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong()))
+				.thenAnswer(call -> call.getArgument(0) == StatementOrder.S ? "spoc" : "");
+		var layout = new NativeSlotLayout(Map.of("subject", 0, "predicate", 1, "value", 2, "graph", 3), null);
+		layout.freeze(List.of("subject", "predicate", "value", "graph"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+		var input = new PatternPlan(Term.slot(0), Term.slot(1), Term.slot(2), Term.slot(3),
+				ContextConstraint.UNRESTRICTED, false, "spoc", 100D);
+		var specs = new AggregateSpec[] { AggregateSpec.slot("count", 2, true, AggKind.COUNT) };
+
+		var ordered = LmdbNativeOrderPlanner.aggregate(input, new int[] { 0, 3 }, specs, row);
+		assertEquals(NativeDistinctChannelMode.HASH, ordered.channels.modes[0]);
+		assertTrue(ordered.specialized(), "subject order bounds the active groups even with a hashed DISTINCT value");
+		assertArrayEquals(new int[] { 0 }, ordered.groupPrefixSlots);
+	}
+
 	@Test
 	void orderedDistinctGroupsPublishBeforeDrainingTheScan() throws Exception {
 		AtomicInteger read = new AtomicInteger();

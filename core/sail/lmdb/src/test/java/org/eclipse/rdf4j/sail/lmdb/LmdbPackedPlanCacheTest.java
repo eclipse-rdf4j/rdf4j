@@ -265,9 +265,8 @@ class LmdbPackedPlanCacheTest {
 		repository.init();
 		settle(store);
 		try (var connection = repository.getConnection()) {
-			// A champion exists only where the planning completed its cost comparison. A connected two-pattern join is
-			// UNAVAILABLE_COST on a settled store: an exact replay that a commit invalidates and that is never served
-			// stale or refreshed (LmdbReplayOnlyDecisionCacheTest). A single pattern is priced, so it is ranked.
+			// A single statement has a comparable price. The nested OPTIONAL in LmdbReplayOnlyDecisionCacheTest
+			// exercises commit invalidation for a plan whose contextual alternatives could not all be ranked.
 			String query = "SELECT ?subject ?object WHERE { ?subject <urn:left> ?object }";
 			TupleExpr cold = optimized(connection, query);
 			TupleExpr hot = optimized(connection, query);

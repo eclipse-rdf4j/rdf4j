@@ -33,6 +33,8 @@ final class PackedObjectPool {
 	private static final int LOAD_DENOMINATOR = 20;
 
 	private Object[] values;
+	// Sparse registrations are held only by an executing query; detached views share the immutable value pool.
+	private Object[] invocationOwners;
 	private int[] hashCodes;
 	private int[] slots;
 	private int resizeThreshold;
@@ -75,22 +77,13 @@ final class PackedObjectPool {
 			throw new IllegalArgumentException("query model nodes cannot enter the packed object pool");
 		}
 		int hashCode = objectHashCode(value);
-		long hash = mix64(hashCode);
-		int slot = tableSlot(hash, slots.length);
-		while (true) {
-			int objectId = slots[slot];
-			if (objectId == 0) {
-				break;
-			}
-			Object retained = values[objectId];
-			if (hashCodes[objectId] == hashCode && sameObject(retained, value)) {
-				return objectId;
-			}
-			slot = slot + 1 & slots.length - 1;
+		int slot = findSlot(value, hashCode);
+		if (slots[slot] != 0) {
+			return slots[slot];
 		}
 		if (size + 1 > resizeThreshold) {
 			resizeTable(slots.length << 1);
-			slot = findEmptySlot(hash);
+			slot = findEmptySlot(mix64(hashCode));
 		}
 		int objectId = ++size;
 		ensureValueCapacity(objectId);
@@ -98,6 +91,39 @@ final class PackedObjectPool {
 		hashCodes[objectId] = hashCode;
 		slots[slot] = objectId;
 		return objectId;
+	}
+
+	void retainInvocationOwner(int objectId, Object owner) {
+		if (owner == null) {
+			return;
+		}
+		if (invocationOwners == null) {
+			invocationOwners = new Object[values.length];
+		} else if (invocationOwners.length <= objectId) {
+			invocationOwners = Arrays.copyOf(invocationOwners, values.length);
+		}
+		invocationOwners[objectId] = owner;
+	}
+
+	PackedObjectPool detached() {
+		return invocationOwners == null ? this : new PackedObjectPool(this, parameterVector);
+	}
+
+	/** Probe a transient candidate before allocating an immutable copy to intern. */
+	boolean contains(Object value) {
+		return value != null && slots[findSlot(value, objectHashCode(value))] != 0;
+	}
+
+	private int findSlot(Object value, int hashCode) {
+		int slot = tableSlot(mix64(hashCode), slots.length);
+		while (slots[slot] != 0) {
+			int id = slots[slot];
+			if (hashCodes[id] == hashCode && sameObject(values[id], value)) {
+				break;
+			}
+			slot = slot + 1 & slots.length - 1;
+		}
+		return slot;
 	}
 
 	Object value(int objectId) {
@@ -260,6 +286,7 @@ final class PackedObjectPool {
 	}
 
 	void reset() {
+		invocationOwners = null;
 		Arrays.fill(values, 1, size + 1, null);
 		Arrays.fill(slots, 0);
 		size = 0;
@@ -337,6 +364,9 @@ final class PackedObjectPool {
 	}
 
 	boolean accountRetainedMemory(RetainedMemoryAccount account, PackedStatementPatternSemanticsCodec codec) {
+		if (invocationOwners != null) {
+			return false;
+		}
 		if (!account.add(this, 80L)) {
 			return true;
 		}

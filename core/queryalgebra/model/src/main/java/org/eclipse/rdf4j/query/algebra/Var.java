@@ -371,6 +371,7 @@ public class Var extends AbstractQueryModelNode implements ValueExpr {
 		if (provider != Holder.DEFAULT) {
 			var = var.intrinsicCopy();
 		}
+		copyPlanningAnnotationsTo(var);
 		var.setVariableScopeChange(this.isVariableScopeChange());
 		var.graphContextDepth = graphContextDepth;
 		var.legacyGraphContext = legacyGraphContext;

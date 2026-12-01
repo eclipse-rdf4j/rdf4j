@@ -53,10 +53,21 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	private final long object;
 	private final long[] acceptedContexts;
 	private final boolean namedContextsOnly;
+	/** Identity VALUES guards that were looked through; the plan only applies while none of them is supplied. */
+	private final NativeValuesFoldPlan[] identityGuards;
+	/**
+	 * A finite exact-value domain on one endpoint ({@code SUBJ_IDX} or {@code OBJ_IDX}); the plan then sums its
+	 * fixed-endpoint answer over the distinct ids. Null for an unrestricted endpoint.
+	 */
+	private final long[] domainIds;
+	private final int domainField;
 
 	private LmdbAdjacencyAggregatePlan(PatternPlan pattern, int groupSlot, int groupField, long groupConstant,
 			CountChannel[] channels, long predicate, long subject, long object, long[] acceptedContexts,
-			boolean namedContextsOnly) {
+			boolean namedContextsOnly, NativeValuesFoldPlan[] identityGuards, long[] domainIds, int domainField) {
+		this.identityGuards = identityGuards;
+		this.domainIds = domainIds;
+		this.domainField = domainField;
 		this.pattern = pattern;
 		this.groupSlot = groupSlot;
 		this.groupField = groupField;
@@ -126,6 +137,27 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		if (predicate == NULL_CONTEXT_ID) {
 			return null;
 		}
+		long[] domainIds = null;
+		int domainField = -1;
+		if (input.domain != null) {
+			domainField = input.pattern.quadPositionOfSlot(input.domain.constrainedSlot);
+			boolean endpoint = domainField == TripleIndex.SUBJ_IDX || domainField == TripleIndex.OBJ_IDX;
+			int otherEndpoint = domainField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+			// Ungrouped, or grouped by the other endpoint (each group then collects one run per domain value).
+			boolean additive = endpoint && predicate != UNKNOWN
+					&& (groupSlots.length == 0 || groupSlots.length == 1 && group.field == otherEndpoint)
+					&& input.pattern.range == null;
+			for (CountChannel channel : channels) {
+				// COUNT(DISTINCT x) of the other endpoint is not additive over the domain's disjoint fibers unless
+				// that endpoint is the group key.
+				additive &= !channel.distinct || channel.field != otherEndpoint || group.field == otherEndpoint;
+			}
+			if (!additive) {
+				debug("value domain is not additive for this shape");
+				return null;
+			}
+			domainIds = input.domain.constants.clone();
+		}
 		long subject = input.pattern.s.isConstant() ? input.pattern.s.constant : UNKNOWN;
 		long object = input.pattern.o.isConstant() ? input.pattern.o.constant : UNKNOWN;
 		long[] acceptedContexts = input.pattern.contexts.isFixed() ? input.pattern.contexts.ids : null;
@@ -139,7 +171,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		return new LmdbAdjacencyAggregatePlan(input.pattern, groupSlots.length == 0 ? -1 : groupSlots[0],
 				group.field, group.constant, channels, predicate, subject, object, acceptedContexts,
-				input.pattern.namedContextScope);
+				input.pattern.namedContextScope, input.guards, domainIds, domainField);
 	}
 
 	private static void debug(String reason) {
@@ -148,7 +180,18 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 	}
 
+	/** Whether the plan answers by summing per-value fibers of an exact endpoint domain. */
+	boolean sumsValueDomain() {
+		return domainIds != null;
+	}
+
 	boolean handles(RowState row) {
+		for (NativeValuesFoldPlan guard : identityGuards) {
+			// A request that supplies the VALUES name turns the identity operand into a real filter.
+			if (guard.select(row) != guard.folded) {
+				return false;
+			}
+		}
 		return enabled()
 				&& (subject != UNKNOWN ? pattern.s.lookup(row.slots) == subject
 						: pattern.s.lookup(row.slots) == UNKNOWN)
@@ -158,7 +201,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				&& (predicate != UNKNOWN || pattern.p.lookup(row.slots) == UNKNOWN);
 	}
 
-	private static boolean enabled() {
+	static boolean enabled() {
 		String configured = System.getProperty(ENABLED_PROPERTY);
 		return configured == null || Boolean.parseBoolean(configured);
 	}
@@ -190,7 +233,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				throw new QueryEvaluationException(e);
 			}
 		}
-		if (subject != UNKNOWN || object != UNKNOWN
+		if (subject != UNKNOWN || object != UNKNOWN || domainIds != null
 				|| acceptedContexts != null || namedContextsOnly || pattern.range != null) {
 			return LmdbNativeWork.UNKNOWN;
 		}
@@ -248,8 +291,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	@Override
 	public NativeAggregatePhysicalPlan.Work quote(RowState row) {
 		row.cancellation.check();
-		if (!handles(row) || subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null
-				|| namedContextsOnly || pattern.range != null) {
+		if (!handles(row) || subject != UNKNOWN || object != UNKNOWN || domainIds != null
+				|| acceptedContexts != null || namedContextsOnly || pattern.range != null) {
 			return null;
 		}
 		if (!LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
@@ -385,8 +428,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	 */
 	boolean reducesCompleteVisiblePlaneFromMetadata(RowState row, long fixedPredicate) {
 		if (!handles(row) || predicate != fixedPredicate || predicate == UNKNOWN || groupSlot >= 0
-				|| subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null || namedContextsOnly
-				|| pattern.range != null) {
+				|| subject != UNKNOWN || object != UNKNOWN || domainIds != null || acceptedContexts != null
+				|| namedContextsOnly || pattern.range != null) {
 			return false;
 		}
 		if (!LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
@@ -455,6 +498,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 
 	private List<BindingSet> evaluateFixedPredicate(NativeGroupIteration owner, long fixedPredicate)
 			throws IOException {
+		if (domainIds != null) {
+			return domainCounts(owner, fixedPredicate);
+		}
 		if (subject != UNKNOWN || object != UNKNOWN) {
 			return fixedEndpointCounts(owner, fixedPredicate);
 		}
@@ -470,6 +516,107 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		long groupId = groupSlot < 0 ? UNKNOWN : groupConstant != UNKNOWN ? groupConstant : fixedPredicate;
 		return List.of(binding(owner, groupId, counts));
+	}
+
+	/** Ungrouped counts over an exact endpoint domain: the sum of each value's fixed-endpoint fiber. */
+	private List<BindingSet> domainCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
+		if (groupSlot >= 0) {
+			return domainGroups(owner, fixedPredicate);
+		}
+		long rows = 0L, subjects = 0L, objects = 0L;
+		for (long id : domainIds) {
+			owner.cancellation.check();
+			Counts counts = fixedEndpointTotals(owner, fixedPredicate,
+					domainField == TripleIndex.SUBJ_IDX ? id : UNKNOWN,
+					domainField == TripleIndex.OBJ_IDX ? id : UNKNOWN);
+			if (counts == null) {
+				return null;
+			}
+			rows = Math.addExact(rows, counts.rows);
+			subjects = Math.addExact(subjects, counts.subjects);
+			objects = Math.addExact(objects, counts.objects);
+		}
+		return List.of(binding(owner, UNKNOWN, new Counts(rows, subjects, rows > 0L ? 1L : 0L, objects)));
+	}
+
+	/** Grouped by the other endpoint: each group sums its rows and one run per domain value that reaches it. */
+	private List<BindingSet> domainGroups(NativeGroupIteration owner, long fixedPredicate) throws IOException {
+		int rootField = domainField;
+		int neighborField = domainField == TripleIndex.SUBJ_IDX ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(new int[] { rootField, neighborField },
+				UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN));
+		if (runPlan == null || !runPlan.usesAdjacency()) {
+			return null;
+		}
+		java.util.TreeMap<Long, long[]> groups = new java.util.TreeMap<>();
+		for (long id : domainIds) {
+			owner.cancellation.check();
+			try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN,
+					UNKNOWN, true)) {
+				if (cursor == null) {
+					return null;
+				}
+				if (!cursor.seekTo(new long[] { id })) {
+					continue;
+				}
+				while (cursor.next() && cursor.prefixValue(rootField) == id) {
+					long[] group = groups.computeIfAbsent(cursor.prefixValue(neighborField), key -> new long[2]);
+					group[0] = Math.addExact(group[0], cursor.runRowCount());
+					group[1]++;
+				}
+			}
+		}
+		try (NativeReplayBindingList.Builder results = owner.collectResults()) {
+			for (java.util.Map.Entry<Long, long[]> group : groups.entrySet()) {
+				long rows = group.getValue()[0];
+				long values = group.getValue()[1];
+				results.add(binding(owner, group.getKey(),
+						domainField == TripleIndex.SUBJ_IDX ? new Counts(rows, values, 1L, 1L)
+								: new Counts(rows, 1L, 1L, values)));
+			}
+			return results.finish();
+		}
+	}
+
+	private Counts fixedEndpointTotals(NativeGroupIteration owner, long fixedPredicate, long fixedSubject,
+			long fixedObject) throws IOException {
+		boolean outgoing = fixedSubject != UNKNOWN;
+		long fixedRoot = outgoing ? fixedSubject : fixedObject;
+		long fixedNeighbor = outgoing ? fixedObject : fixedSubject;
+		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
+		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		// The neighbor level is opened only when a constant neighbor must be sought; the root run alone carries the
+		// row count of the fiber, so no neighbor value is decoded.
+		int[] prefixFields = fixedNeighbor == UNKNOWN ? new int[] { rootField }
+				: new int[] { rootField, neighborField };
+		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(prefixFields, UNKNOWN, fixedPredicate,
+				UNKNOWN, UNKNOWN));
+		if (runPlan == null || !runPlan.usesAdjacency()) {
+			return null;
+		}
+		long rows = 0L;
+		long distinctNeighbors = 0L;
+		try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
+				true)) {
+			if (cursor == null) {
+				return null;
+			}
+			long[] seek = fixedNeighbor == UNKNOWN ? new long[] { fixedRoot } : new long[] { fixedRoot, fixedNeighbor };
+			if (cursor.seekTo(seek)) {
+				while (cursor.next()) {
+					long root = cursor.prefixValue(rootField);
+					if (root != fixedRoot
+							|| fixedNeighbor != UNKNOWN && cursor.prefixValue(neighborField) != fixedNeighbor) {
+						break;
+					}
+					rows = Math.addExact(rows, cursor.runRowCount());
+					distinctNeighbors++;
+				}
+			}
+		}
+		// distinctNeighbors counts root runs when the neighbor level was not opened; the domain plan never reads it.
+		return outgoing ? new Counts(rows, rows > 0L ? 1L : 0L, rows > 0L ? 1L : 0L, distinctNeighbors)
+				: new Counts(rows, distinctNeighbors, rows > 0L ? 1L : 0L, rows > 0L ? 1L : 0L);
 	}
 
 	private List<BindingSet> fixedEndpointCounts(NativeGroupIteration owner, long fixedPredicate) throws IOException {
@@ -1063,27 +1210,55 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	private static final class ResolvedInput {
 		final PatternPlan pattern;
 		final CopyBinding[] copies;
+		final NativeValuesFoldPlan[] guards;
+		final MultiValuePatternPlan domain;
 
-		private ResolvedInput(PatternPlan pattern, CopyBinding[] copies) {
+		private ResolvedInput(PatternPlan pattern, CopyBinding[] copies, NativeValuesFoldPlan[] guards,
+				MultiValuePatternPlan domain) {
 			this.pattern = pattern;
 			this.copies = copies;
+			this.guards = guards;
+			this.domain = domain;
+		}
+
+		private static boolean isIdentityGuard(SlotPlan plan) {
+			return plan instanceof NativeValuesFoldPlan guard && guard.folded == SingletonPlan.INSTANCE;
 		}
 
 		static ResolvedInput tryCreate(SlotPlan arg) {
 			ArrayList<CopyBinding> copies = new ArrayList<>();
+			ArrayList<NativeValuesFoldPlan> guards = new ArrayList<>();
 			SlotPlan current = arg;
-			while (current instanceof ExtensionPlan extension) {
-				for (CopyBinding copy : extension.copies) {
-					if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null
-							|| copy.termChecked) {
-						return null;
+			while (true) {
+				if (current instanceof ExtensionPlan extension) {
+					for (CopyBinding copy : extension.copies) {
+						if (copy.computed != null || copy.computedValue != null || copy.semanticValue != null
+								|| copy.termChecked) {
+							return null;
+						}
+						copies.add(copy);
 					}
-					copies.add(copy);
+					current = extension.arg;
+				} else if (current instanceof JoinPlan join && isIdentityGuard(join.left)) {
+					// A guard whose folded form is the singleton identity is a no-op unless the request supplies it.
+					guards.add((NativeValuesFoldPlan) join.left);
+					current = join.right;
+				} else if (current instanceof JoinPlan join && isIdentityGuard(join.right)) {
+					guards.add((NativeValuesFoldPlan) join.right);
+					current = join.left;
+				} else {
+					break;
 				}
-				current = extension.arg;
 			}
 			if (current instanceof PatternPlan pattern) {
-				return new ResolvedInput(pattern, copies.toArray(CopyBinding[]::new));
+				return new ResolvedInput(pattern, copies.toArray(CopyBinding[]::new),
+						guards.toArray(NativeValuesFoldPlan[]::new), null);
+			}
+			if (current instanceof MultiValuePatternPlan domain && domain.fallback != null
+					&& domain.constrainedSlot >= 0 && domain.constants.length > 0) {
+				// The unrestricted pattern with the value set on one endpoint; evaluation sums per-value answers.
+				return new ResolvedInput(domain.fallback, copies.toArray(CopyBinding[]::new),
+						guards.toArray(NativeValuesFoldPlan[]::new), domain);
 			}
 			return null;
 		}

@@ -23,17 +23,24 @@ final class LmdbKeyRangeFilteringIterator implements RecordIterator {
 	private CursorCancellation cancellation;
 	private volatile boolean cancellationRequested;
 	private final LmdbKeyRange range;
+	private final boolean sourceOrder;
 	private long scanned;
 	private long matched;
 
 	LmdbKeyRangeFilteringIterator(RecordIterator delegate, LmdbKeyRange range) {
-		this(delegate, range, null);
+		this(delegate, range, false, null);
 	}
 
 	LmdbKeyRangeFilteringIterator(RecordIterator delegate, LmdbKeyRange range, CursorCancellation cancellation) {
+		this(delegate, range, false, cancellation);
+	}
+
+	LmdbKeyRangeFilteringIterator(RecordIterator delegate, LmdbKeyRange range, boolean sourceOrder,
+			CursorCancellation cancellation) {
 		this.delegate = delegate;
 		this.delegateGeneration = delegate.cancellationGeneration();
 		this.range = range;
+		this.sourceOrder = sourceOrder;
 		this.cancellation = cancellation == null ? null : cancellation.forWorker();
 	}
 
@@ -109,7 +116,7 @@ final class LmdbKeyRangeFilteringIterator implements RecordIterator {
 
 	@Override
 	public String getIndexName() {
-		return range.indexFieldSeq();
+		return sourceOrder ? delegate == null ? null : delegate.getIndexName() : range.indexFieldSeq();
 	}
 
 	@Override

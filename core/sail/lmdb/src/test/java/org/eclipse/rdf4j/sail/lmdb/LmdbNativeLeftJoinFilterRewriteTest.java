@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
@@ -117,6 +118,19 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 		}
 	}
 
+	/**
+	 * The null-rejecting OPTIONAL to inner-join rewrite moved into the shared optimizer pipeline
+	 * ({@code LmdbNullRejectingOptionalSupport}), so the native compiler no longer sees the left join and its own
+	 * rewrite counter stays zero; the optimized plan simply contains no left join any more.
+	 */
+	private void assertOptimizerRewroteOptionalToInnerJoin(String query) {
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
+					.as("the optimizer must have rewritten the null-rejected OPTIONAL as an inner join")
+					.doesNotContain("LeftJoin");
+		}
+	}
+
 	private void assertSameAsGeneric(String query) {
 		assertThat(rows(query)).as("native vs generic for:\n" + query).isEqualTo(genericRows(query));
 	}
@@ -165,11 +179,8 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	 */
 	@Test
 	public void nameFilteredTriangleCompilesAsInnerJoin() {
-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
 		assertSameAsGeneric(TRIANGLE_Q8_SHAPE);
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
-				.as("filter-over-left-join compiled as inner join")
-				.isGreaterThan(before);
+		assertOptimizerRewroteOptionalToInnerJoin(TRIANGLE_Q8_SHAPE);
 	}
 
 	/** user4 has two names in the IN set: each OPTIONAL match is its own row, exactly like an inner join. */
@@ -375,18 +386,16 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
 	/** BOUND(?optName) is null-rejecting without touching values; it must also take the inner-join path. */
 	@Test
 	public void boundFilterCompilesAsInnerJoin() {
-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
-		assertSameAsGeneric("PREFIX ex: <" + EX + ">\n"
+		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT (COUNT(DISTINCT ?a) AS ?count) WHERE {\n"
 				+ "  ?a ex:follows ?b .\n"
 				+ "  ?b ex:follows ?c .\n"
 				+ "  ?c ex:follows ?a .\n"
 				+ "  OPTIONAL { ?a ex:name ?optName . }\n"
 				+ "  FILTER(BOUND(?optName))\n"
-				+ "}");
-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
-				.as("BOUND filter compiled as inner join")
-				.isGreaterThan(before);
+				+ "}";
+		assertSameAsGeneric(query);
+		assertOptimizerRewroteOptionalToInnerJoin(query);
 	}
 
 }

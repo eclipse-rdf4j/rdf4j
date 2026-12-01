@@ -20,6 +20,7 @@ import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
@@ -51,20 +52,37 @@ final class LmdbNativeKernelBindings {
 		 * zero-sized run would then wrongly produce a row, so the bound view must guarantee non-empty runs.
 		 */
 		final boolean needsNonEmptyKeys;
+		final StatementPattern selectedAccess;
 
 		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum) {
 			this(predicate, bySubject, needsKeyEnum, false);
 		}
 
 		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum, boolean needsNonEmptyKeys) {
+			this(predicate, bySubject, needsKeyEnum, needsNonEmptyKeys, null);
+		}
+
+		AdjacencyRequest(long predicate, boolean bySubject, boolean needsKeyEnum, boolean needsNonEmptyKeys,
+				StatementPattern selectedAccess) {
 			this.predicate = predicate;
 			this.bySubject = bySubject;
 			this.needsKeyEnum = needsKeyEnum;
 			this.needsNonEmptyKeys = needsNonEmptyKeys;
+			this.selectedAccess = selectedAccess;
 		}
 
 		AdjacencyRequest withNonEmptyKeys() {
-			return needsNonEmptyKeys ? this : new AdjacencyRequest(predicate, bySubject, needsKeyEnum, true);
+			return needsNonEmptyKeys ? this
+					: new AdjacencyRequest(predicate, bySubject, needsKeyEnum, true, selectedAccess);
+		}
+	}
+
+	void recordSelectedAdjacencies() {
+		for (AdjacencyRequest request : adjacencies) {
+			if (request.selectedAccess != null && request.selectedAccess.isRuntimeTelemetryEnabled()) {
+				LmdbPhysicalExecutionReceipt.record(request.selectedAccess, "adjacency",
+						request.bySubject ? "outgoingAdjacency" : "incomingAdjacency", null);
+			}
 		}
 	}
 
@@ -426,7 +444,12 @@ final class LmdbNativeKernelBindings {
 	 * forced LMDB access is reserved for a matched benchmark shape that clearly beats the otherwise preferred adjacency
 	 * source and therefore cannot carry a competing order or range contract.
 	 */
-	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
+	record ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb,
+			StatementPattern selectedAccess) {
+		ScanSite(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
+			this(order, range, forceLmdb, null);
+		}
+
 		ScanSite(StatementOrder order, LmdbKeyRange range) {
 			this(order, range, false);
 		}

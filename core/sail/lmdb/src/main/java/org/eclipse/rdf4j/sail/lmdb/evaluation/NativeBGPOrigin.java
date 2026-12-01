@@ -140,10 +140,18 @@ final class NativeBGPOrigin {
 		return node instanceof Projection;
 	}
 
+	/**
+	 * A condition with a complete binding-read set and no tuple expression (EXISTS). The read set is the model's
+	 * function-argument domain, so a function call that preparation has already pinned to its implementation (an
+	 * in-place rewrite to a FunctionCall subclass) is the same value-only condition it was before pinning.
+	 */
 	static boolean valueOnlyCondition(org.eclipse.rdf4j.query.algebra.ValueExpr condition) {
-		if (!org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.conditionBindingDomain(condition).known()) {
+		if (!org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope.conditionBindingReads(condition).complete()) {
 			return false;
 		}
+		// No purity condition here: below a plain pattern join the native filter compiler evaluates the condition
+		// once per row in every evaluation (a volatile or extension function goes through the generic predicate
+		// bridge), and a filter binds no name, so the origin facts do not depend on its result.
 		boolean[] tuple = { false };
 		condition.visit(new org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor<RuntimeException>() {
 			@Override

@@ -13,13 +13,20 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.nio.file.Path;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -47,8 +54,246 @@ class LmdbNativeAccessFactsTest {
 	private static final int SUBJECTS = 512;
 	private static final int OBJECTS = 16;
 
+	@Test
+	void ordinaryNativeQuoteUsesTheVisitsBoundByItsExecutingStatementSource(@TempDir Path dataDir) throws Exception {
+		try (Fixture fixture = Fixture.open(dataDir, "posc,spoc", true)) {
+			String index = "posc";
+			var occurrence = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+			NativeQuerySourceAccess.pricePredicateScan(fixture.store, (SailDataset) fixture.dataset, occurrence,
+					fixture.predicateId, index);
+			occurrence.setRuntimeTelemetryEnabled(true);
+			var layout = new NativeSlotLayout(java.util.Map.of("s", 0, "o", 1), null);
+			layout.freeze(java.util.List.of("s", "o"));
+			var row = new RowState(fixture.source, layout, EmptyBindingSet.getInstance());
+			java.util.Arrays.fill(row.slots, NativeLmdbQuerySource.UNKNOWN_ID);
+			var profile = fixture.source.indexAccessProfile();
+			var plan = new PatternPlan(Term.slot(0), Term.constant(fixture.predicateId), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, index, null, 7d, profile, fixture.source, occurrence);
+			int rows = 0;
+			try (var cursor = plan.open(row)) {
+				while (cursor.next()) {
+					rows++;
+				}
+			}
+			assertThat(rows).isEqualTo(SUBJECTS);
+			assertThat(occurrence.getStringMetricActual("nativeBoundPlanningOffers")).contains("adjacency", index);
+			var facts = LmdbNativeAccessFacts.forPattern(plan, fixture.source);
+			var quote = facts.quote(LmdbNativeAccessFacts.PREDICATE);
+			assertThat(quote.vector(1, 1).expected(LmdbNativeCostVector.Feature.DECODED_ROW))
+					.as("the retained source visit count prices the actual ordinary cursor")
+					.isEqualTo(rows);
+			assertThat(quote.expected()).isEqualTo(rows);
+			assertThat(facts.quote(LmdbNativeAccessFacts.PREDICATE | LmdbNativeAccessFacts.OBJECT).outputRows())
+					.as("changed bindings have their own source quote")
+					.isLessThan(rows);
+			try (var connection = fixture.repository.getConnection()) {
+				var vf = fixture.store.getValueFactory();
+				connection.add(vf.createIRI(NS + "new"), vf.createIRI(NS + "p"), vf.createIRI(NS + "o0"));
+			}
+			try (var changed = NativeQuerySourceAccess.openExplicitDataset(fixture.store)) {
+				var source = (NativeLmdbQuerySource) changed;
+				var rebound = new PatternPlan(plan.s, plan.p, plan.o, plan.c, ContextConstraint.UNRESTRICTED, false,
+						null, index, null, 7d, source.indexAccessProfile(), source, occurrence);
+				assertThat(LmdbNativeAccessFacts.forPattern(rebound, source)
+						.quote(LmdbNativeAccessFacts.PREDICATE)
+						.outputRows())
+								.as("a different committed read cannot apply the old source's visit count")
+								.isNotEqualTo(rows);
+			}
+		}
+	}
+
+	@Test
+	void kernelKeyRunEnumerationPaysForEveryCertifiedPredicateHeader(@TempDir Path dataDir) throws Exception {
+		try (Fixture fixture = Fixture.open(dataDir, "posc,spoc", true)) {
+			var keys = fixture.source.adjacencyKeyDomainCardinality(fixture.predicateId, true);
+			assertThat(keys.orElseThrow()).isEqualTo(SUBJECTS);
+			var vector = LmdbNativePlanExecutionProfile.kernelVector(fixture.pattern(null), fixture.row(), 0L,
+					LmdbNativeCostVector.Feature.GENERATED_ROW);
+			assertThat(vector.expected(LmdbNativeCostVector.Feature.SCANNED_ROW))
+					.as("EnumerateAdjKeys advances over each outgoing header")
+					.isEqualTo(keys.getAsLong());
+			assertThat(vector.expected(LmdbNativeCostVector.Feature.DECODED_ROW)).isEqualTo(SUBJECTS);
+			assertThat(vector.high(LmdbNativeCostVector.Feature.INDEX_SEEK)).as("a B-tree retry remains possible")
+					.isGreaterThanOrEqualTo(1d);
+		}
+	}
+
+	@Test
+	void newIndexSelectionsRequireFourComponentMasks() {
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		pattern.setSelectedStatementIndex("posc", 2);
+		for (int invalid : new int[] { -1, 16 }) {
+			assertThatThrownBy(() -> pattern.setSelectedStatementIndex("spoc", invalid))
+					.isInstanceOf(IllegalArgumentException.class);
+			assertThat(pattern.getSelectedStatementIndex()).isEqualTo("posc");
+			assertThat(pattern.getSelectedStatementIndexLookupMask()).isEqualTo(2);
+		}
+		pattern.setSelectedStatementIndex(null, -1);
+		assertThat(pattern.getSelectedStatementIndex()).isNull();
+		assertThat(pattern.getSelectedStatementIndexLookupMask()).isZero();
+	}
+
+	@Test
+	void aMalformedSerializedIndexSelectionFallsBackToTheReaderPrefix() throws Exception {
+		var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		pattern.setSelectedStatementIndex("pocs", 0);
+		byte[] saved = serialize(pattern);
+		pattern.setSelectedStatementIndex("pocs", 1);
+		byte[] other = serialize(pattern);
+		// The two legal streams differ only in the one-byte change to the serialized mask.
+		int offset = java.util.Arrays.mismatch(saved, other);
+		assertThat(offset).isNotNegative();
+		saved[offset] = 1;
+		assertThat(saved).isEqualTo(other);
+		saved[offset] = 16;
+		StatementPattern restored;
+		try (var input = new ObjectInputStream(new ByteArrayInputStream(saved))) {
+			restored = (StatementPattern) input.readObject();
+		}
+		try (Fixture fixture = Fixture.open(directory.resolve("serialized-selection"), "spoc,posc", false)) {
+			var profile = fixture.source.indexAccessProfile();
+			var plan = new PatternPlan(Term.slot(0), Term.constant(fixture.predicateId), Term.slot(1), Term.unbound(),
+					ContextConstraint.UNRESTRICTED, false, null, "posc", null, profile.entries(), profile,
+					fixture.source, restored);
+			assertThat(LmdbNativeAccessFacts.forPattern(plan, fixture.source)
+					.quote(LmdbNativeAccessFacts.PREDICATE)
+					.residualFields())
+							.isZero();
+		}
+	}
+
+	private static byte[] serialize(StatementPattern pattern) throws IOException {
+		var bytes = new ByteArrayOutputStream();
+		try (var output = new ObjectOutputStream(bytes)) {
+			output.writeObject(pattern);
+		}
+		return bytes.toByteArray();
+	}
+
+	@Test
+	void retainedBtreePrefixIsPricedOnTheReaderThatCanOpenIt() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("named"), "spoc,posc", false)) {
+			int lookup = LmdbNativeAccessFacts.PREDICATE | LmdbNativeAccessFacts.OBJECT;
+			var selected = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+			var profile = fixture.source.indexAccessProfile();
+			for (String index : new String[] { "spoc", "opsc" }) {
+				selected.setSelectedStatementIndex(index, lookup);
+				var pattern = new PatternPlan(Term.slot(0), Term.constant(fixture.predicateId), Term.slot(1),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "posc", null, profile.entries(),
+						profile, fixture.source, selected);
+				var facts = LmdbNativeAccessFacts.forPattern(pattern, fixture.source);
+				assertThat(facts.quote(lookup).residualFields()).as("eligible named path, or the actual fallback")
+						.isEqualTo(index.equals("spoc") ? 2 : 0);
+				assertThat(facts.quote(LmdbNativeAccessFacts.PREDICATE).residualFields())
+						.as("new invocation bindings use their own ordinary B-tree")
+						.isZero();
+			}
+		}
+	}
+
 	@TempDir
 	Path directory;
+
+	@Test
+	void firstMatchKeepsVisitsWhenTheSubjectIsOutsideTheIndexPrefix() throws IOException {
+		for (String index : new String[] { "psoc", "posc" }) {
+			try (Fixture fixture = Fixture.open(directory.resolve(index), index, false)) {
+				var pattern = fixture.pattern(null);
+				var row = LmdbNativeFactorizedQuoteTest.row(fixture.source);
+				long subject = 1L << pattern.s.slot;
+				var lookup = LmdbNativeCostVectors.pattern(pattern, row, subject);
+				var visits = LmdbNativeCostVector.Feature.SCANNED_ROW;
+				double expected = index.equals("posc") ? lookup.expected(visits)
+						: Math.min(1D, lookup.expected(visits));
+				if (index.equals("posc")) {
+					assertThat(expected).as("subject is residual after the unbound object").isGreaterThan(1D);
+				}
+				var direct = new StatementPatternExistsFilter(fixture.source, pattern.s, pattern.p, pattern.o,
+						pattern.c,
+						pattern.contexts, pattern.namedContextScope);
+				for (var condition : new NativeBooleanFilter[] { new ExistsFilter(pattern), direct }) {
+					var exists = new FilterPlan(SingletonPlan.INSTANCE, condition, subject);
+					for (var mode : new LmdbNativePlanExecutionProfile.Mode[] {
+							LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL,
+							LmdbNativePlanExecutionProfile.Mode.KERNEL }) {
+						var quote = LmdbNativePlanExecutionProfile.profile(exists, row, subject, mode);
+						assertThat(quote.expected(visits))
+								.as("%s %s on %s", mode, condition.getClass().getSimpleName(), index)
+								.isEqualTo(expected);
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void pricedBtreesKeepTheSnapshotQualifiedCyclicAdjacencyKernel() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("triangle"), "spoc,posc", true)) {
+			var profile = fixture.source.indexAccessProfile();
+			assertThat(profile.adjacencyPossible()).isTrue();
+			var slots = new NativeSlotLayout(java.util.Map.of("a", 0, "b", 1, "c", 2), null);
+			slots.freeze(java.util.List.of("a", "b", "c"));
+			var row = new RowState(fixture.source, slots, EmptyBindingSet.getInstance());
+			assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, fixture.source, slots)).isTrue();
+			SlotPlan[] edges = new SlotPlan[3];
+			for (int i = 0; i < edges.length; i++) {
+				int next = (i + 1) % edges.length;
+				var selected = new StatementPattern(Var.of(slots.slotName(i)), Var.of("p"),
+						Var.of(slots.slotName(next)));
+				selected.setSelectedStatementIndex("posc", LmdbNativeAccessFacts.PREDICATE);
+				edges[i] = new PatternPlan(Term.slot(i), Term.constant(fixture.predicateId), Term.slot(next),
+						Term.unbound(), ContextConstraint.UNRESTRICTED, false, null, "posc", null,
+						profile.entries(), profile, fixture.source, selected);
+			}
+			var plan = new MultiJoinPlan(edges, new MaskedFilter[0]);
+			var offered = LmdbNativeKernelLowering.lowerRows(plan, row, null, false);
+			assertThat(offered).isNotNull();
+			assertThat(offered.kernel.shapeKey()).as("the ordinary lowering can intersect two bound adjacency runs")
+					.contains("I(");
+			var scan = LmdbNativeKernelLowering.lowerRows(plan, row, null, true);
+			assertThat(scan.kernel.requirements.scans).as("the scanner retry still binds all three B-tree sites")
+					.isEqualTo(3);
+		}
+	}
+
+	@Test
+	void aPricedBtreeCanStillUseDisjointSnapshotPartitions() throws IOException {
+		try (Fixture fixture = Fixture.open(directory.resolve("partitions"), "spoc,posc", false)) {
+			var slots = new NativeSlotLayout(java.util.Map.of("s", 0, "o", 1), null);
+			slots.freeze(java.util.List.of("s", "o"));
+			var profile = fixture.source.indexAccessProfile();
+			for (String index : java.util.List.of("posc", "spoc")) {
+				var row = new RowState(fixture.source, slots, EmptyBindingSet.getInstance());
+				assertThat(LmdbNativeAggregateCompiler.initializeRow(row, row.base, fixture.source, slots)).isTrue();
+				var selected = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+				selected.setSelectedStatementIndex(index, LmdbNativeAccessFacts.PREDICATE);
+				selected.setRuntimeTelemetryEnabled(true);
+				var root = new PatternPlan(Term.slot(0), Term.constant(fixture.predicateId), Term.slot(1),
+						Term.unbound(),
+						ContextConstraint.UNRESTRICTED, false, null, index, null, profile.entries(), profile,
+						fixture.source, selected);
+				var partitions = LmdbNativeExchange.tryPlanRootPartitions(fixture.source, root, row, 4);
+				assertThat(partitions).as("the selected permutation supports disjoint point-in-time ranges")
+						.isNotNull()
+						.hasSizeGreaterThan(1);
+				int rows = 0;
+				try (var cursor = new LmdbNativeExchange.PartitionCursor(
+						new java.util.ArrayDeque<>(java.util.List.of(partitions)),
+						root, row, new java.util.concurrent.atomic.AtomicReference<>(),
+						new java.util.concurrent.atomic.AtomicBoolean())) {
+					while (cursor.next()) {
+						rows++;
+					}
+				}
+				assertThat(rows).isEqualTo(SUBJECTS);
+				assertThat(selected.getStringMetricActual(
+						org.eclipse.rdf4j.query.explanation.TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE))
+								.as("the worker retained the selected physical index")
+								.isEqualTo(index);
+			}
+		}
+	}
 
 	/**
 	 * Pattern {@code ?s

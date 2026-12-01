@@ -133,6 +133,8 @@ public final class LmdbNativeAttemptMetrics {
 
 	static final String STRATEGY_MERGE_JOIN = "mergeJoin";
 	static final String STRATEGY_HASH_JOIN = "hashJoin";
+	static final String BATCH_MERGE_JOIN = PATH_BATCH + "(" + STRATEGY_MERGE_JOIN + ")";
+	static final String BATCH_HASH_JOIN = PATH_BATCH + "(" + STRATEGY_HASH_JOIN + ")";
 	static final String STRATEGY_PARALLEL_PIPELINES = PATH_PARALLEL_PIPELINES;
 	static final String STRATEGY_ADAPTIVE_FILTER_PLACEMENT = PATH_ADAPTIVE_FILTER_PLACEMENT;
 

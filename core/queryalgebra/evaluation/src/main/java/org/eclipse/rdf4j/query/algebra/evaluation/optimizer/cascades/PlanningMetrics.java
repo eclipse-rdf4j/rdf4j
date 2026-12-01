@@ -15,13 +15,16 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 
 /**
  * Immutable phase timings and primitive search-size counters for one complete planning call. {@code workUnits} counts
- * search work; {@code providerWorkUnits} counts the provider callbacks and provider-internal batches admitted on the
- * search's separate provider-work limit.
+ * actual search work, including the first physical candidate required by each group. {@code budgetedWorkUnits} counts
+ * deterministic reservations charged to the search limit, which can include probes that emit no candidate.
+ * {@code mandatoryIncumbentOffers} counts first physical candidates built for groups without an incumbent.
+ * {@code providerWorkUnits} counts callbacks and internal batches admitted on the separate provider-work limit.
  */
 @Experimental
 public record PlanningMetrics(long encodeNanos, long searchNanos, long extractionNanos, long materializationNanos,
 		long cacheNanos, long workUnits, long providerWorkUnits, int groups, int logicalExpressions,
-		int physicalExpressions, int winners, boolean planCacheHit, boolean queryTemplateCacheHit) {
+		int physicalExpressions, int winners, boolean planCacheHit, boolean queryTemplateCacheHit,
+		long budgetedWorkUnits, long mandatoryIncumbentOffers) {
 
 	public static final PlanningMetrics ZERO = new PlanningMetrics(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0, 0, 0, 0,
 			false, false);
@@ -29,9 +32,18 @@ public record PlanningMetrics(long encodeNanos, long searchNanos, long extractio
 	public PlanningMetrics {
 		if (encodeNanos < 0L || searchNanos < 0L || extractionNanos < 0L || materializationNanos < 0L
 				|| cacheNanos < 0L || workUnits < 0L || providerWorkUnits < 0L || groups < 0
-				|| logicalExpressions < 0 || physicalExpressions < 0 || winners < 0) {
+				|| logicalExpressions < 0 || physicalExpressions < 0 || winners < 0
+				|| budgetedWorkUnits < 0L || mandatoryIncumbentOffers < 0L) {
 			throw new IllegalArgumentException("planning metrics must be non-negative");
 		}
+	}
+
+	/** Compatibility constructor for a call without search-admission counters. */
+	public PlanningMetrics(long encodeNanos, long searchNanos, long extractionNanos, long materializationNanos,
+			long cacheNanos, long workUnits, long providerWorkUnits, int groups, int logicalExpressions,
+			int physicalExpressions, int winners, boolean planCacheHit, boolean queryTemplateCacheHit) {
+		this(encodeNanos, searchNanos, extractionNanos, materializationNanos, cacheNanos, workUnits, providerWorkUnits,
+				groups, logicalExpressions, physicalExpressions, winners, planCacheHit, queryTemplateCacheHit, 0L, 0L);
 	}
 
 	/** Compatibility constructor for a call that admitted no provider work. */

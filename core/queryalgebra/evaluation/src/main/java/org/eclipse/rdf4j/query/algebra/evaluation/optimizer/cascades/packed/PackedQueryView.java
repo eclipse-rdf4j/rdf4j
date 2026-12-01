@@ -39,6 +39,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Read-only primitive-ID view supplied to packed cost and implementation providers. */
@@ -414,7 +415,8 @@ public final class PackedQueryView {
 				beforeStep();
 				Object next = pending[--pendingCount];
 				pending[pendingCount] = null;
-				if (next instanceof RemoteBNode) {
+				if (next instanceof RemoteBNode
+						|| next instanceof QueryEvaluationUtility.FunctionBinding binding && !binding.detachable()) {
 					throw PhysicalSourceRefusal.INSTANCE;
 				}
 				if (next instanceof TripleTerm triple) {
@@ -470,6 +472,21 @@ public final class PackedQueryView {
 		return query.rootRelId();
 	}
 
+	/** Whether the relation supplies the output of this packed query through only transparent query roots. */
+	public boolean isRootOutput(int relationId) {
+		int current = query.rootRelId();
+		while (current > 0) {
+			if (current == relationId) {
+				return true;
+			}
+			if (query.relOperator(current) != PackedRelOp.QUERY_ROOT || query.relChildCount(current) != 1) {
+				return false;
+			}
+			current = query.relChild(current, 0);
+		}
+		return false;
+	}
+
 	/** Immutable authority for every storage-contributing fact in the relation. */
 	public PlanningGraphDomain graphDomain(int relationId) {
 		return query.relGraphDomain(relationId);
@@ -494,6 +511,12 @@ public final class PackedQueryView {
 			captureMaterializedOrigins(relationId, materialized);
 		}
 		return materialized;
+	}
+
+	/** Reconstructs one stored-input producer or reducer on its already materialized physical children. */
+	@InternalUseOnly
+	public TupleExpr materializeSelectedOperator(int relationId, TupleExpr left, TupleExpr right) {
+		return PackedPlanMaterializer.selectedOperator(query, relationId, left, right);
 	}
 
 	/**
@@ -878,6 +901,28 @@ public final class PackedQueryView {
 		return query.isKeylessGroup(relationId);
 	}
 
+	/** Cheap necessary condition for an input rooted at the slot of a scalar distinct count. */
+	@InternalUseOnly
+	public boolean hasLeadingDistinctCountVariable(int relationId) {
+		if (!query.isKeylessGroup(relationId)) {
+			return false;
+		}
+		int payload = query.relPayload(relationId);
+		if (query.payloadChildCount(payload) == 0) {
+			return false;
+		}
+		int aggregate = query.payloadSecondary(query.payloadChild(payload, 0));
+		return query.scalarOperator(aggregate) == PackedScalarOp.COUNT && query.scalarPayload(aggregate) != 0
+				&& query.scalarChildCount(aggregate) == 1
+				&& query.scalarOperator(query.scalarChild(aggregate, 0)) == PackedScalarOp.VARIABLE;
+	}
+
+	/** Counts packed structural entries without constructing algebra or expanding VALUES cells. */
+	@InternalUseOnly
+	public long structuralEntryCount() {
+		return (long) query.relationCount() + query.scalarCount() + query.payloadCount() + query.objectCount();
+	}
+
 	public int operatorTag(int relationId) {
 		return query.relOperator(relationId);
 	}
@@ -916,6 +961,39 @@ public final class PackedQueryView {
 	/** Ordinary inner JOIN, excluding optional, lateral and semi/anti operators. */
 	public boolean isInnerJoin(int relationId) {
 		return query.relOperator(relationId) == PackedRelOp.JOIN;
+	}
+
+	public boolean isUnion(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.UNION;
+	}
+
+	public boolean isService(int relationId) {
+		return operatorTag(relationId) == PackedRelOp.SERVICE;
+	}
+
+	public boolean isExtension(int relationId) {
+		return operatorTag(relationId) == PackedRelOp.EXTENSION;
+	}
+
+	public boolean isProjection(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.PROJECTION;
+	}
+
+	public boolean isGroup(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.GROUP;
+	}
+
+	public boolean isDistinctOrReduced(int relationId) {
+		int operator = query.relOperator(relationId);
+		return operator == PackedRelOp.DISTINCT || operator == PackedRelOp.REDUCED;
+	}
+
+	public boolean isSlice(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.SLICE;
+	}
+
+	public boolean isOrder(int relationId) {
+		return query.relOperator(relationId) == PackedRelOp.ORDER;
 	}
 
 	public boolean isSemiJoin(int relationId) {
@@ -1027,6 +1105,15 @@ public final class PackedQueryView {
 	public String statementPatternName(int relationId, int component) {
 		int termId = statementPatternTerm(relationId, component);
 		return termId == 0 ? null : (String) query.objectValue(query.payloadPrimary(termId));
+	}
+
+	/** An explicitly ordered or named statement access already has an implementation requirement. */
+	public boolean statementPatternHasAccessRequirement(int relationId) {
+		if (!isStatementPattern(relationId)) {
+			throw new IllegalArgumentException("relation " + relationId + " is not a statement pattern");
+		}
+		int options = query.payloadSecondary(query.relPayload(relationId));
+		return query.payloadPrimary(options) != 0 || query.payloadSecondary(options) != 0;
 	}
 
 	/** Whether this pattern's graph scope excludes the default context. */
@@ -1393,21 +1480,7 @@ public final class PackedQueryView {
 
 	/** Returns the relation's planned string metric with the supplied name, or {@code null} when absent. */
 	public String relationPlannedStringMetric(int relationId, String metricName) {
-		if (metricName == null) {
-			return null;
-		}
-		int metricSetId = query.relMetricSetId(relationId);
-		if (metricSetId == 0 || query.payloadOperator(metricSetId) != PackedPayloadOp.PLANNED_METRICS) {
-			return null;
-		}
-		for (int ordinal = 0; ordinal < query.payloadChildCount(metricSetId); ordinal++) {
-			int entryId = query.payloadChild(metricSetId, ordinal);
-			if (query.payloadOperator(entryId) == PackedPayloadOp.STRING_METRIC
-					&& metricName.equals(query.objectValue(query.payloadPrimary(entryId)))) {
-				return (String) query.objectValue(query.payloadSecondary(entryId));
-			}
-		}
-		return null;
+		return query.relPlannedStringMetric(relationId, metricName);
 	}
 
 	/** Returns the relation's planned double metric with the supplied name, or {@link Double#NaN} when absent. */

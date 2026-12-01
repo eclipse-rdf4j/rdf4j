@@ -83,8 +83,8 @@ import org.eclipse.rdf4j.sail.features.SailResultValueExtractor;
 import org.eclipse.rdf4j.sail.helpers.DefaultSailChangedEvent;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.RepositoryValueIteration.SourcePull;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
@@ -888,9 +888,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					sourcePlan == null ? readAttemptLease : sourcePlan.admissionAttempt,
 					sourcePlan == null ? valueResolutionScope : sourcePlan.valueScope,
 					sourcePlan == null ? null : (SailResultValueExtractor<T>) sourcePlan.rawExtractor,
-					sourcePlan != null && sourcePlan.queryResult, sourcePlan == null ? null : sourcePlan.queryCapture());
+					sourcePlan != null && sourcePlan.queryResult,
+					sourcePlan == null ? null : sourcePlan.queryCapture());
 			CancellationSignal creator = CancellationSignal.current();
-			if (creator != CancellationSignal.NONE && creator != cancellationSignal()) { replayable.creatorSignal = creator; }
+			if (creator != CancellationSignal.NONE && creator != cancellationSignal()) {
+				replayable.creatorSignal = creator;
+			}
 		} catch (RuntimeException | Error failure) {
 			OperationReadAttemptReference release = ownedReference;
 			ReplayPlanIteration<?> plan = sourcePlan;
@@ -1918,7 +1921,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		if (--activeReadOperations < 0) {
 			throw new IllegalStateException("LMDB read-operation scope released more than once");
 		}
-		if (registration != null) { endReadThread(registration); }
+		if (registration != null) {
+			endReadThread(registration);
+		}
 		List<Runnable> deferred = activeReadOperations == 0 && !pendingDelegateCloses.isEmpty()
 				? List.copyOf(pendingDelegateCloses)
 				: List.of();
@@ -4661,7 +4666,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 
 		private <R> R trackedCall(ReadOperation<R> operation, SourcePull retainOnAvailable, ObservedRead continuedRead)
 				throws SailException {
+			boolean cancelledAtEntry;
 			synchronized (callLock) {
+				cancelledAtEntry = cancellationRequested;
 				activeCalls++;
 				activeThread = Thread.currentThread();
 			}
@@ -4669,7 +4676,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 				return continuedRead == null ? executeTrackedRead(operation, this, retainOnAvailable)
 						: continuedRead.execute(operation, null);
 			} catch (QueryInterruptedException cancelled) {
-				closeResources(cancelled, this::close);
+				// A stopped pull leaves an untouched delegate with its owner. An interrupted active pull must unwind
+				// it.
+				if (!cancelledAtEntry) {
+					closeResources(cancelled, this::close);
+				}
 				throw cancelled;
 			} finally {
 				synchronized (callLock) {
@@ -4799,7 +4810,9 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			if (accepted) {
 				WeakReference<RepositoryValueIteration<?>> exposed = repositoryExposure;
 				RepositoryValueIteration<?> exposure = exposed == null ? null : exposed.get();
-				if (exposure != null) { exposure.interruptActiveCall(); }
+				if (exposure != null) {
+					exposure.interruptActiveCall();
+				}
 			}
 			return accepted;
 		}

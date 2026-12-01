@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -72,6 +73,15 @@ class IndexedOptionalReplayTest {
 		assertEquals(Set.of("root", "child", "selected"), projected.getBindingNames());
 		assertEquals(0, fixture.destination.ownershipChecks, "projection should accept the slot's same-snapshot proof");
 		assertEquals(0, fixture.destination.captures);
+	}
+
+	@Test
+	void certifiedIndexedReplayKeepsTheCurrentLeftOriginAndTheActualRightWrites() {
+		var fixture = new ReplayFixture();
+		fixture.trackOrigins = true;
+		ArrayBindingSet row = fixture.replaySecondRow();
+		assertEquals(Set.of("secondCaller", "child", "value"), BindingSetOrigin.of(row).localNames());
+		assertEquals(0, fixture.destination.ownershipChecks);
 	}
 
 	@Test
@@ -165,6 +175,7 @@ class IndexedOptionalReplayTest {
 	private static final class ReplayFixture {
 		private final Object owner = new Object();
 		private Object producerToken = owner;
+		private boolean trackOrigins;
 		private Runnable admitReplay = () -> {
 		};
 		private int rightRowsPerKey = 1;
@@ -205,6 +216,9 @@ class IndexedOptionalReplayTest {
 				ArrayBindingSet row = layout.createBindingSet(incoming);
 				row.setBinding("child", rawChild);
 				row.setBinding("value", raw);
+				if (trackOrigins) {
+					BindingSetOrigin.set(row, BindingSetOrigin.of(incoming).producing(Set.of("child", "value")));
+				}
 				return new CloseableIteratorIteration<>(IntStream.range(0, rightRowsPerKey)
 						.mapToObj(ignored -> (BindingSet) row)
 						.iterator());
@@ -239,6 +253,11 @@ class IndexedOptionalReplayTest {
 			ArrayBindingSet row = layout.createBindingSet();
 			row.setBinding("root", root);
 			row.setBinding("key", key);
+			if (trackOrigins) {
+				BindingSetOrigin.set(row, BindingSetOrigin.of(row)
+						.producing(
+								root == firstRoot ? Set.of("firstCaller") : Set.of("secondCaller")));
+			}
 			return row;
 		}
 

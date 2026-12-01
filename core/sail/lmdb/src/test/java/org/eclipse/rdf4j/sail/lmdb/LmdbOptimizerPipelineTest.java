@@ -29,8 +29,8 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.math.BigDecimal;
 import java.lang.reflect.Modifier;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -93,8 +93,8 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
-import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -152,8 +152,203 @@ import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbOptimizerPipelineTest {
+
+	@Test
+	void nativePackedSearchPricesTheReflexivePathThatWillExecute() {
+		TripleSource source = new EmptyTripleSource();
+		var pipeline = new LmdbQueryOptimizerPipeline(new StrictEvaluationStrategy(source, null), source,
+				new EvaluationStatistics(), false, true);
+		TupleExpr input = parseTupleExpr("SELECT ?s WHERE { ?s <urn:p>* ?s }");
+		for (QueryOptimizer optimizer : pipeline.getOptimizers()) {
+			if (optimizer instanceof LmdbCascadesOptimizer) {
+				assertTrue(input.toString().contains("ZeroLengthPath"), input.toString());
+				assertFalse(input.toString().contains("ArbitraryLengthPath"), input.toString());
+				return;
+			}
+			optimizer.optimize(input, null, EmptyBindingSet.getInstance());
+		}
+		fail("missing packed planner");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void distinctFinalizationReplaysTheSamePhysicalChoices(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		assertDistinctPhysicalChoices(nativeEngine, directory, true);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void autoDistinctReplaysAndExecutesItsPricedStatementAccesses(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		assertDistinctPhysicalChoices(nativeEngine, directory, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void genericStatementReaderCanStillExecuteDistinctCursorSkip(boolean nativeEngine, @TempDir Path directory)
+			throws Exception {
+		String property = "rdf4j.lmdb.nativeQueryEngine.forceRootGeneric";
+		String previous = System.setProperty(property, "true");
+		try {
+			assertGenericDistinctCursorSkip(nativeEngine, directory);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	private static void assertGenericDistinctCursorSkip(boolean nativeEngine, Path directory) throws Exception {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,posc")
+				.setNativeEvaluationEnabled(nativeEngine));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:edge");
+			Set<String> expectedSubjects = new HashSet<>();
+			connection.begin();
+			for (int s = 0; s < 8; s++) {
+				var subject = vf.createIRI("urn:s" + s);
+				expectedSubjects.add(subject.stringValue());
+				for (int o = 0; o < 16; o++) {
+					connection.add(subject, predicate, vf.createIRI("urn:o" + o));
+				}
+			}
+			connection.commit();
+			store.rebuildFrontierStatistics();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
+			String query = "SELECT DISTINCT ?s { ?s <urn:edge> ?hidden }";
+			try (var result = connection.prepareTupleQuery(query).evaluate()) {
+				assertThat(QueryResults.asList(result)).extracting(row -> row.getValue("s").stringValue())
+						.containsExactlyInAnyOrderElementsOf(expectedSubjects);
+			}
+			var explanation = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+			var pattern = LmdbDistinctCursorSkipTestSupport.firstStatementPattern((TupleExpr) explanation.tupleExpr());
+			assertEquals(LmdbDistinctCursorSkipSupport.ACCESS_MODE,
+					pattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
+			if (!nativeEngine) {
+				// The ordinary evaluator reports cursor events on the leaf. The generic native host reports at its
+				// root.
+				assertEquals(expectedSubjects.size(), pattern.getSourceRowsMatchedActual());
+				assertTrue(pattern.getLongMetricActual(TelemetryMetricNames.DISTINCT_CURSOR_SKIP_COUNT_ACTUAL) > 0);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void assertDistinctPhysicalChoices(boolean nativeEngine, Path directory, boolean exact)
+			throws Exception {
+		String previous = System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, exact ? "exact" : "auto");
+		try {
+			verifyDistinctPhysicalChoices(nativeEngine, directory, exact);
+		} finally {
+			restoreProperty(LmdbCascadesOptimizer.MODE_PROPERTY, previous);
+		}
+	}
+
+	private static void verifyDistinctPhysicalChoices(boolean nativeEngine, Path directory, boolean exact)
+			throws Exception {
+		var config = new LmdbStoreConfig().setNativeEvaluationEnabled(nativeEngine).setOptimizerSamplingEnabled(false);
+		var store = new LmdbStore(directory.toFile(), config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var type = vf.createIRI("urn:t");
+			var ordinary = vf.createIRI("urn:Person");
+			var rare = vf.createIRI("urn:rare");
+			var edge = vf.createIRI("urn:q");
+			var selected = vf.createIRI("urn:s1");
+			connection.begin();
+			for (int i = 0; i < 30; i++) {
+				var subject = vf.createIRI("urn:s" + i);
+				connection.add(subject, type, ordinary);
+				for (int j = 0; j < 4; j++) {
+					connection.add(subject, edge, vf.createIRI("urn:s" + (i + j) % 30));
+				}
+			}
+			connection.add(selected, type, rare);
+			connection.commit();
+			store.rebuildFrontierStatistics();
+			LmdbTestUtil.awaitBackgroundMaintenance(store, 120, TimeUnit.SECONDS);
+			String query = "SELECT DISTINCT ?s { ?s <urn:t> <urn:rare> . ?s <urn:q> ?hidden }";
+			TupleExpr fresh = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			TupleExpr warm = (TupleExpr) connection.prepareTupleQuery(query)
+					.explain(Explanation.Level.Optimized)
+					.tupleExpr();
+			assertEquals("false", fresh.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			assertEquals("true", warm.getStringMetricPlanned("optimizer.pipelinePlanCacheHit"));
+			var runtime = ((LmdbEvaluationStatistics) store.getSailStore().getEvaluationStatistics())
+					.estimatorRuntime();
+			var variant = runtime.frontierSettings()
+					.pipelinePlanCache()
+					.decisionCacheForTest()
+					.residentFamiliesForTest()
+					.values()
+					.stream()
+					.flatMap(family -> family.dispatcher().variants().stream())
+					.findFirst()
+					.orElseThrow();
+			var champion = variant.champion();
+			List<TupleExpr> plans = new ArrayList<>(List.of(fresh, warm));
+			if (variant.searchCertificate().exactInputIncumbent()) {
+				assertFalse(exact);
+				assertNull(champion.detachedRefreshWork());
+			} else {
+				assertNotNull(champion.detachedRefreshWork());
+				var refreshed = champion.detachedRefreshWork().execute();
+				assertEquals(champion.physicalFingerprint(), refreshed.physicalFingerprint());
+				assertEquals(champion.estimatedCostInterval(), refreshed.selectedCostInterval());
+				plans.add(refreshed.executableTemplate());
+			}
+			if (exact) {
+				assertEquals(!nativeEngine, containsExists(fresh), fresh.toString());
+			}
+			List<String> recipes = statementRecipes(fresh, false);
+			for (TupleExpr plan : plans) {
+				assertEquals(containsExists(fresh), containsExists(plan), plan.toString());
+				assertEquals(recipes, statementRecipes(plan, false));
+			}
+			if (nativeEngine) {
+				assertEquals(2, recipes.size(), "both native statement accesses must have priced recipes");
+				TupleExpr executed = (TupleExpr) connection.prepareTupleQuery(query)
+						.explain(Explanation.Level.Telemetry)
+						.tupleExpr();
+				assertEquals(recipes, statementRecipes(executed, true));
+			}
+			try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+				assertEquals(List.of(selected),
+						QueryResults.asList(rows).stream().map(row -> row.getValue("s")).toList());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static List<String> statementRecipes(TupleExpr expression, boolean executed) {
+		List<String> recipes = new ArrayList<>();
+		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				String recipe = executed ? pattern.getStringMetricActual("optimizer.executedPhysicalRecipe")
+						: pattern.getStringMetricPlanned("optimizer.selectedPhysicalRecipe");
+				if (recipe != null) {
+					recipes.add(pattern.getPredicateVar().getValue() + "=" + recipe);
+				}
+			}
+		});
+		return recipes;
+	}
 
 	@Test
 	void automaticLmdbStoreUsesLmdbEvaluationStrategyFactoryBeforeSketchesAreReady() {
@@ -418,9 +613,10 @@ class LmdbOptimizerPipelineTest {
 		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
 				.stream()
 				.anyMatch(IterativeEvaluationOptimizer.class::isInstance));
-		assertEquals(List.of(StandardQueryOptimizerPipeline.getFilterInValuesOptimizer().getClass(),
-				OrderLimitOptimizer.class), nonCheckerOptimizerTypesAfter(optimizers, cascadesIndex),
-				"Only the algebra-equivalent IN/VALUES and ORDER/LIMIT finalizers may run after the packed winner");
+		assertEquals(List.of(ReflexiveStarPathOptimizer.class, LmdbDistinctOrderMarkingOptimizer.class,
+				StandardQueryOptimizerPipeline.getFilterInValuesOptimizer().getClass(), OrderLimitOptimizer.class,
+				LmdbDistinctWitnessOptimizer.class), nonCheckerOptimizerTypesAfter(optimizers, cascadesIndex),
+				"The generic path and DISTINCT finalizers consume the chosen join order");
 		assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 	}
 
@@ -567,7 +763,7 @@ class LmdbOptimizerPipelineTest {
 			assertTrue(cascadesIndex >= 0, optimizers.toString());
 			assertTrue(filterSimplifierIndex < cascadesIndex, optimizers.toString());
 			assertTrue(optimizers.indexOf("OrderLimitOptimizer") > cascadesIndex, optimizers.toString());
-			assertFalse(optimizers.contains("LmdbCascadesOptimizer"), optimizers.toString());
+			assertFalse(optimizers.contains("LmdbSketchJoinOptimizer"), optimizers.toString());
 		} finally {
 			restoreProperty("rdf4j.optimizer.lmdb.cascades.mode", previousMode);
 		}

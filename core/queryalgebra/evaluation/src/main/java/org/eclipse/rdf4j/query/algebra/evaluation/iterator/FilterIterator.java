@@ -187,7 +187,8 @@ public class FilterIterator extends FilterIteration<BindingSet>
 				: null;
 		BiFunction<BindingSet, CloseableIteration<BindingSet>, CloseableIteration<BindingSet>> filterRows = (input,
 				rows) -> new FilterIterator(filter, rows, ves, strategy,
-						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics, feedbackMode,
+						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics,
+						feedbackMode,
 						allocation);
 		QueryEvaluationStep prepared = RebindableQueryEvaluationStep.unary(filter, arg,
 				child -> input -> filterRows.apply(input, child.evaluate(inputBindings.apply(input))));
@@ -342,10 +343,11 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		String[] materializationParameterBindingArray = materializationParameterNames.toArray(String[]::new);
 		QueryEvaluationStep arg;
 		QueryEvaluationStep existsArg;
+		QueryValueEvaluationStep scalar;
 		try {
 			arg = strategy.precompile(filter.getArg(), context);
 			existsArg = strategy.precompile(subQuery, context);
-			strategy.precompile(filter.getCondition(), context);
+			scalar = strategy.precompile(filter.getCondition(), context);
 		} catch (QueryEvaluationException e) {
 			return declineMaterializedExists(filter, algorithmHint, "precompile-failure");
 		}
@@ -366,9 +368,27 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		Function<BindingSet, CloseableIteration<BindingSet>> materializationFunction = bindingScope.retainsAllBindings()
 				? existsArg::evaluate
 				: bindings -> existsArg.evaluate(conditionBindings.apply(bindings));
-		return materializedExistsStep(filter, evaluationStatistics, algorithmHint, arg, materializationFunction,
+		QueryEvaluationStep specialized = materializedExistsStep(filter, evaluationStatistics, algorithmHint, arg,
+				materializationFunction,
 				existsProbeFunction, subQuery, sharedBindingArray, correlationKeyBindingArray,
 				materializationParameterBindingArray, strategyMode, negated);
+		var feedback = feedbackMode(filter, evaluationStatistics);
+		var effects = scalar.blankNodeEffects();
+		if (effects.usesSolutionOccurrence()) {
+			PreparedBlankNodeExecution.requireSolutionOccurrences();
+		}
+		var allocation = effects.usesSolutionOccurrence() ? context.getBlankNodeAllocationScope() : null;
+		return input -> {
+			// The relational child and the correlated scalar have different inputs inside a nullable UNION.
+			if (ScopedUnionInput.hasRowScope(filter)) {
+				return new FilterIterator(filter, arg.evaluate(ScopedUnionInput.argument(filter, input)), scalar,
+						strategy,
+						ScopedUnionInput.filterInput(filter, filter.getCondition(), input, conditionBindings),
+						evaluationStatistics,
+						feedback, allocation);
+			}
+			return specialized.evaluate(input);
+		};
 	}
 
 	/**

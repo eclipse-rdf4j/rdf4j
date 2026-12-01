@@ -14,6 +14,8 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -113,13 +115,105 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryModelNormalizerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.MaterializeTupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.junit.jupiter.api.Test;
 
 class PackedQueryCodecTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void roundTripsOnlyCertifiedPathRegionsWithInvocationEndpoints() {
+		var first = certifiedPath("urn:first", "urn:p");
+		var next = certifiedPath("urn:next", "urn:q");
+		PackedQuery template = PackedQueryCodec.encodeForParameterizedPlanning(first, null,
+				PackedStatementPatternSemanticsCodec.NONE);
+		PackedQuery invocation = PackedQueryCodec.encodeForParameterizedPlanning(next, null,
+				PackedStatementPatternSemanticsCodec.NONE);
+		assertTrue(
+				template.withoutInvocationParameters().hasSameCacheIdentity(invocation.withoutInvocationParameters()));
+		TupleExpr emitted = PackedPlanMaterializer.materialize(invocation, invocation.rootRelId());
+		var certificate = OriginalPathDescriptor.forRegion(emitted);
+		assertNotNull(certificate);
+		assertEquals(OriginalPathDescriptor.forRegion(next).syntax(), certificate.syntax());
+		assertEquals(VF.createIRI("urn:next"), certificate.start().fixed());
+		assertEquals("end", certificate.end().name());
+		var manual = first.clone();
+		manual.removeQueryModelMetadata(OriginalPathDescriptor.class.getName());
+		assertFalse(PackedQueryCodec.encode(first).hasSameCacheIdentity(PackedQueryCodec.encode(manual)));
+		((ArbitraryLengthPath) emitted).setMinLength(1L);
+		assertNull(OriginalPathDescriptor.forRegion(emitted));
+		var changed = PackedQueryCodec.encode(emitted);
+		assertNull(OriginalPathDescriptor.forRegion(PackedPlanMaterializer.materialize(changed, changed.rootRelId())));
+	}
+
+	@Test
+	void warmPathPlanUsesTheCurrentOccurrenceAndSeparatesDifferentProofs() {
+		var cache = new PackedPlanCache(32, 4);
+		var context = new PackedPlanCache.Context(1L, 2L, 3L, 4L, 5L, 6L, 11L);
+		var first = certifiedPath("urn:first", "urn:p");
+		var next = certifiedPath("urn:next", "urn:q");
+		var cold = PackedCascadesPlanner.optimize(first, OptimizationGoal.root(), cache, context);
+		var hot = PackedCascadesPlanner.optimize(next.clone(), OptimizationGoal.root(), cache, context);
+		assertFalse(cold.metrics().planCacheHit());
+		assertTrue(hot.metrics().planCacheHit());
+		var current = OriginalPathDescriptor.forRegion(next);
+		var restored = OriginalPathDescriptor.forRegion(hot.selectedPlan());
+		assertNotNull(restored);
+		assertEquals(current.syntax(), restored.syntax());
+		assertEquals(current.start(), restored.start());
+		assertEquals(current.end(), restored.end());
+		assertEquals(current.lowering(), restored.lowering());
+
+		var reversed = next.clone();
+		OriginalPathDescriptor.attach(reversed, current.syntax(), next.getObjectVar(), next.getSubjectVar());
+		var changedEndpoints = PackedCascadesPlanner.optimize(reversed, OptimizationGoal.root(), cache, context);
+		assertFalse(changedEndpoints.metrics().planCacheHit());
+		assertEquals(current.end(), OriginalPathDescriptor.forRegion(changedEndpoints.selectedPlan()).start());
+		var inverse = new OriginalPathDescriptor.Syntax(OriginalPathDescriptor.Operator.INVERSE,
+				List.of(current.syntax()), List.of());
+		var differentSyntax = next.clone();
+		OriginalPathDescriptor.attach(differentSyntax, inverse, next.getSubjectVar(), next.getObjectVar());
+		var changedSyntax = PackedCascadesPlanner.optimize(differentSyntax, OptimizationGoal.root(), cache, context);
+		assertFalse(changedSyntax.metrics().planCacheHit());
+		assertEquals(inverse, OriginalPathDescriptor.forRegion(changedSyntax.selectedPlan()).syntax());
+	}
+
+	@Test
+	void aRewrittenParsedPathLosesItsOriginalCertificate() {
+		var parsed = new SPARQLParser().parseQuery("SELECT * WHERE { ?s ((<urn:p>|<urn:q>)/<urn:r>)* ?o }", null);
+		TupleExpr region = parsed.getTupleExpr();
+		while (region instanceof UnaryTupleOperator wrapper) {
+			region = wrapper.getArg();
+		}
+		var path = (ArbitraryLengthPath) region;
+		assertNotNull(OriginalPathDescriptor.forRegion(path));
+		assertTrue(path.getPathExpression() instanceof Join, path::toString);
+		new QueryModelNormalizerOptimizer().optimize(parsed.getTupleExpr(), null, EmptyBindingSet.getInstance());
+		assertTrue(path.getPathExpression() instanceof Union, path::toString);
+		assertNull(OriginalPathDescriptor.forRegion(path));
+		var selected = PackedCascadesPlanner.optimize(path, OptimizationGoal.root()).selectedPlan();
+		assertNull(OriginalPathDescriptor.forRegion(selected));
+	}
+
+	private static ArbitraryLengthPath certifiedPath(String startIri, String predicateIri) {
+		Var start = Var.of("start", VF.createIRI(startIri));
+		Var end = Var.of("end");
+		var pattern = new StatementPattern(start.clone(), Var.of("predicate", VF.createIRI(predicateIri)), end.clone());
+		var path = new ArbitraryLengthPath(start, pattern, end, 0);
+		var link = new OriginalPathDescriptor.Syntax(OriginalPathDescriptor.Operator.LINK, List.of(),
+				List.of(predicateIri));
+		OriginalPathDescriptor.attach(path,
+				new OriginalPathDescriptor.Syntax(OriginalPathDescriptor.Operator.STAR, List.of(link), List.of()),
+				start, end);
+		return path;
+	}
 
 	@Test
 	void explicitConditionProjectionCannotBeSilentlyErasedByPackedEncoding() {
@@ -196,6 +290,17 @@ class PackedQueryCodecTest {
 		TupleExpr materialized = PackedPlanMaterializer.materialize(packed, packed.rootRelId());
 
 		assertEquals(source, materialized);
+	}
+
+	@Test
+	void zeroLengthPathsWithDifferentNullEndpointContractsRemainDistinct() {
+		for (StatementPattern.Scope scope : StatementPattern.Scope.values()) {
+			var ordinary = new ZeroLengthPath(scope, Var.of("s"), Var.of("o"), Var.of("g"), false);
+			var reflexive = new ZeroLengthPath(scope, Var.of("s"), Var.of("o"), Var.of("g"), true);
+			var source = new Union(ordinary, reflexive);
+			PackedQuery packed = PackedQueryCodec.encode(source);
+			assertEquals(source, PackedPlanMaterializer.materialize(packed, packed.rootRelId()));
+		}
 	}
 
 	@Test

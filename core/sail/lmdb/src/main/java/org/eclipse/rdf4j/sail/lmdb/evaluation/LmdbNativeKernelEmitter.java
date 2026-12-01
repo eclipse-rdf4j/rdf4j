@@ -9540,7 +9540,7 @@ final class LmdbNativeKernelEmitter {
 				body.append(indent)
 						.append("int n = cur.fill(")
 						.append(buffer)
-						.append(", KernelRuntime.SCAN_BATCH_ROWS);\n");
+						.append(booleanMode ? ", 1);\n" : ", KernelRuntime.SCAN_BATCH_ROWS);\n");
 				body.append(indent).append("while (n > 0) {\n");
 				body.append(indent).append("    KernelRuntime.checkCancelled(cancel);\n");
 				body.append(indent).append("    for (int i = 0; i < n; i++) {\n");

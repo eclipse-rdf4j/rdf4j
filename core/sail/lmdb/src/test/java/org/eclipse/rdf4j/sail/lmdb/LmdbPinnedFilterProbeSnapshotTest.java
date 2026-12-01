@@ -73,10 +73,11 @@ class LmdbPinnedFilterProbeSnapshotTest {
 	private static final IRI C = VF.createIRI("urn:pinned-probe:c");
 
 	@Test
-	void foregroundExactSupportUsesTheExecutingQueryPair(@TempDir File directory) {
+	void foregroundExactSupportUsesTheExecutingQueryPair(@TempDir File directory) throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		store.awaitProbeProvider();
 		try (RepositoryConnection reader = repository.getConnection();
 				RepositoryConnection writer = repository.getConnection()) {
 			writer.add(A, P, VF.createLiteral("5", XSD.INTEGER));
@@ -224,10 +225,12 @@ class LmdbPinnedFilterProbeSnapshotTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void liveUnprovedInnerCompositionExecutesAndRestoresOuter(boolean failCallback, @TempDir File directory) {
+	void liveUnprovedInnerCompositionExecutesAndRestoresOuter(boolean failCallback, @TempDir File directory)
+			throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		store.awaitProbeProvider();
 		try (RepositoryConnection writer = repository.getConnection()) {
 			writer.add(A, P, VF.createLiteral("5", XSD.INTEGER));
 			try (PlanningInvocation outer = new PlanningInvocation(store)) {
@@ -292,10 +295,12 @@ class LmdbPinnedFilterProbeSnapshotTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void unprovedScopeRestoresAcrossAQualifiedNestedQuery(boolean failQualifiedCallback, @TempDir File directory) {
+	void unprovedScopeRestoresAcrossAQualifiedNestedQuery(boolean failQualifiedCallback, @TempDir File directory)
+			throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		store.awaitProbeProvider();
 		try (RepositoryConnection writer = repository.getConnection()) {
 			writer.add(A, P, VF.createLiteral("5", XSD.INTEGER));
 			try (PlanningInvocation outer = new PlanningInvocation(store)) {
@@ -444,10 +449,11 @@ class LmdbPinnedFilterProbeSnapshotTest {
 	}
 
 	@Test
-	void pendingOverlayRowsDoNotUseCommittedExactSupport(@TempDir File directory) {
+	void pendingOverlayRowsDoNotUseCommittedExactSupport(@TempDir File directory) throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		store.awaitProbeProvider();
 		try (RepositoryConnection connection = repository.getConnection()) {
 			connection.add(A, P, VF.createLiteral("5", XSD.INTEGER));
 			connection.begin(IsolationLevels.SNAPSHOT);
@@ -465,10 +471,11 @@ class LmdbPinnedFilterProbeSnapshotTest {
 	}
 
 	@Test
-	void closedInnerDatasetCannotBorrowOuterPlanningAuthority(@TempDir File directory) {
+	void closedInnerDatasetCannotBorrowOuterPlanningAuthority(@TempDir File directory) throws Exception {
 		ProbeStore store = new ProbeStore(directory);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		store.awaitProbeProvider();
 		try (RepositoryConnection writer = repository.getConnection()) {
 			writer.add(A, P, VF.createLiteral(5));
 			try (PlanningInvocation outer = new PlanningInvocation(store);
@@ -640,6 +647,11 @@ class LmdbPinnedFilterProbeSnapshotTest {
 
 		ProbeStore(File directory) {
 			super(directory, new LmdbStoreConfig("spoc,posc"));
+		}
+
+		/** Probe admissions are observable only after the post-ready task publishes the filter statistics service. */
+		void awaitProbeProvider() throws Exception {
+			getBackingStore().awaitPostReadyInitialization(30L, java.util.concurrent.TimeUnit.SECONDS);
 		}
 
 		@Override

@@ -29,10 +29,18 @@ final class LmdbNativeDistinctRowCostQuote {
 		private final SlotPlan original;
 		private final RowState row;
 		private final int[] retained;
+		private final boolean externalMembership;
+		private double expectedKeys = Double.NaN;
 		private boolean described;
+		private boolean preferScans;
 		private LmdbNativeKernelLowering.Lowered lowered;
 
 		SharedInput(SlotPlan original, RowState row, int[] retained) {
+			this(original, row, retained, false);
+		}
+
+		SharedInput(SlotPlan original, RowState row, int[] retained, boolean externalMembership) {
+			this.externalMembership = externalMembership;
 			this.original = original;
 			this.row = row;
 			this.retained = retained.clone();
@@ -45,9 +53,47 @@ final class LmdbNativeDistinctRowCostQuote {
 				if (original instanceof MultiJoinPlan join && join.filters.length == 0
 						&& java.util.Arrays.stream(join.children).allMatch(SharedInput::pricedPattern)) {
 					lowered = LmdbNativeKernelLowering.lowerDistinctRows(original, row, null, false, retained);
+					if (lowered != null) {
+						for (var view : lowered.bindings.adjacencies) {
+							if (view.needsNonEmptyKeys
+									&& !row.source.mayHavePredicateKeyDirectory(view.predicate, view.bySubject)) {
+								// Preserve a real key-directory lowering. Without the required directory, price and
+								// open the actual scan-rooted first-match implementation instead.
+								preferScans = true;
+								lowered = LmdbNativeKernelLowering.lowerDistinctRows(original, row, null, true,
+										retained);
+								break;
+							}
+						}
+					}
 				}
 			}
-			return price(original, row, retained, lowered, interpreted, workers);
+			return price(original, row, retained, lowered, interpreted, workers, this);
+		}
+
+		LmdbNativeKernelLowering.Lowered lower(SlotPlan plan, RowState currentRow,
+				org.eclipse.rdf4j.query.algebra.TupleExpr owner, boolean scans, java.util.Set<Long> predicates,
+				boolean variableScan) {
+			var result = LmdbNativeKernelLowering.lowerDistinctRows(plan, currentRow, owner, scans, retained,
+					predicates, variableScan);
+			return externalMembership && result != null ? result.withExternalMembership() : result;
+		}
+
+		double expectedKeys() {
+			return expectedKeys;
+		}
+
+		boolean prefersScans() {
+			return preferScans;
+		}
+
+		boolean admitsExternalWitness(LmdbNativeCostQuote cost) {
+			return !externalMembership || cost != null && hasWitness();
+		}
+
+		boolean hasWitness() {
+			return lowered != null && lowered.distinctRowInput != null
+					&& !lowered.distinctRowInput.witnesses().isEmpty();
 		}
 
 		private static boolean pricedPattern(SlotPlan plan) {
@@ -63,7 +109,7 @@ final class LmdbNativeDistinctRowCostQuote {
 	}
 
 	private static LmdbNativeCostQuote price(SlotPlan original, RowState row, int[] retained,
-			LmdbNativeKernelLowering.Lowered lowered, boolean interpreted, int workers) {
+			LmdbNativeKernelLowering.Lowered lowered, boolean interpreted, int workers, SharedInput demand) {
 		if (lowered == null || lowered.distinctRowInput == null || lowered.distinctRowInput.spine().isEmpty()) {
 			return null;
 		}
@@ -110,7 +156,7 @@ final class LmdbNativeDistinctRowCostQuote {
 			// before proving absence; until it has a physical selectivity model retain the complete body estimate.
 			if (witness.size() == 1) {
 				PatternPlan pattern = witness.getFirst();
-				LmdbNativeCostVector access = firstMatch(LmdbNativeCostVectors.pattern(pattern, row, prefix.mask()));
+				LmdbNativeCostVector access = LmdbNativeCostVectors.firstMatch(pattern, row, prefix.mask());
 				physical = physical.plus(LmdbNativeCostVectors.repeated(
 						access.plus(LmdbNativeCostVector.point(rowFeature, 1D)), prefix.rows(), prefix.bounds()));
 			} else {
@@ -134,6 +180,21 @@ final class LmdbNativeDistinctRowCostQuote {
 		double keys = outputKeys(input.spine(), retained, row, terminalRows);
 		LmdbNativeCostVector startup = LmdbNativeCostVector.point(Feature.OPEN, 1D);
 		LmdbNativeCostVector merge = LmdbNativeCostVector.zero();
+		demand.expectedKeys = keys;
+		if (demand.externalMembership) {
+			// The sealed projection feeds an outer DISTINCT. Every witnessed spine row is delivered,
+			// including repeated projected keys. Its only membership update belongs to the outer stage.
+			producer = producer.without(Feature.DISTINCT_UPDATE);
+			var delivery = LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, terminalRows,
+					terminalBounds);
+			if (workers > 1) {
+				producer = producer.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
+						LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
+				startup = startup.plus(LmdbNativeCostVector.point(Feature.WORKER_START, workers));
+			}
+			return new LmdbNativeCostQuote(startup, producer.plus(delivery), terminalRows, false, false);
+		}
+
 		if (workers > 1) {
 			producer = producer.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(
 					LmdbNativeStaticPrior.ParallelShape.rows(original, row, row.boundMask()), workers));
@@ -269,7 +330,8 @@ final class LmdbNativeDistinctRowCostQuote {
 		LmdbNativeWork.RowBounds prefixBounds = LmdbNativeWork.RowBounds.ONE;
 		for (SlotPlan child : input.derivedPlanForLowering(row, mask).order) {
 			PatternPlan pattern = (PatternPlan) child;
-			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source,
+					row.encounterOrderRequired);
 			double rows = LmdbNativeWork.rowsOut(pattern, row, mask);
 			if (facts == null || !finite(rows)) {
 				return LmdbNativeCostVectors.unbounded();
@@ -332,17 +394,6 @@ final class LmdbNativeDistinctRowCostQuote {
 			keys = multiply(keys, domain);
 		}
 		return Math.min(terminalRows, keys);
-	}
-
-	private static LmdbNativeCostVector firstMatch(LmdbNativeCostVector access) {
-		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
-		for (Feature feature : Feature.values()) {
-			boolean row = feature == Feature.SCANNED_ROW || feature == Feature.DECODED_ROW;
-			result.add(feature, row ? Math.min(1D, access.low(feature)) : access.low(feature),
-					row ? Math.min(1D, access.expected(feature)) : access.expected(feature),
-					feature == Feature.DECODED_ROW ? Math.min(1D, access.high(feature)) : access.high(feature));
-		}
-		return result.build();
 	}
 
 	private static LmdbNativeCostVector withFallbackCeiling(LmdbNativeCostVector physical,

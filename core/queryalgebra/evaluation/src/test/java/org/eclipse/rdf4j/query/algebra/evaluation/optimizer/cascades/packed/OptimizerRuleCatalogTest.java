@@ -39,9 +39,9 @@ class OptimizerRuleCatalogTest {
 	private static final String CATALOG_CLASS = "org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizerRuleCatalog";
 
 	@Test
-	void optionalAndUnionProofsHaveDistinctRegistrations() {
+	void optionalUnionAndDistinctProofsHaveDistinctRegistrations() {
 		List<String> proofIds = List.of("packed-union-join-distribution", "packed-union-common-bgp-factor",
-				"packed-optional-branch-reorder", "packed-optional-bgp-injection");
+				"packed-optional-branch-reorder", "packed-optional-bgp-injection", "packed-projected-distinct-witness");
 		for (int ordinal = 0; ordinal < proofIds.size(); ordinal++) {
 			int descriptorId = 1017 + ordinal;
 			long bit = 1L << (16 + ordinal);
@@ -58,7 +58,7 @@ class OptimizerRuleCatalogTest {
 					.as("structural equivalences do not invent predicate-range or coverage dependencies")
 					.isFalse();
 		}
-		assertThat(PackedRuleProofs.descriptorIdForProof(1L << 20)).isZero();
+		assertThat(PackedRuleProofs.descriptorIdForProof(1L << 21)).isZero();
 		assertThat(PackedRuleProofs.descriptorIdForProof((1L << 16) | (1L << 17))).isZero();
 	}
 
@@ -77,7 +77,7 @@ class OptimizerRuleCatalogTest {
 		}
 
 		List<RuleProof> runtimeProofs = PackedRuleProofs.materialize(-1L);
-		assertThat(runtimeProofs).hasSize(20);
+		assertThat(runtimeProofs).hasSize(21);
 		for (RuleProof proof : runtimeProofs) {
 			Object descriptor = descriptorsByRuntimeProof.get(proof.ruleId());
 			assertThat(descriptor)

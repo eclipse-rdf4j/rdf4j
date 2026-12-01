@@ -573,6 +573,11 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 				assertThat(extension.arg).as("the two branches remain an explicit ordered UNION")
 						.isInstanceOf(OrderedUnionPlan.class);
 			}
+			SlotPlan unorderedLeft = sourceAlias.original.left;
+			assertThat(unorderedLeft.producedMask()).isEqualTo(orderedAlias.original.left.producedMask());
+			assertThat(orderedAlias.clonePlan(unorderedLeft, orderedAlias.original.right))
+					.as("an unordered UNION with the same bound slots loses the ordered alias proof")
+					.isExactlyInstanceOf(JoinPlan.class);
 			assertThat(orderedAlias.inverted).as("ordered execution disables only the inverted alternative").isNull();
 			assertThat(orderedAlias.originalDrivingOrder)
 					.as("ordered execution records its validated original-driving mode")

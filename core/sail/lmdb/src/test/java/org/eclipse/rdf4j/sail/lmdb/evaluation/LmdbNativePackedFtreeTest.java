@@ -24,6 +24,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -39,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.codehaus.janino.SimpleCompiler;
 import org.eclipse.rdf4j.model.Literal;
@@ -49,9 +53,14 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
+import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
+import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
@@ -831,6 +840,261 @@ class LmdbNativePackedFtreeTest {
 		}
 		assertEquals(List.of(1L, 2L), subjects);
 		assertEquals(0L, row.boundMask());
+	}
+
+	@Test
+	void boundFunctionalLeafUsesTheDirectStatementCursor() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		graph.add(P1, 2L, 42L, 0L);
+		NativeLmdbQuerySource source = graph.source();
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(2L));
+		long unknown = LmdbNativeAggregateCompiler.UNKNOWN;
+		when(source.statements(anyLong(), eq(P1), eq(unknown), eq(unknown),
+				isNull(NativeLmdbQuerySource.AdjacencyAccessObserver.class))).thenAnswer(call -> {
+					RecordIterator records = mock(RecordIterator.class);
+					long subject = call.getArgument(0);
+					when(records.next()).thenReturn(new long[] { subject, P1, 40L + subject, 0L }, (long[]) null);
+					return records;
+				});
+		RowState row = row(source, "subject", "object");
+		PatternPlan pattern = pattern(0, P1, 1);
+		for (long subject : new long[] { 1L, 2L }) {
+			int entry = row.mark();
+			assertTrue(row.bind(0, subject));
+			try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(pattern, row)) {
+				assertFalse(cursor instanceof LmdbNativePackedFtree.GroupedRowCursor,
+						"one possible row cannot benefit from building a factor tree per bound key");
+				assertTrue(cursor.next());
+				assertEquals(40L + subject, row.slots[1]);
+				assertEquals(1L, cursor.multiplicity());
+				assertFalse(cursor.next());
+			}
+			assertEquals(1L, row.boundMask());
+			row.rollback(entry);
+		}
+		verify(source).exactPredicateCount(P1);
+	}
+
+	@Test
+	void factorJoinReusesTheBoundRunAcrossCorrelatedSingletonLookups() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		graph.add(P1, 2L, 42L, 0L);
+		NativeLmdbQuerySource source = graph.source();
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(2L));
+		long unknown = NativeLmdbQuerySource.UNKNOWN_ID;
+		when(source.statements(anyLong(), eq(P1), eq(unknown), eq(unknown),
+				isNull(NativeLmdbQuerySource.AdjacencyAccessObserver.class))).thenAnswer(call -> {
+					RecordIterator records = mock(RecordIterator.class);
+					long subject = call.getArgument(0);
+					when(records.next()).thenReturn(new long[] { subject, P1, 40L + subject, 0L }, (long[]) null);
+					return records;
+				});
+		RowState row = row(source, "subject", "object");
+		SlotPlan join = new JoinPlan(new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }) }), pattern(0, P1, 1));
+		List<Long> objects = new ArrayList<>();
+		try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(join, row)) {
+			while (cursor.next()) {
+				objects.add(row.slots[1]);
+				assertEquals(1L, cursor.multiplicity());
+			}
+		}
+		assertEquals(List.of(41L, 42L), objects);
+		assertEquals(0L, row.boundMask());
+		verify(source).newProbe();
+		verify(source, never()).statements(anyLong(), eq(P1), eq(unknown), eq(unknown),
+				isNull(NativeLmdbQuerySource.AdjacencyAccessObserver.class));
+	}
+
+	@Test
+	void singletonOptionalRebindsEitherEndpointAndReportsRangeAndGraphFiltering() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 7L);
+		graph.add(P1, 2L, 42L, 8L);
+		graph.add(P1, 3L, 43L, 7L);
+		graph.add(P1, 4L, 44L, 7L);
+		NativeLmdbQuerySource source = graph.source();
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(4L));
+		RowState row = row(source, "subject", "object", "graph");
+		var observer = mock(NativeLmdbQuerySource.AdjacencyAccessObserver.class);
+		row.probeWorkObserver = observer;
+		var occurrence = new StatementPattern(Var.of("subject"), Var.of("predicate"), Var.of("object"));
+		occurrence.setSelectedStatementIndex("posc", LmdbNativeAccessFacts.PREDICATE);
+		occurrence.setRuntimeTelemetryEnabled(true);
+		LmdbKeyRange range = new LmdbKeyRange(null, TripleIndex.encodeKey("posc", 0, P1, 44, 0), "posc",
+				TripleIndex.OBJ_IDX);
+		PatternPlan pattern = new PatternPlan(Term.slot(0), Term.constant(P1), Term.slot(1), Term.slot(2),
+				new ContextConstraint(new long[] { 7L }), true, null, "posc", range, 4D, null, source, occurrence);
+		SlotPlan optional = SlotPlan.leftJoin(new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }),
+				new ValuesRow(new int[] { 1 }, new long[] { 43L }),
+				new ValuesRow(new int[] { 1 }, new long[] { 44L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 9L }) }), pattern);
+		long unknown = NativeLmdbQuerySource.UNKNOWN_ID;
+		List<List<Long>> results = new ArrayList<>();
+		try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(optional, row)) {
+			while (cursor.next()) {
+				results.add(List.of(row.slots[0], row.slots[1], row.slots[2]));
+			}
+		}
+		assertEquals(List.of(List.of(1L, 41L, 7L), List.of(2L, unknown, unknown), List.of(3L, 43L, 7L),
+				List.of(unknown, 44L, unknown), List.of(9L, unknown, unknown)), results);
+		assertEquals(0L, row.boundMask());
+		verify(source).newProbe();
+		verify(observer, times(2)).measurement(true, 1L, 1L, 0L, false, true);
+		verify(observer, times(2)).measurement(true, 1L, 0L, 1L, false, true);
+		verify(observer).measurement(true, 0L, 0L, 0L, false, true);
+		assertEquals("boundSingletonAdjacency",
+				occurrence.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT));
+	}
+
+	@Test
+	void singletonProbeFallsBackForAnUncoveredKeyAndClosesOnEarlyExit() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		graph.add(P1, 2L, 42L, 0L);
+		NativeLmdbQuerySource source = graph.source();
+		NativeProbe probe = source.newProbe();
+		var adjacency = mock(NativeAdjacency.class);
+		var bound = mock(NativeAdjacency.BoundRunCursor.class);
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(2L));
+		when(probe.adjacency(P1, true)).thenReturn(adjacency);
+		when(adjacency.openBoundRunCursor()).thenReturn(bound);
+		when(bound.bind(1L)).thenReturn(1L);
+		when(bound.neighborAt(0L)).thenReturn(41L);
+		when(bound.bind(2L)).thenReturn(NativeAdjacency.NOT_COVERED);
+		long unknown = NativeLmdbQuerySource.UNKNOWN_ID;
+		RecordIterator ordinary = mock(RecordIterator.class);
+		when(ordinary.next()).thenReturn(new long[] { 2L, P1, 42L, 0L }, (long[]) null);
+		when(source.statements(eq(2L), eq(P1), eq(unknown), eq(unknown),
+				isNull(NativeLmdbQuerySource.AdjacencyAccessObserver.class))).thenReturn(ordinary);
+		RowState row = row(source, "subject", "object");
+		SlotPlan join = new JoinPlan(new ValuesPlan(new ValuesRow[] {
+				new ValuesRow(new int[] { 0 }, new long[] { 1L }),
+				new ValuesRow(new int[] { 0 }, new long[] { 2L }) }), pattern(0, P1, 1));
+		try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(join, row)) {
+			assertTrue(cursor.next());
+			assertEquals(41L, row.slots[1]);
+			assertTrue(cursor.next());
+			assertEquals(42L, row.slots[1]);
+		}
+		assertEquals(0L, row.boundMask());
+		verify(adjacency).openBoundRunCursor();
+		verify(bound).close();
+		verify(probe).close();
+		verify(ordinary).close();
+	}
+
+	@Test
+	void singletonProbeClosesAndRestoresTheRowWhenItsDeadlineTrips() throws Exception {
+		assertSingletonDeadlineCleanup(1L, null);
+	}
+
+	@Test
+	void singletonProbeReportsARealCloseFailureAfterItsDeadlineTrips() throws Exception {
+		assertSingletonDeadlineCleanup(1L, new IllegalStateException("retained adjacency close failed"));
+	}
+
+	@Test
+	void uncoveredSingletonKeyDoesNotOpenTheFallbackAfterItsDeadlineTrips() throws Exception {
+		assertSingletonDeadlineCleanup(NativeAdjacency.NOT_COVERED, null);
+	}
+
+	private void assertSingletonDeadlineCleanup(long count, RuntimeException closeFailure) throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		NativeLmdbQuerySource source = graph.source();
+		NativeProbe probe = source.newProbe();
+		var adjacency = mock(NativeAdjacency.class);
+		var bound = mock(NativeAdjacency.BoundRunCursor.class);
+		var trip = new AtomicReference<Runnable>();
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(1L));
+		when(probe.adjacency(P1, true)).thenReturn(adjacency);
+		when(adjacency.openBoundRunCursor()).thenReturn(bound);
+		when(bound.bind(1L)).thenAnswer(call -> {
+			trip.get().run();
+			return count;
+		});
+		when(bound.neighborAt(0L)).thenReturn(41L);
+		if (closeFailure != null) {
+			doThrow(closeFailure).when(bound).close();
+		}
+		RuntimeException expected = closeFailure == null ? NativeCancellationTestAccess.probeDeadlineSignal()
+				: closeFailure;
+		NativeCancellationTestAccess.withTrippableProbeDeadline(trip::set, () -> {
+			RowState row = row(source, "subject", "object");
+			SlotPlan join = new JoinPlan(new ValuesPlan(new ValuesRow[] {
+					new ValuesRow(new int[] { 0 }, new long[] { 1L }) }), pattern(0, P1, 1));
+			try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(join, row)) {
+				assertSame(expected, assertThrows(RuntimeException.class, cursor::next));
+			}
+			assertEquals(0L, row.boundMask());
+			return null;
+		});
+		verify(source, never()).statements(anyLong(), anyLong(), anyLong(), anyLong(),
+				isNull(NativeLmdbQuerySource.AdjacencyAccessObserver.class));
+		verify(bound).close();
+		verify(probe).close();
+	}
+
+	@Test
+	void singletonProbePreservesTheEvaluationTermAuthority() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		NativeLmdbQuerySource store = graph.source();
+		Value absent = SimpleValueFactory.getInstance().createIRI("urn:singleton:dictionary-absent");
+		Value unresolved = SimpleValueFactory.getInstance().createIRI("urn:singleton:unresolved-terminal");
+		when(store.idOf(absent, 0)).thenReturn(NativeLmdbQuerySource.UNKNOWN_ID);
+		when(store.exactPredicateCount(P1)).thenReturn(OptionalLong.of(1L));
+		SyntheticValueSource source = new SyntheticValueSource(store, PlanValueCatalog.EMPTY).forEvaluation();
+		try (NativeExecutionContext context = source.executionContext()) {
+			long absentId = source.internComputedValue(absent);
+			assertTrue(source.synthetic(absentId));
+			long unresolvedId = context.internGeneratedKey(unresolved);
+			assertTrue(context.isUnresolvedKey(unresolvedId));
+			RowState row = row(source, "subject", "object");
+			PatternPlan pattern = pattern(0, P1, 1);
+			var absentSubject = new ValuesPlan(
+					new ValuesRow[] { new ValuesRow(new int[] { 0 }, new long[] { absentId }) });
+			try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(
+					new JoinPlan(absentSubject, pattern), row)) {
+				assertFalse(cursor.next());
+			}
+			assertEquals(0L, row.boundMask());
+			var unresolvedSubject = new ValuesPlan(new ValuesRow[] {
+					new ValuesRow(new int[] { 0 }, new long[] { unresolvedId }) });
+			try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(
+					new JoinPlan(unresolvedSubject, pattern), row)) {
+				IllegalStateException failure = assertThrows(IllegalStateException.class, cursor::next);
+				assertEquals("Unresolved terminal key escaped into a dictionary probe", failure.getMessage());
+			}
+			assertEquals(0L, row.boundMask());
+		}
+		verify(store, never()).newProbe();
+	}
+
+	@Test
+	void boundLeafWithSeveralPossibleRowsKeepsPackedTransport() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1L, 41L, 0L);
+		graph.add(P1, 1L, 42L, 0L);
+		NativeLmdbQuerySource source = graph.source();
+		when(source.exactPredicateCount(P1)).thenReturn(OptionalLong.of(2L));
+		RowState row = row(source, "subject", "object");
+		assertTrue(row.bind(0, 1L));
+		List<Long> objects = new ArrayList<>();
+		try (LmdbNativeFactorCursor cursor = LmdbNativeFactorAlgebra.open(pattern(0, P1, 1), row)) {
+			assertTrue(cursor instanceof LmdbNativePackedFtree.GroupedRowCursor);
+			while (cursor.next()) {
+				objects.add(row.slots[1]);
+			}
+		}
+		assertEquals(List.of(41L, 42L), objects);
+		assertEquals(1L, row.boundMask());
 	}
 
 	@Test

@@ -15,12 +15,16 @@ import static org.eclipse.rdf4j.sail.base.LmdbDatasetCompositionTestSupport.unio
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -54,6 +58,79 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbAdjacencyPlannerEvidenceTest {
+	@Test
+	void detachedPlannerCanAcquireANewSubjectProof(@TempDir Path root) throws Exception {
+		var vf = SimpleValueFactory.getInstance();
+		var predicate = vf.createIRI("urn:adjacency-planning:cached-subject");
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setSketchEstimatorEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.OFF)
+				.setOptimizerSamplingEnabled(false)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL)
+				.setDirectAdjacencyBuildOnStart(false);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var adjacency = store.getBackingStore().directAdjacencyStore();
+			adjacency.pauseApplierForTest(true);
+			connection.add(vf.createIRI("urn:adjacency-planning:known-subject"), predicate, vf.createLiteral(7));
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
+			assertTrue(adjacencyObjectDomain(store, predicate).isEmpty());
+			String query = "SELECT ?s WHERE { ?s <" + predicate + "> ?o FILTER(isBlank(?s)) }";
+			assertFalse(optimized(connection, query).toString().contains("EmptySet"));
+			TupleExpr hot = optimized(connection, query);
+			assertEquals("USE", hot.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+					() -> cacheState(hot, store));
+			assertTrue(adjacency.rebuildNowForTest());
+			assertEquals(1L, adjacencyObjectDomain(store, predicate).orElseThrow());
+			assertEquals("USE_AND_REFRESH",
+					optimized(connection, query).getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
+			var refreshed = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> optimized(connection, query));
+			assertTrue(refreshed.toString().contains("EmptySet"),
+					"the refreshed snapshot supplied the new subject proof");
+			var statistics = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
+			var work = statistics.estimatorRuntime()
+					.frontierSettings()
+					.pipelinePlanCache()
+					.decisionCacheForTest()
+					.residentFamiliesForTest()
+					.values()
+					.stream()
+					.flatMap(family -> family.dispatcher().variants().stream())
+					.map(variant -> variant.champion().detachedRefreshWork())
+					.filter(java.util.Objects::nonNull)
+					.findFirst()
+					.orElseThrow();
+			var statements = store.getBackingStore().getTripleStore();
+			long before = statements.getDataRevision();
+			var previous = LmdbDetachedPlanRefresh.setAfterPlanningForTest(() -> CompletableFuture.runAsync(() -> {
+				try (var writer = repository.getConnection()) {
+					writer.add(vf.createBNode(), predicate, vf.createLiteral(7));
+				}
+				assertEquals(before + 1, statements.getDataRevision(), "the independent write committed");
+			}).join());
+			try {
+				var stale = assertThrows(IllegalStateException.class, work::execute,
+						"a second worker cannot publish a subject proof invalidated during its own planning");
+				assertTrue(stale.getMessage().contains("stale") || stale.getMessage().contains("changed"),
+						stale::toString);
+			} finally {
+				LmdbDetachedPlanRefresh.setAfterPlanningForTest(previous);
+			}
+			try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+				assertTrue(rows.hasNext());
+				assertTrue(rows.next().getValue("s").isBNode());
+				assertFalse(rows.hasNext());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	@Test
 	void adjacencyBecomingReadyRefreshesCachedPlanWithoutDataChanges(@TempDir Path root) throws Exception {
 		var values = SimpleValueFactory.getInstance();
@@ -111,21 +188,45 @@ class LmdbAdjacencyPlannerEvidenceTest {
 				assertEquals(4L, adjacencyObjectDomain(store, predicate).orElseThrow());
 				TupleExpr revised = optimized(connection, query);
 				assertEquals("USE_AND_REFRESH", revised.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
-						"new same-snapshot adjacency evidence must refresh the cached plan");
+						() -> "new same-snapshot adjacency evidence must refresh the cached plan: "
+								+ cacheState(revised, store));
 				TupleExpr refreshed = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> optimized(connection, query));
 				assertEquals("USE", refreshed.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
+				boolean stoppedForEffort = "INCOMPLETE_AUTO_EFFORT".equals(
+						refreshed.getStringMetricPlanned("optimizer.planCacheSearchCompletion"));
+				assertEquals(stoppedForEffort ? "EXACT_INPUT_INCUMBENT" : "REPLAY_ONLY",
+						refreshed.getStringMetricPlanned("optimizer.planCacheAuthority"));
+				TupleExpr repeated = optimized(connection, query);
+				assertEquals(stoppedForEffort ? "exact-input-incumbent" : "replay-only-identical-request",
+						repeated.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
+				var expected = new HashMap<String, Integer>();
+				for (int i = 0; i < 100; i++) {
+					expected.put("urn:adjacency-planning:cache:s:" + i, i % 4);
+				}
 				long rows = 0L;
 				try (var result = connection.prepareTupleQuery(query).evaluate()) {
 					while (result.hasNext()) {
-						result.next();
+						var row = result.next();
+						var key = expected.remove(row.getValue("s").stringValue());
+						assertNotNull(key);
+						assertEquals(values.createIRI("urn:adjacency-planning:cache:o:" + key), row.getValue("o"));
+						assertEquals(values.createIRI("urn:adjacency-planning:cache:value:" + key), row.getValue("v"));
 						rows++;
 					}
 				}
 				assertEquals(100L, rows);
+				assertTrue(expected.isEmpty());
 			}
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private static String cacheState(TupleExpr plan, LmdbStore store) {
+		var stats = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
+		var cache = stats.estimatorRuntime().frontierSettings().pipelinePlanCache();
+		return "families=" + cache.entryCount() + " hits=" + cache.hits() + " metrics="
+				+ plan.getStringMetricsPlanned();
 	}
 
 	private static TupleExpr optimized(org.eclipse.rdf4j.repository.RepositoryConnection connection, String query) {

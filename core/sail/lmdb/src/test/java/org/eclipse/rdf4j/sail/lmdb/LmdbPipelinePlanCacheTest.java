@@ -138,6 +138,131 @@ class LmdbPipelinePlanCacheTest {
 		}
 	}
 
+	@Test
+	void incompleteAutoEffortWithFiniteIncumbentPriceReusesOnlyExactInputAndEvidence() {
+		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(8, 1, 1024 * 1024L);
+		try {
+			LmdbPipelinePlanCache.Context context = context(17L);
+			AtomicInteger computations = new AtomicInteger();
+			PackedPlanDecisionSummary summary = unavailableSummary(true,
+					PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT);
+			QueryRoot coldSource = query("_anon_1", "urn:left");
+			var cold = cache.getOrComputePlan(coldSource, context, context::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(coldSource, computations), summary, null));
+			assertFalse(cold.cacheHit());
+			assertEquals(1, cache.entryCount(), "a finite selected execution price admits the exact incumbent");
+
+			QueryRoot sameSource = query("_anon_2", "urn:left");
+			var same = cache.getOrComputePlan(sameSource, context, context::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(sameSource, computations), summary, null));
+			assertTrue(same.cacheHit(), "the same exact query and evidence reuses its executable incumbent");
+			assertEquals("EXACT_INPUT_INCUMBENT",
+					same.plan().getStringMetricPlanned("optimizer.planCacheAuthority"));
+			assertEquals("BEST_KNOWN_UNBOUNDED",
+					same.plan().getStringMetricPlanned("optimizer.planCacheSearchBoundKind"));
+			assertEquals("INCOMPLETE_AUTO_EFFORT",
+					same.plan().getStringMetricPlanned("optimizer.planCacheSearchCompletion"));
+			assertNull(same.plan().getStringMetricPlanned("optimizer.planCacheCanary"));
+			assertEquals(1, computations.get());
+
+			// An otherwise matching source under a different optimizer policy is a different exact request.
+			LmdbPipelinePlanCache.Context timed = new LmdbPipelinePlanCache.Context(context.revision(), false, 0L,
+					context.dataset(), context.bindings(), context.configuration(), false, false, true, "STANDARD",
+					false);
+			QueryRoot changedPolicy = query("_anon_3", "urn:left");
+			var policy = cache.getOrComputePlan(changedPolicy, timed, timed::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(changedPolicy, computations), summary,
+							null));
+			assertFalse(policy.cacheHit(), "evaluation policy is part of exact request identity");
+
+			// A new planning revision also requires a fresh incumbent.
+			LmdbPipelinePlanCache.Context revised = context(18L);
+			QueryRoot revisedSource = query("_anon_4", "urn:left");
+			var revision = cache.getOrComputePlan(revisedSource, revised, revised::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(revisedSource, computations), summary,
+							null));
+			assertFalse(revision.cacheHit(), "the incumbent is pinned to its source revision");
+			assertEquals(3, computations.get());
+		} finally {
+			cache.close();
+		}
+	}
+
+	@Test
+	void incompleteAutoEffortIncumbentRefusesMissingPriceDeadlineAndProviderWallClockCut() {
+		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(16, 1, 1024 * 1024L);
+		try {
+			AtomicInteger computations = new AtomicInteger();
+			PackedPlanDecisionSummary priced = unavailableSummary(true,
+					PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT);
+			PackedPlanDecisionSummary unpricedSummary = unavailableSummary(false,
+					PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT);
+
+			LmdbPipelinePlanCache.Context noPriceContext = context(17L);
+			for (int request = 0; request < 2; request++) {
+				QueryRoot source = query("_anon_no_price_" + request, "urn:no-price");
+				var result = cache.getOrComputePlan(source, noPriceContext, noPriceContext::revision,
+						() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(source, computations), unpricedSummary,
+								null));
+				assertFalse(result.cacheHit(), "an unpriced incumbent is not reusable");
+			}
+
+			LmdbPipelinePlanCache.Context deadlineContext = context(18L);
+			for (int request = 0; request < 2; request++) {
+				QueryRoot source = query("_anon_deadline_" + request, "urn:deadline");
+				var result = cache.getOrComputePlan(source, deadlineContext, deadlineContext::revision,
+						() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(source, computations), priced, null,
+								LmdbPlanAssumptions.NONE, true));
+				assertFalse(result.cacheHit(), "finite caller deadlines remain uncacheable");
+			}
+
+			LmdbPipelinePlanCache.Context cutContext = context(19L);
+			for (int request = 0; request < 2; request++) {
+				QueryRoot source = query("_anon_cut_" + request, "urn:wall-clock-cut");
+				var result = cache.getOrComputePlan(source, cutContext, cutContext::revision, () -> {
+					LmdbPlanningWallClockCuts.recordCut();
+					return new LmdbPipelinePlanCache.PlanComputation(unpriced(source, computations), priced, null);
+				});
+				assertFalse(result.cacheHit(), "provider wall-clock cuts remain uncacheable");
+			}
+			assertEquals(6, computations.get());
+			assertEquals(0, cache.entryCount());
+		} finally {
+			cache.close();
+		}
+	}
+
+	@Test
+	void exactInputAutoIncumbentDoesNotUseLearnedDriftRevalidation() {
+		String previousValidation = System.setProperty(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, "true");
+		LmdbPipelinePlanCache cache = new LmdbPipelinePlanCache(8, 1, 1024 * 1024L);
+		try {
+			LmdbPipelinePlanCache.Context initial = context(17L, 2L, 3L);
+			LmdbPipelinePlanCache.Context learned = context(17L, 2L, 30L);
+			AtomicInteger computations = new AtomicInteger();
+			PackedPlanDecisionSummary summary = unavailableSummary(true,
+					PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT);
+			QueryRoot coldSource = query("_anon_1", "urn:left");
+			cache.getOrComputePlan(coldSource, initial, initial::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(coldSource, computations), summary, null));
+			assertEquals(1, cache.entryCount());
+
+			LmdbPlanCacheRevalidationTest.StubValidator validator = new LmdbPlanCacheRevalidationTest.StubValidator(
+					LmdbPlanningReadLog.Verdict.IDENTICAL, LmdbPlanningReadLog.EXACT_FACT);
+			QueryRoot changedEvidence = query("_anon_2", "urn:left");
+			var result = cache.getOrComputePlan(changedEvidence, learned, learned::revision,
+					() -> new LmdbPipelinePlanCache.PlanComputation(unpriced(changedEvidence, computations), summary,
+							null),
+					() -> Long.MIN_VALUE, validator);
+			assertFalse(result.cacheHit(), "an incumbent is never served under changed learned evidence");
+			assertEquals(0, validator.calls.get(), "the exact-input authority must not attempt read-log revalidation");
+			assertEquals(2, computations.get());
+		} finally {
+			cache.close();
+			restore(LmdbPlanCacheRevalidation.VALIDATION_PROPERTY, previousValidation);
+		}
+	}
+
 	/**
 	 * A replay-only decision never refreshes and is never served stale. Under a Frontier move it re-plans; under a move
 	 * in learned state alone it is served only when its planning's read log still replays (phase B), and re-plans when

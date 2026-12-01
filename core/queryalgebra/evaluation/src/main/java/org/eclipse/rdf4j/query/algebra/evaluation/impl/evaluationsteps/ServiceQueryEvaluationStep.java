@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLQueries;
@@ -54,6 +56,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	private final DeferredServiceTelemetry deferredTelemetry;
 	private final BlankNodeAllocationScope allocation;
 	private final ValueFactory localFactory;
+	private volatile Set<String> producedNames;
 
 	public ServiceQueryEvaluationStep(Service service, Var serviceRef, FederatedServiceResolver serviceResolver) {
 		this(service, serviceRef, serviceResolver, new QueryEvaluationContext.Minimal(null),
@@ -75,6 +78,8 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		boolean runtimeTelemetryEnabled = isRuntimeTelemetryEnabled(service);
 		BindingSet originalBindings = RemoteBNode.originalBindings(bindings);
 		BindingSet resultBindings = originalBindings;
+		// A SERVICE returns new mappings: each takes this input row's origin facts, see BindingSetOrigin.externalRow.
+		BindingSet originInput = originalBindings == null ? EmptyBindingSet.getInstance() : originalBindings;
 		Value endpoint = serviceRef.hasValue() ? serviceRef.getValue()
 				: bindings == null ? null : bindings.getValue(serviceRef.getName());
 		if (endpoint == null) {
@@ -88,6 +93,11 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		try {
 			SPARQLQueries.initializeServiceReferences(service);
 			TupleExpr body = service.getServiceExpr();
+			Set<String> produced = producedNames;
+			if (produced == null) {
+				producedNames = produced = producedNames(service);
+			}
+			Set<String> writtenNames = produced;
 			QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(body,
 					originalBindings);
 			QueryAlgebraBindingAnalysis.OutputFacts outputs = analysis.outputFacts(body);
@@ -143,7 +153,8 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 
 				// check if triples are available (with inserted bindings)
 				if (exists) {
-					return new SingletonIteration<>(invocationBindings);
+					return new SingletonIteration<>(
+							BindingSetOrigin.externalRow(invocationBindings, originInput, writtenNames));
 				} else {
 					return EMPTY_ITERATION;
 				}
@@ -166,17 +177,19 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				if (runtimeTelemetryEnabled) {
 					results = trackResponseBytes(service, deferredTelemetry, results);
 				}
-				if (!admitted) {
-					RemoteBNode.ResponseScope response = RemoteBNode.newResponseScope(allocation, localFactory,
-							receivingScope, canonicalIDs);
+				RemoteBNode.ResponseScope response = admitted ? null
+						: RemoteBNode.newResponseScope(allocation,
+								localFactory, receivingScope, canonicalIDs);
+				if (response != null) {
 					response.seedOriginalBindings(invocationBindings);
-					results = new ConvertingIteration<BindingSet, BindingSet>(results) {
-						@Override
-						protected BindingSet convert(BindingSet row) {
-							return response.map(row, invocationBindings);
-						}
-					};
 				}
+				results = new ConvertingIteration<BindingSet, BindingSet>(results) {
+					@Override
+					protected BindingSet convert(BindingSet row) {
+						BindingSet mapped = response == null ? row : response.map(row, invocationBindings);
+						return BindingSetOrigin.externalRow(mapped, originInput, writtenNames);
+					}
+				};
 				CloseableIteration<BindingSet> checked = ExternalValuePreparation.checkReplayAfterCalls(results);
 				if (service.isSilent()) {
 					results = null;
@@ -220,6 +233,20 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 		} else {
 			addLongMetric(service, metricName, delta);
 		}
+	}
+
+	/**
+	 * The names an invocation of this SERVICE can write: the possible outputs of its pattern that occur as variables in
+	 * the request syntax. The per-row and the batched route use the same set, so a row's origin facts do not depend on
+	 * the route. Call after the SERVICE references are initialized.
+	 */
+	public static Set<String> producedNames(Service service) {
+		TupleExpr body = service.getServiceExpr();
+		QueryAlgebraBindingAnalysis.OutputFacts outputs = QueryAlgebraBindingAnalysis
+				.withBindingValues(body, EmptyBindingSet.getInstance())
+				.outputFacts(body);
+		return SPARQLQueries.getLexicalBindingNames(service.getAskQueryString(),
+				outputs.possibleOutputsKnown() ? outputs.possibleOutputs() : service.getServiceVars());
 	}
 
 	private static BindingSet restoreRuntimeBindings(BindingSet originals, BindingSet runtimeInputs) {

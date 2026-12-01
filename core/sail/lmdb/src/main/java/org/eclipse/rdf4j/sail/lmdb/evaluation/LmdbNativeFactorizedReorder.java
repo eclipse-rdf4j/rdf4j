@@ -54,6 +54,19 @@ final class LmdbNativeFactorizedReorder {
 		return !"false".equals(System.getProperty("rdf4j.lmdb.factorizedReorder.enabled"));
 	}
 
+	/** All examined adjacent-move states, including duplicate discoveries before deduplication. */
+	static long maximumRowSearchStates(int children) {
+		if (!enabled() || children < 3) {
+			return 1L;
+		}
+		long choices = Math.min(children - 1, WINDOW_BEFORE + WINDOW_AFTER + 1);
+		long states = 1L;
+		for (int move = 0; move < MAX_MOVES; move++) {
+			states = 1L + choices * states;
+		}
+		return states;
+	}
+
 	private LmdbNativeFactorizedReorder() {
 	}
 

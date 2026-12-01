@@ -35,7 +35,6 @@ import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.Iterations;
-import org.eclipse.rdf4j.common.iteration.ReducedIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
@@ -188,16 +187,15 @@ class LmdbDistinctStableOrderStrategyTest {
 	@Test
 	void testReducedUsesBoundedIterationForVisibleStableOrder() {
 		EvaluationStrategy strategy = createStrategy();
-		Reduced reduced = new Reduced(((Distinct) findNode(parse("select distinct ?type where { ?a a ?type. }"),
-				Distinct.class)).getArg().clone());
-
-		strategy.optimize(reduced, new EvaluationStatistics(), EmptyBindingSet.getInstance());
+		TupleExpr query = parse("SELECT REDUCED ?type WHERE { { ?a a ?type } UNION { VALUES ?type { <urn:type1> } } }");
+		Reduced reduced = findNode(strategy.optimize(query, new EvaluationStatistics(), EmptyBindingSet.getInstance()),
+				Reduced.class);
 		assertNull(findNode(reduced, StatementPattern.class).getStatementOrder());
 
 		QueryEvaluationStep prepared = strategy.precompile(reduced);
 		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertTrue(iteration instanceof ReducedIteration);
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			// REDUCED remembers the preceding solution. The first type appears again after the second.
+			assertEquals(List.of("urn:type1", "urn:type2", "urn:type1"), extractValues(iteration, "type"));
 		}
 	}
 
@@ -888,10 +886,7 @@ class LmdbDistinctStableOrderStrategyTest {
 	private EvaluationStrategy createStrategy(TripleSource tripleSource, QueryExecutionPolicy policy) {
 		LmdbDefaultEvaluationStrategyFactory factory = new LmdbDefaultEvaluationStrategyFactory(null);
 		factory.setCollectionFactory(DefaultCollectionFactory::new);
-		EvaluationStrategy strategy = factory.createEvaluationStrategy(null, tripleSource,
-				new EvaluationStatistics());
-		strategy.setQueryExecutionPolicy(policy);
-		return strategy;
+		return factory.createEvaluationStrategy(null, tripleSource, new EvaluationStatistics(), policy);
 	}
 
 	private TupleExpr parse(String query) {

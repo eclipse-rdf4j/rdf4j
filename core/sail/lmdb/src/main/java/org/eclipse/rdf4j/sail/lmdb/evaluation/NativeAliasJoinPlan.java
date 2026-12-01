@@ -54,7 +54,7 @@ final class NativeAliasJoinPlan implements SlotPlan {
 	/** Keeps the proven alias/memo alternative while the ordered planner replaces only its original left producer. */
 	static SlotPlan originalDrivingForOrder(NativeAliasJoinPlan proven, SlotPlan orderedLeft,
 			NativeSlotOrder orderProof) {
-		JoinPlan original = new JoinPlan(orderedLeft, proven.original.right);
+		JoinPlan original = new JoinPlan(orderedLeft, proven.original.right, proven.original.filterParent);
 		long rightReadMask = memoReadMask(proven.original.right);
 		if (orderedLeft.producedMask() != proven.originalLeftMask
 				|| proven.original.right.producedMask() != proven.originalRightMask
@@ -69,19 +69,24 @@ final class NativeAliasJoinPlan implements SlotPlan {
 
 	/** Rebuilds a cloned ordered alias only when its children retain the masks, memo key, and ordered left shape. */
 	SlotPlan clonePlan(SlotPlan left, SlotPlan right) {
+		return clonePlan(new JoinPlan(left, right));
+	}
+
+	SlotPlan clonePlan(JoinPlan replacement) {
+		SlotPlan left = replacement.left;
+		SlotPlan right = replacement.right;
 		if (!originalDrivingOrder) {
-			return create(left, right);
+			return create(replacement);
 		}
 		long rightReadMask = memoReadMask(right);
 		if (orderProof == null || left.producedMask() != originalLeftMask
 				|| right.producedMask() != originalRightMask || rightReadMask < 0L
 				|| rightReadMask != originalRightReadMask || !SlotPlan.encounterOrderReplaySafe(left)
 				|| !SlotPlan.encounterOrderReplaySafe(right)
-				|| !sameOrderedShape(original.left, left)) {
-			return new JoinPlan(left, right);
+				|| !sameOrderedShape(this.original.left, left)) {
+			return replacement;
 		}
-		JoinPlan original = new JoinPlan(left, right);
-		return new NativeAliasJoinPlan(original, null, freshMask, true, orderProof,
+		return new NativeAliasJoinPlan(replacement, null, freshMask, true, orderProof,
 				originalLeftMask, originalRightMask, rightReadMask);
 	}
 
@@ -169,10 +174,16 @@ final class NativeAliasJoinPlan implements SlotPlan {
 	}
 
 	static SlotPlan create(SlotPlan left, SlotPlan right) {
+		return create(new JoinPlan(left, right));
+	}
+
+	static SlotPlan create(JoinPlan original) {
+		SlotPlan left = original.left;
+		SlotPlan right = original.right;
 		if (!(left instanceof ExtensionPlan) || !movable(right)
 				|| (SlotPlan.fixedValueOutputMask(left) & right.producedMask()) != 0L
 				|| (SlotPlan.fixedValueOutputMask(right) & left.producedMask()) != 0L) {
-			return new JoinPlan(left, right);
+			return original;
 		}
 		List<CopyBinding[]> layers = new ArrayList<>();
 		SlotPlan base = left;
@@ -181,7 +192,7 @@ final class NativeAliasJoinPlan implements SlotPlan {
 			base = extension.arg;
 		}
 		if (!movable(base)) {
-			return new JoinPlan(left, right);
+			return original;
 		}
 		List<CopyBinding> chain = new ArrayList<>();
 		long targets = 0L;
@@ -192,14 +203,14 @@ final class NativeAliasJoinPlan implements SlotPlan {
 				if (copy.sourceSlot < 0 || copy.targetSlot < 0 || copy.computed != null
 						|| copy.computedValue != null || copy.semanticValue != null || copy.termChecked
 						|| copy.setNullOnError || (previous >= 0 && copy.sourceSlot != previous)) {
-					return new JoinPlan(left, right);
+					return original;
 				}
 				if (source < 0) {
 					source = copy.sourceSlot;
 				}
 				long target = 1L << copy.targetSlot;
 				if ((targets & target) != 0L || copy.targetSlot == source) {
-					return new JoinPlan(left, right);
+					return original;
 				}
 				targets |= target;
 				previous = copy.targetSlot;
@@ -207,7 +218,7 @@ final class NativeAliasJoinPlan implements SlotPlan {
 			}
 		}
 		if (chain.isEmpty()) {
-			return new JoinPlan(left, right);
+			return original;
 		}
 		long sourceBit = 1L << source;
 		long lastBit = 1L << previous;
@@ -218,9 +229,8 @@ final class NativeAliasJoinPlan implements SlotPlan {
 		if (!assuresValue(base, source) || !assuresValue(right, previous)
 				|| (baseMask & targets) != 0L || (rightMask & (targets | sourceBit)) != lastBit
 				|| baseReads < 0L || rightReads < 0L || (baseReads & ~baseMask) != 0L) {
-			return new JoinPlan(left, right);
+			return original;
 		}
-		JoinPlan original = new JoinPlan(left, right);
 		if ((rightReads & ~rightMask) != 0L || SlotPlan.changesFilterFrame(right, left.producedMask())
 				|| SlotPlan.changesFilterFrame(base, rightMask | sourceBit | targets)) {
 			// The right fragment depends on values from the original left frame, so it cannot run as the inverted
@@ -237,7 +247,8 @@ final class NativeAliasJoinPlan implements SlotPlan {
 		}
 		// Each alias has its own slot: separate UNION arms can assign the same alias from different sources.
 		SlotPlan driven = new ExtensionPlan(right, reverse);
-		return new NativeAliasJoinPlan(original, new JoinPlan(driven, base), targets | sourceBit);
+		return new NativeAliasJoinPlan(original, new JoinPlan(driven, base, original.filterParent),
+				targets | sourceBit);
 	}
 
 	/** Restrict movement to positive, independently readable inner-join relations. */

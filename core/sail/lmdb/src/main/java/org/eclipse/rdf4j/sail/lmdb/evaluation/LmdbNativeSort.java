@@ -712,6 +712,19 @@ final class TopKPayloadStore implements AutoCloseable {
 		return payloads[slot][Math.toIntExact(offset)];
 	}
 
+	/**
+	 * The row in slot {@code from} moved to slot {@code to}, whose own row was dropped: the payload follows its row,
+	 * and the dropped row's array stays reserved for the next row stored in {@code from}.
+	 */
+	void move(int from, int to) {
+		if (from >= payloads.length) {
+			return;
+		}
+		long[] moved = payloads[from];
+		payloads[from] = payloads[to];
+		payloads[to] = moved;
+	}
+
 	void copyTo(int slot, long offset, long[] target, int targetOffset, int length) {
 		System.arraycopy(payloads[slot], Math.toIntExact(offset), target, targetOffset, length);
 	}
@@ -857,6 +870,12 @@ final class NativeSpillSort implements AutoCloseable {
 		this.comparator = comparator;
 		this.retainRows = retainRows;
 		this.metrics = metrics;
+		this.maxRows = bufferRowLimit(slotCount, retainRows, configured);
+		this.buffer = new NativeSortBuffer(slotCount, Math.min(1024, maxRows), metrics, maxRows);
+		this.buffer.cancellationPoll(this.cancellationPoll);
+	}
+
+	static int bufferRowLimit(int slotCount, int retainRows, long configured) {
 		// Budget arena growth (old + new) and the two primitive sort-index arrays.
 		long rowBytes = Math.max(32L, 2L * (slotCount + 1L) * Long.BYTES + 2L * Integer.BYTES);
 		long arrayRows = (Integer.MAX_VALUE - 8L) / Math.max(1, slotCount);
@@ -864,9 +883,7 @@ final class NativeSpillSort implements AutoCloseable {
 		long reduceRows = retainRows < 0
 				? Integer.MAX_VALUE
 				: Math.max(MIN_REDUCE_ROWS, Math.min(Integer.MAX_VALUE, 2L * retainRows));
-		this.maxRows = (int) Math.min(configuredRows, reduceRows);
-		this.buffer = new NativeSortBuffer(slotCount, Math.min(1024, maxRows), metrics, maxRows);
-		this.buffer.cancellationPoll(this.cancellationPoll);
+		return (int) Math.min(configuredRows, reduceRows);
 	}
 
 	void add(long[] row, long ordinal) throws IOException {

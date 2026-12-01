@@ -209,24 +209,33 @@ class NativeCostUncertaintyRegressionTest {
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(
 						"SELECT ?s ?x ?y WHERE { ?s <urn:star:p> ?x . ?s <urn:star:q> ?y }");
+				if (!overlap) {
+					try (TupleQueryResult result = query.evaluate()) {
+						assertThat(result.hasNext()).isFalse();
+					}
+					String execution = query.explain(Explanation.Level.Telemetry).toString();
+					assertThat(execution).containsPattern("(?m)^\\s*0: Empty$");
+					assertThat(execution).contains("NO_STATEMENT_ACCESS_REACHED",
+							"NO_MEASURED_STATEMENT_ACCESS_COMPLETED");
+					return;
+				}
+
 				query.setForcedLmdbExecutionStrategy("packedFtree(serial)");
 				GenericPlanNode plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
 				assertThat(metric(plan, LmdbNativeExplain.EXECUTION_PATH)).isEqualTo("packedFtree(serial)");
 				AtomicReference<LmdbNativeCostVector> physical = observePackedQuote();
 				try (TupleQueryResult result = query.evaluate()) {
-					assertThat(result.hasNext()).isEqualTo(overlap);
-					if (overlap) {
-						result.next();
-						assertThat(result.hasNext()).isFalse();
-					}
+					assertThat(result.hasNext()).isTrue();
+					var match = result.next();
+					ValueFactory vf = connection.getValueFactory();
+					assertThat(match.getValue("s")).isEqualTo(vf.createIRI("urn:star:a"));
+					assertThat(match.getValue("x")).isEqualTo(vf.createIRI("urn:star:x"));
+					assertThat(match.getValue("y")).isEqualTo(vf.createIRI("urn:star:y"));
+					assertThat(result.hasNext()).isFalse();
 				} finally {
 					LmdbNativeDispatchLoop.observeSelections(null);
 				}
 				assertThat(physical.get()).isNotNull();
-				if (!overlap) {
-					// One exact root and at most one matching child lane can be built for disjoint domains.
-					assertThat(physical.get().low(Feature.BATCH_ROW)).isBetween(1D, 2D);
-				}
 			}
 		} finally {
 			repository.shutDown();

@@ -38,7 +38,8 @@ final class NativePhysicalInputRecipe {
 	}
 
 	private record PatternRecipe(TermRecipe subject, TermRecipe predicate, TermRecipe object, TermRecipe context,
-			List<Long> contexts, boolean unrestricted, boolean named, LmdbKeyRange range) {
+			List<Long> contexts, boolean unrestricted, boolean named, LmdbKeyRange range, String selectedIndex,
+			int selectedLookupMask) {
 	}
 
 	private record OrderedPattern(PatternRecipe semantics, StatementOrder order, String index) {
@@ -70,7 +71,11 @@ final class NativePhysicalInputRecipe {
 					new OrderedPattern(new PatternRecipe(TermRecipe.of(pattern.s), TermRecipe.of(pattern.p),
 							TermRecipe.of(pattern.o),
 							TermRecipe.of(pattern.c), contexts, pattern.contexts.ids == null, pattern.namedContextScope,
-							pattern.range), pattern.statementOrder, pattern.indexName),
+							pattern.range, pattern.selectedAccess == null ? null
+									: pattern.selectedAccess.getSelectedStatementIndex(),
+							pattern.selectedAccess == null ? 0
+									: pattern.selectedAccess.getSelectedStatementIndexLookupMask()),
+							pattern.statementOrder, pattern.indexName),
 					null);
 		}
 		if (plan instanceof ExtensionPlan extension) {

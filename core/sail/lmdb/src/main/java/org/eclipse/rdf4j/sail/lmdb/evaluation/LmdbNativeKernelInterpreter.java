@@ -3076,7 +3076,7 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 			return buildSipKeyWildcard((SipKeyWildcard) node, next);
 		}
 		if (node instanceof ScanQuad) {
-			return buildScanQuad((ScanQuad) node, next);
+			return buildScanQuad((ScanQuad) node, next, booleanMode);
 		}
 		if (node instanceof PlanFactors factors)
 			return buildPlanFactors(factors, next);
@@ -4112,19 +4112,24 @@ final class LmdbNativeKernelInterpreter implements JaninoKernel {
 		return buffer;
 	}
 
-	private Op buildScanQuad(ScanQuad scan, Op next) {
+	private Op buildScanQuad(ScanQuad scan, Op next, boolean booleanMode) {
 		return () -> {
 			long t0 = scan.terms[0] == null ? -1L : read(scan.terms[0]);
 			long t1 = scan.terms[1] == null ? -1L : read(scan.terms[1]);
 			long t2 = scan.terms[2] == null ? -1L : read(scan.terms[2]);
 			long t3 = scan.terms[3] == null ? -1L : read(scan.terms[3]);
+			if (telemetry) {
+				workCounters.recordScanOpen();
+			}
 			KernelQuadCursor cur = context.scanner.open(scan.scan, t0, t1, t2, t3);
 
 			Throwable failure = null;
 			try {
 				long[] buffer = scanBuffer(scan.scan);
 				int n;
-				while ((n = cur.fill(buffer, KernelRuntime.SCAN_BATCH_ROWS)) > 0) {
+				int demand = booleanMode ? 1 : KernelRuntime.SCAN_BATCH_ROWS;
+				while ((n = cur.fill(buffer, demand)) > 0) {
+					demand = KernelRuntime.SCAN_BATCH_ROWS;
 					KernelRuntime.checkCancelled(cancel);
 					for (int i = 0; i < n; i++) {
 						for (int position = 0; position < 4; position++) {

@@ -44,6 +44,8 @@ import java.util.function.LongPredicate;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaApplier.OldRun;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
@@ -2643,6 +2645,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!Double.isFinite(rows) || rows <= 0D) {
 			return rows;
 		}
+		if (predicate > 0L && context < 0L && order != StatementOrder.C) {
+			return rows;
+		}
 		LmdbAdjacencyPlaneStatistics.PredicateDomain domain = view.state().planeStatistics().predicateDomain();
 		double work = rows;
 		if (predicate <= 0) {
@@ -2685,16 +2690,21 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return Double.NaN;
 		}
 		LmdbAdjacencyPlaneStatistics statistics = view.state().planeStatistics();
-		LmdbAdjacencyPlaneStatistics.PredicateDomain domain = statistics.predicateDomain();
 		CursorCancellation graphCancellation = context >= 0 && cancellation != null ? cancellation.forWorker() : null;
 		if (graphCancellation != null) {
 			graphCancellation.checkpointNow();
 		}
 		Runnable poll = graphContinuationPoll(context, graphCancellation);
-		double rows = 0D;
 		if (predicate > 0) {
-			rows = estimatePredicateRows(view, predicate, subject, object, context, explicit, statistics, poll);
-		} else if (subject > 0 || object > 0) {
+			double rows = estimatePredicateRows(view, predicate, subject, object, context, explicit, statistics, poll);
+			if (graphCancellation != null) {
+				graphCancellation.checkpointNow();
+			}
+			return rows;
+		}
+		LmdbAdjacencyPlaneStatistics.PredicateDomain domain = statistics.predicateDomain();
+		double rows = 0D;
+		if (subject > 0 || object > 0) {
 			int direction = nodePredicateDirection(view, subject, object, explicit);
 			if (direction >= 0) {
 				boolean bySubject = direction == LmdbDirectAdjacencyIterator.BY_SUBJECT;
@@ -2943,7 +2953,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& !writeTransactionBlocksAdjacency();
 	}
 
-	private static boolean sameVaryingOrder(String direct, String index, long subject, long predicate, long object,
+	static boolean sameVaryingOrder(String direct, String index, long subject, long predicate, long object,
 			long context) {
 		if (index == null || index.length() != 4 || direct.length() != 4) {
 			return false;
@@ -3494,6 +3504,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return state.base().nodeDomainPresence(plane(bySubject, explicit), account);
 	}
 
+	/** Returns only work already published for this complete immutable read snapshot. */
+	long retainedNodeDomainWork(LmdbAdjacencyReadView view, boolean leftSubject, boolean rightSubject,
+			boolean explicit) {
+		if (!baseDomainServes(view)) {
+			return -1L;
+		}
+		var base = view.state().base();
+		long forward = base.retainedDomainWork(explicit, leftSubject, rightSubject);
+		return forward >= 0L ? forward : base.retainedDomainWork(explicit, rightSubject, leftSubject);
+	}
+
 	/**
 	 * Binds the exact set intersection required by structural IR independently of the optional general-purpose synopsis
 	 * feature. The view still obeys the synopsis memory budget and declines for overlays or incomplete bases; unlike
@@ -3506,6 +3527,14 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return null;
 		}
 		LmdbAdjacencyPublishedState state = view.state();
+		// A retained reciprocal view delivers the same set without building the missing forward view.
+		if (leftBySubject != rightBySubject
+				&& state.base().retainedDomainWork(explicit, leftBySubject, rightBySubject) < 0L
+				&& state.base().retainedDomainWork(explicit, rightBySubject, leftBySubject) >= 0L) {
+			boolean previousLeft = leftBySubject;
+			leftBySubject = rightBySubject;
+			rightBySubject = previousLeft;
+		}
 		LmdbNodeDomainSynopsis left = state.base().nodeDomainSynopsis(plane(leftBySubject, explicit), account);
 		if (leftBySubject == rightBySubject) {
 			return left == null ? null : left.intersection(left);
@@ -3771,6 +3800,20 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				&& view.state().base().coverage().isFull();
 	}
 
+	NativeLmdbQuerySource.PredicateDirectoryWork predicateDirectoryWork(LmdbAdjacencyReadView view, boolean explicit) {
+		if (!exactCurrentFullCoverage(view) || !LmdbPrefixRunPlan.isEnabled() || !scanAggregatesEnabled()) {
+			return null;
+		}
+		var statistics = view.state().planeStatistics();
+		int size = statistics.flatPredicateDirectorySize();
+		boolean datatypeSynopsis = LmdbRuntimeProperties.adjacencySynopsisEnabled() && baseDomainServes(view);
+		return size < 0 ? null
+				: new NativeLmdbQuerySource.PredicateDirectoryWork(size, size, size,
+						statistics.flatReducerVisitsFloor(explicit), statistics.flatRootHeaders(true, explicit),
+						statistics.flatRootHeaders(false, explicit), datatypeSynopsis,
+						datatypeSynopsis ? view.state().base().retainedIncomingDatatypeGroups(explicit) : -1);
+	}
+
 	private LmdbDirectNativeAdjacency bindCompleteAdjacency(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit) {
 		long basePredicateOrdinal = completeBasePredicateOrdinal(view, predicate);
@@ -3970,8 +4013,152 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		return OptionalLong.of(view.state().planeStatistics().keyCount(predicate, plane(bySubject, explicit)));
 	}
 
+	/** The same snapshot, coverage and writer guard as native key-directory binding, including merged overlays. */
+	boolean hasPredicateKeyDirectory(LmdbAdjacencyReadView view, long predicate) {
+		return completeBasePredicateOrdinal(view, predicate, false) != LmdbInMemoryAdjacencyIndex.NOT_COVERED;
+	}
+
+	OptionalLong flatPredicateKeyRuns(LmdbAdjacencyReadView view, long predicate, boolean bySubject, boolean explicit) {
+		if (!subjectDomainBaseServes(view) || predicate <= 0L || !view.state().base().coverage().covers(predicate)) {
+			return OptionalLong.empty();
+		}
+		return OptionalLong.of(view.state().planeStatistics().keyCount(predicate, plane(bySubject, explicit)));
+	}
+
+	OptionalLong prefixRunOverlayRows(LmdbAdjacencyReadView view, long predicate) {
+		if (!plannerStatisticsAvailable(view) || predicate <= 0L || !planeCovered(view, predicate)) {
+			return OptionalLong.empty();
+		}
+		var state = view.state();
+		var pending = state.pending();
+		var overlays = state.overlays();
+		if (state.base() == null || pending.length != 0 && pending[0].revision() <= view.snapshotRevision()
+				|| overlays == null || overlays.generationCount() == 0
+				|| overlays.generation(overlays.generationCount() - 1).revision() > view.snapshotRevision()) {
+			return OptionalLong.empty();
+		}
+		// The latest row tree stores its total size. Counting this predicate's slice would traverse the whole tree.
+		return OptionalLong.of(overlays.latestRowCount());
+	}
+
 	OptionalLong plannerStatisticsGeneration(LmdbAdjacencyReadView view) {
 		return plannerStatisticsAvailable(view) ? OptionalLong.of(view.state().epoch()) : OptionalLong.empty();
+	}
+
+	boolean subjectDomainBaseServes(LmdbAdjacencyReadView view) {
+		if (!plannerStatisticsAvailable(view)) {
+			return false;
+		}
+		var state = view.state();
+		var pending = state.pending();
+		return state.base() != null && (pending.length == 0 || pending[0].revision() > view.snapshotRevision())
+				&& !hasApplicableOverlay(state.overlays(), view.snapshotRevision());
+	}
+
+	long[] predicateSubjects(LmdbAdjacencyReadView view, long predicate, boolean explicit, long fixedSubject,
+			long fixedObject,
+			PackedProviderWork work, PackedProviderMemory memory) {
+		if (!subjectDomainBaseServes(view) || !work.tryReserveOptional(1L)) {
+			return null;
+		}
+		var base = view.state().base();
+		long ordinal = base.bindPredicate(predicate);
+		if (ordinal == LmdbInMemoryAdjacencyIndex.NOT_COVERED) {
+			return null;
+		}
+		if (ordinal == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
+			return LmdbPredicateSubjectProof.NO_KEYS;
+		}
+		if (fixedObject != -1L) {
+			long[] subjects = predicateObjectSubjects(base, ordinal, plane(false, explicit), fixedObject, fixedSubject,
+					work, memory);
+			if (subjects != null) {
+				return subjects;
+			}
+			// A wide reverse row can still have a small complete predicate-wide subject superset.
+		}
+		int plane = plane(true, explicit);
+		var domain = base.keyDomain(ordinal, plane);
+		if (fixedSubject > 0L) {
+			if (!work.tryReserveOptional(domain.rowLookupWorkUpperBound()) || !memory.tryReserve(256L)) {
+				return null;
+			}
+			return base.findRunByOrdinal(fixedSubject, plane, ordinal, null) == LmdbInMemoryAdjacencyIndex.NOT_FOUND
+					? LmdbPredicateSubjectProof.NO_KEYS
+					: new long[] { fixedSubject };
+		}
+		long count = domain.keyCount();
+		if (count == 0L) {
+			return LmdbPredicateSubjectProof.NO_KEYS;
+		}
+		if (count > LmdbPredicateSubjectProof.MAX_FINITE_KEYS || !work.tryReserveOptional(count)) {
+			return null;
+		}
+		// The keyed cursor only reads row-coordinate pages. Its walk crosses continuation pages even if one
+		// high-degree subject happens to own most of the predicate's edges.
+		if (!work.tryReserveOptional(domain.pageCount()) || !memory.tryReserve(256L + count * Long.BYTES)) {
+			return null;
+		}
+		long[] keys = new long[(int) count];
+		int found = domain.cursor().fillKeys(keys, 0, keys.length);
+		return found == keys.length ? keys : null;
+	}
+
+	private static long[] predicateObjectSubjects(LmdbInMemoryAdjacencyIndex base, long ordinal, int plane, long object,
+			long subject, PackedProviderWork work, PackedProviderMemory memory) {
+		var domain = base.keyDomain(ordinal, plane);
+		if (!work.tryReserveOptional(domain.rowLookupWorkUpperBound()) || !memory.tryReserve(256L)) {
+			return null;
+		}
+		var csf = base.csfBase();
+		long reference = csf.findLocalReference(ordinal, plane, object);
+		if (reference == 0L) {
+			return LmdbPredicateSubjectProof.NO_KEYS;
+		}
+		if (!work.tryReserveOptional(2L + Long.SIZE - Long.numberOfLeadingZeros(domain.pageCount()))) {
+			return null;
+		}
+		int pages = domain.rowPageCount(reference);
+		if (!work.tryReserveOptional(2L * pages) || !memory.tryReserve(384L + 64L * pages)) {
+			return null;
+		}
+		var row = new ImmutablePagedQuadCsfIndex.RowCursor();
+		csf.resolve(reference, row);
+		long count = row.edgeCount();
+		if (subject > 0L) {
+			long found = row.lowerBound(0L, subject, 0L);
+			return found < count && row.neighborAt(found) == subject ? new long[] { subject }
+					: LmdbPredicateSubjectProof.NO_KEYS;
+		}
+		int capacity = (int) Math.min(count, LmdbPredicateSubjectProof.MAX_FINITE_KEYS + 1L);
+		if (!memory.tryReserve(160L + 4L * Long.BYTES * capacity)) {
+			return null;
+		}
+		long[] neighbors = new long[capacity];
+		long[] weights = new long[capacity];
+		long[] result = new long[capacity];
+		int distinct = 0;
+		long offset = 0L;
+		while (offset < count) {
+			int window = (int) Math.min(count - offset, capacity);
+			if (!work.tryReserveOptional(window)) {
+				return null;
+			}
+			int fibers = row.copyFibers(offset, window, neighbors, weights);
+			if (fibers <= 0) {
+				throw new IllegalStateException("CSF reverse row ended before its recorded cardinality");
+			}
+			for (int i = 0; i < fibers; i++) {
+				offset += weights[i];
+				if (distinct == 0 || result[distinct - 1] != neighbors[i]) {
+					if (distinct == LmdbPredicateSubjectProof.MAX_FINITE_KEYS) {
+						return null;
+					}
+					result[distinct++] = neighbors[i];
+				}
+			}
+		}
+		return java.util.Arrays.copyOf(result, distinct);
 	}
 
 	private boolean plannerStatisticsAvailable(LmdbAdjacencyReadView view) {

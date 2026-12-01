@@ -38,7 +38,7 @@ import java.util.Objects;
  */
 record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector streaming, double outputRows,
 		boolean ordered, boolean distinct, ChunkedWork chunked, LmdbNativeRowSpread inputSpread,
-		boolean outputProvenEmpty) {
+		boolean outputProvenEmpty) implements java.io.Serializable {
 
 	/**
 	 * Explicit absent ceiling. No finite physical count, including Double.MAX_VALUE, collides with this value. Only the
@@ -75,7 +75,7 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	 */
 	record ChunkedWork(LmdbNativeCostVector rawRootWork, LmdbNativeCostVector descendantWork, double rootCount,
 			double acceptedRootCount, int batchSize, LmdbNativeCostVector perChunkSetup, int setupBatchSize,
-			ChunkedWork independent, BufferedConsumer bufferedConsumer) {
+			ChunkedWork independent, BufferedConsumer bufferedConsumer) implements java.io.Serializable {
 		ChunkedWork {
 			Objects.requireNonNull(rawRootWork, "rawRootWork");
 			Objects.requireNonNull(descendantWork, "descendantWork");
@@ -215,7 +215,7 @@ record LmdbNativeCostQuote(LmdbNativeCostVector startup, LmdbNativeCostVector st
 	}
 
 	/** Physical downstream entries and their page size, independent of copied benefit-side output cardinality. */
-	record BufferedConsumer(double population, int pageSize) {
+	record BufferedConsumer(double population, int pageSize) implements java.io.Serializable {
 		BufferedConsumer {
 			if (!(population > 0D) || !Double.isFinite(population) || pageSize <= 0) {
 				throw new IllegalArgumentException("positive finite population and page size required");

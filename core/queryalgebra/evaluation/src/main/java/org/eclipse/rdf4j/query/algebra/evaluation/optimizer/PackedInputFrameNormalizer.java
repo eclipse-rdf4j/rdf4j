@@ -24,15 +24,18 @@ import java.util.function.UnaryOperator;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -90,7 +93,22 @@ public final class PackedInputFrameNormalizer {
 		TupleExpr copy = copier.apply(source);
 		QueryRoot root = copy instanceof QueryRoot queryRoot ? queryRoot : new QueryRoot(copy);
 		List<Filter> parameterized = new ArrayList<>();
-		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+		class InputVisitor extends AbstractQueryModelVisitor<RuntimeException> {
+			private boolean unpinnedFunctions;
+
+			@Override
+			public void meet(ProjectionElem element) {
+				unpinnedFunctions |= QueryEvaluationUtility.projectionSourceFunctions(
+						element) == QueryEvaluationUtility.ProjectionSourceFunctions.REQUIRES_CAPTURE;
+				super.meet(element);
+			}
+
+			@Override
+			public void meet(FunctionCall call) {
+				unpinnedFunctions |= QueryEvaluationUtility.requiresPlanningCapture(call);
+				super.meet(call);
+			}
+
 			@Override
 			public void meet(Filter filter) {
 				if (!filter.getRequiredInputBindingNames().isEmpty()) {
@@ -98,7 +116,12 @@ public final class PackedInputFrameNormalizer {
 				}
 				super.meet(filter);
 			}
-		});
+		}
+		var input = new InputVisitor();
+		root.visit(input);
+		if (input.unpinnedFunctions) {
+			QueryEvaluationUtility.capturePlanningFunctions(root);
+		}
 		if (!parameterized.isEmpty()) {
 			QueryAlgebraBindingAnalysis before = QueryAlgebraBindingAnalysis.withBindingValues(root,
 					EmptyBindingSet.getInstance());

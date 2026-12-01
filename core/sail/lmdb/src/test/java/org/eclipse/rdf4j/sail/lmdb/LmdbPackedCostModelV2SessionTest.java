@@ -331,6 +331,7 @@ class LmdbPackedCostModelV2SessionTest {
 		var call = PackedCostTestSupport.difference(defaultGraph(), left, right);
 
 		try (PackedCostSession session = ownedModel(runtime, view).openSession(call.query())) {
+			assertTrue(session.wantsIndependentRightCost());
 			PackedCostEstimate leftEstimate = new PackedCostEstimate();
 			PackedCostEstimate rightEstimate = new PackedCostEstimate();
 			session.estimateLeaf(call.leftRelationId(), call.emptyContext(), leftEstimate);

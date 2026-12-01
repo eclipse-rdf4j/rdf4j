@@ -460,6 +460,30 @@ class LmdbNativeHashJoinBatchTest {
 	}
 
 	@Test
+	void aRefusedHashBuildReportsTheProducerThatActuallyRan() {
+		List<String> generic = genericRows();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (boolean refuse : new boolean[] { true, false }) {
+				resetCounters();
+				System.setProperty(NATIVE_FLAG, "true");
+				System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
+				long bytes = refuse ? 1024L : 1L << 25;
+				LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
+						.createForTesting(bytes, bytes);
+				SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(QUERY);
+				query.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+				String telemetry = query.explain(Explanation.Level.Telemetry).toString();
+				assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).isEqualTo(refuse ? 1L : 0L);
+				assertThat(LmdbNativeHashJoin.BUILDS.get()).isEqualTo(refuse ? 0L : 1L);
+				assertThat(rows()).isEqualTo(generic).hasSize(2000);
+				assertThat(telemetry).contains("nativeHashJoinBuildOutcome=" + (refuse ? "nestedLoop" : "hashTable"));
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = null;
+		}
+	}
+
+	@Test
 	void byteAdmissionLateRefusalAfterDeliberateUnderestimate() throws IOException {
 		// Use the direct cursor fixture to keep this lifecycle contract independent of the estimator. The build has
 		// forty rows but is deliberately admitted with a one-row estimate, so the first physical table growth takes

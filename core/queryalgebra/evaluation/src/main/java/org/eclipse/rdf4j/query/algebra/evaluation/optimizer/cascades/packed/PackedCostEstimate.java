@@ -35,6 +35,47 @@ public final class PackedCostEstimate {
 		INCLUSIVE
 	}
 
+	static final String PEAK_BYTES_LOWER = "plannedCostPeakMemoryBytesLower";
+	static final String PEAK_BYTES = "plannedCostPeakMemoryBytes";
+	static final String PEAK_BYTES_UPPER = "plannedCostPeakMemoryBytesUpper";
+	private static final Set<String> PEAK_BYTE_METRICS = Set.of(PEAK_BYTES_LOWER, PEAK_BYTES, PEAK_BYTES_UPPER);
+
+	/** Declares the planned physical peak in bytes in this event's execution scope. A positive infinite upper
+	 * endpoint records an unbounded contribution; only finite complete endpoints can prove a resource ceiling. */
+	public void setPeakMemoryBytes(double lower, double point, double upper) {
+		if (!PackedCostVectorArena.validInterval(PackedCostDimensionRegistry.PEAK_MEMORY_BYTES, lower, point, upper)) {
+			throw new IllegalArgumentException("peak bytes require a nonnegative ordered interval and finite point");
+		}
+		putPlannedDoubleMetric(PEAK_BYTES_LOWER, lower);
+		putPlannedDoubleMetric(PEAK_BYTES, point);
+		putPlannedDoubleMetric(PEAK_BYTES_UPPER, upper);
+	}
+
+	double peakMemoryBytes() {
+		return plannedDoubleMetricCount == 0 ? Double.NaN : plannedDoubleMetric(PEAK_BYTES, Double.NaN);
+	}
+
+	double peakMemoryBytesLower() {
+		return plannedDoubleMetric(PEAK_BYTES_LOWER, peakMemoryBytes());
+	}
+
+	double peakMemoryBytesUpper() {
+		return plannedDoubleMetric(PEAK_BYTES_UPPER, peakMemoryBytes());
+	}
+
+	private void discardPeakMemoryBytes() {
+		if (Double.isFinite(peakMemoryBytes())) {
+			removePlannedMetrics(PEAK_BYTE_METRICS);
+		}
+	}
+
+	private void copyPeakMemoryBytesFrom(PackedCostEstimate source) {
+		double point = source.peakMemoryBytes();
+		if (Double.isFinite(point)) {
+			setPeakMemoryBytes(source.peakMemoryBytesLower(), point, source.peakMemoryBytesUpper());
+		}
+	}
+
 	private long plannerCostCompletionOwner;
 	private int plannerCostCompletionId;
 	private int plannerCostDeclarationVectorId;
@@ -80,7 +121,8 @@ public final class PackedCostEstimate {
 	private int lookupComponentMask;
 	private int missingLookupComponentMask;
 	private int indexPrefixLength;
-	private String indexName;
+	// The pooled index slot can describe an estimated access or carry the provider's executable selection.
+	private Object indexMetadata;
 	private String estimateSource;
 	private String estimateFusion;
 	private String accessMode;
@@ -182,7 +224,7 @@ public final class PackedCostEstimate {
 		lookupComponentMask = 0;
 		missingLookupComponentMask = 0;
 		indexPrefixLength = 0;
-		indexName = null;
+		indexMetadata = null;
 		estimateSource = null;
 		estimateFusion = null;
 		accessMode = null;
@@ -308,6 +350,7 @@ public final class PackedCostEstimate {
 	void restorePhysicalCostAxes(double work, double sequential, double seeks, double opens, double expressions,
 			double builds, double probes, double paths, double results, double remote, double peak,
 			CostScope scope, boolean explicit) {
+		discardPeakMemoryBytes();
 		workRows = work;
 		sequentialRows = sequential;
 		randomSeeks = seeks;
@@ -530,6 +573,7 @@ public final class PackedCostEstimate {
 	private void setPhysicalCost(CostScope costScope, double sequentialRows, double randomSeeks,
 			double iteratorOpens, double expressionEvaluations, double hashBuildRows, double hashProbeRows,
 			double pathExpansions, double resultRows, double remoteCalls, double peakMemoryRows) {
+		discardPeakMemoryBytes();
 		discardPartialObjective();
 		this.sequentialRows = physicalDimension(sequentialRows, "sequential rows");
 		this.randomSeeks = physicalDimension(randomSeeks, "random seeks");
@@ -557,6 +601,7 @@ public final class PackedCostEstimate {
 	}
 
 	private void setScalarPhysicalCost(double workRows) {
+		discardPeakMemoryBytes();
 		discardPartialObjective();
 		contextualScalarWork = false;
 		if (!Double.isFinite(workRows) || workRows < 0.0d) {
@@ -604,6 +649,7 @@ public final class PackedCostEstimate {
 	void addChildPhysicalCost(double sequentialRows, double randomSeeks, double iteratorOpens,
 			double expressionEvaluations, double hashBuildRows, double hashProbeRows, double pathExpansions,
 			double resultRows, double remoteCalls, double peakMemoryRows) {
+		discardPeakMemoryBytes();
 		// A producer's independently calibrated price cannot price a newly added child without its pricing policy.
 		double previousPhysicalWork = physicalWorkRows();
 		double sourceComparison = plannedDoubleMetric("optimizer.lifecycleComparisonCost", Double.NaN);
@@ -781,6 +827,7 @@ public final class PackedCostEstimate {
 				typed ? declared.remoteCalls : Double.NaN,
 				typed ? declared.peakMemoryRows : Double.NaN,
 				declared.costScope, typed);
+		copyPeakMemoryBytesFrom(declared);
 		replacesChildWork = declared.replacesChildWork;
 		setContextualScalarWork(scalarWorkForContext);
 		invocations = declared.invocations;
@@ -788,7 +835,7 @@ public final class PackedCostEstimate {
 		lookupComponentMask = declared.lookupComponentMask;
 		missingLookupComponentMask = declared.missingLookupComponentMask;
 		indexPrefixLength = declared.indexPrefixLength;
-		indexName = declared.indexName;
+		indexMetadata = declared.indexMetadata;
 		accessMode = declared.accessMode;
 		copyDependentComponentsFrom(declared);
 		// Objective fields and their immutable metric transport belong to the same physical declaration.
@@ -921,6 +968,11 @@ public final class PackedCostEstimate {
 	}
 
 	void copyProviderInputFrom(PackedCostEstimate source) {
+		copyProviderInputAxes(source);
+		copyPeakMemoryBytesFrom(source);
+	}
+
+	private void copyProviderInputAxes(PackedCostEstimate source) {
 		clear();
 		outputRows = source.outputRows;
 		workRows = source.workRows;
@@ -948,7 +1000,7 @@ public final class PackedCostEstimate {
 		lookupComponentMask = source.lookupComponentMask;
 		missingLookupComponentMask = source.missingLookupComponentMask;
 		indexPrefixLength = source.indexPrefixLength;
-		indexName = source.indexName;
+		indexMetadata = source.indexMetadata;
 		estimateSource = source.estimateSource;
 		estimateFusion = source.estimateFusion;
 		accessMode = source.accessMode;
@@ -960,7 +1012,7 @@ public final class PackedCostEstimate {
 
 	/** Copies a complete candidate, including physical annotations that are deliberately absent from event identity. */
 	void copyCandidateFrom(PackedCostEstimate source) {
-		copyProviderInputFrom(source);
+		copyProviderInputAxes(source);
 		copyPlannedMetricsFrom(source);
 		physicalCostTelemetry = source.physicalCostTelemetry;
 		copyCostEventTelemetryFrom(source);
@@ -1171,12 +1223,18 @@ public final class PackedCostEstimate {
 
 	public void setAccess(int lookupComponentMask, int missingLookupComponentMask, int indexPrefixLength,
 			double accessRows, double invocations, String indexName, String estimateSource, String accessMode) {
+		setRetainedAccess(lookupComponentMask, missingLookupComponentMask, indexPrefixLength, accessRows, invocations,
+				indexName, estimateSource, accessMode);
+	}
+
+	void setRetainedAccess(int lookupComponentMask, int missingLookupComponentMask, int indexPrefixLength,
+			double accessRows, double invocations, Object indexMetadata, String estimateSource, String accessMode) {
 		this.lookupComponentMask = lookupComponentMask;
 		this.missingLookupComponentMask = missingLookupComponentMask;
 		this.indexPrefixLength = indexPrefixLength;
 		this.accessRows = accessRows;
 		this.invocations = invocations;
-		this.indexName = indexName;
+		this.indexMetadata = indexMetadata;
 		this.estimateSource = estimateSource;
 		this.accessMode = accessMode;
 	}
@@ -1842,7 +1900,143 @@ public final class PackedCostEstimate {
 	}
 
 	public String indexName() {
-		return indexName;
+		return AccessDeclaration.indexName(indexMetadata);
+	}
+
+	/** Marks the current access as an executable provider selection and records the work of comparing alternatives. */
+	public void setStatementIndexCandidateCounts(int considered, int quoted) {
+		indexMetadata = new StatementIndexSelection(indexName(), lookupComponentMask | missingLookupComponentMask,
+				considered, quoted, null, false);
+	}
+
+	public boolean hasSelectedStatementIndex() {
+		return indexMetadata instanceof StatementIndexSelection;
+	}
+
+	/** Adds the source comparison that can dispatch to this independently guarded named index. */
+	public void setSelectedStatementSource(PackedPhysicalStrategy source) {
+		if (!(indexMetadata instanceof StatementIndexSelection index)) {
+			throw new IllegalStateException("A statement source comparison requires a selected index arm");
+		}
+		indexMetadata = new StatementIndexSelection(index.indexName(), index.lookupMask(), index.considered(),
+				index.quoted(), java.util.Objects.requireNonNull(source), false);
+	}
+
+	/** Installs the backend implementation selected for this operator's covered input. */
+	public void setSelectedStrategy(String provider, String strategy, String variant, int considered, int quoted) {
+		setSelectedStrategy(provider, strategy, variant, considered, quoted, null);
+	}
+
+	public void setSelectedStrategy(String provider, String strategy, String variant, int considered, int quoted,
+			PackedPhysicalStrategy.Payload payload) {
+		indexMetadata = new OperatorAccess(indexName(), new PackedPhysicalStrategy(provider, strategy, variant,
+				considered, quoted, payload), 0, false);
+	}
+
+	/**
+	 * Declares a fused implementation whose LOCAL work covers the unary operators from this occurrence down to, and
+	 * excluding, the named input relation. Its input remains the winner chosen for that physical edge.
+	 */
+	public void setSelectedUnaryRegionStrategy(String provider, String strategy, String variant, int considered,
+			int quoted, int boundaryRelationId) {
+		setSelectedUnaryRegionStrategy(provider, strategy, variant, considered, quoted, boundaryRelationId, null);
+	}
+
+	public void setSelectedUnaryRegionStrategy(String provider, String strategy, String variant, int considered,
+			int quoted, int boundaryRelationId, PackedPhysicalStrategy.Payload payload) {
+		if (boundaryRelationId <= 0 || !hasExplicitPhysicalCost() || costScope != CostScope.LOCAL) {
+			throw new IllegalArgumentException("A unary region requires a local physical quote and an input boundary");
+		}
+		indexMetadata = new OperatorAccess(indexName(), new PackedPhysicalStrategy(provider, strategy, variant,
+				considered, quoted, payload), boundaryRelationId, false);
+	}
+
+	/** Prices the chosen executable program independently of the resource counts supplied for its scope. */
+	public void setSelectedStrategyObjective(double price) {
+		if (selectedStrategy() == null || !hasExplicitPhysicalCost()) {
+			throw new IllegalStateException("A strategy objective requires a selected physical program and scope");
+		}
+		setObjectivePricePreservingPhysicalCost(price);
+		// A calibrated expectation alone establishes neither an execution-time floor nor a ceiling.
+		setObjectiveInterval(0d, price, Double.MAX_VALUE);
+		if (indexMetadata instanceof StatementIndexSelection scan) {
+			indexMetadata = new StatementIndexSelection(scan.indexName(), scan.lookupMask(), scan.considered(),
+					scan.quoted(),
+					scan.source(), true);
+		} else {
+			OperatorAccess access = (OperatorAccess) indexMetadata;
+			indexMetadata = new OperatorAccess(access.indexName(), access.choice(), access.boundaryRelationId(), true);
+		}
+	}
+
+	public PackedPhysicalStrategy pricedStrategy() {
+		return indexMetadata instanceof AccessDeclaration access && access.independentlyPriced() ? selectedStrategy()
+				: null;
+	}
+
+	public PackedPhysicalStrategy selectedStrategy() {
+		return AccessDeclaration.strategy(indexMetadata);
+	}
+
+	int unaryBoundaryRelationId() {
+		return indexMetadata instanceof OperatorAccess region ? region.boundaryRelationId() : 0;
+	}
+
+	/** Pooled with index descriptions so plans without provider selections need no extra per-node columns. */
+	record OperatorAccess(String indexName, PackedPhysicalStrategy choice, int boundaryRelationId,
+			boolean independentlyPriced)
+			implements AccessDeclaration {
+	}
+
+	Object indexMetadata() {
+		return indexMetadata;
+	}
+
+	record StatementIndexSelection(String indexName, int lookupMask, int considered, int quoted,
+			PackedPhysicalStrategy source, boolean independentlyPriced) implements AccessDeclaration {
+		StatementIndexSelection {
+			if (indexName == null || indexName.isEmpty() || quoted <= 0 || quoted > considered) {
+				throw new IllegalArgumentException(
+						"An executable index requires a name and at least one candidate quote");
+			}
+		}
+
+	}
+
+	sealed interface AccessDeclaration permits OperatorAccess, StatementIndexSelection {
+		String indexName();
+
+		boolean independentlyPriced();
+
+		static PackedPhysicalStrategy strategy(Object metadata) {
+			return switch (metadata) {
+			case OperatorAccess region -> region.choice();
+			case StatementIndexSelection scan -> scan.source();
+			case null, default -> null;
+			};
+		}
+
+		static String indexName(Object metadata) {
+			return metadata instanceof AccessDeclaration declaration ? declaration.indexName() : (String) metadata;
+		}
+
+		/** Compare the contract that will execute. Quote counts describe search effort and can change on replay. */
+		static boolean sameExecutableAccess(Object retained, Object current) {
+			if (retained instanceof StatementIndexSelection index) {
+				return current instanceof StatementIndexSelection selected
+						&& index.lookupMask() == selected.lookupMask() && index.indexName().equals(selected.indexName())
+						&& (index.source() == null ? selected.source() == null
+								: index.source().sameExecutableProgram(selected.source()));
+			}
+			if (retained instanceof OperatorAccess region) {
+				if (!(current instanceof OperatorAccess selected)
+						|| region.boundaryRelationId() != selected.boundaryRelationId()) {
+					return false;
+				}
+				return region.choice().sameExecutableProgram(selected.choice());
+			}
+			return !(current instanceof AccessDeclaration);
+		}
 	}
 
 	public String estimateSource() {

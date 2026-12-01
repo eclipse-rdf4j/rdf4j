@@ -62,6 +62,14 @@ interface FlatRowCursor extends AutoCloseable {
 
 	long enumMatches(int i);
 
+	/** A materialized run can cache its smallest visible tuple for this flat cursor's projected ORDER contract. */
+	default int minimumTuple(int branch) {
+		return -1;
+	}
+
+	default void rememberMinimumTuple(int branch, int entry) {
+	}
+
 	@Override
 	void close();
 }
@@ -287,6 +295,84 @@ final class LmdbNativeFactorizedRows {
 		return split == null ? derived.order.length : plannedFlatCount(split, requiredPrefixMask, minimumFlatCount);
 	}
 
+	/** The same split the flat cursor will execute, with no result buffers, memo arena or consumer preparation. */
+	record OrderedShape(MultiJoinPlan.OrderedPlan order, int prefixLength, LmdbNativeCostVectors.BranchRole[] roles) {
+		int width(int sortWidth) {
+			int width = sortWidth + 1;
+			for (var role : roles) {
+				if (role == LmdbNativeCostVectors.BranchRole.ENUM) {
+					width += 2;
+				}
+			}
+			return width;
+		}
+
+		LmdbNativeCostVector cost(RowState row, long emitCap, double outputs, boolean sealed, boolean heap) {
+			var vector = LmdbNativeCostVectors.orderedFactorized(order.order, prefixLength, roles, Double.NaN, row,
+					row.boundMask(), emitCap, outputs, heap);
+			double emitted = emitCap == Long.MAX_VALUE ? outputs : Math.min(emitCap, outputs);
+			var extra = LmdbNativeCostVector.builder()
+					.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0d, emitted,
+							LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			if (sealed && java.util.Arrays.asList(roles).contains(LmdbNativeCostVectors.BranchRole.ENUM)) {
+				// Each retained header is ranked by its smallest visible expansion. Bounded sorting may consume
+				// the eligible tail runs once per prefix to establish that minimum, then sort surviving expansions.
+				// Unbounded sorting needs the complete expanded tie ordering without the minimum search.
+				var facts = LmdbNativeFanOutFacts.forFactorized(order.order, order.order.length, prefixLength, row,
+						row.boundMask(), Double.NaN);
+				double ties = 0d;
+				if (heap) {
+					for (int branch = 0; branch < roles.length; branch++) {
+						if (roles[branch] == LmdbNativeCostVectors.BranchRole.ENUM) {
+							var depth = facts.depth(prefixLength + branch);
+							// The first two encounters may read a transient run before promotion to the per-key branch
+							// memo.
+							double runs = Math.min(depth.prefixRows(), 2d * depth.distinctKeys());
+							double visits = runs * depth.rowsPerKey();
+							ties += Double.isNaN(visits) ? outputs : visits;
+						}
+					}
+				}
+				double headers = facts.prefixRowsAfterPrefix();
+				double expandedFraction = heap && Double.isFinite(headers) && headers > 0d
+						? Math.min(1d, emitCap / headers)
+						: 1d;
+				double expansion = emitCap == 1 ? 0d : outputs * expandedFraction;
+				double comparisons = expansion * Math.log(Math.max(2d, heap ? Math.min(emitCap, expansion) : expansion))
+						/ Math.log(2d);
+				extra.add(LmdbNativeCostVector.Feature.INTERPRETED_ROW, 0d,
+						Math.min(Double.MAX_VALUE, ties + expansion),
+						LmdbNativeCostQuote.UNBOUNDED_COUNT);
+				extra.add(LmdbNativeCostVector.Feature.SORT_N_LOG2_N, 0d, Math.min(Double.MAX_VALUE, comparisons),
+						LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			}
+			return vector.plus(extra.build());
+		}
+	}
+
+	static OrderedShape orderedShape(MultiJoinPlan plan, MultiJoinPlan.OrderedPlan order, long bound,
+			long requiredPrefix, int[] outputs) {
+		var split = analyzeSplit(plan, order, bound);
+		if (split == null) {
+			return null;
+		}
+		int prefix = plannedFlatCount(split, requiredPrefix, 0);
+		if (prefix == order.order.length) {
+			return null;
+		}
+		long projected = outputMask(outputs);
+		var roles = new LmdbNativeCostVectors.BranchRole[order.order.length - prefix];
+		for (int depth = prefix; depth < order.order.length; depth++) {
+			if ((split.fresh[depth] & requiredPrefix) != 0L) {
+				return null;
+			}
+			roles[depth - prefix] = (split.fresh[depth] & projected) == 0L
+					? LmdbNativeCostVectors.BranchRole.COUNT
+					: LmdbNativeCostVectors.BranchRole.ENUM;
+		}
+		return new OrderedShape(order, prefix, roles);
+	}
+
 	private static int plannedFlatCount(Split split, long requiredPrefixMask, int minimumFlatCount) {
 		int n = split.fresh.length;
 		int flatCount = Math.max(split.flatCount, minimumFlatCount);
@@ -490,12 +576,21 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		/**
-		 * Distinct-key estimate for the enumerated side: the sampled per-predicate figure when the source has one, else
-		 * the pattern estimate divided by the mean fan-out, else NaN (no cap — pricing falls back to the flat
-		 * estimate).
+		 * Expected key visits for the keys-only cursor. A sampled endpoint count says nothing about whether this reader
+		 * has an enumerable predicate directory; in that case the ordinary prefix enumerates its raw rows.
 		 */
 		double distinctKeyEstimate(RowState row) {
 			long predicate = pattern.p.lookup(row.slots);
+			if (!row.source.mayHavePredicateKeyDirectory(predicate, bySubject)) {
+				return Double.NaN;
+			}
+			var exact = row.source.flatPredicateKeyRuns(predicate, bySubject);
+			if (exact.isEmpty()) {
+				exact = row.source.adjacencyKeyDomainCardinality(predicate, bySubject);
+			}
+			if (exact.isPresent()) {
+				return exact.getAsLong();
+			}
 			java.util.OptionalDouble keys = row.source.distinctFanOutKeys(predicate, bySubject);
 			if (keys.isPresent()) {
 				return keys.getAsDouble();
@@ -1239,6 +1334,16 @@ final class LmdbNativeFactorizedRows {
 		}
 
 		@Override
+		public int minimumTuple(int branch) {
+			return owner.enumResults[branch].minimumTuple;
+		}
+
+		@Override
+		public void rememberMinimumTuple(int branch, int entry) {
+			owner.enumResults[branch].minimumTuple = entry;
+		}
+
+		@Override
 		public void close() {
 			if (closed) {
 				return;
@@ -1275,6 +1380,8 @@ final class LmdbNativeFactorizedRows {
 
 		final long count;
 		final long[] values;
+		// Set only for a nonempty ENUM run owned by one factorized ORDER evaluation.
+		int minimumTuple = -1;
 
 		TailResult(long count, long[] values) {
 			this.count = count;

@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -20,9 +21,14 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -33,8 +39,10 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
 /** Query-level contract for grouping authoritative predicate-plane counts by a computed predicate property. */
+@Isolated("One test temporarily replaces the shared REPLACE function")
 public class LmdbPredicatePlaneGroupingTest {
 
 	private static final String EX = "http://example.com/";
@@ -119,6 +127,51 @@ public class LmdbPredicatePlaneGroupingTest {
 					EX + "end/=1=1=1=1=1");
 			assertThat(LmdbNativePredicatePlaneGroups.PLANES.get() - planesBefore).isEqualTo(4L);
 			assertThat(LmdbNativePredicatePlaneGroups.PREDICATE_DECODES.get() - decodesBefore).isEqualTo(4L);
+		}
+	}
+
+	@Test
+	public void namespaceGroupingUsesTheRegisteredReplaceFunction() throws InterruptedException {
+		LmdbStore store = openRepository();
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		var registry = FunctionRegistry.getInstance();
+		var original = registry.get(FN.REPLACE.stringValue()).orElseThrow();
+		try (var connection = repository.getConnection()) {
+			registry.add(new Replace() {
+				@Override
+				public Literal evaluate(ValueFactory valueFactory, Value... arguments) {
+					return valueFactory.createLiteral("all predicates");
+				}
+			});
+			assertThatThrownBy(() -> QueryResults.asList(planeQuery(connection, NAMESPACE_COUNTS).evaluate()))
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("predicatePlaneGroups");
+			var rows = QueryResults.asList(connection.prepareTupleQuery(NAMESPACE_COUNTS).evaluate());
+			assertThat(rows).singleElement().satisfies(row -> {
+				assertThat(row.getValue("ns").stringValue()).isEqualTo("all predicates");
+				assertThat(longValue(row, "statements")).isEqualTo(7);
+				assertThat(longValue(row, "predicates")).isEqualTo(4);
+			});
+		} finally {
+			registry.add(original);
+		}
+	}
+
+	@Test
+	public void languageTaggedReplaceOperandLeavesNamespaceUnbound() throws InterruptedException {
+		LmdbStore store = openRepository();
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		try (var connection = repository.getConnection()) {
+			String invalid = NAMESPACE_COUNTS.replace("\"[^/#]+$\"", "\"[^/#]+$\"@en");
+			assertThatThrownBy(() -> QueryResults.asList(planeQuery(connection, invalid).evaluate()))
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("predicatePlaneGroups");
+			var rows = QueryResults.asList(connection.prepareTupleQuery(invalid).evaluate());
+			assertThat(rows).singleElement().satisfies(row -> {
+				assertThat(row.hasBinding("ns")).isFalse();
+				assertThat(longValue(row, "statements")).isEqualTo(7);
+				assertThat(longValue(row, "predicates")).isEqualTo(4);
+			});
 		}
 	}
 

@@ -17,6 +17,7 @@ import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler
 import java.io.IOException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 
@@ -194,6 +195,7 @@ final class PatternCursor implements AutoCloseable {
 	NativeCancellationToken cancellation;
 	private NativeLmdbQuerySource.CursorCancellation cursorCancellation;
 	boolean encounterOrderRequired;
+	StatementPattern selectedAccess;
 	boolean directLmdbSweep;
 	int contextIndex;
 	RecordIterator current;
@@ -323,6 +325,7 @@ final class PatternCursor implements AutoCloseable {
 		this.accessObserver = accessObserver;
 		this.cancellation = null;
 		this.encounterOrderRequired = encounterOrderRequired;
+		this.selectedAccess = null;
 		this.directLmdbSweep = false;
 		this.contextIndex = 0;
 		this.closed = false;
@@ -364,6 +367,10 @@ final class PatternCursor implements AutoCloseable {
 	}
 
 	RecordIterator openIterator(long context) throws IOException {
+		if (selectedAccess != null) {
+			return source.statementsUsingIndex(selectedAccess, null, range, encounterOrderRequired, subj, pred, obj,
+					context, accessObserver, probe, cursorCancellation);
+		}
 		if (directLmdbSweep) {
 			return source.lmdbStatements(subj, pred, obj, context, accessObserver, cursorCancellation);
 		}

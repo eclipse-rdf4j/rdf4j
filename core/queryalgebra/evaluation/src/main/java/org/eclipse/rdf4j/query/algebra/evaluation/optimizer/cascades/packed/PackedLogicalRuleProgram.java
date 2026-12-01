@@ -38,7 +38,7 @@ import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 
 	private static final int[] NO_CHILDREN = new int[0];
-	private static final int MAX_FINITE_VALUES = 64;
+	private static final int MAX_FINITE_VALUES = PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES;
 	private static final int EQUALITY_COMPARISON = Compare.CompareOp.EQ.ordinal() + 1;
 	private static final int GREATER_THAN_COMPARISON = Compare.CompareOp.GT.ordinal() + 1;
 	private static final int GREATER_OR_EQUAL_COMPARISON = Compare.CompareOp.GE.ordinal() + 1;
@@ -103,6 +103,8 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	private PackedDomainFacts domainFacts;
 	private PackedPredicateRange filterFactRange;
 	private int originalRelationCount;
+	private boolean[] consideredDistinctWitness;
+	private boolean projectedWitness;
 	private PackedUnionAlternatives unionAlternatives;
 	private PackedOptionalAlternatives optionalAlternatives;
 
@@ -123,6 +125,11 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	 * MINUS -> correlated NOT EXISTS guard) decline until it is known.
 	 */
 	void setRootExpression(int rootExpressionId) {
+		setRootExpression(rootExpressionId, true);
+	}
+
+	void setRootExpression(int rootExpressionId, boolean projectedWitness) {
+		this.projectedWitness = projectedWitness;
 		this.rootExpressionId = rootExpressionId;
 		originalRelationCount = relations.size();
 	}
@@ -163,7 +170,11 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		case PackedRelOp.LATERAL -> addEmptyDomainJoinAlternative(expressionId);
 		case PackedRelOp.PROJECTION -> addProjectionAlternatives(expressionId);
 		case PackedRelOp.GROUP -> addGroupAlternatives(expressionId);
-		case PackedRelOp.DISTINCT, PackedRelOp.REDUCED -> addUnusedOptionalAlternative(expressionId);
+		case PackedRelOp.DISTINCT -> {
+			addUnusedOptionalAlternative(expressionId);
+			addProjectedWitnessAlternatives(expressionId);
+		}
+		case PackedRelOp.REDUCED -> addUnusedOptionalAlternative(expressionId);
 		case PackedRelOp.DIFFERENCE -> {
 			markFilterMinusLeftPushdown(expressionId);
 			addCorrelatedMinusAlternative(expressionId);
@@ -612,19 +623,16 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			int semanticKind, int correlationNamesId, int conditionScopeId, int leftExpressionId, long ruleMask) {
 		unary[0] = relations.groupId(leftExpressionId);
 		for (int algorithm = PackedQueryView.SEMI_ANTI_STREAMING; algorithm <= PackedQueryView.SEMI_ANTI_MATERIALIZED; algorithm++) {
-			bindingPair[0] = correlationNamesId;
-			bindingPair[1] = conditionScopeId;
-			int payloadId = payloads.internCanonical(
-					PackedPayloadOp.SEMI_ANTI_JOIN,
-					conditionId,
-					semanticKind,
-					algorithm,
-					bindingPair,
-					0,
-					2);
+			int payloadId = semiAntiPayload(conditionId, semanticKind, algorithm, correlationNamesId, conditionScopeId);
 			int alternativeId = addAlternative(sourceExpressionId, operator, payloadId, unary, 1);
 			addAlternativeRuleMask(alternativeId, ruleMask);
 		}
+	}
+
+	private int semiAntiPayload(int condition, int kind, int algorithm, int correlations, int scope) {
+		bindingPair[0] = correlations;
+		bindingPair[1] = scope;
+		return payloads.internCanonical(PackedPayloadOp.SEMI_ANTI_JOIN, condition, kind, algorithm, bindingPair, 0, 2);
 	}
 
 	private int addAdjacentFilterCommutationAlternative(int outerFilterExpressionId) {
@@ -1405,9 +1413,10 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 
 	private int statementTermName(int statementPatternId, int component) {
 		int termId = statementTerm(statementPatternId, component);
-		return termValueId(termId) == 0 && PackedTermBindings.producesTupleBinding(payloads.executionDomainId(termId))
-				? termNameId(termId)
-				: 0;
+		return termId != 0 && termValueId(termId) == 0
+				&& PackedTermBindings.producesTupleBinding(payloads.executionDomainId(termId))
+						? termNameId(termId)
+						: 0;
 	}
 
 	private int termNameId(int termId) {
@@ -2496,14 +2505,12 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			addEmptySetAlternative(patternExpressionId, PackedRuleProofs.PREDICATE_RANGE_EMPTY);
 			return;
 		}
-		int objectNameId = statementTermName(patternExpressionId, 2);
-		int symbolId = objectNameId == 0 ? 0 : symbols.symbolId(objectNameId);
-		if (symbolId == 0) {
-			return;
-		}
-		int rangeId = domainFacts.rangeId(relations.groupId(patternExpressionId), symbolId);
-		if (rangeId != 0 && domainFacts.arena().state(rangeId) == PackedPredicateRange.STATE_EMPTY) {
-			addEmptySetAlternative(patternExpressionId, PackedRuleProofs.PREDICATE_RANGE_EMPTY);
+		int group = relations.groupId(patternExpressionId);
+		for (int i = 0; i < domainFacts.factCount(group); i++) {
+			if (domainFacts.arena().state(domainFacts.factRangeId(group, i)) == PackedPredicateRange.STATE_EMPTY) {
+				addEmptySetAlternative(patternExpressionId, PackedRuleProofs.PREDICATE_RANGE_EMPTY);
+				return;
+			}
 		}
 	}
 
@@ -2521,36 +2528,40 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		}
 		for (int childOrdinal = 0; childOrdinal < childCount; childOrdinal++) {
 			int patternGroupId = relations.childGroupId(observerExpressionId, childOrdinal);
-			if (!collectStoredFiniteDomain(patternGroupId)
-					|| containsBindingAssignmentFor(observerExpressionId, finiteSymbolId)) {
-				continue;
-			}
-			int anchorExpressionId = finiteBindingAssignment();
-			binary[0] = relations.groupId(anchorExpressionId);
-			binary[1] = patternGroupId;
-			int anchoredPatternId = canonicalRelation(PackedRelOp.JOIN, 0, binary, 2, patternGroupId);
-			addAlternativeRuleMask(anchoredPatternId, PackedRuleProofs.PREDICATE_RANGE_ANCHOR);
-
-			int start = reserveRewriteScratch(childCount);
-			for (int ordinal = 0; ordinal < childCount; ordinal++) {
-				rewriteScratch[start + ordinal] = ordinal == childOrdinal
-						? relations.groupId(anchoredPatternId)
-						: relations.childGroupId(observerExpressionId, ordinal);
-			}
-			int alternativeId = addAlternative(observerExpressionId, operator,
-					relations.payloadId(observerExpressionId), rewriteScratch, start, childCount);
-			releaseRewriteScratch(start);
-			addAlternativeRuleMask(alternativeId, PackedRuleProofs.PREDICATE_RANGE_ANCHOR);
+			addStoredAnchor(observerExpressionId, childOrdinal, patternGroupId, 2);
+			addStoredAnchor(observerExpressionId, childOrdinal, patternGroupId, 0);
 		}
 	}
 
-	private boolean collectStoredFiniteDomain(int patternGroupId) {
+	private void addStoredAnchor(int observer, int childOrdinal, int patternGroup, int component) {
+		if (!collectStoredFiniteDomain(patternGroup, component)
+				|| containsBindingAssignmentFor(observer, finiteSymbolId)) {
+			return;
+		}
+		int anchor = finiteBindingAssignment();
+		binary[0] = relations.groupId(anchor);
+		binary[1] = patternGroup;
+		int anchored = canonicalRelation(PackedRelOp.JOIN, 0, binary, 2, patternGroup);
+		addAlternativeRuleMask(anchored, PackedRuleProofs.PREDICATE_RANGE_ANCHOR);
+		int count = relations.childCount(observer);
+		int start = reserveRewriteScratch(count);
+		for (int i = 0; i < count; i++) {
+			rewriteScratch[start + i] = i == childOrdinal ? relations.groupId(anchored)
+					: relations.childGroupId(observer, i);
+		}
+		int alternative = addAlternative(observer, relations.operatorTag(observer), relations.payloadId(observer),
+				rewriteScratch, start, count);
+		releaseRewriteScratch(start);
+		addAlternativeRuleMask(alternative, PackedRuleProofs.PREDICATE_RANGE_ANCHOR);
+	}
+
+	private boolean collectStoredFiniteDomain(int patternGroupId, int component) {
 		resetFiniteDomain();
 		if (relations.operatorTag(patternGroupId) != PackedRelOp.STATEMENT_PATTERN) {
 			return false;
 		}
-		int objectNameId = statementTermName(patternGroupId, 2);
-		int symbolId = objectNameId == 0 ? 0 : symbols.symbolId(objectNameId);
+		int termName = statementTermName(patternGroupId, component);
+		int symbolId = termName == 0 ? 0 : symbols.symbolId(termName);
 		if (symbolId == 0 || !relationAssuresSymbol(patternGroupId, symbolId)) {
 			return false;
 		}
@@ -2561,7 +2572,7 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 				|| valueCount == 0 || valueCount > MAX_FINITE_VALUES) {
 			return false;
 		}
-		finiteNameObjectId = objectNameId;
+		finiteNameObjectId = termName;
 		finiteSymbolId = symbolId;
 		for (int ordinal = 0; ordinal < valueCount; ordinal++) {
 			int objectId = arena.finiteValueObjectId(rangeId, ordinal);
@@ -2860,7 +2871,9 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		}
 		int kinds = domainFacts.arena().kindBits(rangeId);
 		if (kinds == 0) {
-			return VERDICT_UNKNOWN;
+			return requiredKinds == PackedPredicateRange.KIND_LITERAL && domainFacts.arena().excludesLiterals(rangeId)
+					? VERDICT_ALWAYS_FALSE
+					: VERDICT_UNKNOWN;
 		}
 		if ((kinds & ~requiredKinds) == 0) {
 			return VERDICT_ALWAYS_TRUE;
@@ -2908,6 +2921,10 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		int rangeId = domainFacts.rangeId(inputGroupId, symbolId);
 		if (rangeId == 0 || !(objects.value(constantValueId) instanceof Value constant)) {
 			return VERDICT_UNKNOWN;
+		}
+		if (scalars.operatorTag(scalarId) == PackedScalarOp.SAME_TERM
+				&& PackedPredicateRange.excludesCalendarTerm(domainFacts.arena().universalBits(rangeId), constant)) {
+			return VERDICT_ALWAYS_FALSE;
 		}
 		return valuePossiblyEqualsRange(constant, rangeId) ? VERDICT_UNKNOWN : VERDICT_ALWAYS_DROPPED;
 	}
@@ -3534,6 +3551,201 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		finiteValueObjectIds[finiteValueCount++] = objectId;
 	}
 
+	/**
+	 * A pure inner-join factor with private outputs can test existence once those outputs are discarded by projection
+	 * and multiplicity is discarded by DISTINCT. Neither the join nor the projection alone is equivalent to the
+	 * witnessed form. Preserve the full join and place each alternative in the observer group.
+	 */
+	private void addProjectedWitnessAlternatives(int distinct) {
+		if (!projectedWitness || distinct > originalRelationCount) {
+			return;
+		}
+		int projection = relations.childGroupId(distinct, 0);
+		if (relations.operatorTag(projection) != PackedRelOp.PROJECTION) {
+			return;
+		}
+		int projectionPayload = relations.payloadId(projection);
+		int join = relations.childGroupId(projection, 0);
+		if (payloads.semanticScopeId(projectionPayload) != 0
+				|| PackedProjectionPayloads.parameterName(payloads, projectionPayload) != 0
+				|| relations.operatorTag(join) != PackedRelOp.JOIN) {
+			return;
+		}
+		if (consideredDistinctWitness == null) {
+			consideredDistinctWitness = new boolean[originalRelationCount + 1];
+		} else if (consideredDistinctWitness[distinct]) {
+			return;
+		}
+		consideredDistinctWitness[distinct] = true;
+		if (!pureWitnessRegion(join, join)) {
+			return;
+		}
+		long[] visible = projectionSourceMask(projectionPayload, relationOutputs(projection));
+		if (visible == null) {
+			return;
+		}
+		factorCount = 0;
+		collectJoinFactors(join);
+		int[] uses = new int[symbols.size() + 1];
+		int[] lastFactor = new int[uses.length];
+		for (int index = 0; index < factorCount; index++) {
+			for (int component = 0; component < 3; component++) {
+				int symbol = symbols.symbolId(statementTermName(factorIds[index], component));
+				if (symbol != 0 && lastFactor[symbol] != index + 1) {
+					lastFactor[symbol] = index + 1;
+					uses[symbol]++;
+				}
+			}
+		}
+
+		// All candidates share their prefix and suffix driver groups. An n-factor BGP manufactures at most
+		// three joins per factor. With no candidates it manufactures none.
+		int[] suffix = null;
+		int prefix = 0;
+		for (int index = 0; index < factorCount; index++) {
+			int probe = factorIds[index];
+			boolean shared = false;
+			boolean hidden = false;
+			boolean needed = false;
+			for (int component = 0; component < 3; component++) {
+				int name = statementTermName(probe, component);
+				int symbol = symbols.symbolId(name);
+				if (symbol == 0) {
+					continue;
+				}
+				if (uses[symbol] > 1) {
+					shared = true;
+				} else if (containsObject(visible, name)) {
+					needed = true;
+				} else {
+					hidden = true;
+				}
+			}
+			if (shared && hidden && !needed) {
+				if (suffix == null) {
+					suffix = new int[factorCount + 1];
+					for (int right = factorCount - 1; right > index; right--) {
+						suffix[right] = witnessDriverJoin(factorIds[right], suffix[right + 1], join);
+					}
+					for (int left = 0; left < index; left++) {
+						prefix = witnessDriverJoin(prefix, factorIds[left], join);
+					}
+				}
+				int driver = witnessDriverJoin(prefix, suffix[index + 1], join);
+				int condition = existsScalar(probe, witnessNames(probe, uses, false));
+				int correlation = witnessNames(probe, uses, true);
+				int scope = PackedFilterPayloads.scope(payloads, PackedFilterPayloads.ALL, NO_CHILDREN, 0, 0);
+				int streaming = semiAntiPayload(condition, PackedQueryView.SEMI_ANTI_EXISTS,
+						PackedQueryView.SEMI_ANTI_STREAMING, correlation, scope);
+				unary[0] = relations.groupId(driver);
+				int semi = witnessRelation(PackedRelOp.SEMI_JOIN, streaming, unary, 1, join,
+						Math.min(metadata.relationSourceFirst(driver), metadata.relationSourceFirst(probe)),
+						Math.max(metadata.relationSourceLast(driver), metadata.relationSourceLast(probe)));
+				addTypedSemiAntiAlternatives(semi, PackedRelOp.SEMI_JOIN, condition, PackedQueryView.SEMI_ANTI_EXISTS,
+						correlation, scope, driver, PackedRuleProofs.TYPED_SEMI_ANTI);
+				unary[0] = relations.groupId(semi);
+				int projected = witnessRelation(PackedRelOp.PROJECTION, projectionPayload, unary, 1, projection,
+						metadata.relationSourceFirst(join), metadata.relationSourceLast(join));
+				unary[0] = relations.groupId(projected);
+				int alternative = addAlternative(distinct, PackedRelOp.DISTINCT, relations.payloadId(distinct), unary,
+						1);
+				addAlternativeRuleMask(alternative, PackedRuleProofs.PROJECTED_DISTINCT_WITNESS);
+				if (alternative != 0) {
+					metadata.addRelationSemanticFlags(distinct,
+							PackedNodeMetadataArena.PROJECTED_DISTINCT_WITNESS_CONSIDERED);
+				}
+			}
+			if (suffix != null && index + 1 < factorCount) {
+				prefix = witnessDriverJoin(prefix, probe, join);
+			}
+		}
+	}
+
+	/** The pure-region proof leaves only the three ordinary statement positions as possible reads. */
+	private int witnessNames(int probe, int[] uses, boolean sharedOnly) {
+		int start = reserveRewriteScratch(3);
+		int count = 0;
+		for (int component = 0; component < 3; component++) {
+			int name = statementTermName(probe, component);
+			if (name == 0 || sharedOnly && uses[symbols.symbolId(name)] < 2) {
+				continue;
+			}
+			if ((count == 0 || rewriteScratch[start] != name) && (count < 2 || rewriteScratch[start + 1] != name)) {
+				rewriteScratch[start + count++] = name;
+			}
+		}
+		Arrays.sort(rewriteScratch, start, start + count);
+		int result = payloads.internCanonical(PackedPayloadOp.NAME_SET, 0, 0, 0, rewriteScratch, start, count);
+		releaseRewriteScratch(start);
+		return result;
+	}
+
+	private int witnessDriverJoin(int left, int right, int source) {
+		if (left == 0 || right == 0) {
+			return left == 0 ? right : left;
+		}
+		binary[0] = relations.groupId(left);
+		binary[1] = relations.groupId(right);
+		return witnessRelation(PackedRelOp.JOIN, 0, binary, 2, source,
+				Math.min(metadata.relationSourceFirst(left), metadata.relationSourceFirst(right)),
+				Math.max(metadata.relationSourceLast(left), metadata.relationSourceLast(right)));
+	}
+
+	private int witnessRelation(int operator, int payload, int[] children, int count, int source, int first, int last) {
+		int before = relations.size();
+		int result = relations.internCanonical(operator, payload, relations.semanticScopeId(source),
+				relations.executionDomainId(source), relations.occurrenceId(source), relations.graphDomainId(source),
+				children, 0, count);
+		if (result > before) {
+			metadata.attachRelation(result, 0, metadata.relationFlags(source), Double.NaN, Double.NaN, 0);
+			if (operator == PackedRelOp.PROJECTION) {
+				metadata.attachRelationInputContract(result, metadata.relationRequiredInputNames(source),
+						metadata.relationProtectedInputNames(source), metadata.relationNullableInputNames(source),
+						metadata.relationIndependentOutputNames(source), metadata.relationOrdinaryWriteNames(source));
+			} else {
+				metadata.attachRelationInputContract(result, 0, 0, 0, 0, 0);
+			}
+			metadata.attachRelationReplaySafety(result,
+					operator != PackedRelOp.PROJECTION || metadata.relationReplaySafety(source) == 2);
+			metadata.attachRelationGraphDomain(result, metadata.relationGraphDomain(source));
+			metadata.attachRelationSourceOrder(result, first, last);
+		}
+		return result;
+	}
+
+	private boolean pureWitnessRegion(int expressionId, int rootJoin) {
+		if (!metadata.isPureRewriteInput(relations, expressionId, false)
+				|| relations.graphDomainId(expressionId) != relations.graphDomainId(rootJoin)
+				|| !metadata.relationGraphDomain(expressionId).equals(metadata.relationGraphDomain(rootJoin))) {
+			return false;
+		}
+		if (relations.operatorTag(expressionId) == PackedRelOp.JOIN) {
+			return pureWitnessRegion(relations.childGroupId(expressionId, 0), rootJoin)
+					&& pureWitnessRegion(relations.childGroupId(expressionId, 1), rootJoin);
+		}
+		if (relations.operatorTag(expressionId) != PackedRelOp.STATEMENT_PATTERN) {
+			return false;
+		}
+		int options = payloads.semanticScopeId(relations.payloadId(expressionId));
+		if (payloads.payloadId(options) != 0 || statementTermName(expressionId, 3) != 0) {
+			return false;
+		}
+		for (int position = 0; position < 4; position++) {
+			int term = statementTerm(expressionId, position);
+			if (term == 0) {
+				continue;
+			}
+			int flags = payloads.executionDomainId(term);
+			// A valued output performs compatibility checks. An unvalued constant can read an externally
+			// supplied name that is absent from the tuple outputs, even for an otherwise plain statement.
+			if (!PackedDistinctWitness.hasRelationalTerm((flags & PackedQuery.TERM_CONSTANT) != 0,
+					termValueId(term) != 0, (flags & PackedQuery.TERM_API_INPUT_ORIGIN) != 0)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private void addUnusedOptionalAlternative(int observerExpressionId) {
 		OptionalPruningAnalysis previous = optionalPruningAnalysis;
 		optionalPruningAnalysis = new OptionalPruningAnalysis();
@@ -3796,7 +4008,9 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			long[] rightOutputs = relationOutputs(rightId);
 			long[] observedRightBindings = copyMask(rightOutputs);
 			andInto(observedRightBindings, live);
-			if (relationAssuresAll(leftId, observedRightBindings)) {
+			// A right-side BIND or projection can replace a visible left value even when it was already bound.
+			if (relationAssuresAll(leftId, observedRightBindings) && (empty(observedRightBindings)
+					|| preservesObservedBindings(rightId, observedRightBindings))) {
 				optionalRemoved = true;
 				return pruneUnusedOptionals(leftId, live);
 			}
@@ -3818,6 +4032,19 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 			return rebuildBinaryIfChanged(expressionId, left, right);
 		}
 		return expressionId;
+	}
+
+	private boolean preservesObservedBindings(int expressionId, long[] observed) {
+		if (!metadata.hasRelationInputContract(expressionId)) {
+			return false;
+		}
+		int writes = metadata.relationOrdinaryWriteNames(expressionId);
+		for (int i = 0; writes != 0 && i < payloads.childCount(writes); i++) {
+			if (containsObject(observed, payloads.childGroupId(writes, i))) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private int rebuildUnaryIfChanged(int sourceExpressionId, int childExpressionId) {
@@ -4157,9 +4384,9 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 		int operator = relations.operatorTag(expressionId);
 		return switch (operator) {
 		case PackedRelOp.STATEMENT_PATTERN, PackedRelOp.ZERO_LENGTH_PATH, PackedRelOp.ARBITRARY_LENGTH_PATH,
-				PackedRelOp.TRIPLE_REF, PackedRelOp.REIFIED_TRIPLE_REF, PackedRelOp.ANNOTATION_TRIPLE_REF ->
+				PackedRelOp.TRIPLE_REF, PackedRelOp.REIFIED_TRIPLE_REF, PackedRelOp.ANNOTATION_TRIPLE_REF,
+				PackedRelOp.TUPLE_FUNCTION ->
 			producerAssuresSymbol(expressionId, symbolId);
-		case PackedRelOp.TUPLE_FUNCTION -> relationOutputContains(expressionId, symbolId);
 		case PackedRelOp.BINDING_SET_ASSIGNMENT -> nameSetContainsSymbol(
 				payloads.semanticScopeId(relations.payloadId(expressionId)), symbolId);
 		case PackedRelOp.LEFT_JOIN, PackedRelOp.DIFFERENCE -> relationAssuresSymbol(
@@ -4205,11 +4432,12 @@ final class PackedLogicalRuleProgram implements PackedAlternativeSink {
 	private boolean producerAssuresSymbol(int expressionId, int symbolId) {
 		int operator = relations.operatorTag(expressionId);
 		int payload = relations.payloadId(expressionId);
-		for (int ordinal = 0; ordinal < payloads.childCount(payload); ordinal++) {
+		int firstResult = operator == PackedRelOp.TUPLE_FUNCTION ? payloads.semanticScopeId(payload) : 0;
+		for (int ordinal = firstResult; ordinal < payloads.childCount(payload); ordinal++) {
 			int term = payloads.childGroupId(payload, ordinal);
 			if (term != 0 && payloads.operatorTag(term) == PackedPayloadOp.TERM
 					&& symbols.symbolId(payloads.payloadId(term)) == symbolId
-					&& PackedTermBindings.assuredOutput(operator, ordinal, payloads.semanticScopeId(term),
+					&& PackedTermBindings.assuredOutput(operator, ordinal - firstResult, payloads.semanticScopeId(term),
 							payloads.executionDomainId(term))) {
 				return true;
 			}

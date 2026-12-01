@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain.defaultGraph;
+import static org.eclipse.rdf4j.query.algebra.helpers.TupleExprs.createConstVar;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -27,7 +28,6 @@ import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.OptionalLong;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -82,6 +82,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 class LmdbMappedWholeOperatorSurfaceTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+	private static final double DISTINCT_KEYS = 10.0d;
 	private static final IRI FIRST = VF.createIRI("urn:whole-surface:first");
 	private static final IRI SECOND = VF.createIRI("urn:whole-surface:second");
 	private static final IRI THIRD = VF.createIRI("urn:whole-surface:third");
@@ -270,7 +271,7 @@ class LmdbMappedWholeOperatorSurfaceTest {
 		}
 		assertTrue(relation > 0, "the real packed rewrite must retain the requested semi/anti implementation");
 		try (Fixture fixture = new Fixture(); PackedCostSession session = fixture.model.openSession(call.query())) {
-			when(fixture.view.estimateProjectedDistinct(any(), anyInt())).thenReturn(10.0d);
+			when(fixture.view.estimateProjectedDistinct(any(), anyInt())).thenReturn(DISTINCT_KEYS);
 			int input = call.query().childRelationId(relation, 0);
 			PackedCostEstimate selected = price(session, call.query(), null, input);
 			PackedCostEstimate output = new PackedCostEstimate();
@@ -574,10 +575,12 @@ class LmdbMappedWholeOperatorSurfaceTest {
 	}
 
 	private static StatementPattern statement(String subject, IRI predicate, String object) {
-		return new StatementPattern(Var.of(subject), Var.of("predicate", predicate), Var.of(object));
+		return new StatementPattern(Var.of(subject), createConstVar(predicate), Var.of(object));
 	}
 
 	private static final class Fixture implements AutoCloseable {
+		private static final long SNAPSHOT_EPOCH = 1L;
+
 		final FrontierStatisticsView view = mock(FrontierStatisticsView.class);
 		final ValueStore valueStore = mock(ValueStore.class);
 		final LmdbPackedCostModel model;
@@ -588,12 +591,19 @@ class LmdbMappedWholeOperatorSurfaceTest {
 			FrontierStatisticsStatus status = mock(FrontierStatisticsStatus.class);
 			when(runtime.statisticsService()).thenReturn(statistics);
 			when(runtime.valueStore()).thenReturn(valueStore);
+			// The scalar fallback estimates each lookup against one of ten distinct keys in a single context.
+			when(runtime.contextCount()).thenReturn(1L);
+			when(runtime.packedTransitionRows(any(), any(), anyDouble(), anyDouble())).thenAnswer(invocation -> {
+				double patternRows = invocation.getArgument(2);
+				double prefixRows = invocation.getArgument(3);
+				return prefixRows * patternRows / DISTINCT_KEYS;
+			});
 			when(runtime.frontierSettings()).thenReturn(LmdbFrontierPlannerSettings.from(new LmdbStoreConfig()
 					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)));
 			when(statistics.status()).thenReturn(status);
 			when(status.availability()).thenReturn(FrontierStatisticsAvailability.READY);
 			when(status.fallbackReason()).thenReturn(FrontierFallbackReason.NONE);
-			when(statistics.openCurrentView()).thenReturn(view);
+			when(statistics.openView(SNAPSHOT_EPOCH)).thenReturn(view);
 			when(view.ready()).thenReturn(true);
 			when(view.estimateLeaf(any())).thenReturn(new FrontierLeafEstimate(
 					100.0d, 100.0d, 100.0d, 1.0d, "frontier-v2-exact", FrontierFallbackReason.NONE));
@@ -605,7 +615,8 @@ class LmdbMappedWholeOperatorSurfaceTest {
 			when(valueStore.getId(SECOND)).thenReturn(42L);
 			when(valueStore.getId(THIRD)).thenReturn(43L);
 			when(valueStore.getId(FOURTH)).thenReturn(44L);
-			model = new LmdbPackedCostModel(runtime, OptionalLong.empty(), true);
+			model = LmdbOwnedFrontierReadTestSupport.ownedModel(runtime, view, SNAPSHOT_EPOCH,
+					FrontierLeafProbe.BOTH_PLANES);
 		}
 
 		@Override

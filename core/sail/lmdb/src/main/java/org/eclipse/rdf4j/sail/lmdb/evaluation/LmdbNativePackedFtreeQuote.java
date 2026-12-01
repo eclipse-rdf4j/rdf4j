@@ -52,11 +52,21 @@ final class LmdbNativePackedFtreeQuote {
 		if (source == null) {
 			return null;
 		}
-		long boundMask = row.boundMask();
-		Roots roots = roots(plan, row, boundMask);
+		return quote(plan, row, site, demandedMask, outputRows, roots(plan, row, true));
+	}
+
+	static LmdbNativeCostQuote quote(LmdbNativePackedFtree.Plan plan, RowState row, Site site, long demandedMask,
+			double outputRows, Roots roots) {
+		return quote(plan, row, site, demandedMask, outputRows, roots, 0L);
+	}
+
+	/** A positive morsel size describes a complete pass with a new chunk cursor for each worker claim. */
+	static LmdbNativeCostQuote quote(LmdbNativePackedFtree.Plan plan, RowState row, Site site, long demandedMask,
+			double outputRows, Roots roots, long morselRows) {
 		if (roots == null) {
 			return null;
 		}
+		long boundMask = row.boundMask();
 		// Constants are checked before the first lazy root chunk. If any fails, no root lane is built.
 		LmdbNativeWork.RowBounds rootBounds = plan.constants.length == 0 ? roots.bounds
 				: new LmdbNativeWork.RowBounds(0D, roots.bounds.high());
@@ -80,12 +90,13 @@ final class LmdbNativePackedFtreeQuote {
 		for (double count : lanes) {
 			packed += count;
 		}
-		double chunks = Math.max(1D, Math.ceil(roots.count / LmdbNativePackedFtree.ROOT_BATCH_SIZE));
+		double chunks = chunks(roots.count, morselRows);
 		double maximumChunks = Double.isFinite(rootBounds.high())
-				? Math.max(1D, Math.ceil(rootBounds.high() / LmdbNativePackedFtree.ROOT_BATCH_SIZE))
+				? chunks(rootBounds.high(), morselRows)
 				: LmdbNativeCostQuote.UNBOUNDED_COUNT;
 		double minimumChunks = plan.constants.length > 0 ? 0D
-				: rootBounds.low() == rootBounds.high() ? chunks : 1D;
+				: morselRows > 0L ? chunks(rootBounds.low(), morselRows)
+						: rootBounds.low() == rootBounds.high() ? chunks : 1D;
 		LmdbNativeCostVector startup = LmdbNativeCostVector.zero();
 		if (roots.eager) {
 			// ScanRootProducer drains and sorts the entire root domain before any chunk can be emitted.
@@ -97,6 +108,12 @@ final class LmdbNativePackedFtreeQuote {
 			double expectedRows = Double.isFinite(outputRows) && outputRows >= 0D ? outputRows : packed;
 			LmdbNativeCostVector replay = LmdbNativeCostVector.bounds(Feature.GENERATED_ROW, 0D, expectedRows,
 					LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			if (morselRows > 0L) {
+				return new LmdbNativeCostQuote(startup, rootWork.plus(total)
+						.plus(replay)
+						.plus(LmdbNativeCostVector.bounds(Feature.OPEN, minimumChunks, chunks, maximumChunks)),
+						outputRows, false, false);
+			}
 			return new LmdbNativeCostQuote(startup, replay, outputRows, false, false,
 					new LmdbNativeCostQuote.ChunkedWork(rootWork, total, roots.count, rootLanes,
 							LmdbNativePackedFtree.ROOT_BATCH_SIZE)
@@ -118,12 +135,23 @@ final class LmdbNativePackedFtreeQuote {
 			}
 			total = total.plus(estimated(Feature.GROUP_UPDATE, updates == 0D ? chunks : updates, true));
 		}
-		return new LmdbNativeCostQuote(startup.plus(LmdbNativeCostVector.bounds(Feature.OPEN, minimumChunks, chunks,
-				maximumChunks)),
-				rootWork.plus(total), outputRows, false, false);
+		var setup = LmdbNativeCostVector.bounds(Feature.OPEN, minimumChunks, chunks, maximumChunks);
+		var traversal = rootWork.plus(total);
+		return morselRows > 0L ? new LmdbNativeCostQuote(startup, traversal.plus(setup), outputRows, false, false)
+				: new LmdbNativeCostQuote(startup.plus(setup), traversal, outputRows, false, false);
 	}
 
-	private record Roots(double count, LmdbNativeWork.RowBounds bounds, LmdbNativeCostVector access, boolean eager,
+	static double chunks(double roots, long morselRows) {
+		int batch = LmdbNativePackedFtree.ROOT_BATCH_SIZE;
+		if (morselRows <= 0L) {
+			return Math.max(1d, Math.ceil(roots / batch));
+		}
+		double complete = Math.floor(roots / morselRows);
+		return complete * Math.ceil((double) morselRows / batch)
+				+ Math.ceil((roots - complete * morselRows) / batch);
+	}
+
+	record Roots(double count, LmdbNativeWork.RowBounds bounds, LmdbNativeCostVector access, boolean eager,
 			PatternPlan coveredPattern) {
 	}
 
@@ -132,11 +160,12 @@ final class LmdbNativePackedFtreeQuote {
 		if (row.source == null) {
 			return Double.NaN;
 		}
-		Roots roots = roots(plan, row, row.boundMask());
+		Roots roots = roots(plan, row, false);
 		return roots == null ? Double.NaN : roots.count;
 	}
 
-	private static Roots roots(LmdbNativePackedFtree.Plan plan, RowState row, long boundMask) {
+	static Roots roots(LmdbNativePackedFtree.Plan plan, RowState row, boolean priceAccess) {
+		long boundMask = row.boundMask();
 		NodePlan root = plan.root;
 		if (row.slots[root.slot] != UNKNOWN) {
 			return new Roots(1D, LmdbNativeWork.RowBounds.ONE, LmdbNativeCostVector.zero(), false, null);
@@ -144,7 +173,7 @@ final class LmdbNativePackedFtreeQuote {
 		// Runtime tries every adjacency seed before falling back to a full pattern scan. An unavailable first
 		// seed may sort before an available one because its fallback estimate is smaller than the known domain.
 		for (RootSeed seed : root.seeds) {
-			Roots served = adjacencyRoots(seed, row, boundMask);
+			Roots served = adjacencyRoots(seed, row, boundMask, priceAccess);
 			if (served != null) {
 				return served;
 			}
@@ -163,12 +192,18 @@ final class LmdbNativePackedFtreeQuote {
 					seed.bySubjectForVariableKey);
 			count = Double.isFinite(keys) ? Math.min(rows, keys) : rows;
 		}
-		return new Roots(count, LmdbNativeWork.RowBounds.UNKNOWN,
-				LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask), true,
+		// The fallback drains the predicate into a LongMultiplicityMap, then sorts its distinct keys.
+		// Duplicate statements pay for insertion again but contribute only once to the sort.
+		var preparation = priceAccess ? LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask)
+				.plus(estimated(Feature.HASH_BUILD_ROW, rows, true))
+				.plus(estimated(Feature.SORT_N_LOG2_N, LmdbNativeSortPlanning.comparisons(false, count, Long.MAX_VALUE),
+						true))
+				: LmdbNativeCostVector.zero();
+		return new Roots(count, LmdbNativeWork.RowBounds.UNKNOWN, preparation, true,
 				seed.variableIsKey ? null : seed.pattern);
 	}
 
-	private static Roots adjacencyRoots(RootSeed seed, RowState row, long boundMask) {
+	private static Roots adjacencyRoots(RootSeed seed, RowState row, long boundMask, boolean priceAccess) {
 		long predicate = seed.pattern.p.constant;
 		if (seed.variableIsKey) {
 			OptionalLong domain = row.source.adjacencyKeyDomainCardinality(predicate, seed.bySubjectForVariableKey);
@@ -176,7 +211,9 @@ final class LmdbNativePackedFtreeQuote {
 				// The adjacency key directory is walked once, lazily in chunks.
 				double keys = Math.max(0D, domain.getAsLong());
 				return new Roots(keys, new LmdbNativeWork.RowBounds(keys, keys),
-						LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys), false, null);
+						priceAccess ? LmdbNativeCostVectors.perRow(Feature.SCANNED_ROW, keys)
+								: LmdbNativeCostVector.zero(),
+						false, null);
 			}
 			return null;
 		}
@@ -187,7 +224,8 @@ final class LmdbNativePackedFtreeQuote {
 		double count = Math.max(0D, degree.getAsLong());
 		// A run's degree counts statements; context restrictions or duplicate neighbors may yield fewer root lanes.
 		return new Roots(count, new LmdbNativeWork.RowBounds(0D, count),
-				LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask), false, seed.pattern);
+				priceAccess ? LmdbNativeCostVectors.pattern(seed.pattern, row, boundMask) : LmdbNativeCostVector.zero(),
+				false, seed.pattern);
 	}
 
 	/** Expands every child of {@code node} given its {@code parentLanes}; null when a fan-out is unknown. */

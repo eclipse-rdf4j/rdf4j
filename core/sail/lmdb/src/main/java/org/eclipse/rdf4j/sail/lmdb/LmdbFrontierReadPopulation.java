@@ -26,17 +26,30 @@ enum LmdbFrontierReadPopulation {
 	STORE_DEFAULTS,
 	UNSUPPORTED;
 
-	static LmdbFrontierReadPopulation forDataset(Dataset dataset) {
+	/** Finite lexical selector counts are cost bounds even when the selected population has no mapped table. */
+	record Selection(LmdbFrontierReadPopulation population, int defaultContexts, int namedContexts) {
+		static final Selection STORE = new Selection(STORE_DEFAULTS, -1, -1);
+		static final Selection UNKNOWN = new Selection(UNSUPPORTED, -1, -1);
+	}
+
+	static Selection select(Dataset dataset) {
 		if (dataset == null) {
-			return STORE_DEFAULTS;
-		}
-		if (dataset.isExplicitReadDataset()) {
-			return UNSUPPORTED;
+			return Selection.STORE;
 		}
 		Set<Resource> defaults = dataset.getDefaultGraphResources();
 		Set<Resource> named = dataset.getNamedGraphResources();
-		return defaults != null && named != null && defaults.isEmpty() && named.isEmpty()
-				? STORE_DEFAULTS
-				: UNSUPPORTED;
+		if (defaults == null || named == null) {
+			return Selection.UNKNOWN;
+		}
+		if (!dataset.isExplicitReadDataset() && defaults.isEmpty() && named.isEmpty()) {
+			return Selection.STORE;
+		}
+		// The evaluator maps NIL aliases to physical contexts and LMDB deduplicates its context requests.
+		// Counting selectors leaves a conservative upper bound without resolving terms or opening a reader.
+		return new Selection(UNSUPPORTED, defaults.size(), named.size());
+	}
+
+	static LmdbFrontierReadPopulation forDataset(Dataset dataset) {
+		return select(dataset).population();
 	}
 }

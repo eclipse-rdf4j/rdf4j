@@ -438,7 +438,7 @@ class LmdbNativeOrderedDistinctTest {
 			addPeople(repository);
 			String query = "SELECT DISTINCT ?birthday ?person WHERE { "
 					+ "{ ?person <" + EX + "birthday> ?birthday } UNION "
-					+ "{ ?person <" + EX + "birthday> ?birthday } }";
+					+ "{ ?person <" + EX + "birthday> ?birthday . FILTER(?person = <" + EX + "person/1>) } }";
 			assertThat(explain(repository, query)).contains("OrderedUnion");
 			try (SailRepositoryConnection connection = repository.getConnection();
 					TupleQueryResult result = connection.prepareTupleQuery(query).evaluate()) {

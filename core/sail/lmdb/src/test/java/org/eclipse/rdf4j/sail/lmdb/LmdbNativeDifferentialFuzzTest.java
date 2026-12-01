@@ -50,6 +50,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Differential fuzzing of the native LMDB query paths against the generic RDF4J evaluator on the same store (kill
@@ -1200,6 +1201,30 @@ public class LmdbNativeDifferentialFuzzTest {
 		} finally {
 			restoreProperty("rdf4j.lmdb.janinoCodegen.enabled", previous);
 		}
+	}
+
+	@Test
+	@SetSystemProperty(key = NATIVE_FLAG, value = "false")
+	public void repeatedPathEdgesKeepTheirEndpointsRebindable() {
+		String edge = "<" + EX + "edge>";
+		String end = "<" + EX + "s7>";
+		List<String> ancestors = List.of("{x=" + EX + "s0}", "{x=" + EX + "s1}", "{x=" + EX + "s2}",
+				"{x=" + EX + "s3}", "{x=_:b4}", "{x=" + EX + "s5}", "{x=" + EX + "s6}");
+		for (String body : List.of("?x " + edge + "+ " + end, end + " (^" + edge + ")+ ?x")) {
+			assertThat(evaluate("SELECT ?x WHERE { " + body + " }")).containsExactlyInAnyOrderElementsOf(ancestors);
+		}
+		List<String> includingEnd = new ArrayList<>(ancestors);
+		includingEnd.add("{x=" + EX + "s7}");
+		assertThat(evaluate("SELECT ?x WHERE { ?x " + edge + "* " + end + " }"))
+				.containsExactlyInAnyOrderElementsOf(includingEnd);
+		assertThat(evaluate("SELECT ?x WHERE { ?x (" + edge + "/" + edge + ")+ " + end + " }"))
+				.containsExactlyInAnyOrder("{x=" + EX + "s1}", "{x=" + EX + "s3}", "{x=" + EX + "s5}");
+		assertThat(evaluate("SELECT ?x WHERE { ?x (" + edge + "+/" + edge + ")+ " + end + " }"))
+				.containsExactlyInAnyOrderElementsOf(ancestors.subList(0, ancestors.size() - 1));
+		List<String> unionBag = new ArrayList<>(ancestors);
+		unionBag.add("{x=" + EX + "s6}");
+		assertThat(evaluate("SELECT ?x WHERE { { ?x " + edge + "+ " + end + " } UNION { ?x "
+				+ edge + " " + end + " } }")).containsExactlyInAnyOrderElementsOf(unionBag);
 	}
 
 	@Test

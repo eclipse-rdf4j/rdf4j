@@ -24,31 +24,661 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
+import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
+import org.eclipse.rdf4j.repository.sail.SailQuery;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /** Exercises a selected physical statement access from packed search through an actual cursor. */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbUnifiedPhysicalPlanningTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI PREDICATE = VF.createIRI("urn:unified-physical:p");
 	private static final IRI OTHER_PREDICATE = VF.createIRI("urn:unified-physical:other");
 	private static final String QUERY = "SELECT ?s ?o WHERE { ?s <" + PREDICATE + "> ?o }";
+	private static final Map<String, String> PARALLEL_COUNT_SETTINGS = Map.of(
+			"rdf4j.optimizer.lmdb.cascades.mode", "exact",
+			"rdf4j.lmdb.packedFtree.enabled", "true",
+			"rdf4j.lmdb.parallel.threads", "3",
+			"rdf4j.lmdb.parallel.maxTasks", "3",
+			"rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "1",
+			"rdf4j.lmdb.packedFtree.parallel.morselRows", "1",
+			"rdf4j.lmdb.janinoCodegen.factorMarginals", "true");
+	private static Map<String, String> settingsBeforeClass;
+
+	private static Map<String, String> parallelCountSettings() {
+		var settings = new HashMap<String, String>();
+		PARALLEL_COUNT_SETTINGS.keySet().forEach(key -> settings.put(key, System.getProperty(key)));
+		return settings;
+	}
+
+	@BeforeAll
+	static void captureParallelCountSettings() {
+		settingsBeforeClass = parallelCountSettings();
+	}
+
+	@AfterAll
+	static void verifyParallelCountSettingsRestored() {
+		assertEquals(settingsBeforeClass, parallelCountSettings(),
+				"planner and worker settings outlived their fixture");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.factorizedTail.enabled", value = "true")
+	void sharedKeyAggregatesCompareFactorizedTailUsingPerChannelDemand(@TempDir Path root) {
+		var config = new LmdbStoreConfig("psoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var registered = VF.createIRI("urn:procurement:registered");
+			connection.begin();
+			for (int key = 0; key <= 24; key++) {
+				var vendor = VF.createIRI("urn:procurement:vendor:" + key);
+				connection.add(vendor, registered, VF.createLiteral(true));
+				for (int item = 0; item < 7; item++) {
+					connection.add(vendor, PREDICATE, VF.createIRI("urn:procurement:contract:" + item));
+				}
+				if (key < 24) {
+					for (int depot = 0; depot < 5; depot++) {
+						connection.add(vendor, OTHER_PREDICATE, VF.createIRI("urn:procurement:depot:" + depot));
+					}
+				}
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+
+			for (boolean values : List.of(false, true)) {
+				String channels = values ? "(COUNT(DISTINCT ?contract) AS ?n) (COUNT(DISTINCT ?depot) AS ?m)"
+						: "(COUNT(*) AS ?n)";
+				var query = connection.prepareTupleQuery("SELECT ?vendor " + channels + " WHERE { ?vendor <"
+						+ registered + "> ?registered ; <" + PREDICATE + "> ?contract ; <" + OTHER_PREDICATE
+						+ "> ?depot } GROUP BY ?vendor");
+				query.setIncludeInferred(false);
+				var counts = new HashMap<String, Integer>();
+				try (var rows = query.evaluate()) {
+					while (rows.hasNext()) {
+						var row = rows.next();
+						var vendor = row.getValue("vendor").stringValue();
+						assertTrue(counts.put(vendor, Integer.valueOf(row.getValue("n").stringValue())) == null);
+						if (values) {
+							assertEquals("5", row.getValue("m").stringValue());
+						}
+					}
+				}
+				assertEquals(24, counts.size());
+				for (int key = 0; key < 24; key++) {
+					assertEquals(values ? 7 : 35, counts.get("urn:procurement:vendor:" + key));
+				}
+				var groups = new ArrayList<Group>();
+				((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
+						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+							@Override
+							public void meet(Group group) {
+								groups.add(group);
+							}
+						});
+				assertEquals(1, groups.size());
+				var group = groups.getFirst();
+				assertDetachedProgramRoundTrips(group);
+				String offered = group.getStringMetricPlanned("optimizer.nativeGroupPricedArms");
+				assertNotNull(offered, "the selected join's table and factorized aggregate must compete in the memo");
+				assertTrue(offered.contains("nestedLoop") && offered.contains("factorizedTail"), offered);
+				double updates = group.getDoubleMetricPlanned("optimizer.nativeGroupFactorizedValueUpdates");
+				assertTrue(values ? updates > 0 : updates == 0,
+						"the factorized price accounts for the consumed branch values: " + updates);
+				String bound = group.getStringMetricActual("nativeBoundPlanningOffers");
+				assertNotNull(bound, "the executing aggregate must bind its retained producer prices");
+				assertTrue(bound.contains("factorizedTail"), bound);
+				assertEquals(PackedPhysicalStrategy.selected(group).strategy(),
+						group.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.parallel.morselRows", value = "1")
+	void groupedUnionPricesEveryPhysicalBranchBeforeChoosingTheAggregateProducer(@TempDir Path root) {
+		var config = new LmdbStoreConfig("psoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int order = 0; order < 12; order++) {
+				var vendor = VF.createIRI("urn:vendor:" + order % 3);
+				connection.add(VF.createIRI("urn:contract:" + order), PREDICATE, vendor);
+				if (order < 6) {
+					connection.add(VF.createIRI("urn:delivery:" + order), OTHER_PREDICATE, vendor);
+				}
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			String contracts = "{ ?contract <" + PREDICATE + "> ?vendor }";
+			String deliveries = "{ ?delivery <" + OTHER_PREDICATE + "> ?vendor }";
+			String text = "SELECT ?vendor (COUNT(*) AS ?n) WHERE { " + contracts + " UNION { " + deliveries
+					+ " UNION " + contracts + " } } GROUP BY ?vendor";
+			for (boolean enabled : List.of(false, true)) {
+				System.setProperty("rdf4j.lmdb.packedFtree.enabled", Boolean.toString(enabled));
+				var query = connection.prepareTupleQuery(text);
+				query.setIncludeInferred(false);
+				var actual = new HashMap<String, Integer>();
+				try (var result = query.evaluate()) {
+					while (result.hasNext()) {
+						var row = result.next();
+						assertTrue(actual.put(row.getValue("vendor").stringValue(),
+								Integer.valueOf(row.getValue("n").stringValue())) == null);
+					}
+				}
+				assertEquals(Map.of("urn:vendor:0", 10, "urn:vendor:1", 10, "urn:vendor:2", 10), actual);
+				var groups = new ArrayList<Group>();
+				((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
+						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+							@Override
+							public void meet(Group node) {
+								groups.add(node);
+							}
+						});
+				assertEquals(1, groups.size());
+				var group = groups.getFirst();
+				assertDetachedProgramRoundTrips(group);
+				String priced = group.getStringMetricPlanned("optimizer.nativeGroupPricedArms");
+				assertNotNull(priced, "the selected UNION's aggregate producers must compete in the memo");
+				assertEquals(30d, group.getDoubleMetricPlanned("optimizer.nativeGroupSourceVisits"));
+				assertTrue(priced.contains("nestedLoop"), priced);
+				assertEquals(enabled, priced.contains("packedFtreeAggregate(serial)"), priced);
+				assertEquals(enabled, priced.contains("packedFtreeAggregate(parallel)"), priced);
+				if (enabled) {
+					assertEquals(3d, group.getDoubleMetricPlanned("optimizer.nativeGroupParallelWorkers"));
+					double perRoot = group.getDoubleMetricPlanned("optimizer.nativeGroupParallelNanos");
+					System.setProperty("rdf4j.lmdb.packedFtree.parallel.morselRows", "64");
+					double perBranch = parallelCountPrice(connection, text, true, Map.of("n", 10));
+					assertTrue(perRoot > perBranch, "a fresh projection cursor opens for each worker claim: "
+							+ perRoot + " and " + perBranch);
+				}
+				String bound = group.getStringMetricActual("nativeBoundPlanningOffers");
+				assertNotNull(bound, "bind the same source-qualified GROUP candidates");
+				assertEquals(enabled, bound.contains("packedFtreeAggregate(serial)"), bound);
+				assertEquals(enabled, bound.contains("packedFtreeAggregate(parallel)"), bound);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void parallelGroupPricesEachCountChannelOnItsPhysicalProjection(boolean marginals, @TempDir Path root) {
+		Map<String, String> previous = parallelCountSettings();
+		try {
+			PARALLEL_COUNT_SETTINGS.forEach(System::setProperty);
+			System.setProperty("rdf4j.lmdb.janinoCodegen.factorMarginals", Boolean.toString(marginals));
+			checkParallelCountChannels(root);
+		} finally {
+			previous.forEach((name, value) -> {
+				if (value == null) {
+					System.clearProperty(name);
+				} else {
+					System.setProperty(name, value);
+				}
+			});
+		}
+	}
+
+	private static void checkParallelCountChannels(Path root) {
+		var config = new LmdbStoreConfig("psoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 12; i++) {
+				var vendor = VF.createIRI("urn:vendor:" + i % 3);
+				connection.add(VF.createIRI("urn:contract:" + i), PREDICATE, vendor);
+				if (i < 6) {
+					connection.add(VF.createIRI("urn:delivery:" + i), OTHER_PREDICATE, vendor);
+				}
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			String contracts = "{ ?contract <" + PREDICATE + "> ?vendor }";
+			String deliveries = "{ ?delivery <" + OTHER_PREDICATE + "> ?vendor }";
+			String body = " WHERE { " + contracts + " UNION { " + deliveries + " UNION " + contracts + " } }";
+			for (boolean keyed : List.of(true, false)) {
+				String select = keyed ? "SELECT ?vendor " : "SELECT ";
+				String tail = keyed ? body + " GROUP BY ?vendor" : body;
+				String counts = "(COUNT(*) AS ?n)";
+				double one = parallelCountPrice(connection, select + counts + tail, keyed, Map.of("n", 10));
+				counts += " (COUNT(?vendor) AS ?v)";
+				double shared = parallelCountPrice(connection, select + counts + tail, keyed, Map.of("n", 10, "v", 10));
+				counts += " (COUNT(?contract) AS ?c) (COUNT(?delivery) AS ?d)";
+				double branchLocal = parallelCountPrice(connection, select + counts + tail, keyed,
+						Map.of("n", 10, "v", 10, "c", 8, "d", 2));
+				assertTrue(shared > one,
+						"an assured argument shares traversal but updates another count: " + one + ", " + shared);
+				assertTrue(branchLocal > shared,
+						"branch-local arguments need projected updates: " + shared + ", " + branchLocal);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static double parallelCountPrice(RepositoryConnection connection, String text, boolean keyed,
+			Map<String, Integer> perVendor) {
+		var query = connection.prepareTupleQuery(text);
+		query.setIncludeInferred(false);
+		var observed = new java.util.HashSet<String>();
+		try (var result = query.evaluate()) {
+			while (result.hasNext()) {
+				var row = result.next();
+				assertTrue(observed.add(keyed ? row.getValue("vendor").stringValue() : "global"));
+				perVendor.forEach((name, value) -> assertEquals(value * (keyed ? 1 : 3),
+						Integer.parseInt(row.getValue(name).stringValue())));
+			}
+		}
+		assertEquals(
+				keyed ? java.util.Set.of("urn:vendor:0", "urn:vendor:1", "urn:vendor:2") : java.util.Set.of("global"),
+				observed);
+		var groups = new ArrayList<Group>();
+		((TupleExpr) ((SailQuery) query).explain(Explanation.Level.Telemetry).tupleExpr())
+				.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					public void meet(Group group) {
+						groups.add(group);
+					}
+				});
+		assertEquals(1, groups.size());
+		assertEquals(3d, groups.getFirst().getDoubleMetricPlanned("optimizer.nativeGroupParallelWorkers"));
+		return groups.getFirst().getDoubleMetricPlanned("optimizer.nativeGroupParallelNanos");
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void keyedCountPricesTableAndOrderedReductionOnTheSameReader(@TempDir Path root) {
+		var config = new LmdbStoreConfig("psoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			connection.begin();
+			for (int organization = 0; organization < 8; organization++) {
+				for (int contract = 0; contract <= organization; contract++) {
+					connection.add(VF.createIRI("urn:organization:" + organization), PREDICATE,
+							VF.createIRI("urn:contract:" + contract));
+				}
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("SELECT ?s (COUNT(?contract) AS ?n) WHERE { ?s <" + PREDICATE
+					+ "> ?contract } GROUP BY ?s");
+			query.setIncludeInferred(false);
+			Map<String, Integer> counts = new HashMap<>();
+			try (var rows = query.evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					assertTrue(counts.put(row.getValue("s").stringValue(),
+							Integer.parseInt(row.getValue("n").stringValue())) == null);
+				}
+			}
+			assertEquals(8, counts.size());
+			for (int i = 0; i < 8; i++) {
+				assertEquals(i + 1, counts.get("urn:organization:" + i));
+			}
+			var groups = new ArrayList<Group>();
+			((TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr())
+					.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+						@Override
+						public void meet(Group group) {
+							groups.add(group);
+						}
+					});
+			assertEquals(1, groups.size());
+			var group = groups.getFirst();
+			assertDetachedProgramRoundTrips(group);
+			assertAll(
+					() -> assertEquals(8d, group.getResultSizeEstimate(), 1e-6,
+							"use the eight distinct organization keys in this predicate population"),
+					() -> assertTrue(group.getLongMetricPlanned(TelemetryMetricNames.PHYSICAL_QUOTE_COUNT) >= 2,
+							"the table and index-ordered group reducers can both be priced on this reader"),
+					() -> assertTrue(group.getDoubleMetricPlanned("optimizer.nativeGroupTableWork") > 0d),
+					() -> assertTrue(group.getDoubleMetricPlanned("optimizer.nativeGroupOrderedWork") > 0d));
+			for (String key : List.of("s", "contract")) {
+				var keyed = connection.prepareTupleQuery("SELECT ?" + key + " (COUNT(*) AS ?n) WHERE { ?s <" + PREDICATE
+						+ "> ?contract } GROUP BY ?" + key);
+				keyed.setIncludeInferred(false);
+				var sizes = new HashMap<String, Integer>();
+				try (var rows = keyed.evaluate()) {
+					while (rows.hasNext()) {
+						var row = rows.next();
+						assertTrue(sizes.put(row.getValue(key).stringValue(),
+								Integer.parseInt(row.getValue("n").stringValue())) == null);
+					}
+				}
+				assertEquals(8, sizes.size());
+				for (int i = 0; i < 8; i++) {
+					assertEquals(key.equals("s") ? i + 1 : 8 - i,
+							sizes.get((key.equals("s") ? "urn:organization:" : "urn:contract:") + i));
+				}
+				var keyedGroups = new ArrayList<Group>();
+				((TupleExpr) keyed.explain(Explanation.Level.Telemetry).tupleExpr())
+						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+							@Override
+							public void meet(Group node) {
+								keyedGroups.add(node);
+							}
+						});
+				assertEquals(1, keyedGroups.size());
+				var priced = keyedGroups.getFirst();
+				assertEquals(2d, priced.getDoubleMetricPlanned("optimizer.nativeGroupComparablePlans"),
+						"both the selected permutation and the index ordered by " + key
+								+ " have a complete predicate prefix");
+				assertTrue(priced.getDoubleMetricPlanned("optimizer.nativeGroupTableTotalWork") > 0d);
+				assertTrue(priced.getDoubleMetricPlanned("optimizer.nativeGroupOrderedTotalWork") > 0d);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void predicateCountRespectsDistinctBoundInputsAndForcedExecution(@TempDir Path root) {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		LmdbStore store = new LmdbStore(root.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			IRI subject = VF.createIRI("urn:count:one");
+			IRI second = VF.createIRI("urn:count:two");
+			connection.begin();
+			connection.add(subject, PREDICATE, VF.createLiteral(1));
+			connection.add(subject, PREDICATE, VF.createLiteral(2));
+			connection.add(second, PREDICATE, VF.createLiteral(1));
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var distinct = connection.prepareTupleQuery(
+					"SELECT (COUNT(DISTINCT ?o) AS ?n) WHERE { ?s <" + PREDICATE + "> ?o }");
+			try (var rows = distinct.evaluate()) {
+				assertEquals("2", rows.next().getValue("n").stringValue());
+				assertFalse(rows.hasNext());
+			}
+			var correlated = connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <" + PREDICATE + "> ?o }");
+			correlated.setBinding("s", second);
+			try (var rows = correlated.evaluate()) {
+				assertEquals("1", rows.next().getValue("n").stringValue());
+				assertFalse(rows.hasNext());
+			}
+			var forced = connection.prepareTupleQuery(
+					"SELECT (COUNT(*) AS ?n) WHERE { ?s <" + PREDICATE + "> ?o }");
+			((SailQuery) forced).setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var rows = forced.evaluate()) {
+				assertEquals("3", rows.next().getValue("n").stringValue());
+				assertFalse(rows.hasNext());
+			}
+			for (var query : List.of(distinct, correlated, forced)) {
+				TupleExpr executed = (TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr();
+				executed.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					public void meet(Group group) {
+						assertFalse("indexedCount".equals(
+								group.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)));
+						super.meet(group);
+					}
+				});
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void scalarCountsCompareBothPrefixAdaptersAndRowConsumption(@TempDir Path root) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		LmdbStore store = new LmdbStore(root.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			connection.add(VF.createIRI("urn:scalar:singleton"), OTHER_PREDICATE, VF.createLiteral(1));
+			for (int i = 0; i < 2048; i++) {
+				connection.add(VF.createIRI("urn:scalar:" + i), PREDICATE, VF.createLiteral(i));
+			}
+			connection.commit();
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			for (IRI predicate : List.of(OTHER_PREDICATE, PREDICATE)) {
+				boolean singleton = predicate.equals(OTHER_PREDICATE);
+				var query = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <" + predicate + "> ?o }");
+				query.setIncludeInferred(false);
+				try (var rows = query.evaluate()) {
+					assertEquals(singleton ? "1" : "2048", rows.next().getValue("n").stringValue());
+					assertFalse(rows.hasNext());
+				}
+				Group[] group = new Group[1];
+				((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr())
+						.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+							@Override
+							public void meet(Group node) {
+								group[0] = node;
+								super.meet(node);
+							}
+						});
+				assertNotNull(group[0]);
+				assertEquals(4L, group[0].getLongMetricPlanned(TelemetryMetricNames.PHYSICAL_QUOTE_COUNT),
+						"indexed count, whole-plane prefix, adjacency aggregate and row consumption");
+				assertEquals(singleton ? "adaptivePredicateCount" : "indexedCount",
+						group[0].getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void selectedPredicateCountExecutesTheQuotedMetadataRoute(@TempDir Path root) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
+				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L)
+				.setFrontierHeapBudgetBytes(512L * 1024L * 1024L);
+		config.setExperimentalQueryOptimizations(true);
+		LmdbStore store = new LmdbStore(root.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(VF.createIRI("urn:count:" + i), PREDICATE, VF.createLiteral(i));
+			}
+			connection.commit();
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS),
+					store.getDirectAdjacencyReadinessDescription());
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("SELECT (COUNT(*) AS ?n) WHERE { ?s <" + PREDICATE + "> ?o }");
+			try (var rows = query.evaluate()) {
+				assertEquals("128", rows.next().getValue("n").stringValue());
+				assertFalse(rows.hasNext());
+			}
+			Explanation explanation = query.explain(Explanation.Level.Telemetry);
+			List<Group> groups = new ArrayList<>();
+			((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(Group group) {
+					groups.add(group);
+					super.meet(group);
+				}
+			});
+			assertEquals(1, groups.size(), explanation.toString());
+			Group group = groups.getFirst();
+			assertAll(
+					() -> assertEquals(group.getDoubleMetricPlanned("optimizer.nativeModeledNanos") / 120d,
+							group.getDoubleMetricPlanned("optimizer.costEventObjective"), 1e-8d,
+							"an inclusive native count must enter the memo in interpreted-row work units"),
+					() -> assertTrue(group.getLongMetricPlanned(TelemetryMetricNames.PHYSICAL_QUOTE_COUNT) >= 2,
+							"metadata count and ordinary row consumption must both be quoted"),
+					() -> assertEquals("indexedCount",
+							group.getStringMetricPlanned(TelemetryMetricNames.SELECTED_PHYSICAL_RECIPE)),
+					() -> assertEquals("indexedCount",
+							group.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE)));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void statementSourcesCompeteInTheMemoAndBindTheSameReaderQuotes(@TempDir Path root) throws Exception {
+		for (boolean adjacency : List.of(true, false)) {
+			var config = new LmdbStoreConfig("spoc,posc,pocs").setNativeEvaluationEnabled(true)
+					.setDirectAdjacencyEnabled(adjacency)
+					.setDirectAdjacencyMode(org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode.PREFER)
+					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+			config.setExperimentalQueryOptimizations(true);
+			var store = new LmdbStore(root.resolve(adjacency ? "adjacency" : "indexes").toFile(), config);
+			var repository = new SailRepository(store);
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				connection.begin();
+				var expected = new HashMap<List<Value>, Integer>();
+				for (int vendor = 0; vendor < 18; vendor++) {
+					var supplier = VF.createIRI("urn:statement-source:vendor-" + vendor);
+					for (int part = 0; part < 4; part++) {
+						var component = VF.createIRI("urn:statement-source:part-" + part);
+						connection.add(supplier, PREDICATE, component);
+						expected.put(List.of(supplier, component), 1);
+					}
+					connection.add(supplier, OTHER_PREDICATE, VF.createLiteral(vendor));
+				}
+				connection.commit();
+				if (adjacency) {
+					assertTrue(store.awaitDirectAdjacencyReady(60, java.util.concurrent.TimeUnit.SECONDS),
+							store.getDirectAdjacencyReadinessDescription());
+				}
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+				var query = connection.prepareTupleQuery(QUERY);
+				query.setIncludeInferred(false);
+				for (var level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+					var explanation = query.explain(level);
+					var pattern = patterns((TupleExpr) explanation.tupleExpr()).getFirst();
+					var planned = pattern.getStringMetricPlanned("optimizer.nativeStatementSourceOffers");
+					var program = PackedPhysicalStrategy.selected(pattern);
+					if (adjacency) {
+						assertNotNull(planned,
+								"the native memo must compare the bound adjacency directory and named B-tree");
+						assertTrue(
+								planned.contains("adjacency") && planned.contains(pattern.getSelectedStatementIndex()),
+								planned);
+						assertEquals(72d, pattern.getDoubleMetricPlanned("optimizer.nativeStatementAdjacencyWork"));
+						assertTrue(pattern.getDoubleMetricPlanned("optimizer.nativeStatementBtreeWork") > 0d);
+						assertNotNull(program, "prices must belong to an executable statement source decision");
+						assertEquals("adaptiveStatementSource", program.strategy());
+						assertEquals(2, program.quoted());
+						assertTrue(pattern.getDoubleMetricPlanned("optimizer.objectivePoint") >= 72d,
+								"the memo objective must include the actual source traversal");
+						if (level == Explanation.Level.Telemetry) {
+							var applied = pattern.getStringMetricActual("nativeBoundPlanningOffers");
+							assertNotNull(applied, "the actual reader must consume the snapshot-pinned source quotes");
+							assertTrue(applied.contains("adjacency")
+									&& applied.contains(pattern.getSelectedStatementIndex()), applied);
+							String actual = pattern
+									.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE);
+							assertTrue("adjacency".equals(actual) || pattern.getSelectedStatementIndex().equals(actual),
+									() -> "the selected arm must identify the cursor that produced the bag: " + actual);
+						} else {
+							assertChangedStatementSourceGuards(store, pattern);
+						}
+					} else {
+						assertTrue(planned == null || !planned.contains("adjacency"),
+								"the disabled plane has only indexed readers");
+					}
+				}
+				assertEquals(expected, resultBag(connection));
+			} finally {
+				repository.shutDown();
+			}
+		}
+	}
+
+	private static void assertChangedStatementSourceGuards(LmdbStore store, StatementPattern planned) throws Exception {
+		try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store)) {
+			var reader = (NativeLmdbQuerySource) dataset;
+			long predicate = reader.idOf(PREDICATE);
+			long supplier = reader.idOf(VF.createIRI("urn:statement-source:vendor-0"));
+			record Probe(long subject, long context, StatementOrder order, int rows) {
+			}
+			var probes = List.of(new Probe(supplier, -1L, null, 4), new Probe(-1L, 0L, null, 72),
+					new Probe(-1L, -1L, StatementOrder.O, 72));
+			for (Probe probe : probes) {
+				StatementPattern occurrence = planned.clone();
+				occurrence.setRuntimeTelemetryEnabled(true);
+				try (var cursor = reader.statementsUsingIndex(occurrence, probe.order(), null, false,
+						probe.subject(), predicate, -1L, probe.context(), null)) {
+					assertEquals(probe.rows(), cursor.fill(new long[320], 80));
+				}
+				assertNotNull(occurrence.getStringMetricActual("nativeStatementSourceRequalification"));
+				assertEquals(null, occurrence.getStringMetricActual("nativeBoundPlanningOffers"));
+				assertNotNull(occurrence.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
+			}
+		}
+	}
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
@@ -114,6 +744,25 @@ class LmdbUnifiedPhysicalPlanningTest {
 		}
 	}
 
+	static void assertDetachedProgramRoundTrips(TupleExpr owner) {
+		var choice = PackedPhysicalStrategy.selected(owner);
+		assertNotNull(choice);
+		org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> {
+			var contents = new java.io.ByteArrayOutputStream();
+			try (var writer = new java.io.ObjectOutputStream(contents)) {
+				writer.writeObject(choice);
+			}
+			try (var reader = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(contents.toByteArray()))) {
+				var restored = (PackedPhysicalStrategy) reader.readObject();
+				assertEquals(choice.provider(), restored.provider());
+				assertEquals(choice.strategy(), restored.strategy());
+				assertEquals(choice.variant(), restored.variant());
+				assertEquals(choice.quoted(), restored.quoted());
+				assertTrue(choice.payload().sameExecutableProgram(restored.payload()));
+			}
+		});
+	}
+
 	private static Map<List<Value>, Integer> resultBag(RepositoryConnection connection) {
 		Map<List<Value>, Integer> result = new HashMap<>();
 		try (var rows = connection.prepareTupleQuery(QUERY).evaluate()) {
@@ -123,6 +772,518 @@ class LmdbUnifiedPhysicalPlanningTest {
 			}
 		}
 		return result;
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void aProjectedManyToManyJoinRetainsItsNativeRowDecision(@TempDir Path root) throws Exception {
+		checkProjectedJoin(root, false, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void projectedJoinPricesTheExecutableIncumbentIncludingItsScans(@TempDir Path root) throws Exception {
+		checkProjectedJoin(root, true, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void acyclicAdjacencyJoinPricesItsSerialProducersBeforeOpeningThem(@TempDir Path root) throws Exception {
+		checkProjectedJoin(root, true, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.prefixRun.enabled", value = "false")
+	void selectedPredicateCoverageCanPriceRowsWithPrefixAggregationDisabled(@TempDir Path root) throws Exception {
+		checkProjectedJoin(root, true, true, true);
+	}
+
+	private static void checkProjectedJoin(Path root, boolean verifyResources, boolean adjacency) throws Exception {
+		checkProjectedJoin(root, verifyResources, adjacency, false);
+	}
+
+	private static void checkProjectedJoin(Path root, boolean verifyResources, boolean adjacency,
+			boolean selectedCoverage)
+			throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(adjacency)
+				.setDirectAdjacencyMode(org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode.PREFER)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		if (selectedCoverage) {
+			config.setDirectAdjacencyCoverage(org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage.SELECTED)
+					.setDirectAdjacencyPredicates(List.of(PREDICATE, OTHER_PREDICATE));
+		}
+		config.setExperimentalQueryOptimizations(true);
+		LmdbStore store = new LmdbStore(root.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int key = 0; key < 15; key++) {
+				for (int item = 0; item < 4; item++) {
+					connection.add(VF.createIRI("urn:vendor:" + key + "-" + item), PREDICATE, VF.createLiteral(key));
+				}
+				for (int item = 0; item < 3; item++) {
+					connection.add(VF.createIRI("urn:order:" + key + "-" + item), OTHER_PREDICATE,
+							VF.createLiteral(key));
+				}
+			}
+			connection.commit();
+			if (adjacency) {
+				// The priced cursor uses flat predicate-key runs. A ready overlay is a valid reader, but
+				// does not provide those runs until it has been folded into the CSR base.
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
+				assertTrue(store.getBackingStore().directAdjacencyStore().buildNowForTest(),
+						store::getDirectAdjacencyReadinessDescription);
+			}
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("SELECT ?key WHERE { ?vendor <" + PREDICATE + "> ?key . ?order <"
+					+ OTHER_PREDICATE + "> ?key }");
+			Map<Integer, Integer> bag = new HashMap<>();
+			try (var rows = query.evaluate()) {
+				while (rows.hasNext()) {
+					bag.merge(Integer.parseInt(rows.next().getValue("key").stringValue()), 1, Integer::sum);
+				}
+			}
+			assertEquals(15, bag.size());
+			for (int key = 0; key < 15; key++) {
+				assertEquals(12, bag.get(key));
+			}
+			for (Explanation.Level level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+				TupleExpr plan = (TupleExpr) query.explain(level).tupleExpr();
+				List<TupleExpr> selections = new ArrayList<>();
+				plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					protected void meetNode(QueryModelNode node) {
+						if (node instanceof TupleExpr expr && !(expr instanceof StatementPattern)
+								&& PackedPhysicalStrategy.selected(expr) != null) {
+							selections.add(expr);
+						}
+						super.meetNode(node);
+					}
+				});
+				assertTrue(!selections.isEmpty(), "the optimized join must carry an executable native row decision");
+				TupleExpr selected = selections.getFirst();
+				if (adjacency) {
+					var admitted = selected.getStringMetricPlanned("optimizer.nativePricedRowArms");
+					assertNotNull(admitted, "a fixed-predicate acyclic BGP must admit concrete CSR row producers");
+					assertTrue(admitted.contains("nestedLoop") && admitted.contains("irKernelInterpreted"),
+							"the ordinary reader and adjacency-capable IR tier must compete on this full bag");
+					assertTrue(List.of(admitted.split(", ")).contains("factorizedRows"),
+							"independent COUNT tails must price multiplicity and physical binding construction");
+				}
+				assertTrue(PackedPhysicalStrategy.selected(selected).quoted() >= 2,
+						"price competing row implementations");
+				if (verifyResources) {
+					assertEquals("inclusive", selected.getStringMetricPlanned("optimizer.costEventCostScope"),
+							"the priced projection accounts for the chosen subtree");
+					assertTrue(selected.getDoubleMetricPlanned("plannedCostSequentialRows") > 0d,
+							"the chosen native producer includes reads of its underlying relations");
+					assertEquals(selected.getResultSizeEstimate(),
+							selected.getDoubleMetricPlanned("plannedCostResultRows"),
+							"the same projected bag is delivered independently of source scan work");
+				}
+				if (level == Explanation.Level.Telemetry) {
+					if (adjacency) {
+						var bound = selected.getStringMetricActual("nativeBoundPlanningOffers");
+						assertNotNull(bound, "execute against the verified source and physical input");
+						assertTrue(bound.contains("nestedLoop") && bound.contains("irKernelInterpreted"));
+						assertTrue(List.of(bound.split(", ")).contains("factorizedRows"), bound);
+					}
+					assertEquals(PackedPhysicalStrategy.selected(selected).strategy(),
+							selected.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
+					String actual = selected.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT);
+					assertTrue(actual != null && !actual.isBlank(),
+							"the retained decision must identify the opened row producer");
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void distinctMembershipAndOrderedRunsRetainTheirSeparateResourcePrices(@TempDir Path root) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc,pocs").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int vendor = 0; vendor < 80; vendor++) {
+				for (int contract = 0; contract < 16; contract++) {
+					connection.add(VF.createIRI("urn:distinct:vendor:" + vendor), PREDICATE,
+							VF.createIRI("urn:distinct:contract:" + contract));
+				}
+			}
+			connection.commit();
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection
+					.prepareTupleQuery("SELECT DISTINCT ?contract WHERE { ?vendor <" + PREDICATE + "> ?contract }");
+			java.util.Set<Value> distinct = new java.util.HashSet<>();
+			try (var rows = query.evaluate()) {
+				while (rows.hasNext()) {
+					assertTrue(distinct.add(rows.next().getValue("contract")),
+							"each contract is produced exactly once");
+				}
+			}
+			assertEquals(16, distinct.size());
+			for (var level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+				var choices = new ArrayList<TupleExpr>();
+				((TupleExpr) query.explain(level).tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					protected void meetNode(QueryModelNode node) {
+						if (node instanceof Distinct || node instanceof Reduced) {
+							choices.add((TupleExpr) node);
+						}
+						super.meetNode(node);
+					}
+				});
+				assertEquals(1, choices.size());
+				TupleExpr consumer = choices.getFirst();
+				var decision = PackedPhysicalStrategy.selected(consumer);
+				assertNotNull(decision,
+						"the physical DISTINCT consumer must retain its membership and prefix-run offers");
+				assertTrue(decision.quoted() >= 2, "price ordinary membership and source-qualified runs");
+				assertTrue(consumer.getDoubleMetricPlanned("optimizer.nativeDistinctMembershipInputs") >= 1280d);
+				assertEquals(16d, consumer.getDoubleMetricPlanned("optimizer.nativeDistinctRunKeys"));
+				if (level == Explanation.Level.Telemetry) {
+					assertEquals(decision.strategy(),
+							consumer.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
+					String actual = consumer.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT);
+					assertTrue(actual != null && !actual.isBlank());
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void hostedInputsAndDisabledNativePlanningDoNotAcquireScalarRowPrograms(@TempDir Path root) {
+		for (boolean nativeEnabled : List.of(false, true)) {
+			var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(nativeEnabled)
+					.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+			config.setExperimentalQueryOptimizations(true);
+			var store = new LmdbStore(root.resolve(Boolean.toString(nativeEnabled)).toFile(), config);
+			var repository = new SailRepository(store);
+			repository.init();
+			try (RepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("urn:input:a"), PREDICATE, VF.createLiteral(1));
+				assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+				List<String> bodies = nativeEnabled ? List.of("SERVICE SILENT <urn:hosted:only> { ?s ?p ?o }",
+						"BIND(str(7) AS ?s)") : List.of("?s <" + PREDICATE + "> ?o");
+				for (String body : bodies) {
+					var query = connection.prepareTupleQuery("SELECT ?s WHERE { " + body + " }");
+					((TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr())
+							.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+								@Override
+								public void meet(Projection projection) {
+									var choice = PackedPhysicalStrategy.selected(projection);
+									assertTrue(choice == null || !"adaptiveRows".equals(choice.strategy()),
+											"these inputs have no local native ROW producer");
+									super.meet(projection);
+								}
+							});
+				}
+			} finally {
+				repository.shutDown();
+			}
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.threads", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.parallel.maxTasks", value = "3")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", value = "1")
+	@SetSystemProperty(key = "rdf4j.lmdb.packedFtree.parallel.morselRows", value = "1")
+	void nestedUnionsPriceTheRegisteredRowProducersOnTheirActualBranches(@TempDir Path root) {
+		var config = new LmdbStoreConfig("spoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int index = 0; index < 24; index++) {
+				var contract = VF.createIRI("urn:registered:contract:" + index % 4);
+				connection.add(VF.createIRI("urn:registered:vendor:" + index), PREDICATE, contract);
+				if (index < 12) {
+					connection.add(VF.createIRI("urn:registered:depot:" + index), OTHER_PREDICATE, contract);
+				}
+			}
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			String first = "?vendor <" + PREDICATE + "> ?contract";
+			String second = "?depot <" + OTHER_PREDICATE + "> ?contract";
+			String text = "SELECT ?contract WHERE { { " + first + " } UNION { { " + second + " } UNION { " + first
+					+ " } } }";
+			for (int workers : List.of(3, 1, 0)) {
+				boolean factorEnabled = workers != 0;
+				boolean parallelEligible = workers > 1;
+				System.setProperty("rdf4j.lmdb.parallel.maxTasks", Integer.toString(Math.max(1, workers)));
+				System.setProperty("rdf4j.lmdb.packedFtree.enabled", Boolean.toString(factorEnabled));
+				var query = connection.prepareTupleQuery(text);
+				var frequencies = new HashMap<Value, Integer>();
+				try (var result = query.evaluate()) {
+					while (result.hasNext()) {
+						frequencies.merge(result.next().getValue("contract"), 1, Integer::sum);
+					}
+				}
+				assertEquals(4, frequencies.size());
+				assertTrue(frequencies.values().stream().allMatch(count -> count == 15),
+						"duplicate UNION occurrences remain in the bag");
+				for (var level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+					var explanation = query.explain(level);
+					var owners = new ArrayList<Projection>();
+					((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+						@Override
+						public void meet(Projection projection) {
+							owners.add(projection);
+							super.meet(projection);
+						}
+					});
+					var projection = owners.getFirst();
+					assertDetachedProgramRoundTrips(projection);
+					String priced = projection.getStringMetricPlanned("optimizer.nativePricedRowArms");
+					assertNotNull(priced,
+							"the memoized full-bag projection must quote the actual registered source producers");
+					assertTrue(priced.contains("nestedLoop"), priced);
+					assertEquals(factorEnabled, priced.contains("packedFtree(serial)"), priced);
+					assertEquals(parallelEligible, priced.contains("packedFtree(parallel)"),
+							"the selected UNION has three eligible stored branches with a priced worker group: "
+									+ priced);
+					if (parallelEligible) {
+						assertEquals(3d, projection.getDoubleMetricPlanned("optimizer.nativeRowParallelWorkers"));
+						assertTrue(projection.getDoubleMetricPlanned("optimizer.nativeRowParallelNanos") > 0d);
+					}
+					assertEquals(60d, projection.getDoubleMetricPlanned("optimizer.nativeRowSourceVisits"),
+							"both repeated physical branch occurrences must be consumed");
+					if (level == Explanation.Level.Telemetry) {
+						String bound = projection.getStringMetricActual("nativeBoundPlanningOffers");
+						assertNotNull(bound,
+								"the source-qualified offers bind the retained physical quote before selection");
+						assertTrue(bound.contains("nestedLoop"), bound);
+						assertEquals(factorEnabled, bound.contains("packedFtree(serial)"), bound);
+						assertEquals(parallelEligible, bound.contains("packedFtree(parallel)"), bound);
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void adjacencyJoinsAndUnionRetainTheirFullBagConsumer(@TempDir Path root) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			connection.begin();
+			for (int key = 0; key < 12; key++) {
+				IRI item = VF.createIRI("urn:purchase:item:" + key);
+				connection.add(VF.createIRI("urn:purchase:vendor:" + key), PREDICATE, item);
+				connection.add(VF.createIRI("urn:purchase:depot:a:" + key), OTHER_PREDICATE, item);
+				connection.add(VF.createIRI("urn:purchase:depot:b:" + key), OTHER_PREDICATE, item);
+			}
+			connection.commit();
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			String vendor = "?vendor <" + PREDICATE + "> ?item";
+			String depot = "?depot <" + OTHER_PREDICATE + "> ?item";
+			for (String body : List.of(vendor + " . " + depot, "{ " + vendor + " } UNION { " + depot + " }",
+					vendor + " OPTIONAL { " + depot + " } FILTER(?item != <urn:missing>)")) {
+				var query = connection.prepareTupleQuery("SELECT ?item WHERE { " + body + " }");
+				var frequencies = new HashMap<String, Integer>();
+				try (var rows = query.evaluate()) {
+					while (rows.hasNext()) {
+						frequencies.merge(rows.next().getValue("item").stringValue(), 1, Integer::sum);
+					}
+				}
+				assertEquals(12, frequencies.size());
+				for (int key = 0; key < 12; key++) {
+					assertEquals(body.contains("UNION") ? 3 : 2, frequencies.get("urn:purchase:item:" + key));
+				}
+				for (var level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+					List<Projection> projections = new ArrayList<>();
+					Explanation explanation = query.explain(level);
+					((TupleExpr) explanation.tupleExpr()).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+						@Override
+						public void meet(Projection projection) {
+							projections.add(projection);
+							super.meet(projection);
+						}
+					});
+					Projection projection = projections.getFirst();
+					var selected = PackedPhysicalStrategy.selected(projection);
+					assertNotNull(selected, "the projected bag carries its producer and consumer contract for " + body);
+					assertTrue(selected.quoted() > 0);
+					assertNotNull(selected.payload());
+					if (level == Explanation.Level.Telemetry) {
+						assertEquals(selected.strategy(),
+								projection.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE));
+						String variant = projection
+								.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT);
+						assertTrue(variant != null && !variant.isBlank(),
+								"the consuming projection identifies the producer it opened");
+						if (body.contains("UNION")) {
+							assertTrue(explanation.toString().contains("packedFtree(serial)="),
+									"the replay-safe union offers its composed factor producer to automatic selection");
+						}
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativePath.bidirectional.enabled", value = "false")
+	void boundPathSelectsTheTraversalFromTheCheaperEndpoint(@TempDir Path root) throws Exception {
+		checkBoundPath(root, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativePath.bidirectional.enabled", value = "true")
+	void aBTreeOnlyReaderChoosesBetweenExecutablePathTraversals(@TempDir Path root) throws Exception {
+		checkBoundPath(root, false);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.nativePath.bidirectional.enabled", value = "true")
+	void anAdjacencyReaderPricesBidirectionalTraversalAlongsideBothDirections(@TempDir Path root) throws Exception {
+		checkBoundPath(root, true);
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void aCertifiedDirectEdgeCostsOneLevelOnEitherIndexTraversal(@TempDir Path root) {
+		var config = new LmdbStoreConfig("spoc,posc,pocs").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(root.toFile(), config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var hub = VF.createIRI("urn:network:hub");
+			var destination = VF.createIRI("urn:network:destination");
+			connection.begin();
+			for (int i = 0; i < 40; i++) {
+				connection.add(hub, PREDICATE, VF.createIRI("urn:network:peer-" + i));
+			}
+			connection.add(hub, PREDICATE, destination);
+			connection.commit();
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			var query = connection.prepareTupleQuery("SELECT (1 AS ?hit) WHERE { <" + hub + "> <" + PREDICATE + ">+ <"
+					+ destination + "> }");
+			query.setIncludeInferred(false);
+			try (var rows = query.evaluate()) {
+				assertEquals("1", rows.next().getValue("hit").stringValue());
+				assertFalse(rows.hasNext());
+			}
+			List<ArbitraryLengthPath> paths = new ArrayList<>();
+			((TupleExpr) query.explain(Explanation.Level.Optimized).tupleExpr())
+					.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+						@Override
+						public void meet(ArbitraryLengthPath path) {
+							paths.add(path);
+						}
+					});
+			assertEquals(1, paths.size());
+			assertEquals(1d,
+					paths.getFirst()
+							.getDoubleMetricPlanned(LmdbPropertyPathEstimator.PLANNED_PATH_EXPANSION_ITERATIONS),
+					"the target is reached by the first complete breadth level");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static void checkBoundPath(Path root, boolean adjacency) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,pocs").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(adjacency)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
+		config.setExperimentalQueryOptimizations(true);
+		LmdbStore store = new LmdbStore(root.toFile(), config);
+		SailRepository repository = new SailRepository(store);
+		repository.init();
+		try (RepositoryConnection connection = repository.getConnection()) {
+			IRI hub = VF.createIRI("urn:shipment:hub");
+			IRI sink = VF.createIRI("urn:shipment:sink");
+			IRI origin = VF.createIRI("urn:shipment:origin");
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(hub, PREDICATE, VF.createIRI("urn:shipment:delivery:" + i));
+				connection.add(VF.createIRI("urn:shipment:collection:" + i), PREDICATE, hub);
+			}
+			IRI dispatch = VF.createIRI("urn:shipment:dispatch");
+			IRI collect = VF.createIRI("urn:shipment:collect");
+			connection.add(hub, PREDICATE, dispatch);
+			connection.add(dispatch, PREDICATE, sink);
+			connection.add(origin, PREDICATE, collect);
+			connection.add(collect, PREDICATE, hub);
+			connection.commit();
+			if (adjacency) {
+				assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			}
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
+			for (var endpoints : List.of(List.of(hub, sink), List.of(origin, hub))) {
+				var query = connection.prepareTupleQuery("SELECT (1 AS ?hit) WHERE { <" + endpoints.get(0)
+						+ "> <" + PREDICATE + ">+ <" + endpoints.get(1) + "> }");
+				try (var result = query.evaluate()) {
+					assertEquals("1", result.next().getValue("hit").stringValue());
+					assertFalse(result.hasNext());
+				}
+				for (Explanation.Level level : List.of(Explanation.Level.Optimized, Explanation.Level.Telemetry)) {
+					List<ArbitraryLengthPath> paths = new ArrayList<>();
+					((TupleExpr) query.explain(level).tupleExpr())
+							.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+								@Override
+								public void meet(ArbitraryLengthPath path) {
+									paths.add(path);
+								}
+							});
+					assertEquals(1, paths.size());
+					ArbitraryLengthPath path = paths.getFirst();
+					var selection = PackedPhysicalStrategy.selected(path);
+					assertNotNull(selection, "the path occurrence must retain its physical traversal");
+					assertEquals(adjacency ? 3 : 2, selection.quoted());
+					if (!adjacency) {
+						assertEquals(endpoints.get(0).equals(hub) ? "backward" : "forward", selection.variant());
+					}
+					if (level == Explanation.Level.Telemetry) {
+						String expected = selection.variant().startsWith("bidirectional") ? "bidirectional"
+								: selection.variant();
+						assertEquals(expected,
+								path.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_VARIANT));
+					}
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
 	}
 
 	private static List<StatementPattern> patterns(TupleExpr expression) {

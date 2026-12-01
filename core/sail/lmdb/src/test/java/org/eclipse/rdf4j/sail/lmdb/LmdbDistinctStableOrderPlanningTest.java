@@ -31,6 +31,8 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Intersection;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
@@ -39,9 +41,13 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedDistinctWitness;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
@@ -52,12 +58,12 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
@@ -80,8 +86,8 @@ class LmdbDistinctStableOrderPlanningTest {
 	File dir;
 
 	@ParameterizedTest
-	@ValueSource(booleans = { false, true })
-	void anchorDiscountRequiresAnOrderTheDistinctMarkerCanUse(boolean prefixCompatible) {
+	@CsvSource({ "false,false", "true,false", "false,true", "true,true" })
+	void selectiveJoinAndHiddenFanoutChooseDifferentDistinctDrivers(boolean prefixCompatible, boolean sharedKey) {
 		String indexes = prefixCompatible ? "spoc,psoc,posc" : "spoc,posc";
 		var config = new LmdbStoreConfig(indexes)
 				.setNativeEvaluationEnabled(false)
@@ -95,31 +101,76 @@ class LmdbDistinctStableOrderPlanningTest {
 			IRI p = vf.createIRI("urn:p");
 			IRI q = vf.createIRI("urn:q");
 			connection.begin();
+			List<IRI> expected = new ArrayList<>();
 			for (int i = 0; i < 200; i++) {
-				connection.addStatement(vf.createIRI("urn:s" + i), p, vf.createIRI("urn:x" + i));
+				IRI subject = vf.createIRI("urn:s" + i);
+				connection.addStatement(subject, p, vf.createIRI("urn:x" + (sharedKey ? 0 : i)));
+				if (sharedKey || i < 100) {
+					expected.add(subject);
+				}
 			}
 			for (int i = 0; i < 100; i++) {
-				connection.addStatement(vf.createIRI("urn:x" + i), q, vf.createIRI("urn:y" + i));
+				connection.addStatement(vf.createIRI("urn:x" + (sharedKey ? 0 : i)), q, vf.createIRI("urn:y" + i));
 			}
 			connection.commit();
 
+			assertThat(store.rebuildFrontierStatistics().availability())
+					.isEqualTo(FrontierStatisticsAvailability.READY);
 			var drive = new StatementPattern(Var.of("x"), TupleExprs.createConstVar(q), Var.of("y"));
 			var anchor = new StatementPattern(Var.of("s"), TupleExprs.createConstVar(p), Var.of("x"));
 			var projection = new Projection(new Join(drive, anchor), new ProjectionElemList(new ProjectionElem("s")));
 			var distinct = new QueryRoot(new Distinct(projection));
-			var explanation = connection.explain(Explanation.Level.Telemetry, distinct, null,
-					EmptyBindingSet.getInstance(), false, 4);
-			var plan = explanation.toGenericPlanNode();
-			// With the anchor leading, the trailing pattern only adds a hidden variable and runs as a first-match
-			// probe over it instead of as a join.
-			var body = plan.getPlans().getFirst().getPlans().getLast();
-			assertThat(body.getType()).startsWith(prefixCompatible ? "Filter" : "Join");
-			var leading = prefixCompatible ? body.getPlans().getLast() : body.getPlans().getFirst();
-			assertThat(plan.getResultSizeActual()).isEqualTo(100);
-			assertThat(leading.getResultSizeActual())
-					.as("the input rows from the selected leading pattern")
-					.isEqualTo(prefixCompatible ? 200 : 100);
-			assertThat(explanation.toString().contains("statementOrder")).isEqualTo(prefixCompatible);
+			try (var result = connection.evaluate(distinct.clone(), null, EmptyBindingSet.getInstance(), false)) {
+				assertThat(result.stream().map(row -> row.getValue("s")).toList())
+						.containsExactlyInAnyOrderElementsOf(expected);
+			}
+			try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+				var plan = (TupleExpr) connection.explain(Explanation.Level.Telemetry, distinct, null,
+						EmptyBindingSet.getInstance(), false, 4).tupleExpr();
+				var observedDistinct = (Distinct) (plan instanceof QueryRoot root ? root.getArg() : plan);
+				assertThat(PackedDistinctWitness.wasConsidered(observedDistinct)).isTrue();
+				var leading = StatementPatternCollector.process(plan).getFirst();
+				if (sharedKey) {
+					// The plain join has 20,000 pairs. Only existence of one hidden y matters for each s.
+					assertThat(leading.getPredicateVar().getValue()).isEqualTo(p);
+					assertThat(leading.getResultSizeActual()).isEqualTo(200);
+					assertThat(leading.getParentNode()).isInstanceOf(Filter.class);
+					var filter = (Filter) leading.getParentNode();
+					assertThat(filter.getCondition()).isInstanceOf(Exists.class);
+					assertThat(filter.getDoubleMetricPlanned("plannedCorrelationDistinctKeys")).isEqualTo(1.0d);
+					assertThat(filter.getDoubleMetricPlanned("plannedCorrelationOuterRows")).isEqualTo(200.0d);
+					assertThat(filter.getStringMetricPlanned("optimizer.semiAntiAlgorithm"))
+							.isEqualTo(filter.getStringMetricPlanned("optimizer.filterAlgorithmHint"))
+							.isNotNull();
+					var witnessBody = ((Exists) filter.getCondition()).getSubQuery();
+					assertThat(witnessBody.getResultSizeActual()).isBetween(1L, 100L);
+				} else {
+					// Every q row has exactly one matching p row. The selective drive needs 100 right probes.
+					assertThat(leading.getPredicateVar().getValue()).isEqualTo(q);
+					assertThat(leading.getResultSizeActual()).isEqualTo(100);
+					assertThat(leading.getParentNode()).isInstanceOf(Join.class);
+					var right = ((Join) leading.getParentNode()).getRightArg();
+					assertThat(right.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
+							.isEqualTo(100);
+				}
+				assertThat(partitioned.opened() > 0).isEqualTo(sharedKey && prefixCompatible);
+			}
+			if (!sharedKey && prefixCompatible) {
+				// Execute the available ordered witness alternative over exactly the same distinct input keys.
+				var witness = new QueryRoot(
+						new Distinct(new Projection(new Filter(anchor.clone(), new Exists(drive.clone())),
+								new ProjectionElemList(new ProjectionElem("s")))));
+				try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+					var explain = connection.explain(Explanation.Level.Telemetry, witness, null,
+							EmptyBindingSet.getInstance(),
+							false, 4);
+					var leading = StatementPatternCollector.process((TupleExpr) explain.tupleExpr()).getFirst();
+					assertThat(leading.getPredicateVar().getValue()).isEqualTo(p);
+					assertThat(leading.getResultSizeActual()).isEqualTo(200);
+					assertThat(explain.toGenericPlanNode().getResultSizeActual()).isEqualTo(100);
+					assertThat(partitioned.opened()).isPositive();
+				}
+			}
 		} finally {
 			store.shutDown();
 		}
@@ -249,23 +300,29 @@ class LmdbDistinctStableOrderPlanningTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "spoc, false", "'spoc,posc,ospc', true" })
-	void defaultPartitionedDistinctRequiresACompatibleIndex(String indexes, boolean prefixCompatible) {
+	@CsvSource({ "cspo, false", "spoc, true", "'spoc,posc,ospc', true" })
+	void defaultPartitionedDistinctRequiresVisibleOrderFromTheDrivingIndex(String indexes, boolean prefixCompatible) {
 		Repository memory = memory();
 		var config = new LmdbStoreConfig(indexes).setNativeEvaluationEnabled(false);
 		config.setExperimentalQueryOptimizations(false);
 		Repository lmdb = lmdb("experimental_off", config);
-		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
-			StringBuilder explain = new StringBuilder();
+		try {
 			Map<String, Integer> expected = run(memory, PLAIN_DISTINCT, null);
-			Map<String, Integer> actual = run(lmdb, PLAIN_DISTINCT, explain);
-			assertThat(actual).isEqualTo(expected);
-			if (prefixCompatible) {
-				assertThat(explain.toString()).contains("statementOrder");
-				assertThat(partitioned.opened()).isPositive();
-			} else {
-				assertThat(explain.toString()).doesNotContain("statementOrder");
-				assertThat(partitioned.opened()).isZero();
+			assertThat(run(lmdb, PLAIN_DISTINCT, null)).isEqualTo(expected);
+			try (RepositoryConnection connection = lmdb.getConnection();
+					var partitioned = new LmdbPartitionedDistinctProbe()) {
+				// Inspect the same execution whose partitioned iteration the probe observed.
+				var explain = connection.prepareTupleQuery(PLAIN_DISTINCT).explain(Explanation.Level.Executed);
+				assertThat(explain.toGenericPlanNode().getResultSizeActual()).isEqualTo(expected.size());
+				var leading = StatementPatternCollector.process((TupleExpr) explain.tupleExpr()).getFirst();
+				if (prefixCompatible) {
+					assertThat(leading.getOrder()).isNotNull();
+					assertThat(leading.getOrder().getName()).isIn("a", "c");
+					assertThat(partitioned.opened()).isPositive();
+				} else {
+					assertThat(leading.getOrder()).isNull();
+					assertThat(partitioned.opened()).isZero();
+				}
 			}
 		} finally {
 			memory.shutDown();
@@ -340,6 +397,7 @@ class LmdbDistinctStableOrderPlanningTest {
 		SailRepository repo = new SailRepository(store);
 		repo.init();
 		load(repo);
+		assertThat(store.rebuildFrontierStatistics().availability()).isEqualTo(FrontierStatisticsAvailability.READY);
 		return repo;
 	}
 

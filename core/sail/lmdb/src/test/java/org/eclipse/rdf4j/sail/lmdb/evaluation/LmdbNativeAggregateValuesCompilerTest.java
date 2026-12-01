@@ -113,6 +113,63 @@ class LmdbNativeAggregateValuesCompilerTest {
 	}
 
 	@Test
+	void normalizedExactDomainsKeepTermIdentityAndProbeMultiplicity() throws Exception {
+		var lexicalAlias = VF.createLiteral("01", org.eclipse.rdf4j.model.vocabulary.XSD.INT);
+		var numericSource = new LiveDictionarySource(lexicalAlias);
+		numericSource.insert(lexicalAlias);
+		var strategy = new LmdbNativeEvaluationStrategy(new EmptyTripleSource(), null, null, 0L,
+				new EvaluationStatistics(), false);
+		var numeric = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				numericSource);
+		var exact = numeric.compileMultiValueStatementPattern(patternForTerm(), "term", new long[] { INTEGER_ONE_ID },
+				new Value[] { INTEGER_ONE }, true, true, true, 1);
+		assertThat(exact).isInstanceOf(MultiValuePatternPlan.class);
+		numeric.layout.freeze(numeric.slotNames);
+		var source = new SingleStatementSource();
+		var duplicate = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null), strategy,
+				source);
+		var repeated = duplicate.compileMultiValueStatementPattern(patternForTerm(), "term",
+				new long[] { NAME_1_ID, NAME_1_ID },
+				new Value[] { NAME_1, NAME_1 }, true, true);
+		assertThat(repeated).isInstanceOf(MultiValuePatternPlan.class);
+		duplicate.layout.freeze(duplicate.slotNames);
+
+		SlotPlan orderedRestriction = LmdbNativeOrderPlanner.valueDomainsAsFilters(exact);
+		assertThat(orderedRestriction).isInstanceOf(FilterPlan.class);
+		assertThat(LmdbNativeOrderPlanner.valueDomainsAsFilters(repeated)).isSameAs(repeated);
+		org.junit.jupiter.api.Assertions.assertAll(
+				() -> assertThat(rowsInDomain(numeric, exact, null)).isZero(),
+				() -> assertThat(rowsInDomain(numeric, exact, "subject")).isZero(),
+				() -> assertThat(rowsInDomain(numeric, orderedRestriction, null)).isZero(),
+				() -> assertThat(rowsInDomain(numeric, orderedRestriction, "subject")).isZero(),
+				() -> assertThat(rowsInDomain(numeric, normalized(exact), null)).isZero(),
+				() -> assertThat(rowsInDomain(duplicate, repeated, null)).isEqualTo(2),
+				() -> assertThat(rowsInDomain(duplicate, repeated, "term")).isEqualTo(2),
+				() -> assertThat(rowsInDomain(duplicate, normalized(repeated), null)).isEqualTo(2));
+	}
+
+	private static MultiJoinPlan normalized(SlotPlan domain) {
+		return new MultiJoinPlan(new SlotPlan[] { domain }, new MaskedFilter[0]).withValueDomainsAsFilters();
+	}
+
+	private static int rowsInDomain(LmdbNativeAggregatePlanner planner, SlotPlan plan, String bound) throws Exception {
+		var bindings = new MapBindingSet();
+		if (bound != null) {
+			bindings.addBinding(bound, "subject".equals(bound) ? SUBJECT : NAME_1);
+		}
+		var row = new RowState(planner.source, planner.layout, bindings);
+		assertThat(NativeRowSeeder.seed(row.slots, row.layout, bindings, row.source)).isTrue();
+		row.recomputeBoundMask();
+		int count = 0;
+		try (var cursor = plan.open(row)) {
+			while (cursor.next()) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	@Test
 	void numericValuesInMixedUnionRemainTermExactPrimitiveRows() {
 		BindingSetAssignment numeric = values("name", INTEGER_ONE);
 		Union mixed = new Union(numeric,

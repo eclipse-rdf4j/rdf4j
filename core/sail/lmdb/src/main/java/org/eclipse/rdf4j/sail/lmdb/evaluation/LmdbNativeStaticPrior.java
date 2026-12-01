@@ -17,14 +17,28 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Nanoseconds per physical feature, fixed for the process and checked in. It turns a {@link LmdbNativeCostQuote} into a
  * time interval that candidates of different families can be compared on. The coefficients marked measured come from
  * the regret harness fits ({@code scripts/lmdb-fit-prior.py}) on an Apple silicon developer machine.
  */
-final class LmdbNativeStaticPrior {
+@InternalUseOnly
+public final class LmdbNativeStaticPrior {
 
 	static final LmdbNativeStaticPrior DEFAULT = new LmdbNativeStaticPrior(defaultCoefficients());
+
+	/** Converts an expected native duration into the packed planner's additive interpreted-row work unit. */
+	public static double interpretedRowWork(double nanos) {
+		return nanos / DEFAULT.coefficient(LmdbNativeCostVector.Feature.INTERPRETED_ROW);
+	}
+
+	/** Expresses a packed objective in the native selector's nanoseconds. */
+	public static double modeledNanos(double interpretedRowWork) {
+		return Math.min(Double.MAX_VALUE,
+				interpretedRowWork * DEFAULT.coefficient(LmdbNativeCostVector.Feature.INTERPRETED_ROW));
+	}
 
 	private static double[] defaultCoefficients() {
 		double[] result = new double[LmdbNativeCostVector.Feature.values().length];
@@ -275,7 +289,9 @@ final class LmdbNativeStaticPrior {
 		if (Double.isNaN(perTable)) {
 			return LmdbNativeCostVector.zero();
 		}
-		return LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE, perTable * (workers - 1));
+		// Worker assignment and key overlap determine how many states actually collide.
+		return LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.GROUP_UPDATE, 0D,
+				perTable * (workers - 1), LmdbNativeCostQuote.UNBOUNDED_COUNT);
 	}
 
 	static double measuredParallelSpeedup(String tag, int workers) {

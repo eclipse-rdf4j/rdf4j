@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterOptimizer;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -49,6 +50,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -299,24 +302,40 @@ public class LmdbNativeQueryExplanationTest {
 				.contains("ExactDomainDrive(slot=");
 	}
 
-	@Test
-	public void exactDomainDriveSurvivesMinus() {
+	@ParameterizedTest(name = "retain physical MINUS = {0}")
+	@ValueSource(booleans = { false, true })
+	public void exactDomainDriveSurvivesMinus(boolean physicalMinus) {
 		addItemNames();
+		if (physicalMinus) {
+			// Keep ordinary filter placement but isolate the physical MINUS from the logical NOT EXISTS rewrite.
+			store.getEvaluationStrategyFactory().setOptimizerPipeline(() -> List.of(new FilterOptimizer()));
+		}
 		try (SailRepositoryConnection conn = repository.getConnection()) {
 			ValueFactory vf = conn.getValueFactory();
 			conn.add(vf.createIRI(EX, "item1"), vf.createIRI(EX, "blocked"), vf.createIRI(EX, "reason1"));
 		}
+		// The filter-only pipeline retains the statement order. Start its left input at the exact domain.
+		String left = physicalMinus ? "?s ex:name ?name ; a ex:Item" : "?s a ex:Item ; ex:name ?name";
 		String query = "PREFIX ex: <" + EX + ">\n"
-				+ "SELECT ?s WHERE { ?s a ex:Item ; ex:name ?name . "
+				+ "SELECT ?s WHERE { " + left + " . "
 				+ "MINUS { ?s ex:blocked ?reason ; ex:name ?name } "
 				+ "FILTER(?name = \"Item 1\" || ?name = \"Item 2\") }";
 
-		String rendered = explain(Explanation.Level.Optimized, query).toString();
-
-		assertThat(rendered)
-				.as("an exact domain above MINUS must still drive the left inverse access")
-				.contains("Minus(")
-				.contains("ExactDomainDrive(slot=");
+		String rendered = explain(Explanation.Level.Telemetry, query).toString();
+		if (physicalMinus) {
+			assertThat(planSection(rendered, "Minus(left=", ", right="))
+					.startsWith("MultiJoin(order=[ExactDomainDrive(slot=?name#");
+		}
+		assertThat(rendered).contains("ExactDomainDrive(slot=?name#")
+				.as("the selected access probes an exact object with the subject unbound")
+				.containsPattern("outcome: SELECTED\\R[^\\r\\n]*\\R"
+						+ "\\h+where: Pattern\\([^\\r\\n]*o=\\?name#\\d+=const\\([^\\r\\n]*\\R"
+						+ "\\h+requestedOrder:[^\\r\\n]*\\R\\h+subject: UNBOUND");
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			assertThat(QueryResults.asList(conn.prepareTupleQuery(query).evaluate()))
+					.extracting(row -> row.getValue("s"))
+					.containsExactly(conn.getValueFactory().createIRI(EX, "item2"));
+		}
 	}
 
 	@Test

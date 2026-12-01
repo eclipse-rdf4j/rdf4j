@@ -22,10 +22,19 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 final class LmdbPhysicalCostObjective {
 
 	private final LmdbEstimatorRuntime runtime;
+	private final int planeMask;
+	private final LmdbStatementIndexSelection statementIndexes;
 	private final Map<String, TripleStore.IndexCostProfile> indexProfiles = new HashMap<>();
 
 	LmdbPhysicalCostObjective(LmdbEstimatorRuntime runtime) {
+		this(runtime, 0, null);
+	}
+
+	LmdbPhysicalCostObjective(LmdbEstimatorRuntime runtime, int planeMask,
+			LmdbStatementIndexSelection statementIndexes) {
 		this.runtime = runtime;
+		this.planeMask = planeMask;
+		this.statementIndexes = statementIndexes;
 	}
 
 	double score(PackedCostEstimate estimate) {
@@ -57,7 +66,11 @@ final class LmdbPhysicalCostObjective {
 		double randomSeekMultiplier = 1.0d;
 		if (indexName != null && !indexName.isBlank()
 				&& (sequentialRows > 0.0d || randomSeeks > 0.0d)) {
-			TripleStore.IndexCostProfile profile = indexProfiles.computeIfAbsent(indexName, this::loadProfile);
+			TripleStore.IndexCostProfile profile = statementIndexes == null ? cachedProfile(indexName)
+					: statementIndexes.admittedProfile(indexName);
+			if (profile == null) {
+				return Double.NaN;
+			}
 			sequentialMultiplier = profile.sequentialWorkPerRow();
 			randomSeekMultiplier = profile.randomSeekWork();
 		}
@@ -76,8 +89,21 @@ final class LmdbPhysicalCostObjective {
 	private static double project(double sequentialMultiplier, double randomSeekMultiplier, double sequentialRows,
 			double randomSeeks, double iteratorOpens, double expressionEvaluations, double hashBuildRows,
 			double hashProbeRows, double pathExpansions, double resultRows, double remoteCalls, double peakMemoryRows) {
-		double objective = saturatedMultiply(sequentialRows, sequentialMultiplier);
-		objective = saturatedAdd(objective, saturatedMultiply(randomSeeks, randomSeekMultiplier));
+		return completeTraversal(
+				indexTraversalCost(sequentialMultiplier, randomSeekMultiplier, sequentialRows, randomSeeks),
+				iteratorOpens, expressionEvaluations, hashBuildRows, hashProbeRows, pathExpansions, resultRows,
+				remoteCalls, peakMemoryRows);
+	}
+
+	static double statementSourceCost(PackedCostEstimate estimate, double traversal) {
+		return completeTraversal(traversal, estimate.iteratorOpens(), estimate.expressionEvaluations(),
+				estimate.hashBuildRows(), estimate.hashProbeRows(), estimate.pathExpansions(), estimate.resultRows(),
+				estimate.remoteCalls(), estimate.peakMemoryRows());
+	}
+
+	private static double completeTraversal(double objective, double iteratorOpens, double expressionEvaluations,
+			double hashBuildRows, double hashProbeRows, double pathExpansions, double resultRows, double remoteCalls,
+			double peakMemoryRows) {
 		objective = saturatedAdd(objective, iteratorOpens);
 		objective = saturatedAdd(objective, expressionEvaluations);
 		objective = saturatedAdd(objective, hashBuildRows);
@@ -88,9 +114,31 @@ final class LmdbPhysicalCostObjective {
 		return saturatedAdd(objective, peakMemoryRows);
 	}
 
-	private TripleStore.IndexCostProfile loadProfile(String indexName) {
+	static double indexTraversalCost(TripleStore.IndexCostProfile profile, double visitedRows, double seeks) {
+		return indexTraversalCost(profile.sequentialWorkPerRow(), profile.randomSeekWork(), visitedRows, seeks);
+	}
+
+	static double statementIndexCost(TripleStore.IndexCostProfile profile, PackedCostEstimate estimate,
+			double visits, double seeks) {
+		return project(profile.sequentialWorkPerRow(), profile.randomSeekWork(), visits,
+				seeks, estimate.iteratorOpens(), estimate.expressionEvaluations(),
+				estimate.hashBuildRows(), estimate.hashProbeRows(), estimate.pathExpansions(), estimate.resultRows(),
+				estimate.remoteCalls(), estimate.peakMemoryRows());
+	}
+
+	private static double indexTraversalCost(double rowPrice, double seekPrice, double visitedRows, double seeks) {
+		return saturatedAdd(saturatedMultiply(visitedRows, rowPrice), saturatedMultiply(seeks, seekPrice));
+	}
+
+	private TripleStore.IndexCostProfile cachedProfile(String indexName) {
+		if (indexProfiles.containsKey(indexName)) {
+			return indexProfiles.get(indexName);
+		}
 		try {
-			return runtime.indexCostProfile(indexName);
+			TripleStore.IndexCostProfile profile = planeMask == 0 ? runtime.indexCostProfile(indexName)
+					: runtime.indexCostProfile(indexName, planeMask);
+			indexProfiles.put(indexName, profile);
+			return profile;
 		} catch (IOException failure) {
 			throw new PackedCostSessionFailure("lmdb_index_cost_profile_failed:" + indexName, failure);
 		}

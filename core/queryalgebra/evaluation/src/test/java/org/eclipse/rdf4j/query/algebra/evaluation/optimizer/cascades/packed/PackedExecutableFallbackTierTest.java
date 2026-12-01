@@ -15,11 +15,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.List;
+import java.util.Set;
+
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.junit.jupiter.api.Test;
 
 class PackedExecutableFallbackTierTest {
@@ -92,12 +99,67 @@ class PackedExecutableFallbackTierTest {
 				"the unpriced written join reports an unavailable cost instead of the isolated right-hand price");
 	}
 
+	@Test
+	void reorderableJoinComparesItsWrittenDependentAccessWithOtherOrders() {
+		SelectedWrittenJoin selected = searchWrittenJoin(Long.MAX_VALUE, true, pattern("person", "left"),
+				pattern("person", "right"));
+
+		assertTrue(selected.rootCandidates() > 1, "the search explored alternatives to the written join");
+		assertEquals(4.0d, selected.writtenCost(), 0.0d,
+				"price the written access from its actual prefix even when another order also has a price");
+		assertEquals(PackedWinnerTable.COSTED, selected.writtenTier());
+	}
+
+	@Test
+	void anUnansweredContextualCallbackCannotPriceABoundWrittenAccess() {
+		SelectedWrittenJoin selected = searchWrittenJoin(Long.MAX_VALUE, true, pattern("person", "left"),
+				pattern("person", "right"), false);
+
+		assertTrue(Double.isNaN(selected.writtenCost()),
+				"seeding a callback with isolated rows does not establish a price for the bound RHS");
+	}
+
+	@Test
+	void nullablePrefixDoesNotCertifyAUniformDependentPrice() {
+		BindingSetAssignment left = new BindingSetAssignment();
+		left.setDeclaredBindingNames(Set.of("person"));
+		left.setBindingSets(List.of(EmptyBindingSet.getInstance(),
+				new ListBindingSet(List.of("person"), SimpleValueFactory.getInstance().createIRI("urn:one"))));
+
+		SelectedWrittenJoin selected = searchWrittenJoin(Long.MAX_VALUE, true, left, pattern("person", "right"));
+
+		assertTrue(Double.isNaN(selected.writtenCost()),
+				"the two left rows require different bound and unbound accesses without a qualified mixed price");
+	}
+
+	@Test
+	void disjointAndIndependentlyEvaluatedInputsKeepTheirIsolatedPrice() {
+		StatementPattern independent = pattern("person", "right");
+		independent.setVariableScopeChange(true);
+		for (StatementPattern right : List.of(pattern("other", "right"), independent)) {
+			SelectedWrittenJoin selected = searchWrittenJoin(Long.MAX_VALUE, true, pattern("person", "left"), right);
+			assertTrue(Double.isFinite(selected.writtenCost()), "the isolated RHS is sufficient for this access");
+			assertEquals(2.0d, selected.writtenRightCost(), 0.0d);
+		}
+	}
+
+	private static StatementPattern pattern(String subject, String predicate) {
+		return new StatementPattern(Var.of(subject),
+				Var.of(predicate + "Predicate", SimpleValueFactory.getInstance().createIRI("urn:" + predicate)),
+				Var.of(predicate + "Value"));
+	}
+
 	private static SelectedWrittenJoin searchWrittenJoin(long workLimit) {
-		SimpleValueFactory values = SimpleValueFactory.getInstance();
-		StatementPattern left = new StatementPattern(Var.of("person"),
-				Var.of("leftPredicate", values.createIRI("urn:left")), Var.of("leftValue"));
-		StatementPattern right = new StatementPattern(Var.of("person"),
-				Var.of("rightPredicate", values.createIRI("urn:right")), Var.of("rightValue"));
+		return searchWrittenJoin(workLimit, false, pattern("person", "left"), pattern("person", "right"));
+	}
+
+	private static SelectedWrittenJoin searchWrittenJoin(long workLimit, boolean reorderings, TupleExpr left,
+			TupleExpr right) {
+		return searchWrittenJoin(workLimit, reorderings, left, right, true);
+	}
+
+	private static SelectedWrittenJoin searchWrittenJoin(long workLimit, boolean reorderings, TupleExpr left,
+			TupleExpr right, boolean priceBoundInput) {
 		PackedQuery query = PackedQueryCodec.encodeForPlanning(new Join(left, right));
 		int relationCount = query.relationCount();
 		PackedMemo memo = new PackedMemo(query, query.symbolCount(), relationCount, relationCount, 4, relationCount,
@@ -116,7 +178,9 @@ class PackedExecutableFallbackTierTest {
 
 			@Override
 			public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
-				output.setContextualRows(1.0d, 1.0d);
+				if (priceBoundInput) {
+					output.setContextualRows(1.0d, 1.0d);
+				}
 			}
 
 			@Override
@@ -125,22 +189,27 @@ class PackedExecutableFallbackTierTest {
 		};
 		try (EventSourcingPackedCostSession recordedCosts = new EventSourcingPackedCostSession(nativeCosts, query)) {
 			PackedIncumbentSearch search = PackedIncumbentSearch.forSession(query, memo,
-					new PackedSearchBudget(workLimit, Long.MAX_VALUE), false, recordedCosts);
+					new PackedSearchBudget(workLimit, Long.MAX_VALUE), reorderings, recordedCosts);
 
 			int rootWinnerId = search.build();
 			PackedMemo.PackedDecisionDraft decisions = memo.decisionDraft(rootWinnerId);
-			for (int candidate = decisions.decisionStarts()[0]; candidate < decisions
+			int written = decisions.decisionStarts()[0];
+			for (int candidate = written; candidate < decisions
 					.decisionStarts()[1]; candidate++) {
 				if (decisions.selectedByPolicy()[candidate] != 0) {
 					return new SelectedWrittenJoin(Byte.toUnsignedInt(decisions.comparisonTiers()[candidate]),
-							memo.winnerTotalCost(rootWinnerId));
+							memo.winnerTotalCost(rootWinnerId), decisions.decisionStarts()[1] - written,
+							decisions.candidateCosts()[written],
+							Byte.toUnsignedInt(decisions.comparisonTiers()[written]),
+							decisions.candidateChildCosts()[decisions.candidateChildStarts()[written] + 1]);
 				}
 			}
 		}
 		throw new AssertionError("the search selected no root candidate");
 	}
 
-	private record SelectedWrittenJoin(int tier, double totalCost) {
+	private record SelectedWrittenJoin(int tier, double totalCost, int rootCandidates, double writtenCost,
+			int writtenTier, double writtenRightCost) {
 	}
 
 	@Test

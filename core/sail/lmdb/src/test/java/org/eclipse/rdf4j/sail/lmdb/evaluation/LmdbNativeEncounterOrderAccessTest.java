@@ -16,12 +16,92 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.junit.jupiter.api.Test;
 
 class LmdbNativeEncounterOrderAccessTest {
+
+	@Test
+	void aCorrelatedBindingChangeCanReuseTheOperatorsStatementProbe() throws Exception {
+		TrackingSource source = new TrackingSource();
+		RowState row = unknownRow(source, Map.of("s", 0, "o", 1));
+		row.slots[0] = 1L;
+		row.recomputeBoundMask();
+		var selection = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		selection.setSelectedStatementIndex("posc", 2);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "posc", null, 1D, null, source, selection);
+		AtomicInteger repositions = new AtomicInteger();
+		try (var probe = new NativeLmdbQuerySource.NativeProbe() {
+			@Override
+			public RecordIterator open(long s, long p, long o, long c) {
+				assertThat(s).isEqualTo(1L);
+				assertThat(p).isEqualTo(7L);
+				repositions.incrementAndGet();
+				return TrackingSource.singleRow();
+			}
+
+			@Override
+			public void close() {
+			}
+		}) {
+			for (int i = 0; i < 3; i++) {
+				try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+					assertThat(cursor.next()).containsExactly(1L, 7L, 2L, 0L);
+					assertThat(cursor.next()).isNull();
+				}
+			}
+		}
+		assertThat(repositions.get()).isEqualTo(3);
+		assertThat(source.candidateRequests).isZero();
+	}
+
+	@Test
+	void aPlannedNamedIndexCanReuseTheOperatorsStatementProbe() throws Exception {
+		TrackingSource source = new TrackingSource();
+		RowState row = unknownRow(source, Map.of("s", 0, "o", 1));
+		row.slots[0] = 1L;
+		row.recomputeBoundMask();
+		var selection = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		selection.setSelectedStatementIndex("psoc", 3);
+		var pattern = new PatternPlan(Term.slot(0), Term.constant(7L), Term.slot(1), Term.unbound(),
+				ContextConstraint.UNRESTRICTED, false, null, "psoc", null, 1D, null, source, selection);
+		AtomicInteger repositions = new AtomicInteger();
+		try (var probe = new NativeLmdbQuerySource.NativeProbe() {
+			@Override
+			public RecordIterator tryOpenIndex(String index, long s, long p, long o, long c,
+					NativeLmdbQuerySource.AdjacencyAccessObserver observer) {
+				assertThat(index).isEqualTo("psoc");
+				assertThat(s).isEqualTo(1L);
+				assertThat(p).isEqualTo(7L);
+				repositions.incrementAndGet();
+				return TrackingSource.singleRow();
+			}
+
+			@Override
+			public RecordIterator open(long s, long p, long o, long c) {
+				throw new AssertionError("A matched selected index has its own retained cursor");
+			}
+
+			@Override
+			public void close() {
+			}
+		}) {
+			for (int i = 0; i < 3; i++) {
+				try (PatternCursor cursor = pattern.openRaw(row, probe)) {
+					assertThat(cursor.next()).containsExactly(1L, 7L, 2L, 0L);
+					assertThat(cursor.next()).isNull();
+				}
+			}
+		}
+		assertThat(repositions.get()).isEqualTo(3);
+		assertThat(source.candidateRequests).isZero();
+	}
 
 	@Test
 	void encounterOrderFallbackUsesCandidateCapableSourceRequest() throws Exception {

@@ -104,9 +104,18 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 
 	private void assertOptionalConditionFrame(boolean mixed, OptionalRightContract contract, boolean nested)
 			throws Exception {
+		assertOptionalConditionFrame(mixed, contract, nested, false);
+		if (contract == OptionalRightContract.VOLATILE_LATERAL) {
+			assertOptionalConditionFrame(mixed, contract, nested, true);
+		}
+	}
+
+	private void assertOptionalConditionFrame(boolean mixed, OptionalRightContract contract, boolean nested,
+			boolean compatibleLateralOutput) throws Exception {
 		SimpleValueFactory factory = SimpleValueFactory.getInstance();
 		IRI oldValue = factory.createIRI("urn:old");
 		IRI newValue = factory.createIRI("urn:new");
+		IRI leftValue = compatibleLateralOutput ? newValue : oldValue;
 		AtomicInteger callbacks = new AtomicInteger();
 		Function effect = new Function() {
 			@Override
@@ -132,7 +141,7 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 			for (boolean accepted : List.of(true, false)) {
 				BindingSetAssignment left = new BindingSetAssignment();
 				left.setDeclaredBindingNames(Set.of("x"));
-				left.setBindingSets(List.of(new ListBindingSet(List.of("x"), oldValue)));
+				left.setBindingSets(List.of(new ListBindingSet(List.of("x"), leftValue)));
 				BindingSetAssignment rightRows = new BindingSetAssignment();
 				rightRows.setDeclaredBindingNames(Set.of("y"));
 				rightRows.setBindingSets(List.of(new ListBindingSet(List.of("y"), factory.createLiteral(1)),
@@ -151,8 +160,9 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 							new ExtensionElem(new ValueConstant(newValue), "x"),
 							new ExtensionElem(new FunctionCall(effect.getURI(), Var.of("y")), "effect"));
 				}
-				SameTerm readsX = new SameTerm(Var.of("x"), new ValueConstant(
-						accepted == mixed ? newValue : oldValue));
+				boolean readsNewValue = compatibleLateralOutput || mixed;
+				IRI conditionValue = accepted == readsNewValue ? newValue : oldValue;
+				SameTerm readsX = new SameTerm(Var.of("x"), new ValueConstant(conditionValue));
 				LeftJoin original = new LeftJoin(left, right, mixed ? new And(readsX, new Bound(Var.of("y"))) : readsX);
 				assertThat(QueryEvaluationUtility.isRepeatable(effect, QueryExecutionPolicy.DEFAULT))
 						.isEqualTo(contract == OptionalRightContract.DEFAULT_REPEATABLE);
@@ -170,7 +180,9 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 				TupleExpr unoptimized = nested ? new QueryRoot(original.clone()) : original.clone();
 				List<BindingSet> expected = evaluate(unoptimized);
 				assertThat(callbacks).hasValue(expectedCallbacks);
-				boolean matches = accepted && contract != OptionalRightContract.VOLATILE_INDEPENDENT;
+				// The enclosing OPTIONAL joins the LATERAL result by compatibility on its shared x.
+				boolean matches = accepted
+						&& (contract == OptionalRightContract.DEFAULT_REPEATABLE || compatibleLateralOutput);
 				if (matches) {
 					assertThat(expected).hasSize(3).allSatisfy(row -> {
 						assertThat(row.getValue("x")).isEqualTo(newValue);
@@ -178,7 +190,7 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 					});
 				} else {
 					assertThat(expected).singleElement().satisfies(row -> {
-						assertThat(row.getValue("x")).isEqualTo(oldValue);
+						assertThat(row.getValue("x")).isEqualTo(leftValue);
 						assertThat(row.hasBinding("y")).isFalse();
 					});
 				}
@@ -189,7 +201,7 @@ public class ConjunctiveConstraintSplitterTest extends QueryOptimizerTest {
 										newValue, factory.createLiteral(2), factory.createLiteral(true)),
 								new ListBindingSet(List.of("x", "y", "effect"),
 										newValue, factory.createLiteral(3), factory.createLiteral(true)))
-						: List.of(new ListBindingSet(List.of("x"), oldValue));
+						: List.of(new ListBindingSet(List.of("x"), leftValue));
 				assertThat(expected).containsExactlyInAnyOrderElementsOf(exactBag);
 				TupleExpr optimized = nested ? new QueryRoot(original.clone()) : original.clone();
 				getOptimizer().optimize(optimized, null, EmptyBindingSet.getInstance());

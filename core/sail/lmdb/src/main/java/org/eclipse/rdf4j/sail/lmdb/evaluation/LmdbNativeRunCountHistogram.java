@@ -259,11 +259,16 @@ final class LmdbNativeRunCountHistogram implements NativeAggregateAlternative {
 	}
 
 	private boolean adjacencyEligible() {
-		int[] fields = plan.prefixFields();
 		return subj == LmdbNativeAggregateCompiler.UNKNOWN && pred == LmdbNativeAggregateCompiler.UNKNOWN
-				&& obj == LmdbNativeAggregateCompiler.UNKNOWN && fields.length == 1
-				&& fields[0] == org.eclipse.rdf4j.sail.lmdb.TripleIndex.SUBJ_IDX && !plan.hasKeyRange()
-				&& plan.acceptedContexts() == null && !plan.namedContextsOnly();
+				&& obj == LmdbNativeAggregateCompiler.UNKNOWN && hasUnrestrictedSubjectRuns(plan);
+	}
+
+	static boolean hasUnrestrictedSubjectRuns(LmdbPrefixRunPlan plan) {
+		if (plan == null || plan.hasKeyRange() || plan.acceptedContexts() != null || plan.namedContextsOnly()) {
+			return false;
+		}
+		int[] fields = plan.prefixFields();
+		return fields.length == 1 && fields[0] == org.eclipse.rdf4j.sail.lmdb.TripleIndex.SUBJ_IDX;
 	}
 
 	private static void collect(LmdbPrefixRunCursor cursor, LongHistogram histogram) throws IOException {

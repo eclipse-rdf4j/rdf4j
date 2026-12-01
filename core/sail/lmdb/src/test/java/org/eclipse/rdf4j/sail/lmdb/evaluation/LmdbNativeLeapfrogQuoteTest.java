@@ -104,6 +104,17 @@ class LmdbNativeLeapfrogQuoteTest {
 	}
 
 	@Test
+	@org.junitpioneer.jupiter.SetSystemProperty(key = "rdf4j.lmdb.wcoj.directFrontiers.enabled", value = "false")
+	void disabledDirectFrontiersPriceTheSameStoreSortsAsAnUnavailablePlane() {
+		var profile = LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L);
+		var planned = quote(triangleStats(true), profile).vector();
+		var fallback = quote(triangleStats(false), profile).vector();
+		assertThat(planned.expected(Feature.SORT_N_LOG2_N)).isPositive()
+				.isEqualTo(fallback.expected(Feature.SORT_N_LOG2_N));
+		assertThat(planned.expected(Feature.INDEX_SEEK)).isEqualTo(fallback.expected(Feature.INDEX_SEEK));
+	}
+
+	@Test
 	void lmdbFrontiersCollectAndSortTheirRows() {
 		LmdbNativeLeapfrogQuote.Quote quote = quote(triangleStats(false),
 				LmdbNativeFactorizedQuoteTest.coveringProfile(100_000L));

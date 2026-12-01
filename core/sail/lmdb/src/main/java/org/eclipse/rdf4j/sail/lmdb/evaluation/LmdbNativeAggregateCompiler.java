@@ -407,11 +407,12 @@ final class LmdbNativeAggregateCompiler {
 			return fallback;
 		}
 		if (!QueryEvaluationUtility.hasUnpinnedFunctions(expr)) {
-			return prepare.apply(expr);
+			return QueryEvaluationUtility.requiresIndependentMinusReplay(expr) ? fallback : prepare.apply(expr);
 		}
 		TupleExpr bound = expr.clone();
 		QueryEvaluationUtility.pinPreparedFunctions(bound);
-		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)) {
+		if (QueryEvaluationUtility.hasScopedExtensionFunctions(bound)
+				|| QueryEvaluationUtility.requiresIndependentMinusReplay(bound)) {
 			return fallback;
 		}
 		NativeGraphFusion.linkLogicalOrigins(expr, bound);
@@ -421,7 +422,8 @@ final class LmdbNativeAggregateCompiler {
 
 	private static CompileResult compileBound(TupleExpr expr, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean rootEvaluation,
-			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames, boolean finalTupleResult) {
+			Set<String> inheritedFrameInputNames, Set<String> inheritedLateralFrameInputNames,
+			boolean finalTupleResult) {
 		if (OrderedEvaluation.isRequired(expr)) {
 			return new CompileResult(null, null, false, false);
 		}
@@ -429,12 +431,21 @@ final class LmdbNativeAggregateCompiler {
 			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
 		}
 		NativeGraphFusion.Prepared physical = NativeGraphFusion.prepare(expr, context, strategy);
+		NativeContextSelection.Guard guard = NativeContextSelection.Guard.of(physical.guardedSelectors());
+		if (guard == null && NativeContextSelection.frameSuppliesGuardedSelector(inheritedFrameInputNames,
+				inheritedLateralFrameInputNames)) {
+			return new CompileResult(null, LmdbNativeExplain.KIND_ROW, false, false);
+		}
 		CompileResult result = NativeSubSelectScopeBoundaryStep.Templates.during(physical.expression(), strategy,
 				() -> strategy.withValuePositions(physical.positions(),
-						() -> compilePhysical(physical.expression(), context, strategy, source, rootEvaluation,
-								inheritedFrameInputNames, inheritedLateralFrameInputNames, finalTupleResult)));
-		if (result.step == null && physical.expression() != expr
-				&& !NativeContextSelection.supports(physical.expression(), context)) {
+						() -> NativeContextSelection.withGuard(guard,
+								() -> compilePhysical(physical.expression(), context, strategy, source,
+										rootEvaluation, inheritedFrameInputNames, inheritedLateralFrameInputNames,
+										finalTupleResult))));
+		if (guard != null && guard.declined()
+				|| result.step == null && physical.expression() != expr
+						&& !NativeContextSelection.withGuard(guard,
+								() -> NativeContextSelection.supports(physical.expression(), context))) {
 			return NativeGraphFusion.withSemanticBoundaries(
 					() -> compile(expr, context, strategy, source, rootEvaluation, inheritedFrameInputNames,
 							inheritedLateralFrameInputNames, finalTupleResult));

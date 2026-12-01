@@ -26,6 +26,23 @@ class LmdbNativeSelectorTest {
 
 	private static final LmdbNativeStaticPrior PRIOR = LmdbNativeStaticPrior.DEFAULT;
 
+	@Test
+	void candidateWithASeparateInputPaysItsForecastWithoutGainingADominanceProof() {
+		var reducer = candidate("smallReducer", 1d, 1d, 1d);
+		var complete = candidate("completeProducer", 5d, 5d, 5d);
+		var local = new LmdbNativePricedStrategy.Offer(reducer.id(), reducer.quote(), 12d);
+		var ranked = LmdbNativeSelector.rank(List.of(local, complete), PRIOR, -1d);
+		assertThat(ranked.winner()).isEqualTo(1);
+		assertThat(ranked.nanos()[0].high()).isEqualTo(Double.POSITIVE_INFINITY);
+		assertThat(ranked.eliminatedBy()[1]).isNull();
+		double sourceNanos = 12d * PRIOR.coefficient(Feature.INTERPRETED_ROW);
+		assertThat(ranked.expectedNanos()[0]).isEqualTo(PRIOR.expected(reducer.quote().total()) + sourceNanos);
+		var zero = new LmdbNativePricedStrategy.Offer(reducer.id(), reducer.quote(), 0d);
+		var forecast = LmdbNativeSelector.rank(List.of(zero, complete), PRIOR, -1d);
+		assertThat(forecast.winner()).isZero();
+		assertThat(forecast.eliminatedBy()[1]).as("a zero source forecast cannot prove a zero upper bound").isNull();
+	}
+
 	private static LmdbNativeCandidate<String> candidate(String id, double low, double expected, double high) {
 		// This synthetic fixture proves its output count, so interval-dominance tests have a finite total ceiling.
 		LmdbNativeCostQuote quote = LmdbNativeCostQuote.streaming(

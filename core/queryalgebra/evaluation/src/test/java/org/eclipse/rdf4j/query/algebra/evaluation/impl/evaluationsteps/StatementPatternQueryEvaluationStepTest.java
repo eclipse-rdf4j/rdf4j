@@ -16,6 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -647,7 +648,7 @@ class StatementPatternQueryEvaluationStepTest {
 				throw cleanupFailure;
 			}
 		};
-		var tripleSource = mock(TripleSource.class);
+		var tripleSource = mock(TripleSource.class, CALLS_REAL_METHODS);
 		doReturn(scan).when(tripleSource).getStatements(subject, predicate, object);
 		var pattern = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS, Var.of("s"), Var.of("p"),
 				Var.of("o"), Var.of("g"));
@@ -685,7 +686,7 @@ class StatementPatternQueryEvaluationStepTest {
 				throw cleanupFailure;
 			}
 		};
-		var tripleSource = mock(TripleSource.class);
+		var tripleSource = mock(TripleSource.class, CALLS_REAL_METHODS);
 		when(tripleSource.getValueFactory()).thenReturn(vf);
 		doReturn(scan).when(tripleSource).getStatements(subject, predicate, object);
 		var context = new QueryEvaluationContext.Minimal(null) {

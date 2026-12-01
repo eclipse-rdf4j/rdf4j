@@ -247,7 +247,7 @@ public class TripleIndex {
 	 * Encodes whether each ID is non-negative: bits 0..3 represent subject, predicate, object and context. In
 	 * particular, zero is bound and every negative ID is unbound, not just -1.
 	 */
-	static int boundMask(long subj, long pred, long obj, long context) {
+	public static int boundMask(long subj, long pred, long obj, long context) {
 		int unboundMask = (int) ((subj >>> 63) | ((pred >>> 62) & 2) | ((obj >>> 61) & 4)
 				| ((context >>> 60) & 8));
 		return unboundMask ^ (BOUND_PATTERN_COUNT - 1);

@@ -91,12 +91,16 @@ final class PackedCostVectorArena {
 		}
 	}
 
+	static boolean validInterval(int axis, double lower, double point, double upper) {
+		return Double.isFinite(point) && lower >= 0 && lower <= point && point <= upper
+				&& (Double.isFinite(upper) || axis == PackedCostDimensionRegistry.PEAK_MEMORY_BYTES);
+	}
+
 	void setBuilderInterval(int dimensionId, double lowerValue, double pointValue, double upperValue,
 			int lineageId) {
 		checkDimensionId(dimensionId);
-		if (!Double.isFinite(lowerValue) || !Double.isFinite(pointValue) || !Double.isFinite(upperValue)
-				|| lowerValue < 0.0d || lowerValue > pointValue || pointValue > upperValue || lineageId < 0) {
-			throw new IllegalArgumentException("cost interval must be finite, non-negative, ordered, and lineaged");
+		if (!validInterval(dimensionId, lowerValue, pointValue, upperValue) || lineageId < 0) {
+			throw new IllegalArgumentException("invalid physical cost interval");
 		}
 		if (lowerValue != upperValue && builderLower == null) {
 			materializeBuilderIntervals();
@@ -425,7 +429,9 @@ final class PackedCostVectorArena {
 		long dimensions = 1L + (estimate.hasExplicitPhysicalCost() ? 10L : 0L)
 				+ (estimate.hasDependentCostComponents() ? 14L : 0L);
 		work.require(builderResetWork() + dimensions);
-		buildEstimate(estimate, true);
+		if (!buildEstimate(estimate, true, work, memory)) {
+			return 0;
+		}
 		return internBuilder(work, memory, resultBytes);
 	}
 
@@ -434,11 +440,12 @@ final class PackedCostVectorArena {
 	}
 
 	private int importEstimate(PackedCostEstimate estimate, boolean quantities) {
-		buildEstimate(estimate, quantities);
+		buildEstimate(estimate, quantities, null, null);
 		return internBuilder();
 	}
 
-	private void buildEstimate(PackedCostEstimate estimate, boolean quantities) {
+	private boolean buildEstimate(PackedCostEstimate estimate, boolean quantities, PackedProviderWork work,
+			PackedProviderMemory memory) {
 		if (estimate == null) {
 			throw new NullPointerException("estimate");
 		}
@@ -477,6 +484,18 @@ final class PackedCostVectorArena {
 					estimate.materializationLookups());
 			setBuilderFinite(PackedCostDimensionRegistry.SPILL_WORK, estimate.memorySpillWork());
 		}
+		double peak = estimate.peakMemoryBytes();
+		if (!Double.isFinite(peak)) {
+			return true;
+		}
+		double lower = estimate.peakMemoryBytesLower();
+		double upper = estimate.peakMemoryBytesUpper();
+		if (work != null) {
+			return setBuilderInterval(PackedCostDimensionRegistry.PEAK_MEMORY_BYTES, lower, peak, upper,
+					MIXED_LINEAGE_ID, work, memory);
+		}
+		setBuilderInterval(PackedCostDimensionRegistry.PEAK_MEMORY_BYTES, lower, peak, upper, MIXED_LINEAGE_ID);
+		return true;
 	}
 
 	/** Reconstructs the quantity view of an imported estimate without trusting its legacy CPU price carrier. */
@@ -531,6 +550,13 @@ final class PackedCostVectorArena {
 	long knownMask(int vectorId) {
 		checkVectorId(vectorId);
 		return knownMasks[vectorId];
+	}
+
+	/** Two independently incomplete memory surveys cannot establish equivalent resource behavior. */
+	boolean comparableEquality(int left, int right) {
+		int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		return (!isKnown(left, peak) || lineageId(left, peak) != MIXED_LINEAGE_ID
+				&& upper(left, peak) != Double.POSITIVE_INFINITY) && equalVector(left, right);
 	}
 
 	boolean equalVector(int leftVectorId, int rightVectorId) {
@@ -600,7 +626,7 @@ final class PackedCostVectorArena {
 			int dimensionId = Long.numberOfTrailingZeros(knownMask) + 1;
 			int leftIndex = leftBase + dimensionId;
 			int rightIndex = rightBase + dimensionId;
-			if (lineageIds[leftIndex] == lineageIds[rightIndex]) {
+			if (lineageIds[leftIndex] == lineageIds[rightIndex] && lineageIds[leftIndex] != MIXED_LINEAGE_ID) {
 				if (lower[leftIndex] > lower[rightIndex]
 						|| point[leftIndex] > point[rightIndex]
 						|| upper[leftIndex] > upper[rightIndex]) {

@@ -175,6 +175,32 @@ final class LmdbStatementAccessArbiter {
 		private final double[] rateSums = new double[EVIDENCE_SLOTS];
 		private final double[] rateSquareSums = new double[EVIDENCE_SLOTS];
 		private final long[] regimes = new long[EVIDENCE_SLOTS];
+		/** Set once a candidate's first samples were dropped because its alternative was sampled after them. */
+		private final boolean[] remeasured = new boolean[EVIDENCE_SLOTS];
+		/**
+		 * Sampling the structurally preferred candidate again after measurements overruled it. A candidate that lost is
+		 * not selected, so nothing would correct its measured rate and one noisy period would overrule the preference
+		 * for good. After {@link #RESAMPLE_AFTER} warmed decisions lost in a row the preferred candidate is selected
+		 * for the next {@link #MIN_COMPLETIONS} decisions; the distance doubles while it keeps losing, up to
+		 * {@link #RESAMPLE_AFTER_MAX}, and starts over once it wins. Its new samples are kept apart and replace the old
+		 * ones when there are {@link #MIN_COMPLETIONS} of them, so a scan that never completes changes nothing. A
+		 * candidate measured more than {@link #RESAMPLE_MAX_RATIO} times slower is left alone.
+		 * <p>
+		 * The alternative is deliberately not sampled again while the preferred candidate holds: the rate of a scan is
+		 * not its whole price (the two sources deliver a root scan in different orders, which a top-K above it can pay
+		 * for several times over), so measurements get one bounded chance to overrule the preference, not a standing
+		 * one.
+		 */
+		private static final int RESAMPLE_AFTER = 64;
+		private static final int RESAMPLE_AFTER_MAX = 1024;
+		private static final double RESAMPLE_MAX_RATIO = 4D;
+		private final int[] losses = new int[EVIDENCE_SLOTS];
+		private final int[] resampleAfter = new int[EVIDENCE_SLOTS];
+		private final byte[] resampleRemaining = new byte[EVIDENCE_SLOTS];
+		private final boolean[] resampling = new boolean[EVIDENCE_SLOTS];
+		private final byte[] freshCompletions = new byte[EVIDENCE_SLOTS];
+		private final double[] freshRateSums = new double[EVIDENCE_SLOTS];
+		private final double[] freshRateSquareSums = new double[EVIDENCE_SLOTS];
 
 		synchronized Source choose(double adjacencyLow, double adjacencyHigh, int adjacencyKey,
 				double adjacencyWork, double lmdbLow, double lmdbHigh, int lmdbKey, double lmdbWork) {
@@ -184,11 +210,35 @@ final class LmdbStatementAccessArbiter {
 
 		synchronized Source choose(long regime, double adjacencyLow, double adjacencyHigh, int adjacencyKey,
 				double adjacencyWork, double lmdbLow, double lmdbHigh, int lmdbKey, double lmdbWork) {
+			if (adjacencyKey % TRAVERSAL_COUNT == TRAVERSAL_ROOT) {
+				// A root scan (the predicate bound, subject and object free) drives everything above it, and the two
+				// sources deliver it in different orders: by subject, or by object. What that order costs above the
+				// scan (a top-K, the locality of the probes it feeds) is no part of a measured scan rate, and a choice
+				// made from the samples of one store's first requests differs from one run to the next. A root scan
+				// therefore keeps the structural preference, and its alternative is never sampled.
+				return LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
+			}
 			boolean current = activate(adjacencyKey, regime) & activate(lmdbKey, regime);
 			if (!current) {
 				return LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
 			}
 			boolean warmed = completions[adjacencyKey] >= MIN_COMPLETIONS && completions[lmdbKey] >= MIN_COMPLETIONS;
+			if (warmed) {
+				// The structurally preferred candidate is sampled first, in the first requests of a store, and its
+				// alternative only after it. A rate of that first period (cold code, cold pages) is no comparison for
+				// a rate of the next one, and a candidate that lost is not sampled again, so it would keep that rate.
+				// Measure the candidate sampled first once more, now after the alternative.
+				Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
+				int preferredKey = preferred == Source.ADJACENCY ? adjacencyKey : lmdbKey;
+				int alternativeKey = preferred == Source.ADJACENCY ? lmdbKey : adjacencyKey;
+				if (alternativeSamples[alternativeKey] != 0L && !remeasured[preferredKey]) {
+					remeasured[preferredKey] = true;
+					completions[preferredKey] = 0L;
+					rateSums[preferredKey] = 0D;
+					rateSquareSums[preferredKey] = 0D;
+					warmed = false;
+				}
+			}
 			if (!warmed) {
 				Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
 				int preferredKey = preferred == Source.ADJACENCY ? adjacencyKey : lmdbKey;
@@ -211,9 +261,42 @@ final class LmdbStatementAccessArbiter {
 			double lmdbMean = mean(lmdbKey) * Math.max(1D, lmdbWork);
 			double adjacencyRadius = radius(adjacencyKey) * Math.max(1D, adjacencyWork);
 			double lmdbRadius = radius(lmdbKey) * Math.max(1D, lmdbWork);
-			return LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh,
+			Source winner = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh,
 					Math.max(0D, adjacencyMean - adjacencyRadius), adjacencyMean + adjacencyRadius,
 					Math.max(0D, lmdbMean - lmdbRadius), lmdbMean + lmdbRadius, true);
+			if (resampleRemaining[adjacencyKey] > 0) {
+				resampleRemaining[adjacencyKey]--;
+				return Source.ADJACENCY;
+			}
+			if (resampleRemaining[lmdbKey] > 0) {
+				resampleRemaining[lmdbKey]--;
+				return Source.LMDB;
+			}
+			int winnerKey = winner == Source.ADJACENCY ? adjacencyKey : lmdbKey;
+			int loserKey = winner == Source.ADJACENCY ? lmdbKey : adjacencyKey;
+			double winnerMean = winner == Source.ADJACENCY ? adjacencyMean : lmdbMean;
+			double loserMean = winner == Source.ADJACENCY ? lmdbMean : adjacencyMean;
+			losses[winnerKey] = 0;
+			resampleAfter[winnerKey] = 0;
+			Source preferred = LmdbStatementAccessArbiter.choose(adjacencyLow, adjacencyHigh, lmdbLow, lmdbHigh);
+			if (winner == preferred || !(loserMean <= RESAMPLE_MAX_RATIO * winnerMean)) {
+				return winner;
+			}
+			int after = resampleAfter[loserKey] == 0 ? RESAMPLE_AFTER : resampleAfter[loserKey];
+			if (losses[loserKey] < after) {
+				losses[loserKey]++;
+				return winner;
+			}
+			losses[loserKey] = 0;
+			resampleAfter[loserKey] = Math.min(after * 2, RESAMPLE_AFTER_MAX);
+			if (!resampling[loserKey]) {
+				resampling[loserKey] = true;
+				freshCompletions[loserKey] = 0;
+				freshRateSums[loserKey] = 0D;
+				freshRateSquareSums[loserKey] = 0D;
+			}
+			resampleRemaining[loserKey] = (byte) (MIN_COMPLETIONS - 1L);
+			return winner == Source.ADJACENCY ? Source.LMDB : Source.ADJACENCY;
 		}
 
 		synchronized void completed(int key, long activeNanos, double actualWork) {
@@ -228,6 +311,18 @@ final class LmdbStatementAccessArbiter {
 				return;
 			}
 			double rate = activeNanos / actualWork;
+			if (resampling[key]) {
+				freshCompletions[key]++;
+				freshRateSums[key] += rate;
+				freshRateSquareSums[key] += rate * rate;
+				if (freshCompletions[key] >= MIN_COMPLETIONS) {
+					completions[key] = freshCompletions[key];
+					rateSums[key] = freshRateSums[key];
+					rateSquareSums[key] = freshRateSquareSums[key];
+					resampling[key] = false;
+				}
+				return;
+			}
 			completions[key]++;
 			rateSums[key] += rate;
 			rateSquareSums[key] += rate * rate;
@@ -274,6 +369,11 @@ final class LmdbStatementAccessArbiter {
 			}
 			regimes[key] = regime;
 			completions[key] = 0L;
+			remeasured[key] = false;
+			losses[key] = 0;
+			resampleAfter[key] = 0;
+			resampleRemaining[key] = 0;
+			resampling[key] = false;
 			censors[key] = 0L;
 			alternativeSamples[key] = 0L;
 			rateSums[key] = 0D;

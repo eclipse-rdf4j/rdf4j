@@ -12,7 +12,16 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.util.ArrayList;
+import java.util.List;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.Compare;
@@ -21,6 +30,9 @@ import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -30,6 +42,498 @@ import org.junit.jupiter.api.Test;
 class PackedOperatorComponentRefinementTest {
 
 	private static final int NO_COMPONENT_OPERATOR = 0;
+
+	@Test
+	void syntheticJoinInputIdentityPreservesScopeBoundaries() {
+		var valueFactory = SimpleValueFactory.getInstance();
+		var query = PackedQueryCodec.encodeForPlanning(new Join(pattern(valueFactory, "s", "urn:p", "v"),
+				pattern(valueFactory, "s", "urn:q", "w")));
+		int synthetic = query.relationCount() + 1;
+		var memo = mock(PackedMemo.class);
+		when(memo.winnerChildCount(1)).thenReturn(2);
+		when(memo.winnerChildWinnerId(1, 0)).thenReturn(2);
+		when(memo.winnerChildWinnerId(1, 1)).thenReturn(3);
+		for (int winner = 1; winner <= 3; winner++) {
+			when(memo.winnerPhysicalExpressionId(winner)).thenReturn(winner);
+			when(memo.winnerGroupId(winner)).thenReturn(winner);
+			when(memo.physicalOperatorTag(winner))
+					.thenReturn(winner == 1 ? PackedRelOp.JOIN : PackedRelOp.STATEMENT_PATTERN);
+			when(memo.physicalSourceLogicalExpressionId(winner))
+					.thenReturn(winner == 1 ? synthetic : query.relChild(query.rootRelId(), winner - 2));
+		}
+		var ordinary = PackedPhysicalInput.capture(memo, query, 1, unboundedBudget());
+		when(memo.logicalSemanticScopeId(synthetic)).thenReturn(PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE);
+		var variable = PackedPhysicalInput.capture(memo, query, 1, unboundedBudget());
+		when(memo.logicalSemanticScopeId(synthetic)).thenReturn(PackedNodeMetadataArena.INDEPENDENT_INPUT_SCOPE);
+		var independent = PackedPhysicalInput.capture(memo, query, 1, unboundedBudget());
+		assertNotEquals(ordinary, variable);
+		assertNotEquals(ordinary, independent);
+		assertNotEquals(variable, independent);
+		for (var frame : List.of(ordinary, variable, independent)) {
+			assertTrue(frame.usesDependentJoin(0));
+			var restored = frame.materializeSyntheticJoin(0, pattern(valueFactory, "s", "urn:p", "v"),
+					pattern(valueFactory, "s", "urn:q", "w"));
+			assertEquals(frame == variable, restored.isVariableScopeChange());
+			assertEquals(frame == independent, restored.isIndependentInputScope());
+		}
+	}
+
+	@Test
+	void unaryConsumerPricesOnlyNewContinuationMembersWhenItsDefaultIsUnchanged() {
+		var query = PackedQueryCodec.encodeForPlanning(new Slice(
+				pattern(SimpleValueFactory.getInstance(), "s", "urn:reads", "v"), 0, 5));
+		int parent = query.rootRelId();
+		int scan = query.relChild(parent, 0);
+		var budget = unboundedBudget();
+		var memo = PackedMemo.scalarWinnerOnly(query, query.symbolCount(), 4, 4, 4, 8, 8, budget);
+		var priced = new ArrayList<Double>();
+		double[] localCost = { 100 };
+		var provider = new PackedCostSession() {
+			@Override
+			public boolean wantsSelectedInput(int relation) {
+				return relation == parent;
+			}
+
+			@Override
+			public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+				output.setRows(10, 10);
+			}
+
+			@Override
+			public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+				throw new AssertionError("a unary scan needs no join prefix");
+			}
+
+			@Override
+			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+				if (relation == parent) {
+					priced.add(context.leftInputRows());
+					output.setLocalPhysicalCost(localCost[0], 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				}
+			}
+		};
+		var search = PackedIncumbentSearch.forSession(query, memo, budget, false, provider);
+		search.build();
+		addScanContinuation(memo, scan, 11, 20);
+		search.build();
+		assertTrue(priced.contains(11d), "price the first additional scan");
+		priced.clear();
+		addScanContinuation(memo, scan, 13, 30);
+		search.build();
+		assertEquals(List.of(10d, 13d), priced, "retain the default and visit the newly appended member");
+		priced.clear();
+		localCost[0] = 1;
+		addScanContinuation(memo, scan, 17, 40);
+		search.build();
+		assertTrue(priced.containsAll(List.of(11d, 13d, 17d)),
+				"a repriced parent over the same default invalidates its previous comparisons");
+		priced.clear();
+		addScanContinuation(memo, scan, 2, 1);
+		search.build();
+		assertTrue(priced.containsAll(List.of(2d, 11d, 13d)), "a different scalar incumbent reopens the comparison");
+	}
+
+	private static void addScanContinuation(PackedMemo memo, int scan, int rows, int cost) {
+		int property = memo.anyPropertyId();
+		int original = memo.findWinner(scan, property, 0, 0, 0);
+		var estimate = new PackedCostEstimate();
+		estimate.setRows(rows, cost);
+		int metadata = memo.addPhysicalMetadata(estimate, rows, cost);
+		memo.materializeWinnerWithMetadata(scan, property, 0, 0, 0, memo.winnerPhysicalExpressionId(original),
+				metadata, 0, cost, cost, cost, new int[0], 0, 0);
+	}
+
+	@Test
+	void scalarProviderCanRequestItsSelectedChildWithoutOpeningACustomSession() {
+		var query = PackedQueryCodec.encodeForPlanning(new Slice(
+				pattern(SimpleValueFactory.getInstance(), "s", "urn:reads", "v"), 0, 5));
+		List<PackedPhysicalInput> inputs = new ArrayList<>();
+		var provider = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView view, int relation) {
+				return 12d;
+			}
+
+			@Override
+			public boolean wantsSelectedInput(PackedQueryView view, int relation) {
+				return view.isSlice(relation);
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView view, int relation, PackedCostContext context,
+					PackedCostEstimate output) {
+				if (view.isSlice(relation)) {
+					inputs.add(context.selectedInput());
+				}
+			}
+		};
+		new PackedIncumbentSearch(query, memo(query), unboundedBudget(), false, provider).build();
+		assertTrue(inputs.stream().anyMatch(input -> input != null && input.isStatementPattern(0)));
+	}
+
+	@Test
+	void exhaustedPhysicalInputCaptureRetainsAPlanAndReportsIncompleteSearch() {
+		var query = PackedQueryCodec
+				.encodeForPlanning(new Slice(pattern(SimpleValueFactory.getInstance(), "s", "urn:source", "o"), 0, 3));
+		boolean declined = false;
+		boolean priced = false;
+		for (int units = 0; units <= 32; units++) {
+			var budget = new PackedSearchBudget(
+					new PackedPlannerLimits(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, units));
+			var memo = PackedMemo.scalarWinnerOnly(query, query.symbolCount(), 4, 4, 4, 8, 8, budget);
+			boolean[] captured = { false };
+			PackedCostModel provider = new PackedCostModel() {
+				@Override
+				public double estimateRows(PackedQueryView view, int relation) {
+					return 10;
+				}
+
+				@Override
+				public boolean wantsSelectedInput(PackedQueryView view, int relation) {
+					return view.isSlice(relation);
+				}
+
+				@Override
+				public void refineOperator(PackedQueryView view, int relation, PackedCostContext context,
+						PackedCostEstimate output) {
+					if (view.isSlice(relation)) {
+						assertNotNull(context.selectedInput(),
+								"an unavailable physical frame cannot price a competing plan");
+						captured[0] = true;
+					}
+				}
+			};
+			int winner = new PackedIncumbentSearch(query, memo, budget, true, provider).build();
+			assertTrue(winner != 0, "the original executable plan survives a provider budget stop");
+			if (captured[0]) {
+				priced = true;
+			} else {
+				declined = true;
+				assertFalse(budget.completionStatus() == PackedSearchCompletionStatus.EXACT_COMPLETE,
+						"a required physical input was unavailable at provider work limit " + units);
+			}
+		}
+		assertTrue(declined && priced, "exercise both sides of the provider-work boundary");
+	}
+
+	@Test
+	void correlatedObserverPricesEachChildOnlyInItsOwnInheritedFrame() {
+		assertCorrelatedInputAlternatives(true);
+	}
+
+	@Test
+	void providerCanObserveOnlyCorrelatedChildAlternatives() {
+		assertCorrelatedInputAlternatives(false);
+	}
+
+	private static void assertCorrelatedInputAlternatives(boolean observeEmptyEntry) {
+		var values = SimpleValueFactory.getInstance();
+		var bag = new Join(pattern(values, "s", "urn:first", "p"), pattern(values, "s", "urn:second", "q"));
+		var extension = new Extension(bag, new ExtensionElem(Var.of("s"), "copy"));
+		var query = PackedQueryCodec.encodeForPlanning(new LeftJoin(pattern(values, "s", "urn:entry", "k"), extension));
+		var view = new PackedQueryView(query);
+		int outer = relationWithPredicate(view, "urn:entry");
+		int second = relationWithPredicate(view, "urn:second");
+		int parent = relationWithOperator(view, PackedRelOp.EXTENSION);
+		var charged = new java.util.HashMap<Integer, java.util.Set<Integer>>();
+		var costs = new PackedCostSession() {
+			@Override
+			public boolean wantsSelectedInput(int relation) {
+				return relation == parent;
+			}
+
+			@Override
+			public boolean wantsSelectedInputAlternatives(int relation) {
+				return observeEmptyEntry && relation == parent;
+			}
+
+			@Override
+			public boolean wantsCorrelatedInputAlternatives(int relation) {
+				return relation == parent;
+			}
+
+			@Override
+			public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+				output.setRows(1, 1);
+			}
+
+			@Override
+			public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+				output.setContextualRows(1, context.prefixRelationCount() == 1 && relation == second ? 100 : 1);
+			}
+
+			@Override
+			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+				if (relation == parent && context.prefixRelationCount() != 0 && context.selectedInput() != null) {
+					int scope = context.semanticScopeMaskId();
+					int driver = context.selectedInput().sourceRelationId(1);
+					charged.computeIfAbsent(scope, ignored -> new java.util.HashSet<>()).add(driver);
+					output.setLocalPhysicalCost((scope == 13) == (driver == second) ? 1 : 10_000, 0, 0, 0, 0, 0, 0, 0,
+							0, 0);
+				}
+			}
+		};
+		var memo = memo(query);
+		var budget = unboundedBudget();
+		var search = PackedIncumbentSearch.forSession(query, memo, budget, false, costs);
+		search.build();
+		var nested = PackedJoinEnumerator.forSession(query, memo, search.selectedRowsByGroup(), budget, costs);
+		for (int scope : List.of(13, 17)) {
+			var prefix = new PackedEvidenceContext();
+			prefix.reset(new int[] { outer }, new double[] { 1 }, 0, 1, 1, 91, 7, 11, scope);
+			int selected = nested.optimizeWithInheritedPrefix(parent, prefix);
+			assertEquals(java.util.Set.of(relationWithPredicate(view, "urn:first"), second), charged.get(scope),
+					"both alternatives must be priced over this exact outer scope");
+			var frame = PackedPhysicalInput.capture(memo, query, memo.winnerChildWinnerId(selected, 0),
+					unboundedBudget());
+			assertEquals(scope == 13, frame.sourceRelationId(1) == second,
+					"the consumer can reverse its choice in another scope");
+		}
+	}
+
+	@Test
+	void scalarFilterLatticeCanOnlyCertifyObservedPhysicalPlacements() {
+		var values = SimpleValueFactory.getInstance();
+		var pair = new Join(pattern(values, "p", "urn:first", "v"), pattern(values, "q", "urn:second", "v"));
+		var all = new Join(pair, pattern(values, "r", "urn:third", "v"));
+		var filter = new Filter(all, new Compare(Var.of("v"), new ValueConstant(values.createLiteral(0)),
+				Compare.CompareOp.GT));
+		var query = PackedQueryCodec.encodeForPlanning(new Slice(filter, 0, 10));
+		boolean[] sawIntermediateFilter = { false };
+		var provider = new PackedCostSession() {
+			@Override
+			public boolean wantsSelectedInput(int relationId) {
+				return relationId == query.rootRelId();
+			}
+
+			@Override
+			public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				output.setRows(2, 2);
+			}
+
+			@Override
+			public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				output.setContextualRows(2, 2);
+			}
+
+			@Override
+			public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				var input = context.selectedInput();
+				if (relationId == query.rootRelId() && input != null) {
+					boolean middle = false;
+					for (int i = 0; i + 3 < input.size(); i++) {
+						middle |= input.operatorTag(i) == PackedRelOp.FILTER && input.isJoin(i + 1)
+								&& input.isStatementPattern(i + 2) && input.isStatementPattern(i + 3);
+					}
+					sawIntermediateFilter[0] |= middle;
+					output.setLocalPhysicalCost(middle ? 1 : 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				}
+			}
+		};
+		var budget = unboundedBudget();
+		var search = PackedIncumbentSearch.forSession(query, memo(query), budget, true, provider);
+		assertTrue(search.build() != 0);
+		assertTrue(search.correlatedLatticeBuilds() > 0, "the filter schedule must participate");
+		assertTrue(sawIntermediateFilter[0] || budget.hasUnavailableCostComparison(),
+				"the parent can prefer a filter after two scans, even when its child cannot");
+	}
+
+	@Test
+	void consumerPricesCompletedJoinOrdersBeyondTheLocalWinner() {
+		var values = SimpleValueFactory.getInstance();
+		var query = PackedQueryCodec.encodeForPlanning(new Slice(new Join(
+				pattern(values, "s", "urn:cheap-driver", "p"), pattern(values, "s", "urn:expensive-driver", "q")), 0,
+				5));
+		int expensive = relationWithPredicate(new PackedQueryView(query), "urn:expensive-driver");
+		var drivers = new java.util.LinkedHashSet<Integer>();
+		var provider = new PackedCostSession() {
+			@Override
+			public boolean wantsSelectedInput(int relationId) {
+				return relationId == query.rootRelId();
+			}
+
+			@Override
+			public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+				output.setRows(1, relation == expensive ? 100 : 1);
+			}
+
+			@Override
+			public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+				output.setContextualRows(1, 1);
+			}
+
+			@Override
+			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+				if (relation == query.rootRelId() && context.selectedInput() != null) {
+					int driver = context.selectedInput().sourceRelationId(1);
+					drivers.add(driver);
+					output.setLocalPhysicalCost(driver == expensive ? 1 : 10_000, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				}
+			}
+		};
+		var memo = memo(query);
+		int selected = PackedIncumbentSearch.forSession(query, memo, unboundedBudget(), true, provider).build();
+		assertTrue(drivers.contains(expensive), "the consumer must price the completed locally dearer order");
+		var frame = PackedPhysicalInput.capture(memo, query, memo.winnerChildWinnerId(selected, 0), unboundedBudget());
+		assertEquals(expensive, frame.sourceRelationId(1), "the cheapest complete parent uses the dearer driver");
+	}
+
+	@Test
+	void operatorAndCacheReplaySeeTheSameSelectedJoinAndAccesses() {
+		var values = SimpleValueFactory.getInstance();
+		var join = new Join(pattern(values, "s", "urn:ships", "z"), pattern(values, "z", "urn:destination", "d"));
+		var query = PackedQueryCodec.encodeForPlanning(new Slice(join, 0, 5));
+		var memo = memo(query);
+		int root = query.rootRelId();
+		List<PackedPhysicalInput> observed = new ArrayList<>();
+		var provider = new PackedCostSession() {
+			int offers = 2;
+			int firstRows = 8;
+
+			@Override
+			public boolean wantsSelectedInput(int relationId) {
+				return relationId == root;
+			}
+
+			@Override
+			public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				output.setRows(firstRows, 8);
+				output.setAccess(2, 0, 1, 8, 1, "posc", "catalog", "scan");
+				output.setStatementIndexCandidateCounts(2, 2);
+				output.setSelectedStatementSource(
+						new PackedPhysicalStrategy("store", "statementSource", "scan", offers, offers));
+			}
+
+			@Override
+			public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				output.setContextualRows(firstRows, 8);
+				output.setAccess(3, 0, 2, 8, 1, "spoc", "catalog", "probe");
+				output.setStatementIndexCandidateCounts(2, 2);
+				output.setSelectedStatementSource(
+						new PackedPhysicalStrategy("store", "statementSource", "probe", offers, offers));
+			}
+
+			@Override
+			public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				if (relationId == root) {
+					observed.add(context.selectedInput());
+					output.setLocalPhysicalCost(1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				} else {
+					assertNull(context.selectedInput(), "only the opted-in parent needs its child");
+				}
+			}
+		};
+		try (var session = new EventSourcingPackedCostSession(provider, query)) {
+			int winner = PackedIncumbentSearch.forSession(query, memo, unboundedBudget(), false, session).build();
+			int child = memo.winnerChildWinnerId(winner, 0);
+			var selected = PackedPhysicalInput.capture(memo, query, child, unboundedBudget());
+			assertTrue(observed.contains(selected));
+			assertEquals(3, selected.size());
+			assertTrue(selected.isJoin(0));
+			assertEquals(query.relGroup(query.relChild(root, 0)), selected.logicalGroupId(0));
+			assertEquals(2, selected.childCount(0));
+			assertTrue(selected.usesHashJoin(0) || selected.usesDependentJoin(0));
+			for (int ordinal = 0; ordinal < 2; ordinal++) {
+				int leaf = memo.winnerChildWinnerId(child, ordinal);
+				assertTrue(selected.isStatementPattern(ordinal + 1));
+				assertEquals(memo.physicalSourceLogicalExpressionId(memo.winnerPhysicalExpressionId(leaf)),
+						selected.sourceRelationId(ordinal + 1));
+				assertEquals(memo.winnerOutputRows(leaf), selected.outputRows(ordinal + 1));
+				int metadata = memo.winnerPhysicalMetadataId(leaf);
+				var access = (PackedCostEstimate.StatementIndexSelection) memo.physicalMetadataIndexName(metadata);
+				assertEquals(access.indexName(), selected.selectedIndex(ordinal + 1));
+				assertEquals(access.lookupMask(), selected.lookupMask(ordinal + 1));
+				assertEquals(access.source(), selected.selectedStatementSource(ordinal + 1));
+			}
+			var recipe = memo.extractPlanRecipe(winner, new PackedDependentPlans(), session);
+			observed.clear();
+			provider.offers = 3;
+			provider.firstRows = 13;
+			PackedCostingReplay.replay(PackedPlanValidationRequest.detachedContinuation(new PackedQueryView(query),
+					recipe), provider);
+			assertTrue(observed.contains(selected), "revalidation must price the retained physical child order");
+			var repriced = observed.stream().filter(selected::equals).findFirst().orElseThrow();
+			assertEquals(13d, repriced.outputRows(1));
+			assertEquals(8d, selected.outputRows(1));
+			assertEquals(3, repriced.selectedStatementSource(1).quoted());
+			assertEquals(2, selected.selectedStatementSource(1).quoted());
+		}
+	}
+
+	@Test
+	void fusedOrderedSlicePricesAndCertifiesTheSelectedInputExactlyOnce() {
+		StatementPattern input = pattern(SimpleValueFactory.getInstance(), "s", "urn:sorted", "v");
+		PackedQuery query = PackedQueryCodec.encodeForPlanning(
+				new Slice(new Order(input, new OrderElem(Var.of("v"))), 2, 3));
+		PackedMemo memo = memo(query);
+		int leaf = query.relChild(query.relChild(query.rootRelId(), 0), 0);
+		double[] currentPrice = { 7, 101 };
+		List<List<Double>> consumerInputs = new ArrayList<>();
+		PackedCostSession provider = new PackedCostSession() {
+			@Override
+			public boolean wantsSelectedInput(int relationId) {
+				return relationId == query.rootRelId();
+			}
+
+			@Override
+			public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				if (relationId == leaf) {
+					output.setRows(20, currentPrice[0]);
+					output.setLocalPhysicalCost(currentPrice[0], 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				}
+			}
+
+			@Override
+			public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				estimateLeaf(relationId, context, output);
+			}
+
+			@Override
+			public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				boolean slice = query.relOperator(relationId) == PackedRelOp.SLICE;
+				output.setLocalPhysicalCost(slice ? 11 : currentPrice[1], 0, 0, 0, 0, 0, 0, 0, 0, 0);
+				if (slice) {
+					PackedPhysicalInput child = context.selectedInput();
+					if (child != null) {
+						consumerInputs.add(List.of(child.objective(0), child.objective(1)));
+					}
+					output.setSelectedUnaryRegionStrategy("store", "order", "bounded", 2, 2, leaf);
+				}
+			}
+
+			@Override
+			public double objectiveScore(PackedCostEstimate estimate) {
+				return estimate.hasExplicitPhysicalCost() ? estimate.sequentialRows() : estimate.workRows();
+			}
+		};
+		try (EventSourcingPackedCostSession session = new EventSourcingPackedCostSession(provider, query)) {
+			int winner = PackedIncumbentSearch.forSession(query, memo, unboundedBudget(), false, session).build();
+			assertEquals(18, memo.winnerTotalCost(winner));
+			assertEquals(108, memo.winnerTotalCost(memo.winnerChildWinnerId(winner, 0)));
+			assertTrue(consumerInputs.contains(List.of(108d, 7d)), "ordinary and fused input prices at selection");
+			consumerInputs.clear();
+			PackedMemo.PackedDecisionDraft draft = memo.decisionDraft(winner);
+			PackedCostingTrace trace = session.snapshotTrace();
+			PackedPlanRecipe recipe = memo.extractPlanRecipe(winner, new PackedDependentPlans(), session);
+			var request = PackedPlanValidationRequest.detachedContinuation(new PackedQueryView(query), recipe);
+			currentPrice[0] = 13;
+			currentPrice[1] = 503;
+			var replay = PackedCostingReplay.replay(request, provider);
+			assertTrue(consumerInputs.contains(List.of(516d, 13d)), "price both current input occurrences on replay");
+			int checked = 0;
+			for (int i = 0; i < draft.candidateEventIds().length; i++) {
+				if (draft.candidateEventIds()[i] == draft.rootSelectedEventId()) {
+					int edge = draft.candidateChildStarts()[i];
+					assertEquals(1, draft.candidateChildStarts()[i + 1] - edge);
+					assertEquals(7, draft.candidateChildCosts()[edge]);
+					assertEquals(leaf, trace.relationId(draft.candidateChildEventIds()[edge]));
+					assertEquals(24, replay.candidateCost(i), "only the executed input price changes the fused plan");
+					checked++;
+				}
+			}
+			assertTrue(checked > 0);
+		}
+	}
 
 	@Test
 	void incumbentRejectsComponentOnlyOperatorRefinement() {
@@ -103,23 +607,35 @@ class PackedOperatorComponentRefinementTest {
 				pattern(values, "shared", "urn:right", "rightValue"));
 		PackedQuery query = PackedQueryCodec.encodeForPlanning(source);
 		PackedMemo memo = memo(query);
+		List<Integer> outerCorrelations = new ArrayList<>();
 		PackedCostSession provider = new PackedCostSession() {
 			@Override
 			public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
 				if (query.relOperator(relationId) == PackedRelOp.STATEMENT_PATTERN) {
 					output.setRows(100.0d, 100.0d);
+					output.setEvidenceStateId(relationId);
 				}
 			}
 
 			@Override
 			public void appendFactor(int relationId, PackedCostContext context, PackedCostEstimate output) {
 				if (query.relOperator(relationId) == PackedRelOp.STATEMENT_PATTERN) {
+					if (context.bindingLayoutId() == query.relAssuredMaskId(query.relChild(query.rootRelId(), 0))) {
+						outerCorrelations.add(context.correlationMaskId());
+					}
 					output.setContextualRows(2.0d, 2.0d);
+					output.setEvidenceStateId(101);
 				}
 			}
 
 			@Override
 			public void refineOperator(int relationId, PackedCostContext context, PackedCostEstimate output) {
+				if (relationId == query.rootRelId() && context.prefixRelationCount() == 0) {
+					assertEquals(100.0d, context.rightInputRows(), "logical right operand population");
+					assertEquals(query.relChild(relationId, 1), context.rightInputEvidenceStateId());
+					assertEquals(2.0d, output.outputRows(), "the priced append includes the complete left input");
+					assertEquals(101, context.evidenceStateId(), "whole-join evidence has its own input");
+				}
 			}
 		};
 
@@ -149,11 +665,49 @@ class PackedOperatorComponentRefinementTest {
 
 			assertTrue(memo.winnerInputContextId(rightWinnerId) != 0,
 					"a dependent physical JOIN must retain the RHS winner costed for its exact left prefix");
+			assertFalse(outerCorrelations.isEmpty(), "the written JOIN must price its assured left bindings");
+			assertTrue(outerCorrelations.stream().allMatch(mask -> mask == 0),
+					() -> "bindings from the left prefix are local to this unbound JOIN: " + outerCorrelations);
 			assertEquals(PackedCostingPhase.PREFIX_EXTENSION,
 					session.eventPhase(memo.physicalMetadataCostEventId(rightMetadataId)));
 			assertEquals(0, malformedCandidates,
 					"candidate costing must not attach an inherited-prefix JOIN event to a standalone RHS event");
 		}
+	}
+
+	@Test
+	void canonicalJoinKeepsTheIndependentPopulationOfANestedRightJoin() {
+		var values = SimpleValueFactory.getInstance();
+		var right = new Join(pattern(values, "s", "urn:inner", "x"), pattern(values, "s", "urn:tail", "y"));
+		var query = PackedQueryCodec.encodeForPlanning(new Join(pattern(values, "s", "urn:left", "v"), right));
+		var memo = memo(query);
+		var rightPopulations = new ArrayList<Double>();
+		var provider = new PackedCostSession() {
+			@Override
+			public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+				if (query.relOperator(relation) == PackedRelOp.STATEMENT_PATTERN) {
+					output.setRows(100, 100);
+				}
+			}
+
+			@Override
+			public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+				double rows = context.prefixRelationCount() + 1;
+				output.setContextualRows(rows, rows);
+				output.setEvidenceStateId(100 + (int) rows);
+			}
+
+			@Override
+			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+				if (relation == query.rootRelId() && context.prefixRelationCount() == 0) {
+					rightPopulations.add(context.rightInputRows());
+				}
+			}
+		};
+		int winner = PackedIncumbentSearch.forSession(query, memo, unboundedBudget(), false, provider).build();
+		assertFalse(rightPopulations.isEmpty());
+		assertTrue(rightPopulations.stream().allMatch(rows -> rows == 2.0d), rightPopulations::toString);
+		assertEquals(3.0d, memo.winnerOutputRows(winner));
 	}
 
 	@Test

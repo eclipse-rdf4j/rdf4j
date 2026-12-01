@@ -190,6 +190,10 @@ interface SlotPlan {
 	}
 
 	static SlotPlan join(SlotPlan left, SlotPlan right) {
+		return join(left, right, null);
+	}
+
+	static SlotPlan join(SlotPlan left, SlotPlan right, NativeFilterLease filterParent) {
 		if (left == EmptyPlan.INSTANCE || right == EmptyPlan.INSTANCE) {
 			return EmptyPlan.INSTANCE;
 		}
@@ -210,7 +214,7 @@ interface SlotPlan {
 		// placement mask may omit. Nonflattenable left inputs retain their complete original frame check.
 		if (changesFilterFrame(left, right.producedMask(), flattenable)
 				|| changesFilterFrame(right, left.producedMask(), true)) {
-			return new JoinPlan(left, right);
+			return new JoinPlan(left, right, filterParent);
 		}
 		if (flattenable) {
 			ArrayList<SlotPlan> children = new ArrayList<>();
@@ -221,14 +225,15 @@ interface SlotPlan {
 			for (SlotPlan child : children) {
 				long current = fixedValueOutputMask(child);
 				if ((current & writes) != 0L || (preserves & child.producedMask()) != 0L) {
-					return new JoinPlan(left, right);
+					return new JoinPlan(left, right, filterParent);
 				}
 				writes |= child.producedMask();
 				preserves |= current;
 			}
-			return new MultiJoinPlan(children.toArray(SlotPlan[]::new), filters.toArray(MaskedFilter[]::new));
+			return new MultiJoinPlan(children.toArray(SlotPlan[]::new), filters.toArray(MaskedFilter[]::new),
+					filterParent);
 		}
-		return NativeAliasJoinPlan.create(left, right);
+		return NativeAliasJoinPlan.create(new JoinPlan(left, right, filterParent));
 	}
 
 	/**

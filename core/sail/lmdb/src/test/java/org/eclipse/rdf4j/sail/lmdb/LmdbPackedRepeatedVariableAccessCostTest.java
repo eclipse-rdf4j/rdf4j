@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -45,10 +46,15 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostSession;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostTestSupport;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanningResult;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
@@ -79,6 +85,35 @@ class LmdbPackedRepeatedVariableAccessCostTest {
 		assertEquals(97.0d, output.sequentialRows());
 		assertEquals(0.0d, output.resultRows());
 		fixture.assertNoMappedSnapshotFallback();
+	}
+
+	@Test
+	void mappedMinusPricesTheScanNeededToMaterializeAnEmptyDiagonal() throws Exception {
+		Fixture fixture = new Fixture(0.0d, 97.0d, true);
+		double independentWork = fixture.leaf(selfLoop()).workRows();
+		var plan = fixture.plan(new Difference(values("x", P, Q), selfLoop())).selectedPlan();
+		Filter anti = assertInstanceOf(Filter.class, plan, plan::toString);
+		assertEquals("streaming-correlated", anti.getStringMetricPlanned("optimizer.semiAntiAlgorithm"),
+				plan::toString);
+		assertEquals(independentWork,
+				anti.getDoubleMetricPlanned("plannedSemiAntiMaterializationWorkRows"), plan::toString);
+		assertEquals(0.0d,
+				anti.getDoubleMetricPlanned("plannedSemiAntiMaterializationOutputRows"), plan::toString);
+	}
+
+	@Test
+	void mappedSparseMinusCountsItsIndependentChildScanOnce() throws Exception {
+		Fixture fixture = new Fixture(3.0d, 97.0d, true);
+		BindingSetAssignment sparse = new BindingSetAssignment();
+		sparse.setDeclaredBindingNames(Set.of("x"));
+		sparse.setBindingSets(List.of(new ListBindingSet(List.of("x"), P), EmptyBindingSet.getInstance()));
+		var result = fixture.plan(new Difference(sparse, selfLoop()));
+		var plan = result.selectedPlan();
+		Difference selected = assertInstanceOf(Difference.class, plan, plan::toString);
+		assertEquals(97.0d, selected.getRightArg().getDoubleMetricPlanned("plannedCostSequentialRows"));
+		assertEquals(0.0d, selected.getDoubleMetricPlanned("plannedCostSequentialRows"), plan::toString);
+		assertEquals(selected.getLeftArg().getCostEstimate() + selected.getRightArg().getCostEstimate()
+				+ selected.getCostEstimate(), result.totalCost(), plan::toString);
 	}
 
 	@Test
@@ -627,6 +662,15 @@ class LmdbPackedRepeatedVariableAccessCostTest {
 				session.estimateLeaf(call.inputRelationId(), call.emptyContext(), output);
 				return output;
 			}
+		}
+
+		PackedPlanningResult plan(TupleExpr expression) {
+			when(runtime.estimate(any(TupleExpr.class), nullable(LmdbFilterReadContext.class)))
+					.thenReturn(BagEstimate.exact(2.0d, "two fixture bindings"));
+			var model = new LmdbPackedCostModel(runtime, OptionalLong.of(SNAPSHOT_EPOCH),
+					datasetUsesDefaults, source, null);
+			PlanningGraphDomains.capture(expression, PlanningGraphDomain.defaultGraph());
+			return PackedCascadesPlanner.optimize(expression, OptimizationGoal.root(), model);
 		}
 
 		PackedCostEstimate append(TupleExpr prefix, StatementPattern pattern) {

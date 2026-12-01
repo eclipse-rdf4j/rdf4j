@@ -23,6 +23,7 @@ import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -43,6 +44,11 @@ final class PatternPlan implements SlotPlan {
 	final NativeLmdbQuerySource.IndexAccessProfile accessProfile;
 	/** Exact source that compiled these stored operands; null for unowned/manual patterns. */
 	final NativeLmdbQuerySource accessSource;
+	/** The materialized statement whose packed winner must be rebound on each reader. */
+	final StatementPattern selectedAccess;
+	private final int selectedMask;
+	private final int selectedPrefix;
+	private final int encounterPrefix;
 
 	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
 			double staticEstimate) {
@@ -74,6 +80,14 @@ final class PatternPlan implements SlotPlan {
 	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
 			StatementOrder statementOrder, String indexName, LmdbKeyRange range, double staticEstimate,
 			NativeLmdbQuerySource.IndexAccessProfile accessProfile, NativeLmdbQuerySource accessSource) {
+		this(s, p, o, c, contexts, namedContextScope, statementOrder, indexName, range, staticEstimate, accessProfile,
+				accessSource, null);
+	}
+
+	PatternPlan(Term s, Term p, Term o, Term c, ContextConstraint contexts, boolean namedContextScope,
+			StatementOrder statementOrder, String indexName, LmdbKeyRange range, double staticEstimate,
+			NativeLmdbQuerySource.IndexAccessProfile accessProfile, NativeLmdbQuerySource accessSource,
+			StatementPattern selectedAccess) {
 		this.s = s;
 		this.p = p;
 		this.o = o;
@@ -81,7 +95,14 @@ final class PatternPlan implements SlotPlan {
 		this.contexts = contexts;
 		this.namedContextScope = namedContextScope;
 		this.statementOrder = statementOrder;
-		this.indexName = indexName;
+		this.selectedAccess = selectedAccess != null && selectedAccess.getSelectedStatementIndex() != null
+				? selectedAccess
+				: null;
+		// Consumers may rely only on the order shared by the selected and fallback accesses.
+		this.indexName = statementOrder != null || this.selectedAccess == null
+				|| selectedAccess.getSelectedStatementIndex().equals(indexName)
+						? indexName
+						: "";
 		this.range = range;
 		long mask = 0L;
 		if (s.hasSlot() && !s.readOnly) {
@@ -100,6 +121,21 @@ final class PatternPlan implements SlotPlan {
 		this.staticEstimate = staticEstimate;
 		this.accessProfile = accessProfile;
 		this.accessSource = accessSource;
+		selectedMask = this.selectedAccess == null ? -1 : this.selectedAccess.getSelectedStatementIndexLookupMask();
+		if ((selectedMask & ~15) == 0 && accessProfile != null && accessSource != null) {
+			String name = this.selectedAccess.getSelectedStatementIndex();
+			selectedPrefix = accessProfile.prefixMask(name, selectedMask, statementOrder, range, false);
+			encounterPrefix = accessProfile.prefixMask(name, selectedMask, statementOrder, range, true);
+		} else {
+			selectedPrefix = encounterPrefix = -1;
+		}
+	}
+
+	int pricedPrefix(int mask, NativeLmdbQuerySource source, boolean encounterOrder) {
+		if (selectedMask == mask && accessSource != null && source == accessSource) {
+			return encounterOrder ? encounterPrefix : selectedPrefix;
+		}
+		return accessProfile.prefixMask(statementOrder, mask);
 	}
 
 	/**
@@ -109,7 +145,7 @@ final class PatternPlan implements SlotPlan {
 	 */
 	PatternPlan withOrder(StatementOrder order, String selectedIndex) {
 		return new PatternPlan(s, p, o, c, contexts, namedContextScope, order, selectedIndex, range, staticEstimate,
-				accessProfile, accessSource);
+				accessProfile, accessSource, selectedAccess);
 	}
 
 	@Override
@@ -224,7 +260,8 @@ final class PatternPlan implements SlotPlan {
 		if (namedContextScope && context == NULL_CONTEXT_ID) {
 			return PatternCursor.empty();
 		}
-		if (doesNotProduceBindings(row.slots) && (existenceOnly || atMostOneQuadCanMatch(context))) {
+		if (selectedAccess == null && doesNotProduceBindings(row.slots)
+				&& (existenceOnly || atMostOneQuadCanMatch(context))) {
 			return openAsExistenceCheck(row, subj, pred, obj, context, accessObserver, reusable);
 		}
 		if (contexts.isFixed()) {
@@ -252,7 +289,7 @@ final class PatternPlan implements SlotPlan {
 	 * derive identical ids from their identically seeded rows.
 	 */
 	long[] partitionableScanQuad(RowState row) {
-		if (statementOrder != null || range != null || contexts.isEmpty()) {
+		if (row.encounterOrderRequired || statementOrder != null || range != null || contexts.isEmpty()) {
 			return null;
 		}
 		long subj = s.lookup(row.slots);
@@ -347,6 +384,10 @@ final class PatternPlan implements SlotPlan {
 			throws IOException {
 		NativeLmdbQuerySource source = row.source;
 		NativeLmdbQuerySource.CursorCancellation cancellation = row.cursorCancellation();
+		if (selectedAccess != null) {
+			return source.statementsUsingIndex(selectedAccess, statementOrder, range, encounterOrderRequired,
+					subj, pred, obj, context, accessObserver, probe, cancellation);
+		}
 		if (directLmdbSweep) {
 			return source.lmdbStatements(subj, pred, obj, context, accessObserver, cancellation);
 		}
@@ -370,17 +411,19 @@ final class PatternPlan implements SlotPlan {
 		NativeLmdbQuerySource source = row.source;
 		NativeLmdbQuerySource.CursorCancellation cancellation = row.cursorCancellation();
 		if (statementOrder == null) {
-			return reusable == null
+			PatternCursor cursor = reusable == null
 					? PatternCursor.contexts(source, probe, subj, pred, obj, contextIds, range, accessObserver,
 							encounterOrderRequired)
 					: reusable.resetContexts(source, probe, subj, pred, obj, contextIds, range, accessObserver,
 							encounterOrderRequired);
+			cursor.selectedAccess = selectedAccess;
+			return cursor;
 		}
 		List<RecordIterator> iterators = new ArrayList<>(contextIds.length);
 		try {
 			for (long contextId : contextIds) {
-				iterators.add(
-						source.statements(statementOrder, subj, pred, obj, contextId, accessObserver, cancellation));
+				iterators.add(openIterator(row, probe, subj, pred, obj, contextId, accessObserver,
+						encounterOrderRequired, false));
 			}
 			return singleCursor(reusable, OrderedRecordIterator.merge(iterators, statementOrder, cancellation));
 		} catch (IOException | RuntimeException | Error e) {
@@ -391,7 +434,7 @@ final class PatternPlan implements SlotPlan {
 		}
 	}
 
-	private NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
+	NativeLmdbQuerySource.AdjacencyAccessObserver adjacencyAccessObserver(RowState row) {
 		NativeLmdbQuerySource.AdjacencyAccessObserver telemetry = row.runtimePlan == null ? null
 				: row.runtimePlan.adjacencyAccessAt(LmdbNativeExplain.describe(this, row.layout));
 		return combineAccessObservers(telemetry, row.probeWorkObserver);
@@ -536,7 +579,7 @@ final class PatternPlan implements SlotPlan {
 		if (accessProfile == null) {
 			return LmdbNativeWork.atLeast(hypotheticalSynthetic ? 0D : LmdbNativeWork.SEEK);
 		}
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(this, row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(this, row.source, row.encounterOrderRequired);
 		int mask = physicalMask(boundMask);
 		// The entry row supplies concrete bindings; slots added while costing an upstream producer might be
 		// unbound on some of its rows (VALUES UNDEF, UNION, OPTIONAL, and expression errors). Enumerate the

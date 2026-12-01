@@ -249,7 +249,9 @@ final class LmdbPipelinePlanCache {
 		if (decision instanceof LmdbPlanDecisionCache.UseAndRefresh useAndRefresh) {
 			LmdbPlanDecisionCache.RefreshSubmission submission = decisionCache.submitRefresh(useAndRefresh);
 			if (submission == LmdbPlanDecisionCache.RefreshSubmission.SUBMITTED
-					|| submission == LmdbPlanDecisionCache.RefreshSubmission.ALREADY_IN_FLIGHT) {
+					|| submission == LmdbPlanDecisionCache.RefreshSubmission.ALREADY_IN_FLIGHT
+					|| useAndRefresh.qualityState() == LmdbPlanDecisionCache.QualityState.CONFIDENT
+							&& useAndRefresh.stabilityEnvelopeCovered()) {
 				hits.incrementAndGet();
 				servedFromCache(keepLogs);
 				return new Result(annotateDecision(useAndRefresh.plan().materialize(), useAndRefresh), true);
@@ -311,7 +313,7 @@ final class LmdbPipelinePlanCache {
 			}
 			if (template != null && context.revision().equals(currentRevision.get())) {
 				servedFromCache(keepLogs);
-				return new Result(LmdbCacheValueCopies.copy(template, true), true);
+				return new Result(LmdbCacheValueCopies.copyForExecution(template), true);
 			}
 			return new Result(compute(computer, false).computation().plan(), false);
 		}
@@ -342,6 +344,7 @@ final class LmdbPipelinePlanCache {
 			computed = computation.plan();
 			retainable = retainable(computed);
 			if (publishedUnder == null && validation && retainable && !wallClockCut
+					&& !exactInputIncumbent(computation.decisionSummary())
 					&& rescued(validator, planned.log(), context.revision(), current)) {
 				publishedUnder = current;
 			}
@@ -391,8 +394,9 @@ final class LmdbPipelinePlanCache {
 		assert !holdsCacheLock() : "a read log is replayed with no cache lock held";
 		LmdbPlanCacheRevalidation.Outcome outcome;
 		try {
+			double tolerance = candidate.exactInputIncumbent() ? 0.0d : LmdbPlanningReadLog.configuredTolerance();
 			outcome = validator.validate(candidate.basis().log(), context.revision(),
-					LmdbPlanningReadLog.configuredTolerance());
+					tolerance);
 		} catch (RuntimeException replayFailure) {
 			// Counted as a failed replay; the request is not validated and takes today's path (fails closed).
 			outcome = null;
@@ -666,8 +670,17 @@ final class LmdbPipelinePlanCache {
 	 */
 	private static Refusal replayRefusal(PlanComputation computation, boolean wallClockCut) {
 		PackedPlanDecisionSummary summary = computation.decisionSummary();
-		if (!replayOnly(summary)) {
+		if (exactInputIncumbent(summary)) {
+			// A finite incumbent can be reused only when its exact input/evidence are unchanged. Caller deadlines and
+			// provider reads cut by a wall clock make the selected plan unsuitable for retention.
+			return wallClockCut || computation.deadlineBounded() ? Refusal.THIS_PLANNING : Refusal.NONE;
+		}
+		if (!unranked(summary)) {
 			return wallClockCut ? Refusal.THIS_PLANNING : Refusal.NONE;
+		}
+		if (summary.searchCompletion() == PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT) {
+			// Another invocation may complete the search. Only this unranked, time-dependent comparison is refused.
+			return Refusal.THIS_PLANNING;
 		}
 		if (summary.searchCompletion() == PackedSearchCompletionStatus.INCOMPLETE_DEADLINE
 				|| computation.deadlineBounded()) {
@@ -676,9 +689,17 @@ final class LmdbPipelinePlanCache {
 		return wallClockCut ? Refusal.THIS_PLANNING : Refusal.NONE;
 	}
 
-	private static boolean replayOnly(PackedPlanDecisionSummary summary) {
+	private static boolean unranked(PackedPlanDecisionSummary summary) {
 		return summary != null && (!summary.selectedCostInterval().available()
 				|| summary.comparisonCompleteness() != PackedPlanDecisionSummary.ComparisonCompleteness.COMPLETE);
+	}
+
+	static boolean exactInputIncumbent(PackedPlanDecisionSummary summary) {
+		return summary != null
+				&& summary.searchCompletion() == PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT
+				&& summary.selectedCostInterval().available()
+				&& summary
+						.comparisonCompleteness() == PackedPlanDecisionSummary.ComparisonCompleteness.UNAVAILABLE_COST;
 	}
 
 	/**
@@ -689,7 +710,8 @@ final class LmdbPipelinePlanCache {
 			long entryBytes, PlanComputation computation, Revision publishedUnder,
 			LmdbPlanCacheRevalidation.Basis basis) {
 		PackedPlanDecisionSummary summary = computation.decisionSummary();
-		boolean replayOnly = replayOnly(summary);
+		boolean nonRanked = unranked(summary);
+		boolean exactInputIncumbent = exactInputIncumbent(summary);
 		LmdbPlanDecisionCache.EvidenceSnapshot evidence = evidence(publishedUnder.planningRevisions());
 		LmdbPlanDecisionCache.SemanticDependencies semanticDependencies = hardDependencies(
 				semanticDependencies(key.context()), computation.assumptions().committedSnapshotDependent(),
@@ -697,7 +719,7 @@ final class LmdbPipelinePlanCache {
 		String physicalFingerprint = summary == null
 				? "unsupported-" + Long.toUnsignedString(key.fingerprint(), 16)
 				: summary.physicalFingerprint();
-		LmdbPlanDecisionCache.EstimatedCostInterval interval = summary == null || replayOnly
+		LmdbPlanDecisionCache.EstimatedCostInterval interval = summary == null || nonRanked && !exactInputIncumbent
 				? LmdbPlanDecisionCache.EstimatedCostInterval.unbounded()
 				: new LmdbPlanDecisionCache.EstimatedCostInterval(summary.selectedCostInterval().lower(),
 						summary.selectedCostInterval().upper());
@@ -707,15 +729,15 @@ final class LmdbPipelinePlanCache {
 					LmdbPlanDecisionCache.SearchCompletion.UNSUPPORTED_SEMANTICS,
 					LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN,
 					evidence.globalEpoch(), evidence.globalEpoch(), 0.0d, 0L);
-		} else if (replayOnly) {
-			certificate = replayOnlyCertificate(summary, evidence.globalEpoch());
+		} else if (nonRanked) {
+			certificate = unrankedCertificate(summary, evidence.globalEpoch());
 		} else {
 			certificate = certificate(summary, evidence.globalEpoch());
 		}
 		// A replay-only decision is never a refresh champion: it carries no detached refresh work.
 		return new LmdbPlanDecisionCache.BuildPublication(familyKey(key), exactInvocationKey(key),
 				semanticDependencies, evidence, evidence, template, physicalFingerprint, interval, certificate,
-				entryBytes, 1L, replayOnly ? null : computation.detachedRefreshWork(), basis);
+				entryBytes, 1L, nonRanked ? null : computation.detachedRefreshWork(), basis);
 	}
 
 	/**
@@ -761,12 +783,14 @@ final class LmdbPipelinePlanCache {
 				summary.deterministicWorkUnits());
 	}
 
-	/** A decision without a cost comparison: replayable for the identical request, never a ranking certificate. */
-	static LmdbPlanDecisionCache.SearchCertificate replayOnlyCertificate(PackedPlanDecisionSummary summary,
+	/** Only an identical request under the same evidence can reuse a plan without a comparative price. */
+	static LmdbPlanDecisionCache.SearchCertificate unrankedCertificate(PackedPlanDecisionSummary summary,
 			long evidenceEpoch) {
+		var authority = exactInputIncumbent(summary) ? LmdbPlanDecisionCache.DecisionAuthority.EXACT_INPUT_INCUMBENT
+				: LmdbPlanDecisionCache.DecisionAuthority.REPLAY_ONLY;
 		return new LmdbPlanDecisionCache.SearchCertificate(searchCompletion(summary.searchCompletion()),
 				LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, evidenceEpoch, evidenceEpoch, 0.0d,
-				summary.deterministicWorkUnits(), LmdbPlanDecisionCache.DecisionAuthority.REPLAY_ONLY);
+				summary.deterministicWorkUnits(), authority);
 	}
 
 	private static LmdbPlanDecisionCache.SearchCompletion searchCompletion(PackedSearchCompletionStatus completion) {
@@ -774,6 +798,7 @@ final class LmdbPipelinePlanCache {
 		case EXACT_COMPLETE -> LmdbPlanDecisionCache.SearchCompletion.EXACT_COMPLETE;
 		case INCOMPLETE_WORK_LIMIT -> LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_WORK_LIMIT;
 		case INCOMPLETE_DEADLINE -> LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_DEADLINE;
+		case INCOMPLETE_AUTO_EFFORT -> LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT;
 		case INCOMPLETE_RESOURCE_LIMIT -> LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_RESOURCE_LIMIT;
 		case UNSUPPORTED_SEMANTICS -> LmdbPlanDecisionCache.SearchCompletion.UNSUPPORTED_SEMANTICS;
 		};
@@ -803,7 +828,7 @@ final class LmdbPipelinePlanCache {
 			long evidenceEpoch, boolean stabilityEnvelopeCovered) {
 		plan.setStringMetricPlanned("optimizer.planCacheSearchCompletion", certificate.completion().name());
 		plan.setStringMetricPlanned("optimizer.planCacheSearchBoundKind", certificate.boundKind().name());
-		if (certificate.replayOnly()) {
+		if (certificate.nonRanked()) {
 			// Ranked hits stay unannotated, so their hit path allocates nothing new.
 			plan.setStringMetricPlanned("optimizer.planCacheAuthority", certificate.authority().name());
 		}
@@ -1247,7 +1272,12 @@ final class LmdbPipelinePlanCache {
 		}
 	}
 
-	record PredicateRangeIdentity(List<PredicateRangeEntry> entries) implements PackedProviderCacheIdentity {
+	record PredicateRangeIdentity(List<PredicateRangeEntry> entries,
+			LmdbFrontierReadSelection.SubjectDomainRead subjectDomainRead) implements PackedProviderCacheIdentity {
+
+		PredicateRangeIdentity(List<PredicateRangeEntry> entries) {
+			this(entries, null);
+		}
 
 		@Override
 		public boolean accountRetainedMemory(RetainedMemoryAccount account) {
@@ -1256,6 +1286,9 @@ final class LmdbPipelinePlanCache {
 				return true;
 			}
 			account.add(entries, 48L + 8L * entries.size());
+			if (subjectDomainRead != null) {
+				account.add(subjectDomainRead, 32L);
+			}
 			for (PredicateRangeEntry entry : entries) {
 				account.add(entry, 32L);
 				if (!LmdbQueryValueIdentity.accountModel(entry.predicate(), account)) {
@@ -1312,7 +1345,7 @@ final class LmdbPipelinePlanCache {
 				}
 				entries.add(entry);
 			}
-			return new PredicateRangeIdentity(entries);
+			return withSubjectRead(entries, runtime);
 		}
 
 		static PredicateRangeIdentity capture(List<IRI> predicates, LmdbEstimatorRuntime runtime) {
@@ -1326,7 +1359,13 @@ final class LmdbPipelinePlanCache {
 				}
 				entries.add(entry);
 			}
-			return new PredicateRangeIdentity(entries);
+			return withSubjectRead(entries, runtime);
+		}
+
+		private static PredicateRangeIdentity withSubjectRead(List<PredicateRangeEntry> entries,
+				LmdbEstimatorRuntime runtime) {
+			var read = runtime.currentFrontierReadSelection();
+			return new PredicateRangeIdentity(entries, read == null ? null : read.subjectDomainRead());
 		}
 
 		private static PredicateRangeEntry entry(IRI predicate, LmdbEstimatorRuntime runtime) {
@@ -1416,6 +1455,9 @@ final class LmdbPipelinePlanCache {
 		}
 
 		Context withSource(PackedPlanCache.StructuralKey source) {
+			if (inputIdentity.source() == source) {
+				return this;
+			}
 			return new Context(revision, executionSnapshotPresent, executionSnapshotEpoch, dataset, bindings,
 					predicateRangeIdentity, configuration, preserveObservationOrder, trackResultSize, trackTime,
 					queryEvaluationMode, runtimeTelemetry, filterReadIdentity,
@@ -1429,9 +1471,20 @@ final class LmdbPipelinePlanCache {
 					|| !bindings.supportsFlatSemanticObservation()) {
 				return false;
 			}
+			// One request asks this of the same identity several times (the cache gate, the lookup, the
+			// publication); the answer is a function of the immutable identity, so the last one is remembered
+			// per thread.
+			Object[] last = LAST_RETAINABLE.get();
+			if (last[0] instanceof java.lang.ref.WeakReference<?> judged && judged.get() == inputIdentity) {
+				return (Boolean) last[1];
+			}
 			FactorCostCacheKey.ProviderRetainedMemory memory = new FactorCostCacheKey.ProviderRetainedMemory();
 			memory.account(inputIdentity);
-			return memory.bytes() != Long.MAX_VALUE;
+			boolean retainable = memory.bytes() != Long.MAX_VALUE;
+			// Weakly: an idle thread must not keep a finished request's key alive.
+			last[0] = new java.lang.ref.WeakReference<>(inputIdentity);
+			last[1] = retainable;
+			return retainable;
 		}
 
 		Context(Revision revision, boolean executionSnapshotPresent, long executionSnapshotEpoch,
@@ -1465,6 +1518,9 @@ final class LmdbPipelinePlanCache {
 			return hash;
 		}
 	}
+
+	/** The last identity {@link Context#retainable()} judged on this thread, and its answer. */
+	private static final ThreadLocal<Object[]> LAST_RETAINABLE = ThreadLocal.withInitial(() -> new Object[2]);
 
 	record Result(TupleExpr plan, boolean cacheHit) {
 	}

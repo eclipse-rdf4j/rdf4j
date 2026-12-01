@@ -173,6 +173,20 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 		return treePrinter.getTreeString();
 	}
 
+	/** Copies occurrence-owned plan data to an intrinsic or provider-created clone without forcing deferred metrics. */
+	final void copyPlanningAnnotationsTo(AbstractQueryModelNode clone) {
+		clone.longMetricsPlanned = longMetricsPlanned.isEmpty() ? Collections.emptyMap()
+				: new HashMap<>(longMetricsPlanned);
+		clone.doubleMetricsPlanned = doubleMetricsPlanned.isEmpty() ? Collections.emptyMap()
+				: new HashMap<>(doubleMetricsPlanned);
+		clone.stringMetricsPlanned = stringMetricsPlanned.isEmpty() ? Collections.emptyMap()
+				: new HashMap<>(stringMetricsPlanned);
+		clone.deferredStringMetricsPlanned = deferredStringMetricsPlanned.isEmpty() ? Collections.emptyMap()
+				: new HashMap<>(deferredStringMetricsPlanned);
+		clone.queryModelMetadata = queryModelMetadata.isEmpty() ? Collections.emptyMap()
+				: new HashMap<>(queryModelMetadata);
+	}
+
 	@Override
 	public AbstractQueryModelNode clone() {
 		try {
@@ -186,16 +200,7 @@ public abstract class AbstractQueryModelNode implements QueryModelNode, Variable
 					: new HashMap<>(doubleMetricsActual);
 			clone.stringMetricsActual = stringMetricsActual.isEmpty() ? Collections.emptyMap()
 					: new HashMap<>(stringMetricsActual);
-			clone.longMetricsPlanned = longMetricsPlanned.isEmpty() ? Collections.emptyMap()
-					: new HashMap<>(longMetricsPlanned);
-			clone.doubleMetricsPlanned = doubleMetricsPlanned.isEmpty() ? Collections.emptyMap()
-					: new HashMap<>(doubleMetricsPlanned);
-			clone.stringMetricsPlanned = stringMetricsPlanned.isEmpty() ? Collections.emptyMap()
-					: new HashMap<>(stringMetricsPlanned);
-			clone.deferredStringMetricsPlanned = deferredStringMetricsPlanned.isEmpty() ? Collections.emptyMap()
-					: new HashMap<>(deferredStringMetricsPlanned);
-			clone.queryModelMetadata = queryModelMetadata.isEmpty() ? Collections.emptyMap()
-					: new HashMap<>(queryModelMetadata);
+			copyPlanningAnnotationsTo(clone);
 			clone.indexLookupCountActual = indexLookupCountActual;
 			clone.executionSummaryEnabled = executionSummaryEnabled;
 			clone.detachedPlanningStateFrozen = false;

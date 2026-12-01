@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -138,6 +139,27 @@ class LmdbSelectedIndexAccessTest {
 						assertEquals(explicit ? List.of("[1, 2, 4, 9]", "[4, 2, 4, 9]")
 								: List.of("[1, 2, 3, 9]", "[4, 2, 5, 9]"), collect(records));
 					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void selectedIndexRevalidatesRequiredOrderAgainstActualBindings(@TempDir Path directory) throws Exception {
+		try (TripleStore store = new TripleStore(directory.toFile(), config("spoc,posc,pocs"), null)) {
+			seed(store);
+			try (Txn txn = store.getTxnManager().createReadTxn()) {
+				for (boolean explicit : new boolean[] { true, false }) {
+					assertNull(store.tryGetTriplesUsingIndex(txn, "spoc", -1, 2, -1, -1, explicit, null,
+							LmdbValueIdFilter.none(), StatementOrder.O, false));
+					try (RecordIterator bound = store.tryGetTriplesUsingIndex(txn, "spoc", 1, 2, -1, -1, explicit,
+							null, LmdbValueIdFilter.none(), StatementOrder.O, true)) {
+						assertNotNull(bound, "fixing subject and predicate makes object the first varying field");
+						assertEquals("spoc", bound.getIndexName());
+					}
+					assertNull(store.tryGetTriplesUsingIndex(txn, "spoc", -1, 2, -1, -1, explicit, null,
+							LmdbValueIdFilter.none(), null, true),
+							"predicate-leading generic encounter order must be preserved");
 				}
 			}
 		}

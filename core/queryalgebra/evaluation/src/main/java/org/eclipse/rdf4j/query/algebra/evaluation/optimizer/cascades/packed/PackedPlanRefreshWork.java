@@ -71,7 +71,7 @@ public final class PackedPlanRefreshWork implements PackedProviderCacheIdentity 
 			return true;
 		} // The existing retainedBytes() charges work and AST structure.
 		PackedCacheMemory.string(account, incumbentPhysicalFingerprint);
-		account.add(limits, 48L);
+		limits.accountRetainedMemory(account);
 		return semanticsCodec.accountCacheSource(preparedSource, account)
 				&& goal.accountCacheMemory(account, semanticsCodec::accountCacheValue)
 				&& structuralLocator.accountRetainedMemory(account);

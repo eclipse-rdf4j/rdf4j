@@ -21,18 +21,20 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
 
-import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import it.unimi.dsi.fastutil.longs.LongArrays;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+
 /**
  * Production {@link AdjacencySourceScanner} over one pinned LMDB read transaction (plan 27).
  * <p>
- * Outgoing groups stream from an {@code sp}-prefixed index ({@code spoc}), incoming groups from a {@code po}-prefixed
- * index ({@code posc}); the existing order-preserving unsigned key encoding makes both group keys and in-group pairs
- * strictly unsigned ascending without any sort. If no configured index provides a required prefix, that direction is
+ * The first two index fields group a predicate with its subject (outgoing) or object (incoming), in either order. The
+ * remaining fields must put the neighbor before its context. The scanner binds each full permutation from its pinned
+ * read generation and streams rows in unsigned order. A missing permutation makes the direction
  * {@code NOT_BUILDABLE_WITH_INDEX_CONFIG}. The scanner is thread-confined and never mutates the store.
  * <p>
  * Snapshot validity has two guards: the transaction's map-resize version must not change (a renewal silently rebinds to
@@ -54,6 +56,34 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	private final TripleStore tripleStore;
 
 	private final Txn txn;
+
+	private final RowIndexes outgoingIndexes;
+	private final RowIndexes incomingIndexes;
+	private final TripleIndex catalogIndex;
+
+	private record RowIndexes(TripleIndex predicateFirst, TripleIndex rowFirst) {
+		static RowIndexes select(List<TripleIndex> indexes, String predicateFirst, String rowFirst) {
+			TripleIndex byPredicate = null;
+			TripleIndex byRow = null;
+			for (TripleIndex index : indexes) {
+				if (predicateFirst.equals(index.toString())) {
+					byPredicate = index;
+				} else if (rowFirst.equals(index.toString())) {
+					byRow = index;
+				}
+			}
+			return new RowIndexes(byPredicate, byRow);
+		}
+
+		TripleIndex fullScan() {
+			return predicateFirst != null ? predicateFirst : rowFirst;
+		}
+
+		boolean contains(String name) {
+			return predicateFirst != null && predicateFirst.toString().equals(name)
+					|| rowFirst != null && rowFirst.toString().equals(name);
+		}
+	}
 
 	private final long snapshotRevision;
 
@@ -95,19 +125,27 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		this.snapshotId = mdb_txn_id(txn.get());
 		this.initialTxnVersion = txn.version();
 		this.allowRevisionAdvance = allowRevisionAdvance;
+		List<TripleIndex> indexes = tripleStore.statementIndexes(txn);
+		outgoingIndexes = RowIndexes.select(indexes, "psoc", "spoc");
+		incomingIndexes = RowIndexes.select(indexes, "posc", "opsc");
+		catalogIndex = indexes.stream()
+				.filter(index -> index.getFieldSeq()[0] == 'p')
+				.findFirst()
+				.orElse(indexes.getFirst());
+	}
+
+	private RowIndexes rowIndexes(boolean outgoing) {
+		return outgoing ? outgoingIndexes : incomingIndexes;
 	}
 
 	@Override
 	public boolean supportsOrderedScan(boolean outgoing) {
-		String indexName = tripleStore.getIndexName(txn, outgoing ? StatementOrder.S : StatementOrder.P, -1, -1, -1,
-				-1);
-		return indexName.startsWith(outgoing ? "sp" : "po");
+		return rowIndexes(outgoing).fullScan() != null;
 	}
 
 	@Override
 	public boolean supportsPredicatePartitionedScan(boolean outgoing) {
-		String indexName = tripleStore.getIndexName(txn, outgoing ? StatementOrder.S : StatementOrder.P, -1, 0, -1, -1);
-		return indexName.startsWith(outgoing ? "ps" : "po");
+		return rowIndexes(outgoing).predicateFirst() != null;
 	}
 
 	@Override
@@ -159,13 +197,15 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		if (plane < 0 || plane >= LmdbAdjacencyPlane.PLANE_COUNT) {
 			throw new IllegalArgumentException("plane out of range: " + plane);
 		}
-		if (targetRanges <= 1) {
+		if (targetRanges <= 1 || !LmdbPrefixRunPlan.isEnabled()) {
 			return NO_SCAN_RANGES;
 		}
 
+		RowIndexes indexes = rowIndexes(outgoing);
 		int[] preferred = outgoing ? OUTGOING_PREDICATE_ROW_FIELDS : INCOMING_PREDICATE_ROW_FIELDS;
 		int[] fallback = outgoing ? OUTGOING_ROW_PREDICATE_FIELDS : INCOMING_ROW_PREDICATE_FIELDS;
-		LmdbPrefixRunPlan prefixPlan = tripleStore.prefixRunPlan(txn, preferred, -1, -1, -1, -1);
+		LmdbPrefixRunPlan prefixPlan = indexes.predicateFirst() == null ? null
+				: new LmdbPrefixRunPlan(indexes.predicateFirst(), preferred, preferred.length);
 		if (!coverage.isFull()) {
 			return planSelectedPredicateRanges(prefixPlan, coverage, explicit, outgoing, targetRanges);
 		}
@@ -179,8 +219,8 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				return weighted;
 			}
 		}
-		if (prefixPlan == null) {
-			prefixPlan = tripleStore.prefixRunPlan(txn, fallback, -1, -1, -1, -1);
+		if (prefixPlan == null && indexes.rowFirst() != null) {
+			prefixPlan = new LmdbPrefixRunPlan(indexes.rowFirst(), fallback, fallback.length);
 		}
 		if (prefixPlan == null) {
 			return NO_SCAN_RANGES;
@@ -440,6 +480,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		if (plane < 0 || plane >= LmdbAdjacencyPlane.PLANE_COUNT) {
 			throw new IllegalArgumentException("plane out of range: " + plane);
 		}
+		if (!rowIndexes(outgoing).contains(range.keyRange().indexFieldSeq())) {
+			throw new IOException("Adjacency range does not supply the ordered pairs of plane " + plane
+					+ ": " + range.keyRange().indexFieldSeq());
+		}
 		cursorSeeks++;
 		try (RecordIterator it = tripleStore.getTriplesRangeUsingIndex(txn, -1, -1, -1, -1, explicit,
 				range.keyRange())) {
@@ -503,18 +547,32 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 		}
 	}
 
-	/**
-	 * Collects the distinct predicates of one statement set in unsigned ascending order. The predicate is the leading
-	 * key field of the {@code po}-prefixed index, so after recording a predicate the scan jumps straight to the first
-	 * key of the next predicate (a loose index / skip scan via {@link RecordIterator#seekForward}) instead of walking
-	 * every triple that shares it — turning an O(triples) scan into O(distinct predicates) cursor seeks. When the
-	 * iterator cannot seek (an implementation without native support), the scan falls back to plain stepping with the
-	 * same duplicate-skipping guard, so the result is identical either way.
-	 */
+	/** Collects one statement set's unsigned predicate catalog. A predicate-leading index can skip entire runs. */
 	private long[] distinctPredicates(boolean explicit) throws IOException {
+		if (catalogIndex.getFieldSeq()[0] != 'p') {
+			// Both row streams can be ordered (spoc and opsc) without a predicate-leading index. Only distinct
+			// predicate IDs need detaching and sorting in that case. Statement and adjacency rows stay streamed.
+			LongOpenHashSet distinct = new LongOpenHashSet();
+			try (RecordIterator it = open(catalogIndex, -1, explicit)) {
+				long[] batch = quadBatch();
+				int rows;
+				while ((rows = it.fill(batch, BATCH_ROWS)) > 0) {
+					cursorRowsScanned += rows;
+					cursorRowsMatched += rows;
+					for (int row = 0; row < rows; row++) {
+						distinct.add(batch[row * 4 + TripleIndex.PRED_IDX]);
+					}
+				}
+			}
+			long[] predicates = distinct.toLongArray();
+			LongArrays.quickSort(predicates, Long::compareUnsigned);
+			return predicates;
+		}
 		long[] buffer = new long[16];
 		int size = 0;
-		LmdbPrefixRunPlan prefixPlan = tripleStore.prefixRunPlan(txn, PREDICATE_PREFIX_FIELDS, -1, -1, -1, -1);
+		LmdbPrefixRunPlan prefixPlan = LmdbPrefixRunPlan.isEnabled()
+				? new LmdbPrefixRunPlan(catalogIndex, PREDICATE_PREFIX_FIELDS, 1)
+				: null;
 		if (prefixPlan != null) {
 			// Pass 0 only needs one row per predicate. A predicate-leading index lets LMDB skip the remaining rows in
 			// each predicate run instead of decoding every statement in the incoming stream.
@@ -534,7 +592,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				}
 			}
 		} else {
-			try (RecordIterator it = incomingIterator(explicit)) {
+			try (RecordIterator it = open(catalogIndex, -1, explicit)) {
 				long[] batch = quadBatch();
 				long last = 0;
 				boolean any = false;
@@ -576,77 +634,65 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	@Override
 	public void scanOutgoing(boolean explicit, GroupConsumer consumer) throws IOException {
-		cursorSeeks++;
-		try (RecordIterator it = tripleStore.getTriples(txn, StatementOrder.S, -1, -1, -1, -1, explicit)) {
-			scanBatched(it, true, explicit, consumer);
-		}
+		scanCovered(true, explicit, LmdbAdjacencyCoverage.full(), consumer);
 	}
 
 	@Override
 	public void scanOutgoing(boolean explicit, LmdbAdjacencyCoverage coverage, GroupConsumer consumer)
 			throws IOException {
-		if (coverage.isFull()) {
-			scanOutgoing(explicit, consumer);
-			return;
-		}
-		if (coverage.selectedPredicateCount() == 0) {
-			return;
-		}
-		long firstPredicate = coverage.selectedPredicateAt(0);
-		String selectedIndex = tripleStore.getIndexName(StatementOrder.S, -1, firstPredicate, -1, -1);
-		if (selectedIndex.startsWith("ps")) {
-			for (int i = 0; i < coverage.selectedPredicateCount(); i++) {
-				long predicate = coverage.selectedPredicateAt(i);
-				cursorSeeks++;
-				try (RecordIterator it = tripleStore.getTriples(txn, StatementOrder.S, -1, predicate, -1, -1,
-						explicit)) {
-					scanBatched(it, true, explicit, consumer);
-				}
-			}
-			return;
-		}
-		scanSelectedOutgoingFromSubjectIndex(explicit, coverage, consumer);
+		scanCovered(true, explicit, coverage, consumer);
 	}
 
 	@Override
 	public void scanIncoming(boolean explicit, GroupConsumer consumer) throws IOException {
-		try (RecordIterator it = incomingIterator(explicit)) {
-			scanBatched(it, false, explicit, consumer);
-		}
+		scanCovered(false, explicit, LmdbAdjacencyCoverage.full(), consumer);
 	}
 
 	@Override
 	public void scanIncoming(boolean explicit, LmdbAdjacencyCoverage coverage, GroupConsumer consumer)
 			throws IOException {
+		scanCovered(false, explicit, coverage, consumer);
+	}
+
+	private void scanCovered(boolean outgoing, boolean explicit, LmdbAdjacencyCoverage coverage, GroupConsumer consumer)
+			throws IOException {
+		RowIndexes indexes = rowIndexes(outgoing);
 		if (coverage.isFull()) {
-			scanIncoming(explicit, consumer);
+			try (RecordIterator it = open(indexes.fullScan(), -1, explicit)) {
+				scanBatched(it, outgoing, explicit, consumer);
+			}
+			return;
+		}
+		if (coverage.selectedPredicateCount() == 0) {
+			return;
+		}
+		if (indexes.predicateFirst() == null) {
+			scanSelectedFromRowIndex(outgoing, explicit, indexes.rowFirst(), coverage, consumer);
 			return;
 		}
 		for (int i = 0; i < coverage.selectedPredicateCount(); i++) {
-			long predicate = coverage.selectedPredicateAt(i);
-			cursorSeeks++;
-			try (RecordIterator it = tripleStore.getTriples(txn, StatementOrder.P, -1, predicate, -1, -1,
-					explicit)) {
-				scanBatched(it, false, explicit, consumer);
+			try (RecordIterator it = open(indexes.predicateFirst(), coverage.selectedPredicateAt(i), explicit)) {
+				scanBatched(it, outgoing, explicit, consumer);
 			}
 		}
 	}
 
-	private void scanSelectedOutgoingFromSubjectIndex(boolean explicit, LmdbAdjacencyCoverage coverage,
-			GroupConsumer consumer) throws IOException {
-		cursorSeeks++;
-		try (RecordIterator it = tripleStore.getTriples(txn, StatementOrder.S, -1, -1, -1, -1, explicit)) {
+	private void scanSelectedFromRowIndex(boolean outgoing, boolean explicit, TripleIndex index,
+			LmdbAdjacencyCoverage coverage, GroupConsumer consumer) throws IOException {
+		int rowField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
+		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		try (RecordIterator it = open(index, -1, explicit)) {
 			boolean inGroup = false;
-			long groupSubject = 0;
+			long groupKey = 0;
 			long groupPredicate = 0;
 			long scanned = 0;
 			long[] quad;
 			while ((quad = it.next()) != null) {
 				cursorRowsScanned++;
 				if (++scanned % 100_000_000 == 0 && logger.isInfoEnabled()) {
-					logger.info("scanSelectedOutgoing: {}", scanned);
+					logger.info("Selected adjacency scan on {}: {}", index, scanned);
 				}
-				long subject = quad[TripleIndex.SUBJ_IDX];
+				long key = quad[rowField];
 				long predicate = quad[TripleIndex.PRED_IDX];
 				if (!coverage.covers(predicate)) {
 					cursorRowsSkipped++;
@@ -655,30 +701,31 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 						inGroup = false;
 					}
 					int next = coverage.firstSelectedPredicateAfter(predicate);
+					long seekKey = key;
+					long seekPredicate = 0;
 					if (next < coverage.selectedPredicateCount()) {
-						cursorSeeks++;
-						it.seekForward(subject, coverage.selectedPredicateAt(next), 0, 0);
-					} else if (subject != -1L) {
-						cursorSeeks++;
-						it.seekForward(subject + 1, 0, 0, 0);
+						seekPredicate = coverage.selectedPredicateAt(next);
 					} else {
-						break;
+						if (key == -1L) {
+							break;
+						}
+						seekKey++;
 					}
+					cursorSeeks++;
+					it.seekForward(outgoing ? seekKey : 0, seekPredicate, outgoing ? 0 : seekKey, 0);
 					continue;
 				}
 				cursorRowsMatched++;
-				if (!inGroup || subject != groupSubject || predicate != groupPredicate) {
+				if (!inGroup || key != groupKey || predicate != groupPredicate) {
 					if (inGroup) {
 						consumer.end();
 					}
-					consumer.begin(subject, predicate,
-							explicit ? LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
-									: LmdbAdjacencyPlane.PLANE_OUTGOING_INFERRED);
-					groupSubject = subject;
+					consumer.begin(key, predicate, plane(outgoing, explicit));
+					groupKey = key;
 					groupPredicate = predicate;
 					inGroup = true;
 				}
-				consumer.pair(quad[TripleIndex.OBJ_IDX], Math.max(0, quad[TripleIndex.CONTEXT_IDX]));
+				consumer.pair(quad[neighborField], Math.max(0, quad[TripleIndex.CONTEXT_IDX]));
 			}
 			if (inGroup) {
 				consumer.end();
@@ -788,9 +835,12 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				: LmdbAdjacencyPlane.PLANE_INCOMING_INFERRED;
 	}
 
-	private RecordIterator incomingIterator(boolean explicit) throws IOException {
+	private RecordIterator open(TripleIndex index, long predicate, boolean explicit) throws IOException {
+		if (index == null) {
+			throw new LmdbAdjacencyBuildUnavailableException("No index can stream the required adjacency row order");
+		}
 		cursorSeeks++;
-		return tripleStore.getTriples(txn, StatementOrder.P, -1, -1, -1, -1, explicit);
+		return tripleStore.getTriplesUsingIndex(txn, index, -1, predicate, -1, -1, explicit);
 	}
 
 	private long[] quadBatch() {

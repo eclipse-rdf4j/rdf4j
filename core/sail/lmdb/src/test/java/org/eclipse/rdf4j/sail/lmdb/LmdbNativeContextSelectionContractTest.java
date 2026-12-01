@@ -41,6 +41,8 @@ import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryParseOptions;
+import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
@@ -195,7 +197,7 @@ class LmdbNativeContextSelectionContractTest {
 		}
 	}
 
-	/** Isolates the seven clean runtime labels without the separate raw-entry/null-context failures. */
+	/** An invocation selector chooses a physical graph. A sibling VALUES row joins the graph operand's output. */
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void isolatedNamedRuntimeSelectorsRetainTheirExactBags(boolean nativeEvaluation, @TempDir Path root)
@@ -211,10 +213,15 @@ class LmdbNativeContextSelectionContractTest {
 					values.setBindingSets(List.of(binding, EmptyBindingSet.getInstance()));
 					TupleExpr input = new Join(values, pattern(StatementPattern.Scope.NAMED_CONTEXTS, Var.of("g")));
 					Map<Map<String, Value>, Long> expected = new HashMap<>();
-					if (selected != null && selected.isExplicitReadDataset()) {
+					boolean explicit = selected != null && selected.isExplicitReadDataset();
+					String defaultSubject = "urn:population-owner:a";
+					String aliasSubject = RDF4J.NIL.equals(alias) ? "urn:context-selector:rdf4j-named"
+							: "urn:context-selector:sesame-named";
+					if (explicit) {
+						// The selected physical default graph produces one row without g, compatible with both
+						// VALUES rows. The bound sibling contributes its g to the join result.
 						expected.put(statementRow("urn:population-owner:a", null), 1L);
-						expected.put(statementRow(RDF4J.NIL.equals(alias) ? "urn:context-selector:rdf4j-named"
-								: "urn:context-selector:sesame-named", alias), 1L);
+						expected.put(statementRow(defaultSubject, alias), 1L);
 					} else {
 						expected.put(statementRow("urn:population-owner:b", G), 1L);
 						expected.put(statementRow("urn:context-selector:rdf4j-named", RDF4J.NIL), 1L);
@@ -227,6 +234,26 @@ class LmdbNativeContextSelectionContractTest {
 					try (Read read = fixture.read(FrontierLeafProbe.EXPLICIT, null, selected)) {
 						compare(fixture, read, input, selected, EmptyBindingSet.getInstance(),
 								"isolated VALUES/UNDEF NAMED value=" + alias, checks);
+					}
+
+					String body = "GRAPH ?g { ?s ?p ?o }";
+					String withValues = "VALUES ?g { <" + alias + "> UNDEF } " + body;
+					Map<Map<String, Value>, Long> graphExpected = new HashMap<>(expected);
+					if (explicit) {
+						// Explicit GRAPH exports the selected logical graph name even for a contextless statement.
+						graphExpected = Map.of(statementRow(defaultSubject, alias), 2L);
+					} else {
+						// The unrestricted GRAPH operand enumerates physical named graphs before the VALUES join.
+						graphExpected.remove(statementRow(defaultSubject, alias));
+						graphExpected.put(statementRow(aliasSubject, alias), 2L);
+					}
+					for (SailRepository repository : List.of(fixture.oracle, fixture.repository)) {
+						for (GraphAlgebraMode mode : List.of(GraphAlgebraMode.LEGACY, GraphAlgebraMode.GRAPH)) {
+							assertEquals(mode == GraphAlgebraMode.LEGACY ? expected : graphExpected,
+									sparqlBag(repository, mode, withValues, selected, null));
+							assertEquals(Map.of(statementRow(explicit ? aliasSubject : defaultSubject, alias), 1L),
+									sparqlBag(repository, mode, body, selected, alias));
+						}
 					}
 				}
 			}
@@ -241,6 +268,26 @@ class LmdbNativeContextSelectionContractTest {
 			}
 			assertAll("isolated runtime selector bags, factory native=" + nativeEvaluation, checks);
 		}
+	}
+
+	private static Map<Map<String, Value>, Long> sparqlBag(SailRepository repository, GraphAlgebraMode mode,
+			String body, Dataset dataset, Resource selector) {
+		Map<Map<String, Value>, Long> bag = new HashMap<>();
+		try (var connection = repository.getConnection()) {
+			connection.setQueryParseOptions(QueryParseOptions.DEFAULT.withGraphAlgebraMode(mode));
+			var query = connection.prepareTupleQuery("SELECT ?s ?p ?o ?g WHERE { " + body + " }");
+			query.setDataset(dataset);
+			query.setIncludeInferred(false);
+			if (selector != null) {
+				query.setBinding("g", selector);
+			}
+			try (var rows = query.evaluate()) {
+				while (rows.hasNext()) {
+					bag.merge(row(rows.next()), 1L, Long::sum);
+				}
+			}
+		}
+		return bag;
 	}
 
 	/** Additional consumers are qualification gates, never inferred from a pattern-only receipt. */

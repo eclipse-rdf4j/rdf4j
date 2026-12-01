@@ -194,6 +194,48 @@ final class NativeTermDomainPlan implements SlotPlan {
 		return plan == null ? null : new ProjectedInput(pattern, plan);
 	}
 
+	String prefixIdentity(RowState row) {
+		var selected = projectedInput(row, row.boundMask());
+		if (selected == null) {
+			return "sort";
+		}
+		return selected.plan.indexName() + "/" + selected.plan.usesAdjacency() + "/"
+				+ java.util.Arrays.toString(selected.plan.prefixFields());
+	}
+
+	String recipeIdentity(RowState row, int[] keys) {
+		var identity = new StringBuilder();
+		LmdbStoredUnion.encode(identity, LmdbNativeExplain.describe(input, row.layout));
+		LmdbStoredUnion.encode(identity, prefixIdentity(row));
+		LmdbStoredUnion.encode(identity, describe(row.layout));
+		LmdbStoredUnion.encode(identity, LmdbNativeExplain.describeSlots(keys, row.layout));
+		for (var copy : recipes) {
+			LmdbStoredUnion.encode(identity, row.layout.slotName(copy.targetSlot));
+			LmdbStoredUnion.encode(identity, LmdbNativeExplain.describeSlots(
+					LmdbNativeAggregateCompiler.slotsOf(copy.requiredMask()), row.layout));
+			var scalar = scalarPlan(copy);
+			if (scalar != null) {
+				LmdbStoredUnion.encode(identity, scalar.expression().toString());
+			} else if (copy.sourceSlot >= 0) {
+				LmdbStoredUnion.encode(identity, row.layout.slotName(copy.sourceSlot));
+			} else {
+				LmdbStoredUnion.encode(identity, Long.toString(copy.constant));
+			}
+		}
+		for (var spec : aggregates) {
+			LmdbStoredUnion.encode(identity, spec.name);
+			LmdbStoredUnion.encode(identity, spec.kind.name() + "/" + spec.reducer.mergeLaw + "/"
+					+ spec.resultDemand + "/" + spec.distinct + "/" + spec.constant + "/" + spec.separator);
+			if (spec.slot >= 0) {
+				LmdbStoredUnion.encode(identity, row.layout.slotName(spec.slot));
+			}
+			if (spec.rowSlots != null) {
+				LmdbStoredUnion.encode(identity, LmdbNativeExplain.describeSlots(spec.rowSlots, row.layout));
+			}
+		}
+		return identity.toString();
+	}
+
 	boolean streamsDependencyPrefix(RowState row, long boundMask) {
 		return projectedInput(row, boundMask) != null;
 	}

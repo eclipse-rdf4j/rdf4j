@@ -31,6 +31,7 @@ final class PackedPhysicalMetadataArena {
 	private static final int VIRTUAL_COST_SCOPE_METRIC = 1 << 4;
 	private static final int CONTEXTUAL_SCALAR_WORK = 1 << 5;
 	private static final int TYPED_DEPENDENT_PROFILE = 1 << 6;
+	private static final int HAS_PEAK_BYTES = 1 << 7;
 	private static final String[] DEPENDENT_NAMES = {
 			"optimizer.dependentStartupOnce",
 			"optimizer.dependentInvocationCount",
@@ -292,7 +293,7 @@ final class PackedPhysicalMetadataArena {
 		int retainedLookupMask = estimate.lookupComponentMask();
 		int retainedMissingLookupMask = estimate.missingLookupComponentMask();
 		int retainedIndexPrefixLength = estimate.indexPrefixLength();
-		Object retainedIndexName = estimate.indexName();
+		Object retainedIndexName = estimate.indexMetadata();
 		Object retainedEstimateSource = estimate.estimateSource();
 		Object retainedEstimateFusion = estimate.estimateFusion();
 		Object retainedAccessMode = estimate.accessMode();
@@ -389,6 +390,7 @@ final class PackedPhysicalMetadataArena {
 				| (estimate.hasComponentOutputRows() ? COMPONENT_OUTPUT_ROWS : 0)
 				| (estimate.hasContextualScalarWork() ? CONTEXTUAL_SCALAR_WORK : 0)
 				| (estimate.hasDependentCostComponents() ? TYPED_DEPENDENT_PROFILE : 0)
+				| (Double.isFinite(estimate.peakMemoryBytes()) ? HAS_PEAK_BYTES : 0)
 				| (virtualCostScopeMetric ? VIRTUAL_COST_SCOPE_METRIC : 0));
 	}
 
@@ -530,6 +532,16 @@ final class PackedPhysicalMetadataArena {
 				iteratorOpens(metadataId), expressionEvaluations(metadataId), hashBuildRows(metadataId),
 				hashProbeRows(metadataId), pathExpansions(metadataId), resultRows(metadataId), remoteCalls(metadataId),
 				peakMemoryRows(metadataId), costScope(metadataId), hasExplicitPhysicalCost(metadataId));
+		if ((physicalCostFlags[metadataId] & HAS_PEAK_BYTES) != 0) {
+			for (int index = plannedDoubleMetricStarts[metadataId], end = index + plannedDoubleMetricCounts[metadataId];
+					index < end; index++) {
+				String name = (String) objects.value(plannedDoubleMetricNameIds[index]);
+				if (PackedCostEstimate.PEAK_BYTES.equals(name) || PackedCostEstimate.PEAK_BYTES_LOWER.equals(name)
+						|| PackedCostEstimate.PEAK_BYTES_UPPER.equals(name)) {
+					estimate.putPlannedDoubleMetric(name, plannedDoubleMetricValues[index]);
+				}
+			}
+		}
 		estimate.setReplacesChildWork(costScope(metadataId) == PackedCostEstimate.CostScope.INCLUSIVE);
 		if (hasComponentOutputRows(metadataId)) {
 			estimate.setComponentOutputRowsPreservingPhysicalCost(outputRows[metadataId]);

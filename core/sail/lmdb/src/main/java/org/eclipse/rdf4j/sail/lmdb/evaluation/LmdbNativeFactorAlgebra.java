@@ -12,11 +12,17 @@
 
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 
 import java.io.IOException;
+import java.util.IdentityHashMap;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjacency;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeProbe;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
@@ -103,6 +109,10 @@ final class LmdbNativeFactorAlgebra {
 	}
 
 	private static NativeRegion nativeRegion(SlotPlan plan, RowState row, long earlierWrites) {
+		plan = MultiValuePatternPlan.asMembershipRestriction(plan);
+		if (plan instanceof MultiJoinPlan domains) {
+			plan = domains.withValueDomainsAsFilters();
+		}
 		if (plan instanceof PatternPlan pattern) {
 			// Earlier operands may bind an endpoint. Qualification requires another genuinely free endpoint;
 			// the existing source, specialization, planner and runtime checks still decide each actual open.
@@ -303,13 +313,17 @@ final class LmdbNativeFactorAlgebra {
 	}
 
 	private static LmdbNativeFactorCursor open(SlotPlan plan, RowState row, OnePass onePass) throws IOException {
+		plan = MultiValuePatternPlan.asMembershipRestriction(plan);
+		if (plan instanceof MultiJoinPlan domains) {
+			plan = domains.withValueDomainsAsFilters();
+		}
 		if (plan instanceof NativeValuesFoldPlan guard) {
 			return open(guard.select(row), row, onePass);
 		}
 		if (plan instanceof NativeAliasJoinPlan alias)
 			return open(alias.select(row), row, onePass);
 		if (plan instanceof UnionPlan union)
-			return new Union(union, row, onePass);
+			return new Union(union, row, (branch, frame) -> open(branch, frame, onePass));
 		if (plan instanceof OrderedUnionPlan) {
 			// The merge promises a particular branch order. Do not replace its children by reordered packed scans,
 			// even when the outer consumer is unordered; sorted merge correctness itself depends on that promise.
@@ -381,21 +395,60 @@ final class LmdbNativeFactorAlgebra {
 			return open(chain, row, onePass);
 		}
 		if (plan instanceof PatternPlan pattern) {
-			LmdbNativeFactorCursor packed = LmdbNativePackedFtree.openLeaf(
-					new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]), row);
-			if (packed != null) {
-				return onePass == null ? packed : onePass.packed(packed, row);
+			if (onePass == null && !row.encounterOrderRequired && boundFunctionalPattern(pattern, row)) {
+				return LmdbNativeFactorRows.scalar(pattern.open(row), row.slots.length);
 			}
-			if (onePass != null && pattern == onePass.capability.pattern) {
-				throw new QueryEvaluationException("one-pass packed native region declined in its actual frame");
-			}
-			return LmdbNativeFactorRows.scalar(pattern.open(row), row.slots.length);
+			return openPattern(pattern, row, onePass);
 		}
 		if (onePass != null) {
 			return opaque(plan, row);
 		}
 		LmdbNativeFactorCursor grouped = plan.openFactors(row);
 		return grouped != null ? grouped : LmdbNativeFactorRows.scalar(plan.open(row), row.slots.length);
+	}
+
+	private static LmdbNativeFactorCursor openPattern(PatternPlan pattern, RowState row, OnePass onePass)
+			throws IOException {
+		LmdbNativeFactorCursor packed = LmdbNativePackedFtree.openLeaf(
+				new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]), row);
+		if (packed != null) {
+			return onePass == null ? packed : onePass.packed(packed, row);
+		}
+		if (onePass != null && pattern == onePass.capability.pattern) {
+			throw new QueryEvaluationException("one-pass packed native region declined in its actual frame");
+		}
+		return LmdbNativeFactorRows.scalar(pattern.open(row), row.slots.length);
+	}
+
+	/** A one-quad bound probe has no relation to factor and can keep the selected statement cursor. */
+	private static boolean boundFunctionalPattern(PatternPlan pattern, RowState row) {
+		if (!pattern.p.isConstant()) {
+			return false;
+		}
+		boolean subjectBound = pattern.s.lookup(row.slots) != UNKNOWN;
+		boolean objectBound = pattern.o.lookup(row.slots) != UNKNOWN;
+		if (subjectBound == objectBound
+				|| !pattern.termRuntimeBound(subjectBound ? pattern.s : pattern.o, row.slots)) {
+			return false;
+		}
+		if (row.functionalLeaves == null) {
+			row.functionalLeaves = new IdentityHashMap<>();
+		}
+		FunctionalEndpoints endpoints = row.functionalLeaves.get(pattern);
+		if (endpoints == null) {
+			endpoints = FunctionalEndpoints.probe(row.source, pattern.p.constant);
+			row.functionalLeaves.put(pattern, endpoints);
+		}
+		return subjectBound ? endpoints.subject : endpoints.object;
+	}
+
+	record FunctionalEndpoints(boolean subject, boolean object) {
+		static FunctionalEndpoints probe(NativeLmdbQuerySource source, long predicate) {
+			long quads = source.exactPredicateCount(predicate).orElse(-1L);
+			return new FunctionalEndpoints(
+					quads >= 0L && source.adjacencyKeyDomainCardinality(predicate, true).orElse(-1L) == quads,
+					quads >= 0L && source.adjacencyKeyDomainCardinality(predicate, false).orElse(-1L) == quads);
+		}
 	}
 
 	private static LmdbNativeFactorCursor extension(ExtensionPlan plan, RowState row, OnePass onePass)
@@ -587,18 +640,34 @@ final class LmdbNativeFactorAlgebra {
 		}
 	}
 
+	@FunctionalInterface
+	interface OpenBranch {
+		LmdbNativeFactorCursor open(SlotPlan plan, RowState row) throws IOException;
+	}
+
+	/** The registered ordinary UNION reader opens each independently certified stored leaf exactly once. */
+	static LmdbNativeFactorCursor flatUnion(SlotPlan input, RowState row) throws IOException {
+		if (input instanceof UnionPlan union) {
+			return new Union(union, row, LmdbNativeFactorAlgebra::flatUnion);
+		}
+		if (!(input instanceof PatternPlan pattern)) {
+			throw new IllegalStateException("Rebound UNION contains an unqualified leaf");
+		}
+		return LmdbNativeFactorRows.scalar(pattern.open(row), row.slots.length);
+	}
+
 	private static final class Union implements LmdbNativeFactorCursor {
 		final UnionPlan plan;
 		final RowState row;
-		final OnePass onePass;
+		final OpenBranch opener;
 		final int mark;
 		LmdbNativeFactorCursor current;
 		int branch;
 		boolean closed;
 		int tick;
 
-		Union(UnionPlan plan, RowState row, OnePass onePass) {
-			this.onePass = onePass;
+		Union(UnionPlan plan, RowState row, OpenBranch opener) {
+			this.opener = opener;
 			this.plan = plan;
 			this.row = row;
 			mark = row.mark();
@@ -615,7 +684,7 @@ final class LmdbNativeFactorAlgebra {
 						return false;
 					}
 					if (current == null)
-						current = open(branch == 0 ? plan.left : plan.right, row, onePass);
+						current = opener.open(branch == 0 ? plan.left : plan.right, row);
 					while (current.next()) {
 						if (hasSolutions(current))
 							return true;
@@ -768,6 +837,7 @@ final class LmdbNativeFactorAlgebra {
 		final OnePass onePass;
 		final FactorEnvironment result;
 		LmdbNativeFactorCursor right;
+		FunctionalPatternProbe patternProbe;
 		long leftWeight;
 		long weight;
 		int rightMark = -1;
@@ -823,12 +893,61 @@ final class LmdbNativeFactorAlgebra {
 					leftWeight = left.multiplicity();
 					matched = false;
 					rightMark = row.mark();
-					right = open(rightPlan, row, onePass);
+					right = openRight();
 				}
 			} catch (IOException | RuntimeException | Error failure) {
-				closeSuppressing(this, failure);
+				Throwable combined = JoinCleanup.close(this, failure);
+				if (combined != failure) {
+					NativeContextClosingIteration.throwFailure(combined);
+				}
 				throw failure;
 			}
+		}
+
+		private LmdbNativeFactorCursor openRight() throws IOException {
+			if (onePass != null || row.encounterOrderRequired || !(rightPlan instanceof PatternPlan pattern)) {
+				return open(rightPlan, row, onePass);
+			}
+			if (!boundFunctionalPattern(pattern, row)) {
+				return openPattern(pattern, row, null);
+			}
+			long context = pattern.c.lookup(row.slots);
+			if (canReuseBoundRun(pattern, context)) {
+				if (patternProbe == null) {
+					patternProbe = new FunctionalPatternProbe(pattern, row);
+				}
+				if (patternProbe.reopen(context)) {
+					return patternProbe;
+				}
+			}
+			return LmdbNativeFactorRows.scalar(pattern.open(row), row.slots.length);
+		}
+
+		private boolean canReuseBoundRun(PatternPlan pattern, long context) {
+			if (row.directLmdbSweep || pattern.contexts.isEmpty()) {
+				return false;
+			}
+			// Several read-dataset aliases can name the same physical graph. Preserve the concatenated scans when
+			// the graph is unbound so each configured occurrence still contributes its multiplicity.
+			if (context == UNKNOWN && pattern.contexts.isFixed()) {
+				if (pattern.contexts.ids.length != 1) {
+					return false;
+				}
+				context = pattern.contexts.ids[0];
+			}
+			long subject = pattern.s.lookup(row.slots);
+			long predicate = pattern.p.constant;
+			long object = pattern.o.lookup(row.slots);
+			// Keep the named access when the optimizer's lookup mask still applies to this invocation.
+			if (pattern.selectedAccess != null
+					&& pattern.selectedAccess.getSelectedStatementIndexLookupMask() == TripleIndex.boundMask(subject,
+							predicate, object, context)) {
+				return false;
+			}
+			// Synthetic terms have the ordinary source's no-match rule. Unresolved terminal IDs must raise there
+			// or here, never become apparent physical misses from a direct adjacency probe.
+			return !(row.source instanceof SyntheticValueSource values)
+					|| !values.anySynthetic(subject, predicate, object, context);
 		}
 
 		private void closeRight() {
@@ -861,13 +980,133 @@ final class LmdbNativeFactorAlgebra {
 				return;
 			closed = true;
 			result.clear();
-			try {
-				closeRight();
-			} catch (RuntimeException | Error failure) {
-				closeSuppressing(left, failure);
-				throw failure;
+			Throwable failure = JoinCleanup.close(this::closeRight, null);
+			if (patternProbe != null) {
+				failure = patternProbe.release(failure);
 			}
-			left.close();
+			failure = JoinCleanup.close(left, failure);
+			if (failure != null) {
+				NativeContextClosingIteration.throwFailure(failure);
+			}
+		}
+	}
+
+	/** One retained adjacency per direction for an exactly functional nested RHS. */
+	private static final class FunctionalPatternProbe implements LmdbNativeFactorCursor {
+		private final NativeProbe probe;
+		private final PatternPlan pattern;
+		private final RowState row;
+		private final FactorEnvironment empty;
+		private final long[] quad = new long[4];
+		private NativeAdjacency.BoundRunCursor subjects;
+		private NativeAdjacency.BoundRunCursor objects;
+		private boolean triedSubjects;
+		private boolean triedObjects;
+		private boolean pending;
+
+		FunctionalPatternProbe(PatternPlan pattern, RowState row) {
+			this.pattern = pattern;
+			this.row = row;
+			empty = new FactorEnvironment(row.slots.length);
+			probe = row.source.newProbe(row.cursorCancellation());
+		}
+
+		boolean reopen(long context) throws IOException {
+			long subject = pattern.s.lookup(row.slots);
+			long object = pattern.o.lookup(row.slots);
+			boolean bySubject = subject != UNKNOWN;
+			if (bySubject && !triedSubjects) {
+				subjects = openCursor(true);
+				triedSubjects = true;
+			} else if (!bySubject && !triedObjects) {
+				objects = openCursor(false);
+				triedObjects = true;
+			}
+			NativeAdjacency.BoundRunCursor cursor = bySubject ? subjects : objects;
+			if (cursor == null) {
+				return false;
+			}
+			try (var phase = NativeExecutionPhaseEvent.inputStage("scan", row.cancellation)) {
+				var cancellation = row.cursorCancellation();
+				cancellation.checkpoint();
+				long count = cursor.bind(bySubject ? subject : object);
+				if (count != 1L && count != 0L && count != NativeAdjacency.NOT_FOUND) {
+					// An uncovered key or a different row shape keeps the ordinary statement scan authoritative.
+					cancellation.checkpoint();
+					phase.complete();
+					return false;
+				}
+				pending = count == 1L && bind(cursor, subject, object, context, bySubject);
+				cancellation.checkpoint();
+				var observer = pattern.adjacencyAccessObserver(row);
+				if (observer != null) {
+					observer.selected(true, "BOUND_SINGLETON_ADJACENCY", pattern.statementOrder,
+							subject, pattern.p.constant, object, context);
+					long scanned = Math.max(0L, count);
+					long matched = pending ? 1L : 0L;
+					observer.measurement(true, scanned, matched, scanned - matched, false, true);
+				}
+				if (pattern.selectedAccess != null && pattern.selectedAccess.isRuntimeTelemetryEnabled()) {
+					LmdbPhysicalExecutionReceipt.record(pattern.selectedAccess, "adjacency", "boundSingletonAdjacency",
+							"execution bindings differ from the selected index lookup mask");
+				}
+				phase.complete();
+				return true;
+			}
+		}
+
+		private NativeAdjacency.BoundRunCursor openCursor(boolean bySubject) throws IOException {
+			NativeAdjacency adjacency = probe.adjacency(pattern.p.constant, bySubject);
+			return adjacency == null ? null : adjacency.openBoundRunCursor();
+		}
+
+		private boolean bind(NativeAdjacency.BoundRunCursor cursor, long subject, long object, long context,
+				boolean bySubject) {
+			long graph = cursor.contextAt(0L);
+			if ((context != UNKNOWN && context != graph) || !pattern.contexts.contains(graph)
+					|| (pattern.namedContextScope && context == NULL_CONTEXT_ID)) {
+				return false;
+			}
+			long neighbor = cursor.neighborAt(0L);
+			quad[TripleIndex.SUBJ_IDX] = bySubject ? subject : neighbor;
+			quad[TripleIndex.PRED_IDX] = pattern.p.constant;
+			quad[TripleIndex.OBJ_IDX] = bySubject ? neighbor : object;
+			quad[TripleIndex.CONTEXT_IDX] = graph;
+			return pattern.bind(quad, row);
+		}
+
+		@Override
+		public boolean next() {
+			boolean result = pending;
+			pending = false;
+			return result;
+		}
+
+		@Override
+		public boolean mayHaveFactors() {
+			return false;
+		}
+
+		@Override
+		public long multiplicity() {
+			return 1L;
+		}
+
+		@Override
+		public FactorEnvironment factors() {
+			return empty;
+		}
+
+		@Override
+		public void close() {
+			// Joined owns the RHS trail mark. Only the enclosing join releases the reusable storage.
+			pending = false;
+		}
+
+		Throwable release(Throwable failure) {
+			failure = JoinCleanup.close(objects, failure);
+			failure = JoinCleanup.close(subjects, failure);
+			return JoinCleanup.close(probe, failure);
 		}
 	}
 }

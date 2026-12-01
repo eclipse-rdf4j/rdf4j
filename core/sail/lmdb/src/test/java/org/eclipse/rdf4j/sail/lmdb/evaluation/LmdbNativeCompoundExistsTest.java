@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Exists;
@@ -275,7 +277,13 @@ class LmdbNativeCompoundExistsTest {
 
 	private static LmdbNativeAggregatePlanner planner() {
 		return new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
-				mock(LmdbNativeEvaluationStrategy.class), mock(NativeLmdbQuerySource.class));
+				strategyWithDefaultPolicy(), mock(NativeLmdbQuerySource.class));
+	}
+
+	private static LmdbNativeEvaluationStrategy strategyWithDefaultPolicy() {
+		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
+		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+		return strategy;
 	}
 
 	private static final class GroupedFixture implements AutoCloseable {

@@ -18,6 +18,11 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 @FunctionalInterface
 public interface PackedCostModel {
 
+	/** Opts this provider into bounded foreground AUTO planning. Other search modes use their explicit limits. */
+	default PackedAutoSearchPolicy autoSearchPolicy() {
+		return null;
+	}
+
 	/** Internal pure scan semantics, available before any identity lookup or estimator session is opened. */
 	default PackedStatementPatternSemanticsCodec statementPatternSemanticsCodec() {
 		return PackedStatementPatternSemanticsCodec.NONE;
@@ -50,6 +55,21 @@ public interface PackedCostModel {
 	/** Returns local work in the same additive unit as rows, or {@link Double#NaN} when unknown. */
 	default double estimateLocalWork(PackedQueryView query, int relationId, double outputRows) {
 		return estimateRows(query, relationId);
+	}
+
+	/** Requests the selected physical child for this occurrence when the planning budget admits capture. */
+	default boolean wantsSelectedInput(PackedQueryView query, int relationId) {
+		return false;
+	}
+
+	/** Whether this consumer's objective can discriminate between complete implementations of its physical input. */
+	default boolean wantsSelectedInputAlternatives(PackedQueryView query, int relationId) {
+		return wantsSelectedInput(query, relationId);
+	}
+
+	/** Whether the same consumer can price alternative inputs inside a nonempty, correlated entry frame. */
+	default boolean wantsCorrelatedInputAlternatives(PackedQueryView query, int relationId) {
+		return wantsSelectedInputAlternatives(query, relationId);
 	}
 
 	/** Writes a context-sensitive estimate without returning an allocated result object. */

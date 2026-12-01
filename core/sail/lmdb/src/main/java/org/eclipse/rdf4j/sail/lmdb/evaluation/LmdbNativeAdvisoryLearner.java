@@ -157,7 +157,8 @@ final class LmdbNativeAdvisoryLearner {
 
 	private static LmdbNativeAccessFacts.Source accessSource(SlotPlan plan, RowState row, long boundMask) {
 		PatternPlan root = LmdbNativeStaticPrior.ParallelShape.firstPattern(plan);
-		LmdbNativeAccessFacts facts = root == null ? null : LmdbNativeAccessFacts.forPattern(root, row.source);
+		LmdbNativeAccessFacts facts = root == null ? null
+				: LmdbNativeAccessFacts.forPattern(root, row.source, row.encounterOrderRequired);
 		return facts == null ? LmdbNativeAccessFacts.Source.LMDB
 				: facts.quote(root.physicalMask(boundMask)).selectedSource();
 	}

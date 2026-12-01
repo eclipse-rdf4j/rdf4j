@@ -210,6 +210,65 @@ public class LmdbDatatypeHistogramTest {
 	}
 
 	@Test
+	public void coldAndRetainedDatatypeSourcesPriceTheirOwnPhysicalRows() {
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		System.setProperty(SYNOPSIS_PROPERTY, "true");
+		var expected = openMixedRepository(2000);
+		store.rebuildFrontierStatistics();
+		try (var connection = repository.getConnection()) {
+			String cold = connection.prepareTupleQuery(DATATYPE_HISTOGRAM)
+					.explain(Explanation.Level.Optimized)
+					.toString();
+			assertThat(cold).contains("optimizer.nativeDatatypeSource=incomingRoots",
+					"optimizer.nativeDatatypePhysicalRows=210",
+					"datatypeHistogram", "nestedLoop");
+			assertThat(histogram(DATATYPE_HISTOGRAM)).isEqualTo(expected);
+			assertThat(connection.prepareTupleQuery(DATATYPE_HISTOGRAM).explain(Explanation.Level.Telemetry).toString())
+					.as("the same query must rebind its source quote after execution supplied a datatype summary")
+					.contains("nativeBoundDatatypeSource=retainedSummary", "nativeBoundPlanningOffers=",
+							"DATATYPE_SUMMARY");
+			String warmed = DATATYPE_HISTOGRAM.replace("?literals", "?total");
+			String hot = connection.prepareTupleQuery(warmed).explain(Explanation.Level.Telemetry).toString();
+			assertThat(hot).contains("optimizer.nativeDatatypeSource=retainedSummary",
+					"optimizer.nativeDatatypePhysicalRows=9",
+					"nativeBoundPlanningOffers=",
+					"datatypeHistogram", "DATATYPE_SUMMARY");
+			System.setProperty(SYNOPSIS_PROPERTY, "false");
+			String disabled = connection.prepareTupleQuery(warmed.replace("?total", "?totalWithoutSynopsis"))
+					.explain(Explanation.Level.Telemetry)
+					.toString();
+			assertThat(disabled).contains("optimizer.nativeDatatypeSource=incomingRoots", "datatypeHistogram")
+					.doesNotContain("optimizer.nativeDatatypeSource=retainedSummary");
+		}
+	}
+
+	@Test
+	public void literalFilterLeavesTheWrittenGroupKeyIntact() {
+		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
+		openMixedRepository(0);
+		var expected = new HashMap<String, Long>();
+		for (int i = 0; i < 9; i++) {
+			expected.put(EX + "s" + i, 1L);
+		}
+		for (int i = 0; i < 5; i++) {
+			expected.put(EX + "dup" + i, 1L);
+		}
+		try (var connection = repository.getConnection()) {
+			String query = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s ?p ?o FILTER(isLiteral(?o)) } GROUP BY ?s";
+			var groups = new HashMap<String, Long>();
+			try (var rows = connection.prepareTupleQuery(query).evaluate()) {
+				while (rows.hasNext()) {
+					var row = rows.next();
+					groups.put(row.getValue("s").stringValue(), ((Literal) row.getValue("n")).longValue());
+				}
+			}
+			assertThat(groups).isEqualTo(expected);
+			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+					.doesNotContain("datatypeHistogram=");
+		}
+	}
+
+	@Test
 	public void missingLiteralGuardFallsBackAndStaysCorrect() {
 		System.setProperty(NATIVE_ENGINE_PROPERTY, "true");
 		openMixedRepository(0);

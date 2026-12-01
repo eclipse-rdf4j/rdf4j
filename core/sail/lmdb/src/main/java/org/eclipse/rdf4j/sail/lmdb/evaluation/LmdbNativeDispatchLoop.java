@@ -74,6 +74,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private double sliceRows = -1D;
 	private boolean distinctConsumer;
 	private String forcedTag;
+	private boolean advisoryForcing;
 	private RowState sharedRow;
 	private NativeFilterLease filterParent;
 	private RowState.AttemptStart sharedRowStart;
@@ -116,6 +117,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 	}
 
 	/** The strategy the request forces, or null. */
+	/**
+	 * A forced strategy that this decision cannot honour falls through to the caller instead of failing the query. Set
+	 * for an interior leaf the ordinary evaluator hosts, whose plan is not the query's root: the forced strategy names
+	 * the root plan's operator, and a leaf without that operator's inputs (a single scan has nothing to fuse) simply
+	 * runs under the engine's own selection.
+	 */
+	LmdbNativeDispatchLoop<C, T> advisoryForcing(boolean advisory) {
+		this.advisoryForcing = advisory;
+		return this;
+	}
+
+	private boolean forcedMandatory() {
+		return point.forcedMandatory() && !advisoryForcing;
+	}
+
 	LmdbNativeDispatchLoop<C, T> forcing(String tag) {
 		this.forcedTag = tag;
 		return this;
@@ -424,7 +440,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 			admitted.admit(context);
 			recordProposalCosts(admitted);
 			if (!admitted.applyForcing()) {
-				if (point.forcedMandatory()) {
+				if (forcedMandatory()) {
 					throw forcedUnavailable(forcedDecline(admitted), false);
 				}
 				admitted.releaseAll();
@@ -548,7 +564,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 				}
 			}
 			restoreSharedRow();
-			if (forcedTag != null && admitted.forcingApplies && point.forcedMandatory()) {
+			if (forcedTag != null && admitted.forcingApplies && forcedMandatory()) {
 				throw forcedUnavailable(forcedDecline(admitted), forcedReturnedNull);
 			}
 			if (budgetRefusal != null) {
@@ -734,31 +750,61 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 		StringBuilder rendered = new StringBuilder();
 		StringBuilder features = new StringBuilder();
+		int batchCount = 0;
+		for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
+			if (LmdbNativeForceableStrategies.matches(LmdbNativeAttemptMetrics.PATH_BATCH, candidate.id())) {
+				batchCount++;
+			}
+		}
 		for (LmdbNativeCandidate<T> candidate : admitted.candidates) {
 			if (rendered.length() > 0) {
 				rendered.append(',');
 				features.append(',');
 			}
 			LmdbNativeCostVector vector = consumedQuote(candidate);
-			rendered.append(candidate.id())
-					.append('=')
-					.append(String.format(java.util.Locale.ROOT, "%.0f",
-							prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id())));
-			features.append(candidate.id()).append('=');
-			boolean first = true;
-			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
-				double expected = vector.expected(feature);
-				if (expected > 0D) {
-					features.append(first ? "" : "|")
-							.append(feature)
-							.append(':')
-							.append(String.format(java.util.Locale.ROOT, "%.0f", expected));
-					first = false;
-				}
+			// The historical cost and feature maps use "batch" for a lone ordinary batched join. When several
+			// compete, expose a distinct map entry for each. The decision record always uses the precise variant.
+			String metricId = candidate.id();
+			if (batchCount == 1 && (LmdbNativeAttemptMetrics.BATCH_HASH_JOIN.equals(metricId)
+					|| LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN.equals(metricId))) {
+				metricId = LmdbNativeAttemptMetrics.PATH_BATCH;
 			}
+			appendProposalQuote(rendered, features, metricId, vector,
+					prior.expected(vector) + LmdbNativeStaticPrior.fixedNanos(candidate.id()));
 		}
 		LmdbNativeExplain.recordStrategyProposalCosts(explainTarget, rendered.toString());
 		LmdbNativeExplain.recordStrategyProposalFeatures(explainTarget, features.toString());
+	}
+
+	/** A detached planner already compared the alternatives. Report the source-qualified offer actually bound. */
+	static void recordBoundOffer(TupleExpr target, String strategy, LmdbNativeCostVector vector) {
+		recordBoundOffer(target, strategy, vector,
+				LmdbNativeStaticPrior.DEFAULT.expected(vector) + LmdbNativeStaticPrior.fixedNanos(strategy));
+	}
+
+	static void recordBoundOffer(TupleExpr target, String strategy, LmdbNativeCostVector vector, double expectedNanos) {
+		StringBuilder costs = new StringBuilder();
+		StringBuilder features = new StringBuilder();
+		appendProposalQuote(costs, features, strategy, vector, expectedNanos);
+		LmdbNativeExplain.recordStrategyProposalCosts(target, costs.toString());
+		LmdbNativeExplain.recordStrategyProposalFeatures(target, features.toString());
+	}
+
+	private static void appendProposalQuote(StringBuilder costs, StringBuilder features, String metricId,
+			LmdbNativeCostVector vector, double expectedNanos) {
+		costs.append(metricId).append('=').append(String.format(java.util.Locale.ROOT, "%.0f", expectedNanos));
+		features.append(metricId).append('=');
+		boolean first = true;
+		for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+			double expected = vector.expected(feature);
+			if (expected > 0D) {
+				features.append(first ? "" : "|")
+						.append(feature)
+						.append(':')
+						.append(String.format(java.util.Locale.ROOT, "%.0f", expected));
+				first = false;
+			}
+		}
 	}
 
 	private QueryEvaluationException forcedUnavailable(String declineReason, boolean returnedNull) {

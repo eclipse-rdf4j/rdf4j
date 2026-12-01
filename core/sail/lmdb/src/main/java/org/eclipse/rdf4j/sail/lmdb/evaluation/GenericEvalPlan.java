@@ -28,9 +28,11 @@ import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 
 /**
@@ -67,6 +69,7 @@ final class GenericEvalPlan implements SlotPlan {
 	static final int MEMO_MAX_KEYS = 256;
 
 	final GenericSubplanDescriptor descriptor;
+	final Difference materializedDifference;
 	final String nodeName;
 	final int[] outSlots;
 	final String[] outNames;
@@ -92,6 +95,8 @@ final class GenericEvalPlan implements SlotPlan {
 			QueryEvaluationContext compileContext,
 			boolean serviceJoinOperand) {
 		this.descriptor = descriptor;
+		this.materializedDifference = descriptor.pinnedExpr() instanceof Difference difference
+				&& MinusQueryEvaluationStep.materializationSelected(difference) ? difference : null;
 		this.nodeName = nodeName;
 		this.outSlots = outSlots;
 		this.outNames = outNames;
@@ -112,12 +117,26 @@ final class GenericEvalPlan implements SlotPlan {
 	}
 
 	@Override
+	public double estimateRows(RowState row, long boundMask) {
+		double rows = materializedDifference == null ? Double.NaN : materializedDifference.getResultSizeEstimate();
+		return rows >= 0D && Double.isFinite(rows) ? rows : Double.NaN;
+	}
+
+	@Override
 	public RowCursor open(RowState row) throws IOException {
 		LmdbNativeAggregateCompiler.ISLAND_OPENS.incrementAndGet();
 		NativeExecutionContext execution = executionContext(row);
 		IslandEvaluationState prepared;
 		try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
 			prepared = execution.genericStep(descriptor, () -> new IslandEvaluationState(prepare(execution)));
+		}
+		if (materializedDifference != null) {
+			// The selected operator owns its bounded right build, spill and cancellation. Stream its left output
+			// directly: caching the whole output here would add a second, unbounded materialization.
+			try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
+				LmdbNativeExplain.recordExecutionPath(materializedDifference, "materialized-minus/compatibility");
+				return new IslandCursor(this, row, prepared.evaluate(materializedInput(row), row.source), null);
+			}
 		}
 		QueryBindingSet input;
 		try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource.attachEvaluation(row.source)) {
@@ -248,6 +267,9 @@ final class GenericEvalPlan implements SlotPlan {
 	private QueryEvaluationStep prepare(NativeExecutionContext execution) {
 		QueryEvaluationContext scoped = execution
 				.genericContext(compileContext, strategy);
+		if (materializedDifference != null) {
+			return descriptor.genericPrecompileCopy(strategy, scoped);
+		}
 		// M-A2 nested roots: strategy.precompile lets the native compiler claim the island body where its shape is
 		// supported (e.g. a subquery Projection becomes a nested native row root with its own private slot layout
 		// and value catalog; cross-authority ids are re-imported by value at write-back). Unsupported bodies fall
@@ -272,6 +294,23 @@ final class GenericEvalPlan implements SlotPlan {
 			if (value != null) {
 				input.setBinding(slotNames[slot], value);
 			}
+		}
+		return input;
+	}
+
+	private BindingSet materializedInput(RowState row) {
+		// Sibling rows join the completed MINUS output in IslandCursor. Only the query entry and an explicit
+		// LATERAL/EXISTS frame substitute bindings into the operands, even if a sibling uses the same name.
+		long extra = row.lexicalInputMask & row.boundMask() & ~row.baseBindingMask;
+		if (extra == 0L) {
+			return NativeEntryBindings.snapshot(row.base);
+		}
+		QueryBindingSet input = NativeEntryBindings.copyValues(row.base);
+		while (extra != 0L) {
+			int slot = Long.numberOfTrailingZeros(extra);
+			extra &= extra - 1;
+			String name = row.layout.slotName(slot);
+			input.setBinding(name, row.view.getValue(name));
 		}
 		return input;
 	}

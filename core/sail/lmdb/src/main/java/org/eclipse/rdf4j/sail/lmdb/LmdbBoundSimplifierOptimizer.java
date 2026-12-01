@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 
 /**
  * Simplifies {@link Bound} expressions where the tuple expression below a {@link Filter} already proves that a binding
@@ -50,14 +51,18 @@ final class LmdbBoundSimplifierOptimizer implements QueryOptimizer {
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		Objects.requireNonNull(tupleExpr, "tupleExpr must not be null");
-		tupleExpr.visit(new BoundSimplifierVisitor(bindings));
+		var analysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, null, dataset);
+		tupleExpr.visit(new BoundSimplifierVisitor(bindings, analysis));
 	}
 
 	private static final class BoundSimplifierVisitor extends AbstractQueryModelVisitor<RuntimeException> {
 
 		private final Set<String> initialBindingNames;
 
-		private BoundSimplifierVisitor(BindingSet bindings) {
+		private final QueryAlgebraBindingAnalysis analysis;
+
+		private BoundSimplifierVisitor(BindingSet bindings, QueryAlgebraBindingAnalysis analysis) {
+			this.analysis = analysis;
 			if (bindings == null) {
 				initialBindingNames = Set.of();
 			} else {
@@ -71,7 +76,8 @@ final class LmdbBoundSimplifierOptimizer implements QueryOptimizer {
 
 			TupleExpr arg = filter.getArg();
 			BindingScopeAnalysis.OuterScope outerScope = BindingScopeAnalysis.outerScope(filter, initialBindingNames);
-			Set<String> assuredBindingNames = new HashSet<>(arg.getAssuredBindingNames());
+			var facts = analysis.outputFacts(arg, analysis.rootContext());
+			Set<String> assuredBindingNames = new HashSet<>(facts.guaranteedOutputs());
 			assuredBindingNames.addAll(outerScope.assured());
 			// Only names SPARQL puts in scope block the fold to false: a name the executor merely leaks across a
 			// sub-SELECT or MINUS boundary is unbound by specification, and folding keeps the specified answer.

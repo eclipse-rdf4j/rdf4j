@@ -34,6 +34,8 @@ final class MultiJoinPlan implements SlotPlan {
 	final SlotPlan[] children;
 	final MaskedFilter[] filters;
 	final long producedMask;
+	/** The attempt owning this borrowed execution copy. Shared planning recipes leave it unset. */
+	final NativeFilterLease filterParent;
 	/**
 	 * Memoized ordered physical plans keyed by the bound-slot mask at open time. Child order is always the compiler
 	 * order; only filter depth depends on the entry mask. Copy-on-write: a lost race just recomputes an identical plan.
@@ -47,6 +49,11 @@ final class MultiJoinPlan implements SlotPlan {
 	volatile OrderCache factorizedOrderCache;
 
 	MultiJoinPlan(SlotPlan[] children, MaskedFilter[] filters) {
+		this(children, filters, null);
+	}
+
+	MultiJoinPlan(SlotPlan[] children, MaskedFilter[] filters, NativeFilterLease filterParent) {
+		this.filterParent = filterParent;
 		this.children = children;
 		this.filters = filters;
 		long mask = 0L;
@@ -58,10 +65,33 @@ final class MultiJoinPlan implements SlotPlan {
 		this.factorizedOrderCache = OrderCache.EMPTY;
 	}
 
+	/**
+	 * A finite value domain over one pattern variable ({@link MultiValuePatternPlan}) is the same relation as that
+	 * pattern with a membership filter on the variable. Strategies that own patterns and filters (the packed algebra,
+	 * ordered aggregation) see the domain as the unrestricted pattern plus the domain's own value-set filter.
+	 */
+	MultiJoinPlan withValueDomainsAsFilters() {
+		SlotPlan[] replaced = null;
+		java.util.ArrayList<MaskedFilter> merged = null;
+		for (int i = 0; i < children.length; i++) {
+			if (children[i] instanceof MultiValuePatternPlan domain && domain.fallback != null
+					&& domain.fallbackFilter != null && domain.constrainedSlot >= 0) {
+				if (replaced == null) {
+					replaced = children.clone();
+					merged = new java.util.ArrayList<>(Arrays.asList(filters));
+				}
+				replaced[i] = domain.fallback;
+				merged.add(compiledFilter(domain.fallbackFilter, 1L << domain.constrainedSlot,
+						MaskedFilter.UNPLANNED_DEPTH));
+			}
+		}
+		return replaced == null ? this : new MultiJoinPlan(replaced, merged.toArray(MaskedFilter[]::new), filterParent);
+	}
+
 	MultiJoinPlan withFilter(NativeBooleanFilter filter, long mask) {
 		MaskedFilter[] newFilters = Arrays.copyOf(filters, filters.length + 1);
 		newFilters[filters.length] = compiledFilter(filter, mask, children.length - 1);
-		return new MultiJoinPlan(children, newFilters);
+		return new MultiJoinPlan(children, newFilters, filterParent);
 	}
 
 	/**
@@ -104,30 +134,94 @@ final class MultiJoinPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeFactorCursor openFactors(RowState row, long scalarDemand) throws IOException {
-		LmdbNativeFactorCursor grouped = LmdbNativePackedFtree.openFactors(this, row);
-		if (grouped != null || !LmdbNativeFactorRows.enabled() || row.encounterOrderRequired)
-			return grouped;
-		// Preserve the existing wildcard, then merge, then hash batch preference. Unsupported grouped
-		// outputs remain valid scalar factor producers; borrowing must not disable an applicable shortcut.
+		if (!LmdbNativeFactorRows.enabled() || row.encounterOrderRequired) {
+			return null;
+		}
 		int capacity = NativeBatch.configuredRows();
-		BatchCursor merge = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
-		if (merge == null)
-			merge = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
-		if (merge != null) {
+		var offers = new LmdbNativeOffers<LmdbNativeFactorCursor>(LmdbNativeDecisionPoint.ROW)
+				.fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				.inputSpread(LmdbNativeCostVectors.rowSpread(this, row, row.boundMask()));
+		offers.offer(LmdbNativePackedFtree.ROWS_SERIAL, () -> LmdbNativePackedFtree.proposeFactors(this, row));
+		offers.offer(LmdbWildcardPredicateBatch.STRATEGY, () -> scalarFactors(
+				LmdbWildcardPredicateBatch.proposePayload(this, row, capacity), row, capacity));
+		offers.offer(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN, () -> scalarFactors(
+				LmdbNativeMergeJoin.propose(this, row, capacity), row, capacity));
+		offers.offer(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN,
+				() -> LmdbNativeHashJoin.proposeFactors(this, row, capacity, scalarDemand));
+		var selected = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), null)
+				.label("weighted join input")
+				.filterParent(filterParent)
+				.sharedRow(row)
+				.dispatch(null);
+		return selected == null ? null : selected.filters() == null ? selected.value() : new SelectedFactors(selected);
+	}
+
+	private static LmdbNativeStrategyProposal<LmdbNativeFactorCursor> scalarFactors(
+			LmdbNativeStrategyProposal<BatchCursor> proposal, RowState row, int capacity) {
+		return proposal == null ? null : proposal.map(batch -> {
+			RowCursor rows = LmdbWildcardPredicateBatch.asRows(batch, row, capacity);
+			return rows == null ? null : LmdbNativeFactorRows.scalar(rows, row.slots.length);
+		}, proposal.tag);
+	}
+
+	private static final class SelectedFactors implements LmdbNativeFactorCursor {
+		private final LmdbNativeDispatchLoop.Selection<LmdbNativeFactorCursor> selected;
+		private boolean closed;
+
+		SelectedFactors(LmdbNativeDispatchLoop.Selection<LmdbNativeFactorCursor> selected) {
+			this.selected = selected;
+		}
+
+		@Override
+		public boolean next() throws IOException {
+			if (closed) {
+				return false;
+			}
 			try {
-				RowCursor rows = LmdbWildcardPredicateBatch.asRows(merge, row, capacity);
-				return rows == null ? null : LmdbNativeFactorRows.scalar(rows, row.slots.length);
-			} catch (RuntimeException | Error failure) {
-				try {
-					merge.close();
-				} catch (Throwable closing) {
-					if (closing != failure)
-						failure.addSuppressed(closing);
+				if (selected.value().next()) {
+					return true;
 				}
+				close();
+				return false;
+			} catch (IOException | RuntimeException | Error failure) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(finish(failure), failure);
 				throw failure;
 			}
 		}
-		return LmdbNativeHashJoin.tryOpenFactors(this, row, capacity, scalarDemand);
+
+		@Override
+		public boolean borrowedSourcesExternallyRetained() {
+			// This handle is bound once. Subsequent pulls never switch the selected producer or its backing owner.
+			return selected.value().borrowedSourcesExternallyRetained();
+		}
+
+		@Override
+		public boolean mayHaveFactors() {
+			return selected.value().mayHaveFactors();
+		}
+
+		@Override
+		public long multiplicity() {
+			return selected.value().multiplicity();
+		}
+
+		@Override
+		public org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment factors() {
+			return selected.value().factors();
+		}
+
+		private Throwable finish(Throwable failure) {
+			if (closed) {
+				return failure;
+			}
+			closed = true;
+			return selected.finish(KernelRuntime.closeResource(selected.value(), failure));
+		}
+
+		@Override
+		public void close() {
+			KernelRuntime.rethrowCloseFailure(finish(null));
+		}
 	}
 
 	@Override
@@ -144,21 +238,71 @@ final class MultiJoinPlan implements SlotPlan {
 
 	@Override
 	public BatchCursor openBatch(RowState row, int capacity) throws IOException {
-		BatchCursor wildcard = LmdbWildcardPredicateBatch.tryOpenPayload(this, row, capacity);
-		if (wildcard != null) {
-			return wildcard;
+		var bound = LmdbComposedBatchProgram.bound(this, row);
+		LmdbNativeOffers<BatchCursor> offers = new LmdbNativeOffers<BatchCursor>(LmdbNativeDecisionPoint.ROW)
+				.fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				.inputSpread(LmdbNativeCostVectors.rowSpread(this, row, row.boundMask()));
+		offers.offer(LmdbWildcardPredicateBatch.STRATEGY, () -> LmdbWildcardPredicateBatch.proposePayload(this, row,
+				capacity));
+		offers.offer(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN, () -> LmdbNativeMergeJoin.propose(this, row, capacity,
+				bound == null ? null : bound.pair().merge()));
+		offers.offer(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN, () -> LmdbNativeHashJoin.propose(this, row, capacity,
+				bound == null ? null : bound.pair().hash(), bound == null ? null : bound::record));
+		var selection = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), null)
+				.filterParent(filterParent)
+				.sharedRow(row)
+				.dispatch(null);
+		if (bound != null && selection != null && !LmdbNativeAttemptMetrics.BATCH_HASH_JOIN.equals(selection.id())) {
+			bound.record(selection.id(), null);
 		}
-		BatchCursor mergeJoin = LmdbNativeMergeJoin.tryOpen(this, row, capacity);
-		if (mergeJoin != null) {
-			return mergeJoin;
-		}
-		return LmdbNativeHashJoin.tryOpen(this, row, capacity);
+		return selection == null ? null
+				: selection.filters() == null ? selection.value() : new SelectedBatch(selection);
 	}
 
-	/** Preserves merge-before-hash dominance while deferring construction of the selected batch cursor. */
-	LmdbNativeStrategyProposal<BatchCursor> proposeBatch(RowState row, int capacity) {
-		LmdbNativeStrategyProposal<BatchCursor> mergeJoin = LmdbNativeMergeJoin.propose(this, row, capacity);
-		return mergeJoin != null ? mergeJoin : LmdbNativeHashJoin.propose(this, row, capacity);
+	/** An interior producer owns its selected filters until every cursor beneath it has closed. */
+	static final class SelectedBatch implements WeightedBatchCursor {
+		final LmdbNativeDispatchLoop.Selection<BatchCursor> selection;
+		private boolean closed;
+
+		SelectedBatch(LmdbNativeDispatchLoop.Selection<BatchCursor> selection) {
+			this.selection = selection;
+		}
+
+		@Override
+		public int fill(NativeBatch batch) throws IOException {
+			if (closed) {
+				batch.clear();
+				return 0;
+			}
+			try {
+				int size = selection.value().fill(batch);
+				if (size == 0) {
+					close();
+				}
+				return size;
+			} catch (IOException | RuntimeException | Error failure) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(finish(failure), failure);
+				throw failure;
+			}
+		}
+
+		@Override
+		public long weight(int physicalRow) {
+			return selection.value() instanceof WeightedBatchCursor weighted ? weighted.weight(physicalRow) : 1L;
+		}
+
+		private Throwable finish(Throwable failure) {
+			if (closed) {
+				return failure;
+			}
+			closed = true;
+			return selection.finish(KernelRuntime.closeResource(selection.value(), failure));
+		}
+
+		@Override
+		public void close() {
+			KernelRuntime.rethrowCloseFailure(finish(null));
+		}
 	}
 
 	/** The ordered physical children and filter placement for the given entry row, memoized per bound-slot mask. */
@@ -260,6 +404,86 @@ final class MultiJoinPlan implements SlotPlan {
 			}
 		}
 		return true;
+	}
+
+	/** Entry bindings that may reach a stored leg ahead of an optimizer-promoted finite-domain scan. */
+	long finiteWitnessInputs() {
+		if (children.length < 2) {
+			return 0;
+		}
+		long inputs = 0;
+		boolean finite = false;
+		for (SlotPlan child : children) {
+			PatternPlan pattern = witnessPattern(child);
+			if (pattern == null || pattern.statementOrder != null) {
+				return 0;
+			}
+			finite |= child instanceof MultiValuePatternPlan domain && domain.exactFilterRewrite;
+			inputs |= pattern.producedMask() | pattern.readOnlyMask();
+		}
+		if (!finite) {
+			return 0;
+		}
+		for (MaskedFilter filter : filters) {
+			if (filter.mask < 0 || !filter.filter.capabilities().atPlacement(filter.mask).replaySafe()) {
+				return 0;
+			}
+		}
+		return inputs;
+	}
+
+	private static PatternPlan witnessPattern(SlotPlan child) {
+		if (child instanceof PatternPlan pattern) {
+			return pattern;
+		}
+		return child instanceof MultiValuePatternPlan domain && domain.membershipEquivalent ? domain.fallback : null;
+	}
+
+	/**
+	 * Compares the compiler's finite driver with a connected order reached from this witness's own entry bindings. Both
+	 * offers execute the same stored children. A correlated leg can lead even when the finite domain occurs several
+	 * hops away. Only two complete chains are priced, and an unknown price retains the original order.
+	 */
+	MultiJoinPlan priceFiniteWitness(RowState row, long entryMask) {
+		SlotPlan[] order = children.clone();
+		long bound = entryMask;
+		boolean moved = false;
+		for (int depth = 0; depth < order.length; depth++) {
+			for (int next = depth; next < order.length; next++) {
+				PatternPlan pattern = witnessPattern(order[next]);
+				if (((pattern.producedMask() | pattern.readOnlyMask()) & bound) == 0) {
+					continue;
+				}
+				boolean commutes = true;
+				for (int crossed = depth; crossed < next; crossed++) {
+					if (!pattern.canCommuteWith(order[crossed])
+							|| !witnessPattern(order[crossed]).canCommuteWith(order[next])) {
+						commutes = false;
+						break;
+					}
+				}
+				if (!commutes) {
+					continue;
+				}
+				if (next > depth) {
+					SlotPlan selected = order[next];
+					System.arraycopy(order, depth, order, depth + 1, next - depth);
+					order[depth] = selected;
+					moved = true;
+				}
+				break;
+			}
+			bound |= order[depth].producedMask();
+		}
+		if (!moved || !preservesFilterPlacement(order, entryMask, derivedPlan(entryMask).filterDepth)) {
+			return this;
+		}
+		var incumbent = LmdbNativeWork.chain(children, children.length, row, entryMask);
+		var connected = LmdbNativeWork.chain(order, order.length, row, entryMask);
+		return incumbent.estimatedPriceable() && connected.estimatedPriceable()
+				&& connected.estimatedWork() < incumbent.estimatedWork()
+						? new MultiJoinPlan(order, filters, filterParent)
+						: this;
 	}
 
 	/**
@@ -1210,7 +1434,15 @@ final class JoinPlan implements SlotPlan {
 	final SlotPlan right;
 	final long producedMask;
 
+	/** The attempt owning this borrowed execution copy. Shared planning recipes leave it unset. */
+	final NativeFilterLease filterParent;
+
 	JoinPlan(SlotPlan left, SlotPlan right) {
+		this(left, right, null);
+	}
+
+	JoinPlan(SlotPlan left, SlotPlan right, NativeFilterLease filterParent) {
+		this.filterParent = filterParent;
 		this.left = left;
 		this.right = right;
 		this.producedMask = left.producedMask() | right.producedMask();
@@ -1259,25 +1491,50 @@ final class JoinPlan implements SlotPlan {
 
 	@Override
 	public BatchCursor openBatch(RowState row, int capacity) throws IOException {
-		// A common fixed-valued output is preservation, not an equijoin key. The native nested/factor cursor
-		// retains logical left-to-right invocation; batch payload/hash builds require the stronger equality proof.
-		if (right instanceof PatternPlan selector && (selector.readOnlyMask() & left.producedMask()) != 0L
-				|| (SlotPlan.fixedValueOutputMask(left) & right.producedMask()) != 0L
-				|| (SlotPlan.fixedValueOutputMask(right) & left.producedMask()) != 0L) {
+		if (!allowsBatch()) {
 			return null;
 		}
+		LmdbNativeOffers<BatchCursor> offers = new LmdbNativeOffers<BatchCursor>(LmdbNativeDecisionPoint.ROW)
+				.fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
+				.inputSpread(LmdbNativeCostVectors.rowSpread(this, row, row.boundMask()));
 		if (right instanceof PatternPlan pattern) {
-			BatchCursor wildcard = LmdbWildcardPredicateBatch.tryOpenPayload(left, pattern, row, capacity);
-			if (wildcard != null) {
-				return wildcard;
-			}
+			offers.offer(LmdbWildcardPredicateBatch.STRATEGY,
+					() -> LmdbWildcardPredicateBatch.proposePayload(left, pattern, row, capacity));
 		}
-		// Bushy runtime build (three-tier parity ExecPlan M6): a pattern beside a sub-plan whose sweep is
-		// input-independent drains the sub-plan once into the primitive hash table instead of nested-looping it.
-		BatchCursor bushy = LmdbNativeHashJoin.tryOpenBushy(this, row, capacity);
-		if (bushy != null) {
-			return bushy;
+		offers.offer(LmdbNativeAttemptMetrics.BATCH_HASH_JOIN,
+				() -> LmdbNativeHashJoin.proposeBushy(this, row, capacity, null));
+		offers.offer(LmdbNativeAttemptMetrics.PATH_BATCH, () -> proposeChainBatch(row, capacity));
+		var selected = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), null)
+				.filterParent(filterParent)
+				.sharedRow(row)
+				.dispatch(null);
+		return selected == null ? null
+				: selected.filters() == null ? selected.value() : new MultiJoinPlan.SelectedBatch(selected);
+	}
+
+	boolean allowsBatch() {
+		// These outputs preserve existing fixed cells. Reversing the driver would change the visible input frame.
+		return !(right instanceof PatternPlan selector && (selector.readOnlyMask() & left.producedMask()) != 0L
+				|| (SlotPlan.fixedValueOutputMask(left) & right.producedMask()) != 0L
+				|| (SlotPlan.fixedValueOutputMask(right) & left.producedMask()) != 0L);
+	}
+
+	LmdbNativeStrategyProposal<BatchCursor> proposeChainBatch(RowState row, int capacity) {
+		if (!allowsBatch()) {
+			return null;
 		}
+		long mask = row.boundMask();
+		return new LmdbNativeStrategyProposal<>(
+				filters -> new JoinPlan(filters.borrow(left), filters.borrow(right)).openChainBatch(row, capacity),
+				estimateWork(row, mask), LmdbNativeAttemptMetrics.PATH_BATCH, () -> {
+				})
+						.withCostQuote(LmdbNativeCostQuote.streaming(
+								LmdbNativePlanExecutionProfile.profile(this, row, mask,
+										LmdbNativePlanExecutionProfile.Mode.BATCH),
+								estimateRows(row, mask)));
+	}
+
+	private BatchCursor openChainBatch(RowState row, int capacity) throws IOException {
 		JoinSweepEstimates estimates = JoinSweepEstimates.forPlans(left, right, row);
 		BatchCursor leftBatch = left.openBatch(row, capacity);
 		if (leftBatch == null) {

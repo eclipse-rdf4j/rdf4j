@@ -73,6 +73,10 @@ public final class TelemetryMetricNames {
 	public static final String DISTINCT_CURSOR_SKIP_COUNT_ACTUAL = "distinctCursorSkipCountActual";
 	public static final String DISTINCT_CURSOR_SKIP_SEEK_COUNT_ACTUAL = "distinctCursorSkipSeekCountActual";
 	public static final String NATIVE_EXECUTION_PATH = "nativeExecutionPath";
+	public static final String NATIVE_MINUS_PEAK_RETAINED_BYTES = "nativeMinusPeakRetainedBytes";
+	public static final String NATIVE_MINUS_SPILL_COUNT = "nativeMinusSpillCount";
+	public static final String NATIVE_MINUS_INDEPENDENT_BUILD_COUNT = "nativeMinusIndependentBuildCount";
+	public static final String NATIVE_MINUS_HASH_INPUT_ROWS = "nativeMinusHashInputRows";
 	/** Multiline physical plan chosen before execution, rendered ahead of the logical explanation. */
 	public static final String PLANNED_PHYSICAL_PLAN = "plannedPhysicalPlan";
 	/** Multiline physical plan witnessed by runtime activation points, rendered ahead of the logical explanation. */
@@ -124,6 +128,13 @@ public final class TelemetryMetricNames {
 	public static final String PLANNED_EXECUTION_ENGINE = "plannedExecutionEngine";
 	public static final String PLANNED_EXECUTION_KIND = "plannedExecutionKind";
 	public static final String PLANNED_INDEX_NAME = "plannedIndexName";
+	public static final String SELECTED_PHYSICAL_RECIPE = "optimizer.selectedPhysicalRecipe";
+	public static final String SELECTED_PHYSICAL_VARIANT = "optimizer.selectedPhysicalVariant";
+	public static final String EXECUTED_PHYSICAL_VARIANT = "optimizer.executedPhysicalVariant";
+	public static final String EXECUTED_PHYSICAL_RECIPE = "optimizer.executedPhysicalRecipe";
+	public static final String PHYSICAL_FALLBACK_REASON = "optimizer.physicalFallbackReason";
+	public static final String PHYSICAL_CANDIDATE_COUNT = "optimizer.physicalCandidateCount";
+	public static final String PHYSICAL_QUOTE_COUNT = "optimizer.physicalQuoteCount";
 	public static final String PLANNED_INDEX_PREFIX_LENGTH = "plannedIndexPrefixLength";
 	public static final String PLANNED_LOOKUP_COMPONENTS = "plannedLookupComponents";
 	public static final String PLANNED_BOUND_VARS = "plannedBoundVars";
@@ -276,6 +287,9 @@ public final class TelemetryMetricNames {
 	}
 
 	public static boolean isExecutionSummaryMetric(String metricName) {
-		return NATIVE_EXECUTION_PATH.equals(metricName) || RUNTIME_PHYSICAL_PLAN.equals(metricName);
+		return NATIVE_EXECUTION_PATH.equals(metricName) || RUNTIME_PHYSICAL_PLAN.equals(metricName)
+				|| NATIVE_MINUS_PEAK_RETAINED_BYTES.equals(metricName) || NATIVE_MINUS_SPILL_COUNT.equals(metricName)
+				|| NATIVE_MINUS_INDEPENDENT_BUILD_COUNT.equals(metricName)
+				|| NATIVE_MINUS_HASH_INPUT_ROWS.equals(metricName);
 	}
 }

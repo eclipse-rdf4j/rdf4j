@@ -227,6 +227,22 @@ class ProductionLearningKeyTest {
 	}
 
 	@Test
+	void nativeLearningIsIsolatedByExecutableProgramAndSurvivesRepricing() {
+		String original = orderedProgramKernel(2, 5, 9);
+		assertEquals(original, orderedProgramKernel(2, 5, 109));
+		assertNotEquals(original, orderedProgramKernel(3, 5, 9));
+		assertNotEquals(original, orderedProgramKernel(2, 8, 9));
+	}
+
+	private static String orderedProgramKernel(int width, long capacity, double rows) {
+		var estimate = accessEstimate("lmdb-frontier", 2, 0, 1);
+		var program = new org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSortPlanning.Program(
+				width, capacity, 0L, capacity, rows);
+		estimate.setSelectedStrategy("lmdb", "adaptiveOrderedSlice", "orderedSlice", 2, 2, program);
+		return LmdbMappedFrontierLearningSession.learningAccessKernel(estimate);
+	}
+
+	@Test
 	void preboundAlternativesShareLogicalCellAndIsolatePhysicalCells() {
 		FrontierLearningModel model = new FrontierLearningModel();
 		FrontierLearningModel.ResolvedCells streaming = model.resolve(

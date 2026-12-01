@@ -738,6 +738,7 @@ final class LmdbNativeKernelExecution {
 			parallelAttempt = false;
 			if (parallel != null) {
 				AGG_OPENED.incrementAndGet();
+				lowered.bindings.recordSelectedAdjacencies();
 				AGG_ROWS.addAndGet(parallel.size());
 				LmdbNativeExplain.recordExecutionPath(explainTarget, parallelRoute);
 				if (row.runtimePlan != null) {
@@ -794,6 +795,7 @@ final class LmdbNativeKernelExecution {
 			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
 			retainedResults = results;
 			AGG_OPENED.incrementAndGet();
+			lowered.bindings.recordSelectedAdjacencies();
 			AGG_ROWS.addAndGet(results.size());
 			publishWork = true;
 			publishStructuralOperator(explainTarget, lowered.kernel.requirements);
@@ -1172,21 +1174,28 @@ final class LmdbNativeKernelExecution {
 				? parallelStartupWork()
 				: LmdbNativeWork.ZERO;
 		double rows = LmdbNativeWork.rowsOut(arg, row, boundMask);
+		var costedInput = pricing == null ? new LmdbNativeDistinctRowCostQuote.SharedInput(arg, row, distinctSlots)
+				: pricing;
+		var cost = costedInput.quote(interpretedTier, workers);
+		if (!costedInput.admitsExternalWitness(cost)) {
+			if (reservation != null) {
+				reservation.close();
+			}
+			return null;
+		}
+		boolean preferScans = costedInput.prefersScans();
 		return new LmdbNativeStrategyProposal<>(
 				filters -> {
 					SlotPlan execution = filters.borrow(arg);
 					return openWithFusedRuntime(execution, row,
-							() -> tryOpenRows(execution, row, originalExpr, false, distinctSlots, null,
+							() -> tryOpenRows(execution, row, originalExpr, preferScans, costedInput, null,
 									null, false, parallelExecution, requestedTier, reservation, null,
 									consumerInput == null ? null : consumerInput.borrow(filters)));
 				},
 				work, startup, rows, tag, () -> {
 				}).withPlanningWork(planning)
 						.withParallelReservation(reservation)
-						.withOptionalCostQuote(pricing == null
-								? LmdbNativeDistinctRowCostQuote.quote(arg, row, distinctSlots, interpretedTier,
-										workers)
-								: pricing.quote(interpretedTier, workers));
+						.withOptionalCostQuote(cost);
 	}
 
 	/**
@@ -1255,6 +1264,7 @@ final class LmdbNativeKernelExecution {
 		final long offset;
 		final boolean strictCompare;
 		final Boolean wildcardFamily;
+		final String requiredShape;
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare) {
 			this(orderSlots, ascending, limit, offset, strictCompare, null);
@@ -1262,6 +1272,12 @@ final class LmdbNativeKernelExecution {
 
 		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
 				Boolean wildcardFamily) {
+			this(orderSlots, ascending, limit, offset, strictCompare, wildcardFamily, null);
+		}
+
+		OrderedMods(int[] orderSlots, boolean[] ascending, long limit, long offset, boolean strictCompare,
+				Boolean wildcardFamily, String requiredShape) {
+			this.requiredShape = requiredShape;
 			this.orderSlots = orderSlots;
 			this.ascending = ascending;
 			this.limit = limit;
@@ -1280,7 +1296,7 @@ final class LmdbNativeKernelExecution {
 	static RowCursor tryOpenOrderedRows(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare) throws IOException {
 		return tryOpenOrderedRows(arg, row, originalExpr, orderSlots, orderAscending, limit, offset, strictCompare,
-				ParallelExecution.PREFER, KernelTier.AUTO, null);
+				ParallelExecution.PREFER, KernelTier.AUTO, null, null);
 	}
 
 	/** Ordered candidates pin their quoted tier, physical family, and serial worker ownership. */
@@ -1288,8 +1304,16 @@ final class LmdbNativeKernelExecution {
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare, boolean interpreted,
 			boolean wildcard)
 			throws IOException {
+		return tryOpenOrderedRowsSerial(arg, row, originalExpr, orderSlots, orderAscending, limit, offset,
+				strictCompare, interpreted, wildcard, null);
+	}
+
+	static RowCursor tryOpenOrderedRowsSerial(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
+			boolean[] orderAscending, long limit, long offset, boolean strictCompare, boolean interpreted,
+			boolean wildcard, LmdbOrderedKernelPlanning.Access retained) throws IOException {
 		return tryOpenOrderedRows(arg, row, originalExpr, orderSlots, orderAscending, limit, offset, strictCompare,
-				ParallelExecution.DISABLE, interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, wildcard);
+				ParallelExecution.DISABLE, interpreted ? KernelTier.INTERPRETED : KernelTier.COMPILED, wildcard,
+				retained);
 	}
 
 	/**
@@ -1317,15 +1341,20 @@ final class LmdbNativeKernelExecution {
 
 	private static RowCursor tryOpenOrderedRows(SlotPlan arg, RowState row, TupleExpr originalExpr, int[] orderSlots,
 			boolean[] orderAscending, long limit, long offset, boolean strictCompare,
-			ParallelExecution parallelExecution, KernelTier tier, Boolean wildcardFamily) throws IOException {
+			ParallelExecution parallelExecution, KernelTier tier, Boolean wildcardFamily,
+			LmdbOrderedKernelPlanning.Access retained) throws IOException {
 		if (!hasFusionOpportunity(arg)
 				|| !LmdbNativeJaninoCodegen.enabled() && !LmdbNativeKernelInterpreter.enabled()) {
 			return null;
 		}
-		boolean scanVariables = Boolean.FALSE.equals(wildcardFamily) && !row.source.mayHaveWildcardViews();
-		return openWithFusedRuntime(arg, row, () -> tryOpenRows(arg, row, originalExpr, false, null,
-				new OrderedMods(orderSlots, orderAscending, limit, offset, strictCompare, wildcardFamily),
-				null, scanVariables, parallelExecution, tier, null));
+		boolean scanVariables = retained == null
+				? Boolean.FALSE.equals(wildcardFamily) && !row.source.mayHaveWildcardViews()
+				: retained.scanVariables();
+		return openWithFusedRuntime(arg, row,
+				() -> tryOpenRows(arg, row, originalExpr, retained != null && retained.preferScans(), null,
+						new OrderedMods(orderSlots, orderAscending, limit, offset, strictCompare, wildcardFamily,
+								retained == null ? null : retained.shape()),
+						null, scanVariables, parallelExecution, tier, null));
 	}
 
 	@FunctionalInterface
@@ -1446,54 +1475,56 @@ final class LmdbNativeKernelExecution {
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, ParallelExecution parallelExecution, KernelTier requestedTier)
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered,
+			ParallelExecution parallelExecution, KernelTier requestedTier)
 			throws IOException {
-		return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, parallelExecution,
+		return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, parallelExecution,
 				requestedTier, null);
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, ParallelExecution parallelExecution, KernelTier requestedTier,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered,
+			ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation) throws IOException {
-		return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, null, false,
+		return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, null, false,
 				parallelExecution, requestedTier, quotedReservation);
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation) throws IOException {
-		return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+		return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, scanPredicates,
 				scanVariablePredicates, parallelExecution, requestedTier, quotedReservation,
 				ordered == null ? null : ordered.wildcardFamily);
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation, Boolean wildcardFamily) throws IOException {
-		return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+		return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, scanPredicates,
 				scanVariablePredicates, parallelExecution, requestedTier, quotedReservation, wildcardFamily, null);
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation, Boolean wildcardFamily,
 			LmdbNativeInteriorPlans.Selection consumerInput) throws IOException {
-		return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+		return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, scanPredicates,
 				scanVariablePredicates, parallelExecution, requestedTier, quotedReservation, wildcardFamily, false,
 				consumerInput);
 	}
 
 	private static RowCursor tryOpenRows(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation, Boolean wildcardFamily, boolean suppressHash,
 			LmdbNativeInteriorPlans.Selection consumerInput)
 			throws IOException {
 		try {
-			return tryOpenRowsAttempt(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+			return tryOpenRowsAttempt(arg, row, originalExpr, preferScans, distinctDemand, ordered, scanPredicates,
 					scanVariablePredicates, parallelExecution, requestedTier, quotedReservation, wildcardFamily,
 					suppressHash, consumerInput);
 		} catch (SerialHashBuildRefusal refused) {
@@ -1508,14 +1539,14 @@ final class LmdbNativeKernelExecution {
 			if (suppressHash) {
 				throw refused;
 			}
-			return tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered, scanPredicates,
+			return tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered, scanPredicates,
 					scanVariablePredicates, parallelExecution, requestedTier, quotedReservation, wildcardFamily, true,
 					consumerInput);
 		}
 	}
 
 	private static RowCursor tryOpenRowsAttempt(SlotPlan arg, RowState row, TupleExpr originalExpr, boolean preferScans,
-			int[] distinctSlots, OrderedMods ordered, Set<Long> scanPredicates,
+			LmdbNativeDistinctRowCostQuote.SharedInput distinctDemand, OrderedMods ordered, Set<Long> scanPredicates,
 			boolean scanVariablePredicates, ParallelExecution parallelExecution, KernelTier requestedTier,
 			LmdbNativeParallelPipelines.TaskReservation quotedReservation, Boolean wildcardFamily, boolean suppressHash,
 			LmdbNativeInteriorPlans.Selection consumerInput) throws IOException {
@@ -1539,9 +1570,9 @@ final class LmdbNativeKernelExecution {
 					? LmdbNativeKernelLowering.lowerOrderedRows(arg, row, preferScans, ordered.orderSlots,
 							ordered.ascending, ordered.limit, ordered.offset, ordered.strictCompare, scanPredicates,
 							scanVariablePredicates, suppressHash)
-					: distinctSlots != null
-							? LmdbNativeKernelLowering.lowerDistinctRows(arg, row, originalExpr, preferScans,
-									distinctSlots, scanPredicates, scanVariablePredicates)
+					: distinctDemand != null
+							? distinctDemand.lower(arg, row, originalExpr, preferScans, scanPredicates,
+									scanVariablePredicates)
 							: LmdbNativeKernelLowering.lowerRows(arg, row, originalExpr, preferScans,
 									scanPredicates, scanVariablePredicates, suppressHash);
 			if (semantic != null) {
@@ -1559,11 +1590,15 @@ final class LmdbNativeKernelExecution {
 				}
 				return null;
 			}
+			if (ordered != null && ordered.requiredShape != null
+					&& !ordered.requiredShape.equals(semantic.kernel.shapeKey())) {
+				return null;
+			}
 			if (!suppressHash && !hashBuildPrefixReplaySafe(semantic.kernel)) {
 				// A refusal would otherwise execute an opaque or effectful entry callback twice. Keep its original
 				// placement and lower this invocation without a fallible private build.
 				nestedAttemptStarted = true;
-				return retainedCursor = tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered,
+				return retainedCursor = tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered,
 						scanPredicates, scanVariablePredicates, parallelExecution, requestedTier, quotedReservation,
 						wildcardFamily, true, consumerInput);
 			}
@@ -1577,7 +1612,7 @@ final class LmdbNativeKernelExecution {
 				if (!wildcardFamily && wildcardKernel && !scanVariablePredicates
 						&& LmdbNativeKernelLowering.scanSourcesEnabled()) {
 					nestedAttemptStarted = true;
-					return retainedCursor = tryOpenRows(arg, row, originalExpr, preferScans, distinctSlots, ordered,
+					return retainedCursor = tryOpenRows(arg, row, originalExpr, preferScans, distinctDemand, ordered,
 							scanPredicates, true, parallelExecution, requestedTier, quotedReservation, wildcardFamily,
 							suppressHash, consumerInput);
 				}
@@ -1590,20 +1625,20 @@ final class LmdbNativeKernelExecution {
 			if (requestedTier == KernelTier.COMPILED && !compiledAvailable) {
 				if (wildcardKernel && !scanVariablePredicates && LmdbNativeKernelLowering.scanSourcesEnabled()) {
 					nestedAttemptStarted = true;
-					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctSlots, ordered,
+					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctDemand, ordered,
 							scanPredicates, true,
 							parallelExecution, requestedTier, quotedReservation, wildcardFamily, suppressHash,
 							consumerInput);
 				}
 				LmdbNativeAttemptMetrics.recordDecline(originalExpr,
-						rowRoute(false, distinctSlots != null, wildcardKernel), "disabled");
+						rowRoute(false, distinctDemand != null, wildcardKernel), "disabled");
 				return null;
 			}
 			if (interpretedTier && !LmdbNativeKernelInterpreter.enabled()) {
 				if (ordered != null) {
 					return null;
 				}
-				String disabledRoute = rowRoute(true, distinctSlots != null, wildcardKernel);
+				String disabledRoute = rowRoute(true, distinctDemand != null, wildcardKernel);
 				if (row.runtimePlan != null) {
 					row.runtimePlan.janinoDeclined("FEATURE_DISABLED[route=" + disabledRoute + "]");
 				}
@@ -1655,8 +1690,8 @@ final class LmdbNativeKernelExecution {
 				long opens = SHAPE_OPENS.increment(shapeKey);
 				observedRows = opens * ROWS_PER_OPEN_ESTIMATE;
 				String compileRoute = parallelExecution == ParallelExecution.REQUIRE
-						? parallelRowRoute(false, distinctSlots != null)
-						: rowRoute(false, distinctSlots != null, lowered.kernel.requirements.wildcardViews > 0);
+						? parallelRowRoute(false, distinctDemand != null)
+						: rowRoute(false, distinctDemand != null, lowered.kernel.requirements.wildcardViews > 0);
 				LmdbNativeJaninoCodegen.KernelAttempt compileAttempt = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey,
 						lowered.kernel.className(), () -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows,
 						compileRoute);
@@ -1682,7 +1717,7 @@ final class LmdbNativeKernelExecution {
 			}
 			// The distinct sink carries its own tag pair so explain output, bind-time declines and calibration
 			// evidence never merge into the plain kernel's models (they price full-emission plans).
-			final String route = rowRoute(interpretedExecution, distinctSlots != null,
+			final String route = rowRoute(interpretedExecution, distinctDemand != null,
 					lowered.kernel.requirements.wildcardViews > 0);
 			final String pathTag = route;
 			final long observedRowsForVariants = observedRows;
@@ -1699,7 +1734,7 @@ final class LmdbNativeKernelExecution {
 					kernel.close();
 					kernel = null;
 					nestedAttemptStarted = true;
-					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctSlots, ordered,
+					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctDemand, ordered,
 							scanPredicates, true,
 							parallelExecution, requestedTier, quotedReservation, wildcardFamily, suppressHash,
 							consumerInput);
@@ -1739,14 +1774,14 @@ final class LmdbNativeKernelExecution {
 						}
 					}
 					nestedAttemptStarted = true;
-					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctSlots, ordered, failed,
+					return retainedCursor = tryOpenRows(arg, row, originalExpr, false, distinctDemand, ordered, failed,
 							scanVariablePredicates, parallelExecution, requestedTier, quotedReservation,
 							wildcardFamily, suppressHash, consumerInput);
 				}
 				// Retry once without views before giving the plan back to the ordinary ladder.
 				if (!preferScans && LmdbNativeKernelLowering.scanSourcesEnabled()) {
 					nestedAttemptStarted = true;
-					return retainedCursor = tryOpenRows(arg, row, originalExpr, true, distinctSlots, ordered, null,
+					return retainedCursor = tryOpenRows(arg, row, originalExpr, true, distinctDemand, ordered, null,
 							scanVariablePredicates, parallelExecution, requestedTier, quotedReservation,
 							wildcardFamily, suppressHash, consumerInput);
 				}
@@ -1784,8 +1819,9 @@ final class LmdbNativeKernelExecution {
 							quotedReservation);
 			parallelAttempt = false;
 			if (parallel != null) {
-				String parallelRoute = parallelRowRoute(interpretedVariants, distinctSlots != null);
+				String parallelRoute = parallelRowRoute(interpretedVariants, distinctDemand != null);
 				OPENED.incrementAndGet();
+				lowered.bindings.recordSelectedAdjacencies();
 				// The engaged strategy is the parallel rung, not its serial sibling: record it so explain output
 				// distinguishes a parallel capture from the serial kernel the arbiter actually priced.
 				LmdbNativeExplain.recordExecutionPath(originalExpr, parallelRoute);
@@ -1856,6 +1892,7 @@ final class LmdbNativeKernelExecution {
 				KERNEL_ROWS.addAndGet(initialRows);
 			}
 			OPENED.incrementAndGet();
+			lowered.bindings.recordSelectedAdjacencies();
 			if (row.runtimePlan != null) {
 				SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
 						? ((MultiJoinPlan) arg).derivedPlan(row).order

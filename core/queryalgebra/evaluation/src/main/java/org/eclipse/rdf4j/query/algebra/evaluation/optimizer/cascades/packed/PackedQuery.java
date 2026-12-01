@@ -126,7 +126,7 @@ final class PackedQuery {
 		payloads = template.payloads;
 		bindingSets = template.bindingSets;
 		metadata = template.metadata;
-		objects = template.objects;
+		objects = originalBindingSetsAttached ? template.objects : template.objects.detached();
 		symbols = template.symbols;
 		bindingFacts = template.bindingFacts;
 		originalBindingSetRelations = template.originalBindingSetRelations;
@@ -608,6 +608,24 @@ final class PackedQuery {
 		return metadata.relationMetricSetId(relId);
 	}
 
+	String relPlannedStringMetric(int relationId, String metricName) {
+		if (metricName == null) {
+			return null;
+		}
+		int metricSetId = relMetricSetId(relationId);
+		if (metricSetId == 0 || payloadOperator(metricSetId) != PackedPayloadOp.PLANNED_METRICS) {
+			return null;
+		}
+		for (int ordinal = 0; ordinal < payloadChildCount(metricSetId); ordinal++) {
+			int entryId = payloadChild(metricSetId, ordinal);
+			if (payloadOperator(entryId) == PackedPayloadOp.STRING_METRIC
+					&& metricName.equals(objectValue(payloadPrimary(entryId)))) {
+				return (String) objectValue(payloadSecondary(entryId));
+			}
+		}
+		return null;
+	}
+
 	double relPlannedDoubleMetric(int relId, String metricName) {
 		if (metricName == null) {
 			return Double.NaN;
@@ -646,6 +664,10 @@ final class PackedQuery {
 
 	int relNullableInputNames(int relId) {
 		return metadata.relationNullableInputNames(relId);
+	}
+
+	int relPathCertificate(int relId) {
+		return metadata.pathCertificate(relId);
 	}
 
 	int relOrdinaryWriteNames(int relId) {
@@ -778,6 +800,24 @@ final class PackedQuery {
 
 	int relOperator(int relId) {
 		return relations.operatorTag(relId);
+	}
+
+	long sliceOffset(int payload) {
+		return (long) payloadSecondary(payload) << 32 | Integer.toUnsignedLong(payloadPrimary(payload));
+	}
+
+	long sliceLimit(int payload) {
+		return (long) payloadChild(payload, 1) << 32 | Integer.toUnsignedLong(payloadChild(payload, 0));
+	}
+
+	/** Applies one OFFSET/LIMIT to the selected input's bag size. Repeated invocations may have different sizes. */
+	double sliceOutputRows(int payload, double inputRows) {
+		long limit = sliceLimit(payload);
+		if (limit == 0L) {
+			return 0.0d;
+		}
+		double remaining = Math.max(0.0d, inputRows - Math.max(0L, sliceOffset(payload)));
+		return limit < 0L ? remaining : Math.min(remaining, limit);
 	}
 
 	/** Whether this relation produces one aggregate row for one isolated invocation. */

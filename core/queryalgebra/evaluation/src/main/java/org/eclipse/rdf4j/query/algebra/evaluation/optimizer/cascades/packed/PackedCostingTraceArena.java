@@ -27,7 +27,10 @@ final class PackedCostingTraceArena {
 	private static final long HASH_SEED_LOW = 0xbb67ae8584caa73bL;
 	private static final int INITIAL_CAPACITY = 16;
 	private static final String COST_EVENT_METRIC_PREFIX = "optimizer.costEvent";
-	static final int TYPED_VALUE_COUNT = 20;
+	static final int PEAK_BYTES_LOWER = 20;
+	static final int PEAK_BYTES = 21;
+	static final int PEAK_BYTES_UPPER = 22;
+	static final int TYPED_VALUE_COUNT = 23;
 	private static final int STARTUP_ONCE_WORK = 0;
 	private static final int DEPENDENT_INVOCATION_COUNT = 1;
 	private static final int HIT_PROBABILITY = 2;
@@ -284,6 +287,10 @@ final class PackedCostingTraceArena {
 				typedValueSize + typedValueCount, appendMetricBundle)) {
 			return 0;
 		}
+		PackedCostEstimate rightCost = context.independentRightCost();
+		if (rightCost != null && !budget.tryReserveBytes(PackedIndependentRightCost.RETAINED_BYTES + 32L)) {
+			return 0;
+		}
 		size = eventId;
 		phases[eventId] = (byte) phase.ordinal();
 		contextFlags[eventId] = context.prefixRelationsDescribeRows() ? (byte) 1 : (byte) 0;
@@ -337,7 +344,9 @@ final class PackedCostingTraceArena {
 		providerInputLookupMasks[eventId] = providerInput.lookupComponentMask();
 		providerInputMissingLookupMasks[eventId] = providerInput.missingLookupComponentMask();
 		providerInputIndexPrefixLengths[eventId] = providerInput.indexPrefixLength();
-		providerInputIndexNameIds[eventId] = objects.intern(providerInput.indexName());
+		providerInputIndexNameIds[eventId] = objects.intern(PackedPhysicalInput.Invocation.capture(
+				providerInput.indexMetadata(), context.selectedInput(), rightCost == null ? null
+						: new PackedIndependentRightCost(rightCost, context.independentRightInput())));
 		providerInputAccessModeIds[eventId] = objects.intern(providerInput.accessMode());
 		providerInputEstimateSourceIds[eventId] = objects.intern(providerInput.estimateSource());
 		providerInputEstimateFusionIds[eventId] = objects.intern(providerInput.estimateFusion());
@@ -393,7 +402,7 @@ final class PackedCostingTraceArena {
 		lookupMasks[eventId] = estimate.lookupComponentMask();
 		missingLookupMasks[eventId] = estimate.missingLookupComponentMask();
 		indexPrefixLengths[eventId] = estimate.indexPrefixLength();
-		indexNameIds[eventId] = objects.intern(estimate.indexName());
+		indexNameIds[eventId] = objects.intern(estimate.indexMetadata());
 		accessModeIds[eventId] = objects.intern(estimate.accessMode());
 		estimateSourceIds[eventId] = objects.intern(estimate.estimateSource());
 		estimateFusionIds[eventId] = objects.intern(estimate.estimateFusion());
@@ -454,9 +463,9 @@ final class PackedCostingTraceArena {
 				hashProbeRows[eventId], pathExpansions[eventId], resultRows[eventId], remoteCalls[eventId],
 				peakMemoryRows[eventId], scope, (flags & 1) != 0, (flags & 1 << 3) != 0,
 				componentOutputRows || (flags & 1 << 1) != 0, componentOutputRows, (flags & 1 << 7) != 0);
-		estimate.setAccess(lookupMasks[eventId], missingLookupMasks[eventId], indexPrefixLengths[eventId],
+		estimate.setRetainedAccess(lookupMasks[eventId], missingLookupMasks[eventId], indexPrefixLengths[eventId],
 				accessRows[eventId], invocations[eventId],
-				providerObject(indexNameIds[eventId], String.class),
+				objects.value(indexNameIds[eventId]),
 				providerObject(estimateSourceIds[eventId], String.class),
 				providerObject(accessModeIds[eventId], String.class));
 		estimate.setEstimateFusion(providerObject(estimateFusionIds[eventId], String.class));
@@ -507,6 +516,11 @@ final class PackedCostingTraceArena {
 			int metric = doubleMetricStarts[eventId] + ordinal;
 			estimate.restoreCostingTraceDoubleMetric(providerObject(doubleMetricNameIds[metric], String.class),
 					doubleMetricValues[metric]);
+		}
+		if (typedValueStart >= 0 && Double.isFinite(typedValues[typedValueStart + PEAK_BYTES])
+				&& !Double.isFinite(estimate.peakMemoryBytes())) {
+			estimate.setPeakMemoryBytes(typedValues[typedValueStart + PEAK_BYTES_LOWER],
+					typedValues[typedValueStart + PEAK_BYTES], typedValues[typedValueStart + PEAK_BYTES_UPPER]);
 		}
 		estimate.setPendingCostEventTelemetry(eventId,
 				PackedCostingPhase.values()[Byte.toUnsignedInt(phases[eventId])].metricValue(),
@@ -584,7 +598,8 @@ final class PackedCostingTraceArena {
 				.append('/')
 				.append(Byte.toUnsignedInt(providerInputDispositions[eventId]))
 				.append(", access=")
-				.append(providerObject(providerInputIndexNameIds[eventId], String.class))
+				.append(PackedCostEstimate.AccessDeclaration.indexName(PackedPhysicalInput.Invocation.access(
+						objects.value(providerInputIndexNameIds[eventId]))))
 				.append('/')
 				.append(providerObject(providerInputAccessModeIds[eventId], String.class))
 				.append('/')
@@ -614,7 +629,7 @@ final class PackedCostingTraceArena {
 				.append('/')
 				.append(Byte.toUnsignedInt(dispositions[eventId]))
 				.append(", access=")
-				.append(providerObject(indexNameIds[eventId], String.class))
+				.append(PackedCostEstimate.AccessDeclaration.indexName(objects.value(indexNameIds[eventId])))
 				.append('/')
 				.append(providerObject(accessModeIds[eventId], String.class))
 				.append('/')
@@ -723,7 +738,14 @@ final class PackedCostingTraceArena {
 				&& providerInputLookupMasks[eventId] == input.lookupComponentMask()
 				&& providerInputMissingLookupMasks[eventId] == input.missingLookupComponentMask()
 				&& providerInputIndexPrefixLengths[eventId] == input.indexPrefixLength()
-				&& Objects.equals(objects.value(providerInputIndexNameIds[eventId]), input.indexName())
+				&& Objects.equals(
+						PackedPhysicalInput.Invocation.access(objects.value(providerInputIndexNameIds[eventId])),
+						input.indexMetadata())
+				&& Objects.equals(
+						PackedPhysicalInput.Invocation.child(objects.value(providerInputIndexNameIds[eventId])),
+						context.selectedInput())
+				&& PackedIndependentRightCost.matches(PackedPhysicalInput.Invocation.independentRight(
+						objects.value(providerInputIndexNameIds[eventId])), context)
 				&& Objects.equals(objects.value(providerInputAccessModeIds[eventId]), input.accessMode())
 				&& Objects.equals(objects.value(providerInputEstimateSourceIds[eventId]), input.estimateSource())
 				&& Objects.equals(objects.value(providerInputEstimateFusionIds[eventId]), input.estimateFusion())
@@ -763,6 +785,12 @@ final class PackedCostingTraceArena {
 		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(context.rightInputRows()));
 		hash = PackedPrimitiveHash.step(hash, context.leftInputEvidenceStateId());
 		hash = PackedPrimitiveHash.step(hash, context.rightInputEvidenceStateId());
+		if (context.selectedInput() != null) {
+			hash = PackedPrimitiveHash.step(hash, context.selectedInput().hashCode());
+		}
+		if (context.independentRightCost() != null) {
+			hash = PackedPrimitiveHash.step(hash, PackedIndependentRightCost.fingerprint(context));
+		}
 		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(input.outputRows()));
 		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(input.workRows()));
 		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(input.sequentialRows()));
@@ -787,7 +815,7 @@ final class PackedCostingTraceArena {
 		hash = PackedPrimitiveHash.step(hash, input.lookupComponentMask());
 		hash = PackedPrimitiveHash.step(hash, input.missingLookupComponentMask());
 		hash = PackedPrimitiveHash.step(hash, input.indexPrefixLength());
-		hash = PackedPrimitiveHash.step(hash, Objects.hashCode(input.indexName()));
+		hash = PackedPrimitiveHash.step(hash, Objects.hashCode(input.indexMetadata()));
 		hash = PackedPrimitiveHash.step(hash, Objects.hashCode(input.accessMode()));
 		hash = PackedPrimitiveHash.step(hash, Objects.hashCode(input.estimateSource()));
 		hash = PackedPrimitiveHash.step(hash, Objects.hashCode(input.estimateFusion()));
@@ -892,13 +920,16 @@ final class PackedCostingTraceArena {
 				: estimate.objectiveUpper();
 		typedValues[start + PARTIAL_OBJECTIVE] = estimate.hasPartialObjective() ? 1.0d : 0.0d;
 		typedValues[start + PARTIAL_LIFECYCLE_COMPARISON] = estimate.partialLifecycleComparison();
+		typedValues[start + PEAK_BYTES_LOWER] = estimate.peakMemoryBytesLower();
+		typedValues[start + PEAK_BYTES] = estimate.peakMemoryBytes();
+		typedValues[start + PEAK_BYTES_UPPER] = estimate.peakMemoryBytesUpper();
 		typedValueSize += TYPED_VALUE_COUNT;
 		return encodedStart;
 	}
 
 	private boolean typedValuesMatch(int encodedStart, PackedCostEstimate estimate) {
 		if (encodedStart == 0) {
-			return true;
+			return retainedTypedValueCount(estimate) == 0;
 		}
 		int start = decodedTypedValueStart(encodedStart);
 		return sameDouble(typedValues[start + STARTUP_ONCE_WORK], estimate.startupOnceWork())
@@ -916,6 +947,9 @@ final class PackedCostingTraceArena {
 				&& sameDouble(typedValues[start + MATERIALIZATION_BUILDS], estimate.materializationBuilds())
 				&& sameDouble(typedValues[start + MATERIALIZATION_LOOKUPS], estimate.materializationLookups())
 				&& sameDouble(typedValues[start + MEMORY_SPILL_WORK], estimate.memorySpillWork())
+				&& sameDouble(typedValues[start + PEAK_BYTES_LOWER], estimate.peakMemoryBytesLower())
+				&& sameDouble(typedValues[start + PEAK_BYTES], estimate.peakMemoryBytes())
+				&& sameDouble(typedValues[start + PEAK_BYTES_UPPER], estimate.peakMemoryBytesUpper())
 				&& sameDouble(typedValues[start + OBJECTIVE_LOWER], estimate.hasPartialObjective()
 						? estimate.partialObjectiveLower()
 						: estimate.objectiveLower())
@@ -959,12 +993,15 @@ final class PackedCostingTraceArena {
 				? estimate.partialObjectiveUpper()
 				: estimate.objectiveUpper()));
 		hash = PackedPrimitiveHash.step(hash, estimate.hasPartialObjective() ? 1L : 0L);
-		return PackedPrimitiveHash.step(hash, Double.doubleToLongBits(estimate.partialLifecycleComparison()));
+		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(estimate.partialLifecycleComparison()));
+		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(estimate.peakMemoryBytesLower()));
+		hash = PackedPrimitiveHash.step(hash, Double.doubleToLongBits(estimate.peakMemoryBytes()));
+		return PackedPrimitiveHash.step(hash, Double.doubleToLongBits(estimate.peakMemoryBytesUpper()));
 	}
 
 	private static int retainedTypedValueCount(PackedCostEstimate estimate) {
 		return estimate.hasDependentCostComponents() || estimate.hasObjectiveInterval()
-				|| estimate.hasPartialObjective()
+				|| estimate.hasPartialObjective() || Double.isFinite(estimate.peakMemoryBytes())
 						? TYPED_VALUE_COUNT
 						: 0;
 	}
@@ -1425,6 +1462,12 @@ final class PackedCostingTraceArena {
 		hash = mix(hash, Double.doubleToLongBits(context.rightInputRows()));
 		hash = mix(hash, context.leftInputEvidenceStateId());
 		hash = mix(hash, context.rightInputEvidenceStateId());
+		if (context.selectedInput() != null) {
+			hash = mix(hash, context.selectedInput().hashCode());
+		}
+		if (context.independentRightCost() != null) {
+			hash = mix(hash, PackedIndependentRightCost.fingerprint(context));
+		}
 		return avalanche(hash);
 	}
 

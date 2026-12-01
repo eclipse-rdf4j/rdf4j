@@ -1192,7 +1192,7 @@ final class TxnManager {
 	}
 
 	private Semaphore tryAcquireReaderPermit(boolean underReadLock, boolean reclaimIdle) throws IOException {
-		checkReaderInterrupted();
+		// A pending interrupt is reported by the timed zero-wait tryAcquire below as an InterruptedException cause.
 		checkNotClosed();
 		boolean acquired = false;
 		boolean keepPermit = false;
@@ -1605,6 +1605,11 @@ final class TxnManager {
 		private volatile boolean idle;
 		private volatile boolean resetOnWrite;
 		private volatile boolean stale;
+		/**
+		 * An idle pooled reader lost its snapshot to deactivation, which already advanced {@link #version}. Nobody can
+		 * have observed the intermediate version, so the reuse that follows describes the same event.
+		 */
+		private boolean deactivationAdvancedVersion;
 		// The native snapshot identity only changes when the reader is (re)activated; cache it so hot compatibility
 		// checks need no JNI call.
 		private volatile long nativeTransactionId;
@@ -2003,6 +2008,7 @@ final class TxnManager {
 					}
 				} else if (this.active) {
 					version++;
+					deactivationAdvancedVersion = idle;
 					if (snapshotBound) {
 						snapshotInvalidated = true;
 						snapshotInvalidationKind = mapResizeKind;
@@ -2038,7 +2044,10 @@ final class TxnManager {
 			this.snapshotInvalidationKind = null;
 			this.valueLookupScope = new Object();
 			this.dictionaryLookupScope = null;
-			this.version++;
+			if (!deactivationAdvancedVersion) {
+				this.version++;
+			}
+			this.deactivationAdvancedVersion = false;
 			this.idle = false;
 			this.closed = false;
 			this.lease = leaseSequence.incrementAndGet();
@@ -2054,6 +2063,7 @@ final class TxnManager {
 				renewReadTxn(txn, waitForNativeReader);
 				nativeTransactionId = mdb_txn_id(txn);
 				active = true;
+				deactivationAdvancedVersion = false;
 				valueLookupScope = new Object();
 			}
 		}

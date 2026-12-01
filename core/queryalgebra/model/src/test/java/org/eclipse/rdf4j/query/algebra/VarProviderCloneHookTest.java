@@ -33,6 +33,25 @@ class VarProviderCloneHookTest {
 	private final ValueFactory vf = SimpleValueFactory.getInstance();
 
 	@Test
+	void clonedOccurrencesOwnTheirPlanningAnnotations() {
+		Value value = vf.createIRI("urn:clone:kind");
+		for (Var source : new Var[] { Var.of("plain"), Var.of("valued", value),
+				Var.of("anonymous", value, true, true), Var.of("binding", false, true) }) {
+			source.setStringMetricPlanned("constraint", "object:LITERAL");
+			source.setLongMetricPlanned("offset", 7);
+			source.setQueryModelMetadata("owner", "original");
+			Var copy = source.clone();
+			assertEquals("object:LITERAL", copy.getStringMetricPlanned("constraint"));
+			assertEquals(7L, copy.getLongMetricPlanned("offset"));
+			assertEquals("original", copy.getQueryModelMetadata("owner"));
+			copy.setStringMetricPlanned("constraint", "object:IRI");
+			copy.setQueryModelMetadata("owner", "copy");
+			assertEquals("object:LITERAL", source.getStringMetricPlanned("constraint"));
+			assertEquals("original", source.getQueryModelMetadata("owner"));
+		}
+	}
+
+	@Test
 	void clonePreservesProviderSpecificState() {
 		Var var = Var.of("x", vf.createLiteral("v"), false, false);
 		KindAwareVar kinded = assertInstanceOf(KindAwareVar.class, var);

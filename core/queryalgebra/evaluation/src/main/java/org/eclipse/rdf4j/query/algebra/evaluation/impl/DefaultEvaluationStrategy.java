@@ -19,16 +19,16 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.NoSuchElementException;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongSupplier;
 import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -414,6 +414,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 								throw new QueryEvaluationException(
 										"Incorrect number of result vars: require " + values.size());
 							}
+							Set<String> written = null;
 							for (int i = 0; i < values.size(); i++) {
 								Value result = values.get(i);
 								Var resultVar = resultVars.get(i);
@@ -428,11 +429,20 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 										&& (boundValue == null || result.equals(boundValue))) {
 									if (boundValue == null) { // if not already present
 										resultBindings.addBinding(varName, result);
+										if (result != null) {
+											if (written == null) {
+												written = new HashSet<>();
+											}
+											written.add(varName);
+										}
 									}
 								} else {
 									resultBindings = null;
 									break;
 								}
+							}
+							if (resultBindings != null && written != null) {
+								BindingSetOrigin.set(resultBindings, BindingSetOrigin.of(bindings).producing(written));
 							}
 						}
 						return resultBindings;
@@ -592,7 +602,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	@InternalUseOnly
 	protected final TupleExpr optimizeWithBNodePreflight(TupleExpr originalExpression, BindingSet bindings,
 			Supplier<TupleExpr> optimization) {
-		LocalBNodeReferences.Analysis original = LocalBNodeReferences.forPreparation(originalExpression, blankNodes.hasReferenceSnapshot(originalExpression));
+		LocalBNodeReferences.Analysis original = LocalBNodeReferences.forPreparation(originalExpression,
+				blankNodes.hasReferenceSnapshot(originalExpression));
 		original.runtimeValues().forEach(blankNodes::reserve);
 		Set<String> references = blankNodes.getReferenceSnapshot(originalExpression, original.structure());
 		if (references == null) {
@@ -608,7 +619,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		blankNodes.reserve(bindings);
 
 		TupleExpr optimized = optimization.get();
-		LocalBNodeReferences.Analysis optimizedReferences = LocalBNodeReferences.forPreparation(optimized, !references.isEmpty() || !knownIds.isEmpty() || blankNodes.hasReferenceSnapshot(optimized));
+		LocalBNodeReferences.Analysis optimizedReferences = LocalBNodeReferences.forPreparation(optimized,
+				!references.isEmpty() || !knownIds.isEmpty() || blankNodes.hasReferenceSnapshot(optimized));
 		optimizedReferences.runtimeValues().forEach(blankNodes::reserve);
 		if (!optimizedReferences.structure().isEmpty()) {
 			blankNodes.rememberReferenceSnapshot(optimized, references, knownIds, optimizedReferences.structure());
@@ -1129,7 +1141,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		if (expr instanceof ZeroLengthPath || expr instanceof ArbitraryLengthPath || expr instanceof TripleRef
 				|| expr instanceof TupleFunctionCall) {
 			QueryEvaluationStep producer = prepared;
-			Set<String> produced = Set.copyOf(expr.getBindingNames());
+			Set<String> produced = expr instanceof TupleFunctionCall && !marksTupleFunctionResultsLocal()
+					? Set.of()
+					: Set.copyOf(expr.getBindingNames());
 			List<Var> variables;
 			if (expr instanceof ZeroLengthPath path) {
 				variables = path.getVarList();
@@ -1436,6 +1450,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		QueryEvaluationStep left = precompile(node.getLeftArg(), context);
 		QueryEvaluationStep right = precompile(node.getRightArg(), context);
 		QueryEvaluationStep standard = new MinusQueryEvaluationStep(left, right, node.getLeftArg(), node.getRightArg());
+		if (MinusQueryEvaluationStep.materializationSelected(node)) {
+			// A restricted parent may replay the completed output. A per-left original-domain witness would
+			// replace the independent right build selected for this operator.
+			return standard;
+		}
 		return RestrictionCompiler.enabled(this, context)
 				? RestrictionCompiler.attach(standard,
 						RestrictionCompiler.join(node, context, left, right, getCollectionFactory(), valueCapturer(),
@@ -1457,7 +1476,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return RestrictionCompiler.attach(standard, RestrictionCompiler.unary("group/whole-members", node, context,
 				arguments, name -> keys.contains(name) ? name : null,
 				(input, members) -> BindingSetOrigin.produced(
-						GroupIterator.withMembers(this, node, input, context, members, aggregateArguments), produced, input)));
+						GroupIterator.withMembers(this, node, input, context, members, aggregateArguments), produced,
+						input)));
 	}
 
 	private static boolean canReenterGroup(Group group) {
@@ -1879,15 +1899,21 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	/** A partitioned step must have a grouping proof for ordinary evaluation with no incoming bindings. */
 	protected final QueryEvaluationStep prepareDistinct(Distinct node, QueryEvaluationContext context,
 			QueryEvaluationStep child, QueryEvaluationStep partitioned) {
-		QueryEvaluationStep global = bindings -> distinctOutput(node, distinct(() -> child.evaluate(bindings)));
-		QueryEvaluationStep standard = partitioned == null ? global
-				: bindings -> (bindings.isEmpty() ? partitioned : global).evaluate(bindings);
+		QueryEvaluationStep global = bindings -> distinct(() -> child.evaluate(bindings));
+		QueryEvaluationStep standard = distinctOutput(node, partitioned == null ? global
+				: bindings -> (bindings.isEmpty() ? partitioned : global).evaluate(bindings));
 		// A restriction probe may visit the same rows in a different order.
 		return RestrictionCompiler.enabled(this, context)
 				? RestrictionCompiler.attach(standard,
 						RestrictionCompiler.unary("distinct/original-domains", node, context, child,
 								Function.identity(), (input, cursor) -> distinctOutput(node, distinct(() -> cursor))))
 				: standard;
+	}
+
+	/** Every physical DISTINCT emits the declared-output event, including names absent from its selected row. */
+	@InternalUseOnly
+	protected final QueryEvaluationStep distinctOutput(Distinct node, QueryEvaluationStep selected) {
+		return bindings -> distinctOutput(node, selected.evaluate(bindings));
 	}
 
 	private static CloseableIteration<BindingSet> distinctOutput(Distinct node, CloseableIteration<BindingSet> rows) {
@@ -2019,6 +2045,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	protected QueryEvaluationStep prepare(TupleFunctionCall expr, QueryEvaluationContext context)
 			throws QueryEvaluationException {
 		return prepareTupleFunction(expr, context, tupleFuncRegistry);
+	}
+
+	/** The deprecated tuple-function strategies retain the incoming binding authority on compatible results. */
+	boolean marksTupleFunctionResultsLocal() {
+		return true;
 	}
 
 	protected final QueryEvaluationStep prepareTupleFunction(TupleFunctionCall expr, QueryEvaluationContext context,

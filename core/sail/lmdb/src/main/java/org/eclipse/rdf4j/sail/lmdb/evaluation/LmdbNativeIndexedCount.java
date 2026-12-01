@@ -19,6 +19,13 @@ import java.io.IOException;
 import java.util.OptionalLong;
 
 import org.eclipse.collections.impl.set.mutable.primitive.LongHashSet;
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.query.algebra.Count;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.GroupElem;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /** Scalar row cardinality over one exact statement pattern, independent of its surrounding algebra. */
@@ -46,6 +53,63 @@ final class LmdbNativeIndexedCount {
 
 	static boolean enabled() {
 		return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+	}
+
+	/** Structural counterpart of the unrestricted predicate proof rechecked by {@link #prepare(RowState)}. */
+	static IRI unrestrictedPredicate(Group group) {
+		return group.getGroupBindingNames().isEmpty() && group.getArg() instanceof StatementPattern pattern
+				&& pattern.getPredicateVar().getValue() instanceof IRI predicate
+				&& countsEachUnrestrictedRow(group, pattern)
+						? predicate
+						: null;
+	}
+
+	static boolean groupsUnrestrictedPredicates(Group group) {
+		return group.getArg() instanceof StatementPattern pattern && !pattern.getPredicateVar().hasValue()
+				&& group.getGroupBindingNames().size() == 1
+				&& group.getGroupBindingNames().contains(pattern.getPredicateVar().getName())
+				&& countsEachUnrestrictedRow(group, pattern);
+	}
+
+	private static boolean countsEachUnrestrictedRow(Group group, StatementPattern pattern) {
+		if (group.getGroupElements().isEmpty() || pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+				|| pattern.getContextVar() != null || pattern.getSubjectVar().hasValue()
+				|| pattern.getObjectVar().hasValue()) {
+			return false;
+		}
+		String subject = pattern.getSubjectVar().getName();
+		String object = pattern.getObjectVar().getName();
+		String property = pattern.getPredicateVar().getName();
+		if (subject.equals(object) || subject.equals(property) || object.equals(property)) {
+			return false;
+		}
+		for (GroupElem element : group.getGroupElements()) {
+			if (!(element.getOperator() instanceof Count count) || count.isDistinct()) {
+				return false;
+			}
+			if (count.getArg() == null || count.getArg() instanceof ValueConstant) {
+				continue;
+			}
+			if (!(count.getArg() instanceof Var var) || !var.hasValue() && !subject.equals(var.getName())
+					&& !object.equals(var.getName()) && !property.equals(var.getName())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static LmdbNativeEvaluationStrategy.PredicateCountQuote quote(NativeLmdbQuerySource.PreparedPredicateCount count) {
+		if (count == null) {
+			return null;
+		}
+		OptionalLong metadata = count.metadataLookups();
+		double low = metadata.isPresent() ? metadata.getAsLong() : count.workUnitsLow();
+		double point = metadata.isPresent() ? low : count.workUnits();
+		double high = metadata.isPresent() ? low : count.workUnitsHigh();
+		return low >= 0D && point >= low && high >= point && Double.isFinite(high)
+				? new LmdbNativeEvaluationStrategy.PredicateCountQuote(
+						metadata.isPresent() ? "predicateMetadata" : "indexPageCount", low, point, high)
+				: null;
 	}
 
 	static LmdbNativeIndexedCount tryCreate(SlotPlan arg, int[] groups, AggregateSpec[] aggregates) {

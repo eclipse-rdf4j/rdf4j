@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -53,6 +54,9 @@ class LmdbBackgroundIndexGenerationTest {
 				try (SailDataset old = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 					NativeLmdbQuerySource oldSource = (NativeLmdbQuerySource) old;
 					assertEquals("spoc", oldSource.indexName(-1, -1, -1, -1));
+					TripleStore triples = backing.getTripleStore();
+					var oldTxn = ((LmdbPinnedReadTxnSource) old).pinnedReadTxn().orElseThrow();
+					var oldCatalog = triples.indexAccessPaths(oldTxn, 2);
 					backing.getTripleStore().startBackgroundIndexRebuild();
 					assertTrue(sail.published.await(30, TimeUnit.SECONDS),
 							() -> "query generation was not published: "
@@ -66,6 +70,15 @@ class LmdbBackgroundIndexGenerationTest {
 					try (SailDataset current = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 						NativeLmdbQuerySource currentSource = (NativeLmdbQuerySource) current;
 						assertSourceGeneration(currentSource, "posc", TripleIndex.PRED_IDX);
+						var newTxn = ((LmdbPinnedReadTxnSource) current).pinnedReadTxn().orElseThrow();
+						assertSame(oldCatalog, triples.indexAccessPaths(oldTxn, 2),
+								"the held reader reuses its original structural catalog across cutover");
+						for (int mask = 0; mask < 16; mask++) {
+							var catalog = triples.indexAccessPaths(newTxn, mask);
+							assertEquals("posc", catalog.getFirst().indexFieldSequence());
+							assertSame(catalog, triples.indexAccessPaths(newTxn, mask),
+									"one structural catalog for each bound mask in this generation");
+						}
 						assertEquals(Set.of(StatementOrder.P), current.getSupportedOrders(null, null, null));
 						NativeLmdbQuerySource.ParallelSource[] siblings = currentSource.openParallelSources(1);
 						assertNotNull(siblings, "current committed snapshots support parallel sources");

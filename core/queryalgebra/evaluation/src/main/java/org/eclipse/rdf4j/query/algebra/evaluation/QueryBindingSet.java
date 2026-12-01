@@ -101,8 +101,10 @@ public class QueryBindingSet extends AbstractBindingSet implements MutableBindin
 			bindings.putAll(((QueryBindingSet) values).bindings);
 		} else {
 			// Iterators can omit actual null keys; name sets can conversely include schema-only UNDEF.
-			for (String name : values.getBindingNames()) {
-				if (values.hasBinding(name)) {
+			Set<String> names = values.getBindingNames();
+			boolean exactDomain = names.size() == values.size();
+			for (String name : names) {
+				if (exactDomain || values.hasBinding(name)) {
 					setBinding(name, values.getValue(name));
 				}
 			}

@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
 
@@ -69,6 +70,9 @@ class LmdbBackupMetadataTest {
 		LmdbStore store = new LmdbStore(source.toFile(), config());
 		store.init();
 		try {
+			// Owner metadata is published by deferred post-ready initialization; settle it before the test
+			// appends its own bytes, or the background rewrite replaces them.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			try (SailConnection connection = store.getConnection()) {
 				connection.begin();
 				for (Literal literal : literals()) {

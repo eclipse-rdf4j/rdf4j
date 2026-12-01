@@ -252,14 +252,35 @@ record LmdbNativeWork(double low, double high) {
 	}
 
 	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask) {
+		return expectedEstimate(plan, row, boundMask, 0L);
+	}
+
+	private static ExpectedEstimate expectedEstimate(SlotPlan plan, RowState row, long boundMask, long assuredMask) {
 		if (plan instanceof NativeValuesFoldPlan guard) {
-			return expectedEstimate(guard.select(row, boundMask), row, boundMask);
+			return expectedEstimate(guard.select(row, boundMask), row, boundMask, assuredMask);
 		}
 		if (plan instanceof EmptyPlan || plan instanceof SingletonPlan) {
 			return new ExpectedEstimate(plan instanceof EmptyPlan ? 0D : 1D, 0D);
 		}
 		if (plan instanceof PatternPlan pattern) {
-			return expectedPatternEstimate(pattern, row, boundMask);
+			return expectedPatternEstimate(pattern, row, boundMask, assuredMask);
+		}
+		if (plan instanceof MultiValuePatternPlan domain && domain.exactFilterRewrite && domain.membershipEquivalent) {
+			// A guaranteed endpoint from an upstream producer also participates in physical access selection.
+			boolean connected = ((domain.fallback.producedMask() | domain.fallback.readOnlyMask()) & boundMask) != 0L;
+			if (domain.useMembership(row, boundMask, connected)) {
+				ExpectedEstimate scan = expectedPatternEstimate(domain.fallback, row, boundMask, assuredMask);
+				double rows = rowsOut(domain, row, boundMask);
+				return new ExpectedEstimate(Math.min(rows, scan.rows()), addExpected(scan.work(), scan.rows()));
+			}
+			double rows = 0D;
+			double work = 0D;
+			for (PatternPlan probe : domain.alternatives) {
+				ExpectedEstimate estimate = expectedPatternEstimate(probe, row, boundMask, assuredMask);
+				rows = addRows(rows, estimate.rows());
+				work = addExpected(work, estimate.work());
+			}
+			return new ExpectedEstimate(rows, work);
 		}
 		if (plan instanceof UnionPlan union) {
 			ExpectedEstimate left = expectedEstimate(union.left, row, boundMask);
@@ -314,7 +335,18 @@ record LmdbNativeWork(double low, double high) {
 		return new ExpectedEstimate(rows, Double.NaN);
 	}
 
-	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask) {
+	static double assuredPatternWork(PatternPlan pattern, RowState row, long boundMask) {
+		// A cached shape decision may serve many different term IDs. It must never borrow the zero-cost proof
+		// for a concrete synthetic value currently occupying a slot.
+		if (expectedRowsRepresentScannedRows(pattern, boundMask, row)) {
+			return SEEK + pattern.workRowsForBoundMask(boundMask, row.source);
+		}
+		return LmdbNativeAccessFacts.forPattern(pattern, row.source, row.encounterOrderRequired)
+				.quote(pattern.physicalMask(boundMask)).expected();
+	}
+
+	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask,
+			long assuredMask) {
 		LmdbNativeWork quote = pattern.estimateWork(row, boundMask);
 		double rows = patternRowsOut(pattern, row, boundMask);
 		if (quote.equals(ZERO)) {
@@ -323,8 +355,15 @@ record LmdbNativeWork(double low, double high) {
 		NativeLmdbQuerySource source = row == null ? null : row.source;
 		double work;
 		if (pattern.hasDirectEstimateForBoundMask(boundMask, source)
-				&& expectedRowsRepresentScannedRows(pattern, boundMask)) {
+				&& expectedRowsRepresentScannedRows(pattern, boundMask, row)) {
 			work = addExpected(SEEK, rows);
+		} else if (row != null && pattern.accessProfile != null && (boundMask & assuredMask) != 0L
+				&& (boundMask & (pattern.producedMask() | pattern.readOnlyMask())
+						& ~(row.boundMask() | assuredMask)) == 0L) {
+			// Each preceding successful producer supplies the complete priced prefix. The interval above also
+			// covers omitted slots such as VALUES UNDEF; using its midpoint here charges an impossible unbound scan.
+			var facts = LmdbNativeAccessFacts.forPattern(pattern, source, row.encounterOrderRequired);
+			work = facts.quote(pattern.physicalMask(boundMask)).expected();
 		} else if (quote.known()) {
 			work = midpoint(quote);
 		} else {
@@ -338,7 +377,7 @@ record LmdbNativeWork(double low, double high) {
 		return Double.isFinite(rows) && rows >= 0D ? rows : Double.NaN;
 	}
 
-	private static boolean expectedRowsRepresentScannedRows(PatternPlan pattern, long boundMask) {
+	private static boolean expectedRowsRepresentScannedRows(PatternPlan pattern, long boundMask, RowState row) {
 		NativeLmdbQuerySource.IndexAccessProfile profile = pattern.accessProfile;
 		if (profile == null) {
 			return true;
@@ -353,7 +392,8 @@ record LmdbNativeWork(double low, double high) {
 		if (pattern.contexts.isFixed()) {
 			mask |= 8;
 		}
-		int prefix = profile.prefixMask(pattern.statementOrder, mask);
+		int prefix = pattern.pricedPrefix(mask, row == null ? null : row.source,
+				row != null && row.encounterOrderRequired);
 		return prefix >= 0 && (mask & ~prefix) == 0;
 	}
 
@@ -473,9 +513,10 @@ record LmdbNativeWork(double low, double high) {
 		double estimatedRows = 1D;
 		double[] rowsAtDepth = new double[length];
 		long mask = boundMask;
+		long assured = row == null ? 0L : row.boundMask() & mask;
 		for (int i = 0; i < length; i++) {
 			SlotPlan child = children[i];
-			ExpectedEstimate estimate = expectedEstimate(child, row, mask);
+			ExpectedEstimate estimate = expectedEstimate(child, row, mask, assured);
 			double childRows = estimate.rows();
 			double expectedChild = multiplyExpected(estimatedRows, estimate.work());
 			estimatedWork = addExpected(estimatedWork, expectedChild);
@@ -483,6 +524,9 @@ record LmdbNativeWork(double low, double high) {
 			rows = Double.isFinite(rows) && Double.isFinite(childRows) ? rows * childRows : Double.NaN;
 			rowsAtDepth[i] = rows;
 			mask |= child.producedMask();
+			if (i + 1 < length) {
+				assured |= SlotPlan.assuredMask(child);
+			}
 		}
 		return new ExpectedChain(rows, mask, estimatedWork, rowsAtDepth);
 	}
@@ -577,7 +621,9 @@ record LmdbNativeWork(double low, double high) {
 		}
 		// The planning quote sees the index set: a probe that no index covers is priced as the sweep it will run,
 		// and the adjacency path is priced when it can serve the shape.
-		LmdbNativeAccessFacts facts = row == null ? null : LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		LmdbNativeAccessFacts facts = row == null ? null
+				: LmdbNativeAccessFacts.forPattern(pattern, row.source,
+						row.encounterOrderRequired);
 		if (facts != null) {
 			return exact(facts.quote(pattern.physicalMask(boundMask)).expected());
 		}
@@ -771,7 +817,8 @@ record LmdbNativeWork(double low, double high) {
 	private static double probeWork(SlotPlan child, long entryMask, NativeLmdbQuerySource source, RowState row,
 			double rowsPerProbe) {
 		if (child instanceof PatternPlan pattern) {
-			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, source);
+			LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, source,
+					row != null && row.encounterOrderRequired);
 			if (facts != null) {
 				return facts.quote(pattern.physicalMask(entryMask)).expected();
 			}

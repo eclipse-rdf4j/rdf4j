@@ -71,10 +71,12 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 
 @Experimental
 abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValuesCompiler {
 	QueryAlgebraBindingAnalysis lexicalBindingAnalysis;
+	boolean compilingLexicalExistsWitness;
 
 	/**
 	 * When set, {@link #compileExtensionCopies(Extension)} may compile a computed, non-inline BIND (e.g.
@@ -96,15 +98,15 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 	}
 
 	private NativeBooleanFilter compileDirectExists(Exists exists, ConditionBindingScope bindingScope) {
-		if (!(exists.getSubQuery() instanceof StatementPattern)) {
+		if (!(exists.getSubQuery() instanceof StatementPattern pattern)
+				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern, null)) {
 			return null;
 		}
-		StatementPattern pattern = (StatementPattern) exists.getSubQuery();
-		Set<String> hidden = new HashSet<>();
+		Set<String> variables = new HashSet<>();
 		for (Var var : pattern.getVarList()) {
-			if (!var.hasValue() && !bindingScope.retainsAllBindings()
-					&& !bindingScope.bindingNames().contains(var.getName()) && !hidden.add(var.getName())) {
-				// An unbound term is a wildcard, so repeated local names need the ordinary pattern's equality check.
+			if (!var.hasValue() && !variables.add(var.getName())) {
+				// A membership lookup only tests independent fields. An unbound repeated variable also
+				// requires equality between the matched fields, which the ordinary pattern cursor enforces.
 				return null;
 			}
 		}
@@ -535,7 +537,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 				if (direct != null) {
 					return direct;
 				}
-				SlotPlan subPlan = compileTuple(exists.getSubQuery(), false);
+				SlotPlan subPlan = compileExistsTuple(exists);
 				if (subPlan == null && Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
 					System.err.println("[exists-compile] decline: sub-plan " + exists.getSubQuery().getSignature());
 				}
@@ -739,7 +741,7 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 			boolean previousValueGuardsSupported = valueGuardsSupported;
 			valueGuardsSupported = false;
 			try {
-				SlotPlan subPlan = compileTuple(exists.getSubQuery(), false);
+				SlotPlan subPlan = compileExistsTuple(exists);
 				return subPlan != null && projectedNativeFrameSupported(subPlan)
 						? new ExistsFilter(subPlan,
 								bindingScope.retainsAllBindings() ? null : bindingScope.bindingNames())
@@ -760,6 +762,16 @@ abstract class LmdbNativeAggregateFilterCompiler extends LmdbNativeAggregateValu
 					: new BooleanCombinationFilter(left, right, expression instanceof And);
 		}
 		return null;
+	}
+
+	private SlotPlan compileExistsTuple(Exists exists) {
+		boolean previous = compilingLexicalExistsWitness;
+		compilingLexicalExistsWitness = true;
+		try {
+			return compileTuple(exists.getSubQuery(), false);
+		} finally {
+			compilingLexicalExistsWitness = previous;
+		}
 	}
 
 	/**

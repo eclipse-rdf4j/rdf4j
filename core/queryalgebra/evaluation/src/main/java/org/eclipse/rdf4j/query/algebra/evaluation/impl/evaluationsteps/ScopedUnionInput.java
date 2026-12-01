@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
@@ -146,6 +148,39 @@ public final class ScopedUnionInput {
 			}
 		}
 		return selected == null ? row : selected;
+	}
+
+	/** A row-local projection can recover its admitted lexical input after a failed assignment. */
+	public static Function<BindingSet, BindingSet> projectionFallback(Projection projection, BindingSet parent,
+			String[] sources) {
+		ScopedUnionInput active = current();
+		if (active == null || projection.isSubquery() || parent.isEmpty()) {
+			return null;
+		}
+		return row -> {
+			MutableBindingSet copy = null;
+			Set<String> restored = null;
+			BindingSetOrigin origin = BindingSetOrigin.of(row);
+			for (String name : sources) {
+				if (!row.hasBinding(name) && origin.isLocal(name)
+						&& (active.entry.hasBinding(name) || active.supplied.containsKey(name))) {
+					Value value = parent.getValue(name);
+					if (value != null) {
+						if (copy == null) {
+							copy = active.context.createBindingSet(row);
+							restored = new HashSet<>();
+						}
+						copy.setBinding(name, value);
+						restored.add(name);
+					}
+				}
+			}
+			if (copy == null) {
+				return row;
+			}
+			BindingSetOrigin.set(copy, BindingSetOrigin.overlay(origin, BindingSetOrigin.of(parent), restored));
+			return GraphFrameBindings.preserve(row, copy);
+		};
 	}
 
 	static BindingSet projectionParent(Projection projection, BindingSet bindings) {

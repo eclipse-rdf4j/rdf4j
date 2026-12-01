@@ -95,8 +95,9 @@ class PackedUnusedOptionalDagContractTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "0,false", "65,false", "65,true" })
-	void sharedOptionalHasSeparateRequiredMasksAndRespectsNullableLeft(int precedingSymbols, boolean nullableLeft) {
+	@CsvSource({ "0,false,true", "65,false,true", "65,true,true", "0,false,false" })
+	void sharedOptionalHasSeparateRequiredMasksAndRespectsNullableLeft(int precedingSymbols, boolean nullableLeft,
+			boolean knownRightContract) {
 		Fixture fixture = new Fixture();
 		for (int ordinal = 0; ordinal < precedingSymbols; ordinal++) {
 			fixture.name("outer" + ordinal);
@@ -111,6 +112,10 @@ class PackedUnusedOptionalDagContractTest {
 		int right = fixture.assignment(new String[] { "e", "r" },
 				new Value[][] { { e1, r2 }, { e2, r1 }, { e2, r1 } });
 		int sharedOptional = fixture.relation(PackedRelOp.LEFT_JOIN, 0, left, right);
+		if (knownRightContract) {
+			// A VALUES source checks compatible mappings and has no ordinary overwrite or external read.
+			fixture.metadata.attachRelationInputContract(right, 0, 0, 0, 0, 0);
+		}
 		int leftBranch = fixture.relation(PackedRelOp.JOIN, 0, sharedOptional,
 				fixture.assignment(new String[] { "branch" }, new Value[][] { { VF.createLiteral("L") } }));
 		int rightBranch = fixture.relation(PackedRelOp.JOIN, 0, sharedOptional,
@@ -123,8 +128,8 @@ class PackedUnusedOptionalDagContractTest {
 		int input = fixture.relation(PackedRelOp.UNION, 0, leftBranch, rightBranch);
 		int root = fixture.group(input, new String[] { "branch" }, fixture.variable("e"));
 		fixture.rules.apply(root, 1);
-		assertEquals(!nullableLeft, fixture.hasOptionalProof(root),
-				"the left branch can drop its RHS only when the counted binding is already assured");
+		assertEquals(!nullableLeft && knownRightContract, fixture.hasOptionalProof(root),
+				"dropping the RHS requires both a guaranteed counted value and an overwrite-free RHS contract");
 		fixture.assertEveryRootAlternative(root, List.of(countRow("L", 2L), countRow("R", 1L)));
 	}
 

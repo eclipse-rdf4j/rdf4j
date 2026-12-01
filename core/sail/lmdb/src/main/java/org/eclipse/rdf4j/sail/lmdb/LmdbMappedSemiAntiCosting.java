@@ -15,14 +15,19 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceStateSummary;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCountGroupStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeMembershipFootprint;
 
 /**
  * Query-local physical costing for MINUS and typed EXISTS/NOT EXISTS alternatives backed exclusively by a pinned V2
@@ -46,6 +51,7 @@ final class LmdbMappedSemiAntiCosting {
 
 	private final LmdbPackedCostModel costModel;
 	private final PackedQueryView query;
+	private final Map<Integer, String[]> materializedKeyNames = new HashMap<>();
 	private final Map<Integer, Double> relationRows = new HashMap<>();
 	private final Map<DistinctKey, LmdbPackedCostModel.MappedDistinctProfile> distinctRows = new HashMap<>();
 	private final Map<LogicalSelectivityKey, LmdbPackedCostModel.MappedSemiAntiEstimate> mappedSelectivities = new HashMap<>();
@@ -63,8 +69,8 @@ final class LmdbMappedSemiAntiCosting {
 			return false;
 		}
 		TupleExpr expression = query.materializeRelation(relationId);
-		if (expression instanceof Difference) {
-			refineRawDifference(inputSummary, context, output);
+		if (expression instanceof Difference difference) {
+			refineRawDifference(relationId, difference, inputSummary, context, output);
 			return true;
 		}
 		if (!query.isSemiJoin(relationId) && !query.isAntiJoin(relationId)) {
@@ -74,17 +80,54 @@ final class LmdbMappedSemiAntiCosting {
 		return true;
 	}
 
-	private void refineRawDifference(EvidenceStateSummary inputSummary, PackedCostContext context,
-			PackedCostEstimate output) {
+	private void refineRawDifference(int relationId, Difference difference, EvidenceStateSummary inputSummary,
+			PackedCostContext context, PackedCostEstimate output) {
 		StructuralRows outer = structuralOuterRows(inputSummary, context, output);
 		double outerRows = outer.point();
 		double rightRows = finiteNonNegative(context.rightInputRows()) ? context.rightInputRows() : 1.0d;
-		double materializationPartitions = rightRows == 0.0d ? 0.0d : 1.0d;
-		double objective = saturatedAdd(rightRows, outerRows);
+		PackedCostEstimate independent = context.independentRightCost();
+		double accessWork = independent == null ? rightRows : independent.workRows();
+		double materializationPartitions = rightRows == 0.0d && accessWork == 0.0d ? 0.0d : 1.0d;
+		NativeMembershipFootprint footprint = null;
+		double spillLookups = 0;
+		if (costModel.mayPlanNativeMembership() && context.correlationMaskId() == 0
+				&& (context.prefixRelationCount() == 0 || context.prefixRelationCount() == 1
+						&& context.prefixRelationId(0) == query.childRelationId(relationId, 0))) {
+			String[] keys = materializedKeyNames.computeIfAbsent(relationId, ignored -> materializedKeyNames(difference));
+			if (keys.length > 0 && finiteNonNegative(context.rightInputRows())) {
+				int rhs = query.childRelationId(relationId, 1);
+				var distinct = cachedExpressionDistinct(rhs, difference.getRightArg(), keys, rightRows);
+				double projectedKeys = Math.min(rightRows, distinct.hasPoint() ? distinct.point() : rightRows);
+				footprint = NativeMembershipFootprint.estimate(keys.length, outerRows == 0 ? 0 : projectedKeys,
+						MinusQueryEvaluationStep.maxMaterializedRightRows(), NativeCountGroupStore.configuredMaxBytes(),
+						NativeMembershipFootprint.configuredQueryBytes());
+				if (footprint != null && footprint.expectsSpill()) {
+					// The triggering key is checked in memory. Every subsequent offer probes disk, including
+					// duplicates. Introduction order is unknown after any nonempty in-memory prefix.
+					long resident = footprint.residentDistinctKeys();
+					double upper = Math.max(0, rightRows - resident - 1);
+					double lower = resident == 0 ? upper : Math.max(0, projectedKeys - resident - 1);
+					output.putPlannedDoubleMetric("plannedSemiAntiDiskBuildProbesLower", lower);
+					output.putPlannedDoubleMetric("plannedSemiAntiDiskBuildProbesUpper", upper);
+					output.putPlannedDoubleMetric("plannedSemiAntiDiskIndexInsertions", projectedKeys);
+					output.putPlannedStringMetric("plannedSemiAntiDiskBuildProbePriceSource",
+							resident == 0 ? "every-offer-after-first" : "upper-estimate-for-unknown-key-order");
+					spillLookups = saturatedAdd(projectedKeys, upper, outerRows);
+				}
+				if (footprint == null) {
+					output.putPlannedStringMetric("plannedSemiAntiMemoryScope", "compatibility-workspace-refused-unsized");
+				}
+				output.putPlannedStringMetric("plannedSemiAntiRhsReservationDistinctSource", distinct.hasPoint()
+						? distinct.provenance() : "one-key-per-estimated-right-row");
+			}
+		}
+		double objective = addKnownWork(accessWork, saturatedAdd(rightRows, outerRows, spillLookups));
+		// The structural Difference has an explicit RHS child. The packed search composes its
+		// access price, so only the compatibility workspace is local to this operator.
 		output.setLocalPhysicalCost(
-				rightRows,
 				0.0d,
-				materializationPartitions,
+				spillLookups,
+				0.0d,
 				0.0d,
 				rightRows,
 				outerRows,
@@ -92,6 +135,14 @@ final class LmdbMappedSemiAntiCosting {
 				output.outputRows(),
 				0.0d,
 				rightRows);
+		if (footprint != null) {
+			output.setPeakMemoryBytes(0, footprint.peakBytes(), Double.POSITIVE_INFINITY);
+			output.putPlannedDoubleMetric("plannedSemiAntiRhsReservationBytes", footprint.peakBytes());
+			output.putPlannedDoubleMetric("plannedSemiAntiRhsReservationCeilingBytes", footprint.ceilingBytes());
+			output.putPlannedDoubleMetric("plannedSemiAntiIndexSpillLookups", spillLookups);
+			output.putPlannedStringMetric("plannedSemiAntiMemoryScope",
+					"native-canonical-id-membership-if-admitted; compatibility-and-children-unsized");
+		}
 		stampStructuralProfile(output, outerRows,
 				new LmdbPackedCostModel.MappedDistinctProfile(
 						outerRows, outer.lower() > 0.0d ? 1.0d : 0.0d, outer.upper(), "mapped-structural-minus"),
@@ -100,20 +151,35 @@ final class LmdbMappedSemiAntiCosting {
 						rightRows == 0.0d ? 0.0d : Math.max(1.0d, rightRows),
 						"mapped-structural-minus-rhs"),
 				Math.max(0.0d, outerRows - output.outputRows()), "mapped-structural-minus");
-		output.putPlannedDoubleMetric("plannedSemiAntiMaterializationWorkRows", rightRows);
+		output.putPlannedDoubleMetric("plannedSemiAntiMaterializationWorkRows", accessWork);
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializationOutputRows", rightRows);
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializationPartitions", materializationPartitions);
 		output.putPlannedDoubleMetric("plannedSemiAntiMaterializedObjectiveCost", objective);
 		output.putPlannedStringMetric("plannedSemiAntiPackedCandidateAlgorithm", "materialized-hash");
 		output.putPlannedStringMetric("plannedSemiAntiCheapestRawAlgorithm", "materialized-hash");
+		output.setSelectedStrategy("lmdb", MinusQueryEvaluationStep.MATERIALIZED_COMPATIBILITY, "bounded-hash", 1, 1);
 		stampImplementation(output, PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED,
 				PackedQueryView.SEMI_ANTI_MATERIALIZED);
+	}
+
+	private String[] materializedKeyNames(Difference difference) {
+		if (!QueryEvaluationUtility.isRepeatable(difference)
+				|| QueryEvaluationUtility.usesMappingParameterizedEvaluation(difference)) {
+			return NO_BINDINGS;
+		}
+		Set<String> keys = costModel.assuredIndependentMembershipKeys(difference);
+		if (keys.isEmpty() || keys.size() > Long.SIZE) {
+			return NO_BINDINGS;
+		}
+		return keys.stream().sorted().toArray(String[]::new);
 	}
 
 	private void refineTyped(int relationId, int[] inputRelations, EvidenceStateSummary inputSummary,
 			PackedCostContext context, PackedCostEstimate output, boolean populationQualified) {
 		int semanticKind = query.semiAntiKind(relationId);
 		int algorithm = query.semiAntiAlgorithm(relationId);
+		boolean assuredMinus = semanticKind == PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED;
+		PackedCostEstimate independent = context.independentRightCost();
 		int rightRelationId = query.semiAntiRightRelationId(relationId);
 		String[] correlationNames = correlationNames(relationId);
 		StructuralRows outer = structuralOuterRows(inputSummary, context, output);
@@ -164,8 +230,12 @@ final class LmdbMappedSemiAntiCosting {
 				? dependentRhs.resultRows()
 				: rhsRows;
 		double firstMatchWorkRows = LmdbSemiAntiPhysicalCost.firstMatchWork(probeWorkRows, expectedProbeOutputRows);
-		double materializationAccessRows = rhsRows;
-		double materializationBuildRows = rhsRows;
+		double materializationAccessRows = assuredMinus
+				? independent == null ? Double.NaN : independent.workRows()
+				: rhsRows;
+		double materializationBuildRows = independent != null && finiteNonNegative(independent.outputRows())
+				? independent.outputRows()
+				: rhsRows;
 		LmdbSemiAntiPhysicalCost physical = LmdbSemiAntiPhysicalCost.estimate(outerRows, memoizedCostingDistinctKeys,
 				costingHitProbability, firstMatchWorkRows, probeWorkRows, materializationAccessRows,
 				materializationBuildRows);
@@ -177,7 +247,11 @@ final class LmdbMappedSemiAntiCosting {
 		double memoizedObjective = physical.memoizedObjective();
 		double materializedObjective = physical.materializedObjective();
 		int cheapestAlgorithm = physical.cheapestAlgorithm();
-		physical.apply(output, algorithm, resultRows);
+		if (assuredMinus && algorithm == PackedQueryView.SEMI_ANTI_MATERIALIZED) {
+			applyIndependentMaterialization(output, independent, materializationBuildRows, outerRows, resultRows);
+		} else {
+			physical.apply(output, algorithm, resultRows);
+		}
 		output.setContextualOutputRowsPreservingPhysicalCost(resultRows);
 
 		stampStructuralProfile(output, outerRows, distinctProfile, rhsRows, rhsDistinctProfile, matchedRows,
@@ -242,11 +316,34 @@ final class LmdbMappedSemiAntiCosting {
 		if (accessRelationId != 0) {
 			costModel.annotateMappedSemiAntiAccess(query, accessRelationId, correlationNames,
 					probeWorkRows, Math.max(1.0d, outerRows), "Probe", output, accessScratch);
+			double materializationScanRows = independent == null ? rhsRows : independent.sequentialRows();
 			costModel.annotateMappedSemiAntiAccess(query, accessRelationId, NO_BINDINGS,
-					rhsRows, 1.0d, "Materialization", output, accessScratch);
+					materializationScanRows, 1.0d, "Materialization", output, accessScratch);
 		}
 		stampImplementation(output, semanticKind, algorithm);
 		output.setDependentSubqueriesCosted(true);
+	}
+
+	private static void applyIndependentMaterialization(PackedCostEstimate output, PackedCostEstimate rhs,
+			double buildRows, double outerRows, double resultRows) {
+		// Typed MINUS embeds its RHS in the predicate. Include the independent child's physical work once.
+		if (rhs == null || !finiteNonNegative(rhs.workRows())) {
+			output.setLocalPhysicalCostPreservingUnknown(Double.NaN, Double.NaN, Double.NaN, Double.NaN, buildRows,
+					outerRows, Double.NaN, resultRows, Double.NaN, Double.NaN, Double.NaN);
+			return;
+		}
+		double price = saturatedAdd(rhs.workRows(), buildRows, outerRows, resultRows);
+		output.setLocalPhysicalCostPreservingUnknown(rhs.sequentialRows(), rhs.randomSeeks(), rhs.iteratorOpens(),
+				rhs.expressionEvaluations(), addKnownWork(rhs.hashBuildRows(), buildRows),
+				addKnownWork(rhs.hashProbeRows(), outerRows), rhs.pathExpansions(),
+				addKnownWork(rhs.resultRows(), resultRows), rhs.remoteCalls(),
+				Math.max(rhs.peakMemoryRows(), buildRows),
+				price);
+		output.setObjectivePricePreservingPhysicalCost(price);
+	}
+
+	private static double addKnownWork(double existing, double added) {
+		return finiteNonNegative(existing) ? saturatedAdd(existing, added) : Double.NaN;
 	}
 
 	private int singleStatementPattern(int relationId) {
@@ -392,7 +489,7 @@ final class LmdbMappedSemiAntiCosting {
 		output.putPlannedStringMetric("plannedPhysicalImplementation",
 				semanticKind == PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED
 						&& algorithm == PackedQueryView.SEMI_ANTI_MATERIALIZED
-								? "materialized-minus-compatibility"
+								? MinusQueryEvaluationStep.MATERIALIZED_COMPATIBILITY
 								: algorithmName);
 	}
 

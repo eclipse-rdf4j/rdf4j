@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -26,6 +27,111 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
 
 class PackedPlanRecipeTest {
+
+	@Test
+	void onlyAnExecutableIndexSelectionSurvivesAsReaderIntent() {
+		PackedQuery query = query();
+		PackedMemo memo = new PackedMemo(query, 16, 4, 4, 4, 8, 16);
+		int relation = query.relChild(query.rootRelId(), 0);
+		int group = query.relGroup(relation);
+		int any = memo.anyPropertyId();
+		int[] none = new int[0];
+		int physical = memo.addPhysicalAlternative(group, PackedRelOp.STATEMENT_PATTERN,
+				query.relPayload(relation), any, 7, none, 0, 0);
+		PackedCostEstimate estimate = new PackedCostEstimate();
+		estimate.setRows(1, 2);
+		estimate.setAccess(2, 1, 1, 1, 1, "posc", "fixture", "prefix");
+		int descriptiveMetadata = memo.addPhysicalMetadata(estimate, 1, 2);
+		estimate.setStatementIndexCandidateCounts(3, 2);
+		int executableMetadata = memo.addPhysicalMetadata(estimate, 1, 2);
+
+		int descriptive = memo.materializeWinnerWithMetadata(group, any, 0, 0, 0, physical,
+				descriptiveMetadata, 0, 1, 2, 2, none, 0, 0);
+		int executable = memo.materializeWinnerWithMetadata(group, any, 0, 0, 0, physical,
+				executableMetadata, 0, 1, 2, 2, none, 0, 0);
+		PackedPlanRecipe descriptiveRecipe = memo.extractPlanRecipe(descriptive);
+		PackedPlanRecipe executableRecipe = memo.extractPlanRecipe(executable);
+		StatementPattern described = (StatementPattern) PackedPlanMaterializer.materialize(query, descriptiveRecipe);
+		StatementPattern selected = (StatementPattern) PackedPlanMaterializer.materialize(query, executableRecipe);
+		assertNull(described.getSelectedStatementIndex());
+		assertEquals("posc", selected.clone().getSelectedStatementIndex());
+		assertEquals(3, selected.getSelectedStatementIndexLookupMask());
+		assertEquals(3L, selected.getLongMetricPlanned("optimizer.physicalCandidateCount"));
+		assertEquals(2L, selected.getLongMetricPlanned("optimizer.physicalQuoteCount"));
+		assertNotEquals(descriptiveRecipe.physicalFingerprint(described),
+				executableRecipe.physicalFingerprint(selected));
+	}
+
+	@Test
+	void operatorSelectionBelongsToItsOccurrenceAndSurvivesRecipeReplay() {
+		PackedQuery query = query();
+		PackedMemo memo = new PackedMemo(query, 16, 4, 4, 4, 8, 16);
+		int root = query.rootRelId();
+		int any = memo.anyPropertyId();
+		int[] groups = new int[2];
+		int[] winners = new int[2];
+		int[] none = new int[0];
+		for (int i = 0; i < winners.length; i++) {
+			int relation = query.relChild(root, i);
+			groups[i] = query.relGroup(relation);
+			int physical = memo.addPhysicalAlternative(groups[i], PackedRelOp.STATEMENT_PATTERN,
+					query.relPayload(relation), any, 7, none, 0, 0);
+			winners[i] = memo.offerWinner(groups[i], any, 0, 0, 0, physical, 1, 1, 1, none, 0, 0);
+		}
+		int group = query.relGroup(root);
+		int physical = memo.addPhysicalAlternative(group, PackedRelOp.JOIN, query.relPayload(root), any, 7,
+				groups, 0, 2);
+		PackedCostEstimate estimate = new PackedCostEstimate();
+		estimate.setRows(2, 3);
+		estimate.setSelectedStrategy("fixture", "join", "hash", 3, 2);
+		PackedCostContext context = new PackedCostContext();
+		context.reset(none, 0, 0, 1);
+		PackedCostingTraceArena arena = new PackedCostingTraceArena();
+		int event = arena.append(PackedCostingPhase.OPERATOR, root, context, 0, context, estimate, estimate, 3);
+		PackedCostEstimate restored = new PackedCostEstimate();
+		arena.restore(event, restored);
+		assertEquals(estimate.indexMetadata(), restored.indexMetadata());
+
+		PackedPlanRecipe first = operatorRecipe(memo, group, any, physical, winners, restored);
+		Join selected = (Join) PackedPlanMaterializer.materialize(query, first);
+		assertEquals(new PackedPhysicalStrategy("fixture", "join", "hash", 3, 2),
+				PackedPhysicalStrategy.selected(selected.clone()));
+		assertNull(PackedPhysicalStrategy.selected(selected.getLeftArg()));
+		assertNull(PackedPhysicalStrategy.selected(selected.getRightArg()));
+		long identity = first.physicalFingerprint(selected);
+		restored.setSelectedStrategy("fixture", "join", "hash", 6, 4);
+		PackedPlanRecipe repriced = operatorRecipe(memo, group, any, physical, winners, restored);
+		assertEquals(identity, repriced.physicalFingerprint(PackedPlanMaterializer.materialize(query, repriced)));
+		restored.setSelectedStrategy("fixture", "join", "merge", 6, 4);
+		PackedPlanRecipe changed = operatorRecipe(memo, group, any, physical, winners, restored);
+		assertNotEquals(identity, changed.physicalFingerprint(PackedPlanMaterializer.materialize(query, changed)));
+	}
+
+	private static PackedPlanRecipe operatorRecipe(PackedMemo memo, int group, int property, int physical,
+			int[] children, PackedCostEstimate estimate) {
+		int metadata = memo.addPhysicalMetadata(estimate, estimate.outputRows(), estimate.workRows());
+		int winner = memo.materializeWinnerWithMetadata(group, property, 0, 0, 0, physical, metadata, 0,
+				estimate.outputRows(), estimate.workRows(), estimate.workRows(), children, 0, children.length);
+		return memo.extractPlanRecipe(winner);
+	}
+
+	@Test
+	void restoringAnIndexQuoteRetainsItsExecutableSelectionUntilAccessIsReplaced() {
+		PackedCostEstimate estimate = new PackedCostEstimate();
+		estimate.setRows(1, 2);
+		estimate.setAccess(2, 0, 1, 1, 1, "posc", "fixture", "prefix");
+		estimate.setStatementIndexCandidateCounts(3, 2);
+		PackedCostContext context = new PackedCostContext();
+		context.reset(new int[0], 0, 0, 1.0d);
+		PackedCostingTraceArena arena = new PackedCostingTraceArena();
+		int event = arena.append(PackedCostingPhase.LEAF, 1, context, 0, context, estimate, estimate, 2);
+		assertTrue(arena.describe(event).contains("posc"));
+		PackedCostEstimate restored = new PackedCostEstimate();
+		arena.restore(event, restored);
+		assertEquals(estimate.indexMetadata(), restored.indexMetadata());
+		restored.setAccess(2, 0, 1, 1, 1, "posc", "fixture", "prefix");
+		assertEquals("posc", restored.indexMetadata());
+	}
 
 	@Test
 	void extractsOnlySelectedPhysicalDagAndPreservesSharedChildren() {

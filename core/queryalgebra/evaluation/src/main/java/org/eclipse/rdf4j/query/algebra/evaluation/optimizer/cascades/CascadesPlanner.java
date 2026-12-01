@@ -94,6 +94,7 @@ public final class CascadesPlanner {
 		String reason = switch (result.completionStatus()) {
 		case EXACT_COMPLETE -> "packed search complete";
 		case INCOMPLETE_WORK_LIMIT -> "packed search work limit reached";
+		case INCOMPLETE_AUTO_EFFORT -> "packed foreground AUTO planning allowance reached";
 		case INCOMPLETE_DEADLINE -> "packed search deadline reached";
 		case INCOMPLETE_RESOURCE_LIMIT -> "packed search retained-state limit reached";
 		case UNSUPPORTED_SEMANTICS -> "packed search unsupported semantics";
@@ -123,6 +124,8 @@ public final class CascadesPlanner {
 				EnumSet.noneOf(OptimizationLimitCause.class), counters, retention);
 		case INCOMPLETE_WORK_LIMIT -> new OptimizationSearchStatus(OptimizationCompleteness.BUDGET_EXHAUSTED,
 				EnumSet.of(OptimizationLimitCause.CANDIDATE_EVALUATIONS), counters, retention);
+		case INCOMPLETE_AUTO_EFFORT -> new OptimizationSearchStatus(OptimizationCompleteness.BUDGET_EXHAUSTED,
+				EnumSet.of(OptimizationLimitCause.AUTO_EFFORT), counters, retention);
 		case INCOMPLETE_DEADLINE -> new OptimizationSearchStatus(OptimizationCompleteness.DEADLINE_EXPIRED,
 				EnumSet.of(OptimizationLimitCause.DEADLINE), counters, retention);
 		case INCOMPLETE_RESOURCE_LIMIT -> new OptimizationSearchStatus(OptimizationCompleteness.RESOURCE_LIMIT_REACHED,

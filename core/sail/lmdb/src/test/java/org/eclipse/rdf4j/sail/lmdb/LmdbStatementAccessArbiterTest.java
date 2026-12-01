@@ -302,6 +302,204 @@ class LmdbStatementAccessArbiterTest {
 				.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
 	}
 
+	/**
+	 * The preferred candidate is always sampled first, in a store's first queries, when everything it runs is still
+	 * cold; the alternative is sampled after it. Samples of two different periods are no comparison, and a candidate
+	 * that lost is not sampled again, so the preferred candidate is measured once more, after the alternative, before
+	 * the measurements may overrule the structural preference.
+	 */
+	@Test
+	void aPreferredCandidateSampledBeforeTheAlternativeIsMeasuredAgainBeforeItCanLose() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		// Eight cold samples of the preferred candidate, then eight warm samples of the alternative.
+		for (int sample = 0; sample < 16; sample++) {
+			LmdbStatementAccessArbiter.Source selected = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D);
+			boolean adjacency = selected == LmdbStatementAccessArbiter.Source.ADJACENCY;
+			evidence.completed(adjacency ? 0 : 1, adjacency ? 700L + sample : 300L + sample, 1D);
+		}
+		assertThat(evidence.completedCount(1)).isEqualTo(8L);
+		// Warm, the preferred candidate is as fast as the alternative: it must not have lost to its cold samples.
+		for (int sample = 0; sample < 24; sample++) {
+			assertThat(evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D))
+					.as("decision %s after the alternative was sampled", sample)
+					.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+			evidence.completed(0, 300L + sample % 8, 1D);
+		}
+	}
+
+	@Test
+	void aPreferredCandidateThatIsStillSlowerWhenMeasuredAgainLoses() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		int alternative = 0;
+		for (int sample = 0; sample < 40; sample++) {
+			LmdbStatementAccessArbiter.Source selected = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D);
+			boolean adjacency = selected == LmdbStatementAccessArbiter.Source.ADJACENCY;
+			alternative += adjacency ? 0 : 1;
+			evidence.completed(adjacency ? 0 : 1, adjacency ? 700L + sample % 8 : 300L + sample % 8, 1D);
+		}
+		// Eight samples each, eight more of the preferred candidate, and from then on the measured winner.
+		assertThat(alternative).isEqualTo(8 + 40 - 24);
+		assertThat(evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1, 1D))
+				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+	}
+
+	/**
+	 * Both candidates warmed with eight samples each: the first at {@code adjacencyRate}, the second at
+	 * {@code lmdbRate}.
+	 */
+	private static LmdbStatementAccessArbiter.RuntimeEvidence warmed(long adjacencyRate, long lmdbRate) {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		for (int sample = 0; sample < 8; sample++) {
+			evidence.completed(0, adjacencyRate + sample, 1D);
+			evidence.completed(1, lmdbRate + sample, 1D);
+		}
+		return evidence;
+	}
+
+	/** The decisions, of {@code decisions} in a row, that selected the adjacency candidate. */
+	private static List<Integer> adjacencyDecisions(LmdbStatementAccessArbiter.RuntimeEvidence evidence,
+			int decisions, long adjacencyRate, long lmdbRate, boolean adjacencyCompletes) {
+		List<Integer> selectedAdjacency = new ArrayList<>();
+		for (int decision = 0; decision < decisions; decision++) {
+			boolean adjacency = evidence.choose(10D, 20D, 0, 1D, 10D, 20D, 1,
+					1D) == LmdbStatementAccessArbiter.Source.ADJACENCY;
+			if (!adjacency) {
+				evidence.completed(1, lmdbRate + decision % 8, 1D);
+			} else {
+				selectedAdjacency.add(decision);
+				if (adjacencyCompletes) {
+					evidence.completed(0, adjacencyRate + decision % 8, 1D);
+				} else {
+					evidence.censored(0);
+				}
+			}
+		}
+		return selectedAdjacency;
+	}
+
+	/**
+	 * A preferred candidate that measurements overruled is not selected, so nothing would ever correct its measured
+	 * rate: one noisy period would decide for good. After 64 decisions lost in a row it is therefore selected for the
+	 * next eight, and those samples replace its old ones.
+	 */
+	@Test
+	void aCandidateThatLostIsSampledAgainAndWinsOnceItIsFaster() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = warmed(600L, 300L);
+		// Its samples said 600; it now runs at 200 against the winner's 300.
+		List<Integer> selected = adjacencyDecisions(evidence, 200, 200L, 300L, true);
+		// It wins from its eight new samples on, and the alternative gets no further samples.
+		assertThat(selected).hasSize(200 - 64);
+		assertThat(selected.get(0)).isEqualTo(64);
+		assertThat(selected.get(selected.size() - 1)).isEqualTo(199);
+	}
+
+	@Test
+	void aCandidateThatKeepsLosingIsSampledAgainAtDoublingDistances() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = warmed(600L, 300L);
+		List<Integer> selected = adjacencyDecisions(evidence, 3_100, 600L, 300L, true);
+		List<Integer> expected = new ArrayList<>();
+		// Eight decisions after 64, 128, 256, 512 and then every 1024 decisions lost.
+		for (int start : new int[] { 64, 200, 464, 984, 2_016, 3_048 }) {
+			for (int decision = start; decision < start + 8; decision++) {
+				expected.add(decision);
+			}
+		}
+		assertThat(selected).isEqualTo(expected);
+	}
+
+	@Test
+	void aCandidateFarBehindIsNotSampledAgain() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = warmed(3_000L, 300L);
+		assertThat(adjacencyDecisions(evidence, 3_000, 3_000L, 300L, true)).isEmpty();
+	}
+
+	@Test
+	void samplingAgainWithoutACompletedScanKeepsTheOldSamplesAndItsBound() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = warmed(600L, 300L);
+		List<Integer> selected = adjacencyDecisions(evidence, 200, 200L, 300L, false);
+		assertThat(selected).containsExactly(64, 65, 66, 67, 68, 69, 70, 71);
+		assertThat(evidence.completedCount(0)).isEqualTo(8L);
+	}
+
+	/**
+	 * The rate of a scan is not its whole price, so measurements get one bounded chance to overrule the structural
+	 * preference: while the preferred candidate holds, its alternative is not sampled again.
+	 */
+	@Test
+	void theAlternativeIsNotSampledAgainWhileThePreferredCandidateHolds() {
+		assertThat(adjacencyDecisions(warmed(300L, 300L), 3_000, 300L, 300L, true)).hasSize(3_000);
+		// Not even when the alternative has become faster since its samples were taken.
+		assertThat(adjacencyDecisions(warmed(300L, 320L), 3_000, 300L, 150L, true)).hasSize(3_000);
+	}
+
+	private static final int ROOT_ADJACENCY = LmdbStatementAccessArbiter.variantKey(
+			LmdbStatementAccessArbiter.Source.ADJACENCY, -1L, 5L, -1L, -1L, null, false,
+			LmdbStatementAccessArbiter.TRAVERSAL_ROOT);
+	private static final int ROOT_LMDB = LmdbStatementAccessArbiter.variantKey(
+			LmdbStatementAccessArbiter.Source.LMDB, -1L, 5L, -1L, -1L, null, false,
+			LmdbStatementAccessArbiter.TRAVERSAL_NATIVE_INDEX);
+
+	/**
+	 * A root scan (the predicate bound, subject and object free) drives everything above it, and the two sources
+	 * deliver it in different orders. A measured scan rate says nothing about what that order costs above the scan, and
+	 * the choice would differ from one run of a store to the next, so a root scan keeps the structurally preferred
+	 * source.
+	 */
+	@Test
+	void aRootScanKeepsThePreferredSourceWhateverWasMeasured() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		for (int sample = 0; sample < 8; sample++) {
+			evidence.completed(ROOT_ADJACENCY, 600L + sample, 1D);
+			evidence.completed(ROOT_LMDB, 100L + sample, 1D);
+		}
+		for (int decision = 0; decision < 3_000; decision++) {
+			assertThat(evidence.choose(10D, 20D, ROOT_ADJACENCY, 1D, 10D, 20D, ROOT_LMDB, 1D))
+					.as("decision " + decision)
+					.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+			evidence.completed(ROOT_ADJACENCY, 600L + decision % 8, 1D);
+		}
+	}
+
+	@Test
+	void aRootScanDoesNotSampleTheAlternative() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		for (int decision = 0; decision < 200; decision++) {
+			assertThat(evidence.choose(10D, 20D, ROOT_ADJACENCY, 1D, 10D, 20D, ROOT_LMDB, 1D))
+					.as("decision " + decision)
+					.isEqualTo(LmdbStatementAccessArbiter.Source.ADJACENCY);
+			evidence.completed(ROOT_ADJACENCY, 300L + decision % 8, 1D);
+		}
+		assertThat(evidence.completedCount(ROOT_LMDB)).isZero();
+	}
+
+	@Test
+	void aRootScanStillFollowsEstimatesThatSeparateTheSources() {
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		assertThat(evidence.choose(100D, 200D, ROOT_ADJACENCY, 1D, 10D, 20D, ROOT_LMDB, 1D))
+				.isEqualTo(LmdbStatementAccessArbiter.Source.LMDB);
+	}
+
+	@Test
+	void aScanWithABoundEndStillFollowsMeasurements() {
+		int adjacency = LmdbStatementAccessArbiter.variantKey(LmdbStatementAccessArbiter.Source.ADJACENCY, 7L, 5L,
+				-1L, -1L, null, false, LmdbStatementAccessArbiter.TRAVERSAL_BOUND_ROW);
+		int lmdb = LmdbStatementAccessArbiter.variantKey(LmdbStatementAccessArbiter.Source.LMDB, 7L, 5L, -1L, -1L,
+				null, false, LmdbStatementAccessArbiter.TRAVERSAL_NATIVE_INDEX);
+		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+		for (int sample = 0; sample < 8; sample++) {
+			evidence.completed(adjacency, 600L + sample, 1D);
+		}
+		List<LmdbStatementAccessArbiter.Source> chosen = new ArrayList<>();
+		for (int decision = 0; decision < 40; decision++) {
+			LmdbStatementAccessArbiter.Source source = evidence.choose(10D, 20D, adjacency, 1D, 10D, 20D, lmdb,
+					1D);
+			chosen.add(source);
+			evidence.completed(source == LmdbStatementAccessArbiter.Source.ADJACENCY ? adjacency : lmdb,
+					(source == LmdbStatementAccessArbiter.Source.ADJACENCY ? 600L : 100L) + decision % 8, 1D);
+		}
+		assertThat(chosen.subList(24, 40)).containsOnly(LmdbStatementAccessArbiter.Source.LMDB);
+	}
+
 	@Test
 	void warmedEvidenceDoesNotCrossAdjacencyPublicationRegimes() throws Exception {
 		LmdbStatementAccessArbiter.RuntimeEvidence evidence = new LmdbStatementAccessArbiter.RuntimeEvidence();

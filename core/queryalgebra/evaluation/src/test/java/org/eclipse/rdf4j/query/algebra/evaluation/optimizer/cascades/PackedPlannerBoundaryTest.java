@@ -146,7 +146,7 @@ class PackedPlannerBoundaryTest {
 		assertThat(plan.searchStatus().retention()).isEqualTo(new SearchRetentionSnapshot(20, 20, 19));
 		String expectedCompleteness = switch (completion) {
 		case EXACT_COMPLETE -> "COMPLETE";
-		case INCOMPLETE_WORK_LIMIT -> "BUDGET_EXHAUSTED";
+		case INCOMPLETE_WORK_LIMIT, INCOMPLETE_AUTO_EFFORT -> "BUDGET_EXHAUSTED";
 		case INCOMPLETE_DEADLINE -> "DEADLINE_EXPIRED";
 		case INCOMPLETE_RESOURCE_LIMIT -> "RESOURCE_LIMIT_REACHED";
 		case UNSUPPORTED_SEMANTICS -> "UNSUPPORTED_SEMANTICS";
@@ -154,6 +154,7 @@ class PackedPlannerBoundaryTest {
 		Set<OptimizationLimitCause> expectedCauses = switch (completion) {
 		case EXACT_COMPLETE -> Set.of();
 		case INCOMPLETE_WORK_LIMIT -> Set.of(OptimizationLimitCause.CANDIDATE_EVALUATIONS);
+		case INCOMPLETE_AUTO_EFFORT -> Set.of(OptimizationLimitCause.AUTO_EFFORT);
 		case INCOMPLETE_DEADLINE -> Set.of(OptimizationLimitCause.DEADLINE);
 		case INCOMPLETE_RESOURCE_LIMIT -> Set.of(OptimizationLimitCause.RETAINED_STATE);
 		case UNSUPPORTED_SEMANTICS -> Set.of(OptimizationLimitCause.UNSUPPORTED_REPRESENTATION);
@@ -161,6 +162,7 @@ class PackedPlannerBoundaryTest {
 		String expectedReason = switch (completion) {
 		case EXACT_COMPLETE -> "packed search complete";
 		case INCOMPLETE_WORK_LIMIT -> "packed search work limit reached";
+		case INCOMPLETE_AUTO_EFFORT -> "packed foreground AUTO planning allowance reached";
 		case INCOMPLETE_DEADLINE -> "packed search deadline reached";
 		case INCOMPLETE_RESOURCE_LIMIT -> "packed search retained-state limit reached";
 		case UNSUPPORTED_SEMANTICS -> "packed search unsupported semantics";

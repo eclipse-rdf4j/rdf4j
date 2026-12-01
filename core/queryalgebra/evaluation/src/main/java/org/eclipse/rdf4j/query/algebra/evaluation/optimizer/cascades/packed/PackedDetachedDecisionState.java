@@ -158,8 +158,17 @@ final class PackedDetachedDecisionState {
 		// A replay does not rerun the planner's qualified DAG composition. Only an unchanged, full declaration/unit
 		// transcript can retain that proof. Any change drops the quantity sidecar; diagnostic deltas below never
 		// enter it and cannot mint known axes. The certificate carries the independently replayed objective.
-		PackedDetachedCostQuantities replayedQuantities = quantities == PackedDetachedCostQuantities.empty()
-				|| cachedTrace.sameQuantityTranscript(currentTrace) ? quantities : PackedDetachedCostQuantities.empty();
+		long peakBit = 1L << (PackedCostDimensionRegistry.PEAK_MEMORY_BYTES - 1);
+		boolean hasPeak = false;
+		for (long mask : costKnownMasks) {
+			hasPeak |= (mask & peakBit) != 0;
+		}
+		boolean unchanged = !hasPeak && quantities == PackedDetachedCostQuantities.empty()
+				|| cachedTrace.sameQuantityTranscript(currentTrace);
+		PackedDetachedCostQuantities replayedQuantities = unchanged ? quantities : PackedDetachedCostQuantities.empty();
+		// A memory envelope can include overlapping contributions from several events. Scalar deltas cannot
+		// reconstruct that envelope after any of its input declarations changes.
+		long[] replayedMasks = !unchanged && hasPeak ? costKnownMasks.clone() : costKnownMasks;
 		double[] replayedLower = costLower.clone();
 		double[] replayedPoint = costPoint.clone();
 		double[] replayedUpper = costUpper.clone();
@@ -184,8 +193,12 @@ final class PackedDetachedDecisionState {
 						continuationBase);
 			}
 			int costBase = candidate * COST_STRIDE;
+			if (replayedMasks != costKnownMasks && (replayedMasks[candidate] & peakBit) != 0) {
+				replayedMasks[candidate] &= ~peakBit;
+				changedDimensionMask |= peakBit;
+			}
 			for (int dimensionId = 1; dimensionId <= DIMENSION_COUNT; dimensionId++) {
-				if ((costKnownMasks[candidate] & 1L << dimensionId - 1) == 0L) {
+				if ((replayedMasks[candidate] & 1L << dimensionId - 1) == 0L) {
 					continue;
 				}
 				double cachedEventValue = eventDimension(cachedTrace, eventId, dimensionId);
@@ -212,13 +225,13 @@ final class PackedDetachedDecisionState {
 				}
 				changedDimensionMask |= 1L << dimensionId - 1;
 			}
-			replayedDigests[candidate] = costVectorDigest(costKnownMasks[candidate], replayedLower,
+			replayedDigests[candidate] = costVectorDigest(replayedMasks[candidate], replayedLower,
 					replayedPoint, replayedUpper, replayedLineageIds, costBase);
 		}
 		PackedDetachedDecisionState state = changedDimensionMask == 0L
 				&& Arrays.equals(replayedContinuationDigests, continuationDigests)
 				&& replayedQuantities == quantities ? this
-						: new PackedDetachedDecisionState(complete, costKnownMasks, replayedLower, replayedPoint,
+						: new PackedDetachedDecisionState(complete, replayedMasks, replayedLower, replayedPoint,
 								replayedUpper,
 								replayedLineageIds, replayedDigests, replayedContinuationFields,
 								replayedContinuationDigests,

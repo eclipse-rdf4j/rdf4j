@@ -343,7 +343,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		this.context = context;
 		this.strategy = strategy;
 		this.source = source;
-		this.layout = new NativeSlotLayout(slots, LmdbQueryEvaluationContext.layoutOf(context));
+		this.layout = NativeSlotLayout.forCompilation(slots, LmdbQueryEvaluationContext.layoutOf(context));
 	}
 
 	abstract SlotPlan compileTuple(TupleExpr expr, boolean duplicateInsensitive);
@@ -467,7 +467,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return feedback;
 	}
 
-	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root) {
+	static Set<String> wellDesignedOptionalOnlyNames(TupleExpr root) {
 		return wellDesignedOptionalOnlyNames(root, java.util.Collections.emptySet());
 	}
 
@@ -495,7 +495,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return violators;
 	}
 
-	Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
+	static Set<String> wellDesignedOptionalOnlyNames(TupleExpr root, Set<LeftJoin> excluded) {
 		if (!Boolean.parseBoolean(System.getProperty(LEFTJOIN_WELL_DESIGNED_CHECK, "true"))) {
 			return Set.of();
 		}
@@ -523,7 +523,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** All LeftJoins of the tree except those a null-rejecting filter turns into effective inner joins. */
-	private List<LeftJoin> candidateLeftJoins(TupleExpr root) {
+	private static List<LeftJoin> candidateLeftJoins(TupleExpr root) {
 		Set<LeftJoin> nullRejected = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -556,7 +556,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return leftJoins;
 	}
 
-	Set<String> leftJoinOptionalOnlyNames(LeftJoin leftJoin) {
+	static Set<String> leftJoinOptionalOnlyNames(LeftJoin leftJoin) {
 		Set<String> rightNames = bindingAndExtensionNames(leftJoin.getRightArg());
 		if (leftJoin.hasCondition()) {
 			rightNames.addAll(VarNameCollector.process(leftJoin.getCondition()));
@@ -566,7 +566,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return optionalOnly;
 	}
 
-	Set<String> bindingAndExtensionNames(TupleExpr expression) {
+	static Set<String> bindingAndExtensionNames(TupleExpr expression) {
 		java.util.HashSet<String> names = new java.util.HashSet<>(VarNameCollector.process(expression));
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -578,7 +578,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return names;
 	}
 
-	Map<String, String> plainAliases(TupleExpr expression) {
+	static Map<String, String> plainAliases(TupleExpr expression) {
 		Map<String, String> aliases = new HashMap<>();
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -592,7 +592,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 		return aliases;
 	}
 
-	Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded) {
+	static Set<String> bindingNamesOutside(TupleExpr root, QueryModelNode excluded) {
 		java.util.HashSet<String> names = new java.util.HashSet<>();
 		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
@@ -1358,7 +1358,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 			if (id == UNKNOWN) {
 				return null;
 			}
-			return variable.isConstant() ? Term.constant(id) : Term.fixedValueSlot(slot(variable.getName()), id);
+			return fixedPatternTerm(variable, id);
 		}
 		return compileTerm(variable, NativePatternField.CONTEXT);
 	}
@@ -1431,17 +1431,22 @@ abstract class LmdbNativeAggregatePlannerBase {
 			if (id == UNKNOWN) {
 				return null;
 			}
-			if (var.isConstant()) {
-				return Term.constant(id);
-			}
-			// Anonymous spelling does not erase a variable's producer role. The generic converter preserves any
-			// earlier mapping under this name while continuing to probe the occurrence's fixed field value.
-			return Term.fixedValueSlot(slot(var.getName()), id);
+			return fixedPatternTerm(var, id);
 		}
 		if (var.isConstant()) {
 			return Term.inputSlot(slot(var.getName()));
 		}
 		return Term.slot(slot(var.getName()));
+	}
+
+	private Term fixedPatternTerm(Var var, long id) {
+		if (var.isConstant()) {
+			return Term.constant(id);
+		}
+		// An API substitution proves equality even if a sibling now produces this slot first.
+		// A model fixed-value producer preserves an earlier mapping while probing its own fixed field.
+		int outputSlot = slot(var.getName());
+		return var.hasApiInputOrigin() ? Term.constantSlot(outputSlot, id) : Term.fixedValueSlot(outputSlot, id);
 	}
 
 	/**

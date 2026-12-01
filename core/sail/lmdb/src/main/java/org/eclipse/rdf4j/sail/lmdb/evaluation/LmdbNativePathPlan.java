@@ -29,7 +29,9 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
@@ -121,6 +123,9 @@ final class PathPlan implements SlotPlan {
 	final int objSlot;
 	final long objConst;
 	final boolean zeroLength;
+	final ZeroLengthPathPlan identity;
+	final ArbitraryLengthPath explainTarget;
+	final PackedPhysicalStrategy selectedTraversal;
 	final double staticEstimate;
 	final long producedMask;
 
@@ -132,6 +137,18 @@ final class PathPlan implements SlotPlan {
 
 	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
 			boolean zeroLength) {
+		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, null);
+	}
+
+	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
+			boolean zeroLength, ArbitraryLengthPath explainTarget) {
+		this(scope, steps, subjSlot, subjConst, objSlot, objConst, zeroLength, explainTarget,
+				subjConst != UNKNOWN || objConst != UNKNOWN, false, false);
+	}
+
+	PathPlan(PatternPlan scope, PathStep[] steps, int subjSlot, long subjConst, int objSlot, long objConst,
+			boolean zeroLength, ArbitraryLengthPath explainTarget, boolean constantEndpoint,
+			boolean subjectSubstitution, boolean objectSubstitution) {
 		if (steps.length == 0) {
 			throw new IllegalArgumentException("native path requires at least one step");
 		}
@@ -144,6 +161,13 @@ final class PathPlan implements SlotPlan {
 		this.objSlot = objSlot;
 		this.objConst = objConst;
 		this.zeroLength = zeroLength;
+		this.identity = zeroLength ? new ZeroLengthPathPlan(subjSlot, subjConst, objSlot, objConst,
+				ctx.isConstant() ? new long[] { ctx.constant } : contexts.ids,
+				constantEndpoint, subjectSubstitution, objectSubstitution, true) : null;
+		this.explainTarget = explainTarget;
+		PackedPhysicalStrategy selected = explainTarget == null ? null : PackedPhysicalStrategy.selected(explainTarget);
+		this.selectedTraversal = selected != null && "lmdb".equals(selected.provider())
+				&& LmdbNativePathPlanning.STRATEGY.equals(selected.strategy()) ? selected : null;
 		double estimate = 0D;
 		for (PathStep alternative : steps) {
 			if (!Double.isFinite(alternative.staticEstimate)) {
@@ -265,6 +289,17 @@ final class PathPlan implements SlotPlan {
 		if (start == NULL_CONTEXT_ID || target == NULL_CONTEXT_ID) {
 			// Zero is the row tier's occupied-but-unbound assignment-error marker, never an RDF path endpoint.
 			return EmptyCursor.INSTANCE;
+		}
+		// An evaluation-local term has no physical edge key. The zero-length identity still uses the
+		// ordinary origin and active-graph rules (including constants and true substitutions).
+		SyntheticValueSource values = row.evaluationScope();
+		if (values != null && (values.synthetic(start) || values.synthetic(target))) {
+			int farSlot = start == UNKNOWN ? subjSlot : target == UNKNOWN ? objSlot : -1;
+			if (!zeroLength || targets != null && targets.path == this && targets.targetSlot == farSlot
+					&& !targets.contains(start == UNKNOWN ? target : start)) {
+				return EmptyCursor.INSTANCE;
+			}
+			return identity.open(row);
 		}
 		NativeExecutionPhaseEvent.activateInput("scan", row.cancellation);
 		return new PathCursor(this, row, start, target, probe, memo, targets);
@@ -1726,7 +1761,7 @@ final class PathCursor implements RowCursor {
 		this.ownsProbe = probe == null;
 		if (start != UNKNOWN && target != UNKNOWN) {
 			this.mode = MODE_EXISTENCE;
-			this.backward = false;
+			this.backward = LmdbNativePathPlanning.prefersBackward(plan.selectedTraversal);
 		} else if (start != UNKNOWN) {
 			this.mode = MODE_FORWARD;
 			this.backward = false;
@@ -1747,6 +1782,12 @@ final class PathCursor implements RowCursor {
 		this.memo = this.targets == null ? memo : null;
 		this.remainingIdentityTargets = this.targets == null ? -1 : this.targets.size();
 		this.done = this.targets != null && this.targets.size() == 0;
+		if (plan.selectedTraversal != null && mode != MODE_EXISTENCE) {
+			LmdbPhysicalExecutionReceipt.record(plan.explainTarget, LmdbNativePathPlanning.STRATEGY,
+					mode == MODE_ALL_PAIRS ? "allPairs"
+							: backward ? LmdbNativePathPlanning.BACKWARD : LmdbNativePathPlanning.FORWARD,
+					"execution endpoint bindings differ from the planned reachability test");
+		}
 		if (this.memo != null && (mode == MODE_FORWARD || mode == MODE_BACKWARD)) {
 			long source = mode == MODE_FORWARD ? startId : targetId;
 			memoized = this.memo.lookup(plan, mode, source);
@@ -1776,24 +1817,32 @@ final class PathCursor implements RowCursor {
 			return false;
 		}
 		if (!existenceFound) {
-			if (plan.zeroLength && startId == targetId) {
+			if (plan.zeroLength && startId == targetId && plan.identity.allowsIdentity(row, startId, targetId)) {
 				existenceFound = true;
+				recordTraversal("identity", null);
 			} else {
-				int bidirectional = tryBidirectionalExistence();
+				boolean tryBoth = plan.selectedTraversal == null
+						|| LmdbNativePathPlanning.guardsBidirectional(plan.selectedTraversal);
+				int bidirectional = tryBoth || !PathPlan.bidirectionalEnabled() ? tryBidirectionalExistence()
+						: BIDIRECTIONAL_UNAVAILABLE;
 				if (bidirectional != BIDIRECTIONAL_UNAVAILABLE) {
 					existenceFound = bidirectional == BIDIRECTIONAL_FOUND;
+					recordTraversal(LmdbNativePathPlanning.BIDIRECTIONAL, null);
 				} else {
-					startBfs(startId, false);
+					recordTraversal(backward ? LmdbNativePathPlanning.BACKWARD : LmdbNativePathPlanning.FORWARD,
+							tryBoth ? "two-sided traversal unavailable for this endpoint pair and reader" : null);
+					long sought = backward ? startId : targetId;
+					startBfs(backward ? targetId : startId, false);
 					while (!existenceFound && expandNext()) {
 						while (pendingHead < pendingSize) {
-							if (pending[pendingHead++] == targetId) {
+							if (pending[pendingHead++] == sought) {
 								existenceFound = true;
 								break;
 							}
 						}
 					}
 					while (!existenceFound && pendingHead < pendingSize) {
-						if (pending[pendingHead++] == targetId) {
+						if (pending[pendingHead++] == sought) {
 							existenceFound = true;
 						}
 					}
@@ -1813,6 +1862,12 @@ final class PathCursor implements RowCursor {
 		row.rollback(mark);
 		done = true;
 		return false;
+	}
+
+	private void recordTraversal(String variant, String fallback) {
+		if (plan.selectedTraversal != null) {
+			LmdbPhysicalExecutionReceipt.record(plan.explainTarget, LmdbNativePathPlanning.STRATEGY, variant, fallback);
+		}
 	}
 
 	private int tryBidirectionalExistence() throws IOException {
@@ -2070,7 +2125,7 @@ final class PathCursor implements RowCursor {
 			if (memo != null) {
 				memo.recordTraversal();
 			}
-			startBfs(source, plan.zeroLength);
+			startBfs(source, plan.zeroLength && plan.identity.allowsIdentity(row, startId, targetId));
 		}
 		while (true) {
 			while (pendingHead >= pendingSize) {

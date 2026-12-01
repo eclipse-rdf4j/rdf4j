@@ -53,9 +53,14 @@ record LmdbSemiAntiPhysicalCost(double outerRows, double streamingRowsExamined, 
 
 	void apply(PackedCostEstimate output, int algorithm, double resultRows) {
 		switch (algorithm) {
-		case PackedQueryView.SEMI_ANTI_STREAMING -> output.setLocalPhysicalCost(
-				streamingRowsExamined, outerRows, outerRows, 0.0d, 0.0d, 0.0d, 0.0d,
-				resultRows, 0.0d, 0.0d);
+		case PackedQueryView.SEMI_ANTI_STREAMING -> {
+			output.setLocalPhysicalCost(streamingRowsExamined, outerRows, outerRows, 0.0d, 0.0d, 0.0d, 0.0d,
+					resultRows, 0.0d, 0.0d);
+			output.setPeakMemoryBytes(0, 0, Double.POSITIVE_INFINITY);
+			output.putPlannedDoubleMetric("plannedSemiAntiRhsReservationBytes", 0);
+			output.putPlannedDoubleMetric("plannedSemiAntiRhsReservationCeilingBytes", 0);
+			output.putPlannedStringMetric("plannedSemiAntiMemoryScope", "no-rhs-key-store; witness-and-children-unsized");
+		}
 		case PackedQueryView.SEMI_ANTI_MEMOIZED -> output.setLocalPhysicalCost(
 				memoizedRowsExamined, memoizedMisses, memoizedMisses, 0.0d, 0.0d, outerRows, 0.0d,
 				resultRows, 0.0d, memoizedCacheRows);

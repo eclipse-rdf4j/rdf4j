@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -1093,7 +1094,9 @@ class LmdbNativeFilterAttemptCompletionTest {
 			// Both terms exist in the exact source; their pair has no statement. No unknown-ID shortcut is involved.
 			entry.addBinding("s", fixture.repository.getValueFactory().createIRI("urn:native-attempt:s0"));
 			entry.addBinding("v", fixture.repository.getValueFactory().createLiteral(1));
-			try (var rows = step.evaluate(entry)) {
+			// Enter the way a query does: as a request input. A raw untracked pre-bound row has no exact row origin
+			// under the pattern's event proof, and such an invocation uses the ordinary component instead.
+			try (var rows = step.evaluate(BindingSetOrigin.requestInput(entry))) {
 				assertThat(rows.hasNext()).isFalse();
 			}
 			assertComplete(fixture.statistics, 0L, 0L);

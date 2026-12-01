@@ -477,7 +477,7 @@ class PackedCheckpointInputValidationTest {
 				zero, zero, empty, empty, zero, zero, empty, new double[0], empty, empty, empty,
 				source.frontierEvidenceBundle(), trace, source.decisionCertificate(), source.cacheValidationEvent(),
 				seed, states, guarantees, dispositions, eventIds, new Object[0], source.ruleProofMask(),
-				query.semanticsCodec());
+				query.semanticsCodec(), null);
 	}
 
 	private static PackedPlanContinuationSeed oversizedStructuralSeed(PackedPlanContinuationSeed source) {

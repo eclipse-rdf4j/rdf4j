@@ -82,6 +82,11 @@ final class PackedQueryFamilyIdentity {
 
 	static PackedQueryFamilyIdentity create(TupleExpr source, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec) {
+		return create(source, rangeProvider, semanticsCodec, true);
+	}
+
+	static PackedQueryFamilyIdentity create(TupleExpr source, PackedPredicateRangeProvider rangeProvider,
+			PackedStatementPatternSemanticsCodec semanticsCodec, boolean projectedWitness) {
 		Objects.requireNonNull(source, "source");
 		Map<String, Integer> canonicalNames = PackedQueryCacheIdentity.canonicalNamesForFamily(source);
 		if (canonicalNames == null) {
@@ -91,7 +96,7 @@ final class PackedQueryFamilyIdentity {
 			PackedQuery identityQuery = PackedQueryCodec.encodeForParameterizedCacheIdentity(source, canonicalNames,
 					semanticsCodec);
 			PackedQuery concreteQuery = PackedQueryCodec.encodeForParameterizedPlanning(source, rangeProvider,
-					semanticsCodec, canonicalNames);
+					semanticsCodec, canonicalNames, projectedWitness);
 			if (!identityQuery.supportsCacheIdentity() || !concreteQuery.supportsCacheIdentity()
 					|| !identityQuery.parameterSchema().equals(concreteQuery.parameterSchema())) {
 				return null;

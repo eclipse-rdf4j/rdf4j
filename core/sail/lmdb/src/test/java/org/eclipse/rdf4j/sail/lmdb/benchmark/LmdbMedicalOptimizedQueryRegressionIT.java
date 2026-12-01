@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -355,9 +356,24 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			}
 			assertTrue(semiAnti.getDoubleMetricPlanned("plannedCorrelationDistinctKeyUpperBound") > 4_096.0d,
 					"the correlation upper bound must reject the bounded memo cache\n" + plan);
-			assertEquals(semiAnti.getDoubleMetricPlanned("plannedCorrelationDistinctKeyUpperBound"),
-					semiAnti.getDoubleMetricPlanned("plannedSemiAntiMemoizedCostingDistinctKeys"), 0.0d,
-					"memoized costing must consume the structural upper bound");
+			boolean memoizedCandidatePriced = semiAnti.getDoubleMetricsPlanned()
+					.containsKey("plannedSemiAntiMemoizedCostingDistinctKeys");
+			if (memoizedCandidatePriced) {
+				assertEquals(semiAnti.getDoubleMetricPlanned("plannedCorrelationDistinctKeyUpperBound"),
+						semiAnti.getDoubleMetricPlanned("plannedSemiAntiMemoizedCostingDistinctKeys"), 0.0d,
+						"memoized costing must consume the structural upper bound");
+			} else {
+				assertTrue(semiAnti instanceof Difference,
+						"an unavailable memoized metric must belong to a raw Difference that did not price that arm\n"
+								+ plan);
+				assertEquals("materialized-minus-compatibility",
+						semiAnti.getStringMetricPlanned("plannedPhysicalImplementation"),
+						"the raw Difference must retain its selected compatibility implementation\n" + plan);
+				double plannedMaterializationWork = semiAnti
+						.getDoubleMetricPlanned("plannedSemiAntiMaterializationWorkRows");
+				assertTrue(Double.isFinite(plannedMaterializationWork) && plannedMaterializationWork > 0.0d,
+						"the raw Difference must publish positive independent RHS work\n" + plan);
+			}
 			assertEquals("materialized-hash", semiAnti.getStringMetricPlanned("optimizer.semiAntiAlgorithm"),
 					"the complete-store anti join must materialize its RHS once\n" + plan);
 			assertEquals(16_352L, state.evaluateCurrentQueryAndAssertExpectedResult());
@@ -366,14 +382,45 @@ class LmdbMedicalOptimizedQueryRegressionIT {
 			assertEquals(1, actualSemiAntiNodes.size(),
 					"telemetry must retain the selected semi/anti implementation");
 			TupleExpr actualSemiAnti = actualSemiAntiNodes.getFirst();
-			assertEquals("materialized-hash", actualSemiAnti.getStringMetricActual("actualSemiAntiAlgorithm"));
-			assertEquals(1L, actualSemiAnti.getLongMetricActual("actualSemiAntiIteratorOpens"),
-					"the materialized RHS must be opened exactly once");
-			long rhsRowsScanned = actualSemiAnti.getLongMetricActual("actualSemiAntiSourceRowsScanned");
-			double plannedRhsRows = actualSemiAnti.getDoubleMetricPlanned("plannedSemiAntiMappedRhsRows");
-			assertTrue(rhsRowsScanned <= Math.max(1.0d, plannedRhsRows * 4.0d),
-					() -> "materialized RHS scanning must remain proportional to the RHS: actual="
-							+ rhsRowsScanned + ", planned=" + plannedRhsRows);
+			if (memoizedCandidatePriced) {
+				assertEquals("materialized-hash", actualSemiAnti.getStringMetricActual("actualSemiAntiAlgorithm"));
+				assertEquals(1L, actualSemiAnti.getLongMetricActual("actualSemiAntiIteratorOpens"),
+						"the materialized RHS must be opened exactly once");
+				long rhsRowsScanned = actualSemiAnti.getLongMetricActual("actualSemiAntiSourceRowsScanned");
+				double plannedRhsRows = actualSemiAnti.getDoubleMetricPlanned("plannedSemiAntiMappedRhsRows");
+				assertTrue(rhsRowsScanned <= Math.max(1.0d, plannedRhsRows * 4.0d),
+						() -> "materialized RHS scanning must remain proportional to the RHS: actual="
+								+ rhsRowsScanned + ", planned=" + plannedRhsRows);
+			} else {
+				assertEquals("materialized-minus/bounded-native-hash",
+						actualSemiAnti.getStringMetricActual("nativeExecutionPath"),
+						"the raw Difference must execute its selected independent bounded hash");
+				assertEquals(1L, actualSemiAnti.getLongMetricActual("nativeMinusIndependentBuildCount"),
+						"the raw Difference must build its independent RHS exactly once");
+				assertTrue(actualSemiAnti.getLongMetricActual("nativeMinusPeakRetainedBytes") > 0L,
+						"the raw Difference must report positive retained hash memory");
+				assertEquals(0L, actualSemiAnti.getLongMetricActual("nativeMinusSpillCount"),
+						"the bounded complete-store RHS must not spill");
+				double plannedRhsRows = actualSemiAnti.getDoubleMetricPlanned("plannedSemiAntiMappedRhsRows");
+				double plannedMaterializationWork = actualSemiAnti
+						.getDoubleMetricPlanned("plannedSemiAntiMaterializationWorkRows");
+				double independentRhsWork = semiAnti.getDoubleMetricPlanned("plannedSemiAntiMaterializationWorkRows");
+				assertTrue(Double.isFinite(plannedRhsRows) && plannedRhsRows > 0.0d,
+						"the raw Difference must retain a finite positive RHS row estimate");
+				assertEquals(independentRhsWork, plannedMaterializationWork, 0.0d,
+						"telemetry must retain the selected independent RHS work quote");
+				assertTrue(plannedMaterializationWork > plannedRhsRows,
+						"the independent RHS accesses more rows than it emits for the hash build");
+				assertEquals(plannedRhsRows,
+						actualSemiAnti.getDoubleMetricPlanned("plannedSemiAntiMaterializationOutputRows"), 0.0d,
+						"the planned materialization output rows price the hash build");
+				long hashInputRows = actualSemiAnti.getLongMetricActual("nativeMinusHashInputRows");
+				assertTrue(hashInputRows > 0L,
+						"the raw Difference must report positive rows offered to its native hash");
+				assertTrue(hashInputRows <= Math.max(1.0d, plannedRhsRows * 4.0d),
+						() -> "native hash input rows must remain proportional to the planned RHS: actual="
+								+ hashInputRows + ", planned=" + plannedRhsRows);
+			}
 		} finally {
 			try {
 				state.disableTelemetryTeardown();

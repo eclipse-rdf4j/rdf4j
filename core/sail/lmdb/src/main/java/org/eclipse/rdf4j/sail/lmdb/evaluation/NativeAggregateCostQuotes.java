@@ -78,6 +78,9 @@ final class NativeAggregateCostQuotes {
 		return snapshotRows == null ? null : new Snapshot(snapshotRows, System.currentTimeMillis(), forcedTag);
 	}
 
+	private final LmdbGroupDecisionProgram.UnionPrices unionPrices;
+	final LmdbStructuralGroupProgram.Bound structural;
+
 	NativeAggregateCostQuotes(NativeGroupIteration owner, RowState row) {
 		this(owner, row, null);
 	}
@@ -90,6 +93,12 @@ final class NativeAggregateCostQuotes {
 			boolean publish) {
 		this.owner = owner;
 		this.row = row;
+		structural = owner.groupChoice != null
+				&& owner.groupChoice.payload() instanceof LmdbStructuralGroupProgram program
+						? program.bind(owner, row)
+						: null;
+		var union = owner.groupProgram == null ? null : owner.groupProgram.unionPrices();
+		unionPrices = union != null && union.accepts(owner, row) ? union : null;
 		target = owner.explainTarget;
 		domain = owner.termDomain;
 		input = describe(owner.arg, row, row.boundMask());
@@ -158,7 +167,34 @@ final class NativeAggregateCostQuotes {
 				LmdbNativeExplain.setRuntimeMetric(target, METRIC, telemetry.toString() + ']');
 			}
 		}
-		return proposal;
+		if (structural != null) {
+			return structural.attach(owner, proposal);
+		}
+		for (var family : owner.boundBgpGroup) {
+			var applied = family.quote(proposal, actual);
+			if (applied != null) {
+				LmdbPhysicalExecutionReceipt.recordBoundPlanningOffer(owner.physicalGroup, proposal.tag);
+				return proposal.withCostQuote(applied);
+			}
+		}
+		if (quoted != null && quoted.selectedReducer()) {
+			return proposal.withCostQuote(physical.quote());
+		}
+		if (unionPrices != null && (actual == null || actual.input() == owner.arg)) {
+			for (var arm : unionPrices.arms()) {
+				if (arm.id().equals(proposal.tag)) {
+					var frame = new LmdbGroupDecisionProgram.UnionFrame(unionPrices.source(),
+							owner.groupProgram.groupRows(),
+							owner.groupSlots.length, owner.aggregates, recordBytes);
+					var quote = arm.quote(frame);
+					if (quote != null) {
+						LmdbPhysicalExecutionReceipt.recordBoundPlanningOffer(owner.physicalGroup, arm.id());
+						return proposal.withCostQuote(quote);
+					}
+				}
+			}
+		}
+		return owner.groupProgram == null ? proposal : owner.groupProgram.attach(proposal);
 	}
 
 	private static void appendQuote(StringBuilder json, String strategy, NativePhysicalWorkQuote physical,
@@ -226,7 +262,11 @@ final class NativeAggregateCostQuotes {
 		return quote == null ? null : quote.estimate();
 	}
 
-	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor,
+			boolean selectedReducer) {
+		PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+			this(estimate, coldAnchor, false);
+		}
 	}
 
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
@@ -267,100 +307,23 @@ final class NativeAggregateCostQuotes {
 		}
 		double minimum = dependency ? description.lowRows > 0D ? 1D : 0D : description.lowRows;
 		if (dependency) {
-			// Cardinality of repeated dependency tuples is unknown before opening. Retain an explicit interval;
-			// prefix availability proves absence of sorting, not any particular compression ratio.
-			total.add(INTERPRETED_ROW, minimum, multiply(rows, domain.recipes.length),
-					LmdbNativeCostVector.upperMultiply(description.highRows, domain.recipes.length));
-			// Domain reuse executes each recipe at most once per distinct dependency tuple. The number of tuples
-			// is estimated by input rows; it may be lower and cannot exceed their proven upper bound.
-			total.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), rows,
-					new LmdbNativeWork.RowBounds(0D, description.highRows)));
-			total.add(DECODED_ROW, 0D, multiply(rows, domain.dependencies.length),
-					LmdbNativeCostVector.upperMultiply(description.highRows, domain.dependencies.length));
-			if (!projectedDomain) {
-				double comparisons = sortComparisons(rows);
-				double maximumComparisons = upperSortComparisons(description.highRows);
-				long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
-				double runs = Math.max(1D,
-						Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
-				// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
-				double mergePasses = Math.ceil(Math.log(runs) / Math.log(2D));
-				total.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
-						LmdbNativeCostVector.upperMultiply(2D + mergePasses, maximumComparisons));
-			}
+			addDependencyWork(total, domain, description, recordBytes, projectedDomain, rows);
 		}
-		boolean streaming = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING;
-		boolean events = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
-		if (events) {
-			// The bounded typed store always sorts its membership events, even without an external run. Each row
-			// retains a group marker plus at most one eligible contribution per reducer. Eligibility and final group
-			// count remain unknown, so their intervals must not pretend that every value contributes or every row is
-			// a distinct group. The upper-bound working set includes the actual wider event schema.
-			double minimumEvents = description.lowRows;
-			double maximumEvents = multiply(rows, owner.aggregates.length + 1D);
-			double maximumEventsHigh = LmdbNativeCostVector.upperMultiply(description.highRows,
-					owner.aggregates.length + 1D);
-			double minimumSort = sortComparisons(minimumEvents);
-			double maximumSort = sortComparisons(maximumEvents);
-			double maximumSortHigh = upperSortComparisons(maximumEventsHigh);
-			long eventWidth = 2L * owner.groupSlots.length + 5L;
-			int membershipWidth = 1;
-			for (AggregateSpec aggregate : owner.aggregates) {
-				if (aggregate.distinct && aggregate.rowSlots != null) {
-					membershipWidth = Math.max(membershipWidth, aggregate.rowSlots.length);
-				}
-			}
-			eventWidth += membershipWidth;
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
-			double runs = Math.max(1D, Math.ceil(LmdbNativeCostVector.upperMultiply(maximumEventsHigh,
-					8D * eventWidth) / arenaBytes));
-			double passes = Math.ceil(Math.log(runs) / Math.log(2D));
-			// Membership and encounter sorting precede the at-most-one-row-per-group output sort. Spill merge
-			// passes extend the ceiling; expected charges the conservative all-eligible, all-distinct row case.
-			double expected = add(multiply(2D, maximumSort), sortComparisons(rows));
-			total.add(SORT_N_LOG2_N, Math.min(minimumSort, expected), expected,
-					LmdbNativeCostVector.upperMultiply(1D + passes,
-							LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
-									upperSortComparisons(description.highRows))));
-		} else if (retainedGroups && !streaming
-				&& (actual == null || actual.retention() != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE)) {
-			double retainedRows = producerWork != null && Double.isFinite(producerWork.retainedRows())
-					? Math.min(rows, producerWork.retainedRows())
-					: rows;
-			double comparisons = sortComparisons(retainedRows);
-			double maximumRetained = producerWork != null && Double.isFinite(producerWork.retainedRows())
-					? Math.min(description.highRows, producerWork.retainedRows())
-					: description.highRows;
-			double maximumComparisons = upperSortComparisons(maximumRetained);
-			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes());
-			double runs = Math.max(1D, Math.ceil(multiply(retainedRows, recordBytes) / arenaBytes));
-			double maximumRuns = Math.max(1D,
-					Math.ceil(LmdbNativeCostVector.upperMultiply(maximumRetained, recordBytes) / arenaBytes));
-			// Group/distinct membership can spill under the same query ledger. Do not claim a spill in the fitted
-			// resident case; retain an external-merge ceiling when cardinality or shared pressure is uncertain.
-			double passes = Math.ceil(Math.log(maximumRuns) / Math.log(2D));
-			total.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
-					LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
-		}
-		total.add(GROUP_UPDATE, minimum, rows, description.highRows);
-		if (distinctChannels != 0) {
-			total.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
-					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
-		}
-		long valueReads = 0L;
-		for (AggregateSpec aggregate : owner.aggregates) {
-			if (aggregate.kind != AggKind.COUNT) {
-				valueReads++;
-			}
-		}
-		total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
-				LmdbNativeCostVector.upperMultiply(description.highRows, valueReads));
-		// Output adapters are real work even when the number of groups is not known. The all-distinct input is
-		// a conservative estimate/ceiling, not an exact group count or a measured output counter.
 		double outputHigh = owner.groupSlots.length == 0 ? 1D : description.highRows;
 		double outputExpected = owner.groupSlots.length == 0 ? 1D : Math.min(rows, outputHigh);
 		double outputLow = owner.groupSlots.length == 0 && owner.havingCondition == null ? 1D : 0D;
-		total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, outputHigh);
+		var reducer = new ReducerWork(owner.aggregates, owner.groupSlots.length, distinctChannels, retainedGroups,
+				recordBytes, actual == null ? null : actual.retention(),
+				producerWork == null ? Double.NaN : producerWork.retainedRows());
+		double reducerRows = rows;
+		boolean selectedReducer = actual != null && producerWork == null && owner.groupProgram != null
+				&& owner.groupProgram.acceptsScan(actual, owner, row);
+		if (selectedReducer) {
+			reducerRows = Math.clamp(owner.groupProgram.inputRows(), description.lowRows, description.highRows);
+			outputExpected = Math.clamp(owner.groupProgram.groupRows(), outputLow, outputHigh);
+		}
+		reducer.addTo(total, reducerRows, description.lowRows, description.highRows, minimum, outputLow,
+				outputExpected);
 		LmdbNativeCostVector operations = total.build();
 		NativePhysicalWorkEvidence evidence = description.workEvidence();
 		// Child/source-owned feature totals cannot stand in for a combined total once this reducer adds work.
@@ -397,15 +360,118 @@ final class NativeAggregateCostQuotes {
 		}
 		NativeAggregatePhysicalPlan.ColdAnchor anchor = producerWork == null ? null
 				: actual.producer().coldAnchor(row, producerWork);
-		return new PhysicalQuote(estimate, anchor);
+		return new PhysicalQuote(estimate, anchor, selectedReducer);
 	}
 
 	private static PhysicalQuote incomplete(NativePhysicalWorkQuote partial, String reason) {
 		return new PhysicalQuote(partial.withWorkEvidence(partial.workEvidence().withMissingProof(reason)), null);
 	}
 
+	/** A prefix eliminates both sorts; a distinct-population estimate changes scalar work, never its upper bound. */
+	static void addDependencyWork(LmdbNativeCostVector.Builder total, NativeTermDomainPlan domain,
+			Input description, long recordBytes, boolean projectedDomain, double tuples) {
+		double rows = description.rows;
+		double minimum = description.lowRows > 0d ? 1d : 0d;
+		// Cardinality of repeated dependency tuples is unknown before opening. Retain an explicit interval;
+		// prefix availability proves absence of sorting, not any particular compression ratio.
+		total.add(INTERPRETED_ROW, minimum, multiply(tuples, domain.recipes.length),
+				LmdbNativeCostVector.upperMultiply(description.highRows, domain.recipes.length));
+		// Domain reuse executes each recipe at most once per distinct dependency tuple. The number of tuples
+		// is estimated by input rows; it may be lower and cannot exceed their proven upper bound.
+		total.add(LmdbNativeCostVectors.repeated(NativeScalarCosts.additionalCopies(domain.recipes), tuples,
+				new LmdbNativeWork.RowBounds(0D, description.highRows)));
+		total.add(DECODED_ROW, 0D, multiply(tuples, domain.dependencies.length),
+				LmdbNativeCostVector.upperMultiply(description.highRows, domain.dependencies.length));
+		if (!projectedDomain) {
+			double comparisons = sortComparisons(rows);
+			double maximumComparisons = upperSortComparisons(description.highRows);
+			long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 2L);
+			double runs = Math.max(1D,
+					Math.ceil(LmdbNativeCostVector.upperMultiply(description.highRows, recordBytes) / arenaBytes));
+			// Two bounded sorts restore exact membership and encounter order. External runs add merge passes.
+			double mergePasses = Math.ceil(Math.log(runs) / Math.log(2D));
+			total.add(SORT_N_LOG2_N, 0D, multiply(2D, comparisons),
+					LmdbNativeCostVector.upperMultiply(2D + mergePasses, maximumComparisons));
+		}
+	}
+
 	private static double upperSortComparisons(double rows) {
 		return rows <= 1D ? 0D : LmdbNativeCostVector.upperMultiply(rows, Math.log(rows) / Math.log(2D));
+	}
+
+	/** Reducer-owned operations, independent of the cursor or compressed producer that supplies the rows. */
+	record ReducerWork(AggregateSpec[] aggregates, int groupKeys, int distinctChannels, boolean retainedGroups,
+			long recordBytes, NativeAggregatePhysicalPlan.Retention retention, double retainedLimit) {
+		void addTo(LmdbNativeCostVector.Builder total, double rows, double low, double high,
+				double minimum, double outputLow, double outputExpected) {
+			if (retention == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS) {
+				// The bounded typed store always sorts its membership events, even without an external run. Each row
+				// retains a group marker plus at most one eligible contribution per reducer. Eligibility and final
+				// group
+				// count remain unknown, so their intervals must not pretend that every value contributes or every row
+				// is
+				// a distinct group. The upper-bound working set includes the actual wider event schema.
+				double minimumEvents = low;
+				double maximumEvents = multiply(rows, aggregates.length + 1D);
+				double maximumEventsHigh = LmdbNativeCostVector.upperMultiply(high,
+						aggregates.length + 1D);
+				double minimumSort = sortComparisons(minimumEvents);
+				double maximumSort = sortComparisons(maximumEvents);
+				double maximumSortHigh = upperSortComparisons(maximumEventsHigh);
+				long eventWidth = 2L * groupKeys + 5L;
+				int membershipWidth = 1;
+				for (AggregateSpec aggregate : aggregates) {
+					if (aggregate.distinct && aggregate.rowSlots != null) {
+						membershipWidth = Math.max(membershipWidth, aggregate.rowSlots.length);
+					}
+				}
+				eventWidth += membershipWidth;
+				long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+				double runs = Math.max(1D, Math.ceil(LmdbNativeCostVector.upperMultiply(maximumEventsHigh,
+						8D * eventWidth) / arenaBytes));
+				double passes = Math.ceil(Math.log(runs) / Math.log(2D));
+				// Membership and encounter sorting precede the at-most-one-row-per-group output sort. Spill merge
+				// passes extend the ceiling; expected charges the conservative all-eligible, all-distinct row case.
+				double expected = add(multiply(2D, maximumSort), sortComparisons(rows));
+				total.add(SORT_N_LOG2_N, Math.min(minimumSort, expected), expected,
+						LmdbNativeCostVector.upperMultiply(1D + passes,
+								LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
+										upperSortComparisons(high))));
+			} else if (retainedGroups && retention != NativeAggregatePhysicalPlan.Retention.STREAMING
+					&& retention != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE) {
+				double retainedRows = Double.isFinite(retainedLimit)
+						? Math.min(rows, retainedLimit)
+						: rows;
+				double comparisons = sortComparisons(retainedRows);
+				double maximumRetained = Double.isFinite(retainedLimit)
+						? Math.min(high, retainedLimit)
+						: high;
+				double maximumComparisons = upperSortComparisons(maximumRetained);
+				long arenaBytes = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes());
+				double runs = Math.max(1D, Math.ceil(multiply(retainedRows, recordBytes) / arenaBytes));
+				double maximumRuns = Math.max(1D,
+						Math.ceil(LmdbNativeCostVector.upperMultiply(maximumRetained, recordBytes) / arenaBytes));
+				// Group/distinct membership can spill under the same query ledger. Do not claim a spill in the fitted
+				// resident case; retain an external-merge ceiling when cardinality or shared pressure is uncertain.
+				double passes = Math.ceil(Math.log(maximumRuns) / Math.log(2D));
+				total.add(SORT_N_LOG2_N, 0D, runs > 1D ? comparisons : 0D,
+						LmdbNativeCostVector.upperMultiply(1D + passes, maximumComparisons));
+			}
+			total.add(GROUP_UPDATE, minimum, rows, high);
+			if (distinctChannels != 0) {
+				total.add(DISTINCT_UPDATE, 0D, multiply(rows, distinctChannels),
+						LmdbNativeCostVector.upperMultiply(high, distinctChannels));
+			}
+			long valueReads = 0L;
+			for (AggregateSpec aggregate : aggregates) {
+				if (aggregate.kind != AggKind.COUNT) {
+					valueReads++;
+				}
+			}
+			total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
+					LmdbNativeCostVector.upperMultiply(high, valueReads));
+			total.add(OUTPUT_MATERIALIZATION, outputLow, outputExpected, groupKeys == 0 ? 1D : high);
+		}
 	}
 
 	private static double sortComparisons(double rows) {

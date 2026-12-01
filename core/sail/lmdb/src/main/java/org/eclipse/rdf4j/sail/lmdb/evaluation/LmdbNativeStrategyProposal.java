@@ -77,6 +77,11 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	private SlotPlan deferredLexicalInput;
+	private boolean completeSourceForecast;
+	double selectedInputObjective = -1d;
+	private boolean scalarProjectedRows;
+	private NativeDistinctStrategy outerDistinct;
 	private Set<String> dominates = Set.of();
 
 	/** Changes only the result carrier; the original opener, quote, dominance and unopened release remain owned. */
@@ -101,13 +106,61 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.deferredLexicalInput = deferredLexicalInput;
+		result.completeSourceForecast = completeSourceForecast;
+		result.selectedInputObjective = selectedInputObjective;
+		result.scalarProjectedRows = scalarProjectedRows;
+		result.outerDistinct = outerDistinct;
 		result.parallelShape = parallelShape;
 		result.dominates = dominates;
 		result.mappedWorkers = parallelWorkers();
 		return result;
 	}
 
-	/** Attaches the feature-count quote the selector prices; it takes precedence over every legacy interval. */
+	/** This root adapts each scalar producer row into one BindingSet, independently of its input batch width. */
+	LmdbNativeStrategyProposal<T> withScalarProjectedRows() {
+		scalarProjectedRows = true;
+		return this;
+	}
+
+	boolean hasScalarProjectedRows() {
+		return scalarProjectedRows;
+	}
+
+	LmdbNativeStrategyProposal<T> withOuterDistinct(NativeDistinctStrategy strategy) {
+		outerDistinct = strategy;
+		return this;
+	}
+
+	NativeDistinctStrategy outerDistinct() {
+		return outerDistinct;
+	}
+
+	/** The reducer opens and drains this independently planned subquery. Its own quote prices only consumption. */
+	LmdbNativeStrategyProposal<T> withDeferredLexicalInput(SlotPlan input) {
+		if (input instanceof NativeSubqueryPlan subquery && subquery.physicalInput() == null) {
+			deferredLexicalInput = input;
+		}
+		return this;
+	}
+
+	boolean consumesDeferredLexicalInput(SlotPlan input) {
+		return deferredLexicalInput != null && input == deferredLexicalInput;
+	}
+
+	/** A validated whole-producer expectation replaces the fallback scan; its interval remains advisory. */
+	LmdbNativeStrategyProposal<T> withCompleteSourceForecast(LmdbNativeCostQuote quote) {
+		completeSourceForecast = true;
+		return withCostQuote(quote);
+	}
+
+	LmdbNativeStrategyProposal<T> withSelectedInputObjective(double objective) {
+		// The separately priced producer accounts for the source scan omitted from this reducer's local quote.
+		completeSourceForecast = true;
+		selectedInputObjective = objective;
+		return this;
+	}
+
 	LmdbNativeStrategyProposal<T> withCostQuote(LmdbNativeCostQuote quote) {
 		this.costQuote = quote;
 		return this;
@@ -630,7 +683,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 					|| drained.contains(output) && drained.counts().expected(output) == 0D) {
 				quote = quote.withProvenEmptyOutput();
 			}
-			if (!evidence.isComplete()) {
+			if (!evidence.isComplete() && !proposal.completeSourceForecast) {
 				// The fallback is a whole-plan scan estimate. Subtract the scan already represented in the partial
 				// quote rather than double-counting it; its remaining expectation proves neither a floor nor a ceiling.
 				LmdbNativeWork fallback = estimate != null && estimate.known() ? estimate

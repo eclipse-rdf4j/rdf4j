@@ -60,6 +60,10 @@ final class LmdbFeedbackReadAuthority {
 		this.logicalRevision = logicalRevision;
 	}
 
+	List<LmdbPinnedReadTxnSource> owners() {
+		return owners;
+	}
+
 	/** Same physical owner/pair/lifetime proof, without claiming a selected-graph lexical or merge identity. */
 	static LmdbFeedbackReadAuthority capturePhysicalSource(LmdbEstimatorRuntime runtime, TripleSource source) {
 		return capture(runtime, source, null);

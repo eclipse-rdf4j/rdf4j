@@ -29,6 +29,8 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
@@ -68,21 +70,26 @@ class LmdbNativeStatementTermRoleTest {
 	private static final List<Value> TERMS = List.of(S, P, O, G);
 	private static final List<String> NAMES = List.of("subject", "predicate", "object", "graph");
 	private static final Statement DATA = VF.createStatement(S, P, O, G);
-	private static final TripleSource TRIPLES = new TripleSource() {
-		@Override
-		public ValueFactory getValueFactory() {
-			return VF;
-		}
+	private static final TripleSource TRIPLES = triples(DATA);
 
-		@Override
-		public CloseableIteration<? extends Statement> getStatements(Resource s, IRI p, Value o,
-				Resource... contexts) {
-			boolean context = contexts.length == 0 || java.util.Arrays.asList(contexts).contains(G);
-			boolean match = (s == null || S.equals(s)) && (p == null || P.equals(p))
-					&& (o == null || O.equals(o)) && context;
-			return new CloseableIteratorIteration<>((match ? List.of(DATA) : List.<Statement>of()).iterator());
-		}
-	};
+	private static TripleSource triples(Statement statement) {
+		return new TripleSource() {
+			@Override
+			public ValueFactory getValueFactory() {
+				return VF;
+			}
+
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource s, IRI p, Value o,
+					Resource... contexts) {
+				boolean context = contexts.length == 0
+						|| java.util.Arrays.asList(contexts).contains(statement.getContext());
+				boolean match = (s == null || S.equals(s)) && (p == null || P.equals(p))
+						&& (o == null || O.equals(o)) && context;
+				return new CloseableIteratorIteration<>((match ? List.of(statement) : List.<Statement>of()).iterator());
+			}
+		};
+	}
 
 	private enum Input {
 		EMPTY,
@@ -147,6 +154,70 @@ class LmdbNativeStatementTermRoleTest {
 		expected.addBinding("graph", G);
 		expected.addBinding("target", CONFLICT);
 		assertParity(expression, EmptyBindingSet.getInstance(), patternFirst ? List.of() : List.of(expected));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0,false", "0,true", "1,false", "1,true", "2,false", "2,true", "3,false", "3,true" })
+	void apiAssignedFieldsRejectConflictsInEitherJoinOrder(int field, boolean patternFirst) {
+		Var[] vars = NAMES.stream().map(Var::of).toArray(Var[]::new);
+		String name = NAMES.get(field);
+		vars[field] = Var.of(name, TERMS.get(field)).withApiInputOrigin();
+		StatementPattern pattern = new StatementPattern(Scope.NAMED_CONTEXTS, vars[0], vars[1], vars[2], vars[3]);
+
+		MapBindingSet match = new MapBindingSet();
+		match.addBinding(name, TERMS.get(field));
+		MapBindingSet conflict = new MapBindingSet();
+		conflict.addBinding(name, CONFLICT);
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(java.util.Set.of(name));
+		values.setBindingSets(List.of(conflict, match, match, EmptyBindingSet.getInstance()));
+		TupleExpr query = patternFirst ? new Join(pattern, values) : new Join(values, pattern);
+
+		MapBindingSet result = new MapBindingSet();
+		for (int position = 0; position < vars.length; position++) {
+			result.addBinding(NAMES.get(position), TERMS.get(position));
+		}
+		assertNative(query, BindingSetOrigin.optimizationInput(match), List.of(result, result, result));
+	}
+
+	@Test
+	void apiSubstitutedConstantDoesNotIntroduceItsName() {
+		StatementPattern pattern = new StatementPattern(Scope.NAMED_CONTEXTS, Var.of("s"),
+				Var.of("capture", P, false, true).withApiInputOrigin(), Var.of("o"), Var.of("g"));
+		MapBindingSet expected = new MapBindingSet();
+		expected.addBinding("s", S);
+		expected.addBinding("o", O);
+		expected.addBinding("g", G);
+		assertParity(pattern, EmptyBindingSet.getInstance(), List.of(expected));
+	}
+
+	@Test
+	void apiAssignedDefaultAliasRequiresBothALogicalNameAndAPhysicalContext() {
+		TripleSource defaultGraph = triples(VF.createStatement(S, P, O));
+		LmdbNativeEvaluationStrategy strategy = new LmdbNativeEvaluationStrategy(defaultGraph, null, null, 0L,
+				new EvaluationStatistics(), false);
+		for (var alias : List.of(RDF4J.NIL, SESAME.NIL)) {
+			StatementPattern pattern = new StatementPattern(Scope.NAMED_CONTEXTS, Var.of("s"), Var.of("p"),
+					Var.of("o"), Var.of("g", alias).withApiInputOrigin());
+			var context = new QueryEvaluationContext.Minimal((Dataset) null);
+			QueryEvaluationStep step = LmdbNativeAggregateCompiler.tryCompile(pattern, context, strategy,
+					new OneQuadSource(0L));
+			if (step == null) {
+				step = new DefaultEvaluationStrategy(defaultGraph,
+						(org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver) null)
+								.precompile(pattern, context);
+			}
+			MapBindingSet supplied = new MapBindingSet();
+			supplied.addBinding("g", alias);
+			MapBindingSet expected = new MapBindingSet();
+			expected.addBinding("g", alias);
+			expected.addBinding("s", S);
+			expected.addBinding("p", P);
+			expected.addBinding("o", O);
+			try (var rows = step.evaluate(BindingSetOrigin.optimizationInput(supplied))) {
+				assertEquals(List.of(expected), QueryResults.asList(rows), "default graph selected by " + alias);
+			}
+		}
 	}
 
 	static Stream<Arguments> unvaluedConstantRoles() {
@@ -226,6 +297,10 @@ class LmdbNativeStatementTermRoleTest {
 		try (var rows = ordinary.precompile(expression.clone()).evaluate(input)) {
 			assertEquals(expected, QueryResults.asList(rows), "independent ordinary producer contract");
 		}
+		assertNative(expression, input, expected);
+	}
+
+	private static void assertNative(TupleExpr expression, BindingSet input, List<BindingSet> expected) {
 		LmdbNativeEvaluationStrategy nativeStrategy = new LmdbNativeEvaluationStrategy(TRIPLES, null, null, 0L,
 				new EvaluationStatistics(), false);
 		// A graph variable is admitted only under a selected set of ordinary named graphs (NativeContextSelection):
@@ -245,6 +320,15 @@ class LmdbNativeStatementTermRoleTest {
 		private static final long[] QUAD = java.util.stream.LongStream.rangeClosed(1, 4)
 				.map(id -> ValueIds.createId(ValueIds.T_URI, id))
 				.toArray();
+		private final long[] quad = QUAD.clone();
+
+		OneQuadSource() {
+		}
+
+		OneQuadSource(long context) {
+			quad[3] = context;
+		}
+
 		private static final long CONFLICT_ID = ValueIds.createId(ValueIds.T_URI, 5);
 		private static final Map<Value, Long> IDS = Map.of(S, QUAD[0], P, QUAD[1], O, QUAD[2], G, QUAD[3],
 				CONFLICT, CONFLICT_ID);
@@ -283,7 +367,7 @@ class LmdbNativeStatementTermRoleTest {
 						return null;
 					}
 					available = false;
-					return QUAD.clone();
+					return quad.clone();
 				}
 
 				@Override
@@ -313,10 +397,10 @@ class LmdbNativeStatementTermRoleTest {
 			return true;
 		}
 
-		private static boolean matches(long s, long p, long o, long g) {
+		private boolean matches(long s, long p, long o, long g) {
 			long[] requested = { s, p, o, g };
 			for (int i = 0; i < requested.length; i++) {
-				if (requested[i] != UNKNOWN_ID && requested[i] != QUAD[i]) {
+				if (requested[i] != UNKNOWN_ID && requested[i] != quad[i]) {
 					return false;
 				}
 			}

@@ -193,6 +193,8 @@ class LmdbEmergencyProjectedDemandTest {
 		try {
 			store.init();
 			assertTrue(store.awaitIndexRebuild(20, TimeUnit.SECONDS), store.getStartupStatus().toString());
+			// The native generations below measure this writer after startup's RDF term-domain publication.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
 			LmdbSailStore backing = store.getBackingStore();
 			backing.enableMultiThreading = false;
 			ValueStore valueStore = store.capturedValueStore();

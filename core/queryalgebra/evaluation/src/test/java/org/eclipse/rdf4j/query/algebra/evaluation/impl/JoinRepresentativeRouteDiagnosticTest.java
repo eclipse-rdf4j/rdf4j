@@ -271,7 +271,8 @@ class JoinRepresentativeRouteDiagnosticTest {
 				java.util.Arrays.asList(null, firstGraph, secondGraph), List.of(secondGraph));
 		Join original = contextJoin(leftPredicate, rightPredicate);
 
-		List<String> unbound = bindingValues(evaluate(source, original, EmptyBindingSet.getInstance()), "g");
+		List<BindingSet> unboundRows = evaluate(source, original, EmptyBindingSet.getInstance());
+		List<String> unbound = bindingValues(unboundRows, "g");
 		List<String> bound = bindingValues(evaluate(source, original,
 				new ListBindingSet(List.of("g"), secondGraph)), "g");
 		List<BindingSet> absent = evaluate(source, original, new ListBindingSet(List.of("g"), requestedGraph));
@@ -281,7 +282,10 @@ class JoinRepresentativeRouteDiagnosticTest {
 				+ "\n  bound=" + bound
 				+ "\n  absent=" + absent);
 
-		assertThat(unbound).containsExactly("urn:join:graph-b-endpoint");
+		// The default-context left row has no RDF value for g, so it is compatible with the named right row.
+		assertThat(unbound).containsExactly(secondGraph.stringValue(), secondGraph.stringValue());
+		assertThat(bindingValues(unboundRows, "leftSubject")).containsExactlyInAnyOrder(
+				"urn:join:context:left:0", "urn:join:context:left:2");
 		assertThat(bound).containsExactly("urn:join:graph-b-endpoint");
 		assertThat(absent).isEmpty();
 	}
@@ -300,7 +304,7 @@ class JoinRepresentativeRouteDiagnosticTest {
 		System.out.println("nullable default-context raw route"
 				+ "\n  left supported orders=" + original.getLeftArg().getSupportedOrders(source)
 				+ "\n  ordinary bag=" + bindingValues(ordinary, "g"));
-		assertThat(bindingValues(ordinary, "g")).containsExactly("urn:join:graph-b");
+		assertThat(bindingValues(ordinary, "g")).containsExactly(secondGraph.stringValue(), secondGraph.stringValue());
 
 		TupleExpr optimized = new QueryRoot(original.clone());
 		StrictEvaluationStrategy strategy = new StrictEvaluationStrategy(source, null);
@@ -314,7 +318,7 @@ class JoinRepresentativeRouteDiagnosticTest {
 				+ "\n  ordinary bag=" + bindingValues(ordinary, "g")
 				+ "\n  optimized bag=" + bindingValues(optimizedRows, "g"));
 
-		assertThat(bindingValues(ordinary, "g")).containsExactly("urn:join:graph-b");
+		assertThat(bindingValues(ordinary, "g")).containsExactly(secondGraph.stringValue(), secondGraph.stringValue());
 		assertThat(optimizedJoin.isMergeJoin()).isFalse();
 		assertThat(bindingValues(optimizedRows, "g")).containsExactlyElementsOf(bindingValues(ordinary, "g"));
 

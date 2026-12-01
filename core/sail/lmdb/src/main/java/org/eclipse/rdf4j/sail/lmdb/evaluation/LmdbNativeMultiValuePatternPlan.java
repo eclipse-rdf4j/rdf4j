@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.IdentityHashMap;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 
@@ -27,6 +28,7 @@ final class MultiValuePatternPlan implements SlotPlan {
 	final ValueSetFilter fallbackFilter;
 	final boolean exactFilterRewrite;
 	final int exactProbeCount;
+	final boolean membershipEquivalent;
 	final long producedMask;
 	final double staticEstimate;
 
@@ -37,9 +39,16 @@ final class MultiValuePatternPlan implements SlotPlan {
 
 	MultiValuePatternPlan(NativeLmdbQuerySource source, int constrainedSlot, long[] constants,
 			PatternPlan[] alternatives, PatternPlan fallback, boolean exactFilterRewrite, int exactProbeCount) {
+		this(source, constrainedSlot, constants, alternatives, fallback, exactFilterRewrite, exactProbeCount, false);
+	}
+
+	MultiValuePatternPlan(NativeLmdbQuerySource source, int constrainedSlot, long[] constants,
+			PatternPlan[] alternatives, PatternPlan fallback, boolean exactFilterRewrite, int exactProbeCount,
+			boolean sameProjectedSlots) {
 		this(constrainedSlot, constants, alternatives, fallback,
-				fallback == null ? null : new ValueSetFilter(source, constrainedSlot, constants), exactFilterRewrite,
-				exactProbeCount);
+				sameProjectedSlots && fallback != null ? ValueSetFilter.uniqueStoredIds(constrainedSlot, constants)
+						: null,
+				exactFilterRewrite, exactProbeCount);
 	}
 
 	private MultiValuePatternPlan(int constrainedSlot, long[] constants, PatternPlan[] alternatives,
@@ -51,6 +60,7 @@ final class MultiValuePatternPlan implements SlotPlan {
 		this.fallbackFilter = fallbackFilter;
 		this.exactFilterRewrite = exactFilterRewrite;
 		this.exactProbeCount = exactProbeCount;
+		this.membershipEquivalent = fallbackFilter != null;
 		long mask = 0L;
 		double estimate = 0D;
 		for (PatternPlan alternative : alternatives) {
@@ -63,6 +73,17 @@ final class MultiValuePatternPlan implements SlotPlan {
 		}
 		this.producedMask = mask;
 		this.staticEstimate = estimate;
+	}
+
+	/**
+	 * Exposes the original pattern only when exact key membership preserves every probe's bindings and multiplicity.
+	 */
+	static SlotPlan asMembershipRestriction(SlotPlan plan) {
+		if (plan instanceof MultiValuePatternPlan domain && domain.membershipEquivalent
+				&& domain.constrainedSlot >= 0) {
+			return new FilterPlan(domain.fallback, domain.fallbackFilter, 1L << domain.constrainedSlot);
+		}
+		return plan;
 	}
 
 	/** Creates worker-confined fallback memo/value caches while sharing only immutable pattern metadata. */
@@ -99,18 +120,8 @@ final class MultiValuePatternPlan implements SlotPlan {
 		if (fallback != null && shouldUseFallback(row)) {
 			return new FilterCursor(fallback.open(row), fallbackFilter, row);
 		}
-		if (constrainedSlot >= 0) {
-			long bound = row.slots[constrainedSlot];
-			if (bound != UNKNOWN) {
-				for (int i = 0; i < constants.length; i++) {
-					if (constants[i] == bound) {
-						return alternatives[i].open(row);
-					}
-				}
-				return EmptyCursor.INSTANCE;
-			}
-		}
-		return new MultiValuePatternCursor(alternatives, row);
+		long bound = constrainedSlot >= 0 ? row.slots[constrainedSlot] : UNKNOWN;
+		return new MultiValuePatternCursor(alternatives, constants, bound, row);
 	}
 
 	private static boolean contains(long[] values, long candidate) {
@@ -122,14 +133,62 @@ final class MultiValuePatternPlan implements SlotPlan {
 		return false;
 	}
 
+	private static final byte ENUMERATE = 1, MEMBERSHIP = 2, UNPRICED = 3;
+
 	boolean shouldUseFallback(RowState row) {
-		if (constrainedSlot >= 0) {
-			long constrained = row.slots[constrainedSlot];
-			if (constrained != UNKNOWN) {
-				return true;
-			}
+		long mask = row.boundMask();
+		return useMembership(row, mask, fallback != null && fallback.hasRuntimeBoundSlot(row));
+	}
+
+	/**
+	 * Enumeration opens a separately positioned statement for each distinct value. Membership reads the original
+	 * statement once and tests each visited solution. Price both using this invocation's actual or assured input
+	 * shape. Unknown statistics and order-sensitive callers keep their existing delivery.
+	 */
+	boolean useMembership(RowState row, long boundMask, boolean defaultMembership) {
+		if (!membershipEquivalent || constrainedSlot < 0) {
+			return false;
 		}
-		return fallback.hasRuntimeBoundSlot(row);
+		if ((boundMask & 1L << constrainedSlot) != 0L) {
+			return true;
+		}
+		if (row == null || !exactFilterRewrite || row.encounterOrderRequired || fallback.statementOrder != null
+				|| alternatives.length == 0) {
+			return defaultMembership;
+		}
+		if (row.finiteAccessChoices == null) {
+			row.finiteAccessChoices = new IdentityHashMap<>();
+		}
+		byte[] decisions = row.finiteAccessChoices.computeIfAbsent(this, ignored -> new byte[16]);
+		int shape = fallback.physicalMask(boundMask);
+		byte choice = decisions[shape];
+		if (choice == 0) {
+			choice = priceAccess(row, boundMask);
+			decisions[shape] = choice;
+		}
+		// With no decisive statistics, all unordered consumers retain an available endpoint. An independent
+		// input keeps enumerating the exact keys. The two physical shapes remain available at every later open.
+		boolean endpointBound = ((fallback.producedMask() | fallback.readOnlyMask()) & boundMask) != 0L;
+		return choice == MEMBERSHIP || choice == UNPRICED && endpointBound;
+	}
+
+	private byte priceAccess(RowState row, long boundMask) {
+		if (fallback.accessProfile == null || !fallback.hasDirectEstimateForBoundMask(boundMask, row.source)) {
+			return UNPRICED;
+		}
+		double candidateRows = fallback.workRowsForBoundMask(boundMask, row.source);
+		double membership = LmdbNativeWork.assuredPatternWork(fallback, row, boundMask) + candidateRows;
+		double probes = 0D;
+		for (PatternPlan alternative : alternatives) {
+			if (alternative.accessProfile == null || !alternative.hasDirectEstimateForBoundMask(boundMask, row.source)) {
+				return UNPRICED;
+			}
+			probes += LmdbNativeWork.assuredPatternWork(alternative, row, boundMask);
+		}
+		if (!Double.isFinite(probes) || !Double.isFinite(membership) || probes == membership) {
+			return UNPRICED;
+		}
+		return membership < probes ? MEMBERSHIP : ENUMERATE;
 	}
 
 	@Override
@@ -139,15 +198,32 @@ final class MultiValuePatternPlan implements SlotPlan {
 
 	@Override
 	public LmdbNativeWork estimateWork(RowState row, long boundMask) {
-		if (fallback != null && row != null && shouldUseFallback(row)) {
-			return fallback.estimateWork(row, boundMask);
+		long relevant = producedMask | (fallback == null ? 0L : fallback.readOnlyMask());
+		boolean fixedShape = row != null && (boundMask & relevant & ~row.boundMask()) == 0L;
+		boolean membership = useMembership(row, boundMask,
+				fallback != null && ((fallback.producedMask() | fallback.readOnlyMask()) & boundMask) != 0L);
+		LmdbNativeWork scan = LmdbNativeWork.ZERO;
+		if (membershipEquivalent && (!fixedShape || membership)) {
+			var candidates = LmdbNativeWork.rowBounds(fallback, row, boundMask);
+			scan = fallback.estimateWork(row, boundMask).plus(LmdbNativeWork.between(candidates.low(), candidates.high()));
+			if (fixedShape) {
+				return scan;
+			}
 		}
-		// Each alternative is positioned independently, so the seeks add up even though the rows do not overlap.
-		double rows = LmdbNativeWork.rowsOut(this, row, boundMask);
-		if (Double.isNaN(rows)) {
-			return LmdbNativeWork.atLeast(LmdbNativeWork.SEEK * alternatives.length);
+		long concrete = row != null && constrainedSlot >= 0 && (boundMask & 1L << constrainedSlot) != 0L
+				? row.slots[constrainedSlot] : UNKNOWN;
+		LmdbNativeWork probes = LmdbNativeWork.ZERO;
+		for (int i = 0; i < alternatives.length; i++) {
+			if (concrete == UNKNOWN || constants[i] == concrete) {
+				probes = probes.plus(alternatives[i].estimateWork(row, boundMask));
+			}
 		}
-		return LmdbNativeWork.exact(LmdbNativeWork.SEEK * alternatives.length + rows);
+		if (concrete == UNKNOWN && constrainedSlot >= 0 && (boundMask & 1L << constrainedSlot) != 0L) {
+			// The upstream producer can bind a value outside the enumerated domain.
+			probes = LmdbNativeWork.between(0D, probes.high());
+		}
+		return fixedShape || !membershipEquivalent ? probes
+				: LmdbNativeWork.between(Math.min(probes.low(), scan.low()), Math.max(probes.high(), scan.high()));
 	}
 
 	@Override
@@ -158,12 +234,13 @@ final class MultiValuePatternPlan implements SlotPlan {
 		if (constrainedSlot >= 0) {
 			long bound = row.slots[constrainedSlot];
 			if (bound != UNKNOWN) {
+				double rows = 0D;
 				for (int i = 0; i < constants.length; i++) {
 					if (constants[i] == bound) {
-						return alternatives[i].estimate(row);
+						rows += alternatives[i].estimate(row);
 					}
 				}
-				return 0D;
+				return rows;
 			}
 		}
 		return Double.isFinite(staticEstimate) ? Math.max(1D, staticEstimate) : alternatives.length * 64D;
@@ -204,12 +281,16 @@ final class ExactValuesMultiValueCursor implements RowCursor {
 @Experimental
 final class MultiValuePatternCursor implements RowCursor {
 	final PatternPlan[] alternatives;
+	final long[] constants;
+	final long bound;
 	final RowState row;
 	int index;
 	RowCursor current;
 
-	MultiValuePatternCursor(PatternPlan[] alternatives, RowState row) {
+	MultiValuePatternCursor(PatternPlan[] alternatives, long[] constants, long bound, RowState row) {
 		this.alternatives = alternatives;
+		this.constants = constants;
+		this.bound = bound;
 		this.row = row;
 	}
 
@@ -220,6 +301,9 @@ final class MultiValuePatternCursor implements RowCursor {
 				return true;
 			}
 			closeCurrent();
+			while (index < alternatives.length && bound != UNKNOWN && constants[index] != bound) {
+				index++;
+			}
 			if (index >= alternatives.length) {
 				return false;
 			}

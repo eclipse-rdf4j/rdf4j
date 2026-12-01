@@ -162,6 +162,9 @@ class LmdbPlanCacheCommitInvalidationTest {
 
 			connection.add(C, P, VF.createLiteral("5", XSD.INT));
 			rows(connection, query, "s");
+			// Publish a replacement from the post-commit data, then change its pricing evidence without another write.
+			explain(connection, query);
+			((LmdbStore) repository.getSail()).rebuildFrontierStatistics();
 			LmdbPlannerAwait.awaitDetachedPlanRefresh(() -> connection.prepareTupleQuery(query)
 					.explain(Explanation.Level.Optimized));
 			Set<String> afterRefresh = rows(connection, query, "s");

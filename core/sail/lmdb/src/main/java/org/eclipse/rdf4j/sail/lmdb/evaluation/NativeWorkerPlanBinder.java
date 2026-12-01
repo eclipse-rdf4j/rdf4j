@@ -195,13 +195,14 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			return new EntryBindingCompatibilityPlan(bind(entry.arg), entry.slots, entry.ids, entry.restoredMask);
 		}
 		if (input instanceof NativeAliasJoinPlan alias) {
-			return alias.clonePlan(bind(alias.original.left), bind(alias.original.right));
+			return alias.clonePlan(new JoinPlan(bind(alias.original.left), bind(alias.original.right), filters));
 		}
 		if (input instanceof NativeAliasJoinMemoPlan memo) {
-			return new NativeAliasJoinMemoPlan(new JoinPlan(bind(memo.original.left), bind(memo.original.right)));
+			return new NativeAliasJoinMemoPlan(
+					new JoinPlan(bind(memo.original.left), bind(memo.original.right), filters));
 		}
 		if (input instanceof JoinPlan join) {
-			return new JoinPlan(bind(join.left), bind(join.right));
+			return new JoinPlan(bind(join.left), bind(join.right), filters);
 		}
 		if (input instanceof LeftJoinPlan optional) {
 			return new LeftJoinPlan(bind(optional.left), bind(optional.right), optional.lexicalSharedSlots,
@@ -251,7 +252,8 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 		}
 		if (input instanceof MultiValuePatternPlan multi) {
 			return new MultiValuePatternPlan(context.source(), multi.constrainedSlot, multi.constants,
-					multi.alternatives, multi.fallback, multi.exactFilterRewrite, multi.exactProbeCount);
+					multi.alternatives, multi.fallback, multi.exactFilterRewrite, multi.exactProbeCount,
+					multi.membershipEquivalent);
 		}
 		if (input instanceof PatternPlan || input instanceof ValuesPlan || input instanceof EmptyPlan
 				|| input instanceof SingletonPlan || input instanceof TripleTermScanPlan) {
@@ -270,7 +272,7 @@ class NativeWorkerPlanBinder implements AutoCloseable {
 			MaskedFilter filter = multi.filters[i];
 			owned[i] = new MaskedFilter(bindFilter(filter.filter), filter.mask, filter.adaptive, filter.plannedDepth);
 		}
-		return new MultiJoinPlan(children, owned);
+		return new MultiJoinPlan(children, owned, filters);
 	}
 
 	void abort(Throwable problem) {

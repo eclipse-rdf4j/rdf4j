@@ -33,15 +33,15 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingSet> implements BufferedIteration {
@@ -50,12 +50,14 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	 * Constants *
 	 *-----------*/
 
-	private final BiConsumer<MutableBindingSet, BindingSet> projector;
+	private final BindingSetMapper[] mappers;
+	private final BindingSet accessorParent;
 	private final Function<BindingSet, ArrayBindingSet> indexedProjector;
 	private final boolean trackClearedSiblingInputs;
 
 	private final Supplier<MutableBindingSet> maker;
 	private final BindingSet parentBindings;
+	private final Function<BindingSet, BindingSet> scopedFallback;
 	private final boolean includeParentBindings;
 	private final String[] sourceNames;
 	private final String[] targetNames;
@@ -70,10 +72,12 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 		Consumer<MutableBindingSet> removeTarget;
 		String sourceName;
 		boolean parameterProjection;
+		String inheritedAlias;
 
 		public BindingSetMapper(Function<BindingSet, Value> valueWithSourceName,
 				BiConsumer<Value, MutableBindingSet> setTarget, Consumer<MutableBindingSet> removeTarget,
-				String sourceName, boolean parameterProjection) {
+				String sourceName, boolean parameterProjection, String inheritedAlias) {
+			this.inheritedAlias = inheritedAlias;
 			this.removeTarget = removeTarget;
 			this.sourceName = sourceName;
 			this.parameterProjection = parameterProjection;
@@ -107,12 +111,14 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
 			BindingSet parentBindings, QueryEvaluationContext context, boolean ownsIdentityRows) {
 		this(projection, iter, parentBindings, context, BindingSetOrigin.of(parentBindings).hasParameters()
-				? parameterSources(projection.getArg(), List.of(projection.getProjectionElemList())) : Set.of(), ownsIdentityRows);
+				? parameterSources(projection.getArg(), List.of(projection.getProjectionElemList()))
+				: Set.of(), ownsIdentityRows);
 	}
 
 	@InternalUseOnly
 	public ProjectionIterator(Projection projection, CloseableIteration<BindingSet> iter,
-			BindingSet parentBindings, QueryEvaluationContext context, Set<String> parameterSources, boolean ownsIdentityRows) {
+			BindingSet parentBindings, QueryEvaluationContext context, Set<String> parameterSources,
+			boolean ownsIdentityRows) {
 		super(iter);
 		trackClearedSiblingInputs = ScopedUnionInput.tracksClearedSiblingInputs();
 		ProjectionElemList projectionElemList = projection.getProjectionElemList();
@@ -122,7 +128,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 				&& projection.getInheritedGraphParameter() == null
 						? indexedProjector(projectionElemList, context, ownsIdentityRows && !trackClearedSiblingInputs)
 						: null;
-		BindingSet accessorParent = trackClearedSiblingInputs ? GraphFrameBindings.contextRow(parentBindings)
+		accessorParent = trackClearedSiblingInputs ? GraphFrameBindings.contextRow(parentBindings)
 				: parentBindings;
 		this.parentBindings = parentBindings;
 		this.includeParentBindings = includeAllParentBindings;
@@ -130,54 +136,77 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 				.stream()
 				.map(ProjectionElem::getName)
 				.toArray(String[]::new);
+		scopedFallback = includeAllParentBindings ? null
+				: ScopedUnionInput.projectionFallback(projection, parentBindings, sourceNames);
 		this.targetNames = projectionElemList.getElements()
 				.stream()
 				.map(pe -> pe.getProjectionAlias().orElse(pe.getName()))
 				.toArray(String[]::new);
 
-		BindingSetMapper[] array = projectionElemList.getElements()
+		Set<String> lateralInputs = includeAllParentBindings && !parentBindings.isEmpty()
+				? TupleExprs.lateralSubstitutedNames(projection)
+				: Set.of();
+		Set<String> inheritedAliasTargets;
+		if (lateralInputs.isEmpty()) {
+			inheritedAliasTargets = Set.of();
+		} else {
+			Set<String> aliases = new HashSet<>();
+			Set<String> seen = new HashSet<>();
+			for (int i = 0; i < targetNames.length; i++) {
+				String target = targetNames[i];
+				if (!seen.add(target)) {
+					aliases.remove(target);
+				} else if (!target.equals(sourceNames[i]) && lateralInputs.contains(target)
+						&& parentBindings.hasBinding(target)) {
+					aliases.add(target);
+				}
+			}
+			inheritedAliasTargets = Set.copyOf(aliases);
+		}
+
+		mappers = projectionElemList.getElements()
 				.stream()
 				.map(pe -> {
 					String projectionName = pe.getProjectionAlias().orElse(pe.getName());
 					return new BindingSetMapper(context.getValue(pe.getName()), context.setBinding(projectionName),
 							context.removeBinding(projectionName), pe.getName(),
-							parameterSources.contains(pe.getName()));
+							parameterSources.contains(pe.getName()),
+							inheritedAliasTargets.contains(projectionName) ? projectionName : null);
 				})
 				.toArray(BindingSetMapper[]::new);
-
-		BiConsumer<MutableBindingSet, BindingSet> consumer;
-
-		consumer = (resultBindings, sourceBindings) -> {
-			for (BindingSetMapper bindingSetMapper : array) {
-				Value targetValue = bindingSetMapper.valueWithSourceName.apply(sourceBindings);
-				if (targetValue == null && !BindingSetOrigin.of(sourceBindings).isLocal(bindingSetMapper.sourceName)) {
-					if (!includeAllParentBindings) {
-						targetValue = bindingSetMapper.valueWithSourceName.apply(accessorParent);
-					}
-					if (targetValue == null && bindingSetMapper.parameterProjection) {
-						targetValue = BindingSetOrigin.of(sourceBindings).parameterValue(bindingSetMapper.sourceName);
-					}
-				}
-				if (targetValue != null) {
-					bindingSetMapper.setTarget.accept(targetValue, resultBindings);
-				} else {
-					bindingSetMapper.removeTarget.accept(resultBindings);
-				}
-			}
-		};
-
-		if (projectionElemList.getElements().isEmpty()) {
-			consumer = (resultBindings, sourceBindings) -> {
-				// If there are no projection elements we do nothing.
-			};
-		}
 
 		if (includeAllParentBindings) {
 			this.maker = () -> context.createBindingSet(parentBindings);
 		} else {
 			this.maker = context::createBindingSet;
 		}
-		this.projector = consumer;
+	}
+
+	private Set<String> projectBindings(MutableBindingSet resultBindings, BindingSet sourceBindings) {
+		Set<String> inherited = null;
+		for (BindingSetMapper bindingSetMapper : mappers) {
+			Value targetValue = bindingSetMapper.valueWithSourceName.apply(sourceBindings);
+			if (targetValue == null && !BindingSetOrigin.of(sourceBindings).isLocal(bindingSetMapper.sourceName)) {
+				if (!includeParentBindings) {
+					targetValue = bindingSetMapper.valueWithSourceName.apply(accessorParent);
+				}
+				if (targetValue == null && bindingSetMapper.parameterProjection) {
+					targetValue = BindingSetOrigin.of(sourceBindings).parameterValue(bindingSetMapper.sourceName);
+				}
+			}
+			if (targetValue != null) {
+				bindingSetMapper.setTarget.accept(targetValue, resultBindings);
+			} else if (bindingSetMapper.inheritedAlias != null) {
+				// LATERAL substitutes this target before DISTINCT sees the projected mapping.
+				if (inherited == null) {
+					inherited = new HashSet<>();
+				}
+				inherited.add(bindingSetMapper.inheritedAlias);
+			} else {
+				bindingSetMapper.removeTarget.accept(resultBindings);
+			}
+		}
+		return inherited;
 	}
 
 	/** A projection may export an optimization parameter only when its child has no producer for that name. */
@@ -249,15 +278,23 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 				return projected;
 			}
 		}
+		if (scopedFallback != null) {
+			sourceBindings = scopedFallback.apply(sourceBindings);
+		}
 		MutableBindingSet qbs = maker.get();
+		Set<String> inherited;
 		if (trackClearedSiblingInputs) {
-			projector.accept(qbs, GraphFrameBindings.contextRow(sourceBindings));
+			inherited = projectBindings(qbs, GraphFrameBindings.contextRow(sourceBindings));
 			qbs = GraphFrameBindings.preserveClearedSiblingInputs(sourceBindings, qbs);
 		} else {
-			projector.accept(qbs, sourceBindings);
+			inherited = projectBindings(qbs, sourceBindings);
 		}
-		BindingSetOrigin.set(qbs, BindingSetOrigin.projected(sourceBindings, sourceNames, targetNames,
-				parentBindings, includeParentBindings, qbs));
+		BindingSetOrigin origin = BindingSetOrigin.projected(sourceBindings, sourceNames, targetNames,
+				parentBindings, includeParentBindings, qbs);
+		if (inherited != null) {
+			origin = BindingSetOrigin.overlay(origin, BindingSetOrigin.of(parentBindings), inherited);
+		}
+		BindingSetOrigin.set(qbs, origin);
 		return qbs;
 	}
 

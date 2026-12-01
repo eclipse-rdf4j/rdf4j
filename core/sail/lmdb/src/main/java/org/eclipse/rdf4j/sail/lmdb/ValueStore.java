@@ -149,6 +149,7 @@ import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
@@ -3782,8 +3783,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private boolean hasActiveValueMapping(MemoryStack stack, long txn, long id, ByteBuffer value) throws IOException {
 		if (value.hasRemaining() && value.get(value.position()) == LITERAL_VALUE
-				&& (languageTagKeyMode == LanguageTagKeyMode.CANONICAL || format.isLegacy()
-						&& !StoreProperties.LANGUAGE_TAG_KEY_BYTE_EXACT.equals(properties.getLanguageTagKey()))) {
+				&& (languageTagKeyMode == LanguageTagKeyMode.CANONICAL && (format.isLegacy()
+						|| hasUpperCaseLanguageTag(value))
+						|| format.isLegacy()
+								&& !StoreProperties.LANGUAGE_TAG_KEY_BYTE_EXACT
+										.equals(properties.getLanguageTagKey()))) {
+			// Only a payload whose language tag is not already lower case has a different canonical lookup key, so
+			// every other literal is checked in place; copying a large lexical record here would defeat that.
 			byte[] payload = new byte[value.remaining()];
 			value.duplicate().get(payload);
 			return isLiveReverseOwner(stack, txn, id, payload);
@@ -7198,10 +7204,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		publishPredicate(table, slot, id, ValuePosition.cacheBank(revision.getPositionMask()), value);
 	}
 
-	private static void publishPredicate(CanonicalValueEntry[] predicates, int slot, long id, int bank, LmdbValue value) {
+	private static void publishPredicate(CanonicalValueEntry[] predicates, int slot, long id, int bank,
+			LmdbValue value) {
 		long semanticVersion = value.getSemanticVersion();
-		if (semanticVersion != LmdbValue.UNKNOWN_ID && value.retainedLexicalLength() <= MAX_SHARED_VALUE_CACHE_LEXICAL_CHARS) {
-			CANONICAL_CACHE_ELEMENT.setRelease(predicates, slot, new CanonicalValueEntry(id, bank, value, semanticVersion));
+		if (semanticVersion != LmdbValue.UNKNOWN_ID
+				&& value.retainedLexicalLength() <= MAX_SHARED_VALUE_CACHE_LEXICAL_CHARS) {
+			CANONICAL_CACHE_ELEMENT.setRelease(predicates, slot,
+					new CanonicalValueEntry(id, bank, value, semanticVersion));
 		}
 	}
 
@@ -12756,6 +12765,68 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return getValue(snapshot, id, ValuePosition.NONE);
 	}
 
+	/** Detach one proved subject after charging its entire lexical extent on this still-pinned dictionary. */
+	Resource detachedPlanningResource(ReadSnapshot snapshot, long id, PackedProviderMemory memory) throws IOException {
+		if (borrowedPlanningSnapshot() != snapshot || snapshot.valueStore() != this) {
+			return null;
+		}
+		long stamp;
+		try {
+			stamp = txnManager.lockManager().readLock();
+		} catch (InterruptedException error) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted while reading the predicate subject domain", error);
+		}
+		try {
+			synchronized (snapshot.txnRef()) {
+				snapshot.ensureValid();
+				if (snapshot.dictionaryDetached()) {
+					return null;
+				}
+				try (MemoryStack stack = stackPush()) {
+					long txn = snapshot.txnRef().get();
+					ByteBuffer record = mappedDictionaryRecord(stack, txn, id);
+					if (record == null || !record.hasRemaining()) {
+						return null;
+					}
+					byte type = record.get();
+					ByteBuffer namespace = null;
+					if (type == URI_VALUE && ValueIds.getIdType(id) == ValueIds.T_URI) {
+						namespace = mappedDictionaryRecord(stack, txn, Varint.readUnsigned(record));
+						if (namespace == null || !namespace.hasRemaining() || namespace.get() != NAMESPACE_VALUE) {
+							return null;
+						}
+					} else if (type != BNODE_VALUE || ValueIds.getIdType(id) != ValueIds.T_BNODE) {
+						return null;
+					}
+					// UTF-8 source bytes, UTF-16 decode scratch and possible combined IRI String; admit before
+					// decoding.
+					long bytes = record.remaining() + (namespace == null ? 0L : namespace.remaining());
+					if (!memory.tryReserve(192L + 12L * bytes)) {
+						return null;
+					}
+					String lexical = StandardCharsets.UTF_8.decode(record).toString();
+					var factory = SimpleValueFactory.getInstance();
+					return namespace == null ? factory.createBNode(lexical)
+							: factory.createIRI(StandardCharsets.UTF_8.decode(namespace).toString(), lexical);
+				}
+			}
+		} finally {
+			txnManager.lockManager().unlockRead(stamp);
+		}
+	}
+
+	private ByteBuffer mappedDictionaryRecord(MemoryStack stack, long txn, long id) throws IOException {
+		MDBVal key = MDBVal.malloc(stack).mv_data(id2data(idBuffer(stack), id).flip());
+		MDBVal value = MDBVal.malloc(stack);
+		int status = mdb_get(txn, dbi, key, value);
+		if (status == MDB_NOTFOUND) {
+			return null;
+		}
+		E(status);
+		return value.mv_data();
+	}
+
 	LmdbValue getValue(ReadSnapshot snapshot, long id, int positionMask) throws IOException {
 		ValuePosition.validateMask(positionMask);
 		long stamp;
@@ -16446,10 +16517,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							removeOwnedReverseKey(stack, writeTxn, idValue, canonical);
 						}
 					} else if (dataLength > MAX_KEY_SIZE) {
-						byte[] data = new byte[dataLength];
-						dataBuffer.get(data);
-						// the hash association is keyed by the canonical form of the stored encoding
-						long dataHash = hash(lookupKey(data));
+						long dataHash;
+						if (!format.isLegacy() && languageTagKeyMode == LanguageTagKeyMode.CANONICAL
+								&& hasUpperCaseLanguageTag(dataBuffer)) {
+							byte[] data = new byte[dataLength];
+							dataBuffer.get(data);
+							// the hash association is keyed by the canonical form of the stored encoding
+							dataHash = hash(lookupKey(data));
+						} else {
+							// the encoding is its own lookup key: hash the native buffer without copying it
+							CRC32 checksum = new CRC32();
+							checksum.update(dataBuffer.duplicate());
+							dataHash = checksum.getValue();
+						}
 
 						hashBb.clear();
 						hashBb.put(HASH_KEY);

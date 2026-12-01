@@ -16,16 +16,21 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -36,10 +41,13 @@ import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Not;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.FactorCostEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
@@ -49,13 +57,175 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCountGroupStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeMembershipFootprint;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.stubbing.Answer;
 
 class LmdbPackedSemiAntiPhysicalCostTest {
+
+	@Test
+	void nativeMembershipForecastDistinguishesWorkspaceRefusalFromSpillAndPricesTransientRehash() {
+		long workspace = 4096 + 256 + 16;
+		for (double keys : new double[] { 0, 1, 13 }) {
+			assertNull(NativeMembershipFootprint.estimate(1, keys, 100, 65536, workspace - 1),
+					"an unreservable workspace selects compatibility before the first operand opens");
+		}
+		var empty = NativeMembershipFootprint.estimate(1, 0, 100, 65536, workspace);
+		assertEquals(workspace, empty.peakBytes());
+		assertFalse(empty.expectsSpill());
+		var disk = NativeMembershipFootprint.estimate(1, 1, 100, 65536, workspace);
+		assertEquals(workspace, disk.peakBytes());
+		assertTrue(disk.expectsSpill());
+		long resizePeak = workspace + 256 + 16 * 25 + 256 + 32 * 25 + 12 * 24;
+		var resize = NativeMembershipFootprint.estimate(1, 13, 100, 65536, 65536);
+		assertEquals(resizePeak, resize.peakBytes());
+		assertFalse(resize.expectsSpill());
+		assertTrue(NativeMembershipFootprint.estimate(1, 13, 12, 65536, 65536).expectsSpill());
+	}
+
+	@Test
+	void minusReservationForecastChangesThePackedObjectiveUnderPressure() {
+		Fixture fixture = new Fixture(Semantic.ASSURED_SHARED_MINUS, 100, 30, 30, 1, 0.1, false);
+		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), Fixture.pattern("right"));
+		var context = call.standaloneContext(100, 30, 0, 0);
+		var model = spy(nativeMappedModel());
+		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(30, 30, 30, "exact-keys"))
+				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+						anyDouble(), anyDouble());
+		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
+		PackedCostEstimate streaming = fixture.cost(PackedQueryView.SEMI_ANTI_STREAMING);
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		try {
+			System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "65536");
+			var affordable = new PackedCostEstimate();
+			affordable.setRows(50, 100);
+			assertTrue(costing.refine(call.differenceRelationId(), new int[0], null, context, affordable, true));
+			System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+			var spilling = new PackedCostEstimate();
+			spilling.setRows(50, 100);
+			assertTrue(costing.refine(call.differenceRelationId(), new int[0], null, context, spilling, true));
+			assertEquals(0, streaming.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN));
+			assertTrue(affordable.workRows() < streaming.workRows());
+			assertTrue(streaming.workRows() < spilling.workRows(),
+					"indexed disk probes must influence the actual packed price with diagnostics off");
+			assertTrue(affordable.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", 0) > 4096);
+			assertEquals(0, affordable.randomSeeks());
+			// The first offered row causes spill. Later build rows each probe before inserting.
+			assertEquals(30 + 29 + 100, spilling.randomSeeks());
+		} finally {
+			if (previous == null) {
+				System.clearProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+			} else {
+				System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+			}
+		}
+	}
+
+	@Test
+	void nullableCompatibilityLeavesThePhysicalByteFootprintUnknown() {
+		var right = new Union(Fixture.pattern("right"), new SingletonSet());
+		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), right);
+		var costing = new LmdbMappedSemiAntiCosting(nativeMappedModel(), call.query());
+		var output = new PackedCostEstimate();
+		output.setRows(5, 20);
+		assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
+				call.standaloneContext(10, 10, 0, 0), output, true));
+		assertEquals(10, output.peakMemoryRows());
+		assertTrue(Double.isNaN(output.plannedDoubleMetric("plannedCostPeakMemoryBytes", Double.NaN)));
+		assertTrue(Double.isNaN(output.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN)));
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void reusedPredicateConstantDoesNotCountAsAPhysicalMinusKey(boolean shareObject) {
+		var predicate = SimpleValueFactory.getInstance().createIRI("urn:semi-anti-cost:reading");
+		var lookup = Var.of("lookup", predicate, true, true);
+		var left = new StatementPattern(new Var("node"), lookup, new Var("value"));
+		var right = new StatementPattern(new Var("node"), lookup.clone(),
+				new Var(shareObject ? "value" : "rightValue"));
+		var call = PackedCostTestSupport.difference(defaultGraph(), left, right);
+		var model = spy(nativeMappedModel());
+		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(10, 10, 10, "exact-keys"))
+				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+						anyDouble(), anyDouble());
+		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
+		var output = new PackedCostEstimate();
+		output.setRows(50, 100);
+		assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
+				call.standaloneContext(100, 10, 0, 0), output, true));
+		var expected = NativeMembershipFootprint.estimate(shareObject ? 2 : 1, 10,
+				MinusQueryEvaluationStep.maxMaterializedRightRows(), NativeCountGroupStore.configuredMaxBytes(),
+				NativeMembershipFootprint.configuredQueryBytes());
+		assertEquals(expected.peakBytes(), output.plannedDoubleMetric("plannedSemiAntiRhsReservationBytes", Double.NaN),
+				"a real shared value must contribute to the reservation, even when both operands reuse a lookup term");
+	}
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1 })
+	void spilledNativeMembershipPricesEveryPostSpillBuildProbe(int residentKeys) {
+		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), Fixture.pattern("right"));
+		var model = spy(nativeMappedModel());
+		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(2, 2, 2, "exact-keys"))
+				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+						anyDouble(), anyDouble());
+		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
+		var output = new PackedCostEstimate();
+		output.setRows(50, 100);
+		String property = MinusQueryEvaluationStep.MAX_MATERIALIZED_RIGHT_ROWS_PROPERTY;
+		String previous = System.setProperty(property, Integer.toString(residentKeys));
+		try {
+			assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
+					call.standaloneContext(100, 10_000, 0, 0), output, true));
+			long minimum = residentKeys == 0 ? 9999 : 0;
+			long maximum = 9999 - residentKeys;
+			assertEquals(minimum, output.plannedDoubleMetric("plannedSemiAntiDiskBuildProbesLower", Double.NaN));
+			assertEquals(maximum, output.plannedDoubleMetric("plannedSemiAntiDiskBuildProbesUpper", Double.NaN));
+			assertEquals(2 + maximum + 100, output.randomSeeks());
+			assertEquals(50, output.outputRows());
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(StatementPattern.Scope.class)
+	void defaultGraphContextIsAnUnsizedCompatibilityKey(StatementPattern.Scope scope) {
+		var left = new StatementPattern(scope, Var.of("ls"), Var.of("lp"), Var.of("lo"), Var.of("g"));
+		var right = new StatementPattern(scope, Var.of("rs"), Var.of("rp"), Var.of("ro"), Var.of("g"));
+		var call = PackedCostTestSupport.difference(defaultGraph(), left, right);
+		for (boolean storeDefaults : new boolean[] { true, false }) {
+			var costing = new LmdbMappedSemiAntiCosting(nativeMappedModel(storeDefaults), call.query());
+			var output = new PackedCostEstimate();
+			output.setRows(5, 20);
+			assertTrue(costing.refine(call.differenceRelationId(), new int[0], null,
+					call.standaloneContext(10, 10, 0, 0), output, true));
+			boolean assured = storeDefaults && scope == StatementPattern.Scope.NAMED_CONTEXTS;
+			assertEquals(assured, Double.isFinite(output.plannedDoubleMetric(
+					"plannedSemiAntiRhsReservationBytes", Double.NaN)), scope + ", store defaults " + storeDefaults);
+		}
+	}
+
+	private static LmdbPackedCostModel nativeMappedModel() {
+		return nativeMappedModel(true);
+	}
+
+	private static LmdbPackedCostModel nativeMappedModel(boolean storeDefaults) {
+		var runtime = mock(LmdbEstimatorRuntime.class);
+		when(runtime.frontierPlanningReadSelection(null)).thenReturn(LmdbFrontierReadSelection.UNAVAILABLE);
+		var strategy = mock(LmdbNativeEvaluationStrategy.class);
+		when(strategy.mayCompileNativeStatements()).thenReturn(true);
+		return new LmdbPackedCostModel(runtime, OptionalLong.empty(), storeDefaults, null, strategy);
+	}
 
 	@ParameterizedTest
 	@EnumSource(Semantic.class)

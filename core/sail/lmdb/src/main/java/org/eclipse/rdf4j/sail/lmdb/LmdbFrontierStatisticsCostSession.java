@@ -112,7 +112,8 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		this.runtime = Objects.requireNonNull(runtime, "runtime");
 		this.physicalOrigins = new LmdbPhysicalEventOrigins(query, datasetUsesStoreDefaults, planeMask);
 		this.learning = new LmdbMappedFrontierLearningSession(
-				this.runtime, query, datasetUsesStoreDefaults, physicalOrigins, planeMask);
+				this.runtime, query, datasetUsesStoreDefaults, physicalOrigins, planeMask,
+				mappedCostModel.physicalCostObjective(verifyReadScope));
 		this.semiAntiCosting = new LmdbMappedSemiAntiCosting(mappedCostModel, query);
 		this.semanticProofs = new LmdbSemanticPopulationProof(query, MAXIMUM_MAPPED_EVIDENCE_STATES);
 		this.bindings = new LmdbBindingAssurance(query, semanticProofs);
@@ -177,7 +178,11 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		requireCurrentRead();
 		delegate.estimateLeaf(relationId, context, output);
 		int proof = canAttachState(output) ? semanticProofs.isolated(relationId, context, output) : 0;
-		learning.applyLeaf(relationId, context, output, semanticProofs.unconditioned(proof));
+		boolean complete = semanticProofs.unconditioned(proof);
+		if (verifyReadScope && complete) {
+			mappedCostModel.retainMappedLeafGuarantee(query, relationId, output);
+		}
+		learning.applyLeaf(relationId, context, output, complete);
 		attachState(output, new int[] { relationId }, proof, proof, 0, relationId);
 		completePhysical(PhysicalEventKey.LEAF, relationId, context, output);
 	}
@@ -217,6 +222,26 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		learning.applyAppend(relationId, relations, context, output);
 		attachState(output, completePrefixOutput ? relations : EMPTY_RELATIONS, proof);
 		completePhysical(PhysicalEventKey.APPEND, relationId, context, output);
+	}
+
+	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return mappedCostModel.wantsSelectedInput(query, relationId);
+	}
+
+	@Override
+	public boolean wantsIndependentRightCost() {
+		return true;
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return mappedCostModel.wantsSelectedInputAlternatives(query, relationId);
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return mappedCostModel.wantsCorrelatedInputAlternatives(query, relationId);
 	}
 
 	@Override

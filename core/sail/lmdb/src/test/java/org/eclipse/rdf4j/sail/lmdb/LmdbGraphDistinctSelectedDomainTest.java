@@ -424,6 +424,20 @@ class LmdbGraphDistinctSelectedDomainTest {
 	}
 
 	@Test
+	void distinctGraphSelectionOnlyUsesRestrictionsFromItsOwnScan(@TempDir File dataDir) throws Exception {
+		try (Fixture fixture = new Fixture(dataDir)) {
+			fixture.loadRepeatedNamedGraphs();
+			try (PreparedGraph prepared = new PreparedGraph(fixture, DISTINCT, Function.identity())) {
+				Graph graph = (Graph) prepared.pattern.getParentNode();
+				graph.getGraphName().setStringMetricPlanned(LmdbValueIdFilter.PLANNED_ID_FILTER, "object:BNODE");
+				assertEquals(fixture.rows(fixture.memoryConnection, DISTINCT, null, null),
+						prepared.rows(EmptyBindingSet.getInstance()));
+				assertSelectedGraphAccess(prepared.pattern);
+			}
+		}
+	}
+
+	@Test
 	void nativePredicateOrderUsesOrdinaryGraphAndPreservesBagAndOrder(@TempDir File dataDir) throws Exception {
 		try (Fixture fixture = new Fixture(dataDir)) {
 			fixture.loadRepeatedNamedGraphs();

@@ -180,15 +180,55 @@ final class LmdbKeyedAdjacencyCountProvider implements NativeKeyedSubqueryProvid
 
 	/** Whether this row's source can serve the planes: canonical ids and an adjacency plan at both grains. */
 	private boolean servesFromAdjacency(RowState row) {
-		if (!enabled() || !(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null
-				|| !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+		if (!(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null) {
 			return false;
 		}
-		LmdbPrefixRunPlan roots = row.source.prefixRunPlan(new int[] { rootField() }, UNKNOWN, predicate, UNKNOWN,
+		return canServe(row.source, predicate, keyIsSubject);
+	}
+
+	static boolean canServe(NativeLmdbQuerySource source, long predicate, boolean keyIsSubject) {
+		if (!enabled() || predicate == UNKNOWN || !LmdbAdjacencyRootCounter.hasCanonicalBacking(source)) {
+			return false;
+		}
+		int root = keyIsSubject ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
+		int neighbor = keyIsSubject ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		LmdbPrefixRunPlan roots = source.prefixRunPlan(new int[] { root }, UNKNOWN, predicate, UNKNOWN,
 				UNKNOWN);
-		LmdbPrefixRunPlan runs = row.source.prefixRunPlan(new int[] { rootField(), neighborField() }, UNKNOWN,
+		LmdbPrefixRunPlan runs = source.prefixRunPlan(new int[] { root, neighbor }, UNKNOWN,
 				predicate, UNKNOWN, UNKNOWN);
 		return roots != null && roots.usesAdjacency() && runs != null && runs.usesAdjacency();
+	}
+
+	@Override
+	public double adjacencyCountWork(RowState row, double probes) {
+		if (!(row.source instanceof SyntheticValueSource synthetic) || synthetic.authority() == null) {
+			return Double.NaN;
+		}
+		return adjacencyCountWork(row.source, predicate, keyIsSubject, probes);
+	}
+
+	static double adjacencyCountWork(NativeLmdbQuerySource source, long predicate, boolean keyIsSubject,
+			double probes) {
+		if (!canServe(source, predicate, keyIsSubject)) {
+			return Double.NaN;
+		}
+		// The session opens the root plane and seeks/counts at most once per probe. A flat base counts from CSF
+		// headers. A changed run opens a second cursor and enumerates its neighbors.
+		double headerWork = 2d + probes * 2d;
+		if (source.flatPredicateKeyRuns(predicate, keyIsSubject).isPresent() || probes == 0d) {
+			return headerWork;
+		}
+		double degree = source.meanFanOut(predicate, keyIsSubject).orElse(Double.NaN);
+		long keys = source.adjacencyKeyDomainCardinality(predicate, keyIsSubject).orElse(-1L);
+		long overlay = source.prefixRunOverlayRows(predicate).orElse(-1L);
+		if (!Double.isFinite(degree) || degree < 0d || keys < 0L || overlay < 0L) {
+			return Double.NaN;
+		}
+		// The current merged directory counts, collects and resolves changed roots; seeking its ordinal may
+		// revisit the root prefix. Budget a reopen on a backward probe and a fine-grain seek for each changed key.
+		double seekWork = 3d * overlay + keys;
+		double decoded = probes <= MAX_CACHED_KEYS ? Math.min(probes, keys) : probes;
+		return headerWork + probes * seekWork + decoded * (1d + seekWork + degree);
 	}
 
 	@Override

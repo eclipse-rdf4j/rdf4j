@@ -65,10 +65,12 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 		if (setter instanceof CompiledAssignments assignments) {
 			assign = trackClearedSiblingInputs ? assignments::acceptScoped : assignments::acceptOrdinary;
 		} else {
-			assign = trackClearedSiblingInputs ? row -> {
-				setter.accept(GraphFrameBindings.contextRow(row));
-				GraphFrameBindings.removeClearsForBoundNames(row);
-			} : setter;
+			assign = row -> {
+				setter.accept((MutableBindingSet) BindingSetOrigin.unwrap(GraphFrameBindings.contextRow(row)));
+				if (trackClearedSiblingInputs) {
+					GraphFrameBindings.removeClearsForBoundNames(row);
+				}
+			};
 		}
 		BlankNodeAllocationScope allocation = setter instanceof CompiledAssignments assignments ? assignments.allocation
 				: effects.usesSolutionOccurrence() ? context.getBlankNodeAllocationScope() : null;

@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
@@ -44,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 
 /** Compilation-only physical exposure of proven positive GRAPH bodies to all existing native specialists. */
 final class NativeGraphFusion {
@@ -92,7 +95,8 @@ final class NativeGraphFusion {
 				// An entry guard can inspect invocation bindings. A selector supplied later by a correlated row
 				// needs the GRAPH boundary at that row, where its value and provenance are known.
 				if (hasSafeSelectorAndDataset(graph, dataset) && hasEntrySelector(graph, inputs)) {
-					TupleExpr lowered = GraphScopeOptimizer.lowerPositiveGraphPattern(graph);
+					TupleExpr lowered = GraphScopeOptimizer.lowerPositiveGraphPattern(graph,
+							LmdbValueIdFilter::copySemanticKinds);
 					if (lowered != null) {
 						replacements.put(graph, lowered);
 					}
@@ -280,6 +284,9 @@ final class NativeGraphFusion {
 	}
 
 	private static void copyCompilationMetadata(QueryModelNode logical, QueryModelNode physical, boolean origins) {
+		if (logical instanceof Difference original && physical instanceof Difference copied) {
+			MinusQueryEvaluationStep.preserveRightInputScope(original, copied);
+		}
 		if (logical instanceof Filter original && physical instanceof Filter copied) {
 			FilterBindingScope.preserve(copied, FilterBindingScope.resolve(original));
 		}

@@ -31,6 +31,31 @@ import org.junit.jupiter.api.Test;
 class LmdbCascadesModeContractTest {
 
 	@Test
+	void autoHonorsItsOwnConfigurableWorkCeiling() {
+		String ceiling = "rdf4j.optimizer.lmdb.cascades.auto.maxWorkUnits";
+		String previous = System.getProperty(ceiling);
+		PropertySnapshot properties = PropertySnapshot.capture();
+		try {
+			System.setProperty(LmdbCascadesOptimizer.MODE_PROPERTY, "auto");
+			System.clearProperty(LmdbCascadesOptimizer.TIMEOUT_MILLIS_PROPERTY);
+			System.setProperty(ceiling, "2");
+			QueryRoot root = optimizeConnectedRegionRoot(6);
+			double admitted = root.getDoubleMetricPlanned("optimizer.cascadesBudgetedWorkUnits");
+			double mandatory = root.getDoubleMetricPlanned("optimizer.cascadesMandatoryIncumbentOffers");
+			double total = root.getDoubleMetricPlanned("optimizer.cascadesWorkUnits");
+			assertEquals(2.0d, admitted, "the search may spend exactly its two admitted units");
+			assertEquals(12.0d, mandatory, "six factors, five joins and their query root each need an incumbent");
+			assertEquals(total, root.getDoubleMetricPlanned("optimizer.cascadesCandidateEvaluations"));
+			assertTrue(total >= mandatory && total <= mandatory + admitted,
+					() -> "only mandatory offers may exceed the search budget: " + total);
+			assertEquals("BUDGET_EXHAUSTED", root.getStringMetricPlanned("optimizer.cascadesCompleteness"));
+		} finally {
+			PropertySnapshot.restore(ceiling, previous);
+			properties.restore();
+		}
+	}
+
+	@Test
 	void defaultAutoAndExactModesDrainAllOptimizerWork() {
 		PropertySnapshot properties = PropertySnapshot.capture();
 		try {
@@ -79,9 +104,9 @@ class LmdbCascadesModeContractTest {
 			assertEquals(Boolean.toString(!"COMPLETE".equals(completeness)),
 					root.getStringMetricPlanned("optimizer.cascadesApproximate"),
 					"the approximation marker must agree with bounded-search completeness");
-			assertTrue(root.getDoubleMetricPlanned("optimizer.cascadesWorkUnits") <= 512.0d,
+			assertTrue(root.getDoubleMetricPlanned("optimizer.cascadesBudgetedWorkUnits") <= 512.0d,
 					() -> "default AUTO search consumed "
-							+ root.getDoubleMetricPlanned("optimizer.cascadesWorkUnits") + " work units");
+							+ root.getDoubleMetricPlanned("optimizer.cascadesBudgetedWorkUnits") + " work units");
 		} finally {
 			properties.restore();
 		}

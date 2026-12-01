@@ -45,6 +45,8 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class LmdbPlanDecisionCacheTest {
 
@@ -153,6 +155,33 @@ class LmdbPlanDecisionCacheTest {
 	}
 
 	@Test
+	void exactInputIncumbentCannotAppendAliasForAnotherExactInvocation() {
+		try (LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			Fixture fixture = fixture(1L);
+			LmdbPlanDecisionCache.SearchCertificate certificate = exactInputIncumbentCertificate(
+					fixture.evidence().globalEpoch());
+			LmdbPlanDecisionCache.EstimatedCostInterval price = new LmdbPlanDecisionCache.EstimatedCostInterval(3.0d,
+					3.0d);
+			LmdbPlanDecisionCache.BuildPublication first = new LmdbPlanDecisionCache.BuildPublication(
+					fixture.familyKey(), fixture.exactKey(), fixture.dependencies(), fixture.evidence(),
+					fixture.evidence(), fixture.template(), "exact-input-incumbent", price, certificate, 1024L, 1L);
+			assertTrue(cache.publishBuild(first));
+
+			LmdbPlanDecisionCache.ExactInvocationKey otherExact = new LmdbPlanDecisionCache.ExactInvocationKey(
+					fixture.familyKey(), "complete-source-2", "semantic-context");
+			LmdbPlanDecisionCache.BuildPublication second = new LmdbPlanDecisionCache.BuildPublication(
+					fixture.familyKey(), otherExact, fixture.dependencies(), fixture.evidence(), fixture.evidence(),
+					fixture.template().clone(), "exact-input-incumbent", price, certificate, 1024L, 1L);
+
+			assertFalse(cache.publishBuild(second), "an exact-input incumbent cannot stand for another source key");
+			assertReplan(cache.lookupExact(otherExact, fixture.request(fixture.evidence())), "exact-alias-miss");
+			assertUseFingerprint(cache.lookupExact(fixture.exactKey(), fixture.request(fixture.evidence())),
+					"exact-input-incumbent", 1L);
+			assertEquals(1L, cache.statistics().exactAliases());
+		}
+	}
+
+	@Test
 	void replayOnlyBuildNeverJoinsARankedVariant() throws Exception {
 		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);
 		try {
@@ -187,6 +216,13 @@ class LmdbPlanDecisionCacheTest {
 		return new LmdbPlanDecisionCache.SearchCertificate(LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_WORK_LIMIT,
 				LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, epoch, epoch, 0.0d, 10L,
 				LmdbPlanDecisionCache.DecisionAuthority.REPLAY_ONLY);
+	}
+
+	private static LmdbPlanDecisionCache.SearchCertificate exactInputIncumbentCertificate(long epoch) {
+		return new LmdbPlanDecisionCache.SearchCertificate(
+				LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT,
+				LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, epoch, epoch, 0.0d, 10L,
+				LmdbPlanDecisionCache.DecisionAuthority.EXACT_INPUT_INCUMBENT);
 	}
 
 	@Test
@@ -314,6 +350,79 @@ class LmdbPlanDecisionCacheTest {
 				fixture.capabilityDependency(), true, false));
 		assertReplan(cache.lookupExact(fixture.exactKey(), fixture.request(fixture.evidence())),
 				"hard-dependency-invalid");
+	}
+
+	@Test
+	void repeatedEconomicallyStoppedPlanServesWhileRequestingOneDeeperSearch() {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			Fixture fixture = fixture(1L);
+			var evidence = fixture.evidence();
+			var completion = LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT;
+			var certificate = new LmdbPlanDecisionCache.SearchCertificate(completion,
+					LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, evidence.globalEpoch(),
+					evidence.globalEpoch(), 0d, 10L);
+			assertTrue(cache.publishBuild(new LmdbPlanDecisionCache.BuildPublication(fixture.familyKey(),
+					fixture.exactKey(), fixture.dependencies(), evidence, evidence, fixture.template(), "incumbent",
+					new LmdbPlanDecisionCache.EstimatedCostInterval(5d, 10d), certificate, 1024L, 1L,
+					testRefreshWork())));
+			var decision = assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(evidence)));
+			assertEquals("incumbent", decision.plan().physicalFingerprint());
+			assertUseFingerprint(cache.lookupExact(fixture.exactKey(), fixture.request(evidence)), "incumbent", 1L);
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "incumbent,10", "challenger,12" })
+	void completedAutoRefinementDoesNotScheduleTheSameTierAgain(String candidate, double candidateCost) {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			Fixture fixture = fixture(1L);
+			var evidence = fixture.evidence();
+			var certificate = new LmdbPlanDecisionCache.SearchCertificate(
+					LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT,
+					LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, evidence.globalEpoch(),
+					evidence.globalEpoch(), 0d, 10L);
+			assertTrue(cache.publishBuild(new LmdbPlanDecisionCache.BuildPublication(fixture.familyKey(),
+					fixture.exactKey(), fixture.dependencies(), evidence, evidence, fixture.template(), "incumbent",
+					new LmdbPlanDecisionCache.EstimatedCostInterval(10d, 10d), certificate, 1024L, 1L,
+					testRefreshWork())));
+			var firstRepeat = assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(evidence)));
+			assertTrue(cache.publishRefresh(new LmdbPlanDecisionCache.RefreshPublication(fixture.familyKey(),
+					firstRepeat.familyVersion(), fixture.dependencies(), evidence, evidence, firstRepeat.variantId(),
+					fixture.template(), candidate, new LmdbPlanDecisionCache.EstimatedCostInterval(candidateCost,
+							candidateCost),
+					certificate, LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(evidence),
+					1024L, 1L, true)));
+			var repeated = assertInstanceOf(LmdbPlanDecisionCache.Use.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(evidence)),
+					"the completed refinement has already spent this evidence generation's higher AUTO allowance");
+			assertEquals("incumbent", repeated.plan().physicalFingerprint());
+			assertEquals(LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT,
+					repeated.searchCertificate().completion());
+			cache.markEvidenceChanged(
+					new LmdbPlanDecisionCache.EvidenceChange(fixture.capabilityDependency(), false, false));
+			assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(evidence)),
+					"changed quality evidence opens the existing refresh route");
+		}
+	}
+
+	@Test
+	void repeatedAutoPlanAtProvenLowerBoundSkipsDeeperSearch() {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			Fixture fixture = fixture(1L);
+			var evidence = fixture.evidence();
+			var certificate = new LmdbPlanDecisionCache.SearchCertificate(
+					LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT,
+					LmdbPlanDecisionCache.BoundKind.VALID_LOWER_BOUND, 10d, evidence.globalEpoch(),
+					evidence.globalEpoch(), 0d, 10L);
+			assertTrue(cache.publishBuild(new LmdbPlanDecisionCache.BuildPublication(fixture.familyKey(),
+					fixture.exactKey(), fixture.dependencies(), evidence, evidence, fixture.template(), "at-bound",
+					new LmdbPlanDecisionCache.EstimatedCostInterval(10d, 10d), certificate, 1024L, 1L,
+					testRefreshWork())));
+			assertUseFingerprint(cache.lookupExact(fixture.exactKey(), fixture.request(evidence)), "at-bound", 1L);
+		}
 	}
 
 	@Test
@@ -519,6 +628,98 @@ class LmdbPlanDecisionCacheTest {
 		cache.close();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "REPLAY_ONLY, champion, 2, 100, true", "REPLAY_ONLY, challenger, 2, 100, false",
+			"REPLAY_ONLY, champion, 3, 100, false", "REPLAY_ONLY, champion, 2, 125, false",
+			"EXACT_INPUT_INCUMBENT, champion, 2, 100, true", "EXACT_INPUT_INCUMBENT, challenger, 2, 125, true",
+			"EXACT_INPUT_INCUMBENT, champion, 3, 100, false" })
+	void unrankedRefreshRequiresForegroundToPublishAnExactAlias(LmdbPlanDecisionCache.DecisionAuthority authority,
+			String selected, long endEpoch, double recalibratedCost, boolean requiresExactRebuild) throws Exception {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			var fixture = fixture(1L);
+			var build = evidence(2L);
+			var work = new LmdbPlanDecisionCache.DetachedRefreshWork() {
+				@Override
+				public LmdbPlanDecisionCache.RefreshComputation execute() {
+					var completion = authority == LmdbPlanDecisionCache.DecisionAuthority.EXACT_INPUT_INCUMBENT
+							? LmdbPlanDecisionCache.SearchCompletion.INCOMPLETE_AUTO_EFFORT
+							: LmdbPlanDecisionCache.SearchCompletion.EXACT_COMPLETE;
+					var certificate = new LmdbPlanDecisionCache.SearchCertificate(completion,
+							LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED, Double.NaN, build.globalEpoch(),
+							build.globalEpoch(), 0.0d, 12L, authority);
+					return new LmdbPlanDecisionCache.RefreshComputation(build, evidence(endEpoch), fixture.template(),
+							selected, new LmdbPlanDecisionCache.EstimatedCostInterval(100d, 100d),
+							new LmdbPlanDecisionCache.EstimatedCostInterval(recalibratedCost, recalibratedCost),
+							certificate, LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(build), 1024L, 1L, false,
+							null);
+				}
+
+				@Override
+				public long retainedBytes() {
+					return 0L;
+				}
+			};
+			assertTrue(cache.publishBuild(buildPublication(fixture, "champion", 100.0d, work)));
+			var stale = assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(build)));
+			assertEquals(LmdbPlanDecisionCache.RefreshSubmission.SUBMITTED, cache.submitRefresh(stale));
+			awaitCompletedRefreshTasks(cache, 1L);
+			var next = cache.lookupExact(fixture.exactKey(), fixture.request(build));
+			assertEquals(requiresExactRebuild ? LmdbPlanDecisionCache.LookupOutcome.REPLAN_BEFORE_USE
+					: LmdbPlanDecisionCache.LookupOutcome.USE_AND_REFRESH, next.outcome());
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"EXACT_COMPLETE, 2, 2, false, REPLAN_BEFORE_USE",
+			"EXACT_COMPLETE, 2, 2, true, USE_AND_REFRESH",
+			"EXACT_COMPLETE, 2, 3, false, USE_AND_REFRESH",
+			"EXACT_COMPLETE, 0, 0, false, USE_AND_REFRESH",
+			"INCOMPLETE_AUTO_EFFORT, 2, 2, false, REPLAN_BEFORE_USE",
+			"INCOMPLETE_AUTO_EFFORT, 2, 2, true, USE_AND_REFRESH",
+			"INCOMPLETE_WORK_LIMIT, 2, 2, false, USE_AND_REFRESH" })
+	void refreshWithoutAnIncumbentPriceRequiresAnOwnedTerminalSearchOnNewEvidence(
+			LmdbPlanDecisionCache.SearchCompletion completion, long buildEpoch, long endEpoch, boolean superseded,
+			LmdbPlanDecisionCache.LookupOutcome expected) throws Exception {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			var fixture = fixture(1L);
+			var build = evidence(buildEpoch);
+			var work = new LmdbPlanDecisionCache.DetachedRefreshWork() {
+				@Override
+				public LmdbPlanDecisionCache.RefreshComputation execute() {
+					boolean exact = completion == LmdbPlanDecisionCache.SearchCompletion.EXACT_COMPLETE;
+					var bound = exact ? LmdbPlanDecisionCache.BoundKind.VALID_LOWER_BOUND
+							: LmdbPlanDecisionCache.BoundKind.BEST_KNOWN_UNBOUNDED;
+					var certificate = new LmdbPlanDecisionCache.SearchCertificate(completion, bound,
+							exact ? 18d : Double.NaN, build.globalEpoch(),
+							build.globalEpoch(), 0d, 12L);
+					return new LmdbPlanDecisionCache.RefreshComputation(build, evidence(endEpoch), fixture.template(),
+							"alternative", new LmdbPlanDecisionCache.EstimatedCostInterval(18d, 18d), null,
+							certificate, LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(build), 1024L, 1L, true,
+							this);
+				}
+
+				@Override
+				public long retainedBytes() {
+					return 0L;
+				}
+			};
+			assertTrue(cache.publishBuild(buildPublication(fixture, "champion", 19d, work)));
+			var request = fixture.request(evidence(2L));
+			var stale = assertInstanceOf(LmdbPlanDecisionCache.UseAndRefresh.class,
+					cache.lookupExact(fixture.exactKey(), request));
+			if (superseded) {
+				cache.setBeforeRefreshCommitForTest(() -> cache.markEvidenceChanged(
+						new LmdbPlanDecisionCache.EvidenceChange(fixture.capabilityDependency(), false, false)));
+			}
+			assertEquals(LmdbPlanDecisionCache.RefreshSubmission.SUBMITTED, cache.submitRefresh(stale));
+			awaitCompletedRefreshTasks(cache, 1L);
+			assertEquals(expected, cache.lookupExact(fixture.exactKey(), request).outcome());
+			assertEquals(1L, cache.statistics().publications(), "an unpriced incumbent cannot be compared or promoted");
+		}
+	}
+
 	@Test
 	void staleFamilyVersionDiscardsCompletedDetachedRefresh() throws Exception {
 		LmdbPlanDecisionCache cache = new LmdbPlanDecisionCache(8, 1024 * 1024L);
@@ -663,8 +864,11 @@ class LmdbPlanDecisionCacheTest {
 		assertTrue(cache.publishRefresh(new LmdbPlanDecisionCache.RefreshPublication(
 				fixture.familyKey(), stale.familyVersion(), fixture.dependencies(), refreshedEvidence,
 				refreshedEvidence, stale.variantId(), fixture.template(), "candidate-110",
-				new LmdbPlanDecisionCache.EstimatedCostInterval(108.0d, 112.0d), refreshedCertificate,
-				LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(refreshedEvidence), 1024L, 1L, true)));
+				new LmdbPlanDecisionCache.EstimatedCostInterval(108.0d, 112.0d),
+				new LmdbPlanDecisionCache.EstimatedCostInterval(99.0d, 101.0d), refreshedCertificate,
+				LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(refreshedEvidence), 1024L, 1L, true,
+				fixture.dependencies().indexGenerationDependent(), fixture.dependencies().indexGeneration(),
+				fixture.dependencies().indexIdentity(), null)));
 
 		LmdbPlanDecisionCache.Use refreshed = assertInstanceOf(LmdbPlanDecisionCache.Use.class,
 				cache.lookupExact(fixture.exactKey(), fixture.request(refreshedEvidence)));
@@ -674,6 +878,8 @@ class LmdbPlanDecisionCacheTest {
 				.get(0);
 		assertEquals("champion-100", refreshed.plan().physicalFingerprint(),
 				"a non-dominating candidate must not replace the incumbent");
+		assertEquals(new LmdbPlanDecisionCache.EstimatedCostInterval(99.0d, 101.0d),
+				refreshed.plan().estimatedCostInterval());
 		assertTrue(refreshed.plan().version() > stale.plan().version(),
 				"completed refresh must restamp the incumbent at current evidence");
 		assertEquals(refreshedEvidence.globalEpoch(), refreshed.plan().buildEvidenceEpoch());
@@ -1084,6 +1290,41 @@ class LmdbPlanDecisionCacheTest {
 				return 0L;
 			}
 		};
+	}
+
+	@Test
+	void refreshCannotRankAgainstIncumbentFromDifferentEvidence() {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			var fixture = fixture(1L);
+			assertTrue(cache.publishBuild(buildPublication(fixture, "incumbent", 100d)));
+			var cached = assertInstanceOf(LmdbPlanDecisionCache.Use.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(fixture.evidence())));
+			var newer = evidence(2L);
+			assertFalse(cache.publishRefresh(new LmdbPlanDecisionCache.RefreshPublication(fixture.familyKey(),
+					cached.familyVersion(), fixture.dependencies(), newer, newer, cached.variantId(),
+					fixture.template(), "challenger", new LmdbPlanDecisionCache.EstimatedCostInterval(1d, 1d),
+					certificate(fixture), LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(newer), 1024L, 1L, true)));
+		}
+	}
+
+	@Test
+	void refreshKeepsGuaranteesOfServingIncumbent() {
+		try (var cache = new LmdbPlanDecisionCache(8, 1024 * 1024L)) {
+			var fixture = fixture(1L);
+			assertTrue(cache.publishBuild(buildPublication(fixture, "incumbent", 10d)));
+			var cached = assertInstanceOf(LmdbPlanDecisionCache.Use.class,
+					cache.lookupExact(fixture.exactKey(), fixture.request(fixture.evidence())));
+			var evidence = fixture.evidence();
+			assertTrue(cache.publishRefresh(new LmdbPlanDecisionCache.RefreshPublication(fixture.familyKey(),
+					cached.familyVersion(), fixture.dependencies(), evidence, evidence, cached.variantId(),
+					fixture.template(), "challenger", new LmdbPlanDecisionCache.EstimatedCostInterval(100d, 100d),
+					null, certificate(fixture), LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(evidence),
+					1024L, 1L, true, false, 0L, null, null)));
+			var changed = new LmdbPlanDecisionCache.LookupRequest(
+					fixture.dependencies().withIndexGenerationDependency(2L, "changed-guarantee"), evidence,
+					LmdbPlanDecisionCache.InvocationFeatures.empty(), 0d, true, false, false);
+			assertReplan(cache.lookupExact(fixture.exactKey(), changed), "semantic-dependency-mismatch");
+		}
 	}
 
 	private static LmdbPlanDecisionCache.RefreshPublication refreshPublication(Fixture fixture,

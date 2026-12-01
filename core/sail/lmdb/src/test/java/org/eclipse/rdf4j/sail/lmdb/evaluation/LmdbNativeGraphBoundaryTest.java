@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -193,6 +194,24 @@ class LmdbNativeGraphBoundaryTest {
 				SimpleDataset named = new SimpleDataset();
 				named.addNamedGraph(alias);
 				assertThat(rows(exists, true, named, null)).isEmpty();
+			}
+		}
+	}
+
+	@Test
+	void apiGraphNameKeepsItsLogicalValueAcrossSiblingValues() {
+		for (var graph : List.of(repository.getValueFactory().createIRI("urn:g1"), RDF4J.NIL, SESAME.NIL)) {
+			SimpleDataset selected = new SimpleDataset();
+			selected.addNamedGraph(graph);
+			for (var dataset : new Dataset[] { null, selected }) {
+				String query = "SELECT ?g ?s { GRAPH ?g { ?s <urn:p> <urn:o> } VALUES ?g { <urn:g2> <"
+						+ graph + "> <" + graph + "> UNDEF } }";
+				String subject = graph.stringValue().equals("urn:g1") ? "urn:g1:s"
+						: dataset == null ? "urn:default"
+								: RDF4J.NIL.equals(graph) ? "urn:physical-rdf4j-nil" : "urn:physical-sesame-nil";
+				String match = "g=" + graph + ";s=" + subject;
+				assertThat(rows(query, false, dataset, graph)).containsExactly(match, match, match);
+				assertParity(query, dataset, graph);
 			}
 		}
 	}

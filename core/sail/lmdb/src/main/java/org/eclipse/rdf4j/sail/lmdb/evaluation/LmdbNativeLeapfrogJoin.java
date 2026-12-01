@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -168,6 +169,8 @@ final class LmdbNativeLeapfrogJoin {
 		if (core == null) {
 			return null;
 		}
+		multiJoin = WcojInput.retainMemberships(multiJoin, core);
+		children = multiJoin.children;
 		for (int i = 0; i < core.length; i++) {
 			if (input.existential[i] && !core[i]) {
 				return null;
@@ -220,6 +223,7 @@ final class LmdbNativeLeapfrogJoin {
 		for (int i = 0; i < existential.length; i++) {
 			existential[i] = coreExistential.get(i);
 		}
+		after.addAll(input.trailingValues);
 		return new Shape(before.toArray(SlotPlan[]::new), corePatterns.toArray(PatternPlan[]::new), existential,
 				pushed.toArray(MaskedFilter[]::new), after.toArray(SlotPlan[]::new),
 				chained.toArray(MaskedFilter[]::new), input.consumedFilters);
@@ -251,16 +255,47 @@ final class LmdbNativeLeapfrogJoin {
 		final MultiJoinPlan join;
 		final boolean[] existential;
 		final NativeBooleanFilter[] consumedFilters;
+		final List<ValuesPlan> trailingValues;
 
 		private WcojInput(MultiJoinPlan join, boolean[] existential, NativeBooleanFilter[] consumedFilters) {
+			this(join, existential, consumedFilters, List.of());
+		}
+
+		private WcojInput(MultiJoinPlan join, boolean[] existential, NativeBooleanFilter[] consumedFilters,
+				List<ValuesPlan> trailingValues) {
 			this.join = join;
 			this.existential = existential;
 			this.consumedFilters = consumedFilters;
+			this.trailingValues = trailingValues;
+		}
+
+		/** Expose a disjoint finite-domain scan as its ordinary edge plus the required value-membership test. */
+		private static MultiJoinPlan retainMemberships(MultiJoinPlan join, boolean[] core) {
+			SlotPlan[] scans = null;
+			ArrayList<MaskedFilter> filters = null;
+			for (int i = 0; i < join.children.length; i++) {
+				if (!core[i] || !(join.children[i] instanceof MultiValuePatternPlan split)) {
+					continue;
+				}
+				if (scans == null) {
+					scans = join.children.clone();
+					filters = new ArrayList<>(Arrays.asList(join.filters));
+				}
+				scans[i] = split.fallback;
+				filters.add(new MaskedFilter(split.fallbackFilter, 1L << split.constrainedSlot));
+			}
+			return scans == null ? join : new MultiJoinPlan(scans, filters.toArray(MaskedFilter[]::new));
 		}
 
 		static WcojInput tryCreate(SlotPlan root, long entryBoundMask) {
 			if (root instanceof MultiJoinPlan multiJoin) {
 				return new WcojInput(multiJoin, new boolean[multiJoin.children.length], NO_CONSUMED_FILTERS);
+			}
+			if (root instanceof JoinPlan join) {
+				var withValues = storedJoinWithValues(join);
+				if (withValues != null) {
+					return withValues;
+				}
 			}
 			Builder builder = new Builder();
 			if (!builder.collect(root) || builder.existentialCount == 0) {
@@ -285,6 +320,43 @@ final class LmdbNativeLeapfrogJoin {
 					builder.filters.toArray(MaskedFilter[]::new));
 			return new WcojInput(join, existential,
 					builder.consumedFilters.toArray(NativeBooleanFilter[]::new));
+		}
+
+		/**
+		 * A VALUES table containing UNDEF cannot become a reordering leaf that promises all its slots. A pure inner
+		 * join of stored patterns and finite tables can instead read the BGP first and apply the original tables as
+		 * compatibility joins. Their cursors retain all duplicates and absent bindings. Scope-changing operators,
+		 * predicates and entry-dependent scans decline.
+		 */
+		private static WcojInput storedJoinWithValues(JoinPlan root) {
+			var pending = new ArrayDeque<SlotPlan>();
+			var edges = new ArrayList<SlotPlan>();
+			var tables = new ArrayList<ValuesPlan>();
+			pending.push(root);
+			while (!pending.isEmpty()) {
+				var plan = pending.pop();
+				if (plan instanceof JoinPlan join) {
+					pending.push(join.right);
+					pending.push(join.left);
+				} else if (plan instanceof MultiJoinPlan join && join.filters.length == 0) {
+					for (int i = join.children.length - 1; i >= 0; i--) {
+						pending.push(join.children[i]);
+					}
+				} else if (plan instanceof ValuesPlan table) {
+					tables.add(table);
+				} else if (plan instanceof PatternPlan pattern && eligibleCorePattern(pattern)
+						|| plan instanceof MultiValuePatternPlan split && split.membershipEquivalent
+								&& eligibleCorePattern(split.fallback)) {
+					edges.add(plan);
+				} else {
+					return null;
+				}
+			}
+			if (tables.isEmpty() || edges.size() < 3) {
+				return null;
+			}
+			return new WcojInput(new MultiJoinPlan(edges.toArray(SlotPlan[]::new), new MaskedFilter[0]),
+					new boolean[edges.size()], NO_CONSUMED_FILTERS, tables);
 		}
 
 		private static final class Builder {
@@ -435,10 +507,10 @@ final class LmdbNativeLeapfrogJoin {
 		boolean[] alive = new boolean[n];
 		int eligible = 0;
 		for (int i = 0; i < n; i++) {
-			if (!(children[i] instanceof PatternPlan pattern)) {
-				continue;
-			}
-			if (!eligibleCorePattern(pattern)) {
+			PatternPlan pattern = children[i] instanceof PatternPlan ordinary ? ordinary
+					: children[i] instanceof MultiValuePatternPlan split && split.membershipEquivalent ? split.fallback
+							: null;
+			if (pattern == null || !eligibleCorePattern(pattern)) {
 				continue;
 			}
 			long freeMask = pattern.producedMask() & ~boundMask;

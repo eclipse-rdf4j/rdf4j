@@ -225,7 +225,7 @@ final class NativeGraphRestrictionBody {
 				if (profile != null) {
 					int original = pattern.physicalMask(available) | LmdbNativeAccessFacts.CONTEXT;
 					int restricted = pattern.physicalMask(available | restrictedMask) | LmdbNativeAccessFacts.CONTEXT;
-					int extended = profile.prefixMask(pattern.statementOrder, restricted);
+					int extended = pattern.pricedPrefix(restricted, source, row.encounterOrderRequired);
 					if (extended > 0 && (extended & (restricted & ~original)) != 0) {
 						return true;
 					}
@@ -241,7 +241,8 @@ final class NativeGraphRestrictionBody {
 			LmdbNativeWork.RowBounds repetitions = LmdbNativeWork.RowBounds.ONE;
 			long available = row.boundMask() | physicalMask;
 			for (PatternPlan pattern : patterns) {
-				LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(pattern, source);
+				LmdbNativeAccessFacts access = LmdbNativeAccessFacts.forPattern(pattern, source,
+						row.encounterOrderRequired);
 				LmdbNativeWork work = access == null ? LmdbNativeWork.UNKNOWN
 						: access.quote(pattern.physicalMask(available)).combined();
 				startup = startup.plus(work);

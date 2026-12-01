@@ -44,27 +44,51 @@ final class NativeExactOriginStep implements NativeResultStep, LmdbNativePhysica
 	private final Set<String> produced;
 	private final NativeBGPOrigin bgp;
 
-	static boolean supports(TupleExpr expression) {
-		Class<?> type = expression.getClass();
-		return NativeBGPOrigin.of(expression) != null || type == EmptySet.class
-				|| type == BindingSetAssignment.class
-						&& NativeProjectionAuthorityProof.plainRows((BindingSetAssignment) expression);
+	/**
+	 * The admission proof of one expression. It is taken before the native step is compiled and never recomputed:
+	 * compilation may rewrite the expression in place (a function call becomes a pinned subclass, which the binding
+	 * observation domain treats as unknown), and a proof taken afterwards would silently describe another leaf kind.
+	 */
+	static final class Admission {
+		private final Kind kind;
+		private final NativeBGPOrigin bgp;
+		private final Set<String> produced;
+
+		private Admission(Kind kind, NativeBGPOrigin bgp, Set<String> produced) {
+			this.kind = kind;
+			this.bgp = bgp;
+			this.produced = produced;
+		}
 	}
 
-	NativeExactOriginStep(QueryEvaluationStep nativeStep, QueryEvaluationStep ordinary, TupleExpr expression) {
+	/** The proof for a supported leaf protocol, or null. */
+	static Admission admit(TupleExpr expression) {
+		NativeBGPOrigin bgp = NativeBGPOrigin.of(expression);
+		if (bgp != null) {
+			return new Admission(Kind.BGP, bgp, Set.of());
+		}
+		Class<?> type = expression.getClass();
+		if (type == EmptySet.class) {
+			return new Admission(Kind.EMPTY, null, Set.of());
+		}
+		if (type == BindingSetAssignment.class
+				&& NativeProjectionAuthorityProof.plainRows((BindingSetAssignment) expression)) {
+			return new Admission(Kind.VALUES, null,
+					Set.copyOf(((BindingSetAssignment) expression).getPossibleBindingNames()));
+		}
+		return null;
+	}
+
+	static boolean supports(TupleExpr expression) {
+		return admit(expression) != null;
+	}
+
+	NativeExactOriginStep(QueryEvaluationStep nativeStep, QueryEvaluationStep ordinary, Admission admission) {
 		this.nativeStep = nativeStep;
 		this.ordinary = ordinary;
-		this.bgp = NativeBGPOrigin.of(expression);
-		if (bgp != null) {
-			kind = Kind.BGP;
-			produced = Set.of();
-		} else if (expression instanceof BindingSetAssignment values) {
-			kind = Kind.VALUES;
-			produced = Set.copyOf(values.getPossibleBindingNames());
-		} else {
-			kind = Kind.EMPTY;
-			produced = Set.of();
-		}
+		this.kind = admission.kind;
+		this.bgp = admission.bgp;
+		this.produced = admission.produced;
 	}
 
 	@Override

@@ -4592,11 +4592,49 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		public long pageCount() {
 			int start = owner.partitionShardStarts[partition];
 			int end = start + owner.partitionShardCounts[partition];
-			long pages = 0L;
-			for (int shard = start; shard < end; shard++) {
-				pages = Math.addExact(pages, owner.shards[shard].pageCount());
+			if (start == end) {
+				return 0L;
 			}
-			return pages;
+			int nextPage = end == owner.shards.length ? owner.pageCount : owner.shardFirstPageIds[end];
+			return nextPage - (long) owner.shardFirstPageIds[start];
+		}
+
+		/** Directory probes for a point lookup, including crossing shards that begin inside the same row. */
+		public long rowLookupWorkUpperBound() {
+			return 1L + owner.partitionShardCounts[partition] + Long.SIZE - Long.numberOfLeadingZeros(pageCount());
+		}
+
+		/** Physical pages of the row at this partition's head reference; the sorted continuation span is contiguous. */
+		public int rowPageCount(long reference) {
+			int page = unpackPageId(reference);
+			int firstShard = owner.partitionShardStarts[partition];
+			int shardEnd = firstShard + owner.partitionShardCounts[partition];
+			int end = shardEnd == owner.shards.length ? owner.pageCount : owner.shardFirstPageIds[shardEnd];
+			if (firstShard == shardEnd || page < owner.shardFirstPageIds[firstShard] || page >= end) {
+				throw new IllegalArgumentException("row reference outside the key domain");
+			}
+			long address = owner.pageAddress(page);
+			int row = unpackLocalRow(reference);
+			int rows = UnsafeAccess.getIntLE(address + CompactCsfPageFormat.ROW_COUNT_AT);
+			if (row >= rows || (UnsafeAccess.getUnsignedShortLE(address + CompactCsfPageFormat.FLAGS_AT)
+					& CompactCsfPageFormat.FLAG_CONTINUATION) != 0) {
+				throw new IllegalArgumentException("row reference must identify the head page");
+			}
+			long key = UnsafeAccess.getLongLE(address + CompactCsfPageFormat.LAST_ROW_AT);
+			if (row < rows - 1 || page + 1 == end || !owner.isExtentContinuation(page + 1, key)) {
+				return 1;
+			}
+			int low = page + 2;
+			int high = end;
+			while (low < high) {
+				int middle = (low + high) >>> 1;
+				if (owner.isExtentContinuation(middle, key)) {
+					low = middle + 1;
+				} else {
+					high = middle;
+				}
+			}
+			return low - page;
 		}
 
 		/** Opens a cursor over an exact physical-page ordinal range in this partition. */

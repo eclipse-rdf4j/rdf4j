@@ -382,6 +382,11 @@ class LmdbStatementPatternIdNormalizationTest {
 			}
 			assertFalse(roleAwareInputs.isEmpty(), "The query must exercise real role-aware LMDB statement lookups");
 			for (PatternInput input : roleAwareInputs) {
+				if (input.planning()) {
+					// Planning reads (constant resolution, estimators) resolve identifiers into the plan, not into
+					// the caller's value; only execution-time consumers must retain them.
+					continue;
+				}
 				LmdbValue nativeValue = assertInstanceOf(LmdbValue.class, input.value(),
 						"Statement-pattern inputs and graph restrictions must enter lookup as LMDB values, positions="
 								+ input.positions());
@@ -493,7 +498,7 @@ class LmdbStatementPatternIdNormalizationTest {
 			long entryId = value instanceof LmdbValue nativeValue ? nativeValue.getInternalIdentity().id()
 					: LmdbValue.UNKNOWN_ID;
 			long resolvedId = super.getStatementId(snapshot, value, positions);
-			roleAwareInputs.add(new PatternInput(value, positions, entryId, resolvedId));
+			roleAwareInputs.add(new PatternInput(value, positions, entryId, resolvedId, planningDepth.get() > 0));
 			return resolvedId;
 		}
 
@@ -511,7 +516,16 @@ class LmdbStatementPatternIdNormalizationTest {
 
 		@Override
 		SailClosable pinPlanningReads(ReadSnapshot snapshot) {
-			SailClosable delegate = super.pinPlanningReads(snapshot);
+			return observePlanning(super.pinPlanningReads(snapshot));
+		}
+
+		@Override
+		SailClosable pinQueryPlanningReads(ReadSnapshot snapshot) {
+			// The planner resolves constants and estimator inputs under the whole-query planning dictionary.
+			return observePlanning(super.pinQueryPlanningReads(snapshot));
+		}
+
+		private SailClosable observePlanning(SailClosable delegate) {
 			int previous = planningDepth.get();
 			planningDepth.set(previous + 1);
 			return new SailClosable() {
@@ -806,7 +820,12 @@ class LmdbStatementPatternIdNormalizationTest {
 										Value object, Resource... contexts) {
 									try (SailClosable ignored = values.observeStatementRequest()) {
 										observePatternRequest(subject, predicate, object, contexts);
-										return super.getStatementCount(pattern, subject, predicate, object, contexts);
+										long count = super.getStatementCount(pattern, subject, predicate, object,
+												contexts);
+										// A fully bound probe is answered by a count; it is the statement route for
+										// that join order.
+										observeStatementIterator(subject, predicate, object, contexts);
+										return count;
 									}
 								}
 							});
@@ -880,6 +899,6 @@ class LmdbStatementPatternIdNormalizationTest {
 		}
 	}
 
-	private record PatternInput(Value value, int positions, long entryId, long resolvedId) {
+	private record PatternInput(Value value, int positions, long entryId, long resolvedId, boolean planning) {
 	}
 }

@@ -46,8 +46,18 @@ final class LmdbNativeNeutralRangeOrder {
 		if (row == null || quotedMask != 0L || row.boundMask() != 0L) {
 			return input;
 		}
-		Prepared changed = prepareChanged(input, row, quotedMask, countedRootSlot);
+		Prepared changed = prepareChanged(input, row, quotedMask, countedRootSlot, false);
 		return changed == null ? input : changed.plan;
+	}
+
+	/** A separately priced consumer may compare an early-exit witness against full bag enumeration. */
+	static SlotPlan distinctWitnessInput(SlotPlan input, RowState row, AggregateSpec[] aggregates) {
+		int root = countedRootSlot(aggregates);
+		if (root < 0 || row.boundMask() != 0) {
+			return input;
+		}
+		Prepared prepared = prepareChanged(input, row, 0L, root, true);
+		return prepared == null ? input : prepared.plan;
 	}
 
 	private static int countedRootSlot(AggregateSpec[] aggregates) {
@@ -66,15 +76,16 @@ final class LmdbNativeNeutralRangeOrder {
 	private record Prepared(SlotPlan plan, long assured) {
 	}
 
-	private static Prepared prepareChanged(SlotPlan input, RowState row, long quotedMask, int countedRootSlot) {
+	private static Prepared prepareChanged(SlotPlan input, RowState row, long quotedMask, int countedRootSlot,
+			boolean witness) {
 		if (input instanceof MultiJoinPlan join) {
 			if (countedRootSlot >= 0 && neutralStoredBag(join, row, quotedMask)) {
-				SlotPlan[] rooted = cheaperDistinctRootOrder(join, row, quotedMask, countedRootSlot);
+				SlotPlan[] rooted = distinctRootOrder(join, row, quotedMask, countedRootSlot, witness);
 				if (rooted != null) {
 					return new Prepared(new MultiJoinPlan(rooted, join.filters), join.producedMask());
 				}
 			}
-			if (!allows(join, row, quotedMask)) {
+			if (witness || !allows(join, row, quotedMask)) {
 				return null;
 			}
 			MultiJoinPlan.OrderedPlan ordered = join.derivedPlanForLowering(row, quotedMask);
@@ -86,7 +97,7 @@ final class LmdbNativeNeutralRangeOrder {
 			if (proof == null || !proof.atPlacement(filter.filterMask).replaySafe()) {
 				return null;
 			}
-			Prepared arg = prepareChanged(filter.arg, row, quotedMask, countedRootSlot);
+			Prepared arg = prepareChanged(filter.arg, row, quotedMask, countedRootSlot, witness);
 			return arg == null ? null
 					: new Prepared(new FilterPlan(arg.plan, filter.filter, filter.filterMask, filter.termKindFilter),
 							arg.assured);
@@ -101,7 +112,7 @@ final class LmdbNativeNeutralRangeOrder {
 					return null;
 				}
 			}
-			Prepared arg = prepareChanged(extension.arg, row, quotedMask, countedRootSlot);
+			Prepared arg = prepareChanged(extension.arg, row, quotedMask, countedRootSlot, witness);
 			if (arg == null) {
 				return null;
 			}
@@ -124,11 +135,29 @@ final class LmdbNativeNeutralRangeOrder {
 			return false;
 		}
 		for (SlotPlan child : join.children) {
-			if (((PatternPlan) child).range != null) {
+			PatternPlan pattern = physicalPattern(child);
+			if (pattern != null && pattern.range != null) {
 				return true;
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * A membership-equivalent finite domain has the same relation as its fallback pattern plus a local value-set
+	 * predicate. The predicate is part of that child, so the fallback is safe for physical ownership checks while the
+	 * original domain must remain in the selected order. Enumeration-only finite domains are deliberately excluded:
+	 * reordering one could change their multiplicity or encounter order.
+	 */
+	private static PatternPlan physicalPattern(SlotPlan child) {
+		if (child instanceof PatternPlan pattern) {
+			return pattern;
+		}
+		if (child instanceof MultiValuePatternPlan domain && domain.membershipEquivalent && domain.fallback != null
+				&& domain.fallbackFilter != null) {
+			return domain.fallback;
+		}
+		return null;
 	}
 
 	/** The same ownership and entry-frame proof used by ordinary neutral range reordering. */
@@ -157,7 +186,8 @@ final class LmdbNativeNeutralRangeOrder {
 			return false;
 		}
 		for (int index = 0; index < join.children.length; index++) {
-			if (!(join.children[index] instanceof PatternPlan pattern) || pattern.accessProfile == null
+			PatternPlan pattern = physicalPattern(join.children[index]);
+			if (pattern == null || pattern.accessProfile == null
 					|| pattern.accessSource != physical
 					|| pattern.readOnlyMask() != 0L || pattern.statementOrder != null || pattern.namedContextScope
 					|| pattern.contexts.isEmpty() || pattern.contexts.isFixed() || pattern.c.hasSlot()
@@ -196,13 +226,15 @@ final class LmdbNativeNeutralRangeOrder {
 	 * estimates do not prove overlap between key domains, and this comparison assigns no additional saving for early
 	 * witness success. The latter is a benefit only if lowering proves it safe.
 	 */
-	private static SlotPlan[] cheaperDistinctRootOrder(MultiJoinPlan join, RowState row, long mask, int rootSlot) {
+	private static SlotPlan[] distinctRootOrder(MultiJoinPlan join, RowState row, long mask, int rootSlot,
+			boolean witness) {
 		SlotPlan[] children = join.children;
 		for (int left = 0; left < children.length; left++) {
-			PatternPlan first = (PatternPlan) children[left];
+			PatternPlan first = physicalPattern(children[left]);
 			for (int right = left + 1; right < children.length; right++) {
-				PatternPlan second = (PatternPlan) children[right];
-				if (!first.canCommuteWith(second) || !second.canCommuteWith(first)) {
+				PatternPlan second = physicalPattern(children[right]);
+				if (first == null || second == null || !first.canCommuteWith(second)
+						|| !second.canCommuteWith(first)) {
 					return null;
 				}
 			}
@@ -217,8 +249,8 @@ final class LmdbNativeNeutralRangeOrder {
 		int rootIndex = -1;
 		double rootWork = Double.POSITIVE_INFINITY;
 		for (int index = 0; index < children.length; index++) {
-			PatternPlan pattern = (PatternPlan) children[index];
-			if (!enumeratesCountedRoot(pattern, rootSlot)) {
+			PatternPlan pattern = physicalPattern(children[index]);
+			if (pattern == null || !enumeratesCountedRoot(pattern, rootSlot)) {
 				continue;
 			}
 			double work = LmdbNativeWork.expectedWork(pattern, row, mask);
@@ -255,6 +287,19 @@ final class LmdbNativeNeutralRangeOrder {
 			candidate[depth] = children[best];
 			used[best] = true;
 			bound |= candidate[depth].producedMask();
+		}
+		if (witness) {
+			// Once reached from a preceding stored endpoint, membership reads the same multiset without an
+			// independent VALUES enumerator inside the witness. Lowering still has to prove first-hit semantics.
+			long available = candidate[0].producedMask();
+			for (int depth = 1; depth < candidate.length; depth++) {
+				SlotPlan child = candidate[depth];
+				if ((available & child.producedMask()) != 0L) {
+					candidate[depth] = MultiValuePatternPlan.asMembershipRestriction(child);
+				}
+				available |= child.producedMask();
+			}
+			return candidate;
 		}
 		if (Arrays.equals(candidate, children)) {
 			return null;

@@ -34,19 +34,24 @@ final class PackedCostAlgebra {
 	int compose(CompositionMode mode, int localVectorId, int[] childVectorIds, int childOffset, int childCount,
 			long invocationCount, PackedProviderWork work, PackedProviderMemory memory, long resultBytes) {
 		return compose(mode, localVectorId, childVectorIds, childOffset, childCount, invocationCount, work, memory,
-				resultBytes, false);
+				resultBytes, false, false);
 	}
 
 	/** Unknown execution/lifetime relationships permit only the additive axes to be composed. */
 	int composeAdditiveOnly(int localVectorId, int[] childVectorIds, PackedProviderWork work,
 			PackedProviderMemory memory, long resultBytes) {
 		return compose(CompositionMode.SEQUENTIAL_SUM, localVectorId, childVectorIds, 0, childVectorIds.length, 1L,
-				work, memory, resultBytes, true);
+				work, memory, resultBytes, true, false);
+	}
+
+	/** A physical program has no proof that its operator releases its working set before child execution. */
+	int composeCompletedProgram(int local, int[] children, int count) {
+		return compose(CompositionMode.SEQUENTIAL_SUM, local, children, 0, count, 1L, null, null, 0L, false, true);
 	}
 
 	private int compose(CompositionMode mode, int localVectorId, int[] childVectorIds, int childOffset, int childCount,
 			long invocationCount, PackedProviderWork work, PackedProviderMemory memory, long resultBytes,
-			boolean additiveOnly) {
+			boolean additiveOnly, boolean unknownLifetimes) {
 		if (mode == null || childVectorIds == null || childOffset < 0 || childCount < 0
 				|| childOffset > childVectorIds.length - childCount || invocationCount < 0L) {
 			throw new IllegalArgumentException("invalid cost composition request");
@@ -59,6 +64,10 @@ final class PackedCostAlgebra {
 		for (int dimensionId = 1; dimensionId <= PackedCostDimensionRegistry.dimensionCount(); dimensionId++) {
 			admit(work, 1L);
 			PackedCostDimensionRegistry.Dimension dimension = PackedCostDimensionRegistry.dimension(dimensionId);
+			if (unknownLifetimes && dimensionId == PackedCostDimensionRegistry.PEAK_MEMORY_BYTES) {
+				composeProgramPeak(localVectorId, childVectorIds, childOffset, childCount, dimensionId);
+				continue;
+			}
 			if (additiveOnly && dimension.aggregation() != Aggregation.ADDITIVE
 					|| !dimension.legalModes().contains(mode)) {
 				continue;
@@ -77,6 +86,30 @@ final class PackedCostAlgebra {
 			}
 		}
 		return work == null ? vectors.internBuilder() : vectors.internBuilder(work, memory, resultBytes);
+	}
+
+	/**
+	 * Unspecified lifetimes admit overlap. The largest priced contribution is a lower envelope for the working
+	 * set; a finite ceiling requires every participant. Neither an unsized child nor an open upper endpoint
+	 * can justify a dominance proof against another partially priced program.
+	 */
+	private void composeProgramPeak(int local, int[] children, int offset, int count, int axis) {
+		boolean any = false;
+		double lower = 0, point = 0, upper = 0;
+		for (int ordinal = -1; ordinal < count; ordinal++) {
+			int vector = ordinal < 0 ? local : children[offset + ordinal];
+			if (vectors.isKnown(vector, axis)) {
+				any = true;
+				lower = Math.max(lower, vectors.lower(vector, axis));
+				point = Math.max(point, vectors.point(vector, axis));
+				upper = saturatedAdd(upper, vectors.upper(vector, axis));
+			} else {
+				upper = Double.POSITIVE_INFINITY;
+			}
+		}
+		if (any) {
+			vectors.setBuilderInterval(axis, lower, point, upper, PackedCostVectorArena.MIXED_LINEAGE_ID);
+		}
 	}
 
 	private boolean composeDimension(CompositionMode mode, Aggregation aggregation, int localVectorId,
@@ -253,6 +286,9 @@ final class PackedCostAlgebra {
 	}
 
 	private static double saturatedAdd(double left, double right) {
+		if (left == Double.POSITIVE_INFINITY || right == Double.POSITIVE_INFINITY) {
+			return Double.POSITIVE_INFINITY;
+		}
 		return left > Double.MAX_VALUE - right ? Double.MAX_VALUE : left + right;
 	}
 

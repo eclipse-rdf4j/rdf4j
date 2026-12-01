@@ -216,21 +216,7 @@ final class PackedOptionalAlternatives {
 	}
 
 	private boolean safeNode(int expressionId, boolean entry) {
-		int flags = PackedNodeMetadataArena.structuralScopeFlags(relations.semanticScopeId(expressionId));
-		if (entry) {
-			// Moving this entire pure subtree preserves its entry marker. Nested scope boundaries are not crossed.
-			flags &= ~PackedNodeMetadataArena.VARIABLE_SCOPE_CHANGE;
-		}
-		return flags == 0 && relations.executionDomainId(expressionId) == 0
-				&& relations.occurrenceId(expressionId) == 0
-				&& metadata.relationRequiredInputNames(expressionId) == 0
-				&& metadata.relationProtectedInputNames(expressionId) == 0
-				&& metadata.relationNullableInputNames(expressionId) == 0
-				&& metadata.relationIndependentOutputNames(expressionId) == 0
-				&& metadata.relationOrdinaryWriteNames(expressionId) == 0
-				// Original encoded rows carry an explicit replay audit. Rewalking an over-cap OPTIONAL spine would
-				// otherwise add quadratic work before the bounded chain traversal can reject it.
-				&& metadata.relationReplaySafety(expressionId) == 2;
+		return metadata.isPureRewriteInput(relations, expressionId, entry);
 	}
 
 	private FactorFacts facts(int expressionId, boolean entry, int depth) {

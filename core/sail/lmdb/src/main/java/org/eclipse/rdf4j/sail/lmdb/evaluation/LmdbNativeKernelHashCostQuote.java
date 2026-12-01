@@ -101,7 +101,8 @@ final class LmdbNativeKernelHashCostQuote {
 		OptionalLong fallbackCeiling = replayCeiling(plan.probe, plan.build, row, workers, target);
 		LmdbNativeCostVector build = buildVector(plan, row, rowFeature);
 		LmdbNativeCostVector producer = probeVector(plan, row, rowFeature, probeRows, outputRows);
-		LmdbNativeAccessFacts probeFacts = LmdbNativeAccessFacts.forPattern(plan.probe, row.source);
+		LmdbNativeAccessFacts probeFacts = LmdbNativeAccessFacts.forPattern(plan.probe, row.source,
+				row.encounterOrderRequired);
 		if (adjacencyRoot && probeFacts != null
 				&& probeFacts.quote(plan.probe.physicalMask(0L))
 						.selectedSource() == LmdbNativeAccessFacts.Source.ADJACENCY) {
@@ -287,7 +288,7 @@ final class LmdbNativeKernelHashCostQuote {
 	}
 
 	private static LmdbNativeCostVector scanPattern(PatternPlan pattern, RowState row, long mask, Feature rowFeature) {
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row.source, row.encounterOrderRequired);
 		double rows = LmdbNativeCostVectors.rows(pattern, row, mask);
 		if (facts == null || !finite(rows)) {
 			return LmdbNativeCostVectors.unbounded();

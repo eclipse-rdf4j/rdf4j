@@ -48,6 +48,8 @@ final class NativePrimitiveInputSemantics {
 	static final NativePrimitiveInputSemantics NONE = new NativePrimitiveInputSemantics();
 	private final Set<String> targets;
 	private final boolean semantic, fullRow;
+	/** Native only for an invocation without any binding; see {@link #prepare}. */
+	private final boolean emptyInvocationOnly;
 	private final TupleExpr argument;
 	private final NativeSemanticOriginStep fallback;
 	private final Map<String, String> mentionedNames;
@@ -61,6 +63,7 @@ final class NativePrimitiveInputSemantics {
 		targets = Set.of();
 		semantic = false;
 		fullRow = false;
+		emptyInvocationOnly = false;
 		argument = null;
 		fallback = null;
 		mentionedNames = Map.of();
@@ -68,8 +71,10 @@ final class NativePrimitiveInputSemantics {
 	}
 
 	private NativePrimitiveInputSemantics(Set<String> targets, boolean semantic, boolean fullRow,
-			TupleExpr argument, NativeSemanticOriginStep fallback, TupleExprs.ConditionBindingDomain observations) {
+			TupleExpr argument, NativeSemanticOriginStep fallback, TupleExprs.ConditionBindingDomain observations,
+			boolean emptyInvocationOnly) {
 		this.targets = Set.copyOf(targets);
+		this.emptyInvocationOnly = emptyInvocationOnly;
 		this.semantic = semantic;
 		this.fullRow = fullRow;
 		this.argument = argument;
@@ -85,6 +90,17 @@ final class NativePrimitiveInputSemantics {
 	/** Null means this rewritten unit has no pinned source correspondence; compilation must decline. */
 	static NativePrimitiveInputSemantics prepare(TupleExpr owner, QueryEvaluationContext context,
 			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
+		return prepare(owner, context, strategy, source, false);
+	}
+
+	/** The sealed dispatcher admits only a plain, empty invocation of the original projection. */
+	static NativePrimitiveInputSemantics prepareSealedProjection(Projection owner, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source) {
+		return prepare(owner, context, strategy, source, true);
+	}
+
+	private static NativePrimitiveInputSemantics prepare(TupleExpr owner, QueryEvaluationContext context,
+			LmdbNativeEvaluationStrategy strategy, NativeLmdbQuerySource source, boolean sealedProjection) {
 		if (strategy == null || owner == null) {
 			return NONE;
 		}
@@ -110,15 +126,27 @@ final class NativePrimitiveInputSemantics {
 		// A known whole-subtree domain proves each descendant's domain is known. Reuse this one
 		// traversal for the closed assignment family instead of rescanning every nested argument.
 		// An unknown whole domain retains the original narrower per-assignment check.
-		var observations = TupleExprs.tupleBindingObservationDomain(argument);
+		var observations = sealedProjection ? TupleExprs.tupleBindingObservationDomain(argument, facts)
+				: TupleExprs.tupleBindingObservationDomain(argument);
+		// A SERVICE has an unknown observation domain because its backend may read invocation bindings its pattern
+		// does not mention. An invocation without any binding has none to read, so an assignment whose only unknown
+		// is a SERVICE needs the semantic component for every other invocation, and not for that one.
+		boolean observationsKnown = observations.known() || TupleExprs
+				.tupleBindingObservationDomain(NativeSealedProjection.withoutServices(argument))
+				.known();
 		Set<String> targets = new HashSet<>();
-		boolean semantic = false;
+		boolean semantic = false, emptyInvocationOnly = sealedProjection;
 		for (Extension extension : assignments) {
 			var inputs = facts.outputFacts(extension.getArg());
 			var frame = facts.contextAt(extension);
+			boolean unknown = !observations.known()
+					&& !TupleExprs.tupleBindingObservationDomain(extension.getArg()).known();
+			boolean serviceOnly = unknown && (observationsKnown || TupleExprs
+					.tupleBindingObservationDomain(NativeSealedProjection.withoutServices(extension.getArg()))
+					.known());
 			semantic |= extension.getClass() != Extension.class || !inputs.possibleOutputsKnown()
-					|| !frame.bindingDomainKnown()
-					|| !observations.known() && !TupleExprs.tupleBindingObservationDomain(extension.getArg()).known();
+					|| !frame.bindingDomainKnown() || unknown && !serviceOnly;
+			emptyInvocationOnly |= serviceOnly;
 			Set<String> written = new HashSet<>();
 			for (var assignment : extension.getElements()) {
 				String target = assignment.getName();
@@ -177,7 +205,8 @@ final class NativePrimitiveInputSemantics {
 			// column cannot alternate between actual null membership and absence. No metadata enters row equality.
 			semantic |= scope[0] || !outputs.guaranteedOutputs().containsAll(nullMappings);
 		}
-		return new NativePrimitiveInputSemantics(targets, semantic, fullRow, argument, fallback, observations);
+		return new NativePrimitiveInputSemantics(targets, semantic, fullRow, argument, fallback, observations,
+				emptyInvocationOnly);
 	}
 
 	/** Only the original guarded assignment owner can certify this exact closed target set. */
@@ -194,7 +223,7 @@ final class NativePrimitiveInputSemantics {
 		if (this == NONE) {
 			return false;
 		}
-		if (semantic) {
+		if (semantic || emptyInvocationOnly && !NativeSealedProjection.emptyFrame(input)) {
 			return true;
 		}
 		BindingSetOrigin origin = BindingSetOrigin.of(input);

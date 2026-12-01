@@ -28,6 +28,8 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 
 /** Prices a certified join in estimated row visits plus cursor opens. No estimate participates in proof admission. */
@@ -205,6 +207,10 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		var pattern = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
 				operand(original.getSubjectVar(), row),
 				operand(original.getPredicateVar(), row), operand(original.getObjectVar(), row), operand(graph, row));
+		// The detached probe is a physical named-context pattern: its context var already carries the GRAPH selector,
+		// so no ambient GRAPH overrides it. Without this proof planning-graph authority is UNKNOWN and storage-backed
+		// statistics decline to answer from index evidence.
+		PlanningGraphDomains.attach(pattern, PlanningGraphDomain.defaultGraph());
 		return Math.max(0, stats.getCardinality(pattern));
 	}
 

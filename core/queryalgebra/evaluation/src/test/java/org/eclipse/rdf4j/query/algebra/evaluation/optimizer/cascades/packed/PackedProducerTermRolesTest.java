@@ -28,7 +28,9 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.AnnotationTripleRef;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
@@ -51,6 +53,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -139,16 +142,16 @@ class PackedProducerTermRolesTest {
 	}
 
 	@Test
-	void arbitraryPathAddsItsFixedConstantEndpointName() {
+	void arbitraryPathDoesNotBindItsFixedConstantEndpoint() {
 		ArbitraryLengthPath path = new ArbitraryLengthPath(Var.of("start", S, true, true),
 				new StatementPattern(Var.of("start", S, true, true), Var.of("fixedP", P, true, true), Var.of("end")),
 				Var.of("end"), 1L);
 		List<BindingSet> actual = evaluate(path, EmptyBindingSet.getInstance(), source(), new TupleFunctionRegistry());
 		assertThat(actual).singleElement().satisfies(row -> {
-			assertThat(row.getValue("start")).isEqualTo(S);
+			assertThat(row.hasBinding("start")).isFalse();
 			assertThat(row.getValue("end")).isEqualTo(O);
 		});
-		assertPackedOutputProofs(path, actual, Set.of("start", "end"));
+		assertPackedOutputProofs(path, actual, Set.of("end"));
 	}
 
 	@ParameterizedTest
@@ -164,7 +167,16 @@ class PackedProducerTermRolesTest {
 		assertPackedOutputProofs(path, actual, Set.of("start", "end", "stepPredicate", "graph"));
 		PackedQuery query = PackedQueryCodec.encode(path.clone());
 		Set<String> assured = Set.copyOf(query.bindingNames(query.relAssuredMaskId(query.rootRelId())));
-		assertThat(assured).containsExactlyInAnyOrder("start", "end", "graph");
+		assertThat(assured).containsExactlyInAnyOrder("start", "end");
+		assertThat(actual).allSatisfy(row -> assertThat(row.getValue("graph")).isEqualTo(G));
+
+		SimpleDataset defaultAsNamed = new SimpleDataset();
+		defaultAsNamed.addNamedGraph(RDF4J.NIL);
+		List<BindingSet> defaultRows = evaluate(path, EmptyBindingSet.getInstance(), source(),
+				new TupleFunctionRegistry(), defaultAsNamed);
+		assertThat(defaultRows).isNotEmpty();
+		assertThat(defaultRows).allSatisfy(row -> assertThat(row.getValue("graph")).isNull());
+		assertPackedOutputProofs(path, defaultRows, Set.of("start", "end", "stepPredicate", "graph"));
 		if (minimumLength == 0L) {
 			assertThat(actual).anySatisfy(row -> assertThat(row.hasBinding("stepPredicate")).isFalse());
 		} else {
@@ -255,7 +267,12 @@ class PackedProducerTermRolesTest {
 
 	private static List<BindingSet> evaluate(TupleExpr expr, BindingSet input, TripleSource source,
 			TupleFunctionRegistry functions) {
-		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(source, null, null, 0L,
+		return evaluate(expr, input, source, functions, null);
+	}
+
+	private static List<BindingSet> evaluate(TupleExpr expr, BindingSet input, TripleSource source,
+			TupleFunctionRegistry functions, Dataset dataset) {
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(source, dataset, null, 0L,
 				new EvaluationStatistics(), false, functions);
 		try (var rows = strategy.precompile(expr.clone()).evaluate(input)) {
 			return QueryResults.asList(rows);

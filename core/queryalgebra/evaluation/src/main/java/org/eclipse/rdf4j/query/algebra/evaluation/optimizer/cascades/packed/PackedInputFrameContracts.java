@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -196,6 +197,17 @@ final class PackedInputFrameContracts {
 			Set<String> matchedOutputs = new HashSet<>(analysis.outputFacts(binary.getLeftArg()).guaranteedOutputs());
 			matchedOutputs.addAll(analysis.outputFacts(binary.getRightArg()).guaranteedOutputs());
 			addOwnScalarReads(result, expression, matchedOutputs);
+		} else if (expression instanceof MultiProjection projection) {
+			result.addAll(reads(projection.getArg()));
+			// Each branch projects the incoming row when its argument did not produce the source locally.
+			Set<String> local = analysis.outputFacts(projection.getArg(), analysis.rootContext()).guaranteedOutputs();
+			for (ProjectionElemList branch : projection.getProjections()) {
+				for (ProjectionElem element : branch.getElements()) {
+					if (!local.contains(element.getName())) {
+						result.add(element.getName());
+					}
+				}
+			}
 		} else if (expression instanceof UnaryTupleOperator unary) {
 			result.addAll(reads(unary.getArg()));
 			addOwnScalarReads(result, expression, analysis.outputFacts(unary.getArg()).guaranteedOutputs());

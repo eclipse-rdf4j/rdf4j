@@ -272,8 +272,11 @@ class LmdbNativeKernelRangeTest {
 				+ "}";
 
 		try (SailRepositoryConnection connection = repository.getConnection()) {
+			// The planner proves the stored domain of ?score and replaces the range FILTER by its exact values
+			// (packed-finite-filter-values / packed-predicate-range-anchor); the native engine then drives the pattern
+			// by one index probe per proven value instead of one range scan over the same keys.
 			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
-					.contains("range=posc[low=");
+					.contains("ExactDomainDrive(slot=?score", "access=per-value-index");
 		}
 	}
 
@@ -290,19 +293,25 @@ class LmdbNativeKernelRangeTest {
 
 		assertThat(genericCount(query)).isEqualTo(expectedCount);
 		assertThat(nativeCount(query)).isEqualTo(expectedCount);
+		if (expectedCount == 0L) {
+			// The planner proves this range empty from the stored predicate-object domain: there is no input for
+			// the metadata specialist to scan, so no adjacency aggregate is planned.
+			return;
+		}
 		assertAdjacencyCandidate(query);
 		LmdbPrefixRunPlan.resetMetrics();
 		assertThat(((Literal) rows(query, true, "adjacencyAggregate").getFirst().getValue("c"))
 				.longValue())
 						.as("the prefix aggregate must not replace a ranged plane with its unfiltered row total")
 						.isEqualTo(expectedCount);
+		// The planner replaces the range by the exact stored values of the object, so the specialist sums one
+		// incoming fiber per value instead of streaming one range-bounded root scan.
 		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get())
-				.as("the object range must bound the incoming OSC root stream")
+				.as("each exact object value opens its incoming OSC fiber")
 				.isPositive();
 		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isZero();
 		assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isZero();
 		assertThat(LmdbPrefixRunPlan.CONTEXT_VALUES_DECODED.get()).isZero();
-		assertThat(LmdbPrefixRunPlan.RANGE_BOUNDED_EXECUTIONS.get()).isPositive();
 	}
 
 	@Test
@@ -321,10 +330,11 @@ class LmdbNativeKernelRangeTest {
 		LmdbPrefixRunPlan.resetMetrics();
 		assertThat(rows(query, true, "adjacencyAggregate").stream().map(LmdbNativeKernelRangeTest::render).sorted())
 				.containsExactlyElementsOf(expected);
-		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isPositive();
-		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
+		// The planner replaces the neighbor range residual by the exact stored object values, so the specialist reads
+		// each value's incoming fiber and groups its subjects, instead of streaming outgoing roots against a range.
+		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isPositive();
+		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isZero();
 		assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isPositive();
-		assertThat(LmdbPrefixRunPlan.RANGE_BOUNDED_EXECUTIONS.get()).isPositive();
 	}
 
 	@Test

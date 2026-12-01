@@ -72,7 +72,7 @@ class NativeBGPGuardOriginTest {
 
 	@ParameterizedTest(name = "{0}, experimental={1}, frame={2}, typed={3}")
 	@MethodSource("mappedCases")
-	void realBoundGuardAlgorithmsPreserveTheirActualProducerEvents(String route, boolean experimental, String frame,
+	void guardJoinsPreserveTheirActualProducerEvents(String route, boolean experimental, String frame,
 			boolean typed) {
 		Join join;
 		if (route.equals("LEFT") || route.equals("HASH")) {
@@ -88,15 +88,8 @@ class NativeBGPGuardOriginTest {
 		}
 		QueryRoot root = new QueryRoot(new Projection(join, new ProjectionElemList(new ProjectionElem("x"))));
 		BindingSet input = input(frame, false);
-		String algorithm = !experimental ? route.equals("HASH") ? "HashJoinIteration" : "JoinIterator"
-				: switch (route) {
-				case "HASH" -> "HashJoinIteration";
-				case "LEFT" -> frame.equals("ABSENT") ? "JoinIterator" : "BoundStatementPatternLeftJoinIteration";
-				case "RIGHT" -> "BoundStatementPatternJoinIteration";
-				default -> "BoundStatementPatternGuardJoinIteration";
-				};
-		boolean local = !frame.equals("UNTRACKED") || experimental && !route.equals("HASH");
-		assertParity(root, input, experimental, typed, algorithm, Set.of("x"), local, false);
+		String algorithm = route.equals("HASH") ? "HashJoinIteration" : "JoinIterator";
+		assertParity(root, input, experimental, typed, algorithm, Set.of("x"), false);
 	}
 
 	static Stream<Arguments> constantCases() {
@@ -113,8 +106,7 @@ class NativeBGPGuardOriginTest {
 		Join join = new Join(pattern(0, true), pattern(1, true));
 		QueryRoot root = new QueryRoot(join); // No closing projection is allowed to discard the hidden producer names.
 		assertParity(root, input(frame, true), experimental, typed,
-				experimental ? "BoundStatementPatternLeftJoinIteration" : "JoinIterator",
-				Set.of("_s0", "_p0", "_o0", "_s1", "_p1", "_o1"), experimental || !frame.equals("UNTRACKED"), true);
+				"JoinIterator", Set.of("_s0", "_p0", "_o0", "_s1", "_p1", "_o1"), true);
 	}
 
 	private static StatementPattern pattern(int n, boolean constantOnly) {
@@ -142,7 +134,7 @@ class NativeBGPGuardOriginTest {
 	}
 
 	private static void assertParity(QueryRoot root, BindingSet input, boolean experimental, boolean typed,
-			String algorithm, Set<String> produced, boolean local, boolean empty) {
+			String algorithm, Set<String> produced, boolean empty) {
 		Source source = new Source();
 		QueryExecutionPolicy policy = QueryExecutionPolicy.of(experimental);
 		var context = new QueryEvaluationContext.Minimal((Dataset) null);
@@ -162,10 +154,21 @@ class NativeBGPGuardOriginTest {
 		Join actualJoin = (Join) (empty ? oracle.getArg() : ((Projection) oracle.getArg()).getArg());
 		assertEquals(algorithm, actualJoin.getAlgorithmName(),
 				"real ordinary runtime branch precedes the origin assertion");
+		assertFalse(futureEntry(expected.getFirst()), "the result has an origin before any later request entry");
+		MapBindingSet parameters = new MapBindingSet();
+		Value external = BindingSetOrigin.of(input).parameterValue("external");
+		if (external != null) {
+			parameters.addBinding("external", external);
+		}
+		assertEquals(parameters, materialized(expected.getFirst(), context),
+				"the external parameter survives, and removing x cannot manufacture a request parameter");
 		for (String name : produced) {
 			// An empty mapping uses a fresh SP conversion, so the right row owns its declared constants but
 			// does not inherit unrelated hidden LOCAL flags from the left empty row. Parameter maps are separate.
-			boolean expectedLocal = empty ? actualJoin.getRightArg().getBindingNames().contains(name) : local;
+			// A fully bound legacy invocation can return its unchanged, untracked input. A genuine write
+			// or a tracked invocation records the producer event for the projected name.
+			boolean expectedLocal = empty ? actualJoin.getRightArg().getBindingNames().contains(name)
+					: !input.hasBinding(name) || BindingSetOrigin.isTrackedInput(input);
 			assertEquals(expectedLocal, BindingSetOrigin.of(expected.getFirst()).isLocal(name), "ordinary " + name);
 		}
 		var initial = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);

@@ -1114,6 +1114,7 @@ final class StatementPatternExistsFilter implements NativeBooleanFilter {
 final class ExistsFilter implements NativeBooleanFilter {
 	final SlotPlan subPlan;
 	final NativeExistsPatternCursor.Plan existsPlan;
+	private final long finiteWitnessInputs;
 	private final NativeWorkerPlanBinder workerBinding;
 	/** Null retains the caller's complete row; otherwise this witness owns an exact projected native input frame. */
 	final Set<String> retainedBindingNames;
@@ -1138,6 +1139,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 		this.retainedBindingNames = retainedBindingNames == null ? null : Set.copyOf(retainedBindingNames);
 		this.workerBinding = workerBinding;
 		this.existsPlan = NativeExistsPatternCursor.plan(subPlan);
+		this.finiteWitnessInputs = subPlan instanceof MultiJoinPlan join ? join.finiteWitnessInputs() : 0L;
 		long readMask = memoReadMask(subPlan);
 		this.memoSlots = readMask < 0L ? null : slotsOf(readMask);
 	}
@@ -1203,7 +1205,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			}
 		}
 		if (memoSlots == null) {
-			return exists(row);
+			return exists(row, state);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1211,7 +1213,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int marked = state.markProbe != null ? state.markProbe.test(row) : PatternMembershipProbe.NOT_APPLICABLE;
-		boolean result = marked >= 0 ? marked == 1 : exists(row);
+		boolean result = marked >= 0 ? marked == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1240,7 +1242,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 				}
 				return result;
 			}
-			return exists(row);
+			return exists(row, state);
 		}
 		KeyedMatches memo = state.memo();
 		Boolean cached = memo.memoGet(row.slots, memoSlots);
@@ -1248,7 +1250,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int served = state.adjacencyProbe.test(row, -1L);
-		boolean result = served >= 0 ? served == 1 : exists(row);
+		boolean result = served >= 0 ? served == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1299,7 +1301,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int marked = state.markProbe != null ? state.markProbe.test(row) : PatternMembershipProbe.NOT_APPLICABLE;
-		boolean result = marked >= 0 ? marked == 1 : exists(row);
+		boolean result = marked >= 0 ? marked == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1322,7 +1324,7 @@ final class ExistsFilter implements NativeBooleanFilter {
 			return cached;
 		}
 		int served = state.adjacencyProbe.test(row, -1L);
-		boolean result = served >= 0 ? served == 1 : exists(row);
+		boolean result = served >= 0 ? served == 1 : exists(row, state);
 		if (state.membershipProbe != null) {
 			state.membershipProbe.recordDirectResult(result);
 		}
@@ -1331,6 +1333,10 @@ final class ExistsFilter implements NativeBooleanFilter {
 	}
 
 	boolean exists(RowState row) {
+		return exists(row, null);
+	}
+
+	private boolean exists(RowState row, State state) {
 		if (memoSlots == null) {
 			// Hidden entry reads (notably independent SELECT operands) need an immutable witness entry. Proven
 			// row-local probes below keep their existing current-slot path and allocation shape.
@@ -1341,15 +1347,21 @@ final class ExistsFilter implements NativeBooleanFilter {
 				if (!LmdbNativeAggregateCompiler.initializeRow(input, input.base, input.source, input.layout)) {
 					return false;
 				}
-				return existsInScope(input);
+				return existsInScope(input, state);
 			} finally {
 				input.closeDecodedInputs();
 			}
 		}
-		return existsInScope(row);
+		return existsInScope(row, state);
 	}
 
-	private boolean existsInScope(RowState row) {
+	SlotPlan witnessInput(RowState row, long mask) {
+		long entry = mask & finiteWitnessInputs;
+		return entry == 0 || row == null || row.encounterOrderRequired ? subPlan
+				: ((MultiJoinPlan) subPlan).priceFiniteWitness(row, entry);
+	}
+
+	private boolean existsInScope(RowState row, State state) {
 		long previousLexicalInput = row.enterLexicalScope(row.boundMask());
 		try {
 			if (existsPlan != null) {
@@ -1357,7 +1369,12 @@ final class ExistsFilter implements NativeBooleanFilter {
 					return cursor.exists();
 				}
 			}
-			try (RowCursor cursor = subPlan.open(row)) {
+			long mask = row.boundMask() & finiteWitnessInputs;
+			SlotPlan selected = subPlan;
+			if (mask != 0 && !row.encounterOrderRequired) {
+				selected = state == null ? witnessInput(row, mask) : state.orderedInput(row, mask);
+			}
+			try (RowCursor cursor = selected.open(row)) {
 				return cursor.next();
 			}
 		} catch (IOException e) {
@@ -1383,6 +1400,32 @@ final class ExistsFilter implements NativeBooleanFilter {
 		RowState projected;
 		BindingSet projectedFromBase;
 		NativeLmdbQuerySource projectedFromSource;
+
+		// Shape-based prices use this execution's reader statistics. Keep one decision per borrowed entry frame.
+		private NativeLmdbQuerySource orderedSource;
+		private long orderedMask;
+		private long orderedSyntheticMask;
+		private SlotPlan orderedPlan;
+
+		SlotPlan orderedInput(RowState row, long mask) {
+			long syntheticMask = 0L;
+			if (row.source instanceof SyntheticValueSource synthetic) {
+				// A computed term outside the dictionary can rule out the probe before opening its cursor.
+				for (long remaining = mask; remaining != 0L; remaining &= remaining - 1) {
+					int slot = Long.numberOfTrailingZeros(remaining);
+					if (synthetic.synthetic(row.slots[slot])) {
+						syntheticMask |= 1L << slot;
+					}
+				}
+			}
+			if (orderedSource != row.source || orderedMask != mask || orderedSyntheticMask != syntheticMask) {
+				orderedPlan = witnessInput(row, mask);
+				orderedSource = row.source;
+				orderedMask = mask;
+				orderedSyntheticMask = syntheticMask;
+			}
+			return orderedPlan;
+		}
 
 		RowState conditionInput(RowState row) {
 			if (retainedBindingNames == null) {
@@ -1440,6 +1483,8 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	final long[] accepted;
 	final Value[] queryValues;
 	final boolean checkBound;
+	/** Present only for a domain built from the stored statement keys of exact probes. */
+	private final LongHashSet storedIds;
 	/** Worker-confined fallback for raw worker sources that do not carry a NativeExecutionContext. */
 	final State workerState;
 
@@ -1452,16 +1497,32 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	}
 
 	ValueSetFilter(NativeLmdbQuerySource source, int slot, long[] accepted, Value[] queryValues, boolean checkBound) {
-		this(slot, accepted, queryValues, checkBound, false);
+		this(slot, accepted, queryValues, checkBound, false, null);
 	}
 
 	private ValueSetFilter(int slot, long[] accepted, Value[] queryValues, boolean checkBound,
-			boolean workerConfined) {
+			boolean workerConfined, LongHashSet storedIds) {
 		this.slot = slot;
 		this.accepted = accepted;
 		this.queryValues = queryValues;
 		this.checkBound = checkBound;
-		this.workerState = workerConfined ? new State(accepted.length) : null;
+		this.storedIds = storedIds;
+		this.workerState = workerConfined && storedIds == null ? new State(accepted.length) : null;
+	}
+
+	/** A membership restriction can replace the UNION of exact statement probes only when the keys are unique. */
+	static ValueSetFilter uniqueStoredIds(int slot, long[] keys) {
+		var ids = new LongHashSet(keys.length);
+		for (long key : keys) {
+			if (!ids.add(key)) {
+				return null;
+			}
+		}
+		return new ValueSetFilter(slot, keys, null, true, false, ids);
+	}
+
+	boolean matchesStoredIds() {
+		return storedIds != null;
 	}
 
 	@Override
@@ -1494,7 +1555,7 @@ final class ValueSetFilter implements NativeBooleanFilter {
 
 	@Override
 	public ValueSetFilter forkForParallelWorker() {
-		return new ValueSetFilter(slot, accepted, queryValues, checkBound, true);
+		return storedIds != null ? this : new ValueSetFilter(slot, accepted, queryValues, checkBound, true, null);
 	}
 
 	@Override
@@ -1505,6 +1566,9 @@ final class ValueSetFilter implements NativeBooleanFilter {
 	private boolean acceptId(long id, NativeLmdbQuerySource source, int positionMask) {
 		if (checkBound && id == UNKNOWN) {
 			return false;
+		}
+		if (storedIds != null) {
+			return storedIds.contains(id);
 		}
 		for (long candidate : accepted) {
 			if (candidate == id && safeResourceId(candidate)) {

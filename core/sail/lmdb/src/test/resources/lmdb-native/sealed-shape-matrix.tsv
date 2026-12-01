@@ -1,0 +1,182 @@
+shape	route	reason
+optional	sealed	
+optional with condition	sealed	
+union	native	
+computed bind on the spine	sealed	
+nested optional	sealed	
+select star over optional	sealed	
+alias projection over optional	sealed	
+union: arms with a filter and a bind over their own variables	refused	NO_BRANCH_WITNESS
+union: an arm bind reading an outer variable	refused	EXTENSION_SHAPE
+union: constant binds in empty groups	native	
+union: a constant bind in one arm	sealed	
+union: nested unions with optional	sealed	
+filter: constant compare beside optional	sealed	
+filter: null-rejecting on the optional variable	native	
+filter: not bound	sealed	
+filter: not bound or compare	sealed	
+filter: inside a union arm	native	
+filter: over a union	native	
+filter: two variables	native	
+filter: two variables beside optional	sealed	
+filter: regex beside optional	sealed	
+filter: IN beside optional	sealed	
+filter: term kind beside optional	sealed	
+filter: language beside optional	sealed	
+filter: function call over a pattern join beside optional	sealed	
+filter: function call over a pattern join	native	
+filter: nested group scope	sealed	
+filter: in optional group over two patterns	sealed	
+exists	sealed	
+not exists	sealed	
+exists with an inner filter	sealed	
+exists with a correlated inner filter	sealed	
+not exists with a correlated inner filter beside optional	sealed	
+not exists beside optional	sealed	
+exists in an optional condition	refused	PLAN_RECIPE
+bind: function call	sealed	
+bind: IF	sealed	
+bind: string function that can fail	sealed	
+bind: inside an optional	sealed	
+bind: inside an optional, can fail	sealed	
+bind: inside a union arm	sealed	
+bind: inside a union arm, can fail	refused	NO_BRANCH_WITNESS
+bind: inside an optional, read outside	sealed	
+bind: inside a nested optional	sealed	
+bind: inside both union arms	sealed	
+bind: inside both union arms, can fail	sealed	
+bind: inside a union arm with its own variable, can fail	sealed	
+bind: filter on a computed string	sealed	
+bind: filter comparing a computed number with a stored one	sealed	
+bind: constant	native	
+bind: constant only	native	
+bind: volatile function	refused	EVALUATION_SCOPED
+bind: then filter on the target	sealed	
+bind: below an expression order key	refused	NODE_CLASS:Order
+projection expression over optional	sealed	
+projection expression reading the optional variable	sealed	
+values: joined with a pattern	native	
+values: beside optional	sealed	
+values: with UNDEF	native	
+values: literal values after the pattern	sealed	
+values: inside an optional	sealed	
+values: only	native	
+values: with UNDEF beside optional	sealed	
+values: a language tag in another case	refused	PLAN_NODE_CLASS:GenericEvalPlan
+values: a term no statement has, before optionals	sealed	
+values: UNDEF column before an optional	sealed	
+values: inside a union arm	refused	NO_BRANCH_WITNESS
+values: a row of only UNDEF before a pattern	refused	EMPTY_ROW_RULE
+values: a row of only UNDEF before two patterns	refused	EMPTY_ROW_RULE
+values: a row of only UNDEF after a pattern	refused	EMPTY_ROW_RULE
+values: only, with a row of only UNDEF	sealed	
+values: a row of only UNDEF before a service	refused	EMPTY_ROW_RULE
+bind: a failed bind before a pattern	refused	EMPTY_ROW_RULE
+graph: constant	sealed	
+graph: variable	sealed	
+graph: constant beside optional	sealed	
+graph: variable around optional	sealed	
+graph: variable inside optional	sealed	
+graph: one variable over two groups	sealed	
+graph: name bound by an outer pattern	sealed	
+graph: name bound by an outer pattern, optional graph	sealed	
+graph: filter on the name inside the group	native	
+graph: filter on the name outside the group	sealed	
+graph: bind inside the group	refused	PLAN_RECIPE
+graph: union inside the group	sealed	
+graph: nested groups	sealed	
+graph: the name as a subject inside the group	refused	NODE_CLASS:Graph
+graph: an optional group with the same name	sealed	
+graph: exists inside the group	sealed	
+graph: default-graph pattern joined with a group	sealed	
+dataset: FROM	sealed	
+dataset: FROM NAMED	sealed	one declared named graph
+service: after a pattern	sealed	
+service: only	refused	PLAN_NOT_ROWS
+service: inside an optional	sealed	
+service: before an optional	sealed	
+service: bind over a service value	sealed	
+service: in a union arm	sealed	
+service: before a pattern	sealed	
+service: between two patterns	sealed	
+service: a failed bind before the service	sealed	
+service: a filter over a service value	sealed	
+service: silent	sealed	
+service: silent, the endpoint fails	sealed	
+service: two services with one subject	sealed	
+service: an optional inside the service	sealed	
+service: a service value as the key of a pattern	sealed	
+service: distinct rows	sealed	
+service: a variable endpoint	sealed	
+service: a zero-or-more path after the service	sealed	
+service: inside a minus	refused	NODE_CLASS:Service
+service: inside an exists	refused	NODE_CLASS:Service
+subselect: plain	sealed	
+subselect: distinct	sealed	
+subselect: ordered slice	sealed	
+subselect: with an optional inside	sealed	
+subselect: inside an optional	refused	PLAN_OPTIONAL
+subselect: alias projection	sealed	
+subselect: a hidden inner variable shares an outer name	sealed	
+subselect: computed projection that can fail	sealed	
+subselect: aggregate	sealed	
+subselect: aggregate that can be unbound	sealed	
+subselect: aggregate inside an optional	refused	PLAN_OPTIONAL
+subselect: global aggregate	sealed	
+subselect: global aggregate over nothing	sealed	
+subselect: expression over an aggregate	refused	EXTENSION_SHAPE
+subselect: aggregate with having	sealed	
+minus	sealed	
+minus beside optional	sealed	
+minus with an inner filter	sealed	
+minus without a shared variable	sealed	
+minus in a group beside a pattern	sealed	
+minus in a union arm	sealed	
+minus in an optional	by MINUS implementation	direct: sealed, assured-shared anti-join: refused PLAN_RECIPE
+minus sharing an optional variable	sealed	
+distinct over optional with condition	refused	PLAN_RECIPE
+order: by a variable the projection drops	refused	NODE_CLASS:Order
+order: by an expression over a dropped variable	refused	NODE_CLASS:Order
+ordered slice over optional	sealed	
+ordered offset over union	native	
+ordered slice over a bind target	sealed	
+ordered slice over a bind target, descending with offset	sealed	
+order over optional, unbound keys	sealed	
+ordered slice over union with a bind	sealed	
+ordered slice by an aliased name	sealed	
+order over optional, tied keys	sealed	
+ordered slice over optional, tied keys	sealed	
+ordered slice over a bind target, tied and unbound keys	sealed	
+distinct above an ordered slice over optional	sealed	
+path: one or more	sealed	
+path: zero or more, variable endpoints	sealed	
+path: zero or one, variable endpoints	sealed	
+path: zero or one from a constant	refused	PATH_SHAPE
+path: zero or one beside a pattern	sealed	
+path: zero or one of a graph step	sealed	
+path: zero or more from a constant	sealed	
+path: sequence	native	
+path: alternative	native	
+path: inverse	native	
+path: closure of a sequence	sealed	
+path: closure of mixed directions	sealed	
+path: nested closure	sealed	
+path: nested closure from a constant	sealed	
+path: nested closure of mixed directions	sealed	
+path: nested zero-or-more closure	sealed	
+path: negated property set	native	
+path: closure beside optional	sealed	
+path: zero or more from a term the store does not hold	sealed	
+path: zero or more to a term the store does not hold	sealed	
+path: one or more from a term the store does not hold	sealed	
+key: object-only optional key	sealed	
+key: object-only key over a union	native	
+key: literal constant beside optional	sealed	
+key: literal constant no statement has, beside optional	sealed	
+key: one variable twice in a pattern	sealed	
+aggregate: count over optional	native	
+aggregate: count star over filter	native	
+aggregate: ordered sum	native	
+combination: union, optional, filter and bind	sealed	
+combination: optional over two patterns and a string filter	sealed	
+combination: exists, bind and optional	sealed	

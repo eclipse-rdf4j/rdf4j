@@ -17,16 +17,136 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The deterministic work budget must not latch: one refused optional block marks the search incomplete but leaves the
  * remaining units available to smaller optional blocks and to mandatory completions.
  */
 class PackedSearchBudgetTest {
+
+	@Test
+	void autoBudgetsOptionalLogicalOffersWithoutChangingExplicitReplayUnits() {
+		PackedPlannerLimits limits = new PackedPlannerLimits(1L, Long.MAX_VALUE);
+		PackedSearchBudget explicit = new PackedSearchBudget(limits);
+		assertTrue(explicit.tryOptionalLogicalOffer());
+		assertEquals(0L, explicit.workUnits());
+		assertTrue(explicit.tryConsume());
+
+		PackedSearchBudget auto = new PackedSearchBudget(limits.forAuto());
+		assertTrue(auto.tryOptionalLogicalOffer());
+		assertEquals(1L, auto.workUnits());
+		assertFalse(auto.tryOptionalLogicalOffer());
+		assertEquals(PackedSearchCompletionStatus.INCOMPLETE_WORK_LIMIT, auto.completionStatus());
+	}
+
+	@Test
+	void calibratedAllowanceUsesWholeExecutionAndBounds() {
+		PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(10L, 100L, 30L, 0.5d, 12L);
+		assertEquals(10L, policy.allowance(0L));
+		assertEquals(10L, policy.allowance(30L));
+		assertEquals(40L, policy.allowance(80L));
+		assertEquals(100L, policy.allowance(Long.MAX_VALUE));
+		assertEquals(100L, policy.allowance(-1L));
+	}
+
+	@Test
+	void pendingOpportunityGetsOneWindowAcrossFurtherMovesAndBetterEstimates() {
+		AtomicLong time = new AtomicLong(1000L);
+		AtomicLong estimate = new AtomicLong(20L);
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(ignored -> time.get());
+		try {
+			PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(2L, 100L, 4L, 0.5d, 12L);
+			PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(1000, Long.MAX_VALUE,
+					Long.MAX_VALUE, 1000, policy));
+			budget.watchExecutionEstimate(estimate::get);
+			budget.queueOpportunity();
+			time.addAndGet(10L);
+			assertTrue(budget.tryReserveProviderWork(1L));
+			time.addAndGet(10L);
+			budget.finishOpportunity();
+			budget.queueOpportunity();
+			estimate.set(18L);
+			assertTrue(budget.tryConsume());
+			time.addAndGet(2L);
+			assertFalse(budget.tryReserveProviderWork(1L));
+			assertEquals(1L, budget.providerWorkUnits());
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, budget.completionStatus());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(longs = { 0L, 3L, 4L })
+	void pendingMoveStopsAtMinimumForAnIncumbentAtOrBelowFloor(long executionNanos) {
+		AtomicLong time = new AtomicLong();
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(ignored -> time.get());
+		try {
+			PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(2L, 100L, 4L, 0.5d, 12L);
+			PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(100L, Long.MAX_VALUE,
+					Long.MAX_VALUE, 100L, policy));
+			budget.watchExecutionEstimate(() -> executionNanos);
+			budget.queueOpportunity();
+			time.set(1L);
+			assertTrue(budget.tryReserveProviderWork(1L));
+			time.set(2L);
+			assertFalse(budget.tryReserveProviderWork(1L));
+			assertEquals(1L, budget.providerWorkUnits());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void pendingMoveAllowanceShrinksToSavingsAboveExecutionFloor() {
+		AtomicLong time = new AtomicLong();
+		AtomicLong execution = new AtomicLong(12L);
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(ignored -> time.get());
+		try {
+			PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(2L, 100L, 10L, 0.1d, 20L);
+			PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(100L, Long.MAX_VALUE,
+					Long.MAX_VALUE, 100L, policy));
+			budget.watchExecutionEstimate(execution::get);
+			budget.queueOpportunity();
+			time.set(2L);
+			assertTrue(budget.tryReserveProviderWork(1L), "two nanoseconds of savings remain");
+			execution.set(11L);
+			time.set(3L);
+			assertFalse(budget.tryReserveProviderWork(1L), "the better incumbent leaves only one extra nanosecond");
+			assertEquals(1L, budget.providerWorkUnits());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
+	void unknownEstimateAndPendingWorkStillHonorAbsoluteMaximum() {
+		AtomicLong time = new AtomicLong(-100L);
+		PackedSearchBudget.CLOCK_FOR_TESTS.set(ignored -> time.get());
+		try {
+			PackedAutoSearchPolicy policy = new PackedAutoSearchPolicy(2L, 20L, 4L, 0.5d, 12L);
+			PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(1000L, Long.MAX_VALUE,
+					Long.MAX_VALUE, 1000L, policy));
+			budget.queueOpportunity();
+			budget.watchExecutionEstimate(() -> -1L);
+			assertEquals(-80L, budget.hardStopNanos());
+			time.addAndGet(19L);
+			assertTrue(budget.tryReserveProviderWork(1L));
+			time.incrementAndGet();
+			assertFalse(budget.tryReserveMandatoryProviderWork(1L));
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, budget.completionStatus());
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
 
 	@Test
 	void aCompletedLastAdmittedBlockDoesNotMarkAnOtherwiseCompleteSearchIncomplete() {
@@ -98,6 +218,20 @@ class PackedSearchBudgetTest {
 		assertFalse(unbounded.canReserveBytes(Long.MAX_VALUE));
 		assertTrue(unbounded.canReserveBytes(Long.MAX_VALUE - 1L));
 		assertEquals(1L, unbounded.retainedBytes());
+	}
+
+	@Test
+	void optionalProviderComparisonPreservesIncumbentCompletionCredit() {
+		var budget = new PackedSearchBudget(
+				new PackedPlannerLimits(Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE, 1L));
+		try (var memory = new PackedCascadesPlanner.ProviderMemoryBinding(budget);
+				var work = new PackedCascadesPlanner.ProviderWorkBinding(budget, memory)) {
+			work.reserveCompletion();
+			work.beginCompletion();
+			work.enterMandatoryCompletion();
+			assertFalse(work.tryReserveOptional(1L));
+			assertTrue(work.tryReserve(1L));
+		}
 	}
 
 	@Test

@@ -119,6 +119,13 @@ class ObservingSailDataset extends DelegatingSailDataset {
 	}
 
 	@Override
+	public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern, StatementOrder order,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
+		observer.observe(subj, pred, obj, contexts);
+		return getDelegate().getOrderedStatements(pattern, order, subj, pred, obj, contexts);
+	}
+
+	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder statementOrder, Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws SailException {
 		observer.observe(subj, pred, obj, contexts);

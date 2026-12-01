@@ -12,8 +12,14 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.junit.jupiter.api.Test;
 
 class PackedContinuationParetoArenaTest {
@@ -66,6 +72,108 @@ class PackedContinuationParetoArenaTest {
 		assertEquals(PackedParetoFrontierArena.OfferResult.INSERTED,
 				frontiers.offer(4, continuationKeyId, independentOverlap),
 				"overlapping intervals from independent lineages are not a correctness prune");
+	}
+
+	@Test
+	void providerMemoryDeclarationsRetainTimeAndSpaceTradeoffsOnTheActualFrontier() {
+		PackedSearchBudget budget = new PackedSearchBudget(PackedPlannerLimits.unbounded());
+		PackedCostVectorArena vectors = new PackedCostVectorArena();
+		PackedCandidateArena candidates = new PackedCandidateArena(budget);
+		PackedParetoFrontierArena frontier = new PackedParetoFrontierArena(budget, candidates, vectors);
+		int context = key(new PackedContinuationKeyArena(budget), 3, 17, 19);
+		var build = new PackedCostEstimate();
+		build.setLocalPhysicalCost(2D, 0D, 0D, 0D, 0D, 0D, 0D, 0D, 0D, 0D);
+		build.putPlannedDoubleMetric("plannedCostPeakMemoryBytesLower", 1024D);
+		build.putPlannedDoubleMetric("plannedCostPeakMemoryBytes", 2048D);
+		build.putPlannedDoubleMetric("plannedCostPeakMemoryBytesUpper", 4096D);
+		var probe = new PackedCostEstimate();
+		probe.setLocalPhysicalCost(10D, 0D, 0D, 0D, 0D, 0D, 0D, 0D, 0D, 0D);
+		probe.putPlannedDoubleMetric("plannedCostPeakMemoryBytesLower", 0D);
+		probe.putPlannedDoubleMetric("plannedCostPeakMemoryBytes", 0D);
+		probe.putPlannedDoubleMetric("plannedCostPeakMemoryBytesUpper", 0D);
+		int buildVector = vectors.importQuantities(build);
+		int probeVector = vectors.importQuantities(probe);
+		int fast = candidate(candidates, context, buildVector);
+		int small = candidate(candidates, context, probeVector);
+
+		assertEquals(PackedParetoFrontierArena.OfferResult.INSERTED, frontier.offer(3, context, fast));
+		assertEquals(PackedParetoFrontierArena.OfferResult.INSERTED, frontier.offer(3, context, small),
+				"a faster build cannot dominate a streaming plan with a smaller retained working set");
+		int memory = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		assertEquals(1024D, vectors.lower(buildVector, memory));
+		assertEquals(2048D, vectors.point(buildVector, memory));
+		assertEquals(4096D, vectors.upper(buildVector, memory));
+		assertEquals(0D, vectors.upper(probeVector, memory));
+		assertFalse(vectors.isKnown(vectors.importQuantities(new PackedCostEstimate()), memory));
+	}
+
+	@Test
+	void fullMinusSearchRetainsTheBuildAndWitnessAndPublishesTheirIndependentPrices() {
+		for (boolean spilling : new boolean[] { false, true }) {
+			var costs = new PackedCostModel() {
+				@Override
+				public double estimateRows(PackedQueryView query, int relation) {
+					return 100;
+				}
+
+				@Override
+				public void estimate(PackedQueryView query, int relation, PackedCostContext context, PackedCostEstimate output) {
+					output.setRows(100, 100);
+					output.setLocalPhysicalCost(100, 0, 0, 0, 0, 0, 0, 0, 0);
+					output.setPeakMemoryBytes(0, 0, 0);
+				}
+
+				@Override
+				public void refineOperator(PackedQueryView query, int relation, PackedCostContext context, PackedCostEstimate output) {
+					if (query.isAntiJoin(relation)) {
+						boolean witness = query.semiAntiAlgorithm(relation) == PackedQueryView.SEMI_ANTI_STREAMING;
+						output.setInclusivePhysicalCost(witness ? 4 : 1000, 0, 0, 0, 0, 0, 0, 0, 0);
+						output.setPeakMemoryBytes(0, 0, 0);
+						output.putPlannedStringMetric("testOwner", witness ? "witness" : "other");
+					} else if (query.materializeRelation(relation) instanceof Difference) {
+						output.setInclusivePhysicalCost(spilling ? 20000 : 2, 0, 0, 0, 0, 0, 0, 0, 0);
+						output.setPeakMemoryBytes(2048, 2048, 2048);
+						output.putPlannedStringMetric("testOwner", "build");
+					}
+				}
+			};
+			var result = PackedCascadesPlanner.auditPlanQuality(new Difference(pattern("left"), pattern("right")),
+					OptimizationGoal.root(), costs, null, 8);
+			for (String owner : new String[] { "build", "witness" }) {
+				var alternative = result.alternatives().stream().filter(candidate -> candidate.paretoSurvivor()
+						&& owner.equals(candidate.plan().getStringMetricPlanned("testOwner"))).findFirst().orElseThrow();
+				assertEquals(owner.equals("build") ? 2048 : 0, alternative.plan().getDoubleMetricPlanned(PackedCostEstimate.PEAK_BYTES));
+			}
+			var selected = result.alternatives().stream().filter(PackedPlanQualityAlternative::selectedByPolicy)
+					.findFirst().orElseThrow();
+			assertEquals(spilling ? "witness" : "build", selected.plan().getStringMetricPlanned("testOwner"));
+		}
+	}
+
+	private static StatementPattern pattern(String name) {
+		return new StatementPattern(Var.of("shared"),
+				Var.of(name + "Predicate", SimpleValueFactory.getInstance().createIRI("urn:" + name)), Var.of(name));
+	}
+
+	@Test
+	void incompleteChildFootprintsDoNotProveDominanceOrAWholeProgramCeiling() {
+		var vectors = new PackedCostVectorArena();
+		var algebra = new PackedCostAlgebra(vectors);
+		int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		var local = new PackedCostEstimate();
+		local.setLocalPhysicalCost(1, 0, 0, 0, 0, 0, 0, 0, 0);
+		local.setPeakMemoryBytes(0, 40, 80);
+		int priced = vectors.importQuantities(local);
+		int unsized = vectors.importQuantities(new PackedCostEstimate());
+		int partial = algebra.composeCompletedProgram(priced, new int[] { unsized }, 1);
+		int overlapping = algebra.composeCompletedProgram(priced, new int[] { priced }, 1);
+		assertEquals(40, vectors.point(partial, peak));
+		assertEquals(Double.POSITIVE_INFINITY, vectors.upper(partial, peak));
+		assertEquals(160, vectors.upper(overlapping, peak));
+		assertFalse(PackedCostOrder.dominates(vectors, partial, 1, overlapping, 2));
+		assertFalse(PackedCostOrder.dominates(vectors, partial, 1, partial, 2),
+				"independent unknown memory cannot prove equality when point estimates coincide");
+		assertFalse(PackedCostOrder.equal(vectors, partial, 1, partial, 1));
 	}
 
 	@Test

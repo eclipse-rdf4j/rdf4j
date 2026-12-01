@@ -13,6 +13,8 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Structural description of the two type-matrix aggregate shapes. Runtime predicate ids and snapshot views are kept out
@@ -55,55 +57,26 @@ final class LmdbTypeMatrixPlan {
 			}
 			patterns[i] = pattern;
 		}
-		PatternPlan edge = null;
-		ArrayList<PatternPlan> typePatterns = new ArrayList<>();
+		var fields = new ArrayList<Fields<Integer>>(patterns.length);
 		for (PatternPlan pattern : patterns) {
-			if (pattern.p.isConstant() && pattern.s.hasSlot() && pattern.o.hasSlot()) {
-				typePatterns.add(pattern);
-			} else if (pattern.s.hasSlot() && pattern.p.hasSlot() && pattern.o.hasSlot()) {
-				if (edge != null) {
-					return null;
-				}
-				edge = pattern;
-			} else {
+			if (!pattern.s.hasSlot() || !pattern.o.hasSlot() || !pattern.p.isConstant() && !pattern.p.hasSlot()) {
 				return null;
 			}
+			fields.add(new Fields<>(pattern.s.slot, pattern.p.isConstant() ? null : pattern.p.slot, pattern.o.slot));
 		}
-		if (edge == null || typePatterns.size() != join.children.length - 1) {
+		var roles = roles(fields, new HashSet<>(java.util.Arrays.stream(groupSlots).boxed().toList()));
+		if (roles == null) {
 			return null;
 		}
-		PatternPlan subjectType = null;
-		PatternPlan objectType = null;
-		for (PatternPlan typePattern : typePatterns) {
-			if (typePattern.s.slot == edge.s.slot) {
-				if (subjectType != null) {
-					return null;
-				}
-				subjectType = typePattern;
-			} else if (typePattern.s.slot == edge.o.slot) {
-				if (objectType != null) {
-					return null;
-				}
-				objectType = typePattern;
-			} else {
-				return null;
-			}
-		}
-		if (subjectType == null || join.children.length == 3 && objectType == null) {
-			return null;
-		}
+		PatternPlan edge = patterns[roles.edge];
+		PatternPlan subjectType = patterns[roles.subjectType];
+		PatternPlan objectType = roles.objectType < 0 ? null : patterns[roles.objectType];
 		int subjectTypeSlot = subjectType.o.slot;
-		int secondKeySlot = objectType == null ? edge.p.slot : objectType.o.slot;
-		if (!contains(groupSlots, subjectTypeSlot) || !contains(groupSlots, secondKeySlot)
-				|| subjectTypeSlot == secondKeySlot) {
-			return null;
-		}
-		int[] roleSlots = objectType == null
-				? new int[] { edge.s.slot, edge.p.slot, edge.o.slot, subjectTypeSlot }
-				: new int[] { edge.s.slot, edge.p.slot, edge.o.slot, subjectTypeSlot, objectType.o.slot };
-		for (int slot : roleSlots) {
-			if (!seenSlots.add(slot)) {
-				return null;
+		for (var field : fields) {
+			seenSlots.add(field.subject);
+			seenSlots.add(field.object);
+			if (field.variablePredicate != null) {
+				seenSlots.add(field.variablePredicate);
 			}
 		}
 		for (MaskedFilter filter : join.filters) {
@@ -129,12 +102,57 @@ final class LmdbTypeMatrixPlan {
 				&& !pattern.rejectsNullContextAtBind();
 	}
 
-	private static boolean contains(int[] values, int wanted) {
-		for (int value : values) {
-			if (value == wanted) {
-				return true;
+	/**
+	 * Null variablePredicate signifies a fixed predicate. The role proof is independent of a reader or slot numbering.
+	 */
+	record Fields<T>(T subject, T variablePredicate, T object) {
+	}
+
+	record Roles(int edge, int subjectType, int objectType) {
+	}
+
+	static <T> Roles roles(List<Fields<T>> patterns, Set<T> groups) {
+		if (patterns.size() < 2 || patterns.size() > 3 || groups.size() != 2) {
+			return null;
+		}
+		int edge = -1;
+		for (int i = 0; i < patterns.size(); i++) {
+			if (patterns.get(i).variablePredicate != null) {
+				if (edge >= 0) {
+					return null;
+				}
+				edge = i;
 			}
 		}
-		return false;
+		if (edge < 0) {
+			return null;
+		}
+		var link = patterns.get(edge);
+		var distinct = new HashSet<T>();
+		distinct.add(link.subject);
+		distinct.add(link.variablePredicate);
+		distinct.add(link.object);
+		if (distinct.size() != 3) {
+			return null;
+		}
+		int subjectType = -1, objectType = -1;
+		for (int i = 0; i < patterns.size(); i++) {
+			if (i == edge) {
+				continue;
+			}
+			Fields<T> pattern = patterns.get(i);
+			if (!distinct.add(pattern.object) || !groups.contains(pattern.object)) {
+				return null;
+			}
+			if (pattern.subject.equals(link.subject) && subjectType < 0) {
+				subjectType = i;
+			} else if (pattern.subject.equals(link.object) && objectType < 0) {
+				objectType = i;
+			} else {
+				return null;
+			}
+		}
+		return subjectType < 0 || objectType < 0 && !groups.contains(link.variablePredicate) ? null
+				: new Roles(edge, subjectType, objectType);
 	}
 }

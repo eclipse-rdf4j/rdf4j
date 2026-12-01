@@ -39,10 +39,31 @@ final class NativeSlotLayout {
 	private Map<String, Integer> inputPositionMasks = new HashMap<>();
 	private int[] slotPositionMasks = new int[0];
 	private boolean frozen;
+	private boolean mayEmitExactValuesProbes = true;
 
 	NativeSlotLayout(Map<String, Integer> slotsByName, QueryWideVarLayout queryLayout) {
 		this.slotsByName = slotsByName;
 		this.queryLayout = queryLayout;
+	}
+
+	/** The compiler records each lowered probe. Hand-built layouts retain conservative telemetry ownership. */
+	static NativeSlotLayout forCompilation(Map<String, Integer> slots, QueryWideVarLayout queryLayout) {
+		var layout = new NativeSlotLayout(slots, queryLayout);
+		layout.mayEmitExactValuesProbes = false;
+		return layout;
+	}
+
+	void recordExactValuesProbes(boolean exactFilterRewrite) {
+		if (exactFilterRewrite) {
+			if (frozen && !mayEmitExactValuesProbes) {
+				throw new IllegalStateException("exact VALUES probes were introduced after slot layout freeze");
+			}
+			mayEmitExactValuesProbes = true;
+		}
+	}
+
+	boolean mayEmitExactValuesProbes() {
+		return mayEmitExactValuesProbes;
 	}
 
 	static NativeSlotLayout empty() {

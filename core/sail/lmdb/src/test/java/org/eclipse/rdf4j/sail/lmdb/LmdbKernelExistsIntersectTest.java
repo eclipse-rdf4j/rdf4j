@@ -26,15 +26,18 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
+import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.KernelExecutionTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * ANALYTICS query 10 ({@code COUNT(DISTINCT ?node) WHERE { ?node ?p ?o . FILTER EXISTS { ?s ?q ?node } }}) must lower
@@ -57,6 +60,82 @@ class LmdbKernelExistsIntersectTest {
 			"  ?node ?p ?o .",
 			"  FILTER EXISTS { ?s ?q ?node . }",
 			"}");
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	@SetSystemProperty(key = "rdf4j.lmdb.kernelInterpreter.enabled", value = "true")
+	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.enabled", value = "false")
+	void onlyAlreadyRetainedNodeDomainsCompeteInTheGroupMemo(@TempDir Path data) throws Exception {
+		var config = new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE)
+				.setFrontierCacheEvidenceBudgetBytes(0L);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(data.toFile(), config);
+		var repository = new SailRepository(store);
+		String arm = "irAggregateNodeDomainIntersectionInterpreted";
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:domain:p");
+			connection.begin();
+			for (int i = 1; i <= 96; i++) {
+				connection.add(vf.createIRI("urn:domain:" + i), predicate, vf.createIRI("urn:domain:" + (i + 1)));
+			}
+			connection.commit();
+			Assertions.assertTrue(AdjacencyEngagementTestAccess.buildNow(store),
+					store.getDirectAdjacencyReadinessDescription());
+			store.rebuildFrontierStatistics();
+			var direct = store.getBackingStore().directAdjacencyStore();
+			var kind = LmdbAdjacencyMemoryAccount.MemoryKind.DOMAIN_SYNOPSIS;
+			var account = direct.memoryAccount();
+			long bytes = account.chargedBytes(kind);
+			var query = prepare(connection, null);
+			query.setIncludeInferred(false);
+			String cold = query.explain(Explanation.Level.Optimized).toString();
+			Assertions.assertFalse(hasPricedIntersection(cold, arm));
+			Assertions.assertEquals(bytes, account.chargedBytes(kind), "planning a missing domain does not build it");
+			try (SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(store);
+					var probe = ((NativeLmdbQuerySource) dataset).newProbe()) {
+				var forward = probe.nodeDomainIntersection(true, false);
+				Assertions.assertNotNull(forward);
+				var reader = (NativeLmdbQuerySource) dataset;
+				Assertions.assertEquals(forward.estimatedWork(), reader.retainedNodeDomainWork(true, false));
+				long retainedBytes = account.chargedBytes(kind);
+				Assertions.assertEquals(forward.estimatedWork(), reader.retainedNodeDomainWork(false, true));
+				Assertions.assertEquals(forward.estimatedWork(),
+						probe.nodeDomainIntersection(false, true).estimatedWork());
+				Assertions.assertEquals(retainedBytes, account.chargedBytes(kind),
+						"reciprocal query reuses both memberships");
+			}
+			bytes = account.chargedBytes(kind);
+			String warm = query.explain(Explanation.Level.Optimized).toString();
+			Assertions.assertTrue(hasPricedIntersection(warm, arm),
+					"the ready snapshot must price its retained set intersection");
+			Assertions.assertEquals(bytes, account.chargedBytes(kind));
+			String executed = query.explain(Explanation.Level.Telemetry).toString();
+			Assertions.assertTrue(executed.matches("(?s).*nativeBoundPlanningOffers=[^\\n]*" + arm + ".*"));
+			try (var rows = query.evaluate()) {
+				Assertions.assertEquals("95", rows.next().getValue("count").stringValue());
+				Assertions.assertFalse(rows.hasNext());
+			}
+			connection.begin();
+			connection.add(vf.createIRI("urn:domain:97"), predicate, vf.createIRI("urn:domain:1"));
+			var changed = prepare(connection, null);
+			changed.setIncludeInferred(false);
+			Assertions.assertFalse(hasPricedIntersection(changed.explain(Explanation.Level.Optimized).toString(), arm));
+			try (var rows = changed.evaluate()) {
+				Assertions.assertEquals("97", rows.next().getValue("count").stringValue());
+			}
+			connection.rollback();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static boolean hasPricedIntersection(String plan, String arm) {
+		return plan.matches("(?s).*optimizer\\.nativeGroupPricedArms=[^\\n]*" + arm + ".*");
+	}
 
 	@ParameterizedTest(name = "janinoEnabled={0}, interpreterEnabled={1}, parallelEnabled={2}")
 	@CsvSource({ "false, true, false", "true, false, false", "true, true, true" })

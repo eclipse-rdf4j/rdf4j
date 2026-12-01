@@ -168,6 +168,42 @@ class LmdbNativeDistinctRootPhysicalAlternativeTest {
 	}
 
 	@Test
+	void finiteDomainCanFollowACheaperCountedRoot() throws Exception {
+		String query = "SELECT * WHERE { ?root <" + EX + "type> <" + EX + "eligible> . "
+				+ "?root <" + EX + "hasWitness> ?w . ?w <" + EX + "accepted> ?answer }";
+		try (Fixture fixture = new Fixture(directory);
+				SailDataset dataset = NativeQuerySourceAccess.openExplicitDataset(fixture.store)) {
+			var source = (NativeLmdbQuerySource) dataset;
+			var values = fixture.repository.getValueFactory();
+			var strategy = new LmdbNativeEvaluationStrategy(new SailDatasetTripleTermSource(values, dataset),
+					null, null, 0L, new EvaluationStatistics(), false);
+			var compiler = new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+					strategy, source);
+			List<StatementPattern> patterns = parsePatterns(query);
+			SlotPlan root = compiler.compileTuple(byPredicate(patterns, "type"), false);
+			SlotPlan witness = compiler.compileTuple(byPredicate(patterns, "hasWitness"), false);
+			long yes = source.idOf(values.createIRI(EX, "yes"));
+			long eligible = source.idOf(values.createIRI(EX, "eligible"));
+			SlotPlan finite = compiler.compileMultiValueStatementPattern(byPredicate(patterns, "accepted"), "answer",
+					new long[] { yes, eligible }, null, true, true, true, 2);
+			assertTrue(finite instanceof MultiValuePatternPlan domain && domain.membershipEquivalent);
+			compiler.layout.freeze(compiler.slotNames);
+			RowState row = new RowState(source, compiler.layout, EmptyBindingSet.getInstance());
+			assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, source, compiler.layout));
+			var broad = new MultiJoinPlan(new SlotPlan[] { finite, witness, root }, new MaskedFilter[0]);
+			var rooted = new MultiJoinPlan(new SlotPlan[] { root, witness, finite }, new MaskedFilter[0]);
+			double broadWork = LmdbNativeWork.chain(broad.children, 3, row, 0L).estimatedWork();
+			double rootedWork = LmdbNativeWork.chain(rooted.children, 3, row, 0L).estimatedWork();
+			assertTrue(rootedWork < broadWork, () -> "rooted " + rootedWork + ", finite first " + broadWork);
+			AggregateSpec[] aggregates = { AggregateSpec.slot("count", compiler.existingSlot("root"), true,
+					AggKind.COUNT) };
+			SlotPlan selected = LmdbNativeNeutralRangeOrder.prepareAggregate(broad, row, 0L, aggregates);
+			assertTrue(selected instanceof MultiJoinPlan result && result.children[0] == root,
+					"the cheaper counted-root order retains the exact finite-domain restriction as a witness");
+		}
+	}
+
+	@Test
 	void twoPatternJoinRetainsTheRootDomainExistsAlternative() throws Exception {
 		String bagQuery = "SELECT ?root ?w WHERE { ?root <" + EX + "type> <" + EX
 				+ "eligible> . ?root <" + EX + "hasWitness> ?w }";

@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /** Snapshot access for generic operators that need one representative per tuple of statement fields. */
@@ -58,6 +59,7 @@ final class LmdbSinglePatternPrefix {
 		// A direct prefix scan bypasses the triple source's statement methods, which subclasses may customize.
 		if (pattern.getClass() != StatementPattern.class
 				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern, null)
 				|| pattern.getContextVar() != null || !unrestrictedDataset(context.getDataset())
 				|| context.getActiveGraph() != null || !(tripleSource instanceof SailDatasetTripleTermSource sailSource)
 				|| sailSource.getClass() != SailDatasetTripleTermSource.class

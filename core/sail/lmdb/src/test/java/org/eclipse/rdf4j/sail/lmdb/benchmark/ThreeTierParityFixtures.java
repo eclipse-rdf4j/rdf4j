@@ -388,6 +388,13 @@ final class ThreeTierParityFixtures {
 			return store;
 		}
 
+		org.eclipse.rdf4j.query.explanation.Explanation explain(ThreeTierParityCorpus cell) {
+			try (var connection = repository.getConnection()) {
+				return connection.prepareTupleQuery(cell.query())
+						.explain(org.eclipse.rdf4j.query.explanation.Explanation.Level.Telemetry);
+			}
+		}
+
 		/**
 		 * The Janino regime measures the compiled kernels, so it forces that family wherever a decision offers one
 		 * (soft preference list: compiled first, the interpreted twin while compilation is pending, free elsewhere).

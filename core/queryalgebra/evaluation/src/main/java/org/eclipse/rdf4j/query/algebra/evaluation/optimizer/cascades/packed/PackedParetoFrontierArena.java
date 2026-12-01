@@ -100,19 +100,28 @@ final class PackedParetoFrontierArena {
 			return OfferResult.INSERTED;
 		}
 
-		for (int ordinal = 0; ordinal < frontierSizes[frontierId]; ordinal++) {
-			int retainedCandidateId = candidateId(frontierId, ordinal);
+		// Singletons live inline. Larger fronts form a linked list; restarting that list for each
+		// ordinal makes this comparison quadratic whenever many incomparable variants survive.
+		boolean replaces = false;
+		int retainedEntry = headEntryIds[frontierId];
+		do {
+			int retainedCandidateId = retainedEntry == 0 ? firstCandidateIds[frontierId]
+					: entryCandidateIds[retainedEntry];
 			if (equalCandidate(retainedCandidateId, candidateId)) {
 				return OfferResult.DUPLICATE;
 			}
 			if (dominatesCandidate(retainedCandidateId, candidateId)) {
 				return OfferResult.DOMINATED;
 			}
-		}
+			replaces = replaces || dominatesCandidate(candidateId, retainedCandidateId);
+			if (retainedEntry != 0) {
+				retainedEntry = nextEntryIds[retainedEntry];
+			}
+		} while (retainedEntry != 0);
 
 		if (frontierSizes[frontierId] == 1) {
 			int retainedCandidateId = firstCandidateIds[frontierId];
-			if (dominatesCandidate(candidateId, retainedCandidateId)) {
+			if (replaces) {
 				firstCandidateIds[frontierId] = candidateId;
 				return OfferResult.REPLACED_BY_PROOF;
 			}
@@ -131,13 +140,6 @@ final class PackedParetoFrontierArena {
 			return OfferResult.INSERTED;
 		}
 
-		boolean replaces = false;
-		for (int entryId = headEntryIds[frontierId]; entryId != 0; entryId = nextEntryIds[entryId]) {
-			if (dominatesCandidate(candidateId, entryCandidateIds[entryId])) {
-				replaces = true;
-				break;
-			}
-		}
 		if (!replaces) {
 			if (!ensureAvailableEntries(1)) {
 				return OfferResult.RESOURCE_LIMIT;
@@ -200,8 +202,11 @@ final class PackedParetoFrontierArena {
 		if (frontierId == 0) {
 			return false;
 		}
-		for (int ordinal = 0; ordinal < frontierSizes[frontierId]; ordinal++) {
-			if (candidateId(frontierId, ordinal) == candidateId) {
+		if (frontierSizes[frontierId] == 1) {
+			return firstCandidateIds[frontierId] == candidateId;
+		}
+		for (int entry = headEntryIds[frontierId]; entry != 0; entry = nextEntryIds[entry]) {
+			if (entryCandidateIds[entry] == candidateId) {
 				return true;
 			}
 		}

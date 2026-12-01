@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -164,6 +166,50 @@ class LmdbNativeMergeJoinTest {
 	}
 
 	@Test
+	void hashAndMergeCompeteOnTheSameManyToManyInput() {
+		List<String> reference = genericRows(MANY_TO_MANY_QUERY);
+		System.setProperty(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "true");
+		System.setProperty(PARALLEL_FLAG, "false");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			String plan = connection.prepareTupleQuery(MANY_TO_MANY_QUERY)
+					.explain(Explanation.Level.Telemetry)
+					.toString();
+			assertThat(plan).contains("batch(mergeJoin)", "batch(hashJoin)");
+		}
+		resetCounters();
+		assertThat(rows(MANY_TO_MANY_QUERY, "batch(hashJoin)")).isEqualTo(reference).hasSize(2000);
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
+		assertThat(LmdbNativeMergeJoin.JOINS.get()).isZero();
+		resetCounters();
+		assertThat(rows(MANY_TO_MANY_QUERY, "batch(mergeJoin)")).isEqualTo(reference);
+		assertThat(LmdbNativeMergeJoin.JOINS.get()).isOne();
+		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
+	}
+
+	@Test
+	void batchedJoinAlternativesRespectDistinctAndOrderedSlices() {
+		System.setProperty(LmdbNativeMergeJoin.ENABLED_PROPERTY, "true");
+		System.setProperty(LmdbNativeHashJoin.ENABLED_PROPERTY, "true");
+		System.setProperty(PARALLEL_FLAG, "false");
+		for (String query : List.of(
+				MANY_TO_MANY_QUERY + " ORDER BY ?key ?left ?right OFFSET 17 LIMIT 25",
+				MANY_TO_MANY_QUERY.replace("SELECT ?left ?key ?right", "SELECT DISTINCT ?key")
+						+ " ORDER BY ?key OFFSET 1 LIMIT 7")) {
+			System.setProperty(NATIVE_FLAG, "false");
+			List<String> reference;
+			try {
+				reference = rowsInEncounterOrder(query, null);
+			} finally {
+				System.clearProperty(NATIVE_FLAG);
+			}
+			for (String variant : List.of("batch(mergeJoin)", "batch(hashJoin)")) {
+				assertThat(rowsInEncounterOrder(query, variant)).isEqualTo(reference);
+			}
+		}
+	}
+
+	@Test
 	void manyToManyRunsMatchGenericBagSemanticsWithoutSeeking() {
 		List<String> generic = genericRows(MANY_TO_MANY_QUERY);
 		resetCounters();
@@ -175,7 +221,7 @@ class LmdbNativeMergeJoinTest {
 		// both cursors walk the same adjacent key runs: the lag never reaches the seek threshold
 		assertThat(LmdbNativeMergeJoin.SEEKS.get()).isZero();
 		assertThat(LmdbNativeMergeJoin.RUN_RESCANS.get()).isZero();
-		// merge pre-empts the hash join when both are eligible
+		// The disabled hash join must never build.
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isZero();
 	}
 
@@ -220,6 +266,14 @@ class LmdbNativeMergeJoinTest {
 
 			assertThat(rows(query)).as(condition).isEqualTo(generic);
 			if ("?v > 10".equals(condition)) {
+				assertThat(LmdbNativeMergeJoin.JOINS.get() + LmdbNativeHashJoin.BUILDS.get()).as(condition).isOne();
+				try (var connection = repository.getConnection()) {
+					assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString())
+							.contains(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN,
+									LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+				}
+				resetCounters();
+				assertThat(rows(query, LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN)).as(condition).isEqualTo(generic);
 				assertThat(LmdbNativeMergeJoin.JOINS.get()).as(condition).isOne();
 				assertThat(LmdbNativeMergeJoin.BATCHES.get()).as(condition).isPositive();
 				assertThat(LmdbNativeHashJoin.BUILDS.get()).as(condition).isZero();
@@ -237,6 +291,54 @@ class LmdbNativeMergeJoinTest {
 		assertThat(rows(MANY_TO_MANY_QUERY, "batch")).isEqualTo(generic).hasSize(2000);
 		assertThat(LmdbNativeMergeJoin.JOINS.get()).isZero();
 		assertThat(LmdbNativeHashJoin.BUILDS.get()).isOne();
+	}
+
+	@Test
+	void filteredBatchJoinsCompareTheSameResultAndReaderWork(TestReporter reporter) {
+		addFilteredJoinData();
+		String query = FILTERED_JOIN.formatted("?v > 10");
+		List<String> expected = genericRows(query);
+		List<String> strategies = List.of(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN,
+				LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+		long[][] timings = new long[strategies.size()][31];
+		for (int iteration = -8; iteration < timings[0].length; iteration++) {
+			for (int index = 0; index < strategies.size(); index++) {
+				int arm = Math.floorMod(index + iteration, strategies.size());
+				long started = System.nanoTime();
+				List<String> result = rows(query, strategies.get(arm));
+				long elapsed = System.nanoTime() - started;
+				assertThat(result).as(strategies.get(arm)).isEqualTo(expected);
+				if (iteration >= 0) {
+					timings[arm][iteration] = elapsed;
+				}
+			}
+		}
+		for (int arm = 0; arm < strategies.size(); arm++) {
+			String strategy = strategies.get(arm);
+			long[] operations = new long[32];
+			StackWalker stack = StackWalker.getInstance();
+			try (var lmdb = org.mockito.Mockito.mockStatic(org.lwjgl.util.lmdb.LMDB.class, invocation -> {
+				if (invocation.getMethod().getName().equals("mdb_cursor_get")
+						&& stack.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+								.equals("org.eclipse.rdf4j.sail.lmdb.LmdbRecordIterator")))) {
+					int operation = invocation.getArgument(3);
+					operations[operation]++;
+				}
+				return invocation.callRealMethod();
+			})) {
+				assertThat(rows(query, strategy)).isEqualTo(expected);
+			}
+			Arrays.sort(timings[arm]);
+			long seeks = operations[org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE]
+					+ operations[org.lwjgl.util.lmdb.LMDB.MDB_SET];
+			long reads = Arrays.stream(operations).sum();
+			assertThat(reads).as("physical record reads for " + strategy).isPositive();
+			String report = "output=" + expected.size() + ", record cursor reads=" + reads
+					+ ", positioned seeks=" + seeks + ", next=" + operations[org.lwjgl.util.lmdb.LMDB.MDB_NEXT]
+					+ ", uninstrumented median ns=" + timings[arm][timings[arm].length / 2];
+			reporter.publishEntry(strategy, report);
+			System.out.println(strategy + " " + report);
+		}
 	}
 
 	@Test
@@ -487,6 +589,10 @@ class LmdbNativeMergeJoinTest {
 	}
 
 	private List<String> rows(String query, String forcedStrategy) {
+		return rowsInEncounterOrder(query, forcedStrategy).stream().sorted().toList();
+	}
+
+	private List<String> rowsInEncounterOrder(String query, String forcedStrategy) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
 			if (forcedStrategy != null) {
@@ -495,8 +601,7 @@ class LmdbNativeMergeJoinTest {
 			return QueryResults.asList(prepared.evaluate())
 					.stream()
 					.map(LmdbNativeMergeJoinTest::canonical)
-					.sorted()
-					.collect(Collectors.toList());
+					.toList();
 		}
 	}
 

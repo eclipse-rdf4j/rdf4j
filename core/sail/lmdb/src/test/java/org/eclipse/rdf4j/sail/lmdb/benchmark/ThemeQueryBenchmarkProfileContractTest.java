@@ -88,6 +88,33 @@ class ThemeQueryBenchmarkProfileContractTest {
 		assertCompleteLoadAndReuse(directory, false, false, false, false, true);
 	}
 
+	@Test
+	void cachedDatasetCanAcquireSketchesWhenALaterTrialRequestsThem(@TempDir Path directory) throws Exception {
+		setRequest(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, false, false);
+		setRequest(ThemeQueryBenchmark.WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, false, false);
+		setRequest(ThemeQueryBenchmark.WAIT_FOR_VALUE_OVERLAY_PROPERTY, false, false);
+		int[] loads = { 0 };
+		ThemeQueryBenchmark benchmark = ThemeQueryBenchmark.forStore(directory.toFile(), repository -> {
+			loads[0]++;
+			try (var connection = repository.getConnection()) {
+				connection.add(Values.iri("urn:cached:s"), Values.iri("urn:cached:p"), Values.literal("v"),
+						Values.iri("urn:cached:g"));
+			}
+		});
+		benchmark.themeName = "MEDICAL_RECORDS";
+		benchmark.z_queryIndex = 0;
+		benchmark.z_z_irMode = "disabled";
+		benchmark.sketchEstimatorEnabled = false;
+		assertFalse(Files.exists(directory.resolve(METADATA)));
+		runTrial(benchmark);
+		Path synopsis = directory.resolve("join-estimator.rjes/synopsis-v8.bin");
+		assertFalse(Files.exists(synopsis));
+		setRequest(ThemeQueryBenchmark.WAIT_FOR_SKETCHES_PROPERTY, true, false);
+		runTrial(benchmark);
+		assertEquals(1, loads[0], "sketches can be built against the completed dataset");
+		assertTrue(Files.isRegularFile(synopsis));
+	}
+
 	@ParameterizedTest
 	@MethodSource("profiles")
 	void requestedProfilesSurviveCompleteLoadReopenAndReuse(boolean sketchParameter, boolean waitForSketches,

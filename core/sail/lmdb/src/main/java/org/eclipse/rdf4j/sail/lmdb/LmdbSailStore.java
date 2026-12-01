@@ -125,10 +125,12 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.sail.InterruptedSailException;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -158,8 +160,12 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAttemptMetrics;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostModelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeExpressionCompiler;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeIdDomain;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbPhysicalExecutionReceipt;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierMutation;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
@@ -173,9 +179,6 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsManifest;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsStatus;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsTier;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.ProjectedValueAccess;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchFootprint;
@@ -3009,6 +3012,7 @@ class LmdbSailStore implements SailStore {
 	private final LmdbLearnedFilterSelectivity learnedFilterSelectivity;
 	private final QueryExecutionPolicy queryExecutionPolicy;
 	private final LmdbStatementAccessArbiter.RuntimeEvidence statementAccessEvidence = new LmdbStatementAccessArbiter.RuntimeEvidence();
+	private final Map<String, LmdbStatementAccessArbiter.RuntimeEvidence> namedStatementAccessEvidence = new ConcurrentHashMap<>();
 	volatile NativeSourceObservationForTest nativeSourceObservationForTest;
 
 	interface NativeSourceObservationForTest extends AdjacencyAccessObserver {
@@ -5262,7 +5266,8 @@ class LmdbSailStore implements SailStore {
 
 	private SailClosable enterReadResourceContext(Supplier<? extends Iterable<ReadViewLease>> ownedViews,
 			boolean inheritPrevious) {
-		ReadResourceContext installed = new ReadResourceContext(Objects.requireNonNull(ownedViews, "ownedViews"), inheritPrevious);
+		ReadResourceContext installed = new ReadResourceContext(Objects.requireNonNull(ownedViews, "ownedViews"),
+				inheritPrevious);
 		installed.enter(activeReadResourceContext.get());
 		return installed;
 	}
@@ -12728,6 +12733,13 @@ class LmdbSailStore implements SailStore {
 	CloseableIteration<? extends Statement> createOrderedStatementIterator(
 			LmdbSailDataset source, StatementOrder statementOrder, Resource subj, IRI pred, Value obj,
 			Resource... contexts) throws IOException {
+		return createOrderedStatementIterator(source, null, statementOrder, subj, pred, obj, contexts);
+	}
+
+	private CloseableIteration<? extends Statement> createOrderedStatementIterator(
+			LmdbSailDataset source, StatementPattern pattern, StatementOrder statementOrder, Resource subj, IRI pred,
+			Value obj, Resource... contexts) throws IOException {
+		LmdbValueIdFilter filter = LmdbValueIdFilter.fromStatementPattern(pattern);
 		if (valueStore.getFormat().isLegacy()) {
 			throw new IllegalArgumentException("Legacy semantic statement scans do not support physical ID ordering");
 		}
@@ -12763,7 +12775,8 @@ class LmdbSailStore implements SailStore {
 				}
 			}
 			return new LmdbStatementIterator(
-					source.statements(statementOrder, subjID, predID, objID, contextID, null, cancellation),
+					source.orderedStatementRecords(statementOrder, subjID, predID, objID, contextID, filter,
+							cancellation),
 					valueStore, source.readView.valueSnapshot(), statementOrder, subjID, predID, objID, contextID);
 		}
 
@@ -12784,7 +12797,8 @@ class LmdbSailStore implements SailStore {
 					continue;
 				}
 				CloseableIteration<? extends Statement> contextIterator = new LmdbStatementIterator(
-						source.statements(statementOrder, subjID, predID, objID, contextID, null, cancellation),
+						source.orderedStatementRecords(statementOrder, subjID, predID, objID, contextID, filter,
+								cancellation),
 						valueStore, source.readView.valueSnapshot(), statementOrder, subjID, predID, objID, contextID);
 				try {
 					iterator = DualUnionIteration.getWildcardInstance(statementComparator, iterator, contextIterator);
@@ -13244,7 +13258,29 @@ class LmdbSailStore implements SailStore {
 				return distinctRecords.get();
 			}
 		}
+		if (statementPattern != null && statementPattern.getSelectedStatementIndex() != null) {
+			boolean matchesLookup = statementPattern.getSelectedStatementIndexLookupMask() == TripleIndex
+					.boundMask(subjID, predID, objID, contextID);
+			RecordIterator selected = matchesLookup ? tripleStore.tryGetTriplesUsingIndex(txn,
+					statementPattern.getSelectedStatementIndex(), subjID, predID, objID, contextID, explicit,
+					null, idFilter, null, true) : null;
+			if (selected != null) {
+				return recordSelectedIndex(statementPattern, selected, null);
+			}
+			return recordSelectedIndex(statementPattern,
+					tripleStore.getTriples(txn, subjID, predID, objID, contextID, explicit, idFilter),
+					matchesLookup ? "selected index unavailable for this reader or required encounter order"
+							: "execution bindings differ from the selected index lookup mask");
+		}
 		return tripleStore.getTriples(txn, subjID, predID, objID, contextID, explicit, idFilter);
+	}
+
+	private static RecordIterator recordSelectedIndex(StatementPattern pattern, RecordIterator records,
+			String fallbackReason) {
+		if (pattern.isRuntimeTelemetryEnabled()) {
+			LmdbPhysicalExecutionReceipt.record(pattern, records.getIndexName(), "lmdbIndex", fallbackReason);
+		}
+		return records;
 	}
 
 	private Resource currentResource(Resource value, long id) {
@@ -13334,6 +13370,18 @@ class LmdbSailStore implements SailStore {
 
 		long count = 0;
 		LmdbValueIdFilter idFilter = LmdbValueIdFilter.fromStatementPattern(statementPattern);
+		if (source != null && subjID < 0 && predID < 0 && objID < 0 && !contextIDList.isEmpty() && idFilter.isEmpty()
+				&& !distinctPrefixAccess(statementPattern)) {
+			// A context-only or whole-store count is answered from the context catalog or statistics by the
+			// owning source; sweeping the records (or an adjacency catalog) would grow with the statement count.
+			for (long contextID : contextIDList) {
+				count += source.count(subjID, predID, objID, contextID);
+			}
+			if (statementPattern != null) {
+				statementPattern.setStringMetricActual(COUNT_RUNTIME_METRIC, "source-count");
+			}
+			return count;
+		}
 		if (canUseDirectStatementCount(subjID, predID, objID, contextIDList, idFilter)) {
 			for (long contextID : contextIDList) {
 				long statementCount = exactStatementCount(txn, exactStatementCountCache, cacheTxnVersion, subjID,
@@ -13358,6 +13406,11 @@ class LmdbSailStore implements SailStore {
 		return countStatementIteratorFallback(source, txn, statementPattern, subjID, predID, objID, contextIDList,
 				explicit,
 				idFilter);
+	}
+
+	private static boolean distinctPrefixAccess(StatementPattern statementPattern) {
+		return statementPattern != null && LmdbDistinctCursorSkipSupport.ACCESS_MODE
+				.equals(statementPattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
 	}
 
 	private long exactStatementCount(Txn txn, Map<StatementCountCacheKey, Long> exactStatementCountCache,
@@ -17661,7 +17714,15 @@ class LmdbSailStore implements SailStore {
 	 * {@code [null,k1), [k1,k2), ..., [kn,null)}. With zero splits the single returned partition is the full natural
 	 * range; callers decide whether enough partitions exist to engage.
 	 */
-	private static LmdbRootScanPartition[] toRootScanPartitions(List<byte[]> splits, String indexName) {
+	private LmdbRootScanPartition[] rootScanPartitions(Txn txn, long subj, long pred, long obj, long context,
+			boolean explicit, int targetPartitions, StatementPattern selected) throws IOException {
+		String preferred = selected != null
+				&& selected.getSelectedStatementIndexLookupMask() == TripleIndex.boundMask(subj, pred, obj, context)
+						? selected.getSelectedStatementIndex()
+						: null;
+		var split = tripleStore.planRootSplits(txn, subj, pred, obj, context, explicit, targetPartitions, preferred);
+		List<byte[]> splits = split.keys();
+		String indexName = split.indexName();
 		LmdbRootScanPartition[] partitions = new LmdbRootScanPartition[splits.size() + 1];
 		byte[] low = null;
 		for (int i = 0; i < splits.size(); i++) {
@@ -17683,6 +17744,83 @@ class LmdbSailStore implements SailStore {
 		String index = order == null ? tripleStore.getIndexName(txn, subj, pred, obj, context)
 				: tripleStore.getIndexName(txn, order, subj, pred, obj, context);
 		return lmdbStatementWork(index, subj, pred, obj, context, expectedRows);
+	}
+
+	private double selectedStatementWork(Txn txn, boolean explicit, Map<String, TripleStore.IndexCostProfile> profiles,
+			String index, long subj, long pred, long obj, long context, double rows) throws IOException {
+		int prefix = 0;
+		while (prefix < index.length() && bound(index.charAt(prefix), subj, pred, obj, context)) {
+			prefix++;
+		}
+		if (prefix != Integer.bitCount(TripleIndex.boundMask(subj, pred, obj, context)) || !Double.isFinite(rows)) {
+			return lmdbStatementWork(index, subj, pred, obj, context, rows);
+		}
+		TripleStore.IndexCostProfile profile = profiles.get(index);
+		if (profile == null) {
+			profile = tripleStore.indexCostProfile(txn, index, explicit);
+			if (profile == null) {
+				return Double.NaN;
+			}
+			profiles.putIfAbsent(index, profile);
+		}
+		return LmdbPhysicalCostObjective.indexTraversalCost(profile, rows, 1D);
+	}
+
+	private RecordIterator openStatementIndex(Txn txn, boolean explicit, String preferred, StatementOrder order,
+			boolean encounterOrder, long subj, long pred, long obj, long context,
+			NativeLmdbQuerySource.CursorCancellation cancellation) throws IOException {
+		if (preferred != null) {
+			RecordIterator named = tripleStore.tryGetTriplesUsingIndex(txn, preferred, subj, pred, obj, context,
+					explicit, null, LmdbValueIdFilter.none(), order, encounterOrder, cancellation);
+			if (named != null) {
+				return named;
+			}
+		}
+		return order == null ? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
+				: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+	}
+
+	private String compatibleIndex(Txn txn, StatementPattern pattern, StatementOrder order, boolean encounterOrder,
+			long subj, long pred, long obj, long context) throws IOException {
+		if (pattern == null || pattern.getSelectedStatementIndexLookupMask() != TripleIndex.boundMask(subj, pred, obj,
+				context)) {
+			return null;
+		}
+		String index = pattern.getSelectedStatementIndex();
+		return tripleStore.canUseStatementIndex(txn, index, subj, pred, obj, context, null, order, encounterOrder)
+				? index
+				: null;
+	}
+
+	private static void observeIndexCandidate(AdjacencyAccessObserver observer, String preferred, double low,
+			double high, int key, StatementOrder order, long subj, long pred, long obj, long context) {
+		if (observer != null && preferred != null) {
+			observer.candidate("LMDB", "CANDIDATE_LMDB[index=" + preferred + ",variant=" + key + ",cost=" + low
+					+ ".." + high + "]", order, subj, pred, obj, context);
+		} else {
+			observeCandidate(observer, "LMDB", low, high, key, order, subj, pred, obj, context);
+		}
+	}
+
+	private static String selectedRangeIndex(StatementPattern pattern, LmdbKeyRange range,
+			long subj, long pred, long obj, long context) {
+		return pattern != null && pattern.getSelectedStatementIndexLookupMask() == TripleIndex.boundMask(subj,
+				pred, obj, context) && range.indexFieldSeq().equals(pattern.getSelectedStatementIndex())
+						? range.indexFieldSeq()
+						: null;
+	}
+
+	private static void observeChosenIndex(StatementPattern pattern, String preferred, RecordIterator cursor,
+			boolean adjacency, long subj, long pred, long obj, long context) {
+		if (pattern == null || !pattern.isRuntimeTelemetryEnabled()) {
+			return;
+		}
+		String reason = preferred != null ? null
+				: pattern.getSelectedStatementIndexLookupMask() != TripleIndex.boundMask(subj, pred, obj, context)
+						? "execution bindings differ from the selected index lookup mask"
+						: "selected index unavailable for this reader or required order";
+		LmdbPhysicalExecutionReceipt.record(pattern, adjacency ? "adjacency" : cursor.getIndexName(),
+				adjacency ? "adjacency" : "lmdbIndex", reason);
 	}
 
 	private double lmdbStatementWork(String index, long subj, long pred, long obj, long context,
@@ -17726,14 +17864,14 @@ class LmdbSailStore implements SailStore {
 		};
 	}
 
-	private static double workLow(double work) {
+	static double workLow(double work) {
 		if (!Double.isFinite(work) || work < 0D) {
 			return 0D;
 		}
 		return work == 0D ? 0D : work * 0.75D;
 	}
 
-	private static double workHigh(double work) {
+	static double workHigh(double work) {
 		if (!Double.isFinite(work) || work < 0D) {
 			return Double.POSITIVE_INFINITY;
 		}
@@ -17774,10 +17912,16 @@ class LmdbSailStore implements SailStore {
 
 	private static void observeSelected(AdjacencyAccessObserver observer, LmdbStatementAccessArbiter.Source winner,
 			int variantKey, StatementOrder order, long subj, long pred, long obj, long context) {
+		observeSelected(observer, winner, variantKey, order, subj, pred, obj, context, null);
+	}
+
+	private static void observeSelected(AdjacencyAccessObserver observer, LmdbStatementAccessArbiter.Source winner,
+			int variantKey, StatementOrder order, long subj, long pred, long obj, long context, String index) {
 		if (observer != null) {
 			boolean adjacency = winner == LmdbStatementAccessArbiter.Source.ADJACENCY;
 			observer.selected(adjacency,
-					"SELECTED_" + winner + "[variant=" + variantKey + "]", order, subj, pred, obj, context);
+					"SELECTED_" + winner + "[variant=" + variantKey + (index == null ? "" : ",index=" + index) + "]",
+					order, subj, pred, obj, context);
 		}
 	}
 
@@ -17789,7 +17933,8 @@ class LmdbSailStore implements SailStore {
 		try {
 			int variant = LmdbStatementAccessArbiter.variantKey(LmdbStatementAccessArbiter.Source.LMDB,
 					subj, pred, obj, context, order, ranged, LmdbStatementAccessArbiter.TRAVERSAL_NATIVE_INDEX);
-			observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, variant, order, subj, pred, obj, context);
+			observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, variant, order, subj, pred, obj, context,
+					iterator.getIndexName());
 			return LmdbStatementAccessArbiter.observed(iterator, observer, false);
 		} catch (RuntimeException | Error failure) {
 			try {
@@ -18150,7 +18295,7 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public RecordIterator statementsInEncounterOrder(long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
-			return statements(subj, pred, obj, context, observer, cancellation);
+			return statementsArbitrated(null, subj, pred, obj, context, observer, cancellation, true, null, true);
 		}
 
 		@Override
@@ -18166,21 +18311,49 @@ class LmdbSailStore implements SailStore {
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, boolean encounterOrderRequired) throws IOException {
-			return statementsArbitrated(order, subj, pred, obj, context, observer, null, encounterOrderRequired);
+			return statementsArbitrated(order, subj, pred, obj, context, observer, null, encounterOrderRequired, null,
+					true);
 		}
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
-			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, false);
+			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, false, null, true);
+		}
+
+		private final Map<String, TripleStore.IndexCostProfile> statementIndexProfiles = new ConcurrentHashMap<>();
+
+		@Override
+		public RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation)
+				throws IOException {
+			if (directAdjacency == null) {
+				LmdbStatementSourcePlanning.requalified(pattern, "reader has no adjacency source");
+				return NativeLmdbQuerySource.ParallelSource.super.statementsUsingIndex(pattern, order, range,
+						encounterOrder, subj, pred, obj,
+						context, observer, cancellation);
+			}
+			if (range != null) {
+				LmdbStatementSourcePlanning.requalified(pattern, "semantic range changes the scan population");
+				if (order != null || encounterOrder || !rangeApplies(range, subj, pred, obj, context)) {
+					return range.filterInSourceOrder(statementsArbitrated(order, subj, pred, obj, context,
+							observer, cancellation, encounterOrder, pattern, false), cancellation);
+				}
+				return statementsRange(subj, pred, obj, context, range, observer, pattern, cancellation);
+			}
+			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, encounterOrder,
+					pattern, true);
 		}
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
-				AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean encounterOrderRequired) throws IOException {
+				AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean encounterOrderRequired,
+				StatementPattern pattern, boolean priceCompleteScan) throws IOException {
 			checkOpen();
 			if (!hasStatementsInSource()) {
 				return emptyNativeStatements(cancellation);
 			}
 			LmdbAdjacencyReadView view = exactAdjacencyView(false);
+			String preferred = compatibleIndex(txn, pattern, order, encounterOrderRequired, subj, pred, obj, context);
 			String encounterIndex = encounterOrderRequired
 					? tripleStore.statementEncounterIndexName(txn, subj, pred, obj, context)
 					: null;
@@ -18189,9 +18362,15 @@ class LmdbSailStore implements SailStore {
 							: directAdjacency.encounterOrder(encounterIndex, subj, pred, obj, context);
 			if (view != null && directAdjacency.offersUniversalCandidate(view)
 					&& (!encounterOrderRequired || adjacencyOrder != null)) {
-				double adjacencyRows = directAdjacency.estimateResultRows(view, subj, pred, obj, context, explicit, cancellation);
-				double adjacencyWork = directAdjacency.estimateUniversalWork(view, adjacencyOrder, subj, pred, obj,
-						context, explicit, adjacencyRows);
+				var price = !priceCompleteScan ? null
+						: LmdbStatementSourcePlanning.bound(pattern, tripleStore.instanceId(),
+								txn.nativeTransactionId(), view, preferred, order, adjacencyOrder,
+								explicit, subj, pred, obj, context);
+				double adjacencyRows = price != null ? price.visits()
+						: directAdjacency.estimateResultRows(view, subj, pred, obj, context, explicit, cancellation);
+				double adjacencyWork = price != null ? price.adjacencyWork()
+						: directAdjacency.estimateUniversalWork(view, adjacencyOrder, subj, pred, obj,
+								context, explicit, adjacencyRows);
 				int adjacencyKey = LmdbStatementAccessArbiter.variantKey(
 						LmdbStatementAccessArbiter.Source.ADJACENCY, subj, pred, obj, context, adjacencyOrder, false,
 						adjacencyTraversal(adjacencyOrder, subj, pred, obj));
@@ -18213,11 +18392,22 @@ class LmdbSailStore implements SailStore {
 						observeSelected(observer, LmdbStatementAccessArbiter.Source.ADJACENCY, adjacencyKey, order,
 								subj,
 								pred, obj, context);
+						observeChosenIndex(pattern, preferred, opened, true, subj, pred, obj, context);
 						return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence,
 								evidenceRegime(view),
 								adjacencyKey, openNanos, adjacencyWork, observer, true);
 					}
-					double lmdbWork = lmdbStatementWork(txn, order, subj, pred, obj, context, adjacencyRows);
+					double lmdbWork = price != null ? price.btreeWork()
+							: preferred == null ? lmdbStatementWork(txn, order, subj, pred, obj, context,
+									adjacencyRows)
+									: selectedStatementWork(txn, explicit, statementIndexProfiles, preferred, subj,
+											pred, obj, context, adjacencyRows);
+					LmdbStatementAccessArbiter.RuntimeEvidence evidence = preferred == null || preferred.equals(
+							order == null ? tripleStore.getIndexName(txn, subj, pred, obj, context)
+									: tripleStore.getIndexName(txn, order, subj, pred, obj, context))
+											? statementAccessEvidence
+											: namedStatementAccessEvidence.computeIfAbsent(preferred,
+													ignored -> new LmdbStatementAccessArbiter.RuntimeEvidence());
 					int lmdbKey = LmdbStatementAccessArbiter.variantKey(LmdbStatementAccessArbiter.Source.LMDB, subj,
 							pred, obj, context, order, false, LmdbStatementAccessArbiter.TRAVERSAL_NATIVE_INDEX);
 					double lmdbLow = workLow(lmdbWork);
@@ -18225,19 +18415,21 @@ class LmdbSailStore implements SailStore {
 					observeCandidate(observer, "ADJACENCY", adjacencyLow, adjacencyHigh, adjacencyKey, order, subj,
 							pred,
 							obj, context);
-					observeCandidate(observer, "LMDB", lmdbLow, lmdbHigh, lmdbKey, order, subj, pred, obj, context);
-					LmdbStatementAccessArbiter.Source winner = statementAccessEvidence.choose(evidenceRegime(view),
+					observeIndexCandidate(observer, preferred, lmdbLow, lmdbHigh, lmdbKey, order, subj, pred, obj,
+							context);
+					LmdbStatementAccessArbiter.Source winner = evidence.choose(evidenceRegime(view),
 							adjacencyLow,
 							adjacencyHigh, adjacencyKey, adjacencyWork, lmdbLow, lmdbHigh, lmdbKey, lmdbWork);
 					if (winner == LmdbStatementAccessArbiter.Source.ADJACENCY) {
 						long started = System.nanoTime();
-						opened = openStatementAdjacencyCandidate(view, order, subj, pred, obj, context,
+						opened = openStatementAdjacencyCandidate(view, adjacencyOrder, subj, pred, obj, context,
 								null, null, cancellation);
 						long openNanos = System.nanoTime() - started;
 						if (opened != null) {
 							observeOutranked(observer, "LMDB", winner, order, subj, pred, obj, context);
 							observeSelected(observer, winner, adjacencyKey, order, subj, pred, obj, context);
-							return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence,
+							observeChosenIndex(pattern, preferred, opened, true, subj, pred, obj, context);
+							return LmdbStatementAccessArbiter.measured(opened, evidence,
 									evidenceRegime(view),
 									adjacencyKey, openNanos, adjacencyWork, observer, true);
 						}
@@ -18249,13 +18441,13 @@ class LmdbSailStore implements SailStore {
 						observeOutranked(observer, "ADJACENCY", winner, order, subj, pred, obj, context);
 					}
 					long started = System.nanoTime();
-					opened = order == null
-							? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
-							: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+					opened = openStatementIndex(txn, explicit, preferred, order, encounterOrderRequired, subj, pred,
+							obj, context, cancellation);
 					long openNanos = System.nanoTime() - started;
 					observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, order, subj, pred, obj,
-							context);
-					return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence, evidenceRegime(view),
+							context, preferred);
+					observeChosenIndex(pattern, preferred, opened, false, subj, pred, obj, context);
+					return LmdbStatementAccessArbiter.measured(opened, evidence, evidenceRegime(view),
 							lmdbKey,
 							openNanos, lmdbWork, observer, false);
 				} catch (IOException | RuntimeException | Error failure) {
@@ -18263,6 +18455,7 @@ class LmdbSailStore implements SailStore {
 					throw failure;
 				}
 			}
+			LmdbStatementSourcePlanning.requalified(pattern, "reader lacks a compatible complete adjacency plane");
 			boolean directAllowed = !encounterOrderRequired || directAdjacency != null
 					&& (directAdjacency.ordinaryPreservesEncounterOrder(view, subj, pred, obj, context, explicit,
 							encounterIndex) || directAdjacency.mayAttemptShadowComparison(view));
@@ -18274,11 +18467,12 @@ class LmdbSailStore implements SailStore {
 						order, subj, pred, obj, context);
 			}
 			if (direct != null) {
+				observeChosenIndex(pattern, preferred, direct, true, subj, pred, obj, context);
 				return direct;
 			}
-			RecordIterator iterator = order == null
-					? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
-					: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+			RecordIterator iterator = openStatementIndex(txn, explicit, preferred, order, encounterOrderRequired, subj,
+					pred, obj, context, cancellation);
+			observeChosenIndex(pattern, preferred, iterator, false, subj, pred, obj, context);
 			return observeLmdbStatements(iterator, observer, order, subj, pred, obj, context, false);
 		}
 
@@ -18307,6 +18501,25 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
+				throws IOException {
+			return tryStatementsUsingIndex(index, order, range, encounterOrder, subj, pred, obj, context, observer,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		@Override
+		public RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation)
+				throws IOException {
+			checkOpen();
+			RecordIterator cursor = tripleStore.tryGetTriplesUsingIndex(txn, index, subj, pred, obj, context,
+					explicit, range, LmdbValueIdFilter.none(), order, encounterOrder, cancellation);
+			return cursor == null ? null : LmdbStatementAccessArbiter.observed(cursor, observer, false);
+		}
+
+		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range)
 				throws IOException {
 			return statements(subj, pred, obj, context, range, null);
@@ -18321,6 +18534,12 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+			return statementsRange(subj, pred, obj, context, range, observer, null, cancellation);
+		}
+
+		private RecordIterator statementsRange(long subj, long pred, long obj, long context, LmdbKeyRange range,
+				AdjacencyAccessObserver observer, StatementPattern pattern, CursorCancellation cancellation)
+				throws IOException {
 			checkOpen();
 			if (!hasStatementsInSource()) {
 				return emptyNativeStatements(cancellation);
@@ -18332,7 +18551,10 @@ class LmdbSailStore implements SailStore {
 							cancellation);
 					double adjacencyWork = directAdjacency.estimateRangeWork(view, range, subj, pred, obj, context,
 							explicit, adjacencyRows);
-					double lmdbWork = lmdbRangeWork(subj, pred, obj, context, range, adjacencyRows);
+					String preferred = selectedRangeIndex(pattern, range, subj, pred, obj, context);
+					double lmdbWork = preferred == null ? lmdbRangeWork(subj, pred, obj, context, range, adjacencyRows)
+							: selectedStatementWork(txn, explicit, statementIndexProfiles, preferred, subj, pred, obj,
+									context, adjacencyRows * range.selectivityHint());
 					int adjacencyKey = LmdbStatementAccessArbiter.variantKey(
 							LmdbStatementAccessArbiter.Source.ADJACENCY, subj, pred, obj, context, null, true,
 							LmdbStatementAccessArbiter.TRAVERSAL_SPILL_SORT);
@@ -18345,7 +18567,7 @@ class LmdbSailStore implements SailStore {
 					double lmdbHigh = workHigh(lmdbWork);
 					observeCandidate(observer, "ADJACENCY", adjacencyLow, adjacencyHigh, adjacencyKey, null, subj,
 							pred, obj, context);
-					observeCandidate(observer, "LMDB", lmdbLow, lmdbHigh, lmdbKey, null, subj, pred, obj,
+					observeIndexCandidate(observer, preferred, lmdbLow, lmdbHigh, lmdbKey, null, subj, pred, obj,
 							context);
 					LmdbStatementAccessArbiter.Source winner = statementAccessEvidence.choose(evidenceRegime(view),
 							adjacencyLow,
@@ -18358,6 +18580,7 @@ class LmdbSailStore implements SailStore {
 						if (adjacency != null) {
 							observeOutranked(observer, "LMDB", winner, null, subj, pred, obj, context);
 							observeSelected(observer, winner, adjacencyKey, null, subj, pred, obj, context);
+							observeChosenIndex(pattern, preferred, adjacency, true, subj, pred, obj, context);
 							return LmdbStatementAccessArbiter.measured(adjacency, statementAccessEvidence,
 									evidenceRegime(view), adjacencyKey, openNanos, adjacencyWork, observer, true);
 						}
@@ -18373,7 +18596,8 @@ class LmdbSailStore implements SailStore {
 							range, cancellation);
 					long openNanos = System.nanoTime() - started;
 					observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, null, subj, pred,
-							obj, context);
+							obj, context, preferred);
+					observeChosenIndex(pattern, preferred, lmdb, false, subj, pred, obj, context);
 					return LmdbStatementAccessArbiter.measured(lmdb, statementAccessEvidence, evidenceRegime(view),
 							lmdbKey, openNanos, lmdbWork, observer, false);
 				}
@@ -18381,10 +18605,11 @@ class LmdbSailStore implements SailStore {
 					observer.ineligible("INELIGIBLE_ADJACENCY[rangeExactFullUnavailable]", null, subj, pred, obj,
 							context);
 				}
-				return observeLmdbStatements(
-						tripleStore.getTriplesRangeUsingIndex(txn, subj, pred, obj, context, explicit, range,
-								cancellation),
-						observer, null, subj, pred, obj, context, true);
+				RecordIterator lmdb = tripleStore.getTriplesRangeUsingIndex(txn, subj, pred, obj, context, explicit,
+						range, cancellation);
+				observeChosenIndex(pattern, selectedRangeIndex(pattern, range, subj, pred, obj, context), lmdb, false,
+						subj, pred, obj, context);
+				return observeLmdbStatements(lmdb, observer, null, subj, pred, obj, context, true);
 			}
 			return statements(subj, pred, obj, context, observer, cancellation);
 		}
@@ -18400,13 +18625,17 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
 				int targetPartitions) throws IOException {
+			return planRootScanPartitions(subj, pred, obj, context, targetPartitions, null);
+		}
+
+		@Override
+		public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
+				int targetPartitions, StatementPattern selected) throws IOException {
 			checkOpen();
 			if (!hasStatementsInSource()) {
 				return new LmdbRootScanPartition[0];
 			}
-			return toRootScanPartitions(
-					tripleStore.planRootSplitKeys(txn, subj, pred, obj, context, explicit, targetPartitions),
-					tripleStore.getIndexName(txn, subj, pred, obj, context));
+			return rootScanPartitions(txn, subj, pred, obj, context, explicit, targetPartitions, selected);
 		}
 
 		@Override
@@ -18419,6 +18648,20 @@ class LmdbSailStore implements SailStore {
 		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
 				LmdbRootScanPartition partition, CursorCancellation cancellation) throws IOException {
 			return statements(subj, pred, obj, context, partition.range(), null, cancellation);
+		}
+
+		@Override
+		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition,
+				StatementPattern selected, AdjacencyAccessObserver observer) throws IOException {
+			return partitionStatements(subj, pred, obj, context, partition, selected, observer,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		@Override
+		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+				LmdbRootScanPartition partition, StatementPattern selected, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation) throws IOException {
+			return statementsRange(subj, pred, obj, context, partition.range(), observer, selected, cancellation);
 		}
 
 		@Override
@@ -18626,6 +18869,21 @@ class LmdbSailStore implements SailStore {
 				@Override
 				public RecordIterator open(long subj, long pred, long obj, long context,
 						AdjacencyAccessObserver observer) throws IOException {
+					return openAccess(null, subj, pred, obj, context, observer);
+				}
+
+				@Override
+				public RecordIterator tryOpenIndex(String index, long subj, long pred, long obj, long context,
+						AdjacencyAccessObserver observer) throws IOException {
+					// A source with adjacency compares that access to this named B-tree on the executing reader.
+					if (directAdjacency != null) {
+						return null;
+					}
+					return openAccess(index, subj, pred, obj, context, observer);
+				}
+
+				private RecordIterator openAccess(String selectedIndex, long subj, long pred, long obj, long context,
+						AdjacencyAccessObserver observer) throws IOException {
 					if (closed) {
 						throw new SailException("Probe has been closed");
 					}
@@ -18635,6 +18893,15 @@ class LmdbSailStore implements SailStore {
 						servedDirect = false;
 						if (!hasStatementsInSource()) {
 							return emptyNativeStatements(cancellation);
+						}
+						if (selectedIndex != null) {
+							LmdbRecordIterator named = tripleStore.tryRetainedStatementIndex(txn, retained,
+									selectedIndex, subj, pred, obj, context, explicit);
+							if (named != null) {
+								retained = named;
+								currentSelection = lmdbMeasurement.observe(retained, observer, false);
+								return currentSelection;
+							}
 						}
 						LmdbAdjacencyReadView view = exactAdjacencyView(false);
 						if (view != null && directAdjacency.offersUniversalCandidate(view)) {
@@ -19097,6 +19364,40 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean mayHavePredicateKeyDirectory(long predicate, boolean bySubject) {
+			checkOpen();
+			return hasStatementsInSource() && directAdjacency != null
+					&& directAdjacency.hasPredicateKeyDirectory(exactAdjacencyView(false), predicate);
+		}
+
+		@Override
+		public OptionalLong flatPredicateKeyRuns(long predicate, boolean bySubject) {
+			checkOpen();
+			return hasStatementsInSource() && directAdjacency != null
+					? directAdjacency.flatPredicateKeyRuns(exactAdjacencyView(true), predicate, bySubject, explicit)
+					: OptionalLong.empty();
+		}
+
+		@Override
+		public OptionalLong prefixRunOverlayRows(long predicate) {
+			checkOpen();
+			return hasStatementsInSource() && directAdjacency != null
+					? directAdjacency.prefixRunOverlayRows(exactAdjacencyView(true), predicate)
+					: OptionalLong.empty();
+		}
+
+		@Override
+		public double selectedStatementVisits(StatementPattern pattern, long subject, long predicate, long object) {
+			checkOpen();
+			var view = exactAdjacencyView(false);
+			return hasStatementsInSource() && view != null && directAdjacency.offersUniversalCandidate(view)
+					? LmdbStatementSourcePlanning.forecastVisits(pattern, tripleStore.instanceId(),
+							txn.nativeTransactionId(),
+							view, explicit, subject, predicate, object)
+					: Double.NaN;
+		}
+
+		@Override
 		public OptionalLong predicateDomainCardinality() {
 			checkOpen();
 			if (!hasStatementsInSource() || directAdjacency == null) {
@@ -19104,6 +19405,22 @@ class LmdbSailStore implements SailStore {
 			}
 			LmdbAdjacencyReadView view = exactAdjacencyView(false);
 			return view == null ? OptionalLong.empty() : directAdjacency.predicateDomainCardinality(view);
+		}
+
+		@Override
+		public long retainedNodeDomainWork(boolean leftSubject, boolean rightSubject) {
+			checkOpen();
+			return directAdjacency == null ? -1L
+					: directAdjacency.retainedNodeDomainWork(exactAdjacencyView(true),
+							leftSubject, rightSubject, explicit);
+		}
+
+		@Override
+		public PredicateDirectoryWork predicateDirectoryWork() {
+			checkOpen();
+			return hasStatementsInSource() && directAdjacency != null
+					? directAdjacency.predicateDirectoryWork(exactAdjacencyView(true), explicit)
+					: null;
 		}
 
 		@Override
@@ -19354,6 +19671,11 @@ class LmdbSailStore implements SailStore {
 			}
 			readView.ensureNativeSnapshotsValid();
 			return readView.isCurrentForStatistics();
+		}
+
+		@Override
+		public boolean supportsNamedStatementIndex() {
+			return true;
 		}
 
 		@Override
@@ -20176,16 +20498,41 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public RecordIterator statementsInEncounterOrder(long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
-			return statements(subj, pred, obj, context, observer, cancellation);
+			return statementsArbitrated(null, subj, pred, obj, context, observer, cancellation, false, true, null,
+					true);
+		}
+
+		private RecordIterator orderedStatementRecords(StatementOrder order, long subj, long pred, long obj,
+				long context, LmdbValueIdFilter filter, CursorCancellation cancellation) throws IOException {
+			if (filter.isEmpty()) {
+				return statements(order, subj, pred, obj, context, null, cancellation);
+			}
+			long stamp = acquireNativeSourceReadLock();
+			boolean release = true;
+			try {
+				assertNativeSourceOpen();
+				RecordIterator records = tripleStore.getOrderedTriples(txn, order, subj, pred, obj, context,
+						explicit, filter, cancellation);
+				release = false;
+				return new NativeSourceReadLockedRecordIterator(records, stamp, cancellation);
+			} finally {
+				if (release) {
+					nativeSourceLock.unlockRead(stamp);
+				}
+			}
 		}
 
 		/** Preserve generic ordering and the raw-filter/distinct access contract at the owning source. */
 		private RecordIterator statementRecords(StatementPattern statementPattern, long subj, long pred, long obj,
 				long context, LmdbValueIdFilter idFilter) throws IOException {
+			CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
 			boolean distinctAccess = statementPattern != null && LmdbDistinctCursorSkipSupport.ACCESS_MODE.equals(
 					statementPattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
 			if (idFilter.isEmpty() && !distinctAccess) {
-				return statementsInEncounterOrder(subj, pred, obj, context, null);
+				return statementPattern == null || statementPattern.getSelectedStatementIndex() == null
+						? statementsInEncounterOrder(subj, pred, obj, context, null, cancellation)
+						: statementsUsingIndex(statementPattern, null, null, true, subj, pred, obj, context, null,
+								cancellation);
 			}
 			// Native filtering and prefix skipping retain their existing cursor implementation and metrics.
 			long readStamp = acquireNativeSourceReadLock();
@@ -20195,7 +20542,7 @@ class LmdbSailStore implements SailStore {
 				RecordIterator records = getRecords(txn, statementPattern, subj, pred, obj, context, explicit,
 						idFilter);
 				releaseReadLock = false;
-				return new NativeSourceReadLockedRecordIterator(records, readStamp, NativeLmdbQuerySource.captureCursorCancellation());
+				return new NativeSourceReadLockedRecordIterator(records, readStamp, cancellation);
 			} finally {
 				if (releaseReadLock) {
 					nativeSourceLock.unlockRead(readStamp);
@@ -20216,23 +20563,53 @@ class LmdbSailStore implements SailStore {
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, boolean encounterOrderRequired) throws IOException {
-			return statementsArbitrated(order, subj, pred, obj, context, observer, null, false, encounterOrderRequired);
+			return statementsArbitrated(order, subj, pred, obj, context, observer, null, false, encounterOrderRequired,
+					null, true);
 		}
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
 
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
-			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, false, false);
+			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, false, false, null,
+					true);
 		}
 
 		/** Ordinary statement materialization consumes each quad before its next pull; raw native callers do not. */
 		private RecordIterator statementRecords(long subj, long pred, long obj, long context,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
-			return statementsArbitrated(null, subj, pred, obj, context, observer, cancellation, true, false);
+			return statementsArbitrated(null, subj, pred, obj, context, observer, cancellation, true, false, null,
+					true);
+		}
+
+		private final Map<String, TripleStore.IndexCostProfile> statementIndexProfiles = new ConcurrentHashMap<>();
+
+		@Override
+		public RecordIterator statementsUsingIndex(StatementPattern pattern, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation)
+				throws IOException {
+			if (directAdjacency == null) {
+				LmdbStatementSourcePlanning.requalified(pattern, "reader has no adjacency source");
+				return NativeLmdbQuerySource.super.statementsUsingIndex(pattern, order, range, encounterOrder, subj,
+						pred, obj,
+						context, observer, cancellation);
+			}
+			if (range != null) {
+				LmdbStatementSourcePlanning.requalified(pattern, "semantic range changes the scan population");
+				if (order != null || encounterOrder || !rangeApplies(range, subj, pred, obj, context)) {
+					return range.filterInSourceOrder(statementsArbitrated(order, subj, pred, obj, context,
+							observer, cancellation, false, encounterOrder, pattern, false), cancellation);
+				}
+				return statementsRange(subj, pred, obj, context, range, observer, pattern, cancellation);
+			}
+			return statementsArbitrated(order, subj, pred, obj, context, observer, cancellation, false, encounterOrder,
+					pattern, true);
 		}
 
 		private RecordIterator statementsArbitrated(StatementOrder order, long subj, long pred, long obj, long context,
-				AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean ordinaryStatements, boolean encounterOrderRequired)
+				AdjacencyAccessObserver observer, CursorCancellation cancellation, boolean ordinaryStatements,
+				boolean encounterOrderRequired,
+				StatementPattern pattern, boolean priceCompleteScan)
 				throws IOException {
 			long readStamp = acquireNativeSourceReadLock();
 			boolean releaseReadLock = true;
@@ -20261,6 +20638,8 @@ class LmdbSailStore implements SailStore {
 				if (!hasStatementsInSource()) {
 					return emptyNativeStatements(cancellation);
 				}
+				String preferred = compatibleIndex(txn, pattern, order, encounterOrderRequired, subj, pred, obj,
+						context);
 				String encounterIndex = encounterOrderRequired
 						? tripleStore.statementEncounterIndexName(txn, subj, pred, obj, context)
 						: null;
@@ -20269,10 +20648,16 @@ class LmdbSailStore implements SailStore {
 								: directAdjacency.encounterOrder(encounterIndex, subj, pred, obj, context);
 				if (directEligible() && directAdjacency.offersUniversalCandidate(adjacencyView)
 						&& (!encounterOrderRequired || adjacencyOrder != null)) {
-					double adjacencyRows = directAdjacency.estimateResultRows(adjacencyView, subj, pred, obj,
-							context, explicit, cancellation);
-					double adjacencyWork = directAdjacency.estimateUniversalWork(adjacencyView, adjacencyOrder, subj,
-							pred, obj, context, explicit, adjacencyRows);
+					var price = !priceCompleteScan ? null
+							: LmdbStatementSourcePlanning.bound(pattern, tripleStore.instanceId(),
+									txn.nativeTransactionId(), adjacencyView, preferred, order, adjacencyOrder,
+									explicit, subj, pred, obj, context);
+					double adjacencyRows = price != null ? price.visits()
+							: directAdjacency.estimateResultRows(adjacencyView, subj, pred, obj,
+									context, explicit, cancellation);
+					double adjacencyWork = price != null ? price.adjacencyWork()
+							: directAdjacency.estimateUniversalWork(adjacencyView, adjacencyOrder, subj,
+									pred, obj, context, explicit, adjacencyRows);
 					int adjacencyKey = LmdbStatementAccessArbiter.variantKey(
 							LmdbStatementAccessArbiter.Source.ADJACENCY, subj, pred, obj, context, adjacencyOrder,
 							false,
@@ -20292,10 +20677,21 @@ class LmdbSailStore implements SailStore {
 						}
 						observeSelected(observer, LmdbStatementAccessArbiter.Source.ADJACENCY, adjacencyKey, order,
 								subj, pred, obj, context);
+						observeChosenIndex(pattern, preferred, opened, true, subj, pred, obj, context);
 						return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence,
 								evidenceRegime(adjacencyView), adjacencyKey, openNanos, adjacencyWork, observer, true);
 					}
-					double lmdbWork = lmdbStatementWork(txn, order, subj, pred, obj, context, adjacencyRows);
+					double lmdbWork = price != null ? price.btreeWork()
+							: preferred == null ? lmdbStatementWork(txn, order, subj, pred, obj, context,
+									adjacencyRows)
+									: selectedStatementWork(txn, explicit, statementIndexProfiles, preferred, subj,
+											pred, obj, context, adjacencyRows);
+					LmdbStatementAccessArbiter.RuntimeEvidence evidence = preferred == null || preferred.equals(
+							order == null ? tripleStore.getIndexName(txn, subj, pred, obj, context)
+									: tripleStore.getIndexName(txn, order, subj, pred, obj, context))
+											? statementAccessEvidence
+											: namedStatementAccessEvidence.computeIfAbsent(preferred,
+													ignored -> new LmdbStatementAccessArbiter.RuntimeEvidence());
 					int lmdbKey = LmdbStatementAccessArbiter.variantKey(LmdbStatementAccessArbiter.Source.LMDB,
 							subj, pred, obj, context, order, false,
 							LmdbStatementAccessArbiter.TRAVERSAL_NATIVE_INDEX);
@@ -20303,9 +20699,9 @@ class LmdbSailStore implements SailStore {
 					double lmdbHigh = workHigh(lmdbWork);
 					observeCandidate(observer, "ADJACENCY", adjacencyLow, adjacencyHigh, adjacencyKey, order, subj,
 							pred, obj, context);
-					observeCandidate(observer, "LMDB", lmdbLow, lmdbHigh, lmdbKey, order, subj, pred, obj,
+					observeIndexCandidate(observer, preferred, lmdbLow, lmdbHigh, lmdbKey, order, subj, pred, obj,
 							context);
-					LmdbStatementAccessArbiter.Source winner = statementAccessEvidence.choose(
+					LmdbStatementAccessArbiter.Source winner = evidence.choose(
 							evidenceRegime(adjacencyView), adjacencyLow,
 							adjacencyHigh, adjacencyKey, adjacencyWork, lmdbLow, lmdbHigh, lmdbKey, lmdbWork);
 					if (winner == LmdbStatementAccessArbiter.Source.ADJACENCY) {
@@ -20315,7 +20711,8 @@ class LmdbSailStore implements SailStore {
 						if (opened != null) {
 							observeOutranked(observer, "LMDB", winner, order, subj, pred, obj, context);
 							observeSelected(observer, winner, adjacencyKey, order, subj, pred, obj, context);
-							return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence,
+							observeChosenIndex(pattern, preferred, opened, true, subj, pred, obj, context);
+							return LmdbStatementAccessArbiter.measured(opened, evidence,
 									evidenceRegime(adjacencyView), adjacencyKey, openNanos, adjacencyWork, observer,
 									true);
 						}
@@ -20327,17 +20724,18 @@ class LmdbSailStore implements SailStore {
 						observeOutranked(observer, "ADJACENCY", winner, order, subj, pred, obj, context);
 					}
 					long started = System.nanoTime();
-					opened = order == null
-							? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
-							: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+					opened = openStatementIndex(txn, explicit, preferred, order, encounterOrderRequired, subj, pred,
+							obj, context, cancellation);
 					long openNanos = System.nanoTime() - started;
 					opened = new NativeSourceReadLockedRecordIterator(opened, readStamp, cancellation);
 					releaseReadLock = false;
 					observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, order, subj, pred, obj,
-							context);
-					return LmdbStatementAccessArbiter.measured(opened, statementAccessEvidence,
+							context, preferred);
+					observeChosenIndex(pattern, preferred, opened, false, subj, pred, obj, context);
+					return LmdbStatementAccessArbiter.measured(opened, evidence,
 							evidenceRegime(adjacencyView), lmdbKey, openNanos, lmdbWork, observer, false);
 				}
+				LmdbStatementSourcePlanning.requalified(pattern, "reader lacks a compatible complete adjacency plane");
 				boolean directAllowed = !encounterOrderRequired || directAdjacency != null
 						&& directEligible()
 						&& (directAdjacency.ordinaryPreservesEncounterOrder(adjacencyView, subj, pred, obj, context,
@@ -20352,18 +20750,20 @@ class LmdbSailStore implements SailStore {
 				}
 				if (opened != null) {
 					// pure in-memory iterator holding its own read-view lease: release the read stamp now
+					observeChosenIndex(pattern, preferred, opened, true, subj, pred, obj, context);
 					return opened;
 				}
-				boolean retainOnExhaustion = ordinaryStatements && order == null && cancellation == null
+				boolean retainOnExhaustion = ordinaryStatements && preferred == null && order == null
+						&& cancellation == null
 						&& directAdjacency == null && snapshotRevision >= 0L && txn.isReadOnly()
 						&& tripleStore.getClass() == TripleStore.class && pred > 0L && (subj > 0L ^ obj > 0L);
 				if (retainOnExhaustion) {
 					opened = retained = openStatementCursor(subj, pred, obj, context);
 				} else {
-					opened = order == null
-							? tripleStore.getTriples(txn, subj, pred, obj, context, explicit, cancellation)
-							: tripleStore.getTriples(txn, order, subj, pred, obj, context, explicit, cancellation);
+					opened = openStatementIndex(txn, explicit, preferred, order, encounterOrderRequired, subj, pred,
+							obj, context, cancellation);
 				}
+				observeChosenIndex(pattern, preferred, opened, false, subj, pred, obj, context);
 				RecordIterator locked = retainOnExhaustion
 						? new RetainedStatementRecordIterator(retained, readStamp)
 						: new NativeSourceReadLockedRecordIterator(opened, readStamp, cancellation);
@@ -20421,6 +20821,38 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer)
+				throws IOException {
+			return tryStatementsUsingIndex(index, order, range, encounterOrder, subj, pred, obj, context, observer,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		@Override
+		public RecordIterator tryStatementsUsingIndex(String index, StatementOrder order, LmdbKeyRange range,
+				boolean encounterOrder, long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation)
+				throws IOException {
+			long readStamp = acquireNativeSourceReadLock();
+			boolean releaseReadLock = true;
+			try {
+				assertNativeSourceOpen();
+				RecordIterator cursor = tripleStore.tryGetTriplesUsingIndex(txn, index, subj, pred, obj, context,
+						explicit, range, LmdbValueIdFilter.none(), order, encounterOrder, cancellation);
+				if (cursor == null) {
+					return null;
+				}
+				RecordIterator locked = new NativeSourceReadLockedRecordIterator(cursor, readStamp, cancellation);
+				releaseReadLock = false;
+				return LmdbStatementAccessArbiter.observed(locked, observer, false);
+			} finally {
+				if (releaseReadLock) {
+					nativeSourceLock.unlockRead(readStamp);
+				}
+			}
+		}
+
+		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range)
 				throws IOException {
 			return statements(subj, pred, obj, context, range, null);
@@ -20435,6 +20867,12 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbKeyRange range,
 				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+			return statementsRange(subj, pred, obj, context, range, observer, null, cancellation);
+		}
+
+		private RecordIterator statementsRange(long subj, long pred, long obj, long context, LmdbKeyRange range,
+				AdjacencyAccessObserver observer, StatementPattern pattern, CursorCancellation cancellation)
+				throws IOException {
 			if (!rangeApplies(range, subj, pred, obj, context)) {
 				return statements(subj, pred, obj, context, observer, cancellation);
 			}
@@ -20450,7 +20888,10 @@ class LmdbSailStore implements SailStore {
 							context, explicit, cancellation);
 					double adjacencyWork = directAdjacency.estimateRangeWork(adjacencyView, range, subj, pred, obj,
 							context, explicit, adjacencyRows);
-					double lmdbWork = lmdbRangeWork(subj, pred, obj, context, range, adjacencyRows);
+					String preferred = selectedRangeIndex(pattern, range, subj, pred, obj, context);
+					double lmdbWork = preferred == null ? lmdbRangeWork(subj, pred, obj, context, range, adjacencyRows)
+							: selectedStatementWork(txn, explicit, statementIndexProfiles, preferred, subj, pred, obj,
+									context, adjacencyRows * range.selectivityHint());
 					int adjacencyKey = LmdbStatementAccessArbiter.variantKey(
 							LmdbStatementAccessArbiter.Source.ADJACENCY, subj, pred, obj, context, null, true,
 							LmdbStatementAccessArbiter.TRAVERSAL_SPILL_SORT);
@@ -20463,7 +20904,7 @@ class LmdbSailStore implements SailStore {
 					double lmdbHigh = workHigh(lmdbWork);
 					observeCandidate(observer, "ADJACENCY", adjacencyLow, adjacencyHigh, adjacencyKey, null, subj,
 							pred, obj, context);
-					observeCandidate(observer, "LMDB", lmdbLow, lmdbHigh, lmdbKey, null, subj, pred, obj,
+					observeIndexCandidate(observer, preferred, lmdbLow, lmdbHigh, lmdbKey, null, subj, pred, obj,
 							context);
 					LmdbStatementAccessArbiter.Source winner = statementAccessEvidence.choose(
 							evidenceRegime(adjacencyView), adjacencyLow,
@@ -20476,6 +20917,7 @@ class LmdbSailStore implements SailStore {
 						if (adjacency != null) {
 							observeOutranked(observer, "LMDB", winner, null, subj, pred, obj, context);
 							observeSelected(observer, winner, adjacencyKey, null, subj, pred, obj, context);
+							observeChosenIndex(pattern, preferred, adjacency, true, subj, pred, obj, context);
 							return LmdbStatementAccessArbiter.measured(adjacency, statementAccessEvidence,
 									evidenceRegime(adjacencyView), adjacencyKey, openNanos, adjacencyWork, observer,
 									true);
@@ -20493,8 +20935,9 @@ class LmdbSailStore implements SailStore {
 					long openNanos = System.nanoTime() - started;
 					releaseReadLock = false;
 					observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, null, subj, pred,
-							obj, context);
+							obj, context, preferred);
 					RecordIterator locked = new NativeSourceReadLockedRecordIterator(lmdb, readStamp, cancellation);
+					observeChosenIndex(pattern, preferred, locked, false, subj, pred, obj, context);
 					return LmdbStatementAccessArbiter.measured(locked, statementAccessEvidence,
 							evidenceRegime(adjacencyView), lmdbKey, openNanos, lmdbWork, observer, false);
 				}
@@ -20504,6 +20947,8 @@ class LmdbSailStore implements SailStore {
 				}
 				RecordIterator lmdb = tripleStore.getTriplesRangeUsingIndex(txn, subj, pred, obj, context, explicit,
 						range, cancellation);
+				observeChosenIndex(pattern, selectedRangeIndex(pattern, range, subj, pred, obj, context), lmdb, false,
+						subj, pred, obj, context);
 				releaseReadLock = false;
 				return observeLmdbStatements(new NativeSourceReadLockedRecordIterator(lmdb, readStamp, cancellation),
 						observer,
@@ -20577,15 +21022,19 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
 				int targetPartitions) throws IOException {
+			return planRootScanPartitions(subj, pred, obj, context, targetPartitions, null);
+		}
+
+		@Override
+		public LmdbRootScanPartition[] planRootScanPartitions(long subj, long pred, long obj, long context,
+				int targetPartitions, StatementPattern selected) throws IOException {
 			long readStamp = acquireNativeSourceReadLock();
 			try {
 				assertNativeSourceOpen();
 				if (!hasStatementsInSource()) {
 					return new LmdbRootScanPartition[0];
 				}
-				return toRootScanPartitions(
-						tripleStore.planRootSplitKeys(txn, subj, pred, obj, context, explicit, targetPartitions),
-						tripleStore.getIndexName(txn, subj, pred, obj, context));
+				return rootScanPartitions(txn, subj, pred, obj, context, explicit, targetPartitions, selected);
 			} finally {
 				nativeSourceLock.unlockRead(readStamp);
 			}
@@ -20601,6 +21050,20 @@ class LmdbSailStore implements SailStore {
 		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
 				LmdbRootScanPartition partition, CursorCancellation cancellation) throws IOException {
 			return statements(subj, pred, obj, context, partition.range(), null, cancellation);
+		}
+
+		@Override
+		public RecordIterator statements(long subj, long pred, long obj, long context, LmdbRootScanPartition partition,
+				StatementPattern selected, AdjacencyAccessObserver observer) throws IOException {
+			return partitionStatements(subj, pred, obj, context, partition, selected, observer,
+					NativeLmdbQuerySource.captureCursorCancellation());
+		}
+
+		@Override
+		public RecordIterator partitionStatements(long subj, long pred, long obj, long context,
+				LmdbRootScanPartition partition, StatementPattern selected, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation) throws IOException {
+			return statementsRange(subj, pred, obj, context, partition.range(), observer, selected, cancellation);
 		}
 
 		@Override
@@ -20832,6 +21295,21 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public RecordIterator open(long subj, long pred, long obj, long context,
 					AdjacencyAccessObserver observer) throws IOException {
+				return openAccess(null, subj, pred, obj, context, observer);
+			}
+
+			@Override
+			public RecordIterator tryOpenIndex(String index, long subj, long pred, long obj, long context,
+					AdjacencyAccessObserver observer) throws IOException {
+				// A source with adjacency compares that access to this named B-tree on the executing reader.
+				if (directAdjacency != null) {
+					return null;
+				}
+				return openAccess(index, subj, pred, obj, context, observer);
+			}
+
+			private RecordIterator openAccess(String selectedIndex, long subj, long pred, long obj, long context,
+					AdjacencyAccessObserver observer) throws IOException {
 				if (closed) {
 					throw new SailException("Probe has been closed");
 				}
@@ -20848,6 +21326,15 @@ class LmdbSailStore implements SailStore {
 					assertNativeSourceOpen();
 					if (!hasStatementsInSource()) {
 						return emptyNativeStatements(cancellation);
+					}
+					if (selectedIndex != null) {
+						LmdbRecordIterator named = tripleStore.tryRetainedStatementIndex(txn, retained,
+								selectedIndex, subj, pred, obj, context, explicit);
+						if (named != null) {
+							retained = named;
+							currentSelection = lmdbMeasurement.observe(retained, observer, false);
+							return currentSelection;
+						}
 					}
 					if (directEligible() && directAdjacency.offersUniversalCandidate(adjacencyView)) {
 						return openArbitrated(subj, pred, obj, context, observer);
@@ -21322,10 +21809,49 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public LmdbStatementSourcePlanning statementSources(String index, long subject, long predicate, long object,
+				TripleStore.IndexCostProfile profile) {
+			return withNativeSourceRead(() -> {
+				if (!directEligible() || !directAdjacency.offersUniversalCandidate(adjacencyView) || predicate <= 0L) {
+					return null;
+				}
+				double visits = directAdjacency.estimateResultRows(adjacencyView, subject, predicate, object, -1L,
+						explicit);
+				if (!Double.isFinite(visits) || visits < 0D) {
+					return null;
+				}
+				double direct = directAdjacency.estimateUniversalWork(adjacencyView, null, subject, predicate, object,
+						-1L,
+						explicit, visits);
+				double btree = LmdbPhysicalCostObjective.indexTraversalCost(profile, visits, 1D);
+				return Double.isFinite(direct) && Double.isFinite(btree)
+						? new LmdbStatementSourcePlanning(tripleStore.instanceId(), txn.nativeTransactionId(),
+								adjacencyView.state().epoch(), adjacencyView.snapshotRevision(), explicit, index,
+								subject, predicate, object, visits, direct, btree)
+						: null;
+			});
+		}
+
+		@Override
 		public OptionalLong adjacencyStatisticsGeneration() {
 			return withNativeSourceRead(() -> !hasStatementsInSource() || !directEligible()
 					? OptionalLong.empty()
 					: directAdjacency.plannerStatisticsGeneration(adjacencyView));
+		}
+
+		@Override
+		public boolean supportsSubjectDomainProofs() {
+			return withNativeSourceRead(
+					() -> directEligible() && directAdjacency.subjectDomainBaseServes(adjacencyView));
+		}
+
+		@Override
+		public long[] predicateSubjects(long predicate, long fixedSubject, long fixedObject,
+				PackedProviderWork work, PackedProviderMemory memory) {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.predicateSubjects(adjacencyView, predicate, explicit, fixedSubject, fixedObject,
+							work, memory)
+					: null);
 		}
 
 		@Override
@@ -21377,6 +21903,36 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public boolean mayHavePredicateKeyDirectory(long predicate, boolean bySubject) {
+			return withNativeSourceRead(() -> hasStatementsInSource() && directEligible()
+					&& directAdjacency.hasPredicateKeyDirectory(adjacencyView, predicate));
+		}
+
+		@Override
+		public OptionalLong flatPredicateKeyRuns(long predicate, boolean bySubject) {
+			return withNativeSourceRead(() -> hasStatementsInSource() && directEligible()
+					? directAdjacency.flatPredicateKeyRuns(adjacencyView, predicate, bySubject, explicit)
+					: OptionalLong.empty());
+		}
+
+		@Override
+		public OptionalLong prefixRunOverlayRows(long predicate) {
+			return withNativeSourceRead(() -> hasStatementsInSource() && directEligible()
+					? directAdjacency.prefixRunOverlayRows(adjacencyView, predicate)
+					: OptionalLong.empty());
+		}
+
+		@Override
+		public double selectedStatementVisits(StatementPattern pattern, long subject, long predicate, long object) {
+			return withNativeSourceRead(() -> hasStatementsInSource() && directEligible()
+					&& directAdjacency.offersUniversalCandidate(adjacencyView)
+							? LmdbStatementSourcePlanning.forecastVisits(pattern, tripleStore.instanceId(),
+									txn.nativeTransactionId(),
+									adjacencyView, explicit, subject, predicate, object)
+							: Double.NaN);
+		}
+
+		@Override
 		public OptionalLong predicateDomainCardinality() {
 			return withNativeSourceRead(() -> {
 				if (!hasStatementsInSource() || !directEligible()) {
@@ -21384,6 +21940,20 @@ class LmdbSailStore implements SailStore {
 				}
 				return directAdjacency.predicateDomainCardinality(adjacencyView);
 			});
+		}
+
+		@Override
+		public long retainedNodeDomainWork(boolean leftSubject, boolean rightSubject) {
+			return withNativeSourceRead(() -> directEligible()
+					? directAdjacency.retainedNodeDomainWork(adjacencyView, leftSubject, rightSubject, explicit)
+					: -1L);
+		}
+
+		@Override
+		public PredicateDirectoryWork predicateDirectoryWork() {
+			return withNativeSourceRead(() -> hasStatementsInSource() && directEligible()
+					? directAdjacency.predicateDirectoryWork(adjacencyView, explicit)
+					: null);
 		}
 
 		@Override
@@ -22413,15 +22983,23 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public CloseableIteration<? extends Statement> getStatements(StatementOrder statementOrder, Resource subj,
 				IRI pred, Value obj, Resource... contexts) throws SailException {
+			return getOrderedStatements(null, statementOrder, subj, pred, obj, contexts);
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern,
+				StatementOrder statementOrder,
+				Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 			ensureSnapshot();
 			try {
-				return guardSnapshot(createOrderedStatementIterator(this, statementOrder, subj, pred, obj, contexts));
+				return guardSnapshot(
+						createOrderedStatementIterator(this, pattern, statementOrder, subj, pred, obj, contexts));
 			} catch (IOException e) {
 				try {
 					logger.warn("Failed to get ordered statements, retrying", e);
 					Thread.yield();
 					return guardSnapshot(
-							createOrderedStatementIterator(this, statementOrder, subj, pred, obj, contexts));
+							createOrderedStatementIterator(this, pattern, statementOrder, subj, pred, obj, contexts));
 				} catch (IOException e2) {
 					throw new SailException("Unable to get ordered statements", e2);
 				}

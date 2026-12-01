@@ -22,15 +22,27 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
+import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * End-to-end activation tests for packed predicate-object range guarantees: stored ranges must drive packed planning
@@ -44,6 +56,214 @@ class LmdbPackedPredicateRangePlanningTest {
 	private static final IRI INT_PREDICATE = VF.createIRI("http://example.com/intValued");
 	private static final IRI LEFT_PREDICATE = VF.createIRI("http://example.com/leftInt");
 	private static final IRI RIGHT_PREDICATE = VF.createIRI("http://example.com/rightInt");
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void exhaustiveSubjectKeysRespectPredicateGraphAndChangingReadPlanes(@TempDir File dataDir) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(dataDir, config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var predicate = VF.createIRI("urn:subjects:manufactures");
+			var other = VF.createIRI("urn:subjects:tests");
+			var graph = VF.createIRI("urn:subjects:catalog");
+			var outside = VF.createIRI("urn:subjects:external");
+			var blank = VF.createBNode();
+			connection.begin();
+			connection.add(VF.createIRI("urn:subjects:maker-a"), predicate, VF.createLiteral(1), graph);
+			connection.add(VF.createIRI("urn:subjects:maker-b"), predicate, VF.createLiteral(2), graph);
+			connection.add(blank, other, VF.createLiteral(3), graph);
+			connection.add(outside, other, VF.createLiteral(4), graph);
+			connection.commit();
+			makeLmdbOptimizerReady(repository);
+			assertTrue(store.getBackingStore().directAdjacencyStore().rebuildNowForTest());
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			String manufacturers = "GRAPH <urn:subjects:catalog> { ?s <urn:subjects:manufactures> ?o }";
+			String kind = "SELECT ?s WHERE { " + manufacturers + " FILTER(isBlank(?s)) }";
+			String membership = "SELECT ?o WHERE { GRAPH <urn:subjects:catalog> { <urn:subjects:external> "
+					+ "<urn:subjects:manufactures> ?o } }";
+			assertTrue(explainOptimized(repository, kind).contains("EmptySet"), "IRI-only predicate subjects");
+			assertTrue(explainOptimized(repository, membership).contains("EmptySet"), "absent fixed subject");
+			assertEquals(1, countResults(repository, "SELECT ?s WHERE { { " + manufacturers + " } UNION "
+					+ "{ GRAPH <urn:subjects:catalog> { ?s <urn:subjects:tests> ?o } } FILTER(isBlank(?s)) }"));
+			assertEquals(2, countResults(repository, "SELECT ?s WHERE { GRAPH <urn:subjects:catalog> { "
+					+ "?s <urn:subjects:tests> ?value } OPTIONAL { " + manufacturers + " FILTER(isBlank(?s)) } }"));
+			connection.begin();
+			connection.add(blank, predicate, VF.createLiteral(5), graph);
+			connection.add(outside, predicate, VF.createLiteral(6), graph);
+			for (String query : List.of(kind, membership)) {
+				assertFalse(connection.prepareTupleQuery(query)
+						.explain(Explanation.Level.Optimized)
+						.toString()
+						.contains("EmptySet"));
+				try (var result = connection.prepareTupleQuery(query).evaluate()) {
+					assertTrue(result.hasNext());
+				}
+			}
+			connection.commit();
+			assertEquals(1, countResults(repository, kind));
+			assertEquals(1, countResults(repository, membership));
+			connection.begin();
+			connection.remove(blank, predicate, null, graph);
+			((InferencerConnection) connection.getSailConnection())
+					.addInferredStatement(blank, predicate, VF.createLiteral(7), graph);
+			connection.commit();
+			assertTrue(store.getBackingStore().directAdjacencyStore().rebuildNowForTest());
+			var explicit = connection.prepareTupleQuery(kind);
+			explicit.setIncludeInferred(false);
+			assertTrue(explicit.explain(Explanation.Level.Optimized).toString().contains("EmptySet"));
+			assertEquals(1, countResults(repository, kind),
+					"the admitted inferred plane contributes its blank subject");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
+	void fixedObjectsRestrictSubjectsOfTheirPredicateAcrossContexts(@TempDir File dataDir) throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyCoverage(DirectAdjacencyCoverage.FULL);
+		config.setExperimentalQueryOptimizations(true);
+		var store = new LmdbStore(dataDir, config);
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var vendor = VF.createIRI("urn:subjects:Vendor");
+			var client = VF.createIRI("urn:subjects:Client");
+			var machine = VF.createIRI("urn:subjects:machine");
+			var blank = VF.createBNode();
+			var graph = VF.createIRI("urn:subjects:inventory");
+			connection.begin();
+			for (var p : List.of(org.eclipse.rdf4j.model.vocabulary.RDF.TYPE, IRI_PREDICATE)) {
+				connection.add(machine, p, vendor);
+				connection.add(machine, p, vendor, graph);
+				connection.add(blank, p, client, graph);
+			}
+			connection.commit();
+			makeLmdbOptimizerReady(repository);
+			assertTrue(store.getBackingStore().directAdjacencyStore().rebuildNowForTest());
+			assertTrue(store.awaitDirectAdjacencyReady(30, java.util.concurrent.TimeUnit.SECONDS));
+			for (var p : List.of(org.eclipse.rdf4j.model.vocabulary.RDF.TYPE, IRI_PREDICATE)) {
+				String vendorQuery = "SELECT ?s WHERE { ?s <" + p + "> <" + vendor + "> FILTER(isBlank(?s)) }";
+				String both = "SELECT ?s WHERE { ?s <" + p + "> ?class FILTER(isBlank(?s)) }";
+				assertTrue(explainOptimized(repository, vendorQuery).contains("EmptySet"),
+						"the reverse predicate/object fiber restricts class members: " + p);
+				assertEquals(0, countResults(repository, vendorQuery));
+				assertEquals(1, countResults(repository, both));
+			}
+			connection.add(blank, org.eclipse.rdf4j.model.vocabulary.RDF.TYPE, vendor, graph);
+			assertEquals(1, countResults(repository, "SELECT ?s WHERE { ?s a <" + vendor + "> FILTER(isBlank(?s)) }"));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void freshCommittedPredicateDomainRemainsAvailableAfterPlannerStatisticsRebuild(@TempDir File dataDir)
+			throws Exception {
+		SailRepository repository = repository(dataDir);
+		try {
+			LmdbStore store = (LmdbStore) repository.getSail();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, java.util.concurrent.TimeUnit.SECONDS);
+			LmdbSailStore backing = store.getBackingStore();
+			LmdbPredicateObjectDomainSource domains = (LmdbPredicateObjectDomainSource) backing
+					.getEvaluationStatistics();
+			TripleStore triples = backing.getTripleStore();
+			ValueStore values = ((LmdbEstimatorRuntimeProvider) domains).estimatorRuntime().valueStore();
+			String initialVersion = triples.effectiveRdfTermDomainsVersion();
+			assertFalse(initialVersion.endsWith("-unreadable"), "fresh initialized predicate domain version");
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.add(VF.createIRI("urn:vendor:a"), IRI_PREDICATE, VF.createIRI("urn:contract:1"));
+			}
+			assertTrue(backing.getCachedRdfTermDomain(IRI_PREDICATE).isPresent(), "committed heap guarantee");
+			assertTrue(triples.currentOwnedDomainTransaction() >= 0L, "owned triple transaction after commit");
+			assertTrue(values.currentOwnedDomainTransaction() >= 0L, "owned dictionary transaction after commit");
+			assertTrue(domains.getKnownRdfTermDomain(IRI_PREDICATE).isPresent(),
+					() -> "qualified paired reader before rebuild: "
+							+ backing.getTripleStore().effectiveRdfTermDomainsVersion());
+			makeLmdbOptimizerReady(repository);
+			assertTrue(domains.getKnownRdfTermDomain(IRI_PREDICATE).isPresent(),
+					() -> "qualified paired reader after rebuild: "
+							+ backing.getTripleStore().effectiveRdfTermDomainsVersion());
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void aClassifiedCalendarRangeCanExcludeCalendarTermsOnlyInItsObservedClasses() {
+		IRI p = VF.createIRI("urn:transport:arrival");
+		var utc = VF.createLiteral("2026-11-27T12:00:00Z", XSD.DATETIME);
+		var local = VF.createLiteral("2026-11-27T12:00:00", XSD.DATETIME);
+		var offset = VF.createLiteral("2026-11-27T13:00:00+01:00", XSD.DATETIME);
+		var runtime = org.mockito.Mockito.mock(LmdbEstimatorRuntime.class);
+		var provider = new LmdbPackedPredicateRangeProvider(runtime);
+		for (var present : List.of(utc, local)) {
+			var absent = present == utc ? local : utc;
+			org.mockito.Mockito.when(runtime.rdfTermDomain(p))
+					.thenReturn(RdfTermDomain.classify(present).joinObserved(RdfTermDomain.classify(offset)));
+			for (var value : List.of(present, absent, offset)) {
+				for (boolean filtered : List.of(false, true)) {
+					var o = filtered ? Var.of("time") : Var.of("time", value);
+					var pattern = new StatementPattern(Var.of("s"), Var.of("p", p), o);
+					TupleExpr root = filtered
+							? new Filter(pattern, new SameTerm(Var.of("time"), new ValueConstant(value)))
+							: pattern;
+					PlanningGraphDomains.capture(root, PlanningGraphDomain.defaultGraph());
+					var plan = PackedCascadesPlanner.optimize(root, OptimizationGoal.root(root, null), null, provider)
+							.selectedPlan();
+					assertEquals(value == absent, plan.toString().contains("EmptySet"),
+							() -> "constant " + value + " in " + plan);
+				}
+			}
+		}
+	}
+
+	@Test
+	void calendarTermExclusionsRetainOffsetAliasesAndSuspendOnWriterOverlay(@TempDir File dataDir) throws Exception {
+		var predicate = VF.createIRI("urn:order:deliveryTime");
+		var utc = VF.createLiteral("2026-11-27T12:00:00Z", XSD.DATETIME);
+		var offset = VF.createLiteral("2026-11-27T13:00:00+01:00", XSD.DATETIME);
+		var unzoned = VF.createLiteral("2026-11-27T12:00:00", XSD.DATETIME);
+		SailRepository repository = repository(dataDir);
+		try {
+			try (RepositoryConnection connection = repository.getConnection()) {
+				connection.add(VF.createIRI("urn:order:1"), predicate, offset);
+				connection.add(VF.createIRI("urn:order:2"), predicate, unzoned);
+			}
+			makeLmdbOptimizerReady(repository);
+			String select = "SELECT ?s WHERE { ?s <" + predicate + "> ?time . FILTER(";
+			String literal = "\"" + utc.getLabel() + "\"^^<" + XSD.DATETIME + ">";
+			String exact = select + "sameTerm(?time, " + literal + ")) }";
+			String equal = select + "?time = " + literal + ") }";
+			assertEquals(1, countResults(repository, equal), "the nonzero offset shares the UTC instant");
+			assertEquals(0, countResults(repository, exact));
+			assertTrue(explainOptimized(repository, exact).contains("EmptySet"),
+					"the monitored date categories rule out this UTC calendar *term*");
+			try (RepositoryConnection writer = repository.getConnection()) {
+				writer.begin();
+				writer.add(VF.createIRI("urn:order:3"), predicate, utc);
+				assertFalse(writer.prepareTupleQuery(exact)
+						.explain(Explanation.Level.Optimized)
+						.toString()
+						.contains("EmptySet"));
+				try (var result = writer.prepareTupleQuery(exact).evaluate()) {
+					assertEquals("urn:order:3", result.next().getValue("s").stringValue());
+					assertFalse(result.hasNext());
+				}
+				writer.rollback();
+			}
+			assertTrue(explainOptimized(repository, exact).contains("EmptySet"));
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void iriOnlyRangeWithIsLiteralFilterPlansEmptySet(@TempDir File dataDir) throws Exception {
@@ -454,8 +674,11 @@ class LmdbPackedPredicateRangePlanningTest {
 		return repository;
 	}
 
-	private static void makeLmdbOptimizerReady(SailRepository repository) throws InterruptedException {
+	private static void makeLmdbOptimizerReady(SailRepository repository)
+			throws java.io.IOException, InterruptedException {
 		LmdbStore sail = (LmdbStore) repository.getSail();
+		// Stored-domain proofs become available when their audited table and qualifier finish publication.
+		LmdbTestUtil.awaitPostReadyInitialization(sail, 30, java.util.concurrent.TimeUnit.SECONDS);
 		SketchBasedJoinEstimator estimator = sail.getBackingStore().getSketchBasedJoinEstimator();
 		if (estimator != null) {
 			estimator.stop();

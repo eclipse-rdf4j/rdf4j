@@ -137,7 +137,19 @@ final class NativeSubSelectScopeBoundaryStep implements NativeResultStep, LmdbNa
 
 		static Templates capture(TupleExpr root, LmdbNativeEvaluationStrategy strategy) {
 			Templates current = PREPARATION.get();
-			return current == null ? new Templates(root, strategy) : current;
+			// A nested compile of a detached, pinned copy of a unit is not part of the active snapshot's tree: its
+			// nodes have no template there, so it must pin its own.
+			return current != null && current.covers(root) ? current : new Templates(root, strategy);
+		}
+
+		private boolean covers(TupleExpr node) {
+			for (org.eclipse.rdf4j.query.algebra.QueryModelNode ancestor = node; ancestor != null; ancestor = ancestor
+					.getParentNode()) {
+				if (ancestor == root) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		TupleExpr pinnedUnit(TupleExpr unit) {

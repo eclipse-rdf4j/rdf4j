@@ -35,10 +35,14 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Count;
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
@@ -55,14 +59,19 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterValuesAnchorSupport;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedAutoSearchPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostSession;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostSessionFailure;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedDistinctWitness;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanValidationRequest;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
@@ -77,14 +86,33 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EstimateMath;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceStateSummary;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ReadOnlyContext;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbDistinctConsumerProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbDistinctWitnessGroupArm;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbGroupDecisionProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbKeyedSubqueryProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeBgpGroupProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.PhysicalPlanningCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedCountPlanning;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePathPlanning;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeRowCatalog;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSortPlanning;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStaticPrior;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbRowConsumerProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbStructuralGroupProgram;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbTermDomainGroupArm;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCountGroupStore;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeMembershipFootprint;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierFallbackReason;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierJoinEstimate;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierJoinProbe;
@@ -98,9 +126,9 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** LMDB storage-cardinality adapter for the packed ID-based cost boundary. */
 final class LmdbPackedCostModel
-		implements PackedCostModel, PackedStalePlanValidator, PackedRootCardinalityCertifier {
+		implements PackedDistinctWitness.CostProvider, PackedStalePlanValidator, PackedRootCardinalityCertifier {
 
-	static final long VERSION = 38L;
+	static final long VERSION = 41L;
 
 	private static final String[] DISTINCT_REQUIREMENT_METRICS = {
 			TelemetryMetricNames.PLANNED_DISTINCT_REQUIREMENT_VARS,
@@ -126,11 +154,16 @@ final class LmdbPackedCostModel
 	private final SailDatasetTripleTermSource frontierStatementSource;
 	private final EvaluationStrategy evaluationStrategy;
 	private final boolean frontierPlanningAllowed;
+	private final PhysicalPlanningCapabilities physicalPlanningCapabilities;
+	private final boolean nativeStatementReader;
 	private final FrontierStatisticsView statisticsView;
 	private final PackedQueryView planningQuery;
 	private final boolean unpinnedMappedStatisticsAllowed;
 	private final MappedStatisticsSessionCache mappedStatisticsCache;
 	private final LmdbAdmittedFrontierRead admittedRead;
+	private final LmdbStatementIndexSelection statementIndexes;
+	private LmdbStoredInputShapes storedInputShapes;
+	private byte[] distinctWitnessAdmission;
 	/** Lazily read store context count ({@link #contextMultiplicity()}); negative until read. */
 	private volatile double contextMultiplicity = -1.0d;
 
@@ -155,7 +188,7 @@ final class LmdbPackedCostModel
 			EvaluationStrategy evaluationStrategy, boolean frontierPlanningAllowed) {
 		this(runtime, executionSnapshotEpoch, datasetUsesStoreDefaults, frontierStatementSource, evaluationStrategy,
 				frontierPlanningAllowed, null, true, null, null,
-				runtime.frontierPlanningReadSelection(frontierStatementSource), null);
+				runtime.frontierPlanningReadSelection(frontierStatementSource), null, null);
 	}
 
 	LmdbPackedCostModel(LmdbEstimatorRuntime runtime, OptionalLong executionSnapshotEpoch,
@@ -164,7 +197,7 @@ final class LmdbPackedCostModel
 			LmdbFilterReadContext filterReadContext) {
 		this(runtime, executionSnapshotEpoch, datasetUsesStoreDefaults, frontierStatementSource, evaluationStrategy,
 				frontierPlanningAllowed, null, true, null, filterReadContext,
-				runtime.frontierPlanningReadSelection(frontierStatementSource), null);
+				runtime.frontierPlanningReadSelection(frontierStatementSource), null, null);
 	}
 
 	PackedProviderCacheIdentity providerCacheIdentity() {
@@ -176,16 +209,26 @@ final class LmdbPackedCostModel
 			EvaluationStrategy evaluationStrategy, boolean frontierPlanningAllowed,
 			FrontierStatisticsView statisticsView, boolean unpinnedMappedStatisticsAllowed,
 			PackedQueryView planningQuery, LmdbFilterReadContext filterReadContext,
-			LmdbFrontierReadSelection readSelection, LmdbAdmittedFrontierRead admittedRead) {
+			LmdbFrontierReadSelection readSelection, LmdbAdmittedFrontierRead admittedRead,
+			LmdbStatementIndexSelection statementIndexes) {
 		this.filterReadContext = filterReadContext;
 		this.runtime = runtime;
 		this.executionSnapshotEpoch = executionSnapshotEpoch == null ? OptionalLong.empty() : executionSnapshotEpoch;
 		this.datasetUsesStoreDefaults = datasetUsesStoreDefaults;
 		this.readSelection = readSelection;
 		this.admittedRead = admittedRead;
+		this.statementIndexes = statementIndexes;
 		this.frontierStatementSource = frontierStatementSource;
 		this.evaluationStrategy = evaluationStrategy;
 		this.frontierPlanningAllowed = frontierPlanningAllowed;
+		LmdbNativeEvaluationStrategy nativeStrategy = evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeEval
+				? nativeEval
+				: null;
+		this.nativeStatementReader = nativeStrategy != null && nativeStrategy.mayCompileNativeStatements();
+		this.physicalPlanningCapabilities = frontierPlanningAllowed && nativeStrategy != null
+				&& readSelection.supportsNamedStatementIndex()
+						? nativeStrategy.physicalPlanningCapabilities(frontierStatementSource)
+						: PhysicalPlanningCapabilities.GENERIC;
 		this.statisticsView = statisticsView;
 		this.planningQuery = planningQuery;
 		this.unpinnedMappedStatisticsAllowed = unpinnedMappedStatisticsAllowed;
@@ -193,8 +236,13 @@ final class LmdbPackedCostModel
 	}
 
 	@Override
+	public PackedAutoSearchPolicy autoSearchPolicy() {
+		return LmdbCascadesOptimizer.configuredAutoPolicy();
+	}
+
+	@Override
 	public PackedCostSession openSession(PackedQueryView query) {
-		return openSession(query, null, null, false);
+		return openSession(query, null, null, false, statementIndexes(null, null));
 	}
 
 	@Override
@@ -206,14 +254,22 @@ final class LmdbPackedCostModel
 		long planningMark = LmdbPlanningWallClockCuts.planningMark();
 		Objects.requireNonNull(work, "provider work").require(1L);
 		reserveRequired(Objects.requireNonNull(memory, "provider memory"), 256L);
-		return new LmdbPlanningCutAwareCostSession(openSession(query, work, memory, true), planningMark);
+		LmdbStatementIndexSelection indexes = statementIndexes(work, memory);
+		return new LmdbPlanningCutAwareCostSession(openSession(query, work, memory, true, indexes), planningMark,
+				indexes);
+	}
+
+	private LmdbStatementIndexSelection statementIndexes(PackedProviderWork work, PackedProviderMemory memory) {
+		return physicalPlanningCapabilities.statements() && readSelection.supportsNamedStatementIndex()
+				? new LmdbStatementIndexSelection(runtime, readSelection.planeMask(), work, memory)
+				: null;
 	}
 
 	private PackedCostSession openSession(PackedQueryView query, PackedProviderWork work,
-			PackedProviderMemory memory, boolean admitted) {
+			PackedProviderMemory memory, boolean admitted, LmdbStatementIndexSelection indexes) {
 		if (!frontierPlanningAllowed || !mappedReadCurrent() || !allNativeGraphDomains(query, work)
 				|| runtime.frontierSettings().mode() == FrontierEstimatorMode.OFF) {
-			PackedCostSession scalar = PackedCostSession.scalar(this, query);
+			PackedCostSession scalar = scalarSession(query, indexes, unpinnedMappedStatisticsAllowed);
 			return runtime.frontierSettings().mode() == FrontierEstimatorMode.AUTHORITATIVE
 					? new LmdbFrontierScalarCostSession(scalar, FrontierFallbackReason.UNSUPPORTED_QUERY_SHAPE)
 					: scalar;
@@ -234,7 +290,7 @@ final class LmdbPackedCostModel
 			}
 			LmdbFrontierReadSelection.AdmittedView opened = readSelection.openAdmittedView(statistics);
 			if (opened == null) {
-				return new LmdbFrontierScalarCostSession(PackedCostSession.scalar(this, query), "read_scope_changed");
+				return new LmdbFrontierScalarCostSession(scalarSession(query, indexes, false), "read_scope_changed");
 			}
 			FrontierStatisticsView view = opened.view();
 			boolean closeAttempted = false;
@@ -245,14 +301,14 @@ final class LmdbPackedCostModel
 							: refusal.name().toLowerCase(Locale.ROOT);
 					closeAttempted = true;
 					view.close();
-					return new LmdbFrontierScalarCostSession(PackedCostSession.scalar(this, query), reason);
+					return new LmdbFrontierScalarCostSession(scalarSession(query, indexes, false), reason);
 				}
 				LmdbFrontierReadSelection admittedSelection = opened.selection();
 				int planeMask = admittedSelection.planeMask();
 				if (planeMask == 0) {
 					closeAttempted = true;
 					view.close();
-					return new LmdbFrontierScalarCostSession(PackedCostSession.scalar(this, query),
+					return new LmdbFrontierScalarCostSession(scalarSession(query, indexes, false),
 							"read_scope_changed");
 				}
 				AtomicBoolean sessionClosed = new AtomicBoolean();
@@ -260,7 +316,7 @@ final class LmdbPackedCostModel
 						admittedSelection, view, sessionClosed, work);
 				LmdbPackedCostModel scoped = new LmdbPackedCostModel(runtime, executionSnapshotEpoch,
 						datasetUsesStoreDefaults, frontierStatementSource, evaluationStrategy, frontierPlanningAllowed,
-						view, true, query, filterReadContext, admittedSelection, admittedRead);
+						view, true, query, filterReadContext, admittedSelection, admittedRead, indexes);
 				scoped.mappedStatisticsCache.initializeLineageWorkBudget(statementPatternCount(query, work));
 				return new LmdbFrontierStatisticsCostSession(PackedCostSession.scalar(scoped, query), scoped, view,
 						query, runtime, datasetUsesStoreDefaults, planeMask, sessionClosed);
@@ -275,17 +331,24 @@ final class LmdbPackedCostModel
 				throw failure;
 			}
 		}
-		LmdbPackedCostModel conventional = new LmdbPackedCostModel(runtime, executionSnapshotEpoch,
-				datasetUsesStoreDefaults, frontierStatementSource, evaluationStrategy, frontierPlanningAllowed,
-				null, false, query, filterReadContext, readSelection, null);
+		PackedCostSession conventional = scalarSession(query, indexes, false);
 		if (runtime.frontierSettings().mode() != FrontierEstimatorMode.AUTHORITATIVE) {
-			return PackedCostSession.scalar(conventional, query);
+			return conventional;
 		}
 		String reason = decisionStatus == null ? FrontierFallbackReason.NO_GENERATION.name().toLowerCase(Locale.ROOT)
 				: decisionStatus.fallbackReason() != FrontierFallbackReason.NONE
 						? decisionStatus.fallbackReason().name().toLowerCase(Locale.ROOT)
 						: "availability_" + decisionStatus.availability().name().toLowerCase(Locale.ROOT);
-		return new LmdbFrontierScalarCostSession(PackedCostSession.scalar(conventional, query), reason);
+		return new LmdbFrontierScalarCostSession(conventional, reason);
+	}
+
+	private PackedCostSession scalarSession(PackedQueryView query, LmdbStatementIndexSelection indexes,
+			boolean allowUnpinnedMappedStatistics) {
+		return PackedCostSession
+				.scalar(new LmdbPackedCostModel(runtime, executionSnapshotEpoch, datasetUsesStoreDefaults,
+						frontierStatementSource, evaluationStrategy, frontierPlanningAllowed, null,
+						allowUnpinnedMappedStatistics,
+						query, filterReadContext, readSelection, null, indexes), query);
 	}
 
 	/** Conservative retained footprint for the fixed session objects and their initially allocated arrays. */
@@ -317,6 +380,9 @@ final class LmdbPackedCostModel
 	void releaseAdmittedBudget() {
 		if (admittedRead != null) {
 			admittedRead.releaseBudget();
+		}
+		if (statementIndexes != null) {
+			statementIndexes.close();
 		}
 	}
 
@@ -366,15 +432,50 @@ final class LmdbPackedCostModel
 		return PackedStalePlanValidation.replan(0.0d, 1.0d, 0L, "frontier-statistics-unavailable");
 	}
 
+	boolean mayPlanNativeMembership() {
+		return nativeStatementReader;
+	}
+
+	Set<String> assuredIndependentMembershipKeys(Difference minus) {
+		var input = EmptyBindingSet.getInstance();
+		var analysis = datasetUsesStoreDefaults ? QueryAlgebraBindingAnalysis.withBindingValues(minus, input, null)
+				: QueryAlgebraBindingAnalysis.withBindingValues(minus, input);
+		return MinusQueryEvaluationStep.assuredIndependentComparisonBindingNames(minus, analysis);
+	}
+
 	long providerVersion() {
 		LmdbFrontierPlannerSettings frontier = runtime.frontierSettings();
 		long version = mixVersion(VERSION, executionSnapshotEpoch.isPresent() ? 1L : 0L);
 		version = mixVersion(version, frontier.mode().ordinal());
 		version = mixVersion(version, datasetUsesStoreDefaults ? 1L : 0L);
 		version = mixVersion(version, mappedReadPopulation().ordinal());
+		version = mixVersion(version, nativeStatementReader ? 1L : 0L);
 		version = mixVersion(version, ownedReadCurrent() ? readSelection.planeMask() : 0);
 		version = mixVersion(version, frontierPlanningAllowed ? 1L : 0L);
+		version = mixVersion(version, physicalPlanningCapabilities.identity());
+		version = mixVersion(version, physicalPlanningCapabilities.hashMinimumRows());
+		version = mixVersion(version, physicalPlanningCapabilities.hashMaximumBuildRows());
+		version = mixVersion(version, physicalPlanningCapabilities.mergeMinimumRows());
+		version = mixVersion(version, physicalPlanningCapabilities.mergeMaximumRunRows());
+		version = mixVersion(version, physicalPlanningCapabilities.sortMaxBytes());
+		if (nativeStatementReader) {
+			version = mixVersion(version, NativeCountGroupStore.configuredMaxBytes());
+			version = mixVersion(version, NativeMembershipFootprint.configuredQueryBytes());
+			version = mixVersion(version, MinusQueryEvaluationStep.maxMaterializedRightRows());
+		}
+		version = mixVersion(version, physicalPlanningCapabilities.morsels().workers());
+		version = mixVersion(version, physicalPlanningCapabilities.morsels().minRootsPerPartition());
+		version = mixVersion(version, physicalPlanningCapabilities.morsels().morselRows());
+		version = mixVersion(version, physicalPlanningCapabilities.morsels().marginals() ? 1 : 0);
 		return mixVersion(version, runtime.mayHaveInferred() ? 1L : 0L);
+	}
+
+	@Override
+	public boolean supportsProjectedDistinctWitness() {
+		// The row evaluator honors all three FilterIterator strategies. The native batch compiler lowers
+		// EXISTS through its own value step and does not consume their memoization/materialization contract.
+		return frontierPlanningAllowed && evaluationStrategy instanceof LmdbEvaluationStrategy
+				&& !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy);
 	}
 
 	@Override
@@ -559,28 +660,19 @@ final class LmdbPackedCostModel
 			output.setRows(Double.NaN, Double.NaN);
 			return;
 		}
-		if (!contextualRows && context.prefixRelationCount() == 0
+		// Only the SailDataset statement reader opens the selected DISTINCT prefix-skipping cursor.
+		// A native statement leaf must price its own scan, including when hosted by a generic parent.
+		if (!nativeStatementReader && !contextualRows && context.prefixRelationCount() == 0
 				&& distinctCursorSkip(query, relationId, rows, output)) {
 			return;
 		}
 		double invocations = finiteLookup == null ? invocationCount(context) : finiteLookup.invocations();
 		boolean sameFactorInput = !contextualRows && sameStatementInputForEveryInvocation(query, relationId, context);
 		double unboundedFullyBoundRows = Double.NaN;
-		if (finiteLookup == null && (contextualRows || sameFactorInput)
-				&& fullyBoundStatementLookup(query, relationId, context)) {
-			/*
-			 * Structural bound: a statement pattern whose subject, predicate and object are all bound (constants or
-			 * prefix bindings) identifies at most one statement per prefix row and context. A bound context therefore
-			 * yields at most one row per invocation; a pattern without a context term matches the triple once in every
-			 * context that holds it (the default graph without a dataset is the union of all contexts), so it yields at
-			 * most one row per invocation and stored context. A mapped transition conditions its probe on the statement
-			 * lineage of the prefix and cannot see a binding that arrives without lineage (a VALUES clause, a property
-			 * path, a derived binding), so it may price the fan-out of a partial lookup; the bound keeps such a factor
-			 * a direct lookup instead of a prefix scan with a residual filter, whatever join order the search happens
-			 * to explore.
-			 */
-			double perInvocation = (lookupMask(query, relationId, context) & 0x8) != 0 ? 1.0d
-					: contextMultiplicity();
+		int accessLookupMask = finiteLookup == null ? lookupMask(query, relationId, context)
+				: finiteLookup.lookupMask();
+		if (finiteLookup == null && (contextualRows || sameFactorInput) && (accessLookupMask & 0x7) == 0x7) {
+			double perInvocation = fullyBoundContextMultiplicity(query, relationId, accessLookupMask);
 			// Context rows include the prefix invocations. An isolated factor is instead bounded per invocation;
 			// input-bound factors without a conditional model cannot apply this context bound to isolated rows.
 			double bound = (contextualRows ? invocations : 1.0d) * perInvocation;
@@ -613,13 +705,20 @@ final class LmdbPackedCostModel
 		if (!Double.isNaN(unboundedFullyBoundRows)) {
 			output.putPlannedDoubleMetric("plannedFullyBoundLookupUnboundedRows", unboundedFullyBoundRows);
 		}
-		int accessLookupMask = finiteLookup == null
-				? lookupMask(query, relationId, context)
-				: finiteLookup.lookupMask();
 		String accessSource = finiteLookup != null
 				? FINITE_LOOKUP_SOURCE
 				: transitionRows ? TRANSITION_SOURCE : CARDINALITY_SOURCE;
-		runtime.describePackedAccessPath(accessLookupMask, accessRows, invocations, accessSource, output);
+		StatementPattern requiredAccess = query.statementPatternHasAccessRequirement(relationId)
+				? (StatementPattern) query.materializeRelation(relationId)
+				: null;
+		var order = requiredAccess == null ? null : requiredAccess.getStatementOrder();
+		if (order != null && runtime.physicalTripleStore() != null) {
+			runtime.physicalTripleStore()
+					.describePackedAccessPath(accessLookupMask, accessRows, invocations, accessSource,
+							output, order);
+		} else {
+			runtime.describePackedAccessPath(accessLookupMask, accessRows, invocations, accessSource, output);
+		}
 		boolean residualEquality = hasUnboundRepeatedComponents(query, relationId, accessLookupMask);
 		boolean residualLookup = output.missingLookupComponentMask() != 0;
 		boolean residualNamedContext = (accessLookupMask & FrontierLeafProbe.CONTEXT) == 0
@@ -666,6 +765,24 @@ final class LmdbPackedCostModel
 		// cardinality certify the work of a factor whose input bindings may vary across invocations.
 		setStatementAccessPhysicalCost(output, population, accessRows, partialNativeCost || unknownFactorAccess,
 				sameFactorInput, partialNativeCost || unknownFactorAccess);
+		if (statementIndexes != null && readSelection.supportsNamedStatementIndex()
+				&& (requiredAccess == null || requiredAccess.getIndexName() == null)) {
+			double coveredVisits = residualEquality || residualNamedContext || unknownFactorAccess ? Double.NaN
+					: output.resultRows();
+			double matchFloor = certifiedRowsFloor(mappedLeaf);
+			boolean isolated = context.prefixRelationCount() == 0 && context.assuredBindingRelationId() == 0
+					&& context.correlationMaskId() == 0 && invocations == 1d && datasetUsesStoreDefaults
+					&& statisticsView != null && Double.isFinite(coveredVisits)
+					&& accessLookupMask == constantLookupMask(query, relationId)
+					&& LmdbValueIdFilter.fromStatementPattern((StatementPattern) query.materializeRelation(relationId))
+							.isEmpty();
+			statementIndexes.select(accessLookupMask, output, order, coveredVisits, !isolated ? null
+					: prefix -> certifiedResidualVisits(query, relationId, prefix, matchFloor));
+			if (isolated && order == null && requiredAccess == null && physicalPlanningCapabilities.statements()) {
+				LmdbStatementSourcePlanning.refine((StatementPattern) query.materializeRelation(relationId),
+						statementIndexes, readSelection, output);
+			}
+		}
 		if (mappedLeaf != null && !transitionRows) {
 			output.setEstimateProvenance(mappedLeaf.source(), "frontier_v2_mapped_leaf");
 			output.setEvidenceGuarantee(EvidenceGuarantee.SCALAR_FALLBACK);
@@ -833,6 +950,10 @@ final class LmdbPackedCostModel
 		return mappedReadCurrent() ? readSelection : LmdbFrontierReadSelection.UNAVAILABLE;
 	}
 
+	LmdbPhysicalCostObjective physicalCostObjective(boolean qualified) {
+		return new LmdbPhysicalCostObjective(runtime, qualified ? readSelection.planeMask() : 0, statementIndexes);
+	}
+
 	private LmdbFrontierReadPopulation mappedReadPopulation() {
 		return mappedReadCurrent() ? readSelection.population() : LmdbFrontierReadPopulation.UNSUPPORTED;
 	}
@@ -875,6 +996,24 @@ final class LmdbPackedCostModel
 			mappedStatisticsCache.storeLeaf(relationId, available);
 		}
 		return available;
+	}
+
+	/** Transfers trust only after the session has independently authenticated the complete unbound statement bag. */
+	void retainMappedLeafGuarantee(PackedQueryView query, int relationId, PackedCostEstimate output) {
+		if (!"frontier_v2_mapped_leaf".equals(output.estimateFusion()) || !query.isStatementPattern(relationId)
+				|| hasRestrictedStatementPopulation(query, relationId,
+						(StatementPattern) query.materializeRelation(relationId))) {
+			return;
+		}
+		FrontierLeafEstimate leaf = mappedLeafEstimate(query, relationId);
+		if (leaf != null && leaf.pointRows() == output.outputRows()) {
+			switch (leaf.guarantee()) {
+			case EXACT -> output.setEvidenceGuarantee(EvidenceGuarantee.DATABASE_EXACT);
+			case CERTIFIED_BOUNDS -> output.setEvidenceGuarantee(EvidenceGuarantee.CERTIFIED_BOUND_ONLY);
+			default -> {
+			}
+			}
+		}
 	}
 
 	double mappedRelationRows(PackedQueryView query, int relationId) {
@@ -2436,15 +2575,1339 @@ final class LmdbPackedCostModel
 	/** Prices an operator with no input population without consulting encoded-child or prefix distributions. */
 	void refineBindingOnlyOperator(PackedQueryView query, int relationId, PackedCostContext context,
 			PackedCostEstimate output) {
-		if (nativeGraphDomain(query, relationId, context) && query.isFilter(relationId)) {
-			setFilterPhysicalCost(context, output);
+		if (!nativeGraphDomain(query, relationId, context)) {
+			return;
 		}
+		if (query.isFilter(relationId)) {
+			setFilterPhysicalCost(context, output);
+		} else if (query.isSlice(relationId) && hasSelectedUnarySpine(query, relationId, context)) {
+			// The join population proof can stop at an ORDER or projection. The selected physical spine
+			// still authenticates this sort's actual input, so price that work without refining output rows.
+			refineRegisteredOrder(query, relationId, materializeRelation(query, relationId), context, output);
+		} else if (selectedLogicalChild(query, relationId, context)) {
+			if (query.isRootOutput(relationId) && (query.isOrder(relationId) || query.isProjection(relationId)
+					&& query.isOrder(query.childRelationId(relationId, 0)))
+					&& refineRegisteredOrder(query, relationId, materializeRelation(query, relationId), context,
+							output)) {
+				return;
+			}
+			if (query.isProjection(relationId)) {
+				var projection = (Projection) materializeRelation(query, relationId);
+				// The memo group certifies which child the projection consumes. Its selected physical
+				// occurrences can supply independent access quotes even when population lineage stopped.
+				if (!refineNativeRows(query, projection, context, output)) {
+					refineRowConsumer(query, relationId, projection, context, output);
+				}
+			} else if (query.isGroup(relationId)) {
+				refineGroupingConsumer(query, relationId, (Group) materializeRelation(query, relationId), context,
+						output);
+			} else if (query.isDistinctOrReduced(relationId)) {
+				refineDistinctConsumer(query, relationId, (UnaryTupleOperator) materializeRelation(query, relationId),
+						context, output);
+			}
+		}
+	}
+
+	private static boolean selectedLogicalChild(PackedQueryView query, int relation, PackedCostContext context) {
+		var input = context.selectedInput();
+		return query.childCount(relation) == 1 && input != null && input.size() != 0
+				&& input.logicalGroupId(0) == query.relGroup(query.childRelationId(relation, 0));
+	}
+
+	private static boolean hasSelectedUnarySpine(PackedQueryView query, int relation, PackedCostContext context) {
+		var input = context.selectedInput();
+		if (input == null) {
+			return false;
+		}
+		for (int node = 0; node < input.size() && query.childCount(relation) == 1; node++) {
+			int child = query.childRelationId(relation, 0);
+			if (query.isOrder(relation)) {
+				// This is the boundary the reducer consumes to exhaustion. Its memo group establishes
+				// equivalence for any local composition, including reordered joins and nullable UNION arms.
+				return input.logicalGroupId(node) == query.relGroup(child);
+			}
+			if (input.sourceRelationId(node) != child || input.childCount(node) != query.childCount(child)) {
+				return false;
+			}
+			relation = child;
+		}
+		return false;
+	}
+
+	private boolean refinePredicateCount(PackedQueryView query, int relationId, Group group, PackedCostContext context,
+			PackedCostEstimate output) {
+		if (!physicalPlanningCapabilities.statements() || statementIndexes == null
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy)
+				|| !datasetUsesStoreDefaults || !mappedReadCurrent() || context.prefixRelationCount() != 0
+				|| context.assuredBindingRelationId() != 0 || context.correlationMaskId() != 0
+				|| !(group.getArg() instanceof StatementPattern statement)
+				|| !LmdbValueIdFilter.fromStatementPattern(statement).isEmpty()) {
+			return false;
+		}
+		int child = query.childRelationId(relationId, 0);
+		if (query.statementPatternHasAccessRequirement(child)) {
+			return false;
+		}
+		for (String requirement : DISTINCT_REQUIREMENT_METRICS) {
+			if (query.relationPlannedStringMetric(child, requirement) != null) {
+				return false;
+			}
+		}
+		double rowLower = output.objectiveLower();
+		double rowUpper = output.objectiveUpper();
+		if (!finiteNonNegative(rowLower) || !finiteNonNegative(rowUpper)
+				|| !statementIndexes.reserveOptional(1L + group.getGroupElements().size()
+						+ Integer.bitCount(readSelection.planeMask()))) {
+			return false;
+		}
+		if (!group.getGroupBindingNames().isEmpty()) {
+			var directory = strategy.predicateGroupQuote(group, frontierStatementSource);
+			if (directory == null || !statementIndexes.reserveRankedComparison(1 + (directory.prefixRun() ? 1 : 0)
+					+ (directory.adjacencyAggregate() ? 1 : 0))) {
+				return false;
+			}
+			var leaf = mappedLeafEstimate(query, child);
+			var decision = LmdbNativeGroupedCountPlanning.select(directory, certifiedRowsFloor(leaf),
+					leaf == null ? context.leftInputRows() : leaf.pointRows(), output.outputRows());
+			if (decision == null) {
+				return false;
+			}
+			if (decision.metadataSelected()) {
+				// Compose the inclusive subtree in packed physical operations. The native time prior ranks
+				// native offers and its modeled nanoseconds never become scan counts in the packed memo.
+				output.setRows(Math.min(output.outputRows(), directory.maxGroups()), 0.0d);
+				output.setInclusivePhysicalCost(decision.visits(), decision.lookups(), decision.opens(),
+						decision.updates(), 0.0d, 0.0d, 0.0d, decision.results(), 0.0d, directory.maxGroups());
+			}
+			output.setSelectedStrategy("lmdb", decision.strategy(), "predicateDirectory", decision.considered(),
+					decision.quoted());
+			recordNativeQuote(output, decision.modeledNanos(), decision.metadataSelected());
+			return true;
+		}
+		if (!physicalPlanningCapabilities.predicateCount()) {
+			return false;
+		}
+		if (!statementIndexes.reserveOptional(5L * Integer.bitCount(readSelection.planeMask()))) {
+			return false;
+		}
+		var facts = strategy.predicateCountAlternatives(group, frontierStatementSource);
+		if (facts == null || !statementIndexes.reserveRankedComparison(facts.offers())) {
+			return false;
+		}
+		var decision = LmdbNativeGroupedCountPlanning.selectScalar(facts,
+				certifiedRowsFloor(mappedLeafEstimate(query, child)),
+				group.getGroupElements().size());
+		if ("indexedCount".equals(decision.strategy())) {
+			output.setRows(1.0d, 0.0d);
+			output.setInclusivePhysicalCost(0.0d, decision.lookups(), decision.opens(), decision.updates(), 0.0d,
+					0.0d, 0.0d, decision.results(), 0.0d, 1.0d);
+			output.setReplacesChildWork(true);
+		}
+		output.setSelectedStrategy("lmdb", decision.strategy(), facts.direct().variant(), decision.considered(),
+				decision.quoted());
+		recordNativeQuote(output, decision.modeledNanos(), "indexedCount".equals(decision.strategy()));
+		return true;
+	}
+
+	/** Only a price covering the same work as this event can replace its packed objective. */
+	private static void recordNativeQuote(PackedCostEstimate output, double nanos, boolean complete) {
+		if (finiteNonNegative(nanos)) {
+			output.putPlannedDoubleMetric("optimizer.nativeModeledNanos", nanos);
+			if (complete) {
+				output.setSelectedStrategyObjective(LmdbNativeStaticPrior.interpretedRowWork(nanos));
+			}
+		}
+	}
+
+	private static double certifiedRowsFloor(FrontierLeafEstimate leaf) {
+		return leaf != null && (leaf.guarantee() == FrontierLeafEstimate.Guarantee.EXACT
+				|| leaf.guarantee() == FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS) ? leaf.lowerRows() : 0.0d;
+	}
+
+	@Override
+	public boolean wantsSelectedInput(PackedQueryView query, int relationId) {
+		if (statementIndexes == null || !physicalPlanningCapabilities.statements()
+				|| relationId <= 0 || relationId > query.relationCount() || query.childCount(relationId) != 1) {
+			return false;
+		}
+		int child = query.childRelationId(relationId, 0);
+		if (!datasetUsesStoreDefaults) {
+			if (!query.isGroup(relationId)) {
+				return false;
+			}
+			if (query.isStatementPattern(child)) {
+				return query.statementPatternValue(child, 3) != null;
+			}
+			if (query.childCount(child) == 1) {
+				int body = query.childRelationId(child, 0);
+				var selector = query.graphDomain(body).selector();
+				return query.isStatementPattern(body) && selector != null && selector.value() != null;
+			}
+			return false;
+		}
+		if (query.isProjection(relationId)) {
+			return true;
+		}
+		if (query.isGroup(relationId) || (query.isDistinctOrReduced(relationId) || query.isOrder(relationId))
+				&& query.isRootOutput(relationId)) {
+			return true;
+		}
+		if (query.isSlice(relationId)) {
+			if (query.isProjection(child)) {
+				child = query.childRelationId(child, 0);
+			}
+			return query.isOrder(child);
+		}
+		return false;
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(PackedQueryView query, int relationId) {
+		if (!wantsSelectedInput(query, relationId) || !query.graphDomain(relationId).allowsNativeEvidence()) {
+			return false;
+		}
+		int child = query.childRelationId(relationId, 0);
+		if (query.isDistinctOrReduced(relationId)) {
+			// The two implemented DISTINCT producers compete only on the one projected statement occurrence.
+			return query.isProjection(child) && query.childCount(child) == 1
+					&& (query.isStatementPattern(query.childRelationId(child, 0))
+							|| query.isInnerJoin(query.childRelationId(child, 0)));
+		}
+		if (query.isSlice(relationId) || query.isOrder(relationId)
+				|| query.isProjection(relationId) && query.isOrder(child)) {
+			// A modifier over a GROUP or an external source can sort its result, but none of the native
+			// sort producers can open that input. Only the same region accepted during costing can
+			// distinguish the competing physical inputs to this particular consumer.
+			return (query.isSlice(relationId) || query.isRootOutput(relationId))
+					&& registeredOrderRegion(query.materializeRelation(relationId)) != null;
+		}
+		if (query.isGroup(relationId) && !query.isStatementPattern(child)
+				&& observesDistinctWitness(query, relationId)) {
+			return true;
+		}
+		if (query.isGroup(relationId) && query.isStatementPattern(child)) {
+			return true;
+		}
+		if (query.isGroup(relationId) && query.isExtension(child) && structuralGroupSpine(query, child)
+				&& LmdbTermDomainGroupArm.mayApply((Group) materializeRelation(query, relationId))) {
+			return true;
+		}
+		if (query.isGroup(relationId) && (structuralGroupSpine(query, child) || matrixSpine(query, child))
+				&& statementIndexes.reserveOptional(8L) && LmdbStructuralGroupProgram.isRegisteredShape(
+						(Group) materializeRelation(query, relationId))) {
+			return true;
+		}
+		if (storedInputShapes == null) {
+			storedInputShapes = LmdbStoredInputShapes.capture(query, statementIndexes);
+		}
+		// The generic projection and table reducer consume rows and scalar work. Only a reachable whole-input
+		// registration needs the competing physical trees; a different expression of the same group still qualifies.
+		if (query.isProjection(relationId)) {
+			if (query.isInnerJoin(child) && query.childCount(child) == 2 && LmdbKeyedSubqueryProgram.enabled()
+					&& (isGroupedSubquery(query, query.childRelationId(child, 0))
+							|| isGroupedSubquery(query, query.childRelationId(child, 1)))) {
+				return true;
+			}
+			return storedInputShapes.rowConsumer(child, physicalPlanningCapabilities.batchRows());
+		}
+		boolean bgp = physicalPlanningCapabilities.factorizedTail() || physicalPlanningCapabilities.leapfrog()
+				|| physicalPlanningCapabilities.wildcardBatch();
+		return storedInputShapes.groupConsumer(child, bgp);
+	}
+
+	private boolean observesDistinctWitness(PackedQueryView query, int relationId) {
+		if (planningQuery != query || !datasetUsesStoreDefaults || !physicalPlanningCapabilities.statements()
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy)
+				|| !query.hasLeadingDistinctCountVariable(relationId)) {
+			return false;
+		}
+		if (distinctWitnessAdmission == null) {
+			if (!statementIndexes.reserveRetainedBytes(17L + query.relationCount())) {
+				return false;
+			}
+			distinctWitnessAdmission = new byte[query.relationCount() + 1];
+		}
+		if (distinctWitnessAdmission[relationId] == 0) {
+			distinctWitnessAdmission[relationId] = -1;
+			// Observing every physical descendant persists competing recipes. Require a real executable
+			// witness on the canonical input before asking the memo to retain these alternatives.
+			long entries = query.structuralEntryCount();
+			if (statementIndexes.reserveOptional(entries) && statementIndexes.reserveRowRequest(256L * entries)) {
+				for (int id = 1; id <= query.relationCount(); id++) {
+					if (query.isBindingSetAssignment(id) && !reserveBindingAssignment(query, id)) {
+						return false;
+					}
+				}
+				Group group = (Group) materializeRelation(query, relationId);
+				if (LmdbDistinctWitnessGroupArm.mayApply(group)
+						&& LmdbTermDomainGroupArm.reserveLowering(group, statementIndexes::reserveOptional,
+								statementIndexes::reserveRowRequest)
+						&& nativeStrategy.distinctWitnessArm(group, frontierStatementSource) != null) {
+					distinctWitnessAdmission[relationId] = 1;
+				}
+			}
+		}
+		return distinctWitnessAdmission[relationId] > 0;
+	}
+
+	private boolean reserveBindingAssignment(PackedQueryView query, int relation) {
+		int rows = query.bindingAssignmentRowCount(relation);
+		if (!statementIndexes.reserveOptional(rows) || !statementIndexes.reserveRowRequest(128L * rows)) {
+			return false;
+		}
+		for (int row = 0; row < rows; row++) {
+			int cells = query.bindingRowSize(query.bindingAssignmentRowId(relation, row));
+			if (!statementIndexes.reserveOptional(cells) || !statementIndexes.reserveRowRequest(64L * cells)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** Structural aggregate programs cover a computed-key scan, its literal restriction, or a projected inner count. */
+	private boolean matrixSpine(PackedQueryView query, int child) {
+		if (!query.isFilter(child) && !query.isInnerJoin(child)) {
+			return false;
+		}
+		int[] remaining = new int[3];
+		int pending = 1;
+		remaining[0] = child;
+		int scans = 0;
+		int edges = 0;
+		while (pending > 0) {
+			if (!statementIndexes.reserveOptional(1L)) {
+				return false;
+			}
+			int relation = remaining[--pending];
+			if (query.isStatementPattern(relation)) {
+				scans++;
+				if (query.statementPatternValue(relation, 1) == null) {
+					edges++;
+				}
+				if (scans > 3 || edges > 1 || query.statementPatternValue(relation, 0) != null
+						|| query.statementPatternValue(relation, 2) != null
+						|| query.statementPatternUsesNamedContexts(relation)
+						|| hasStatementAccessObligation(query, relation)) {
+					return false;
+				}
+			} else if (query.isFilter(relation) && query.childCount(relation) == 1) {
+				remaining[pending++] = query.childRelationId(relation, 0);
+			} else if (query.isInnerJoin(relation) && scans + pending + 2 <= remaining.length) {
+				remaining[pending++] = query.childRelationId(relation, 0);
+				remaining[pending++] = query.childRelationId(relation, 1);
+			} else {
+				return false;
+			}
+		}
+		return scans >= 2 && edges == 1;
+	}
+
+	private boolean selectedTypeMatrixInput(PackedQueryView query, int group, PackedPhysicalInput input,
+			Group expression) {
+		if (input == null || input.logicalGroupId(0) != query.relGroup(query.childRelationId(group, 0))
+				|| !statementIndexes.reserveOptional(input.size())
+				|| !LmdbStructuralGroupProgram.isTypeMatrix(expression)) {
+			return false;
+		}
+		int scans = 0;
+		int pendingFilterBody = 0;
+		for (int i = 0; i < input.size(); i++) {
+			int source = input.sourceRelationId(i);
+			boolean edge = false;
+			if (input.isStatementPattern(i)) {
+				if (source < 1 || !query.graphDomain(source).allowsNativeEvidence()
+						|| hasRestrictedStatementPopulation(query, source,
+								(StatementPattern) query.materializeRelation(source))) {
+					return false;
+				}
+				scans++;
+				edge = query.statementPatternValue(source, 1) == null;
+			} else if (input.isFilter(i) && input.childCount(i) == 1) {
+				if (source == 0) {
+					// Join enumeration can relocate a predicate filter without assigning a new logical ID.
+					// Its selected subtree must still produce the edge predicate the matrix can test.
+					pendingFilterBody = 1;
+					continue;
+				} else if (!query.isFilter(source)) {
+					return false;
+				}
+			} else if (!input.isJoin(i)) {
+				return false;
+			}
+			if (edge) {
+				pendingFilterBody = 0;
+			} else if (pendingFilterBody > 0) {
+				pendingFilterBody += input.childCount(i) - 1;
+				if (pendingFilterBody == 0) {
+					return false;
+				}
+			}
+		}
+		return pendingFilterBody == 0 && scans >= 2 && scans <= 3;
+	}
+
+	private boolean structuralGroupSpine(PackedQueryView query, int child) {
+		if (query.childCount(child) != 1) {
+			return false;
+		}
+		if (query.isFilter(child) || query.isExtension(child)) {
+			do {
+				if (query.childCount(child) != 1 || !statementIndexes.reserveOptional(1L)) {
+					return false;
+				}
+				child = query.childRelationId(child, 0);
+			} while (query.isFilter(child) || query.isExtension(child));
+			return query.isStatementPattern(child);
+		}
+		if (!query.isProjection(child)) {
+			return false;
+		}
+		child = query.childRelationId(child, 0);
+		if (query.isExtension(child) && query.childCount(child) == 1) {
+			child = query.childRelationId(child, 0);
+		}
+		return query.isGroup(child) && query.childCount(child) == 1
+				&& query.isStatementPattern(query.childRelationId(child, 0));
+	}
+
+	/** A generated alternative may preserve the logical group while introducing a VALUES or range obligation. */
+	private boolean selectedStoredSpine(PackedQueryView query, int group, PackedPhysicalInput input) {
+		if (input == null || !structuralGroupSpine(query, query.childRelationId(group, 0))) {
+			return false;
+		}
+		for (int node = 0; node < input.size(); node++) {
+			if (query.childCount(group) != 1) {
+				return false;
+			}
+			int child = query.childRelationId(group, 0);
+			int selected = input.sourceRelationId(node);
+			if (input.childCount(node) != query.childCount(child)) {
+				return false;
+			}
+			if (selected != child) {
+				// A typed positive semi-join implements the same EXISTS filter on the same stored
+				// operands. Its physical algorithm may change while both input populations stay fixed.
+				if (selected <= 0 || !query.isSemiJoin(selected) || !query.isFilter(child)
+						|| query.relGroup(selected) != query.relGroup(child)
+						|| !query.graphDomain(child).equals(query.graphDomain(selected))
+						|| query.semiAntiRightRelationId(child) != query.semiAntiRightRelationId(selected)) {
+					return false;
+				}
+			}
+			if (query.isStatementPattern(child)) {
+				// The shared datatype recognizer proves that a pushed isLiteral restriction is applied by its
+				// root classifier. Other registrations require an unrestricted statement population.
+				return node + 1 == input.size() && query.graphDomain(child).allowsNativeEvidence()
+						&& !hasStatementAccessObligation(query, child);
+			}
+			group = child;
+		}
+		return false;
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(PackedQueryView query, int relationId) {
+		// Registered native physical programs require an empty entry. Contextual probes have their own costing.
+		return false;
+	}
+
+	private boolean refineNativeRows(PackedQueryView query, Projection projection, PackedCostContext context,
+			PackedCostEstimate output) {
+		var input = context.selectedInput();
+		if (input == null || !physicalPlanningCapabilities.statements()
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy) || statementIndexes == null
+				|| !datasetUsesStoreDefaults || !mappedReadCurrent() || context.prefixRelationCount() != 0
+				|| context.assuredBindingRelationId() != 0 || context.correlationMaskId() != 0
+				|| !statementIndexes
+						.reserveOptional(1L + input.size() + projection.getProjectionElemList().getElements().size())
+				|| !statementIndexes.reserveRowRequest(512L)) {
+			return false;
+		}
+		if (projection.getArg() instanceof Join join && input.isJoin(0) && input.childCount(0) == 2
+				&& LmdbKeyedSubqueryProgram.enabled() && refineKeyedSubquery(query, input, join, strategy, output)) {
+			return true;
+		}
+		var demand = strategy.rowEvidenceDemand(input, frontierStatementSource);
+		if (demand == LmdbNativeRowCatalog.EvidenceDemand.NONE) {
+			return false;
+		}
+		boolean distinctCounts = demand == LmdbNativeRowCatalog.EvidenceDemand.ROWS_AND_DISTINCT;
+		long bytes = 512L;
+		for (var element : projection.getProjectionElemList().getElements()) {
+			int targetLength = element.getProjectionAlias().map(String::length).orElse(0);
+			bytes += 128L + 6L * ((long) element.getName().length() + targetLength);
+		}
+		var leaves = selectedNativeLeaves(query, input, distinctCounts, bytes);
+		if (leaves == null) {
+			return false;
+		}
+		var decision = strategy.rowDecision(
+				new LmdbNativeRowCatalog.Request(projection, leaves, output.outputRows(), input),
+				frontierStatementSource, statementIndexes::reserveRankedComparison,
+				distinctCounts ? statementIndexes::reserveOptional
+						: units -> statementIndexes.reserveMorselWork(units, leaves.size(), 0, 0),
+				units -> statementIndexes.reserveMorselWork(units, leaves.size(), 0, 0),
+				statementIndexes::reserveFactorSearchBytes);
+		if (decision == null) {
+			return false;
+		}
+		var operations = decision.incumbentOperations();
+		if (operations != null) {
+			// These are the expected resources of the executable, guarded incumbent. Other native arms may
+			// have unresolved bind-time prices. Neither the operation point nor the native timing prior is a proof.
+			output.setInclusivePhysicalCost(operations.sequentialRows(), operations.randomSeeks(),
+					operations.iteratorOpens(),
+					operations.expressionEvaluations(), operations.hashBuildRows(), operations.hashProbeRows(),
+					operations.pathExpansions(), operations.resultRows(), operations.remoteCalls(),
+					operations.peakMemoryRows());
+			output.setObjectiveInterval(0d, output.workRows(), Double.MAX_VALUE);
+		}
+		output.setSelectedStrategy("lmdb", decision.strategy(), decision.variant(), decision.considered(),
+				decision.quoted(), decision.payload());
+		if (decision.payload() instanceof LmdbNativeRowCatalog.PricedProgram registry) {
+			output.putPlannedStringMetric("optimizer.nativePricedRowArms", registry.pricedArms());
+			if (!registry.batchJoinPricedArms().isEmpty()) {
+				output.putPlannedStringMetric("optimizer.nativeBatchJoinPricedArms", registry.batchJoinPricedArms());
+			}
+			output.putPlannedStringMetric("optimizer.nativeDeferredRowArms", registry.deferredArms());
+			if (registry.parallelWorkers() > 0) {
+				output.putPlannedDoubleMetric("optimizer.nativeRowParallelWorkers", registry.parallelWorkers());
+				output.putPlannedDoubleMetric("optimizer.nativeRowParallelNanos", registry.parallelNanos());
+			}
+			if (operations != null) {
+				output.putPlannedDoubleMetric("optimizer.nativeRowSourceVisits", operations.sequentialRows());
+			}
+		}
+		recordNativeQuote(output, decision.modeledNanos(), operations != null);
+		return true;
+	}
+
+	private boolean isGroupedSubquery(PackedQueryView query, int relation) {
+		if (!query.isProjection(relation) || query.childCount(relation) != 1) {
+			return false;
+		}
+		int child = query.childRelationId(relation, 0);
+		while (query.isExtension(child) && query.childCount(child) == 1 && statementIndexes.reserveOptional(1L)) {
+			child = query.childRelationId(child, 0);
+		}
+		return query.isGroup(child);
+	}
+
+	/**
+	 * Compare one projection's complete keyed join against its buffered replay, keeping the two child prices distinct.
+	 */
+	private boolean refineKeyedSubquery(PackedQueryView query, PackedPhysicalInput input, Join join,
+			LmdbNativeEvaluationStrategy strategy, PackedCostEstimate output) {
+		int left = query.capturedRelationId(join.getLeftArg());
+		int right = query.capturedRelationId(join.getRightArg());
+		if (left <= 0 || right <= 0 || !query.isProjection(left) && !query.isProjection(right)
+				|| input.usesMergeJoin(0)
+				|| !statementIndexes.reserveOptional((long) input.size() * (input.size() + 4L))
+				|| !statementIndexes.reserveRowRequest(1024L + 512L * input.size())) {
+			return false;
+		}
+		// Charge all copied names before the shared scope check asks the probe for its binding names.
+		long scopeBytes = 1024L;
+		for (int i = 0; i < input.size(); i++) {
+			int rel = input.sourceRelationId(i);
+			if (rel <= 0 || !query.graphDomain(rel).allowsNativeEvidence()) {
+				return false;
+			}
+			if (query.isProjection(rel)) {
+				var p = (Projection) materializeRelation(query, rel);
+				for (var column : p.getProjectionElemList().getElements()) {
+					scopeBytes += 128L + 4L * (column.getName().length()
+							+ column.getProjectionAlias().map(String::length).orElse(0));
+					if (!statementIndexes.reserveOptional(1L) || !statementIndexes.reserveRowRequest(scopeBytes)) {
+						return false;
+					}
+				}
+			}
+		}
+		var shape = LmdbSubqueryKeyShapes.joinKey(join.getLeftArg(), join.getRightArg());
+		if (shape == null
+				|| !QueryEvaluationUtility.canDiscardWithoutEvaluation(join.getRightArg())
+				|| GraphFrameMapping.forSubqueries(join.getLeftArg(), join.getRightArg()).length != 0
+				|| GraphFrameMapping.forSubqueries(join.getRightArg(), join.getLeftArg()).length != 0) {
+			return false;
+		}
+		int second = 2;
+		int pending = input.childCount(1);
+		while (pending > 0 && second < input.size()) {
+			pending += input.childCount(second++) - 1;
+		}
+		if (second >= input.size()) {
+			return false;
+		}
+		int subGroup = query.relGroup(shape.subqueryFirst() ? left : right);
+		int probeGroup = query.relGroup(shape.subqueryFirst() ? right : left);
+		if (subGroup == probeGroup) {
+			return false;
+		}
+		int sub, probe;
+		if (input.logicalGroupId(1) == subGroup && input.logicalGroupId(second) == probeGroup) {
+			sub = 1;
+			probe = second;
+		} else if (input.logicalGroupId(second) == subGroup && input.logicalGroupId(1) == probeGroup) {
+			sub = second;
+			probe = 1;
+		} else {
+			return false;
+		}
+		// A contextual probe price belongs to that binding domain. The keyed provider drives an independent probe.
+		if (input.usesDependentJoin(0) && probe != 1 || !statementIndexes.reserveRankedComparison(3)) {
+			return false;
+		}
+		TupleExpr subquery = shape.subqueryFirst() ? join.getLeftArg() : join.getRightArg();
+		// Adjacency can bypass only the actual one-pattern producer, with its full unfiltered population.
+		int scan = sub;
+		TupleExpr unary = subquery;
+		while (scan < input.size() && input.childCount(scan) == 1 && unary instanceof UnaryTupleOperator op
+				&& query.capturedRelationId(unary) == input.sourceRelationId(scan)) {
+			unary = op.getArg();
+			scan++;
+		}
+		boolean adjacentInput = unary instanceof StatementPattern pattern && scan < input.size()
+				&& input.isStatementPattern(scan) && query.capturedRelationId(unary) == input.sourceRelationId(scan)
+				&& !hasRestrictedStatementPopulation(query, input.sourceRelationId(scan), pattern);
+
+		var program = strategy.keyedSubqueryDecision(subquery, shape.name(), input.outputRows(probe),
+				input.outputRows(sub), input.objective(probe), input.objective(sub), output.outputRows(),
+				frontierStatementSource, adjacentInput);
+		if (program == null || !statementIndexes.reserveRowRequest(program.estimatedRetainedBytes())) {
+			return false;
+		}
+		var best = program.ranked().getFirst();
+		output.setInclusivePhysicalCostPreservingUnknown(Double.NaN, Double.NaN, Double.NaN, Double.NaN,
+				Double.NaN, Double.NaN, 0d, output.outputRows(), 0d, Double.NaN, best.objective());
+		output.setSelectedStrategy("lmdb", best.name(), "keyedSubqueryJoin", program.considered(),
+				program.ranked().size(), program);
+		output.setSelectedStrategyObjective(best.objective());
+		output.putPlannedStringMetric("optimizer.nativePricedKeyedSubqueryArms", program.offers());
+		if (program.considered() > program.ranked().size()) {
+			output.putPlannedStringMetric("optimizer.nativeDeferredKeyedSubqueryArms",
+					LmdbKeyedSubqueryProgram.ADJACENCY);
+		}
+		return true;
+	}
+
+	private List<LmdbNativeRowCatalog.Leaf> selectedNativeLeaves(PackedQueryView query, PackedPhysicalInput input,
+			boolean distinctCounts, long bytes) {
+		List<LmdbNativeRowCatalog.Leaf> leaves = new ArrayList<>();
+		for (int node = 0; node < input.size(); node++) {
+			bytes += 128L;
+			if (!statementIndexes.reserveOptional(1L) || !statementIndexes.reserveRowRequest(bytes)) {
+				return null;
+			}
+			if (!input.isStatementPattern(node)) {
+				continue;
+			}
+			int id = input.sourceRelationId(node);
+			if (input.childCount(node) != 0 || id <= 0 || !query.isStatementPattern(id)
+					|| !statementIndexes.reserveOptional(distinctCounts ? 6L : 2L)) {
+				return null;
+			}
+			StatementPattern pattern = (StatementPattern) query.materializeRelation(id);
+			// The retained program copies term labels, structural fingerprints and up to four distinct quantities.
+			bytes += 512L;
+			for (Var term : pattern.getVarList()) {
+				bytes += 6L * term.getName().length();
+			}
+			if (!statementIndexes.reserveRowRequest(bytes)) {
+				return null;
+			}
+			var facts = selectedStatementFacts(query, id, input, node, pattern, distinctCounts);
+			if (facts == null) {
+				return null;
+			}
+			leaves.add(facts);
+		}
+		// Native admission may inspect every pair for shared slots and independently priced joins.
+		if (distinctCounts && !statementIndexes.reserveOptional((long) leaves.size() * leaves.size())) {
+			return null;
+		}
+		return leaves;
+	}
+
+	/** Facts for one captured physical occurrence. The caller has admitted its probes and retained scratch. */
+	private LmdbNativeRowCatalog.Leaf selectedStatementFacts(PackedQueryView query, int id, PackedPhysicalInput input,
+			int node, StatementPattern pattern, boolean distinctCounts) {
+		if (!query.graphDomain(id).allowsNativeEvidence() || hasRestrictedStatementPopulation(query, id, pattern)) {
+			return null;
+		}
+		FrontierLeafEstimate leaf = mappedLeafEstimate(query, id);
+		double[] distinct = { Double.NaN, Double.NaN, Double.NaN, Double.NaN };
+		if (distinctCounts && statisticsView != null && leaf != null) {
+			FrontierLeafProbe probe = LmdbFrontierProbeFactory.probeForLineage(runtime.valueStore(), pattern,
+					mappedPlaneMask(), mappedReadPopulation());
+			if (probe != null) {
+				for (int component = 0; component < distinct.length; component++) {
+					distinct[component] = (probe.boundMask() & (1 << component)) == 0
+							? mappedProjectedDistinct(probe, component)
+							: leaf.pointRows() == 0d ? 0d : 1d;
+				}
+			}
+		}
+		boolean certified = leaf != null && (leaf.guarantee() == FrontierLeafEstimate.Guarantee.EXACT
+				|| leaf.guarantee() == FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS);
+		return new LmdbNativeRowCatalog.Leaf(pattern, certifiedRowsFloor(leaf),
+				leaf == null ? Double.NaN : leaf.pointRows(),
+				certified ? leaf.upperRows() : Double.POSITIVE_INFINITY, distinct[0], distinct[1], distinct[2],
+				distinct[3],
+				input.selectedIndex(node), input.lookupMask(node), input.selectedStatementSource(node),
+				input.objective(node));
+	}
+
+	private static boolean hasRestrictedStatementPopulation(PackedQueryView query, int id, StatementPattern pattern) {
+		return !LmdbValueIdFilter.fromStatementPattern(pattern).isEmpty() || hasStatementAccessObligation(query, id);
+	}
+
+	private static boolean hasStatementAccessObligation(PackedQueryView query, int id) {
+		if (query.statementPatternHasAccessRequirement(id)) {
+			return true;
+		}
+		for (String obligation : DISTINCT_REQUIREMENT_METRICS) {
+			if (query.relationPlannedStringMetric(id, obligation) != null) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private LmdbNativeSortPlanning.Region registeredOrderRegion(TupleExpr owner) {
+		return LmdbNativeSortPlanning.region(owner, statementIndexes::reserveOptional,
+				statementIndexes::reserveRowRequest);
+	}
+
+	private boolean refineRegisteredOrder(PackedQueryView query, int relationId, TupleExpr owner,
+			PackedCostContext context,
+			PackedCostEstimate output) {
+		if (!(owner instanceof Slice) && !query.isRootOutput(relationId)
+				|| !mayPriceLocalConsumer(query, relationId, context)
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy)) {
+			return false;
+		}
+		var region = registeredOrderRegion(owner);
+		if (region == null) {
+			return false;
+		}
+		int boundary = query.capturedRelationId(region.order().getArg());
+		int inputRelation = query.capturedRelationId(region.input());
+		if (inputRelation <= 0 || boundary <= 0) {
+			return false;
+		}
+		boolean single = query.isStatementPattern(inputRelation);
+		var census = single ? mappedLeafEstimate(query, inputRelation) : null;
+		double floor = certifiedRowsFloor(census);
+		double upper = census != null && (census.guarantee() == FrontierLeafEstimate.Guarantee.EXACT
+				|| census.guarantee() == FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS) ? census.upperRows()
+						: Double.POSITIVE_INFINITY;
+		var frame = context.selectedInput();
+		double boundaryObjective = Double.NaN;
+		List<LmdbNativeRowCatalog.Leaf> leaves = List.of();
+		if (frame != null && statementIndexes.reserveOptional(1L + frame.size())) {
+			int at = 0;
+			while (at < frame.size() && frame.logicalGroupId(at) != query.relGroup(boundary)) {
+				if (frame.childCount(at) != 1) {
+					break;
+				}
+				at++;
+			}
+			if (at < frame.size() && frame.logicalGroupId(at) == query.relGroup(boundary)) {
+				boundaryObjective = frame.objective(at);
+				if (query.isProjection(boundary) && frame.childCount(at) == 1) {
+					at++;
+				}
+				if (at < frame.size() && frame.logicalGroupId(at) == query.relGroup(inputRelation)) {
+					leaves = orderedInputFacts(query, frame, at);
+				}
+			}
+		}
+		var choice = strategy.orderedDecision(region, leaves, frontierStatementSource, context.leftInputRows(),
+				floor, upper, boundaryObjective, statementIndexes::reserveRankedComparison,
+				statementIndexes::reserveOptional,
+				statementIndexes::reserveRowRequest);
+		if (choice == null) {
+			return false;
+		}
+		var decision = choice.general();
+		String selected = single ? decision.strategy() : LmdbNativeSortPlanning.ADAPTIVE;
+		if (choice.inclusive()) {
+			output.setInclusivePhysicalCost(choice.visitRows(), choice.seeks(), choice.iteratorOpens(),
+					choice.processedRows(),
+					choice.hashBuildRows(), choice.hashProbeRows(), 0d, choice.emittedRows(), 0d,
+					choice.retainedRows());
+			output.setSelectedStrategy("lmdb", selected, LmdbNativeSortPlanning.VARIANT, choice.considered(),
+					choice.quoted(), choice.program());
+		} else {
+			output.setLocalPhysicalCost(0d, 0d, 0d, saturatedAdd(decision.packedRows(), decision.comparisons()),
+					0d, 0d, 0d, decision.emittedRows(), 0d, decision.retainedRows());
+			output.setSelectedUnaryRegionStrategy("lmdb", selected, LmdbNativeSortPlanning.VARIANT,
+					choice.considered(), choice.quoted(), boundary, choice.program());
+		}
+		output.putPlannedDoubleMetric("optimizer.nativeSortRetainedBytes", choice.retainedBytes());
+		output.putPlannedStringMetric("optimizer.nativePricedOrderArms", choice.program().pricedArms());
+		output.putPlannedStringMetric("optimizer.nativeDeferredOrderArms", choice.program().deferredArms());
+		recordNativeQuote(output, choice.modeledNanos(), true);
+		return true;
+	}
+
+	private List<LmdbNativeRowCatalog.Leaf> orderedInputFacts(PackedQueryView query,
+			PackedPhysicalInput frame, int root) {
+		if (!frame.isJoin(root)) {
+			return List.of();
+		}
+		int size = frame.size() - root;
+		// The flat split searches reorders and key dependencies; account the whole search before constructing scans.
+		if (!statementIndexes.reserveOptional((long) Math.min(Long.MAX_VALUE, (double) size * size * (size + 1d)))
+				|| !statementIndexes.reserveRowRequest(4096L + 1536L * size)) {
+			return List.of();
+		}
+		var leaves = new ArrayList<LmdbNativeRowCatalog.Leaf>();
+		for (int node = root; node < frame.size(); node++) {
+			if (frame.isJoin(node) && frame.childCount(node) == 2) {
+				continue;
+			}
+			int id = frame.sourceRelationId(node);
+			if (id <= 0 || !frame.isStatementPattern(node) || frame.childCount(node) != 0
+					|| !query.isStatementPattern(id)) {
+				return List.of();
+			}
+			var scan = (StatementPattern) query.materializeRelation(id);
+			var leaf = selectedStatementFacts(query, id, frame, node, scan, false);
+			if (leaf == null || !Double.isFinite(leaf.rows())) {
+				return List.of();
+			}
+			leaves.add(leaf);
+		}
+		return leaves;
+	}
+
+	private boolean mayPriceLocalConsumer(PackedQueryView query, int relationId, PackedCostContext context) {
+		return mayPriceLocalConsumer(query, relationId, context, false);
+	}
+
+	private boolean mayPriceLocalConsumer(PackedQueryView query, int relationId, PackedCostContext context,
+			boolean datasetQualified) {
+		return physicalPlanningCapabilities.statements() && (datasetUsesStoreDefaults || datasetQualified)
+				&& (datasetQualified ? ownedReadCurrent() : mappedReadCurrent())
+				&& statementIndexes != null && context.prefixRelationCount() == 0 && context.correlationMaskId() == 0
+				&& context.assuredBindingRelationId() == 0 && query.graphDomain(relationId).allowsNativeEvidence()
+				&& statementIndexes.reserveRankedComparison(1);
+	}
+
+	private boolean refineRowConsumer(PackedQueryView query, int relationId, Projection projection,
+			PackedCostContext context, PackedCostEstimate output) {
+		if (!query.isRootOutput(relationId) || !query.isReplaySafe(relationId)
+				|| !mayPriceLocalConsumer(query, relationId, context)) {
+			return false;
+		}
+		var program = LmdbRowConsumerProgram.prepare(projection, context.leftInputRows(),
+				statementIndexes::reserveOptional, statementIndexes::reserveRowRequest);
+		double nanos = program == null ? Double.NaN : program.modeledNanos();
+		if (!Double.isFinite(nanos)) {
+			return false;
+		}
+		output.setLocalPhysicalCost(0d, 0d, 0d, 0d, 0d, 0d, 0d, program.rows(), 0d, 1d);
+		output.setSelectedStrategy("lmdb", LmdbRowConsumerProgram.STRATEGY, LmdbRowConsumerProgram.VARIANT, 1, 1,
+				program);
+		recordNativeQuote(output, nanos, true);
+		return true;
+	}
+
+	private boolean refineBgpGroup(PackedQueryView query, int relationId, Group group, PackedCostContext context,
+			PackedCostEstimate output) {
+		var frame = context.selectedInput();
+		if (frame == null || !frame.isJoin(0)
+				|| !(physicalPlanningCapabilities.factorizedTail() || physicalPlanningCapabilities.leapfrog()
+						|| physicalPlanningCapabilities.wildcardBatch())
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy)
+				|| !mayPriceLocalConsumer(query, relationId, context)) {
+			return false;
+		}
+		long n = frame.size(), channels = group.getGroupElements().size() + (long) group.getGroupBindingNames().size();
+		if (!statementIndexes.reserveOptional(n + channels) || !LmdbNativeBgpGroupProgram.requestsFacts(group, frame)) {
+			return false;
+		}
+		// Branch independence can compare every suffix pair while growing a prefix; bound the entire search.
+		long leaves = (n + 1L) / 2L;
+		double work = (double) leaves * leaves * leaves + (channels + 4d) * leaves * leaves + n;
+		if (!statementIndexes.reserveOptional((long) (work + leaves * leaves * Long.SIZE))
+				|| !statementIndexes.reserveRankedComparison(3)
+				|| !statementIndexes.reserveRowRequest(8192L + 2048L * n + 256L * channels * n)) {
+			return false;
+		}
+		var facts = selectedNativeLeaves(query, frame, true, 8192L + 2048L * n);
+		if (facts == null) {
+			return false;
+		}
+		var program = strategy.bgpGroupDecision(group, frame, facts, frontierStatementSource,
+				context.leftInputRows(), output.outputRows(), statementIndexes::reserveOptional);
+		if (program == null) {
+			return false;
+		}
+		var ops = program.operations();
+		output.setInclusivePhysicalCost(ops.sequentialRows(), ops.randomSeeks(), ops.iteratorOpens(),
+				ops.expressionEvaluations(),
+				ops.hashBuildRows(), ops.hashProbeRows(), 0d, ops.resultRows(), 0d, ops.peakMemoryRows());
+		output.setObjectiveInterval(0d, output.workRows(), Double.MAX_VALUE);
+		output.setSelectedStrategy("lmdb", LmdbNativeBgpGroupProgram.STRATEGY, program.incumbent(), program.count(),
+				program.count(), program);
+		output.putPlannedStringMetric("optimizer.nativeGroupPricedArms", program.pricedArms());
+		if (Double.isFinite(program.factorizedValueUpdates())) {
+			output.putPlannedDoubleMetric("optimizer.nativeGroupFactorizedValueUpdates",
+					program.factorizedValueUpdates());
+		}
+		if (Double.isFinite(program.cyclicTuples())) {
+			output.putPlannedDoubleMetric("optimizer.nativeGroupWcojTupleRows", program.cyclicTuples());
+			output.putPlannedDoubleMetric("optimizer.nativeGroupWcojUpdates", program.cyclicWork(false));
+			output.putPlannedDoubleMetric("optimizer.nativeGroupWcojDistinctUpdates", program.cyclicWork(true));
+		}
+		recordNativeQuote(output, program.nanos(), true);
+		return true;
+	}
+
+	/**
+	 * Certify the native source grain before pricing the BIND. Composite producers with unknown grain stay deferred.
+	 */
+	private LmdbTermDomainGroupArm termDomainGroupArm(PackedQueryView query, int relation, Group group,
+			PackedPhysicalInput input, double groups) {
+		if (!(evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy)
+				|| !LmdbTermDomainGroupArm.mayApply(group) || input == null || !Double.isFinite(groups)
+				|| !statementIndexes.reserveRankedComparison(1)) {
+			return null;
+		}
+		TupleExpr original = group.getArg();
+		int child = query.childRelationId(relation, 0);
+		int node = 0;
+		while (original instanceof Extension extension) {
+			if (node >= input.size() || input.sourceRelationId(node) != child || input.childCount(node) != 1
+					|| !statementIndexes.reserveOptional(1L + extension.getElements().size())
+					|| !statementIndexes.reserveRowRequest(2048L * (1L + extension.getElements().size()))) {
+				return null;
+			}
+			original = extension.getArg();
+			child = query.childRelationId(child, 0);
+			node++;
+		}
+		if (node + 1 != input.size() || input.sourceRelationId(node) != child || input.childCount(node) != 0) {
+			return null;
+		}
+		LmdbNativeRowCatalog.Leaf leaf = null;
+		if (original instanceof StatementPattern pattern && input.isStatementPattern(node)) {
+			leaf = selectedStatementFacts(query, child, input, node, pattern, true);
+			if (leaf == null || !Double.isFinite(leaf.rows())) {
+				return null;
+			}
+		} else if (original instanceof BindingSetAssignment values) {
+			if (!BindingSetAssignmentKeyability.canInspect(values)) {
+				return null;
+			}
+			for (BindingSet row : values.getBindingSets()) {
+				if (!statementIndexes.reserveOptional(1L + row.size())
+						|| !statementIndexes.reserveRowRequest(128L + 64L * row.size())) {
+					return null;
+				}
+			}
+		} else if (!(original instanceof SingletonSet) && !(original instanceof EmptySet)) {
+			return null;
+		}
+		if (!LmdbTermDomainGroupArm.reserveLowering(group, statementIndexes::reserveOptional,
+				statementIndexes::reserveRowRequest)) {
+			return null;
+		}
+		Group selected = group.clone();
+		TupleExpr source = selected.getArg();
+		while (source instanceof Extension extension) {
+			source = extension.getArg();
+		}
+		if (source instanceof StatementPattern scan && leaf != null) {
+			scan.setResultSizeEstimate(leaf.rows());
+			if (leaf.selectedIndex() != null) {
+				scan.setSelectedStatementIndex(leaf.selectedIndex(), leaf.lookupMask());
+			}
+			if (leaf.selectedStatementSource() != null) {
+				scan.setQueryModelMetadata(PackedPhysicalStrategy.class, leaf.selectedStatementSource());
+			}
+		}
+		return nativeStrategy.termDomainGroupDecision(selected, leaf, frontierStatementSource, groups);
+	}
+
+	/** A context count replaces only the certified source occurrence, including its lexical GRAPH when present. */
+	private boolean selectedContextCount(PackedQueryView query, int relation, Group group, PackedPhysicalInput input) {
+		if (input == null || !group.getGroupBindingNames().isEmpty() || statementIndexes == null) {
+			return false;
+		}
+		int child = query.childRelationId(relation, 0);
+		TupleExpr arg = group.getArg();
+		if (!(arg instanceof Graph) && !(arg instanceof StatementPattern pattern
+				&& pattern.getContextVar() != null && pattern.getContextVar().hasValue())) {
+			return false;
+		}
+		boolean constantGraph = false;
+		for (int node = 0; node < input.size(); node++) {
+			if (input.sourceRelationId(node) != child || !statementIndexes.reserveOptional(1L)) {
+				return false;
+			}
+			if (arg instanceof StatementPattern scan) {
+				return node + 1 == input.size() && input.isStatementPattern(node)
+						&& (constantGraph || scan.getContextVar() != null && scan.getContextVar().hasValue())
+						&& !hasRestrictedStatementPopulation(query, child, scan)
+						&& statementIndexes.reserveOptional(256L + group.getGroupElements().size())
+						&& group.getGroupElements()
+								.stream()
+								.allMatch(element -> element.getOperator() instanceof Count count
+										&& !count.isDistinct() && count.getArg() == null)
+						&& statementIndexes.reserveRowRequest(8192L + 256L * group.getGroupElements().size());
+			}
+			if (!(arg instanceof Graph graph) || constantGraph
+					|| graph.getGraphName() == null || !graph.getGraphName().hasValue()
+					|| input.childCount(node) != 1 || query.childCount(child) != 1) {
+				return false;
+			}
+			constantGraph = true;
+			arg = graph.getArg();
+			child = query.childRelationId(child, 0);
+		}
+		return false;
+	}
+
+	/**
+	 * Rebuild only the input operators on which the native witness may run. The packed frame is in physical
+	 * preorder. Its logical source supplies every FILTER expression, alias and finite-domain row. A plain MINUS
+	 * deliberately stays opaque: it can own a materialized compatibility table in the selected physical recipe.
+	 */
+	private LmdbDistinctWitnessGroupArm distinctWitnessGroupArm(PackedQueryView query, int relationId, Group group,
+			PackedPhysicalInput input) {
+		if (input == null || !datasetUsesStoreDefaults || !LmdbDistinctWitnessGroupArm.mayApply(group)
+				|| input.logicalGroupId(0) != query.relGroup(query.childRelationId(relationId, 0))
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy)
+				|| !statementIndexes.reserveOptional(1L + input.size())
+				|| !statementIndexes.reserveRowRequest(64L + 8L * input.size())) {
+			return null;
+		}
+		for (int i = 0; i < input.size(); i++) {
+			int id = input.sourceRelationId(i);
+			if (input.isJoin(i) && input.childCount(i) == 2 && !input.usesMergeJoin(i)
+					&& (id == 0 || query.isInnerJoin(id) && query.graphDomain(id).allowsNativeEvidence())) {
+				continue;
+			}
+			if (id <= 0 || input.operatorTag(i) != query.operatorTag(id) || !query.graphDomain(id).allowsNativeEvidence()) {
+				return null;
+			}
+			if (query.isBindingSetAssignment(id)) {
+				if (!reserveBindingAssignment(query, id)) {
+					return null;
+				}
+				continue;
+			}
+			if ((input.isStatementPattern(i) && !hasStatementAccessObligation(query, id)
+					&& input.selectedStatementSource(i) == null)
+					|| query.isExtension(id) || query.isFilter(id)
+							&& (!(query.isSemiJoin(id) || query.isAntiJoin(id))
+									|| query.semiAntiAlgorithm(id) == PackedQueryView.SEMI_ANTI_STREAMING)) {
+				continue;
+			}
+			return null;
+		}
+		if (!LmdbTermDomainGroupArm.reserveLowering(group, statementIndexes::reserveOptional,
+				statementIndexes::reserveRowRequest)) {
+			return null;
+		}
+		TupleExpr[] stack = new TupleExpr[input.size()];
+		int pending = 0;
+		for (int i = input.size() - 1; i >= 0; i--) {
+			int id = input.sourceRelationId(i);
+			int arity = input.childCount(i);
+			TupleExpr left = arity > 0 ? stack[--pending] : null;
+			TupleExpr right = arity > 1 ? stack[--pending] : null;
+			TupleExpr selected;
+			if (id == 0) {
+				selected = input.materializeSyntheticJoin(i, left, right);
+			} else {
+				selected = query.materializeSelectedOperator(id, left, right);
+			}
+			if (input.usesHashJoin(i)) {
+				selected.setStringMetricPlanned("optimizer.joinAlgorithmHint", "hash");
+			} else if (selected instanceof StatementPattern pattern && input.selectedIndex(i) != null) {
+				pattern.setSelectedStatementIndex(input.selectedIndex(i), input.lookupMask(i));
+			}
+			stack[pending++] = selected;
+		}
+		Group selected = (Group) query.materializeSelectedOperator(relationId, stack[0], null);
+		return nativeStrategy.distinctWitnessArm(selected, frontierStatementSource);
+	}
+
+	private void refineGroupingConsumer(PackedQueryView query, int relationId, Group group,
+			PackedCostContext context, PackedCostEstimate output) {
+		if (refineBgpGroup(query, relationId, group, context, output)) {
+			return;
+		}
+		var frame = context.selectedInput();
+		boolean contextCount = selectedContextCount(query, relationId, group, frame);
+		if (!mayPriceLocalConsumer(query, relationId, context, contextCount)) {
+			return;
+		}
+		var termDomain = datasetUsesStoreDefaults ? termDomainGroupArm(query, relationId, group, frame,
+				output.outputRows()) : null;
+		var witness = distinctWitnessGroupArm(query, relationId, group, frame);
+		boolean structuralInput = contextCount || termDomain != null || witness != null || (selectedStoredSpine(query, relationId, frame)
+				|| selectedTypeMatrixInput(query, relationId, frame, group))
+				&& statementIndexes.reserveOptional(2L * frame.size())
+				&& statementIndexes.reserveRowRequest(8192L) && LmdbStructuralGroupProgram.isRegisteredShape(group);
+		var program = structuralInput
+				? LmdbGroupDecisionProgram.prepareSelectedStructural(group, context.leftInputRows(),
+						output.outputRows(),
+						statementIndexes::reserveOptional, statementIndexes::reserveRowRequest)
+				: LmdbGroupDecisionProgram.prepare(group, context.leftInputRows(), output.outputRows(),
+						statementIndexes::reserveOptional, statementIndexes::reserveRowRequest);
+		if (program == null) {
+			return;
+		}
+		if (structuralInput && evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy) {
+			var structural = nativeStrategy.structuralGroupDecision(group, program, frontierStatementSource,
+					frame.objective(0),
+					statementIndexes::reserveRankedComparison, termDomain, witness, contextCount, datasetUsesStoreDefaults);
+			if (structural != null) {
+				var operations = structural.operations(program.groupRows());
+				if (structural.consumesChild()) {
+					output.setLocalPhysicalCost(operations.sequentialRows(), operations.randomSeeks(),
+							operations.iteratorOpens(),
+							operations.expressionEvaluations(), 0d, 0d, 0d, operations.resultRows(), 0d,
+							operations.peakMemoryRows());
+				} else {
+					output.setInclusivePhysicalCost(operations.sequentialRows(), operations.randomSeeks(),
+							operations.iteratorOpens(),
+							operations.expressionEvaluations(), 0d, 0d, 0d, operations.resultRows(), 0d,
+							operations.peakMemoryRows());
+				}
+				output.setObjectiveInterval(0d, output.workRows(), Double.MAX_VALUE);
+				output.setSelectedStrategy("lmdb", LmdbStructuralGroupProgram.STRATEGY, structural.incumbent(),
+						structural.offerCount(), structural.pricedCount(), structural);
+				output.putPlannedStringMetric("optimizer.nativeGroupPricedArms", structural.pricedArms());
+				if (Double.isFinite(structural.typeMatrixEdges())) {
+					output.putPlannedDoubleMetric("optimizer.nativeTypeMatrixEdgeRows", structural.typeMatrixEdges());
+				}
+				if (Double.isFinite(structural.rootHeaders())) {
+					output.putPlannedDoubleMetric("optimizer.nativeHistogramRootHeaders", structural.rootHeaders());
+				}
+				if (structural.datatypeSource() != null) {
+					output.putPlannedStringMetric("optimizer.nativeDatatypeSource", structural.datatypeSource());
+					output.putPlannedDoubleMetric("optimizer.nativeDatatypePhysicalRows",
+							structural.datatypeSourceRows());
+				}
+				recordNativeQuote(output, structural.eventNanos(), true);
+				return;
+			}
+		}
+		if (!datasetUsesStoreDefaults || !finiteNonNegative(output.workRows())) {
+			return;
+		}
+		if (group.getArg() instanceof StatementPattern pattern && frame != null && frame.size() == 1
+				&& frame.isStatementPattern(0) && frame.sourceRelationId(0) == query.childRelationId(relationId, 0)
+				&& !program.keys().isEmpty() && pattern.getBindingNames().containsAll(program.keys())
+				&& evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy
+				&& statementIndexes.reserveRankedComparison(2)) {
+			int keys = program.keys().size();
+			long orders = 1L;
+			for (int i = 2; i <= keys; i++) {
+				orders *= i;
+			}
+			long orderChecks = orders * (keys + 1L) * (1L + group.getGroupElements().size());
+			if (statementIndexes.reserveOptional(12L + orderChecks)
+					&& statementIndexes.reserveRowRequest(4096L + 192L * orderChecks)) {
+				var leaf = selectedStatementFacts(query, frame.sourceRelationId(0), frame, 0, pattern, true);
+				if (leaf != null && Double.isFinite(leaf.rows())) {
+					double distinct = 1d;
+					for (String key : program.keys()) {
+						int component = LmdbFrontierProbeFactory.componentIndexForLineage(pattern, key);
+						if (component < 0 || !finiteNonNegative(leaf.distinct(component))) {
+							distinct = Double.NaN;
+							break;
+						}
+						distinct = saturatedMultiply(distinct, leaf.distinct(component));
+					}
+					double groups = finiteNonNegative(distinct) ? Math.min(leaf.rows(), distinct) : output.outputRows();
+					double selectedWork = frame.objective(0);
+					program = strategy.groupDecision(group, program, leaf, frontierStatementSource, groups,
+							selectedWork,
+							index -> alternateGroupAccess(leaf, selectedWork, index));
+				}
+			}
+		}
+		if (frame != null && frame.isUnion(0)
+				&& evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy
+				&& nativeStrategy.rowEvidenceDemand(frame,
+						frontierStatementSource) == LmdbNativeRowCatalog.EvidenceDemand.ROWS
+				&& statementIndexes
+						.reserveRankedComparison(physicalPlanningCapabilities.morsels().workers() > 1 ? 3 : 2)
+				&& statementIndexes.reserveOptional(1L + frame.size())) {
+			var leaves = selectedNativeLeaves(query, frame, false, 16384L);
+			if (leaves != null) {
+				program = nativeStrategy.groupUnionDecision(group, program, frame, leaves, frontierStatementSource,
+						units -> statementIndexes.reserveMorselWork(units, leaves.size(),
+								group.getGroupBindingNames().size(),
+								group.getGroupElements().size()));
+				if (program.unionPrices() != null) {
+					var union = program.unionPrices();
+					var operations = union.parallelOperations();
+					if (operations == null) {
+						output.setInclusivePhysicalCost(program.inputRows(), union.opens(), union.opens(),
+								program.updates(),
+								0d, 0d, 0d, program.groupRows(), 0d, program.groupRows());
+					} else {
+						output.setInclusivePhysicalCost(operations.sequentialRows(), operations.randomSeeks(),
+								operations.iteratorOpens(),
+								operations.expressionEvaluations(), operations.hashBuildRows(),
+								operations.hashProbeRows(), 0d,
+								program.groupRows(), 0d, operations.peakMemoryRows());
+					}
+					output.setObjectiveInterval(0d, output.workRows(), Double.MAX_VALUE);
+					output.putPlannedDoubleMetric("optimizer.nativeGroupSourceVisits",
+							operations == null ? program.inputRows() : operations.sequentialRows());
+					output.putPlannedStringMetric("optimizer.nativeGroupPricedArms", union.pricedArms());
+					if (union.parallelWorkers() > 0) {
+						output.putPlannedDoubleMetric("optimizer.nativeGroupParallelWorkers", union.parallelWorkers());
+						output.putPlannedDoubleMetric("optimizer.nativeGroupParallelNanos", union.parallelNanos());
+					}
+					output.setSelectedStrategy("lmdb", LmdbGroupDecisionProgram.STRATEGY, union.incumbent(),
+							union.count(), union.count(), program);
+					recordNativeQuote(output, union.nanos(), true);
+					return;
+				}
+			}
+		}
+		var prices = program.prices();
+		int quotes = prices == null ? 1 : prices.quoted();
+		double retained = program.groupRows();
+		if (prices != null) {
+			output.setOutputRowsPreservingPhysicalCost(program.groupRows());
+			output.putPlannedDoubleMetric("optimizer.nativeGroupTableWork", prices.tableNanos());
+			if (finiteNonNegative(prices.tableTotalWork())) {
+				output.putPlannedDoubleMetric("optimizer.nativeGroupTableTotalWork", prices.tableTotalWork());
+			}
+			if (Double.isFinite(prices.orderedNanos())) {
+				output.putPlannedDoubleMetric("optimizer.nativeGroupOrderedWork", prices.orderedNanos());
+				output.putPlannedStringMetric("optimizer.nativeGroupOrderedIndex", prices.orderedIndex());
+				if (finiteNonNegative(prices.orderedTotalWork())) {
+					output.putPlannedDoubleMetric("optimizer.nativeGroupOrderedTotalWork", prices.orderedTotalWork());
+				}
+				output.putPlannedDoubleMetric("optimizer.nativeGroupComparablePlans",
+						prices.sameAccess() || finiteNonNegative(prices.orderedTotalWork()) ? 2d : 1d);
+				if (prices.streamingIncumbent() && prices.fixedSizeState()) {
+					retained = Math.min(1d, retained);
+				}
+			}
+		}
+		boolean alternateScan = prices != null && !prices.sameAccess() && prices.streamingIncumbent();
+		if (alternateScan) {
+			output.setInclusivePhysicalCost(program.inputRows(), 1d, 1d, program.updates(), 0d, 0d, 0d,
+					program.groupRows(), 0d, retained);
+		} else {
+			output.setLocalPhysicalCost(0d, 0d, 0d, program.updates(), 0d, 0d, 0d, program.groupRows(), 0d, retained);
+		}
+		output.setObjectiveInterval(0d, output.workRows(), Double.MAX_VALUE);
+		output.setSelectedStrategy("lmdb", LmdbGroupDecisionProgram.STRATEGY, LmdbGroupDecisionProgram.VARIANT,
+				quotes, quotes, program);
+		recordNativeQuote(output, alternateScan ? LmdbNativeStaticPrior.modeledNanos(prices.orderedTotalWork())
+				: program.localModeledNanos(), true);
+	}
+
+	/** Exchange only the traversal of two fully covered, single-reader B-tree scans. */
+	private double alternateGroupAccess(LmdbNativeRowCatalog.Leaf leaf, double selectedWork, String alternate) {
+		if (!finiteNonNegative(selectedWork)) {
+			return Double.NaN;
+		}
+		var from = statementIndexes.admittedProfile(leaf.selectedIndex());
+		var to = statementIndexes.admittedProfile(alternate);
+		if (from == null || to == null) {
+			return Double.NaN;
+		}
+		double fromWork = LmdbPhysicalCostObjective.indexTraversalCost(from, leaf.rows(), 1d);
+		double toWork = LmdbPhysicalCostObjective.indexTraversalCost(to, leaf.rows(), 1d);
+		double otherWork = selectedWork - fromWork;
+		return finiteNonNegative(otherWork) && finiteNonNegative(toWork) ? saturatedAdd(otherWork, toWork) : Double.NaN;
+	}
+
+	private boolean refineDistinctConsumer(PackedQueryView query, int relation, UnaryTupleOperator owner,
+			PackedCostContext context, PackedCostEstimate output) {
+		if (!query.isRootOutput(relation) || !selectedLogicalChild(query, relation, context)
+				|| !mayPriceLocalConsumer(query, relation, context)
+				|| !(evaluationStrategy instanceof LmdbNativeEvaluationStrategy strategy)
+				|| !statementIndexes.reserveRankedComparison(1)) {
+			return false;
+		}
+		int projection = query.childRelationId(relation, 0);
+		if (!query.isProjection(projection) || query.childCount(projection) != 1) {
+			return false;
+		}
+		int source = query.childRelationId(projection, 0);
+		var physicalInput = context.selectedInput();
+		if (owner instanceof org.eclipse.rdf4j.query.algebra.Distinct && query.isInnerJoin(source)
+				&& physicalInput.sourceRelationId(0) == projection && physicalInput.size() > 2
+				&& physicalInput.isJoin(1)) {
+			long n = physicalInput.size();
+			if (!statementIndexes.reserveOptional(n * n * (n + 16L))
+					|| !statementIndexes.reserveRowRequest(8192L + 1024L * n)) {
+				return false;
+			}
+			var leaves = selectedNativeLeaves(query, physicalInput, true, 8192L);
+			var witness = leaves == null ? null
+					: strategy.projectedJoinWitness((Projection) owner.getArg(), leaves, physicalInput,
+							frontierStatementSource);
+			if (witness == null || !statementIndexes.reserveRowRequest(witness.estimatedRetainedBytes())) {
+				return false;
+			}
+			double returned = Math.min(output.outputRows(), witness.outputRows());
+			output.setOutputRowsPreservingPhysicalCost(returned);
+			output.setInclusivePhysicalCost(witness.scanned(), witness.seeks(), witness.seeks(), 0d, returned,
+					witness.updates(), 0d, returned, 0d, returned);
+			output.putPlannedDoubleMetric("optimizer.nativeProjectedWitnessMembershipRows", witness.updates());
+			output.putPlannedDoubleMetric("optimizer.nativeProjectedWitnessScanRows", witness.scanned());
+			output.setSelectedStrategy("lmdb", witness.STRATEGY, witness.incumbent(), 2, 2, witness);
+			recordNativeQuote(output, witness.modeledNanos(), true);
+			return true;
+		}
+		if (physicalInput.size() != 2 || physicalInput.sourceRelationId(0) != projection
+				|| physicalInput.sourceRelationId(1) != source || !physicalInput.isStatementPattern(1)
+				|| !query.isStatementPattern(source) || query.statementPatternHasAccessRequirement(source)
+				|| !query.graphDomain(source).allowsNativeEvidence() || !statementIndexes.reserveOptional(8L)
+				|| !statementIndexes.reserveRowRequest(1024L) || !LmdbValueIdFilter.fromStatementPattern(
+						(StatementPattern) materializeRelation(query, source)).isEmpty()) {
+			return false;
+		}
+		// The ordinary tracker consumes the underlying predicate bag even when its competing prefix cursor emits one
+		// representative per key. A uniqueness forecast for the fused consumer cannot replace that bag's population.
+		FrontierLeafEstimate bag = mappedLeafEstimate(query, source);
+		var program = strategy.distinctDecision(owner, frontierStatementSource,
+				bag == null ? context.leftInputRows() : bag.pointRows());
+		if (program == null) {
+			return false;
+		}
+		boolean runs = program.prefixIncumbent();
+		double inputs = program.membershipRows(), keys = program.runKeys();
+		output.setInclusivePhysicalCost(runs ? keys : inputs, program.sources(), program.sources(), 0d,
+				runs ? 0d : keys, runs ? 0d : inputs, 0d, keys, 0d, runs ? 1d : keys);
+		output.putPlannedDoubleMetric("optimizer.nativeDistinctMembershipInputs", inputs);
+		output.putPlannedDoubleMetric("optimizer.nativeDistinctRunKeys", keys);
+		output.setSelectedStrategy("lmdb", LmdbDistinctConsumerProgram.STRATEGY, program.incumbent(), 2, 2, program);
+		recordNativeQuote(output, program.modeledNanos(), true);
+		return true;
 	}
 
 	private void refineLogicalOperator(PackedQueryView query, int relationId, PackedCostContext context,
 			PackedCostEstimate output) {
 		if (relationId <= 0 || relationId > query.relationCount() || query.isStatementPattern(relationId)
-				|| !finiteNonNegative(output.outputRows()) || !finiteNonNegative(output.workRows())) {
+				|| !finiteNonNegative(output.outputRows())) {
+			return;
+		}
+		if (!finiteNonNegative(output.workRows())) {
+			// A source-backed GROUP can replace its entire selected input. Its own price remains available
+			// when an ordinary reducer lacks a price for reading that input.
+			if (query.isGroup(relationId) && context.selectedInput() != null) {
+				refineGroupingConsumer(query, relationId, (Group) materializeRelation(query, relationId), context,
+						output);
+			}
 			return;
 		}
 		boolean filter = query.isFilter(relationId);
@@ -2457,6 +3920,27 @@ final class LmdbPackedCostModel
 		}
 		boolean annotatedFilterEstimate = filter && hasCompleteAnnotatedFilterEstimate(query, relationId);
 		TupleExpr expression = materializeRelation(query, relationId);
+		if ((expression instanceof Order || expression instanceof Slice
+				|| expression instanceof Projection p && p.getArg() instanceof Order)
+				&& refineRegisteredOrder(query, relationId, expression, context, output)) {
+			return;
+		}
+		if (expression instanceof Projection projection) {
+			if (refineNativeRows(query, projection, context, output)
+					|| refineRowConsumer(query, relationId, projection, context, output)) {
+				return;
+			}
+		}
+		if ((expression instanceof Distinct || expression instanceof Reduced)
+				&& refineDistinctConsumer(query, relationId, (UnaryTupleOperator) expression, context, output)) {
+			return;
+		}
+		if (expression instanceof Group group) {
+			if (refinePredicateCount(query, relationId, group, context, output)) {
+				return;
+			}
+			refineGroupingConsumer(query, relationId, group, context, output);
+		}
 		if (statisticsView == null && filter && !annotatedFilterEstimate
 				&& refineExactFilterIdentity(expression, context, output)) {
 			setFilterPhysicalCost(context, output);
@@ -3531,7 +5015,195 @@ final class LmdbPackedCostModel
 				: mappedPath.invocations();
 		output.setInvocations(pricedInvocations);
 		output.setReplacesChildWork(true);
+		if (expression instanceof ArbitraryLengthPath path && "between".equals(endpointMode)) {
+			selectPathTraversal(path, pricedInvocations, output);
+		}
 		return true;
+	}
+
+	private record PathEdge(IRI predicate, boolean inverse) {
+	}
+
+	private void selectPathTraversal(ArbitraryLengthPath path, double invocations, PackedCostEstimate output) {
+		if (!physicalPlanningCapabilities.paths() || statementIndexes == null || statisticsView == null
+				|| !datasetUsesStoreDefaults || !mappedReadCurrent() || !finiteNonNegative(invocations)
+				|| path.getMinLength() > 1L) {
+			return;
+		}
+		Var graph = path.getContextVar();
+		if (graph != null && !(graph.getValue() instanceof Resource)
+				|| graph == null && path.getScope() == StatementPattern.Scope.NAMED_CONTEXTS) {
+			return;
+		}
+		Value context = graph == null ? null : graph.getValue();
+		Value start = path.getSubjectVar().getValue();
+		Value target = path.getObjectVar().getValue();
+		var pending = new ArrayDeque<TupleExpr>();
+		var edges = new LinkedHashSet<PathEdge>();
+		pending.push(path.getPathExpression());
+		double rows = 0d, startDomain = 0d, targetDomain = 0d, outgoing = 0d, incoming = 0d;
+		int forwardViews = 0, reverseViews = 0;
+		boolean certifiedDirectEdge = false;
+		double rawOutgoing = 0d;
+		double forwardResidualRows = 0d;
+		double reverseResidualRows = 0d;
+		while (!pending.isEmpty()) {
+			if (!statementIndexes.reserveOptional(1)
+					|| !statementIndexes.reservePathScratch(edges.size() + pending.size())) {
+				return;
+			}
+			TupleExpr next = pending.pop();
+			if (next instanceof org.eclipse.rdf4j.query.algebra.Union union && !union.isVariableScopeChange()) {
+				pending.push(union.getRightArg());
+				pending.push(union.getLeftArg());
+				continue;
+			}
+			if (!(next instanceof StatementPattern step)
+					|| !(step.getPredicateVar().getValue() instanceof IRI predicate)
+					|| step.getScope() != path.getScope() || !Objects.equals(step.getContextVar(), graph)) {
+				return;
+			}
+			int position = LmdbNativePathPlanning.startPosition(step, path.getSubjectVar(), path.getObjectVar());
+			if (position < 0) {
+				return;
+			}
+			boolean forward = position == TripleIndex.SUBJ_IDX;
+			if (!edges.add(new PathEdge(predicate, !forward))) {
+				continue;
+			}
+			if (!statementIndexes.reserveOptional(5)) {
+				return;
+			}
+			var whole = new FiniteLookupKey(null, predicate, null, context);
+			var population = nativePrefixPopulation(whole);
+			var probe = nativePrefixProbe(whole);
+			if (population == null || probe == null) {
+				return;
+			}
+			double stepRows = population.cardinality().rows();
+			double fromDistinct = mappedProjectedDistinct(probe, forward ? 0 : 2);
+			double toDistinct = mappedProjectedDistinct(probe, forward ? 2 : 0);
+			double outgoingRows = pathFirstStep(start, predicate, context, forward, stepRows, fromDistinct);
+			double incomingRows = pathFirstStep(target, predicate, context, !forward, stepRows, toDistinct);
+			if (!(fromDistinct > 0d) || !(toDistinct > 0d) || !finiteNonNegative(outgoingRows)
+					|| !finiteNonNegative(incomingRows)) {
+				return;
+			}
+			rows += stepRows;
+			startDomain += fromDistinct;
+			targetDomain += toDistinct;
+			outgoing += outgoingRows;
+			incoming += incomingRows;
+			if (!statementIndexes.reserveOptional(2)) {
+				return;
+			}
+			var selection = qualifiedReadSelection();
+			boolean forwardView = selection.adjacencyKeyDomain(predicate, forward).isPresent();
+			boolean reverseView = selection.adjacencyKeyDomain(predicate, !forward).isPresent();
+			if (forwardView) {
+				forwardViews++;
+			}
+			if (reverseView) {
+				reverseViews++;
+			}
+			// An adjacency run also reads neighbors discarded by a fixed GRAPH. Price the raw run separately.
+			if (context == null || !forwardView && !reverseView) {
+				rawOutgoing += outgoingRows;
+			} else {
+				if (!statementIndexes.reserveOptional(2)) {
+					return;
+				}
+				var unrestricted = nativePrefixPopulation(new FiniteLookupKey(null, predicate, null, null));
+				if (unrestricted == null) {
+					return;
+				}
+				double unfiltered = unrestricted.cardinality().rows();
+				double firstForward = pathFirstStep(start, predicate, null, forward, unfiltered, fromDistinct);
+				if (!finiteNonNegative(firstForward)) {
+					return;
+				}
+				rawOutgoing += firstForward;
+				double residualRows = Math.max(0d, unfiltered - stepRows);
+				forwardResidualRows += forwardView ? residualRows : 0d;
+				reverseResidualRows += reverseView ? residualRows : 0d;
+			}
+			if (!certifiedDirectEdge && start != null && target != null) {
+				if (!statementIndexes.reserveOptional(1)) {
+					return;
+				}
+				var direct = nativePrefixPopulation(new FiniteLookupKey(forward ? start : target, predicate,
+						forward ? target : start, context));
+				certifiedDirectEdge = direct != null && direct.cardinality().certifiedBounds()
+						&& direct.cardinality().lowerRows() >= 1d;
+			}
+		}
+		// The single-source executors drain a complete first breadth level even for a proved direct hit.
+		// Neither executor will open a later level if that edge is in the same path/graph population.
+		double forwardFirst = saturatedMultiply(outgoing, invocations);
+		double reverseFirst = saturatedMultiply(incoming, invocations);
+		var forward = certifiedDirectEdge
+				? new LmdbPropertyPathEstimator.ArbitraryPathWork(forwardFirst, invocations, invocations)
+				: LmdbPropertyPathEstimator.pathWork(rows, path.getMinLength(), startDomain, targetDomain,
+						true, false, invocations, forwardFirst);
+		var backward = certifiedDirectEdge
+				? new LmdbPropertyPathEstimator.ArbitraryPathWork(reverseFirst, invocations, invocations)
+				: LmdbPropertyPathEstimator.pathWork(rows, path.getMinLength(), startDomain, targetDomain,
+						false, true, invocations, reverseFirst);
+		int steps = edges.size();
+		boolean canMeet = physicalPlanningCapabilities.bidirectionalPaths()
+				&& (start == null || !start.equals(target)) && forwardViews == steps && reverseViews == steps;
+		if (!statementIndexes.reserveRankedComparison(canMeet ? 3 : 2)) {
+			return;
+		}
+		double forwardRatio = rows > 0d ? 1d + forwardResidualRows / rows : 1d;
+		double reverseRatio = rows > 0d ? 1d + reverseResidualRows / rows : 1d;
+		var left = singlePathWork(forward, steps, forwardViews, forwardRatio, invocations);
+		var right = singlePathWork(backward, steps, reverseViews, reverseRatio, invocations);
+		LmdbNativePathPlanning.Work meet = null;
+		if (canMeet) {
+			var twoEnded = LmdbPropertyPathEstimator.bidirectionalWork(outgoing, incoming, rows, startDomain,
+					targetDomain, path.getMinLength(), steps, certifiedDirectEdge, invocations);
+			double bufferedRows = saturatedAdd(saturatedMultiply(rawOutgoing, invocations),
+					saturatedMultiply(Math.max(0d, twoEnded.candidateRows() - forwardFirst), forwardRatio));
+			// On a direct hit the executor doesn't open the reverse views or allocate the two visited sets.
+			double sides = certifiedDirectEdge ? 1d : 2d;
+			double views = saturatedMultiply(steps * sides, invocations);
+			double tests = saturatedAdd(twoEnded.stepLookups(), saturatedMultiply(bufferedRows, sides));
+			meet = new LmdbNativePathPlanning.Work(bufferedRows, twoEnded.stepLookups(), 0d, views,
+					twoEnded.expansionIterations(), tests);
+		}
+		var choice = LmdbNativePathPlanning.select(left, right, meet);
+		var traversal = choice.work();
+		output.setInclusivePhysicalCostPreservingUnknown(traversal.candidateRows(), traversal.btreeSeeks(),
+				saturatedAdd(traversal.btreeSeeks(), traversal.viewOpens()), traversal.membershipTests(), 0d, 0d,
+				traversal.expansions(), output.outputRows(), 0d, output.peakMemoryRows(), Double.NaN);
+		output.putPlannedDoubleMetric(LmdbPropertyPathEstimator.PLANNED_PATH_CANDIDATE_ROWS, traversal.candidateRows());
+		output.putPlannedDoubleMetric(LmdbPropertyPathEstimator.PLANNED_PATH_STEP_LOOKUPS, traversal.stepLookups());
+		output.putPlannedDoubleMetric(LmdbPropertyPathEstimator.PLANNED_PATH_EXPANSION_ITERATIONS,
+				traversal.expansions());
+		output.setSelectedStrategy("lmdb", LmdbNativePathPlanning.STRATEGY, choice.variant(), choice.quoted(),
+				choice.quoted());
+		recordNativeQuote(output, choice.modeledNanos(), true);
+	}
+
+	private static LmdbNativePathPlanning.Work singlePathWork(LmdbPropertyPathEstimator.ArbitraryPathWork work,
+			int steps, int adjacencyViews, double rawRatio, double invocations) {
+		double probes = saturatedMultiply(work.stepLookups(), steps);
+		double seeks = saturatedMultiply(work.stepLookups(), steps - adjacencyViews);
+		double visits = saturatedMultiply(work.candidateRows(), rawRatio);
+		double tests = saturatedAdd(visits, saturatedMultiply(work.stepLookups(), adjacencyViews));
+		return new LmdbNativePathPlanning.Work(visits, probes, seeks, saturatedMultiply(adjacencyViews, invocations),
+				work.expansionIterations(), tests);
+	}
+
+	private double pathFirstStep(Value endpoint, IRI predicate, Value graph, boolean subject, double rows,
+			double distinct) {
+		if (endpoint == null) {
+			return distinct > 0d ? rows / distinct : Double.NaN;
+		}
+		var population = nativePrefixPopulation(new FiniteLookupKey(subject ? endpoint : null, predicate,
+				subject ? null : endpoint, graph));
+		return population == null ? Double.NaN : population.cardinality().rows();
 	}
 
 	private MappedPropertyPathEstimate mappedPropertyPathEstimate(TupleExpr expression,
@@ -4570,13 +6242,8 @@ final class LmdbPackedCostModel
 		}
 		// The guarantee belongs to the producer and survives this query-local cache; source strings and coincident
 		// statistical endpoints are never used as proof.
-		LmdbPlanningCardinality cardinality = switch (estimate.leafGuarantee()) {
-		case EXACT -> LmdbPlanningCardinality.exact(estimate.pointRows(), 0L);
-		case CERTIFIED_BOUNDS -> new LmdbPlanningCardinality(estimate.pointRows(), false, estimate.lowerRows(),
-				estimate.upperRows(), true, 0L);
-		case ESTIMATE, UNAVAILABLE -> LmdbPlanningCardinality.calibrated(estimate.pointRows(), estimate.lowerRows(),
-				estimate.upperRows());
-		};
+		LmdbPlanningCardinality cardinality = LmdbPlanningCardinality.fromFrontier(estimate.leafGuarantee(),
+				estimate.pointRows(), estimate.lowerRows(), estimate.upperRows());
 		return new NativePrefixPopulation(cardinality, estimate.source(), estimate.confidence());
 	}
 
@@ -4601,6 +6268,21 @@ final class LmdbPackedCostModel
 	}
 
 	private record NativePrefixPopulation(LmdbPlanningCardinality cardinality, String source, double confidence) {
+	}
+
+	private double certifiedResidualVisits(PackedQueryView query, int relationId, int prefixMask, double matchFloor) {
+		var terms = new FiniteLookupKey(query.statementPatternValue(relationId, 0),
+				query.statementPatternValue(relationId, 1),
+				query.statementPatternValue(relationId, 2), query.statementPatternValue(relationId, 3));
+		var probe = nativePrefixProbe(nativePrefix(terms, prefixMask));
+		if (probe == null) {
+			return Double.NaN;
+		}
+		FrontierLeafEstimate estimate = statisticsView.estimateLeaf(probe);
+		boolean certified = estimate.guarantee() == FrontierLeafEstimate.Guarantee.EXACT
+				|| estimate.guarantee() == FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS;
+		return certified && LmdbRecordIterator.cannotSkip(estimate.upperRows(), matchFloor) ? estimate.pointRows()
+				: Double.NaN;
 	}
 
 	private FrontierLeafProbe nativePrefixProbe(FiniteLookupKey prefix) {
@@ -4733,22 +6415,20 @@ final class LmdbPackedCostModel
 	}
 
 	/**
-	 * Whether every statement component that takes part in the lookup is bound: subject, predicate and object by a
-	 * constant or a prefix binding, and the context either absent from the pattern or bound as well. Such a pattern
-	 * identifies at most one statement per invocation and context: with a bound context that is one statement, without
-	 * a context term it is one statement per stored context ({@link #contextMultiplicity()}). An unbound context
-	 * variable may match the same triple in several contexts and binds a different solution for each, so it does not
-	 * qualify.
+	 * Fixed SPO identifies at most one stored quad per context on a represented LMDB reader. A finite Dataset can
+	 * therefore bound ranking cardinality without establishing that the triple exists in any selected graph.
 	 */
-	private static boolean fullyBoundStatementLookup(PackedQueryView query, int relationId,
-			PackedCostContext context) {
-		int mask = lookupMask(query, relationId, context);
-		if ((mask & 0x7) != 0x7) {
-			return false;
+	private double fullyBoundContextMultiplicity(PackedQueryView query, int relationId, int lookupMask) {
+		int selected = readSelection.selectedContextLimit(query.statementPatternUsesNamedContexts(relationId));
+		if (selected >= 0 && ownedReadCurrent()) {
+			return (lookupMask & 0x8) == 0 ? selected : Math.min(1, selected);
+		}
+		if ((lookupMask & 0x8) != 0) {
+			return 1.0d;
 		}
 		boolean hasContext = query.statementPatternName(relationId, 3) != null
 				|| query.statementPatternValue(relationId, 3) != null;
-		return !hasContext || (mask & 0x8) != 0;
+		return hasContext ? Double.POSITIVE_INFINITY : contextMultiplicity();
 	}
 
 	private static int lookupMask(PackedQueryView query, int relationId, List<String> boundBindingNames) {

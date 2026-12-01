@@ -146,7 +146,6 @@ class LmdbNativePackedAlgebraTest {
 				"SELECT * WHERE { ?s ex:tag ?t BIND(IRI(CONCAT('urn:packed:algebra:', ?t)) AS ?copy) ?copy ex:p ?p }",
 				"SELECT * WHERE { ?s ex:label ?l BIND(LCASE(?l) AS ?tag) ?other ex:tag ?tag }",
 				"SELECT DISTINCT ?bad WHERE { { ?s a ex:Root BIND(1 / 0 AS ?bad) } UNION { ?s ex:tag ?tag } }",
-				"SELECT * WHERE { { GRAPH ?g { ?s ex:named ?n } } UNION { GRAPH ex:g1 { ?s ex:named ?n } } }",
 				// Non-well-designed OPTIONAL: ?x occurs outside the OPTIONAL but not in its left operand.
 				"SELECT * WHERE { ?s a ex:Root OPTIONAL { ?s ex:r ?x } OPTIONAL { ?s ex:p ?p FILTER(?x = ?p) } }",
 				"SELECT * WHERE { ?s a ex:Root OPTIONAL { ?s ex:r ?r } FILTER(!BOUND(?r)) }"
@@ -179,6 +178,17 @@ class LmdbNativePackedAlgebraTest {
 	@MethodSource("rowQueries")
 	void rowsMatchGeneric(String query) {
 		assertSameBag(query, "packedFtree", null);
+	}
+
+	/**
+	 * A union of two GRAPH groups is one native plan under the sealed projection, and the packed algebra has no form
+	 * for a GRAPH boundary inside it, so the packed strategy cannot be forced on the whole plan; the unforced plan must
+	 * still equal the generic bag.
+	 */
+	@Test
+	void unforcedUnionOfGraphGroupsMatchesGeneric() {
+		assertSameBag("SELECT * WHERE { { GRAPH ?g { ?s ex:named ?n } } UNION { GRAPH ex:g1 { ?s ex:named ?n } } }",
+				null, null);
 	}
 
 	@Test

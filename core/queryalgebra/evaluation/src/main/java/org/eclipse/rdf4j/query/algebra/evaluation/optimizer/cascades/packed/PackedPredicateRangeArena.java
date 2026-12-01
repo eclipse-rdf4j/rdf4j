@@ -20,11 +20,11 @@ import java.util.Arrays;
 @PackedHotPath
 final class PackedPredicateRangeArena {
 
-	// bit layout of stateAndBits: state 0-1, kinds 2-4, languages 5-6, universal facts 7-11, flags 12-14
-	private static final int UNIVERSAL_BITS_MASK = 0x1F;
-	private static final int FLAG_INTEGER_BOUNDS = 1 << 12;
-	private static final int FLAG_FINITE = 1 << 13;
-	private static final int FLAG_NO_LITERALS = 1 << 14;
+	// bit layout of stateAndBits: state 0-1, kinds 2-4, languages 5-6, universal facts 7-13, flags 14-16
+	private static final int UNIVERSAL_BITS_MASK = 0x7F;
+	private static final int FLAG_INTEGER_BOUNDS = 1 << 14;
+	private static final int FLAG_FINITE = 1 << 15;
+	private static final int FLAG_NO_LITERALS = 1 << 16;
 
 	private int size;
 	private int[] stateAndBits = new int[9];

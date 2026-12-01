@@ -35,7 +35,8 @@ final class PackedParameterSchema {
 	enum SourceKind {
 		TERM,
 		VALUE_CONSTANT,
-		BINDING_ROW
+		BINDING_ROW,
+		PATH_PROVENANCE
 	}
 
 	enum ValueCategory {

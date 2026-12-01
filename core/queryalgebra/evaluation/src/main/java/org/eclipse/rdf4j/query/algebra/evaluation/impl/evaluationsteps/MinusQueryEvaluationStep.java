@@ -40,9 +40,38 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BindingSetSpillFile;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.SPARQLMinusIteration;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 
 public class MinusQueryEvaluationStep implements QueryEvaluationStep {
+	@InternalUseOnly
+	public static final String MATERIALIZED_COMPATIBILITY = "materialized-minus-compatibility";
+
+	/** The selected physical operator survives detached recipe replay and ordinary algebra cloning. */
+	@InternalUseOnly
+	public static boolean materializationSelected(Difference node) {
+		PackedPhysicalStrategy selected = PackedPhysicalStrategy.selected(node);
+		return selected == null ? "materialized-hash".equals(node.getStringMetricPlanned("optimizer.semiAntiAlgorithm"))
+				: MATERIALIZED_COMPATIBILITY.equals(selected.strategy());
+	}
+
+	private record RightInputScope(Set<String> names) {
+	}
+
+	/** Capture the lexical entry contract before a provider detaches this operator from its enclosing algebra. */
+	@InternalUseOnly
+	public static void preserveRightInputScope(Difference original, Difference copy) {
+		copy.setQueryModelMetadata(RightInputScope.class, new RightInputScope(
+				rightInputBindingNames(original.getLeftArg(), original.getRightArg())));
+	}
+
+	/** Whether the right operand may see the complete entry mapping, including after detachment. */
+	@InternalUseOnly
+	public static boolean retainsWholeRightInput(Difference difference) {
+		return rightInputBindingNames(difference.getLeftArg(), difference.getRightArg()) == null;
+	}
+
 	public static final String MAX_MATERIALIZED_RIGHT_ROWS_PROPERTY = "org.eclipse.rdf4j.query.algebra.evaluation.minus."
 			+ "maxMaterializedRightRows";
 	private static final long DEFAULT_MAX_MATERIALIZED_RIGHT_ROWS = 1_000_000L;
@@ -114,19 +143,47 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 	 */
 	private static Set<String> rightInputBindingNames(TupleExpr leftArg, TupleExpr rightArg) {
 		QueryModelNode difference = rightArg.getParentNode();
+		if (difference != null && difference.getQueryModelMetadata(RightInputScope.class) instanceof RightInputScope scope) {
+			return scope.names();
+		}
 		if (difference == null || !BindingScopeAnalysis.receivesCorrelatedInput(difference)) {
 			return null;
 		}
 		Set<String> rightInput = sharedOutputBindingNames(leftArg, rightArg);
 		rightInput.retainAll(rightArg.getAssuredBindingNames());
 		rightInput.addAll(BindingScopeAnalysis.lateralSubstitutedNames(rightArg));
-		return rightInput;
+		return Set.copyOf(rightInput);
 	}
 
 	/** Shared operand-output domain for generic and native MINUS compatibility checks. */
 	@InternalUseOnly
 	public static Set<String> comparisonBindingNames(TupleExpr leftArg, TupleExpr rightArg) {
 		return Set.copyOf(sharedOutputBindingNames(leftArg, rightArg));
+	}
+
+	/**
+	 * Exact hash keys for an invocation with an empty entry frame, or an empty set if there are no such keys. An
+	 * algebra name that one operand cannot emit on its own, such as a constant statement lookup name, cannot contribute
+	 * to compatibility. Every remaining shared name must be bound by both operands on every row.
+	 */
+	@InternalUseOnly
+	public static Set<String> assuredIndependentComparisonBindingNames(Difference minus,
+			QueryAlgebraBindingAnalysis analysis) {
+		Set<String> keys = sharedOutputBindingNames(minus.getLeftArg(), minus.getRightArg());
+		if (keys.isEmpty()) {
+			return Set.of();
+		}
+		var left = analysis.outputFacts(minus.getLeftArg(), analysis.rootContext());
+		var right = analysis.outputFacts(minus.getRightArg(), analysis.rootContext());
+		if (!left.possibleOutputsKnown() || !right.possibleOutputsKnown() || !left.guaranteedOutputsKnown()
+				|| !right.guaranteedOutputsKnown()) {
+			return Set.of();
+		}
+		keys.retainAll(left.possibleOutputs());
+		keys.retainAll(right.possibleOutputs());
+		return left.guaranteedOutputs().containsAll(keys) && right.guaranteedOutputs().containsAll(keys)
+				? Set.copyOf(keys)
+				: Set.of();
 	}
 
 	@Override

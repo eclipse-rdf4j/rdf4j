@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.sail.lmdb.LmdbValueIdFilter;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
 /**
@@ -207,6 +208,9 @@ final class LmdbNativeCostVectors {
 			return 1D;
 		}
 		if (expr instanceof BindingSetAssignment values) {
+			if (!values.hasRepeatableBindingSets()) {
+				return Double.NaN;
+			}
 			long count = 0L;
 			for (BindingSet ignored : values.getBindingSets()) {
 				count++;
@@ -338,7 +342,16 @@ final class LmdbNativeCostVectors {
 
 	/** Access features of one statement pattern under a bound mask. */
 	static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask) {
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source);
+		return pattern(pattern, row, boundMask, false);
+	}
+
+	static LmdbNativeCostVector firstMatch(PatternPlan pattern, RowState row, long boundMask) {
+		return pattern(pattern, row, boundMask, true);
+	}
+
+	private static LmdbNativeCostVector pattern(PatternPlan pattern, RowState row, long boundMask, boolean firstMatch) {
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source,
+				row != null && row.encounterOrderRequired);
 		if (facts == null) {
 			LmdbNativeWork work = pattern.estimateWork(row, boundMask);
 			return work.known() ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
@@ -351,7 +364,26 @@ final class LmdbNativeCostVectors {
 		int scans = pattern.contexts.isFixed() && (physicalMask & LmdbNativeAccessFacts.CONTEXT) == 0
 				? pattern.contexts.ids.length
 				: 1;
-		return quote.vector(pattern.accessProfile.sources(), scans);
+		int sources = pattern.accessProfile.sources();
+		LmdbNativeCostVector full = quote.vector(sources, scans);
+		if (!firstMatch || quote.selectedSource() != LmdbNativeAccessFacts.Source.LMDB
+				|| pattern.hasRepeatedSlot() || pattern.hasFieldEqualities() || pattern.hasEntryDependentFields()
+				|| pattern.rejectsNullContextAtBind() || pattern.range != null
+				|| !LmdbValueIdFilter.coveredByLiteralTest(pattern.selectedAccess, null)) {
+			return full;
+		}
+		// An LMDB cursor can reject residual fields while traversing the index, before delivering a quad.
+		// Only a covering prefix lets the first returned record bound index visits as well as output.
+		boolean covering = quote.prefixMask() == quote.physicalMask();
+		double heads = (double) sources * scans;
+		LmdbNativeCostVector.Builder result = LmdbNativeCostVector.builder();
+		for (Feature feature : Feature.values()) {
+			double cap = feature == Feature.DECODED_ROW ? 1D
+					: feature == Feature.SCANNED_ROW && covering ? heads : Double.POSITIVE_INFINITY;
+			result.add(feature, Math.min(cap, full.low(feature)), Math.min(cap, full.expected(feature)),
+					feature == Feature.DECODED_ROW ? Math.min(1D, full.high(feature)) : full.high(feature));
+		}
+		return result.build();
 	}
 
 	/**
@@ -372,6 +404,13 @@ final class LmdbNativeCostVectors {
 			return perRow(rowFeature, values.rows.length);
 		}
 		if (plan instanceof MultiValuePatternPlan multi && multi.alternatives.length > 0) {
+			boolean connected = multi.fallback != null
+					&& ((multi.fallback.producedMask() | multi.fallback.readOnlyMask()) & boundMask) != 0L;
+			if (multi.useMembership(row, boundMask, connected)) {
+				return pattern(multi.fallback, row, boundMask)
+						.plus(perInputRow(Feature.MEMBERSHIP_TEST, 1D, multi.fallback, row, boundMask))
+						.plus(perInputRow(rowFeature, 1D, plan, row, boundMask));
+			}
 			// every alternative is positioned on its own: their access adds up, one row feature per row
 			LmdbNativeCostVector total = LmdbNativeCostVector.zero();
 			for (PatternPlan alternative : multi.alternatives) {
@@ -548,6 +587,12 @@ final class LmdbNativeCostVectors {
 	 */
 	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
 			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows) {
+		return orderedFactorized(order, prefixLength, roles, depth0Keys, row, boundMask, emitCap, outputRows,
+				emitCap != Long.MAX_VALUE);
+	}
+
+	static LmdbNativeCostVector orderedFactorized(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, long emitCap, double outputRows, boolean heap) {
 		LmdbNativeCostVector access = factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, false)
 				.vector();
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
@@ -555,7 +600,7 @@ final class LmdbNativeCostVectors {
 		double prefixRows = facts.priceable() ? facts.prefixRowsAfterPrefix() : Double.NaN;
 		double emitted = emitCap == Long.MAX_VALUE ? outputRows
 				: Double.isNaN(outputRows) ? emitCap : Math.min(emitCap, outputRows);
-		double bound = emitCap == Long.MAX_VALUE ? prefixRows : emitCap;
+		double bound = heap ? Math.min(prefixRows, emitCap) : prefixRows;
 		double sortUnits = Double.isNaN(prefixRows) ? Double.NaN
 				: prefixRows * (Math.log(Math.max(2D, bound)) / Math.log(2D));
 		return access.plus(perRow(Feature.BATCH_ROW, prefixRows, row))
@@ -570,6 +615,11 @@ final class LmdbNativeCostVectors {
 		}
 		LmdbNativeFanOutFacts facts = LmdbNativeFanOutFacts.forFactorized(order, order.length, prefixLength, row,
 				boundMask, depth0Keys);
+		return factorizedRows(order, prefixLength, roles, depth0Keys, row, boundMask, emitRows, facts);
+	}
+
+	static FactorizedRowsProfile factorizedRows(SlotPlan[] order, int prefixLength, BranchRole[] roles,
+			double depth0Keys, RowState row, long boundMask, boolean emitRows, LmdbNativeFanOutFacts facts) {
 		if (!facts.priceable()) {
 			// an unpriceable child keeps the sweep estimate of the chain form
 			return new FactorizedRowsProfile(factorized(order, prefixLength, row, boundMask, Feature.BATCH_ROW),
@@ -802,38 +852,47 @@ final class LmdbNativeCostVectors {
 		for (int b = prefixLength; b < order.length; b++) {
 			LmdbNativeFanOutFacts.Depth depth = facts.depth(b);
 			TailBranch consumer = branches[b - prefixLength];
-			double keys = depth.distinctKeys();
 			LmdbNativeCostVector probe = branchProbe(order[b], row, depth.maskBefore());
-			LmdbNativeCostVector memoForm = branchAccess(probe, consumer.role(), keys, depth.hittingKeys(),
-					prefixRows);
-			LmdbNativeCostVector access = memoForm;
-			if (consumer.scanOnceSlot() >= 0 && consumer.role() == BranchRole.COUNT
-					&& keys > Branch.SCAN_ONCE_MIN_MISSES && order[b] instanceof PatternPlan pattern) {
-				double paidKeys = Branch.SCAN_ONCE_MIN_MISSES;
-				double rowsPerPaidProbe = probe.expected(Feature.SCANNED_ROW) * depth.hitProbability();
-				double probeWork = paidKeys
-						* (probe.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS
-								+ rowsPerPaidProbe);
-				LmdbNativeCostVector plane = pattern(pattern, row,
-						depth.maskBefore() & ~(1L << consumer.scanOnceSlot()));
-				double planeWork = plane.expected(Feature.SCANNED_ROW)
-						+ plane.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS;
-				if (planeWork <= 2D * probeWork) {
-					LmdbNativeCostVector paid = scaled(probe, Feature.INDEX_SEEK, paidKeys, paidKeys)
-							.plus(scaled(probe, Feature.SCANNED_ROW, paidKeys * depth.hitProbability(), paidKeys));
-					access = withCeilingOf(paid.plus(plane), memoForm);
-				} else {
-					access = memoForm.plus(perRow(Feature.SCANNED_ROW,
-							Math.min(plane.expected(Feature.SCANNED_ROW), 2D * probeWork)));
-				}
+			LmdbNativeCostVector sweep = null;
+			if (maySweep(consumer, depth.distinctKeys()) && order[b] instanceof PatternPlan pattern) {
+				sweep = pattern(pattern, row, depth.maskBefore() & ~(1L << consumer.scanOnceSlot()));
 			}
-			total = total.plus(access).plus(perRow(Feature.HASH_PROBE, prefixRows));
-			double replayed = prefixRows * depth.rowsPerKey();
-			total = total.plus(perRow(Feature.GROUP_UPDATE, replayed * consumer.valueSpecs()))
-					.plus(perRow(Feature.DISTINCT_UPDATE, replayed * consumer.distinctSpecs()));
+			total = total.plus(tailBranch(consumer, probe, sweep, prefixRows, depth.distinctKeys(),
+					depth.hitProbability(), depth.rowsPerKey()));
 		}
 		total = total.plus(perRow(Feature.GROUP_UPDATE, prefixRows * rowSpecs));
 		return grouped ? total.plus(perRow(Feature.HASH_PROBE, prefixRows)) : total;
+	}
+
+	private static boolean maySweep(TailBranch consumer, double keys) {
+		return consumer.scanOnceSlot() >= 0 && consumer.role() == BranchRole.COUNT
+				&& keys > Branch.SCAN_ONCE_MIN_MISSES;
+	}
+
+	/** One independent marginal under the shared prefix, including its memo and channel replays. */
+	static LmdbNativeCostVector tailBranch(TailBranch consumer, LmdbNativeCostVector probe, LmdbNativeCostVector sweep,
+			double prefixRows, double keys, double hitProbability, double rowsPerKey) {
+		var memo = branchAccess(probe, consumer.role(), keys, keys * hitProbability, prefixRows);
+		var access = memo;
+		if (maySweep(consumer, keys) && sweep != null) {
+			double paidKeys = Branch.SCAN_ONCE_MIN_MISSES;
+			double probeWork = paidKeys * (probe.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS
+					+ probe.expected(Feature.SCANNED_ROW) * hitProbability);
+			double sweepWork = sweep.expected(Feature.SCANNED_ROW)
+					+ sweep.expected(Feature.INDEX_SEEK) * RuntimeBuildAdmission.SEEK_WORK_UNITS;
+			if (sweepWork <= 2D * probeWork) {
+				var paid = scaled(probe, Feature.INDEX_SEEK, paidKeys, paidKeys)
+						.plus(scaled(probe, Feature.SCANNED_ROW, paidKeys * hitProbability, paidKeys));
+				access = withCeilingOf(paid.plus(sweep), memo);
+			} else {
+				access = memo.plus(
+						perRow(Feature.SCANNED_ROW, Math.min(sweep.expected(Feature.SCANNED_ROW), 2D * probeWork)));
+			}
+		}
+		double replayed = prefixRows * rowsPerKey;
+		return access.plus(perRow(Feature.HASH_PROBE, prefixRows))
+				.plus(perRow(Feature.GROUP_UPDATE, replayed * consumer.valueSpecs()))
+				.plus(perRow(Feature.DISTINCT_UPDATE, replayed * consumer.distinctSpecs()));
 	}
 
 	/** {@code vector} with every feature's high raised to at least {@code ceiling}'s. */
@@ -930,7 +989,8 @@ final class LmdbNativeCostVectors {
 		if (!(child instanceof PatternPlan pattern) || pattern.accessProfile == null || !(rows > 0D)) {
 			return LmdbNativeCostVector.zero();
 		}
-		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source);
+		LmdbNativeAccessFacts facts = LmdbNativeAccessFacts.forPattern(pattern, row == null ? null : row.source,
+				row != null && row.encounterOrderRequired);
 		if (facts == null) {
 			return LmdbNativeCostVector.zero();
 		}

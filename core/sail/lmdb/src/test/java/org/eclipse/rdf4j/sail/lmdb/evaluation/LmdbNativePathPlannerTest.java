@@ -39,12 +39,36 @@ class LmdbNativePathPlannerTest {
 	private static final long PREDICATE = 101L;
 
 	@Test
+	void nativePathAdmissionMatchesTheExecutorEndpointSubstitution() {
+		var vf = SimpleValueFactory.getInstance();
+		Var from = Var.of("from", vf.createIRI("urn:from"), true, true);
+		Var to = Var.of("to");
+		Var alias = Var.of("parserAlias", from.getValue(), true, true);
+		Var predicate = Var.of("edge", vf.createIRI("urn:edge"), true, true);
+		Var conflicting = Var.of(from.getName(), vf.createIRI("urn:other"), true, true);
+		var forward = new StatementPattern(alias.clone(), predicate.clone(), to.clone());
+		var reverse = new StatementPattern(to.clone(), predicate.clone(), alias.clone());
+		var wrong = new StatementPattern(conflicting, predicate.clone(), to.clone());
+
+		org.junit.jupiter.api.Assertions.assertAll(
+				() -> assertThat(LmdbNativePathPlanning.startPosition(forward, from, to))
+						.isEqualTo(TripleIndex.SUBJ_IDX),
+				() -> assertThat(LmdbNativePathPlanning.startPosition(reverse, from, to))
+						.isEqualTo(TripleIndex.OBJ_IDX),
+				() -> assertThat(planner().compilePath(new ArbitraryLengthPath(from.clone(), forward, to.clone(), 1)))
+						.isInstanceOf(PathPlan.class),
+				() -> assertThat(LmdbNativePathPlanning.startPosition(wrong, from, to)).isNegative(),
+				() -> assertThat(planner().compilePath(new ArbitraryLengthPath(from.clone(), wrong, to.clone(), 1)))
+						.isNull());
+	}
+
+	@Test
 	void sameVariableAlgebraCompilesNatively() {
 		LmdbNativeAggregatePlanner planner = planner();
 		planner.slot("x");
 		Var endpoint = Var.of("x");
 		StatementPattern step = new StatementPattern(endpoint.clone(),
-				Var.of("p", SimpleValueFactory.getInstance().createIRI("http://example.com/p"), true),
+				Var.of("p", SimpleValueFactory.getInstance().createIRI("http://example.com/p"), true, true),
 				endpoint.clone());
 		ArbitraryLengthPath path = new ArbitraryLengthPath(endpoint.clone(), step, endpoint.clone(), 1L);
 

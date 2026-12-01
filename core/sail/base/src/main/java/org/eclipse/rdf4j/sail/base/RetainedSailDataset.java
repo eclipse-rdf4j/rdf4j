@@ -141,6 +141,12 @@ final class RetainedSailDataset extends StatementPreservingSailDataset
 	}
 
 	@Override
+	public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern, StatementOrder order,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
+		return lifetime.open(() -> super.getOrderedStatements(pattern, order, subj, pred, obj, contexts));
+	}
+
+	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder statementOrder, Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws SailException {
 		return lifetime.open(() -> super.getStatements(statementOrder, subj, pred, obj, contexts));

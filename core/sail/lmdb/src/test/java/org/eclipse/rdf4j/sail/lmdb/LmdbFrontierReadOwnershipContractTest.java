@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
@@ -75,6 +76,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /** Real factories, reader pairs and query entries own every planner proof used in this class. */
 class LmdbFrontierReadOwnershipContractTest {
+	private static final QueryParseOptions GRAPH_ALGEBRA = QueryParseOptions.DEFAULT
+			.withGraphAlgebraMode(QueryParseOptions.GraphAlgebraMode.GRAPH);
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI TYPE = VF.createIRI("urn:population-owner:Patient");
 	private static final IRI A = VF.createIRI("urn:population-owner:a");
@@ -83,6 +86,128 @@ class LmdbFrontierReadOwnershipContractTest {
 	private static final IRI G = VF.createIRI("urn:population-owner:g");
 	private static final IRI MISSING = VF.createIRI("urn:population-owner:never-written");
 	private static final String QUERY = "SELECT ?s WHERE { ?s a <" + TYPE + "> }";
+
+	@Test
+	void readerQualifiedPrefixRetainsTheFrontierGuarantee(@TempDir Path root) throws Exception {
+		try (Fixture fixture = new Fixture(root, true)) {
+			for (int planes : new int[] { FrontierLeafProbe.EXPLICIT, FrontierLeafProbe.INFERRED,
+					FrontierLeafProbe.BOTH_PLANES }) {
+				try (Read read = fixture.read(planes, null, null)) {
+					read.entry(null, (prepared, optimizer) -> {
+						var selection = read.runtime.frontierPlanningReadSelection(read.source);
+						var admitted = selection.openAdmittedView(read.runtime.statisticsService());
+						try (var view = admitted.view()) {
+							var probe = LmdbFrontierProbeFactory.probe(read.runtime.valueStore(), null, RDF.TYPE, TYPE,
+									null,
+									planes, 0);
+							var table = view.estimateLeaf(probe);
+							assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate.Guarantee.EXACT,
+									table.guarantee());
+							var cardinality = read.runtime.packedReadRowsQualified(null, RDF.TYPE, TYPE, null, 0,
+									admitted.selection(), view);
+							assertTrue(cardinality.exact(),
+									"the named Frontier guarantee survived the paired-reader boundary");
+							assertTrue(cardinality.certifiedBounds());
+							assertEquals(table.pointRows(), cardinality.rows());
+						}
+						return null;
+					});
+				}
+			}
+		}
+	}
+
+	@Test
+	void isolatedPackedLeafPreservesItsExactPopulationAcrossPhysicalLearning(@TempDir Path root) throws Exception {
+		try (Fixture fixture = new Fixture(root, true)) {
+			LmdbTestUtil.awaitPostReadyInitialization(fixture.store, 30L, TimeUnit.SECONDS);
+			for (int planes : new int[] { FrontierLeafProbe.EXPLICIT, FrontierLeafProbe.INFERRED,
+					FrontierLeafProbe.BOTH_PLANES }) {
+				try (Read read = fixture.read(planes, null, null)) {
+					read.entry(null, (prepared, cascades) -> {
+						var call = PackedCostTestSupport.preparedLeaf(prepared);
+						try (var session = read.model().openSession(call.query())) {
+							var result = estimate(session, call);
+							var selection = read.runtime.frontierPlanningReadSelection(read.source);
+							try (var view = selection.openAdmittedView(read.runtime.statisticsService()).view()) {
+								var probe = LmdbFrontierProbeFactory.probe(read.runtime.valueStore(), null, RDF.TYPE,
+										TYPE, null, planes, 0);
+								var leaf = view.estimateLeaf(probe);
+								assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate.Guarantee.EXACT,
+										leaf.guarantee());
+								assertEquals(leaf.pointRows(), result.outputRows(),
+										"the isolated unfiltered factor has the same bag");
+							}
+							assertEquals(
+									org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee.DATABASE_EXACT,
+									result.evidenceGuarantee(),
+									"the packed factor keeps its certified reader cardinality");
+							assertNotNull(result.plannedStringMetric("optimizer.lifecycleState"),
+									"exact logical rows still admit independently modeled physical costs");
+							var conditional = new PackedCostEstimate();
+							session.estimateLeaf(call.relationId(),
+									PackedCostTestSupport.withAssuredInput(call.emptyContext(), call.relationId()),
+									conditional);
+							assertFalse(conditional
+									.evidenceGuarantee() == org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee.DATABASE_EXACT,
+									"an unknown incoming subject binding changes the population");
+						}
+						return null;
+					});
+				}
+			}
+		}
+	}
+
+	@Test
+	void mappedSubjectAbsenceRequiresTheStatementReadPlanes(@TempDir Path root) throws Exception {
+		try (Fixture fixture = new Fixture(root, true)) {
+			for (int planes : new int[] { FrontierLeafProbe.EXPLICIT, FrontierLeafProbe.BOTH_PLANES }) {
+				try (Read read = fixture.read(planes, null, null)) {
+					String text = "SELECT ?class WHERE { <" + C + "> a ?class }";
+					read.entry(text, null, (prepared, cascades) -> {
+						var selection = read.runtime.frontierPlanningReadSelection(read.source);
+						var admitted = selection.openAdmittedView(read.runtime.statisticsService());
+						try (var view = admitted.view()) {
+							var probe = LmdbFrontierProbeFactory.probe(read.runtime.valueStore(), C, RDF.TYPE, null,
+									null, planes, 0);
+							var table = view.estimateLeaf(probe);
+							assertEquals(planes == FrontierLeafProbe.EXPLICIT ? 0d : 1d, table.upperRows(),
+									"independent mapped population");
+							assertTrue(table
+									.guarantee() == org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate.Guarantee.EXACT
+									|| table.guarantee() == org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafEstimate.Guarantee.CERTIFIED_BOUNDS);
+						}
+						var planned = cascades.planPreparedInput(prepared,
+								org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal
+										.root(prepared, null));
+						var proof = new org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange();
+						var scoped = read.runtime.currentFrontierReadSelection();
+						var work = new org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork() {
+							@Override
+							public boolean tryReserve(long units) {
+								return true;
+							}
+
+							@Override
+							public long remainingWorkUnits() {
+								return Long.MAX_VALUE;
+							}
+						};
+						assertEquals(planes == FrontierLeafProbe.EXPLICIT,
+								scoped.describeSubjectDomain(RDF.TYPE, C, null, work, bytes -> true, proof)
+										&& proof.isProof(),
+								"the qualified subject data provider was re-entered on its same committed read");
+						assertEquals(planes == FrontierLeafProbe.EXPLICIT,
+								planned.tupleExpr().toString().contains("EmptySet"),
+								() -> "a certified absent subject excludes only the reader that proved it: "
+										+ planned.tupleExpr());
+						return null;
+					});
+				}
+			}
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -189,7 +314,8 @@ class LmdbFrontierReadOwnershipContractTest {
 		try (Fixture fixture = new Fixture(root, nativeEvaluation)) {
 			for (Dataset active : new Dataset[] { null, physicalDefault() }) {
 				try (Read read = fixture.read(FrontierLeafProbe.BOTH_PLANES, null, active)) {
-					TupleExpr original = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, text, null)
+					TupleExpr original = QueryParserUtil
+							.parseTupleQuery(QueryLanguage.SPARQL, text, null, GRAPH_ALGEBRA)
 							.getTupleExpr();
 					// This audited IRI restriction is semantically true for TYPE. The variable owns it initially;
 					// plain DefaultEvaluationStrategy does not promote it to the statement before custom optimizers.
@@ -975,11 +1101,17 @@ class LmdbFrontierReadOwnershipContractTest {
 				java.util.List<TupleExpr> inputs = new java.util.ArrayList<>();
 				TupleExpr graphVariableInput = null;
 				for (String text : new String[] { QUERY, repeated, graph, graphVariable }) {
-					TupleExpr parsed = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, text, null).getTupleExpr();
-					if (graphVariable.equals(text)) {
-						graphVariableInput = parsed;
+					// Exercise the legacy context-argument lowering as well as the explicit lexical boundary.
+					inputs.add(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, text, null).getTupleExpr());
+					if (graph.equals(text) || graphVariable.equals(text)) {
+						TupleExpr scoped = QueryParserUtil
+								.parseTupleQuery(QueryLanguage.SPARQL, text, null, GRAPH_ALGEBRA)
+								.getTupleExpr();
+						if (graphVariable.equals(text)) {
+							graphVariableInput = scoped;
+						}
+						inputs.add(scoped);
 					}
-					inputs.add(parsed);
 				}
 				assertNotNull(graphVariableInput, "the actual parsed GRAPH ?g query must be retained");
 				for (IRI alias : new IRI[] { org.eclipse.rdf4j.model.vocabulary.RDF4J.NIL,

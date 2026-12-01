@@ -175,37 +175,43 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 
 	static GroupingPlan tablePlan(NativeGroupIteration iteration) {
 		return new GroupingPlan(iteration.arg, iteration.sequentialDistinctChannels, false,
-				LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+				LmdbGroupDecisionProgram.ReducerArm.TABLE.id());
 	}
 
 	static GroupingPlan orderedPlan(NativeGroupIteration iteration, RowState row) {
-		if (iteration.groupSlots.length == 0 || !canonicalStoredDomain(iteration.source)) {
+		return orderedPlan(iteration.arg, iteration.groupSlots, iteration.aggregates,
+				iteration.sequentialDistinctChannels, row);
+	}
+
+	static GroupingPlan orderedPlan(SlotPlan arg, int[] groupSlots, AggregateSpec[] aggregates,
+			AggregateDistinctChannels sequentialChannels, RowState row) {
+		if (groupSlots.length == 0 || !canonicalStoredDomain(row.source)) {
 			return null;
 		}
-		NativeAggregateDistinctPlan current = LmdbNativeOrderPlanner.aggregateInCurrentOrder(iteration.arg,
-				iteration.groupSlots, iteration.aggregates, row);
-		if (LmdbNativeOrderPlanner.completeGroupPrefix(current, iteration.groupSlots)
+		NativeAggregateDistinctPlan current = LmdbNativeOrderPlanner.aggregateInCurrentOrder(arg,
+				groupSlots, aggregates, row);
+		if (LmdbNativeOrderPlanner.completeGroupPrefix(current, groupSlots)
 				&& boundedMembership(current.channels)
-				&& NativeTypedGroupStore.supports(iteration.aggregates)) {
-			return new GroupingPlan(iteration.arg, current.channels, true,
-					LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
+				&& NativeTypedGroupStore.supports(aggregates)) {
+			return new GroupingPlan(arg, current.channels, true,
+					LmdbGroupDecisionProgram.ReducerArm.ORDERED.id());
 		}
-		if (!allowsReorderedGrouping(iteration)) {
+		if (!allowsReorderedGrouping(aggregates)) {
 			return null;
 		}
-		NativeAggregateDistinctPlan orderedDistinct = LmdbNativeOrderPlanner.aggregate(iteration.arg,
-				iteration.groupSlots, iteration.aggregates, row);
-		if (LmdbNativeOrderPlanner.completeGroupPrefix(orderedDistinct, iteration.groupSlots)
+		NativeAggregateDistinctPlan orderedDistinct = LmdbNativeOrderPlanner.aggregate(arg,
+				groupSlots, aggregates, row);
+		if (LmdbNativeOrderPlanner.completeGroupPrefix(orderedDistinct, groupSlots)
 				&& boundedMembership(orderedDistinct.channels)) {
 			return new GroupingPlan(orderedDistinct.arg, orderedDistinct.channels, true,
-					LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
+					LmdbGroupDecisionProgram.ReducerArm.ORDERED.id());
 		}
-		if (iteration.sequentialDistinctChannels.channelCount() == 0
-				&& !AggregateSpec.anyFullRowDistinct(iteration.aggregates)) {
-			NativeTupleDistinctPlan ordered = LmdbNativeOrderPlanner.tuple(iteration.arg, iteration.groupSlots, row);
+		if (sequentialChannels.channelCount() == 0
+				&& !AggregateSpec.anyFullRowDistinct(aggregates)) {
+			NativeTupleDistinctPlan ordered = LmdbNativeOrderPlanner.tuple(arg, groupSlots, row);
 			if (ordered.strategy == NativeDistinctStrategy.ADJACENT) {
-				return new GroupingPlan(ordered.arg, iteration.sequentialDistinctChannels, true,
-						LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
+				return new GroupingPlan(ordered.arg, sequentialChannels, true,
+						LmdbGroupDecisionProgram.ReducerArm.ORDERED.id());
 			}
 		}
 		return null;
@@ -325,6 +331,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		NativeExecutionContext selectedContext = selectedResults.executionContext();
 		selectionLease = selectedContext == null ? null : selectedContext.retainInternalLease();
 		iteration.cancellation.check();
+		iteration.recordGroupProgram(selected.id());
 		return selected.value();
 	}
 
@@ -357,7 +364,11 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	static boolean allowsReorderedGrouping(NativeGroupIteration iteration) {
-		for (AggregateSpec aggregate : iteration.aggregates) {
+		return allowsReorderedGrouping(iteration.aggregates);
+	}
+
+	private static boolean allowsReorderedGrouping(AggregateSpec[] aggregates) {
+		for (AggregateSpec aggregate : aggregates) {
 			if (!aggregate.reducer.canReorderInput()) {
 				return false;
 			}
@@ -619,7 +630,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				return;
 			}
 			NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(iteration, row, telemetry);
-			iteration.offerCandidates(row, metrics, originalArg, new LmdbNativeCandidateOffers<>() {
+			iteration.offerCandidates(row, metrics, originalArg, quotes, new LmdbNativeCandidateOffers<>() {
 				@Override
 				LmdbNativeCandidateOffers<List<BindingSet>> offer(
 						LmdbNativeCandidateOffers.Proposer<List<BindingSet>> proposer) throws IOException {

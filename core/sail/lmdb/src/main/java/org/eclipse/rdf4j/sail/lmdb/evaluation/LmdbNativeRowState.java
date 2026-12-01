@@ -96,6 +96,12 @@ final class RowState implements LmdbNativeSlotReader {
 	boolean encounterOrderRequired;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
 	boolean terminalKernelOutput;
+	/** Per-evaluation decisions for the at most sixteen bound statement-field shapes of each finite domain. */
+	IdentityHashMap<MultiValuePatternPlan, byte[]> finiteAccessChoices;
+	/** Snapshot-valid shape proof, shared by every bound open of the same statement leaf in this row traversal. */
+	IdentityHashMap<PatternPlan, LmdbNativeFactorAlgebra.FunctionalEndpoints> functionalLeaves;
+	/** Qualified two-scan offers for this invocation's full-bag batch consumers. */
+	IdentityHashMap<SlotPlan, LmdbComposedBatchProgram.BoundPair> independentBatchJoins;
 	int trailSize;
 	long boundMask;
 	/**
@@ -135,7 +141,7 @@ final class RowState implements LmdbNativeSlotReader {
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget),
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
 				NativeCancellationToken.forSource(source));
 	}
 
@@ -146,7 +152,8 @@ final class RowState implements LmdbNativeSlotReader {
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base, TupleExpr telemetryTarget,
 			NativeCancellationToken cancellation) {
-		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget), cancellation);
+		this(source, layout, base, telemetryTarget, ExactValuesRuntimeMetrics.create(telemetryTarget, layout),
+				cancellation);
 	}
 
 	RowState(NativeLmdbQuerySource source, NativeSlotLayout layout, BindingSet base,
@@ -444,6 +451,7 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
 		copy.parallelOwnership = parallelOwnership;
+		copy.independentBatchJoins = independentBatchJoins;
 		return copy;
 	}
 
@@ -983,8 +991,10 @@ final class ExactValuesRuntimeMetrics {
 		this.target = target;
 	}
 
-	static ExactValuesRuntimeMetrics create(TupleExpr target) {
-		return target != null && target.isRuntimeTelemetryEnabled() ? new ExactValuesRuntimeMetrics(target) : null;
+	static ExactValuesRuntimeMetrics create(TupleExpr target, NativeSlotLayout layout) {
+		return target != null && target.isRuntimeTelemetryEnabled() && layout.mayEmitExactValuesProbes()
+				? new ExactValuesRuntimeMetrics(target)
+				: null;
 	}
 
 	void recordProbes(long count) {

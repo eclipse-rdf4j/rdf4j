@@ -24,6 +24,11 @@ public interface PackedProviderWork {
 	 */
 	boolean tryReserve(long units);
 
+	/** Optional comparison within a required callback. Leaves completion credit available for the incumbent. */
+	default boolean tryReserveOptional(long units) {
+		return tryReserve(units);
+	}
+
 	/** Remaining deterministic allowance. A closed borrowed handle throws {@link IllegalStateException}. */
 	long remainingWorkUnits();
 

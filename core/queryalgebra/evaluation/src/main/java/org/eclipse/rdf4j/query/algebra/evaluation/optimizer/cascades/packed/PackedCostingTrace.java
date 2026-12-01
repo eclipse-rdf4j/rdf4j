@@ -387,6 +387,11 @@ final class PackedCostingTrace {
 				}
 			}
 			int dependency = providerInputCostEventIds[eventId];
+			pendingCount = retainPhysicalInputs(eventId, selectedInput(eventId), retained, pending, pendingCount);
+			PackedIndependentRightCost independent = independentRightCost(eventId);
+			if (independent != null) {
+				pendingCount = retainPhysicalInputs(eventId, independent.producer(), retained, pending, pendingCount);
+			}
 			if (dependency < 0 || dependency > oldEventCount) {
 				throw new PackedMemoInvariantException("costing event " + eventId
 						+ " references provider input event " + dependency + " outside its trace");
@@ -445,7 +450,7 @@ final class PackedCostingTrace {
 		int[] projectedAccessModeIds = select(accessModeIds, eventMapping, length);
 		int[] projectedEstimateSourceIds = select(estimateSourceIds, eventMapping, length);
 		int[] projectedEstimateFusionIds = select(estimateFusionIds, eventMapping, length);
-		ObjectProjection objectProjection = new ObjectProjection(objects);
+		ObjectProjection objectProjection = new ObjectProjection(objects, eventMapping);
 		objectProjection.remap(projectedProviderInputIndexNameIds);
 		objectProjection.remap(projectedProviderInputAccessModeIds);
 		objectProjection.remap(projectedProviderInputEstimateSourceIds);
@@ -539,6 +544,23 @@ final class PackedCostingTrace {
 		return new Projection(projected, eventMapping);
 	}
 
+	private static int retainPhysicalInputs(int eventId, PackedPhysicalInput input, boolean[] retained,
+			int[] pending, int pendingCount) {
+		if (input != null) {
+			for (int node = 0; node < input.size(); node++) {
+				int child = input.costEvent(node);
+				if (child < 0 || child >= eventId) {
+					throw new PackedMemoInvariantException("Physical input cost must precede its consumer");
+				}
+				if (child != 0 && !retained[child]) {
+					retained[child] = true;
+					pending[pendingCount++] = child;
+				}
+			}
+		}
+		return pendingCount;
+	}
+
 	record Projection(PackedCostingTrace trace, int[] originalToProjected) {
 
 		int eventId(int originalEventId) {
@@ -585,6 +607,10 @@ final class PackedCostingTrace {
 		estimate.setDependentSubqueriesCosted(providerInputDependentSubqueriesCosted(event));
 		int flags = Byte.toUnsignedInt(providerInputFlags[event]);
 		int start = providerInputTypedValueStarts[event] - 1;
+		if (start >= 0 && Double.isFinite(typedValues[start + PackedCostingTraceArena.PEAK_BYTES])) {
+			estimate.setPeakMemoryBytes(typedValues[start + PackedCostingTraceArena.PEAK_BYTES_LOWER],
+					typedValues[start + PackedCostingTraceArena.PEAK_BYTES], typedValues[start + PackedCostingTraceArena.PEAK_BYTES_UPPER]);
+		}
 		if ((flags & 1 << 5) != 0) {
 			estimate.restoreCostingTraceDependentComponents(typedValues[start], typedValues[start + 1],
 					typedValues[start + 2], typedValues[start + 3], typedValues[start + 4], typedValues[start + 5],
@@ -679,11 +705,13 @@ final class PackedCostingTrace {
 
 		private final Object[] source;
 		private final int[] mapping;
+		private final int[] eventMapping;
 		private Object[] target;
 		private int size;
 
-		private ObjectProjection(Object[] source) {
+		private ObjectProjection(Object[] source, int[] eventMapping) {
 			this.source = source;
+			this.eventMapping = eventMapping;
 			mapping = new int[source.length];
 			target = new Object[Math.min(Math.max(2, source.length), 32)];
 		}
@@ -707,7 +735,10 @@ final class PackedCostingTrace {
 				target = Arrays.copyOf(target, target.length << 1);
 			}
 			mapping[sourceId] = projected;
-			target[projected] = source[sourceId];
+			Object value = source[sourceId];
+			target[projected] = value instanceof PackedPhysicalInput.Invocation input
+					? input.remapEvents(eventMapping)
+					: value;
 			return projected;
 		}
 
@@ -980,7 +1011,17 @@ final class PackedCostingTrace {
 
 	Object providerInputIndexName(int eventId) {
 		checkEventId(eventId);
-		return object(providerInputIndexNameIds[eventId]);
+		return PackedPhysicalInput.Invocation.access(object(providerInputIndexNameIds[eventId]));
+	}
+
+	PackedPhysicalInput selectedInput(int eventId) {
+		checkEventId(eventId);
+		return PackedPhysicalInput.Invocation.child(object(providerInputIndexNameIds[eventId]));
+	}
+
+	PackedIndependentRightCost independentRightCost(int eventId) {
+		checkEventId(eventId);
+		return PackedPhysicalInput.Invocation.independentRight(object(providerInputIndexNameIds[eventId]));
 	}
 
 	Object providerInputAccessMode(int eventId) {
@@ -1040,6 +1081,30 @@ final class PackedCostingTrace {
 	boolean explicitPhysicalCost(int eventId) {
 		checkEventId(eventId);
 		return (outputFlags[eventId] & 1) != 0;
+	}
+
+	boolean sameIndependentRightProducer(int eventId, PackedCostEstimate estimate, double objective) {
+		return Double.compare(objectiveCosts[eventId], objective) == 0
+				&& Double.compare(outputRows[eventId], estimate.outputRows()) == 0
+				&& Double.compare(workRows[eventId], estimate.workRows()) == 0
+				&& Double.compare(sequentialRows[eventId], estimate.sequentialRows()) == 0
+				&& Double.compare(randomSeeks[eventId], estimate.randomSeeks()) == 0
+				&& Double.compare(iteratorOpens[eventId], estimate.iteratorOpens()) == 0
+				&& Double.compare(expressionEvaluations[eventId], estimate.expressionEvaluations()) == 0
+				&& Double.compare(hashBuildRows[eventId], estimate.hashBuildRows()) == 0
+				&& Double.compare(hashProbeRows[eventId], estimate.hashProbeRows()) == 0
+				&& Double.compare(pathExpansions[eventId], estimate.pathExpansions()) == 0
+				&& Double.compare(resultRows[eventId], estimate.resultRows()) == 0
+				&& Double.compare(remoteCalls[eventId], estimate.remoteCalls()) == 0
+				&& Double.compare(peakMemoryRows[eventId], estimate.peakMemoryRows()) == 0
+				&& Double.compare(accessRows[eventId], estimate.accessRows()) == 0
+				&& Double.compare(invocations[eventId], estimate.invocations()) == 0
+				&& costScope(eventId) == estimate.costScope()
+				&& explicitPhysicalCost(eventId) == estimate.hasExplicitPhysicalCost()
+				&& componentRows(eventId) == estimate.hasComponentOutputRows()
+				&& replacesChildWork(eventId) == estimate.replacesChildWork()
+				&& PackedCostEstimate.AccessDeclaration.sameExecutableAccess(indexMetadata(eventId),
+						estimate.indexMetadata());
 	}
 
 	boolean contextualRows(int eventId) {
@@ -1123,6 +1188,10 @@ final class PackedCostingTrace {
 	}
 
 	Object indexName(int eventId) {
+		return PackedCostEstimate.AccessDeclaration.indexName(indexMetadata(eventId));
+	}
+
+	Object indexMetadata(int eventId) {
 		checkEventId(eventId);
 		return object(indexNameIds[eventId]);
 	}
@@ -1611,6 +1680,13 @@ final class PackedCostingTrace {
 	}
 
 	private boolean sameProfile(byte flags, int start, PackedCostingTrace other, int otherStart) {
+		for (int axis = PackedCostingTraceArena.PEAK_BYTES_LOWER; axis <= PackedCostingTraceArena.PEAK_BYTES_UPPER; axis++) {
+			double value = start == 0 ? Double.NaN : typedValues[start - 1 + axis];
+			double compared = otherStart == 0 ? Double.NaN : other.typedValues[otherStart - 1 + axis];
+			if (Double.compare(value, compared) != 0) {
+				return false;
+			}
+		}
 		if ((flags & 1 << 5) == 0) {
 			return true;
 		}

@@ -84,6 +84,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 /**
@@ -877,6 +879,35 @@ class LmdbNativeGeneratedQueryCoverageTest {
 		assertGeneratedParity(1694);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void nestedNegatedPropertySetKeepsTheSelectedFilterAttempt(boolean preferKernel) {
+		String seed = generatedQueriesAt(9591).get(9591).sparql();
+		String union = """
+				PREFIX ex: <http://ex/>
+				SELECT ?s WHERE {
+					{ SELECT ?s WHERE { VALUES ?s { ex:s1 ex:s2 } ?s !(ex:pA|^ex:pA) ?o } }
+					UNION { VALUES ?s { ex:s1 ex:s1 } }
+				}
+				""";
+		for (String query : List.of(seed, union)) {
+			List<String> expected = genericRows(query, true);
+			assertThat(expected).hasSizeGreaterThan(1);
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
+				if (preferKernel) {
+					prepared.setForcedLmdbExecutionStrategy(KERNEL_FAMILY_PREFERENCE);
+				}
+				try (TupleQueryResult partial = prepared.evaluate()) {
+					assertThat(partial.hasNext()).isTrue();
+					partial.next();
+					assertThat(rows(prepared, true)).containsExactlyElementsOf(expected);
+				}
+				assertThat(rows(prepared, true)).containsExactlyElementsOf(expected);
+			}
+		}
+	}
+
 	private void assertGeneratedParity(int index) {
 		GeneratedQuery query = generatedQueriesAt(index).get(index);
 		assertThat(query).as("the deterministic generated corpus must contain index %s", index).isNotNull();
@@ -1576,23 +1607,27 @@ class LmdbNativeGeneratedQueryCoverageTest {
 	}
 
 	private List<String> rows(String query, boolean unordered, String forcedStrategy) {
-		List<String> result = new ArrayList<>();
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, query);
 			if (forcedStrategy != null) {
 				prepared.setForcedLmdbExecutionStrategy(forcedStrategy);
 			}
 			prepared.setMaxExecutionTime(QUERY_TIMEOUT_SECONDS);
-			try (TupleQueryResult tupleResult = prepared.evaluate()) {
-				while (tupleResult.hasNext()) {
-					BindingSet row = tupleResult.next();
-					List<String> bindings = new ArrayList<>();
-					for (String name : row.getBindingNames()) {
-						bindings.add(name + "=" + row.getValue(name));
-					}
-					Collections.sort(bindings);
-					result.add(String.join("|", bindings));
+			return rows(prepared, unordered);
+		}
+	}
+
+	private static List<String> rows(SailTupleQuery prepared, boolean unordered) {
+		List<String> result = new ArrayList<>();
+		try (TupleQueryResult tupleResult = prepared.evaluate()) {
+			while (tupleResult.hasNext()) {
+				BindingSet row = tupleResult.next();
+				List<String> bindings = new ArrayList<>();
+				for (String name : row.getBindingNames()) {
+					bindings.add(name + "=" + row.getValue(name));
 				}
+				Collections.sort(bindings);
+				result.add(String.join("|", bindings));
 			}
 		}
 		if (unordered) {

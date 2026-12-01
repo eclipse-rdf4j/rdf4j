@@ -478,8 +478,8 @@ public class LmdbNativeScopeAndValuesRegressionTest {
 
 		List<String> nativeRows = rows(query, true, "external", external);
 		assertThat(nativeRows).isEqualTo(rows(query, false, "external", external));
-		assertThat(nativeRows).containsExactly(
-				"[copy=http://example.org/not-present-in-store;s=http://example.org/s4]");
+		assertThat(nativeRows).containsExactly("[copy=http://example.org/not-present-in-store;"
+				+ "external=http://example.org/not-present-in-store;s=http://example.org/s4]");
 	}
 
 	@Test

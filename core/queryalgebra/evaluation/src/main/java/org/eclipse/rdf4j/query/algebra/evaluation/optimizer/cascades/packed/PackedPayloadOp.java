@@ -52,6 +52,11 @@ final class PackedPayloadOp {
 	static final int FILTER = 36;
 	static final int CONDITION_BINDING_SCOPE = 37;
 
+	static final int PATH_CERTIFICATE = 38;
+	static final int PATH_SYNTAX = 39;
+	static final int PATH_ENDPOINT = 40;
+	static final int PATH_LOWERING_NODE = 41;
+
 	private PackedPayloadOp() {
 	}
 }

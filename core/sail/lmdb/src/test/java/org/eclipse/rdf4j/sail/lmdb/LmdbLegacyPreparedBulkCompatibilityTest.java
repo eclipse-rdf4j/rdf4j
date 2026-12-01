@@ -97,6 +97,7 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		LmdbStore initial = store(inline);
 		SailRepository repository = new SailRepository(initial);
 		repository.init();
+		LmdbTestUtil.awaitPostReadyInitialization(initial, 30, TimeUnit.SECONDS);
 		String expectedDomainVersion = initial.getBackingStore().getTripleStore().effectiveRdfTermDomainsVersion();
 		assertThat(((ValueStore) initial.getValueFactory()).languageTagKeyMode())
 				.as("v2 keeps its physical format while applying the independent canonical language-key migration")
@@ -132,11 +133,11 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		assertThat(UUID.fromString(initialStoreId).toString()).isEqualTo(initialStoreId);
 		Properties expectedProperties = new Properties();
 		expectedProperties.load(new ByteArrayInputStream(originalProperties));
-		expectedProperties.setProperty(StoreProperties.LANGUAGE_TAG_KEY,
-				StoreProperties.LANGUAGE_TAG_KEY_CANONICAL);
+		// A legacy owner's no-op language inspection adopts canonical lookup in memory only; it never adds
+		// language-tag-key to the original sidecar (ValueStore.adoptLegacyCanonicalLanguageLookup).
 		expectedProperties.setProperty(StoreProperties.STORE_ID_KEY, initialStoreId);
 		expectedProperties.setProperty(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY, expectedDomainVersion);
-		assertThat(initializedProperties).as("only the three source-owned startup metadata fields are added")
+		assertThat(initializedProperties).as("only the source-owned store identity and domain version are added")
 				.isEqualTo(expectedProperties);
 
 		List<Value> objects = objects();

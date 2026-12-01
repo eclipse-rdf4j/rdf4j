@@ -84,6 +84,26 @@ final class NativeValuesFoldPlan implements SlotPlan {
 		return plan;
 	}
 
+	/**
+	 * Resolves every guard reachable through joins and BIND arguments to the operand that {@code row} would open, so
+	 * order and shape analysis sees the plan that runs for this invocation.
+	 */
+	static SlotPlan atRow(SlotPlan plan, RowState row) {
+		if (plan instanceof NativeValuesFoldPlan guard) {
+			return atRow(guard.select(row), row);
+		}
+		if (plan instanceof JoinPlan join) {
+			SlotPlan left = atRow(join.left, row);
+			SlotPlan right = atRow(join.right, row);
+			return left == join.left && right == join.right ? plan : new JoinPlan(left, right);
+		}
+		if (plan instanceof ExtensionPlan extension) {
+			SlotPlan input = atRow(extension.arg, row);
+			return input == extension.arg ? plan : new ExtensionPlan(input, extension.copies);
+		}
+		return plan;
+	}
+
 	@Override
 	public RowCursor open(RowState row) throws IOException {
 		return select(row).open(row);

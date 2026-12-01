@@ -180,7 +180,15 @@ class NativeSealedComputedBindProjectionTest {
 					true),
 			new Family("BIND then another pattern on the spine", "?s :p ?v BIND(?v + 1 AS ?x) ?s :q ?w", "x", true),
 			new Family("BIND on the left of an OPTIONAL", "?s :p ?v BIND(?v + 1 AS ?x) OPTIONAL { ?s :q ?w }", "x",
-					true));
+					true),
+			// COALESCE: an argument that fails or is unbound is skipped; the target is unbound only when all are.
+			new Family("COALESCE with a constant fallback", "?s :p ?v BIND(COALESCE(?v + 1, -1) AS ?x)", "x", false),
+			new Family("COALESCE of an OPTIONAL variable",
+					"?s :p ?v OPTIONAL { ?s :q ?w } BIND(COALESCE(?w, 0) AS ?x)", "x", false),
+			new Family("COALESCE reading a computed target that can fail",
+					"?s :p ?v BIND(?v + 1 AS ?y) BIND(COALESCE(?y, 7) AS ?x)", "x", false),
+			new Family("COALESCE whose every argument can fail", "?s :p ?v BIND(COALESCE(?v * 2, ?v + 1) AS ?x)",
+					"x", true));
 
 	/** The query variants of one family. A variant is (label suffix, select clause, tail, key columns). */
 	private record Variant(String suffix, String select, String tail, String keys) {
@@ -215,20 +223,37 @@ class NativeSealedComputedBindProjectionTest {
 						f.target(), f.failsSomewhere()));
 	}
 
-	static Stream<Arguments> refused() {
+	/**
+	 * Shapes the local rules admit beyond the first slice: any value expression the native engine computes itself
+	 * (function calls, IF, a comparison evaluated by the semantic row evaluator), and a computed BIND in an OPTIONAL or
+	 * UNION arm, whose target is a local name on exactly the rows of that arm.
+	 */
+	static Stream<Arguments> admittedByLocalRules() {
 		return Stream.of(
 				Arguments.of("IF", "SELECT ?s ?x { ?s :p ?v BIND(IF(isNumeric(?v), ?v, 0) AS ?x) } ORDER BY ?x", "x"),
-				Arguments.of("COALESCE", "SELECT ?s ?x { ?s :p ?v BIND(COALESCE(?v + 1, -1) AS ?x) } ORDER BY ?x", "x"),
 				Arguments.of("regex function call", "SELECT ?s ?x { ?s :p ?v BIND(regex(str(?v), \"s\") AS ?x) }", ""),
 				Arguments.of("concat function call",
 						"SELECT ?s ?x { ?s :p ?v BIND(concat(str(?v), \"!\") AS ?x) } ORDER BY ?x",
 						"x"),
 				Arguments.of("abs function call", "SELECT ?s ?x { ?s :p ?v BIND(abs(?v) AS ?x) } ORDER BY ?x", "x"),
-				Arguments.of("EXISTS", "SELECT ?s ?x { ?s :p ?v BIND(EXISTS { ?s :q ?w } AS ?x) }", ""),
 				Arguments.of("BIND inside an OPTIONAL right arm",
 						"SELECT ?s ?v ?x { ?s :p ?v OPTIONAL { ?s :q ?w BIND(?w + 1 AS ?x) } }", ""),
 				Arguments.of("BIND inside a UNION arm",
 						"SELECT ?s ?x { { ?s :p ?v BIND(?v + 1 AS ?x) } UNION { ?s :q ?x } }", ""),
+				Arguments.of("computed BIND in one UNION arm, the other arm binds the target",
+						"SELECT ?s ?x { { ?s :p ?v BIND(?v + 1 AS ?x) } UNION { ?s :q ?x } }", ""),
+				Arguments.of("BIND on the spine with a UNION beside it (the join is distributed over the union)",
+						"SELECT ?s ?x ?w { ?s :p ?v BIND(?v + 1 AS ?x) { ?s :q ?w } UNION { ?s :r ?w } }", ""),
+				Arguments.of("compare of two variables (semantic value copy without a read mask)",
+						"SELECT ?s ?x { ?s :p ?v . ?s :u ?u BIND(!bound(?v) || ?v = ?u AS ?x) } ORDER BY ?x", "x"));
+	}
+
+	static Stream<Arguments> refused() {
+		return Stream.of( // COALESCE is admitted in a computed BIND only; a sealed OPTIONAL condition keeps its own
+							// whitelist.
+				Arguments.of("COALESCE in an OPTIONAL condition",
+						"SELECT ?s ?v ?w { ?s :p ?v OPTIONAL { ?s :q ?w FILTER(COALESCE(?w > ?v, false)) } }", ""),
+				Arguments.of("EXISTS", "SELECT ?s ?x { ?s :p ?v BIND(EXISTS { ?s :q ?w } AS ?x) }", ""),
 				Arguments.of("BIND reading a name from a sibling group",
 						"SELECT ?s ?x { ?s :p ?v { BIND(?v + 1 AS ?x) } }", ""),
 				// A computed target is never a join key or a condition name (its id is a synthetic interned id).
@@ -252,19 +277,11 @@ class NativeSealedComputedBindProjectionTest {
 						"SELECT ?s ?x ?w { ?s :p ?v BIND(?v + 1 AS ?x) OPTIONAL { ?s :q ?w FILTER(?w > ?x) } }", ""),
 				Arguments.of("OPTIONAL condition reading a computed target (=)",
 						"SELECT ?s ?x ?w { ?s :p ?v BIND(?v + 1 AS ?x) OPTIONAL { ?s :q ?w FILTER(?w = ?x) } }", ""),
-				Arguments.of("computed BIND in one UNION arm, the other arm binds the target",
-						"SELECT ?s ?x { { ?s :p ?v BIND(?v + 1 AS ?x) } UNION { ?s :q ?x } }", ""),
-				Arguments.of("BIND on the spine with a UNION beside it (the join is distributed over the union)",
-						"SELECT ?s ?x ?w { ?s :p ?v BIND(?v + 1 AS ?x) { ?s :q ?w } UNION { ?s :r ?w } }", ""),
 				Arguments.of("BIND reading a name bound only later on the spine",
 						"SELECT ?s ?x { ?s :p ?v BIND(?w + 1 AS ?x) ?s :q ?w } ORDER BY ?x", "x"),
 				Arguments.of("alias of a computed target",
 						"SELECT ?s ?y { ?s :p ?v BIND(?v + 1 AS ?x) BIND(?x AS ?y) } ORDER BY ?y", "y"),
-				Arguments.of("GRAPH", "SELECT ?s ?x { GRAPH :g { ?s :p ?v BIND(?v + 1 AS ?x) } }", ""),
-				// The planner compiles a comparison of two variables as a semantic value copy that exposes no read
-				// mask, so the physical proof refuses it (the logical proof admits the expression).
-				Arguments.of("compare of two variables (semantic value copy without a read mask)",
-						"SELECT ?s ?x { ?s :p ?v . ?s :u ?u BIND(!bound(?v) || ?v = ?u AS ?x) } ORDER BY ?x", "x"));
+				Arguments.of("GRAPH", "SELECT ?s ?x { GRAPH :g { ?s :p ?v BIND(?v + 1 AS ?x) } }", ""));
 	}
 
 	private void assertDifferential(String label, String query, String keys) {
@@ -297,6 +314,13 @@ class NativeSealedComputedBindProjectionTest {
 		String line = sealedLine(explain(query, null));
 		assertTrue(line != null, "executed plan is a sealed projection: " + label);
 		assertTrue(line.contains("Extension"), "a native Extension inside the sealed projection: " + line);
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@MethodSource("admittedByLocalRules")
+	void shapesAdmittedByTheLocalRulesKeepBagOriginFactsAndRunSealed(String label, String query, String keys) {
+		assertDifferential(label, query, keys);
+		assertTrue(sealedLine(explain(query, null)) != null, "executed plan is a sealed projection: " + label);
 	}
 
 	/** A failed-expression row and a successful row, each with its exact origin facts on the sealed route. */

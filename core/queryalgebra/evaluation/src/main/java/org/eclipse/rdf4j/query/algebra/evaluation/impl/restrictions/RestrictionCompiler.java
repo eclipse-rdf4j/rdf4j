@@ -504,6 +504,9 @@ public final class RestrictionCompiler {
 			names.retainAll(group.getGroupBindingNames());
 			return names;
 		}
+		if (node instanceof Difference minus && MinusQueryEvaluationStep.materializationSelected(minus)) {
+			return Set.of();
+		}
 		if (node instanceof Join || node instanceof Union || node instanceof LeftJoin || node instanceof Difference) {
 			BinaryTupleOperator binary = (BinaryTupleOperator) node;
 			Set<String> names = new HashSet<>(potentialSeeks(binary.getLeftArg(), consumed));

@@ -16,8 +16,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
+import org.eclipse.rdf4j.common.order.StatementOrder;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -60,6 +64,71 @@ class LmdbExactOriginPrefixMergeTest {
 		assertPrefixOutputs(dataDir, exactOrigins, true);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void genericPrefixGroupsRetainRawObjectRestrictions(boolean grouped, @TempDir File dataDir) {
+		var config = new LmdbStoreConfig("posc,spoc").setNativeEvaluationEnabled(false);
+		var store = new LmdbStore(dataDir, config);
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI("urn:raw:keep");
+			var subject = vf.createIRI("urn:raw:subject");
+			connection.add(subject, predicate, vf.createLiteral("one"));
+			connection.add(subject, predicate, vf.createIRI("urn:raw:other"));
+			connection.add(subject, vf.createIRI("urn:raw:reject"), subject);
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+			pattern.setStringMetricPlanned("optimizer.idFilter", "object:LITERAL");
+			var group = new Group(pattern.clone(), List.of("p"));
+			group.addGroupElement(new GroupElem("n", new Count(Var.of("o"), true)));
+			var distinct = new Distinct(new Projection(pattern, new ProjectionElemList(new ProjectionElem("p"))));
+			var root = new QueryRoot(grouped ? group : distinct);
+			try (var rows = connection.getSailConnection().evaluate(root, null, EmptyBindingSet.getInstance(), false)) {
+				assertTrue(rows.hasNext());
+				var row = rows.next();
+				assertEquals(predicate, row.getValue("p"));
+				if (grouped) {
+					assertEquals("1", row.getValue("n").stringValue());
+				}
+				assertFalse(rows.hasNext());
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void orderedStatementReadsApplyTheOccurrenceFilter(boolean multipleContexts, @TempDir File dataDir) {
+		var store = new LmdbStore(dataDir, new LmdbStoreConfig("posc,spoc"));
+		var repository = new SailRepository(store);
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI("urn:raw:s");
+			var predicate = vf.createIRI("urn:raw:p");
+			var g1 = vf.createIRI("urn:raw:g1");
+			var g2 = vf.createIRI("urn:raw:g2");
+			connection.add(subject, predicate, predicate, g1);
+			connection.add(subject, predicate, vf.createLiteral("first"), g1);
+			connection.add(subject, predicate, subject, g2);
+			connection.add(subject, predicate, vf.createLiteral("second"), g2);
+			var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+			pattern.getObjectVar().setStringMetricPlanned("optimizer.idFilter", "object:LITERAL");
+			var contexts = multipleContexts ? new Resource[] { g1, g2 } : new Resource[] { g1 };
+			try (var dataset = NativeQuerySourceAccess.openExplicitDataset(store);
+					var rows = new SailDatasetTripleTermSource(vf, dataset).getStatements(pattern,
+							StatementOrder.P, null, null, null, contexts)) {
+				var objects = new HashSet<String>();
+				while (rows.hasNext()) {
+					objects.add(rows.next().getObject().stringValue());
+				}
+				assertEquals(multipleContexts ? Set.of("first", "second") : Set.of("first"), objects);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
 	private static void assertPrefixOutputs(File dataDir, boolean exactOrigins, boolean grouped) throws Exception {
 		var store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true));
 		var repository = new SailRepository(store);
@@ -84,7 +153,8 @@ class LmdbExactOriginPrefixMergeTest {
 							new EvaluationStatistics(), false).exactOriginView();
 					step = grouped ? strategy.prepare(group, context) : strategy.prepare(distinct, context);
 				} else {
-					var strategy = new LmdbEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false);
+					var strategy = new LmdbEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(),
+							false);
 					step = strategy.precompile(grouped ? group : distinct, context);
 				}
 
@@ -92,7 +162,8 @@ class LmdbExactOriginPrefixMergeTest {
 					assertTrue(result.hasNext());
 					var row = result.next();
 					assertEquals(predicate, row.getValue("p"));
-					assertTrue(BindingSetOrigin.of(row).isLocal("p"), "The statement produced the group or projection key");
+					assertTrue(BindingSetOrigin.of(row).isLocal("p"),
+							"The statement produced the group or projection key");
 					if (grouped) {
 						assertEquals("1", row.getValue("n").stringValue());
 						assertTrue(BindingSetOrigin.of(row).isLocal("n"), "The group produced the count");

@@ -130,6 +130,14 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean exactKeyFound = false;
 
 	private static final int SKIP_MIN_RUN = 4;
+
+	/** A certified upper bound on rejected keys can exclude every adaptive skip in a prefix walk. */
+	static boolean cannotSkip(double prefixUpperRows, double matchingLowerRows) {
+		return Double.isFinite(prefixUpperRows) && Double.isFinite(matchingLowerRows)
+				&& matchingLowerRows >= 0d && prefixUpperRows >= matchingLowerRows
+				&& prefixUpperRows - matchingLowerRows < SKIP_MIN_RUN;
+	}
+
 	private int consecutiveFiltered;
 	private long[] skipKeyValues;
 	private long[] skipTargetQuad;
@@ -559,9 +567,12 @@ class LmdbRecordIterator implements RecordIterator {
 
 	@Override
 	public int fill(long[] buffer, int maxRows) {
-		if (maxRows <= 0) { return 0; }
+		if (maxRows <= 0) {
+			return 0;
+		}
 		return fillAt(buffer, 0, maxRows, maxRows, null);
 	}
+
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
 		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null);
 	}

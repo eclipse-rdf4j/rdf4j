@@ -66,6 +66,21 @@ final class LmdbFrontierScalarCostSession implements PackedCostSession {
 	}
 
 	@Override
+	public boolean wantsSelectedInput(int relationId) {
+		return scalar.wantsSelectedInput(relationId);
+	}
+
+	@Override
+	public boolean wantsSelectedInputAlternatives(int relationId) {
+		return scalar.wantsSelectedInputAlternatives(relationId);
+	}
+
+	@Override
+	public boolean wantsCorrelatedInputAlternatives(int relationId) {
+		return scalar.wantsCorrelatedInputAlternatives(relationId);
+	}
+
+	@Override
 	public void bindProviderMemory(PackedProviderMemory memory) {
 		scalar.bindProviderMemory(memory);
 	}

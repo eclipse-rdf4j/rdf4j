@@ -169,12 +169,19 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder statementOrder, Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws SailException {
+		return getOrderedStatements(null, statementOrder, subj, pred, obj, contexts);
+	}
+
+	@Override
+	public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern,
+			StatementOrder statementOrder,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		return lifetime.open(() -> {
 			if (hasStatementChanges()) {
 				throw new SailException(
 						"Statement ordering is unavailable after the current transaction has pending changes");
 			}
-			return derivedFrom.getStatements(statementOrder, subj, pred, obj, contexts);
+			return derivedFrom.getOrderedStatements(pattern, statementOrder, subj, pred, obj, contexts);
 		});
 	}
 

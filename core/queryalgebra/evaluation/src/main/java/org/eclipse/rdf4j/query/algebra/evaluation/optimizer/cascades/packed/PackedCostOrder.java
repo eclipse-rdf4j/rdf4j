@@ -21,13 +21,13 @@ final class PackedCostOrder {
 	static boolean equal(PackedCostVectorArena vectors, int left, double leftObjective, int right,
 			double rightObjective) {
 		return Double.isFinite(leftObjective) && Double.isFinite(rightObjective)
-				&& Double.compare(leftObjective, rightObjective) == 0 && vectors.equalVector(left, right);
+				&& Double.compare(leftObjective, rightObjective) == 0 && vectors.comparableEquality(left, right);
 	}
 
 	static boolean dominates(PackedCostVectorArena vectors, int left, double leftObjective, int right,
 			double rightObjective) {
 		return Double.isFinite(leftObjective) && Double.isFinite(rightObjective)
 				&& leftObjective <= rightObjective && (vectors.dominates(left, right)
-						|| leftObjective < rightObjective && vectors.equalVector(left, right));
+						|| leftObjective < rightObjective && vectors.comparableEquality(left, right));
 	}
 }

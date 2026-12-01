@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Service;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
@@ -55,10 +56,11 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
-import org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy;
-import org.eclipse.rdf4j.sail.lmdb.LmdbPreparedFilterOutcome;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDistinctOrderMarker;
+import org.eclipse.rdf4j.sail.lmdb.LmdbEvaluationStrategy;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPartitionedDistinctSteps;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPreparedFilterOutcome;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 
 /**
  * Evaluation strategy that opportunistically replaces safe LMDB-local basic graph patterns with a native ID/slot
@@ -151,7 +153,13 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 			}
 			setValuePositions(positions);
 			NativeValuePositionAnalysis frozen = positions;
-			return withValuePositions(frozen, () -> super.optimize(prepared, statistics, bindings));
+			TupleExpr optimized = withValuePositions(frozen, () -> super.optimize(prepared, statistics, bindings));
+			// An optimizer that rebuilds aggregate elements must not erase the analysed result demands.
+			NativeValuePositionAnalysis rebound = frozen.rebindAggregateDemands(optimized);
+			if (rebound != frozen) {
+				setValuePositions(rebound);
+			}
+			return optimized;
 		});
 	}
 
@@ -336,6 +344,14 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	/** The standalone compiler may supply its actual native source separately from this strategy's TripleSource. */
 	LmdbNativeEvaluationStrategy exactOriginView(NativeLmdbQuerySource actualSource) {
 		return nativeSource == actualSource ? exactOriginView() : forWorker(actualSource).exactOriginView();
+	}
+
+	/**
+	 * Whether this strategy compiles the interior leaves of an ordinary evaluator hosted under the semantic projection
+	 * boundary. A strategy forced for the query names the root plan's operator; such a leaf is not the root plan.
+	 */
+	boolean hostsInteriorLeaves() {
+		return requireExactOrigins;
 	}
 
 	/** Immutable preparation capability; lazy callbacks and source-confined worker views retain this requirement. */
@@ -585,13 +601,14 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	private QueryEvaluationStep precompileWithPreparedValues(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
 		if (requireExactOrigins) {
-			if (nativeEnabled && nativeSource != null && nativeSource.hasStatementsInSource()
-					&& NativeExactOriginStep.supports(expr)) {
+			NativeExactOriginStep.Admission admission = nativeEnabled && nativeSource != null
+					&& nativeSource.hasStatementsInSource() ? NativeExactOriginStep.admit(expr) : null;
+			if (admission != null) {
 				QueryEvaluationStep nativeLeaf = LmdbNativeAggregateCompiler.tryCompile(expr, context, this,
 						nativeSource);
 				if (nativeLeaf != null) {
 					return new NativeExactOriginStep(nativeLeaf,
-							new NativeSemanticOriginStep(expr, context, this, nativeSource), expr);
+							new NativeSemanticOriginStep(expr, context, this, nativeSource), admission);
 				}
 			}
 			// Composite primitive rows have no actual branch/failed-BIND origin carrier. Preserve their semantic
@@ -613,10 +630,11 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 				return compileHostedPlan(expr, context, finalTupleResult);
 			}
 			if (nativeSource.hasStatementsInSource()) {
+				NativeExactOriginStep.Admission admission = NativeExactOriginStep.admit(expr);
 				QueryEvaluationStep aggregateStep = LmdbNativeAggregateCompiler.tryCompile(expr, context, this,
 						nativeSource);
 				if (aggregateStep != null) {
-					return fullRowOriginBoundary(expr, aggregateStep, context);
+					return fullRowOriginBoundary(expr, aggregateStep, context, admission);
 				}
 			}
 		}
@@ -625,14 +643,14 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 	/** Generic hosts also observe the exact authority of independently admitted, projection-less native children. */
 	private QueryEvaluationStep fullRowOriginBoundary(TupleExpr expression, QueryEvaluationStep step,
-			QueryEvaluationContext context) {
+			QueryEvaluationContext context, NativeExactOriginStep.Admission admission) {
 		if (!(step instanceof NativeRowsStep) || NativeBGPOrigin.hasProjection(expression)) {
 			return step;
 		}
 		LmdbNativeEvaluationStrategy semantic = exactOriginView(nativeSource);
-		return NativeExactOriginStep.supports(expression)
+		return admission != null
 				? new NativeExactOriginStep(step, new NativeSemanticOriginStep(expression, context, this, nativeSource),
-						expression)
+						admission)
 				: semantic.precompileRuntimeSubtree(expression, context);
 	}
 
@@ -706,6 +724,8 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	private QueryEvaluationStep compileHostedPlan(TupleExpr expr, QueryEvaluationContext context,
 			boolean finalTupleResult) {
 		LmdbNativeAggregateCompiler.CompileOutcome outcome;
+		// Taken before compilation, which may rewrite the expression in place (see NativeExactOriginStep.Admission).
+		NativeExactOriginStep.Admission admission = NativeExactOriginStep.admit(expr);
 		if (forceRootGeneric) {
 			outcome = LmdbNativeAggregateCompiler.CompileOutcome.unsupported("forceRootGeneric");
 		} else if (!nativeSource.hasStatementsInSource()) {
@@ -716,7 +736,7 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 					: LmdbNativeAggregateCompiler.compileRoot(expr, context, this, nativeSource);
 		}
 		if (outcome.isSupported()) {
-			return fullRowOriginBoundary(expr, outcome.step(), context);
+			return fullRowOriginBoundary(expr, outcome.step(), context, admission);
 		}
 		// forceRootGeneric compiles through the claim-suppressed view so every lazy runtime precompile callback from
 		// generic operators lands on it; default mode keeps today's generic compilation, whose recursion re-enters
@@ -760,7 +780,8 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	private QueryEvaluationStep preparePartitionedDistinct(Distinct node, QueryEvaluationContext context) {
 		Optional<String> partitionBindingName = markPartitionBinding(node, context.getDataset());
 		if (partitionBindingName.isPresent()) {
-			return preparePartitioned(node.getArg(), partitionBindingName.get(), context);
+			return distinctOutput(node,
+					preparePartitioned(node.getArg(), partitionBindingName.get(), context));
 		}
 		return super.prepare(node, context);
 	}
@@ -773,7 +794,8 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 	 * intact.
 	 */
 	private Optional<String> markPartitionBinding(Distinct node, Dataset dataset) {
-		if (requireExactOrigins || (nativeEnabled && nativeSource != null) || !LmdbDistinctOrderMarker.enabled(tripleSourceArg)) {
+		if (requireExactOrigins || (nativeEnabled && nativeSource != null)
+				|| !LmdbDistinctOrderMarker.enabled(tripleSourceArg)) {
 			return Optional.empty();
 		}
 		return LmdbDistinctOrderMarker.mark(node.getArg(), tripleSourceArg, dataset,
@@ -823,6 +845,355 @@ public final class LmdbNativeEvaluationStrategy extends LmdbEvaluationStrategy
 
 	EvaluationStatistics evaluationStatistics() {
 		return evaluationStatistics;
+	}
+
+	/** A detached quote in primitive metadata operations. The executing reader prepares its own count. */
+	public record PredicateCountQuote(String variant, double lower, double point, double upper) {
+	}
+
+	public record PredicateCountAlternatives(PredicateCountQuote direct, boolean wholePlanePrefix,
+			boolean adjacencyAggregate, boolean metaCoverage, double reducerVisitsFloor) {
+		public int offers() {
+			return 2 + (wholePlanePrefix ? 1 : 0) + (adjacencyAggregate ? 1 : 0);
+		}
+	}
+
+	/** Even a generic root can delegate individual statement subtrees to the native compiler. */
+	public boolean mayCompileNativeStatements() {
+		return nativeEnabled && nativeSource != null && !forceRootGeneric;
+	}
+
+	public boolean supportsPhysicalPlanning(SailDatasetTripleTermSource source) {
+		return mayCompileNativeStatements() && forcedExecutionStrategy == null && source == tripleSourceArg;
+	}
+
+	public boolean supportsPredicateCountPlanning(SailDatasetTripleTermSource source) {
+		return supportsPhysicalPlanning(source) && LmdbNativeIndexedCount.enabled();
+	}
+
+	public LmdbNativeRowCatalog.EvidenceDemand rowEvidenceDemand(
+			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			SailDatasetTripleTermSource source) {
+		return supportsPhysicalPlanning(source) ? LmdbUnionRowProgram.demand(input)
+				: LmdbNativeRowCatalog.EvidenceDemand.NONE;
+	}
+
+	public LmdbNativeRowCatalog.Decision rowDecision(LmdbNativeRowCatalog.Request request,
+			SailDatasetTripleTermSource source, java.util.function.IntPredicate admitOffers) {
+		return rowDecision(request, source, admitOffers, ignored -> true);
+	}
+
+	public LmdbNativeRowCatalog.Decision rowDecision(LmdbNativeRowCatalog.Request request,
+			SailDatasetTripleTermSource source, java.util.function.IntPredicate admitOffers,
+			java.util.function.LongPredicate reserveWork) {
+		return rowDecision(request, source, admitOffers, reserveWork, reserveWork);
+	}
+
+	public LmdbNativeRowCatalog.Decision rowDecision(LmdbNativeRowCatalog.Request request,
+			SailDatasetTripleTermSource source, java.util.function.IntPredicate admitOffers,
+			java.util.function.LongPredicate reserveWork, java.util.function.LongPredicate reserveStoredSourceWork) {
+		return rowDecision(request, source, admitOffers, reserveWork, reserveStoredSourceWork, ignored -> true);
+	}
+
+	public LmdbNativeRowCatalog.Decision rowDecision(LmdbNativeRowCatalog.Request request,
+			SailDatasetTripleTermSource source, java.util.function.IntPredicate admitOffers,
+			java.util.function.LongPredicate reserveWork, java.util.function.LongPredicate reserveStoredSourceWork,
+			java.util.function.LongPredicate reserveFactorMemory) {
+		if (!supportsPhysicalPlanning(source)) {
+			return null;
+		}
+		if (request.physicalInput() == null) {
+			return LmdbFrontierRowProgram.decide(request, nativeSource, admitOffers);
+		}
+		if (LmdbComposedBatchProgram.supports(request.physicalInput())) {
+			return LmdbComposedBatchProgram.decide(request, nativeSource, this, admitOffers, reserveWork);
+		}
+		return switch (LmdbUnionRowProgram.demand(request.physicalInput())) {
+		case ROWS -> LmdbUnionRowProgram.decide(request, nativeSource, this, admitOffers, reserveWork);
+		case ROWS_AND_DISTINCT -> {
+			var wildcard = LmdbWildcardPrefixProgram.rows(request, nativeSource, this, admitOffers, reserveWork);
+			if (wildcard != null) {
+				yield wildcard;
+			}
+			var prepared = LmdbCyclicRowProgram.prepare(request, nativeSource, this, reserveWork);
+			var profile = nativeSource.indexAccessProfile();
+			if (profile != null && profile.adjacencyPossible()) {
+				yield LmdbStoredJoinSerialProgram.decide(request, nativeSource, this, admitOffers,
+						reserveStoredSourceWork, reserveFactorMemory, prepared);
+			}
+			yield LmdbFrontierRowProgram.decide(request, nativeSource, admitOffers,
+					prepared == null ? null : prepared.program(),
+					LmdbComposedBatchProgram.directMerge(request, nativeSource, this, reserveWork));
+		}
+		case NONE -> null;
+		};
+	}
+
+	public LmdbKeyedSubqueryProgram keyedSubqueryDecision(TupleExpr sub, String key, double probes, double groups,
+			double probeWork, double groupWork, double emitted, SailDatasetTripleTermSource source,
+			boolean adjacentInput) {
+		return supportsPhysicalPlanning(source) ? LmdbKeyedSubqueryProgram.prepare(sub, key, probes, groups,
+				probeWork, groupWork, emitted, nativeSource, adjacentInput) : null;
+	}
+
+	public LmdbNativeSortPlanning.Choice orderedDecision(LmdbNativeSortPlanning.Region region,
+			java.util.List<LmdbNativeRowCatalog.Leaf> leaves, SailDatasetTripleTermSource source,
+			double rows, double lower, double upper, double boundaryObjective, java.util.function.IntPredicate admits,
+			java.util.function.LongPredicate work, java.util.function.LongPredicate memory) {
+		if (!supportsPhysicalPlanning(source)) {
+			return null;
+		}
+		boolean multiple = leaves.size() > 1;
+		// The physical compiler's all-pattern MultiJoin cannot stream an ORDER key produced by the join.
+		// A single scan has no fusion opportunity. A hosted, non-BGP producer rechecks its IR signature live.
+		boolean unresolvedKernel = leaves.isEmpty() && !(region.input() instanceof StatementPattern);
+		boolean unresolvedFactors = region.input() instanceof org.eclipse.rdf4j.query.algebra.Join
+				&& NativeRowsStep.orderedFactorizedEnabled() && LmdbNativeFactorizedRows.enabled();
+		// Emission of any physical sort key makes the existing kernel blocking. Empty key tuples can still stream.
+		boolean missingKeys = region.allKeysAbsent();
+		boolean kernelCandidate = (unresolvedKernel || multiple && missingKeys)
+				&& LmdbNativeKernelLowering.outputModsEnabled() && LmdbNativeKernelIr.resumableEnabled();
+		boolean wildcard = kernelCandidate && nativeSource.mayHaveWildcardViews();
+		boolean compiled = kernelCandidate && LmdbNativeJaninoCodegen.enabled();
+		boolean interpreted = kernelCandidate && LmdbNativeKernelInterpreter.enabled();
+		var eligibility = new LmdbNativeOrderArm.Frame(rows, region.capacity(), region.width(), 0d,
+				LmdbNativeSortPlanning.safeCapacity(region.capacity(), region.width()), wildcard, compiled, interpreted,
+				unresolvedFactors, 0, null);
+		int candidates = 0;
+		for (var arm : LmdbNativeOrderArm.REGISTERED) {
+			if (eligibility.admits(arm)) {
+				candidates++;
+			}
+		}
+		if (!admits.test(candidates)) {
+			return null;
+		}
+		var factor = multiple && unresolvedFactors
+				? LmdbNativeOrderedFactorPlanning.prepare(region, leaves, this, nativeSource, rows)
+				: null;
+		long n = leaves.size();
+		var kernels = multiple && missingKeys && (compiled || interpreted)
+				&& work.test((long) Math.min(Long.MAX_VALUE, 4d * n * n * (n + 16d)))
+				&& memory.test(8192L + 4096L * n)
+						? LmdbOrderedKernelPlanning.prepare(region, leaves, this, nativeSource, rows)
+						: null;
+		if (kernels != null && !memory.test(kernels.estimatedBytes())) {
+			kernels = null;
+		}
+		return LmdbNativeSortPlanning.catalog(region, rows, lower, upper, boundaryObjective, factor, kernels,
+				compiled, interpreted, wildcard, unresolvedFactors);
+	}
+
+	public LmdbProjectedJoinWitness projectedJoinWitness(org.eclipse.rdf4j.query.algebra.Projection projection,
+			List<LmdbNativeRowCatalog.Leaf> leaves,
+			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			SailDatasetTripleTermSource source) {
+		return supportsPhysicalPlanning(source)
+				? LmdbProjectedJoinWitness.prepare(projection, leaves, input, this, nativeSource)
+				: null;
+	}
+
+	public LmdbDistinctConsumerProgram distinctDecision(org.eclipse.rdf4j.query.algebra.UnaryTupleOperator owner,
+			SailDatasetTripleTermSource source, double membershipRows) {
+		return supportsPhysicalPlanning(source)
+				? LmdbDistinctConsumerProgram.prepare(owner, nativeSource, membershipRows)
+				: null;
+	}
+
+	public LmdbStructuralGroupProgram structuralGroupDecision(Group group, LmdbGroupDecisionProgram reducer,
+			SailDatasetTripleTermSource source, double childObjective, java.util.function.IntPredicate reserveOffers) {
+		return structuralGroupDecision(group, reducer, source, childObjective, reserveOffers, null, false, true);
+	}
+
+	public LmdbDistinctWitnessGroupArm distinctWitnessArm(Group group, SailDatasetTripleTermSource source) {
+		return supportsPhysicalPlanning(source) ? LmdbDistinctWitnessGroupArm.prepare(group, this, nativeSource,
+				new QueryEvaluationContext.Minimal(datasetArg)) : null;
+	}
+
+	public LmdbTermDomainGroupArm termDomainGroupDecision(Group selected, LmdbNativeRowCatalog.Leaf leaf,
+			SailDatasetTripleTermSource source, double groups) {
+		return supportsPhysicalPlanning(source) ? LmdbTermDomainGroupArm.prepare(selected, leaf, this, nativeSource,
+				new QueryEvaluationContext.Minimal(datasetArg), groups) : null;
+	}
+
+	public LmdbStructuralGroupProgram structuralGroupDecision(Group group, LmdbGroupDecisionProgram reducer,
+			SailDatasetTripleTermSource source, double childObjective, java.util.function.IntPredicate reserveOffers,
+			LmdbTermDomainGroupArm termDomain, boolean contextCount, boolean storeWidePopulation) {
+		return structuralGroupDecision(group, reducer, source, childObjective, reserveOffers, termDomain, null,
+				contextCount, storeWidePopulation);
+	}
+
+	public LmdbStructuralGroupProgram structuralGroupDecision(Group group, LmdbGroupDecisionProgram reducer,
+			SailDatasetTripleTermSource source, double childObjective, java.util.function.IntPredicate reserveOffers,
+			LmdbTermDomainGroupArm termDomain, LmdbDistinctWitnessGroupArm witness, boolean contextCount,
+			boolean storeWidePopulation) {
+		if (!supportsPhysicalPlanning(source)) {
+			return null;
+		}
+		var inputArms = new java.util.ArrayList<LmdbStructuralGroupProgram.Arm>(2);
+		if (witness != null) {
+			inputArms.add(witness);
+		}
+		if (termDomain != null) {
+			inputArms.add(termDomain);
+		}
+		if (contextCount) {
+			var census = LmdbNativeCensusAggregate.planContextCount(group, nativeSource, this,
+					new QueryEvaluationContext.Minimal(datasetArg));
+			if (census != null) {
+				inputArms.add(census);
+			}
+		}
+		return LmdbStructuralGroupProgram.plan(group, nativeSource, reducer, childObjective, reserveOffers, inputArms,
+				storeWidePopulation);
+	}
+
+	public LmdbGroupDecisionProgram groupDecision(Group group, LmdbGroupDecisionProgram program,
+			LmdbNativeRowCatalog.Leaf leaf, SailDatasetTripleTermSource source, double groups, double selectedWork,
+			java.util.function.ToDoubleFunction<String> alternateWork) {
+		return supportsPhysicalPlanning(source)
+				? program.priceScan(group, leaf, this, nativeSource, new QueryEvaluationContext.Minimal(datasetArg),
+						groups,
+						selectedWork, alternateWork)
+				: program;
+	}
+
+	public LmdbGroupDecisionProgram groupUnionDecision(Group group, LmdbGroupDecisionProgram program,
+			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			List<LmdbNativeRowCatalog.Leaf> leaves, SailDatasetTripleTermSource source,
+			java.util.function.LongPredicate reserveWork) {
+		return supportsPhysicalPlanning(source)
+				? program.priceUnion(group, input, leaves, nativeSource, this,
+						new QueryEvaluationContext.Minimal(datasetArg), reserveWork)
+				: program;
+	}
+
+	public LmdbNativeBgpGroupProgram bgpGroupDecision(Group group,
+			org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalInput input,
+			List<LmdbNativeRowCatalog.Leaf> leaves, SailDatasetTripleTermSource source, double inputs, double groups,
+			java.util.function.LongPredicate reserveWork) {
+		return supportsPhysicalPlanning(source) ? LmdbNativeBgpGroupProgram.prepare(group, input, leaves,
+				this, nativeSource, new QueryEvaluationContext.Minimal(datasetArg), inputs, groups, reserveWork) : null;
+	}
+
+	/** Settings that affect the set of detached offers. Each offer also verifies its reader-specific facts. */
+	public record PhysicalPlanningCapabilities(boolean statements, boolean predicateCount, boolean adjacencyAggregates,
+			boolean paths, boolean bidirectionalPaths, boolean compiledRows, boolean interpretedRows,
+			boolean batchHash, long hashMinimumRows, int hashMaximumBuildRows, boolean batchRows, boolean factorAlgebra,
+			boolean orderedFactors, boolean parallelRows, boolean factorSink, boolean chunkedPrefix,
+			boolean factorizedTail, boolean aggregateChunkPipeline, long sortMaxBytes, MorselSettings morsels,
+			boolean leapfrog, boolean directFrontiers, boolean streamedFrontiers, boolean wildcardBatch,
+			boolean batchMerge, long mergeMinimumRows, int mergeMaximumRunRows, int nativeProgramSettings) {
+		public static final PhysicalPlanningCapabilities GENERIC = new PhysicalPlanningCapabilities(false, false, false,
+				false, false, false, false, false, 0L, 0, false, false, false, false, false, false, false, false, 0L,
+				MorselSettings.DISABLED, false, false, false, false, false, 0L, 0, 0);
+
+		public int identity() {
+			return (statements ? 1 : 0) | (predicateCount ? 2 : 0) | (adjacencyAggregates ? 4 : 0)
+					| (paths ? 8 : 0) | (bidirectionalPaths ? 16 : 0)
+					| (compiledRows ? 32 : 0) | (interpretedRows ? 64 : 0) | (batchHash ? 128 : 0)
+					| (batchRows ? 256 : 0) | (factorAlgebra ? 512 : 0) | (orderedFactors ? 1024 : 0)
+					| (parallelRows ? 2048 : 0)
+					| (factorSink ? 4096 : 0) | (chunkedPrefix ? 8192 : 0) | (factorizedTail ? 16384 : 0)
+					| (aggregateChunkPipeline ? 32768 : 0)
+					| (leapfrog ? 65536 : 0) | (directFrontiers ? 131072 : 0) | (streamedFrontiers ? 262144 : 0)
+					| (wildcardBatch ? 524288 : 0) | (batchMerge ? 1048576 : 0) | nativeProgramSettings << 21;
+		}
+	}
+
+	/** Only configuration enters the cache key. Outstanding reservations belong to a particular invocation. */
+	public record MorselSettings(int workers, long minRootsPerPartition, long morselRows, boolean marginals) {
+		static final MorselSettings DISABLED = new MorselSettings(0, 0L, 0L, false);
+
+		static MorselSettings current() {
+			if (!LmdbNativeFactorAlgebra.enabled() || !LmdbNativePackedFtree.parallelGroupsEnabled()
+					|| !LmdbNativeParallelPipelines.enabled()) {
+				return DISABLED;
+			}
+			int workers = Math.min(LmdbNativeParallelPipelines.configuredThreads(),
+					LmdbNativeParallelPipelines.configuredMaxTasks());
+			return workers < 2 ? DISABLED
+					: new MorselSettings(workers, LmdbNativePackedFtree.parallelMinRootsPerPartition(),
+							LmdbNativePackedMorsels.morselRows(), LmdbPackedAggregateDemand.marginalsEnabled());
+		}
+	}
+
+	public PhysicalPlanningCapabilities physicalPlanningCapabilities(SailDatasetTripleTermSource source) {
+		boolean hash = NativeBatch.enabled() && LmdbNativeHashJoin.enabled();
+		boolean merge = NativeBatch.enabled() && LmdbNativeMergeJoin.enabled();
+		return supportsPhysicalPlanning(source)
+				? new PhysicalPlanningCapabilities(true, LmdbNativeIndexedCount.enabled(),
+						LmdbAdjacencyAggregatePlan.enabled(),
+						PathPlan.enabled(), PathPlan.enabled() && PathPlan.bidirectionalEnabled(),
+						LmdbNativeJaninoCodegen.enabled(), LmdbNativeKernelInterpreter.enabled(), hash,
+						hash ? LmdbNativeHashJoin.minimumRows() : 0L, hash ? LmdbNativeHashJoin.maximumBuildRows() : 0,
+						NativeBatch.enabled(), LmdbNativeFactorAlgebra.enabled(),
+						NativeRowsStep.orderedFactorizedEnabled()
+								&& LmdbNativeFactorizedRows.enabled(),
+						LmdbNativeParallelPipelines.enabled(), MultiJoinPlan.sinkEnabled(),
+						LmdbNativeFactorizedRows.chunkedPrefixEnabled(), FactorizedTail.enabled(),
+						LmdbNativeChunkPipeline.enabled(), NativeSpillSort.configuredMaxBytes(),
+						MorselSettings.current(), LmdbNativeLeapfrogJoin.enabled(),
+						LmdbNativeLeapfrogJoin.directFrontiersEnabled(),
+						LmdbNativeLeapfrogJoin.streamingFrontiersEnabled(),
+						NativeBatch.enabled() && LmdbWildcardPredicateBatch.enabled(), merge,
+						merge ? LmdbNativeMergeJoin.minimumRows() : 0L,
+						merge ? LmdbNativeMergeJoin.maximumRunRows() : 0,
+						LmdbOrderedKernelPlanning.settings() | LmdbKeyedSubqueryProgram.settings() << 5)
+				: PhysicalPlanningCapabilities.GENERIC;
+	}
+
+	public PredicateCountAlternatives predicateCountAlternatives(Group group, SailDatasetTripleTermSource source) {
+		if (!supportsPredicateCountPlanning(source)) {
+			return null;
+		}
+		var predicate = LmdbNativeIndexedCount.unrestrictedPredicate(group);
+		if (predicate == null) {
+			return null;
+		}
+		long id = nativeSource.idOf(predicate);
+		var direct = id > 0 ? LmdbNativeIndexedCount.quote(nativeSource.prepareExactPredicateCount(id)) : null;
+		if (direct == null) {
+			return null;
+		}
+		var subjectPrefix = nativeSource.prefixRunPlan(new int[] { TripleIndex.SUBJ_IDX }, -1L, id, -1L, -1L);
+		boolean wholePlanePrefix = subjectPrefix != null && subjectPrefix.usesAdjacency();
+		boolean adjacency = LmdbAdjacencyAggregatePlan.enabled()
+				&& LmdbAdjacencyRootCounter.hasCanonicalBacking(nativeSource);
+		var predicatePrefix = adjacency
+				? nativeSource.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, -1L, id, -1L, -1L)
+				: null;
+		boolean adjacencyCount = predicatePrefix != null && predicatePrefix.usesAdjacency();
+		boolean metadata = "predicateMetadata".equals(direct.variant());
+		boolean coverage = (!wholePlanePrefix || metadata) && (!adjacency || adjacencyCount && metadata);
+		double floor = Double.POSITIVE_INFINITY;
+		if (metadata || adjacency || wholePlanePrefix) {
+			// Weighted reducers can visit one run per endpoint, even when it represents many matching quads.
+			floor = Math.min(nativeSource.adjacencyKeyDomainCardinality(id, true).orElse(0L),
+					nativeSource.adjacencyKeyDomainCardinality(id, false).orElse(0L));
+		}
+		return new PredicateCountAlternatives(direct, wholePlanePrefix, adjacencyCount, coverage, floor);
+	}
+
+	/** Directory preparation and count-header work for single-predicate grouping on one qualified reader. */
+	public record PredicateGroupQuote(double directoryRows, double maxGroups, double countLookups, int countChannels,
+			boolean prefixRun, boolean adjacencyAggregate, double reducerVisitsFloor) {
+	}
+
+	public PredicateGroupQuote predicateGroupQuote(Group group, SailDatasetTripleTermSource source) {
+		return supportsPhysicalPlanning(source) ? predicateGroupQuote(group, nativeSource) : null;
+	}
+
+	static PredicateGroupQuote predicateGroupQuote(Group group, NativeLmdbQuerySource source) {
+		if (group == null || !LmdbNativeIndexedCount.groupsUnrestrictedPredicates(group)) {
+			return null;
+		}
+		var work = source.predicateDirectoryWork();
+		return work == null ? null
+				: new PredicateGroupQuote(work.directoryRows(), work.maxGroups(),
+						work.countLookups(), group.getGroupElements().size(), true,
+						LmdbAdjacencyAggregatePlan.enabled() && LmdbAdjacencyRootCounter.hasCanonicalBacking(source),
+						work.reducerVisitsFloor());
 	}
 
 	private static NativeLmdbQuerySource extractNativeSource(TripleSource tripleSource) {

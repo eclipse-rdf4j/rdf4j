@@ -608,6 +608,17 @@ public class TupleExprs {
 	}
 
 	/**
+	 * Observations under the supplied input-frame analysis of this exact tree. A DISTINCT over a projection observes
+	 * only projected names when the analysis proves that no other parent bindings can survive the projection. The
+	 * caller must restrict use of the result to invocations covered by the analysis.
+	 */
+	@InternalUseOnly
+	public static ConditionBindingDomain tupleBindingObservationDomain(TupleExpr expression,
+			QueryAlgebraBindingAnalysis bindingFacts) {
+		return bindingObservationDomain(expression, false, bindingFacts);
+	}
+
+	/**
 	 * Concrete implementations whose child traversal describes their complete built-in binding observation contract.
 	 * Inherited visitor dispatch is not such a proof: a subclass may change evaluation or hide additional inputs. New
 	 * model implementations must be reviewed here before analysis treats their domain as complete. Keep unknown
@@ -628,7 +639,8 @@ public class TupleExprs {
 				Compare.class, CompareAll.class, CompareAny.class, Copy.class, Count.class, Create.class,
 				Datatype.class,
 				DeleteData.class, DescribeOperator.class, Difference.class, EmptySet.class, Exists.class,
-				Extension.class, ExtensionElem.class, Filter.class, FunctionCall.class, Graph.class, Group.class,
+				Extension.class, ExtensionElem.class, Filter.class, FunctionCall.class, FunctionCall.Prepared.class,
+				Graph.class, Group.class,
 				GroupConcat.class, GroupElem.class, HasLang.class, HasLangDir.class, IRIFunction.class, If.class,
 				In.class, InsertData.class, IsBNode.class, IsLiteral.class, IsNumeric.class,
 				IsResource.class, IsTriple.class, IsURI.class, Join.class, Label.class, Lang.class, LangDir.class,
@@ -648,6 +660,11 @@ public class TupleExprs {
 
 	private static ConditionBindingDomain bindingObservationDomain(QueryModelNode expression,
 			boolean functionArgumentsAreExplicit) {
+		return bindingObservationDomain(expression, functionArgumentsAreExplicit, null);
+	}
+
+	private static ConditionBindingDomain bindingObservationDomain(QueryModelNode expression,
+			boolean functionArgumentsAreExplicit, QueryAlgebraBindingAnalysis bindingFacts) {
 		Set<String> names = new HashSet<>();
 		boolean[] known = { true };
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -655,7 +672,9 @@ public class TupleExprs {
 			protected void meetNode(QueryModelNode node) {
 				known[0] &= BindingObservationTypes.COMPLETE.contains(node.getClass())
 						|| functionArgumentsAreExplicit && node instanceof FunctionCall
-						|| node instanceof Var constant && constant.hasValue() && constant.isConstant();
+						|| node instanceof Var constant && constant.hasValue() && constant.isConstant()
+						|| bindingFacts != null && node.getClass() == Distinct.class
+								&& distinctObservesClosedProjection((Distinct) node, bindingFacts);
 				if (node instanceof Var var && (!var.hasValue() || !var.isConstant()) && var.getName() != null) {
 					// Optimizer values do not remove named caller compatibility or parameter reification.
 					names.add(var.getName());
@@ -719,6 +738,20 @@ public class TupleExprs {
 			}
 		});
 		return new ConditionBindingDomain(Set.copyOf(names), known[0]);
+	}
+
+	private static boolean distinctObservesClosedProjection(Distinct distinct,
+			QueryAlgebraBindingAnalysis bindingFacts) {
+		if (distinct.getArg().getClass() != Projection.class) {
+			return false;
+		}
+		Projection projection = (Projection) distinct.getArg();
+		if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+			return false;
+		}
+		var input = bindingFacts.contextAt(projection);
+		return input.bindingDomainKnown() && (!projectionIncludesParentBindings(projection)
+				|| projection.getProjectionElemList().getProjectedNames().containsAll(input.maybeBoundNames()));
 	}
 
 	/** Identity is safe only when a complete observation domain fits the already derived condition frame. */

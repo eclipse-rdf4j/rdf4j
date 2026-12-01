@@ -13,8 +13,10 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.valueoverlay.ValueOverlayRegistry;
@@ -46,6 +48,19 @@ public final class NativeQuerySourceAccess {
 	/** Opens a dataset the caller must close; it also implements {@code NativeLmdbQuerySource}. */
 	public static SailDataset openExplicitDataset(LmdbStore sail) {
 		return sail.getBackingStore().getExplicitSailSource().dataset(IsolationLevels.NONE);
+	}
+
+	/** Attaches the same immutable B-tree and CSR prices obtained by the packed provider on this exact reader. */
+	public static void pricePredicateScan(LmdbStore store, SailDataset dataset, StatementPattern occurrence,
+			long predicate, String index) throws java.io.IOException {
+		var owner = dataset.unwrap(LmdbPinnedReadTxnSource.class).orElseThrow();
+		var profile = store.getBackingStore()
+				.getTripleStore()
+				.indexCostProfile(owner.pinnedReadTxn().orElseThrow(), index, true);
+		var plan = java.util.Objects.requireNonNull(owner.statementSources(index, -1L, predicate, -1L, profile));
+		occurrence.setSelectedStatementIndex(index, 2);
+		occurrence.setQueryModelMetadata(PackedPhysicalStrategy.class, new PackedPhysicalStrategy("lmdb",
+				LmdbStatementSourcePlanning.STRATEGY, plan.prefersAdjacency() ? "adjacency" : index, 2, 2, plan));
 	}
 
 	/** Actual store services used by evaluation-package feedback ownership tests. */

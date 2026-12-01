@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimation.LmdbQuadSynopsisService;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 
 /** Shared engine runtime consumed by facades and planner collaborators. */
@@ -138,7 +139,7 @@ final class LmdbEstimatorRuntime {
 				: LmdbFrontierReadSelection.UNAVAILABLE;
 	}
 
-	private LmdbFrontierReadSelection currentFrontierReadSelection() {
+	LmdbFrontierReadSelection currentFrontierReadSelection() {
 		FrontierReadScope scope = frontierReadScope.get();
 		return scope == null ? LmdbFrontierReadSelection.UNAVAILABLE : scope.selection();
 	}
@@ -785,6 +786,12 @@ final class LmdbEstimatorRuntime {
 		return storageAccess.dataRevision();
 	}
 
+	/** The durable publication head, even while estimator reads remain pinned to an older snapshot. */
+	long committedDataRevision() {
+		TripleStore store = physicalTripleStore();
+		return store == null ? snapshotVersion() : store.getDataRevision();
+	}
+
 	/** See {@link LmdbEstimatorStorageAccess#oldestLivePlanningDataRevision()}. */
 	long oldestLivePlanningDataRevision() {
 		return storageAccess.oldestLivePlanningDataRevision();
@@ -808,6 +815,20 @@ final class LmdbEstimatorRuntime {
 
 	TripleStore.IndexCostProfile indexCostProfile(String indexFieldSequence) throws IOException {
 		return storageAccess.indexCostProfile(indexFieldSequence);
+	}
+
+	TripleStore.IndexCostProfile indexCostProfile(String indexFieldSequence, int planeMask) throws IOException {
+		TripleStore triples = physicalTripleStore();
+		var txn = triples.borrowedPlanningTxn();
+		if (txn == null) {
+			return null;
+		}
+		return switch (planeMask) {
+		case FrontierLeafProbe.EXPLICIT -> triples.indexCostProfile(txn, indexFieldSequence, true);
+		case FrontierLeafProbe.INFERRED -> triples.indexCostProfile(txn, indexFieldSequence, false);
+		case FrontierLeafProbe.BOTH_PLANES -> triples.indexCostProfile(indexFieldSequence, true);
+		default -> null;
+		};
 	}
 
 	/**

@@ -30,11 +30,13 @@ import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -1341,13 +1343,18 @@ class LmdbValueResolutionScopeTest {
 					reader.begin(IsolationLevels.SNAPSHOT);
 				}
 				try (CloseableIteration<? extends Statement> old = reader.getStatements(null, null, null, false)) {
-					ValueResolutionScope original = standalone ? store.values.lastOpenedScope.get()
+					if (standalone) {
+						// A background dictionary read may finish while the caller's result is still open.
+						CompletableFuture.runAsync(store.values::openAndCloseValueResolutionScope).join();
+					}
+					ValueResolutionScope original = standalone ? store.values.takeLastOpenedScope()
 							: transactionScope(reader);
 					if (!standalone) {
 						reader.commit();
 					}
 					reader.begin(IsolationLevels.SNAPSHOT);
 					ValueResolutionScope next = transactionScope(reader);
+					store.values.clearLastOpenedScope();
 					assertTrue(original != next, "the old result must retain a distinct original scope");
 					assertEquals(standalone, original.isOpen());
 					int admissions = store.values.retainedAdmissions.get();
@@ -1439,7 +1446,7 @@ class LmdbValueResolutionScopeTest {
 
 		private volatile Runnable beforeCommit;
 
-		private final AtomicReference<ValueResolutionScope> lastOpenedScope = new AtomicReference<>();
+		private final ThreadLocal<WeakReference<ValueResolutionScope>> lastOpenedScope = new ThreadLocal<>();
 
 		private final AtomicReference<ValueResolutionScope> lastRetainedScope = new AtomicReference<>();
 
@@ -1468,8 +1475,29 @@ class LmdbValueResolutionScopeTest {
 				throw new SailException("injected value scope admission failure");
 			}
 			ValueResolutionScope scope = super.openValueResolutionScope();
-			lastOpenedScope.set(scope);
+			lastOpenedScope.set(new WeakReference<>(scope));
 			return scope;
+		}
+
+		private ValueResolutionScope takeLastOpenedScope() {
+			try {
+				WeakReference<ValueResolutionScope> reference = lastOpenedScope.get();
+				return reference == null ? null : reference.get();
+			} finally {
+				lastOpenedScope.remove();
+			}
+		}
+
+		private void clearLastOpenedScope() {
+			lastOpenedScope.remove();
+		}
+
+		private void openAndCloseValueResolutionScope() {
+			try {
+				openValueResolutionScope().close();
+			} finally {
+				clearLastOpenedScope();
+			}
 		}
 
 		@Override

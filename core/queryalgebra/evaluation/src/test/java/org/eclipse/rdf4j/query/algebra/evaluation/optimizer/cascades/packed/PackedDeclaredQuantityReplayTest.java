@@ -14,9 +14,11 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
@@ -78,6 +80,22 @@ class PackedDeclaredQuantityReplayTest {
 		assertFalse(vectors.isKnown(quantities, PackedCostDimensionRegistry.LEGACY_PEAK_MEMORY_ROWS));
 		assertEquals(0.0d, vectors.point(quantities, OPENS));
 		assertTrue(vectors.equalVector(quantities, vectors.declaredQuantities(raw, true)));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "copy", "provider-copy", "metadata", "trace", "provider-input", "replace" })
+	void partiallySizedWorkingSetKeepsItsOpenCeilingThroughReplay(String route) {
+		var source = declared("typed", 99);
+		source.setPeakMemoryBytes(4096, 8192, Double.POSITIVE_INFINITY);
+		var restored = retained(source, route);
+		var arena = new PackedCostVectorArena();
+		int vector = arena.importQuantities(restored);
+		int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		assertTrue(arena.isKnown(vector, peak), route);
+		assertEquals(4096, arena.lower(vector, peak));
+		assertEquals(8192, arena.point(vector, peak));
+		assertEquals(Double.POSITIVE_INFINITY, arena.upper(vector, peak));
+		assertEquals(99, restored.objectivePoint(), "uncertainty in bytes cannot become an execution price");
 	}
 
 	@Test
@@ -454,7 +472,7 @@ class PackedDeclaredQuantityReplayTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "typed,typed,true", "typed,scalar,false", "typed,unknown,false", "typed,seven,false",
+	@CsvSource({ "typed,typed,true", "peak-open,peak-open,true", "peak-open,peak-bounded,false", "typed,scalar,false", "typed,unknown,false", "typed,seven,false",
 			"typed,memory-unknown,false", "typed,unknown-local,false", "typed,population,false",
 			"typed,inclusive,false",
 			"typed,component,false", "typed,profile,false", "typed,frame,false", "typed-profile,typed-profile,true",
@@ -478,6 +496,14 @@ class PackedDeclaredQuantityReplayTest {
 		PackedDecisionCertificate oldCertificate = recipe.decisionCertificate();
 		PackedDecisionCertificate certificate = validated.decisionCertificate();
 		assertEquals(99.0d, certificate.candidateCost(0));
+		if (cachedKind.equals("peak-open")) {
+			int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+			assertEquals(Double.POSITIVE_INFINITY, oldCertificate.candidateCostUpper(0, peak));
+			assertEquals(retainedAuthority, certificate.candidateCostKnown(0, peak));
+			if (retainedAuthority) {
+				assertEquals(Double.POSITIVE_INFINITY, certificate.candidateCostUpper(0, peak));
+			}
+		}
 		assertEquals(99.0d, certificate.candidateCostPoint(0, CPU), "unchanged scalar diagnostic API");
 		assertEquals(5.0d, oldCertificate.candidateCostPoint(0, CPU));
 		assertNotEquals(oldCertificate.candidateCostVectorDigest(0), certificate.candidateCostVectorDigest(0));
@@ -505,6 +531,112 @@ class PackedDeclaredQuantityReplayTest {
 		assertEquals(99.0d, twice.decisionCertificate().candidateCostPoint(0, CPU));
 		assertEquals(certificate.candidateQuantityKnown(0, CPU),
 				twice.decisionCertificate().candidateQuantityKnown(0, CPU));
+	}
+
+	@Test
+	void genericCostingDoesNotCaptureAnIndependentRightProgram() {
+		Difference minus = new Difference(new StatementPattern(Var.of("s"), Var.of("p"), Var.of("left")),
+				new StatementPattern(Var.of("s"), Var.of("q"), Var.of("right")));
+		boolean[] sawDifference = { false };
+		PackedCostModel generic = new PackedCostModel() {
+			@Override
+			public double estimateRows(PackedQueryView query, int relation) {
+				return 1.0d;
+			}
+
+			@Override
+			public void refineOperator(PackedQueryView query, int relation, PackedCostContext context,
+					PackedCostEstimate estimate) {
+				if (query.operatorTag(relation) == PackedRelOp.DIFFERENCE) {
+					sawDifference[0] = true;
+					assertNull(context.independentRightInput(), "generic costing does not walk the physical RHS");
+					assertNull(context.independentRightCost());
+				}
+			}
+		};
+		PackedCascadesPlanner.optimize(minus, OptimizationGoal.root(), new PackedPlanCache(8, 1), cacheContext(11L),
+				generic);
+		assertTrue(sawDifference[0]);
+	}
+
+	@Test
+	void independentRightCostRoundTripsTheCapturedOperatorQuote() {
+		PackedQuery query = query();
+		PackedCostSession provider = independentRightProvider("typed", 13.0d);
+		PackedPlanRecipe recipe;
+		try (PackedMemo memo = memo(query, new PackedSearchBudget(PackedPlannerLimits.unbounded()));
+				EventSourcingPackedCostSession events = new EventSourcingPackedCostSession(provider)) {
+			PackedCostContext context = context();
+			PackedCostEstimate right = declared("typed", 13.0d);
+			context.setIndependentRightCost(right);
+			PackedCostEstimate quote = new PackedCostEstimate();
+			events.refineOperator(query.rootRelId(), context, quote);
+			assertEquals(14.0d, quote.workRows());
+			right.clear();
+			int winner = offer(memo, query, memo.addPhysicalMetadata(quote, quote.outputRows(), quote.workRows()),
+					quote.workRows());
+			recipe = memo.extractPlanRecipe(winner, new PackedDependentPlans(), events);
+		}
+		PackedPlanValidationRequest request = new PackedPlanValidationRequest(new PackedQueryView(query), recipe,
+				cacheContext(11L), cacheContext(11L));
+		PackedCostingReplay.Result replay = PackedCostingReplay.replay(request, provider);
+		assertEquals(14.0d, replay.candidateCost(0));
+		assertTrue(request.costingTrace().sameQuantityTranscript(replay.replayedTrace()));
+		assertEquals(request.costingTrace().digest(1), replay.replayedTrace().digest(1));
+		assertEquals(14.0d, PackedCostingReplay.replay(request, provider).candidateCost(0));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "typed", "scalar" })
+	void independentRightCostKeepsItsProducerAndRefusesAChangedPrice(String kind) {
+		PackedQuery query = query();
+		PackedCostSession original = independentRightProvider(kind, 13.0d);
+		PackedPlanRecipe recipe;
+		try (PackedMemo memo = memo(query, new PackedSearchBudget(PackedPlannerLimits.unbounded()));
+				EventSourcingPackedCostSession events = new EventSourcingPackedCostSession(original)) {
+			PackedCostContext context = context();
+			PackedCostEstimate quote = new PackedCostEstimate();
+			events.appendFactor(query.rootRelId(), context, quote); // An unreferenced earlier event is projected away.
+			quote.clear();
+			events.estimateLeaf(query.rootRelId(), context, quote);
+			int rightWinner = offer(memo, query, memo.addPhysicalMetadata(quote, quote.outputRows(), quote.workRows()),
+					quote.workRows());
+			memo.publishIndependentRightCost(rightWinner, context);
+			assertEquals(kind.equals("typed") ? 5.0d : Double.NaN, context.independentRightCost().sequentialRows());
+			quote.clear();
+			events.refineOperator(query.rootRelId(), context, quote);
+			assertEquals(14.0d, quote.workRows());
+			PackedCostingTrace.Projection projected = events.snapshotTrace(new int[] { quote.costEventId() });
+			assertEquals(2, projected.trace().eventCount());
+			assertEquals(1, projected.trace().independentRightCost(2).producer().costEvent(0));
+			int winner = offer(memo, query, memo.addPhysicalMetadata(quote, quote.outputRows(), 12.0d), 12.0d);
+			recipe = memo.extractPlanRecipe(winner, new PackedDependentPlans(), events);
+		}
+		PackedPlanValidationRequest request = new PackedPlanValidationRequest(new PackedQueryView(query), recipe,
+				cacheContext(11L), cacheContext(12L));
+		PackedCostingReplay.Result replay = PackedCostingReplay.replay(request, original);
+		assertEquals(14.0d, replay.eventCost(2));
+		assertTrue(request.costingTrace().sameQuantityTranscript(replay.replayedTrace()));
+		assertEquals(kind.equals("typed") ? 5.0d : Double.NaN,
+				replay.replayedTrace().sequentialRows(2));
+		assertThrows(PackedCostingReplay.UnavailablePriceException.class,
+				() -> PackedCostingReplay.replay(request, independentRightProvider(kind, 17.0d)));
+	}
+
+	@Test
+	void independentRightCostDistinguishesInvocationsWithEqualResultQuantities() {
+		PackedCostEstimate output = declared("typed", 11.0d);
+		PackedCostContext context = context();
+		PackedCostingTrace absent = trace(context, new PackedCostEstimate(), output, PackedCostingPhase.OPERATOR);
+		PackedCostEstimate right = declared("typed", 13.0d);
+		context.setIndependentRightCost(right);
+		PackedCostingTrace first = trace(context, new PackedCostEstimate(), output, PackedCostingPhase.OPERATOR);
+		right.setObjectivePricePreservingPhysicalCost(17.0d);
+		PackedCostingTrace changed = trace(context, new PackedCostEstimate(), output, PackedCostingPhase.OPERATOR);
+		assertFalse(absent.sameQuantityTranscript(first));
+		assertFalse(first.sameQuantityTranscript(changed));
+		assertNotEquals(absent.digest(1), first.digest(1));
+		assertNotEquals(first.digest(1), changed.digest(1));
 	}
 
 	@Test
@@ -541,9 +673,115 @@ class PackedDeclaredQuantityReplayTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({ "index-posc,index-pocs", "index-posc,typed", "typed,index-posc",
+			"index-posc,index-bound-subject", "index-posc,index-residual-subject", "sort-bounded,sort-full" })
+	void equalScalarPriceCannotCertifyAChangedExecutableAccess(String cold, String current) {
+		PackedQuery query = query();
+		PackedPlanRecipe recipe = recipe(query, cold, 5.0d);
+		PackedPlanValidationRequest request = new PackedPlanValidationRequest(new PackedQueryView(query), recipe,
+				cacheContext(11L), cacheContext(12L));
+		var replay = PackedCostingReplay.replay(request, session(current, 5.0d));
+		var validation = PackedStalePlanValidation.certified(replay, new double[] { replay.candidateCost(0) },
+				1.0d, 0.0d, replay.workUnits(), "equal-price");
+		assertThrows(IllegalArgumentException.class, () -> recipe.withCacheValidation(validation, cacheContext(12L)));
+	}
+
+	@Test
+	void unchangedExecutableAccessCanBeCertifiedAfterMoreIndexesAreQuoted() {
+		PackedQuery query = query();
+		PackedPlanRecipe recipe = recipe(query, "index-posc", 5.0d);
+		PackedPlanValidationRequest request = new PackedPlanValidationRequest(new PackedQueryView(query), recipe,
+				cacheContext(11L), cacheContext(12L));
+		var replay = PackedCostingReplay.replay(request, session("index-more", 5.0d));
+		var validation = PackedStalePlanValidation.certified(replay, new double[] { replay.candidateCost(0) },
+				1.0d, 0.0d, replay.workUnits(), "same-access");
+		var updated = recipe.withCacheValidation(validation, cacheContext(12L));
+		assertEquals("posc", updated.selectedStatementIndex(1).indexName());
+		assertEquals(3, updated.withoutDetachedEvidence().selectedStatementIndex(1).quoted());
+	}
+
+	private record Program(String executableProgramIdentity, double expectedRows)
+			implements PackedPhysicalStrategy.Payload {
+		@Override
+		public long estimatedRetainedBytes() {
+			return 96L + 2L * executableProgramIdentity.length();
+		}
+	}
+
+	@Test
+	void stoppingEvidenceExtractionPreservesDetachedExecutableSelections() {
+		PackedQuery query = query();
+		var index = recipe(query, "index-posc", 5).withoutProviderRuntimeState();
+		assertEquals("posc", index.selectedStatementIndex(1).indexName());
+		var region = recipe(query, "program-key", 5).withoutProviderRuntimeState();
+		assertEquals(new Program("key", 5), region.selectedStrategy(1).payload());
+		assertEquals(0, region.costingTrace().eventCount());
+	}
+
+	@Test
+	void statementSourceProgramRepricesWithoutLosingItsNamedIndexAndLookupMask() {
+		var query = query();
+		var cold = recipe(query, "index-source-outgoing", 3d);
+		var materialized = (StatementPattern) PackedPlanMaterializer.materialize(query, cold);
+		assertEquals("posc", materialized.getSelectedStatementIndex(), "retain the independently guarded B-tree arm");
+		assertEquals(2, materialized.getSelectedStatementIndexLookupMask());
+		assertEquals("statementSource", materialized.getStringMetricPlanned("optimizer.selectedPhysicalRecipe"));
+		assertEquals(new Program("outgoing", 3d), PackedPhysicalStrategy.selected(materialized.clone()).payload());
+		assertEquals(new Program("outgoing", 3d), cold.withoutProviderRuntimeState().selectedStrategy(1).payload());
+		var request = new PackedPlanValidationRequest(new PackedQueryView(query), cold, cacheContext(11L),
+				cacheContext(12L));
+		for (String kind : java.util.List.of("index-source-outgoing", "index-source-incoming", "index-posc")) {
+			var replay = PackedCostingReplay.replay(request, session(kind, 8d));
+			var validation = PackedStalePlanValidation.certified(replay,
+					new double[] { replay.candidateCost(0) }, 1d, 0d, replay.workUnits(), "reprice-statement-source");
+			if (kind.equals("index-source-outgoing")) {
+				var updated = cold.withCacheValidation(validation, cacheContext(12L));
+				assertEquals(new Program("outgoing", 8d), updated.selectedStrategy(1).payload());
+				assertEquals("posc", updated.selectedStatementIndex(1).indexName());
+			} else {
+				assertThrows(IllegalArgumentException.class,
+						() -> cold.withCacheValidation(validation, cacheContext(12L)));
+				var other = recipe(query, kind, 8d);
+				assertNotEquals(cold.physicalFingerprint(materialized),
+						other.physicalFingerprint(PackedPlanMaterializer.materialize(query, other)));
+			}
+		}
+	}
+
+	@Test
+	void repricedProgramRetainsNewEvidenceAndChecksAllExecutionGuards() {
+		PackedQuery query = query();
+		PackedPlanRecipe cold = recipe(query, "program-key", 3.0d);
+		PackedPlanValidationRequest request = new PackedPlanValidationRequest(new PackedQueryView(query), cold,
+				cacheContext(11L), cacheContext(12L));
+		for (String shape : java.util.List.of("program-key", "program-range")) {
+			var replay = PackedCostingReplay.replay(request, session(shape, 8.0d));
+			var validation = PackedStalePlanValidation.certified(replay, new double[] { replay.candidateCost(0) },
+					1.0d, 0.0d, replay.workUnits(), "reprice-program");
+			if (shape.equals("program-range")) {
+				assertThrows(IllegalArgumentException.class,
+						() -> cold.withCacheValidation(validation, cacheContext(12L)));
+			} else {
+				PackedPlanRecipe updated = cold.withCacheValidation(validation, cacheContext(12L));
+				assertEquals(new Program("key", 8.0d), updated.selectedStrategy(1).payload());
+				assertEquals(new Program("key", 8.0d), updated.withoutDetachedEvidence().selectedStrategy(1).payload());
+				assertEquals(new Program("key", 3.0d), cold.selectedStrategy(1).payload());
+				var withoutProvider = updated.withoutProviderRuntimeState();
+				assertEquals(0, withoutProvider.costingTrace().eventCount());
+				for (var compact : java.util.List.of(updated.withoutDetachedEvidence(), withoutProvider)) {
+					var emitted = PackedPlanMaterializer.materialize(query, compact);
+					assertEquals("local", emitted.getStringMetricPlanned("optimizer.costEventCostScope"));
+					assertEquals(8.0d, emitted.getDoubleMetricPlanned("optimizer.costEventObjective"));
+					assertEquals(5.0d, emitted.getDoubleMetricPlanned("plannedCostSequentialRows"));
+				}
+			}
+		}
+	}
+
+	@ParameterizedTest
 	@ValueSource(strings = { "layout", "correlation", "scope", "assured", "rows", "unrelated", "describes",
 			"left", "right", "left-state", "right-state", "lookup", "compatibility", "prefix", "phase",
-			"provider-quantity", "provider-scope", "provider-population", "provider-profile" })
+			"provider-quantity", "provider-scope", "provider-population", "provider-profile", "provider-peak", "output-peak" })
 	void completeTranscriptChecksEveryStoredFrameAndRawProviderDeclaration(String change) {
 		PackedCostContext original = context();
 		PackedCostContext revised = context();
@@ -572,6 +810,8 @@ class PackedDeclaredQuantityReplayTest {
 		case "provider-scope" -> revisedInput.setReplacesChildWork(true);
 		case "provider-population" -> revisedInput.setInvocations(2.5d);
 		case "provider-profile" -> profile(revisedInput);
+		case "provider-peak" -> revisedInput.setPeakMemoryBytes(1024, 4096, Double.POSITIVE_INFINITY);
+		case "output-peak" -> revisedOutput.setPeakMemoryBytes(0, 0, Double.POSITIVE_INFINITY);
 		default -> throw new AssertionError(change);
 		}
 		PackedCostingTrace cached = trace(original, input, output, PackedCostingPhase.LEAF);
@@ -685,6 +925,9 @@ class PackedDeclaredQuantityReplayTest {
 				value.setLocalPhysicalCost(kind.equals("seven") ? 7.0d : 5.0d, 0.0d, 0.0d, 0.0d, 0.0d,
 						0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
 			}
+			if (kind.equals("peak-open") || kind.equals("peak-bounded")) {
+				value.setPeakMemoryBytes(0, 8192, kind.equals("peak-open") ? Double.POSITIVE_INFINITY : 16384);
+			}
 			if (kind.equals("memory-unknown")) {
 				value.setInclusivePhysicalCostPreservingUnknown(5.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d,
 						0.0d, 0.0d, 0.0d, Double.NaN, price);
@@ -710,6 +953,23 @@ class PackedDeclaredQuantityReplayTest {
 			}
 		}
 		value.setObjectivePricePreservingPhysicalCost(price);
+		if (kind.startsWith("index-")) {
+			int bindingMask = kind.equals("index-bound-subject") ? 3 : 2;
+			int residualMask = kind.equals("index-residual-subject") ? 1 : 0;
+			value.setAccess(bindingMask, residualMask, 1, 1, 1, kind.equals("index-pocs") ? "pocs" : "posc", "store",
+					"index");
+			int quotes = kind.equals("index-more") ? 3 : 2;
+			value.setStatementIndexCandidateCounts(quotes, quotes);
+			if (kind.startsWith("index-source-")) {
+				var choice = new PackedPhysicalStrategy("store", "statementSource", "adaptive", 3, 3,
+						new Program(kind.substring("index-source-".length()), price));
+				value.setSelectedStatementSource(choice);
+			}
+		} else if (kind.startsWith("sort-")) {
+			value.setSelectedStrategy("store", "sort", kind.substring(5), 2, 2);
+		} else if (kind.startsWith("program-")) {
+			value.setSelectedStrategy("store", "join", "adaptive", 2, 2, new Program(kind.substring(8), price));
+		}
 	}
 
 	private static void profile(PackedCostEstimate value) {
@@ -734,6 +994,32 @@ class PackedDeclaredQuantityReplayTest {
 
 			@Override
 			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+			}
+		};
+	}
+
+	private static PackedCostSession independentRightProvider(String kind, double price) {
+		return new PackedCostSession() {
+			@Override
+			public void estimateLeaf(int relation, PackedCostContext context, PackedCostEstimate output) {
+				publish(output, kind, price);
+			}
+
+			@Override
+			public void appendFactor(int relation, PackedCostContext context, PackedCostEstimate output) {
+				estimateLeaf(relation, context, output);
+			}
+
+			@Override
+			public void refineOperator(int relation, PackedCostContext context, PackedCostEstimate output) {
+				PackedCostEstimate right = context.independentRightCost();
+				if (right == null) {
+					output.setRows(1.0d, 0.0d);
+					output.setUnavailableObjectivePreservingPhysicalCost();
+				} else {
+					output.copyCandidateFrom(right);
+					output.setObjectivePricePreservingPhysicalCost(right.workRows() + right.outputRows());
+				}
 			}
 		};
 	}

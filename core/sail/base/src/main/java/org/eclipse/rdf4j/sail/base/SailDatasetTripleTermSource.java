@@ -406,13 +406,28 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder order, Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws QueryEvaluationException {
+		return openOrderedStatements(null, order, subj, pred, obj, contexts);
+	}
+
+	@Override
+	public CloseableIteration<? extends Statement> getStatements(StatementPattern pattern, StatementOrder order,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws QueryEvaluationException {
+		if (!exactType) {
+			return getStatements(order, subj, pred, obj, contexts);
+		}
+		return openOrderedStatements(pattern, order, subj, pred, obj, contexts);
+	}
+
+	private CloseableIteration<? extends Statement> openOrderedStatements(StatementPattern pattern,
+			StatementOrder order,
+			Resource subj, IRI pred, Value obj, Resource... contexts) {
 		CloseableIteration<? extends Statement> statements = null;
 		try {
 			if (hasPendingStatementChanges()) {
 				throw new QueryEvaluationException(
 						"Statement ordering is unavailable after the current transaction has pending changes");
 			}
-			statements = dataset.getStatements(order, subj, pred, obj, contexts);
+			statements = dataset.getOrderedStatements(pattern, order, subj, pred, obj, contexts);
 			if (statements instanceof EmptyIteration) {
 				return statements;
 			}

@@ -34,7 +34,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 @PackedHotPath
 final class PackedDomainFacts {
 
-	private static final int MAX_FINITE_VALUES = 64;
+	private static final int MAX_FINITE_VALUES = PackedPredicateRange.MAX_FINITE_ANCHOR_VALUES;
 	private static final int[] NO_FACTS = new int[0];
 
 	private final PackedPredicateRangeArena arena;
@@ -424,6 +424,9 @@ final class PackedDomainFacts {
 	private void addAdmittedFiniteValue(int objectId, boolean noLiterals) {
 		Object candidate = objects.value(objectId);
 		if (!(candidate instanceof Value value)) {
+			return;
+		}
+		if (PackedPredicateRange.excludesCalendarTerm(scratch.universalBits(), value)) {
 			return;
 		}
 		int kinds = scratch.kindBits();

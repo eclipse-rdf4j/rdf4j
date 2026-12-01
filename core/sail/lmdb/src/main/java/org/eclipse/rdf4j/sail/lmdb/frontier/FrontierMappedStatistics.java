@@ -330,9 +330,7 @@ final class FrontierMappedStatistics {
 	}
 
 	private static boolean isExact(FrontierLeafEstimate estimate) {
-		return estimate.fallbackReason() == FrontierFallbackReason.NONE
-				&& estimate.lowerRows() == estimate.pointRows()
-				&& estimate.pointRows() == estimate.upperRows();
+		return estimate.guarantee() == FrontierLeafEstimate.Guarantee.EXACT;
 	}
 
 	private FrontierLeafEstimate estimateNamedBaseLeaf(FrontierLeafProbe probe, FrontierOmniIndex.Scratch scratch)
@@ -913,8 +911,10 @@ final class FrontierMappedStatistics {
 			int bucket = FrontierStatisticsHash.bucket(key, row, plane, probe.boundMask(), width - 1);
 			estimate = Math.min(estimate, counters.value((long) row * width + bucket));
 		}
-		if (estimate == Long.MAX_VALUE) {
-			estimate = 0L;
+		if (estimate == 0L) {
+			// Every base quad increments every Count-Min lane for this plane and conditioning mask.
+			// A zero bucket proves absence even though collisions prevent a positive bucket from proving presence.
+			return new PlaneEstimate(0.0d, 0.0d, 0.0d, 1.0d, true);
 		}
 		double error = total == 0L ? 0.0d : Math.ceil(Math.E * total / width);
 		return new PlaneEstimate(estimate, Math.max(0.0d, estimate - error), estimate,

@@ -184,7 +184,7 @@ final class LmdbNativeExchange {
 		}
 		long started = System.nanoTime();
 		LmdbRootScanPartition[] partitions = source.planRootScanPartitions(quad[0], quad[1], quad[2], quad[3],
-				targetPartitions);
+				targetPartitions, root.selectedAccess);
 		if (!LmdbNativeStrategyPreview.active()) {
 			LmdbNativeParallelPipelines.RANGE_SPLIT_PLANNING_NANOS.addAndGet(System.nanoTime() - started);
 		}
@@ -278,8 +278,8 @@ final class LmdbNativeExchange {
 						done = true;
 						return false;
 					}
-					scan = row.source.partitionStatements(subj, pred, obj, context, partition,
-							row.cursorCancellation());
+					scan = row.source.partitionStatements(subj, pred, obj, context, partition, root.selectedAccess,
+							root.adjacencyAccessObserver(row), row.cursorCancellation());
 					currentPartitionMatched = false;
 				}
 				rows = scan.fill(quads, MORSEL_ROWS);

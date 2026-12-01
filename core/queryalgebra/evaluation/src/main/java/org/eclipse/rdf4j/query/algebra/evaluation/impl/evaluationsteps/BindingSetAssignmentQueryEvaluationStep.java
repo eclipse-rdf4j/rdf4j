@@ -101,7 +101,11 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 					for (Binding ignored : assignedBindings) {
 						assignedValueCount++;
 					}
-					if (assignedValueCount == assignedBindings.getBindingNames().size()) {
+					// A row that is the invocation frame's own object (the empty binding set serves as both an
+					// all-UNDEF row and an empty frame) would be taken for the input passed through, and the block's
+					// columns would not become local names on it. Such a row gets a row object of its own below.
+					if (assignedValueCount == assignedBindings.getBindingNames().size()
+							&& assignedBindings != bindings) {
 						return assignedBindings;
 					}
 

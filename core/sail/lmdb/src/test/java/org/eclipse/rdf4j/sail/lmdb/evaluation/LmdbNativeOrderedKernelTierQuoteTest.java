@@ -196,7 +196,9 @@ class LmdbNativeOrderedKernelTierQuoteTest {
 			assertAnswers(results);
 			assertThat(results.stream().map(row -> row.getValue("s").stringValue()).toList()).isSorted();
 		}
-		assertThat(orderedSelections(selected)).as("a real emitted sort key uses the general order fallback").isEmpty();
+		assertThat(orderedSelections(selected)).as("a real emitted sort key uses the general order fallback")
+				.extracting(LmdbNativeDecisionTestAccess.Selected::id)
+				.containsExactly(LmdbNativeSortPlanning.FULL_SORT);
 		assertThat(candidates.stream()
 				.filter(candidate -> LmdbNativeDecisionPoint.ORDER.label().equals(candidate.decisionPoint()))
 				.filter(LmdbNativeDecisionTestAccess.Captured::admitted)

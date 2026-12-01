@@ -138,7 +138,8 @@ final class PackedCostCompletionArena {
 
 	int completeUnary(int localVector, int child, boolean inclusive, double completeObjective) {
 		// Bare LOCAL/INCLUSIVE quantities contain no proof of the unary event's actual frame or units.
-		return isProgram(child) ? completeProgram(withObjective(0, completeObjective), inputContexts[child],
+		return isProgram(child) ? completeProgram(conditionalPeakQuantities(
+				includeChildPeak(peakPoint(localVector), vectorIds[child])), inputContexts[child],
 				invocations[child], completeObjective) : 0;
 	}
 
@@ -159,7 +160,10 @@ final class PackedCostCompletionArena {
 				vector = withoutDependentProfile(vector);
 			}
 		}
-		return completeProgram(withObjective(vector, completeObjective), inputContexts[child], invocations[child],
+		if (vector == 0) {
+			vector = conditionalPeakQuantities(includeChildPeak(peakPoint(localVector), vectorIds[child]));
+		}
+		return completeProgram(vector, inputContexts[child], invocations[child],
 				completeObjective);
 	}
 
@@ -203,8 +207,14 @@ final class PackedCostCompletionArena {
 			// independently owned child profile, so adding it again cannot certify complete profile quantities.
 			vector = withoutDependentProfile(vector);
 		}
-		// A domain refusal preserves the actual complete price and leaves resource axes unknown.
-		return completeProgram(withObjective(vector, completeObjective), inputContexts[left], invocations[left],
+		if (vector == 0) {
+			double peak = includeChildPeak(peakPoint(localVector), vectorIds[left]);
+			if (isProgram(right)) {
+				peak = includeChildPeak(peak, vectorIds[right]);
+			}
+			vector = conditionalPeakQuantities(peak);
+		}
+		return completeProgram(vector, inputContexts[left], invocations[left],
 				completeObjective);
 	}
 
@@ -235,6 +245,28 @@ final class PackedCostCompletionArena {
 		return vectors.internBuilder();
 	}
 
+	double peakPoint(int vector) {
+		int axis = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		return vector != 0 && vectors.isKnown(vector, axis) ? vectors.point(vector, axis) : -1.0d;
+	}
+
+	double includeChildPeak(double point, int child) {
+		int axis = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+		// An exactly empty child adds no size information about an otherwise unpriced operator.
+		return child != 0 && vectors.isKnown(child, axis) && vectors.upper(child, axis) > 0.0d
+				? Math.max(point, vectors.point(child, axis)) : point;
+	}
+
+	/** An unproved invocation can skip its inputs; participants may also have unpriced or overlapping state. */
+	int conditionalPeakQuantities(double point) {
+		vectors.resetBuilderToUnknown();
+		if (point >= 0.0d) {
+			vectors.setBuilderInterval(PackedCostDimensionRegistry.PEAK_MEMORY_BYTES, 0.0d, point,
+					Double.POSITIVE_INFINITY, PackedCostVectorArena.MIXED_LINEAGE_ID);
+		}
+		return vectors.internBuilder();
+	}
+
 	int declaredQuantities(int vector, boolean explicitPhysical) {
 		return vectors.declaredQuantities(vector, explicitPhysical);
 	}
@@ -245,8 +277,7 @@ final class PackedCostCompletionArena {
 		}
 		children[0] = left;
 		children[1] = right;
-		return algebra.compose(PackedCostAlgebra.CompositionMode.SEQUENTIAL_SUM, local, children, 0,
-				right == 0 ? 1 : 2, 1L);
+		return algebra.composeCompletedProgram(local, children, right == 0 ? 1 : 2);
 	}
 
 	private int repeat(int vector, double partitions, boolean repeatResults, boolean dependentProfile,
@@ -309,6 +340,9 @@ final class PackedCostCompletionArena {
 	}
 
 	private static double multiply(double value, double multiplier) {
+		if (value == Double.POSITIVE_INFINITY) {
+			return value;
+		}
 		return value == 0.0d ? 0.0d : value > Double.MAX_VALUE / multiplier ? Double.MAX_VALUE : value * multiplier;
 	}
 

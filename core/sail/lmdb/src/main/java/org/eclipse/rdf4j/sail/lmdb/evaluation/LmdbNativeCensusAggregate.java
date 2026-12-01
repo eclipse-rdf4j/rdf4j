@@ -194,6 +194,70 @@ final class LmdbNativeCensusAggregate implements NativeAggregateAlternative {
 		return source.countsContextFromMetadata(constants[C]);
 	}
 
+	/** Price a graph count from the serving reader's retained metadata without executing a census or visiting pages. */
+	static LmdbStructuralGroupProgram.Arm planContextCount(Group group, NativeLmdbQuerySource source,
+			LmdbNativeEvaluationStrategy strategy, QueryEvaluationContext context) {
+		var planner = new LmdbNativeAggregatePlanner(context, strategy, source);
+		var step = tryCreate(group, source, strategy, context, group,
+				pattern -> planner.compileContextConstraint(pattern, context.getDataset()));
+		return step instanceof LmdbNativeCensusAggregate census ? census.contextCountArm(source) : null;
+	}
+
+	private ContextCountArm contextCountArm(NativeLmdbQuerySource reader) {
+		try {
+			var bound = reader == source ? this : new LmdbNativeCensusAggregate(this, reader);
+			if (!bound.metadataCountOnly() || !reader.mayHaveWildcardViews()) {
+				return null;
+			}
+			// The census still opens the wildcard directory and admits its page workspace before reading the count.
+			var directory = reader.predicateDirectoryWork();
+			if (directory == null) {
+				return null;
+			}
+			boolean included = bound.acceptsContext(bound.constants[C]);
+			double countReads = included ? 1d : 0d;
+			var startup = LmdbNativeCostVector.builder()
+					.add(LmdbNativeCostVector.Feature.OPEN, 1d)
+					// The opener checks that the catalog can answer on this plane in either case.
+					.add(LmdbNativeCostVector.Feature.INDEX_SEEK, 0d, 1d + countReads, Double.POSITIVE_INFINITY)
+					.add(LmdbNativeCostVector.Feature.SCANNED_ROW, 0d, countReads + directory.directoryRows(),
+							Double.POSITIVE_INFINITY)
+					.add(LmdbNativeCostVector.Feature.GROUP_UPDATE, 0d, channels.length, channels.length)
+					.build();
+			var quote = new LmdbNativeCostQuote(startup,
+					LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 1d),
+					1d, false, false);
+			String key = constants[C] + "/" + channels.length + "/" + included;
+			return new ContextCountArm(key, quote);
+		} catch (IOException e) {
+			throw new QueryEvaluationException(e);
+		}
+	}
+
+	private record ContextCountArm(String identity, LmdbNativeCostQuote quote)
+			implements LmdbStructuralGroupProgram.Arm {
+		@Override
+		public String id() {
+			return PATH;
+		}
+
+		@Override
+		public boolean matches(Group group, NativeLmdbQuerySource source) {
+			return false; // The bound census owns the active dataset and the resolved context ID.
+		}
+
+		@Override
+		public LmdbStructuralGroupProgram.Arm bind(NativeGroupIteration owner, RowState row) {
+			for (var alternative : owner.alternatives) {
+				if (alternative.step() instanceof LmdbNativeCensusAggregate census) {
+					var bound = census.contextCountArm(row.source);
+					return bound != null && identity.equals(bound.identity) ? bound : null;
+				}
+			}
+			return null;
+		}
+	}
+
 	private RecipeCount countRecipe(NativeProbe probe, WildcardAdjacency wildcard,
 			NativeCancellationToken cancellation) throws IOException {
 		if (metadataCountOnly()) {

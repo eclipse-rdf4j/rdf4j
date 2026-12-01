@@ -54,6 +54,15 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 		this.rightSparse = rightSparse;
 		this.rightDoubles = rightDoubles;
 		List<Partition> built = new ArrayList<>();
+		estimatedWork = partitionWork(built, leftFirst, leftSpans, leftDense, leftSparse, leftDoubles,
+				rightFirst, rightSpans, rightDense, rightSparse);
+		partitions = built.toArray(new Partition[0]);
+	}
+
+	/** Plans inspect only fixed-size type metadata. Only the executing cursor materializes partitions. */
+	private static long partitionWork(List<Partition> built, long[] leftFirst, int[] leftSpans,
+			long[][] leftDense, long[][] leftSparse, long[] leftDoubles, long[] rightFirst, int[] rightSpans,
+			long[][] rightDense, long[][] rightSparse) {
 		long work = addSparsePartitions(built, DOUBLE_SPARSE, TYPE_SLOTS, leftDoubles.length);
 		for (int type = 0; type < TYPE_SLOTS; type++) {
 			long[] ld = leftDense[type];
@@ -76,8 +85,26 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 				work = Math.addExact(work, addSparsePartitions(built, SPARSE_SPARSE, type, ls.length));
 			}
 		}
-		partitions = built.toArray(new Partition[0]);
-		estimatedWork = work;
+		return work;
+	}
+
+	static long retainedWork(LmdbNodeDomainSynopsis left, NativeLmdbQuerySource.NodeDomainPresence right) {
+		if (left == null) {
+			return -1L;
+		}
+		if (right instanceof LmdbNodeDomainSynopsis synopsis) {
+			return partitionWork(null, left.intersectionFirstOrdinals(), left.intersectionSpans(),
+					left.intersectionDensePresence(), left.intersectionSparseIds(), left.intersectionDoubleIds(),
+					synopsis.intersectionFirstOrdinals(), synopsis.intersectionSpans(),
+					synopsis.intersectionDensePresence(), synopsis.intersectionSparseIds());
+		}
+		if (right instanceof LmdbNodeDomainPresence presence) {
+			return partitionWork(null, left.intersectionFirstOrdinals(), left.intersectionSpans(),
+					left.intersectionDensePresence(), left.intersectionSparseIds(), left.intersectionDoubleIds(),
+					presence.intersectionFirstOrdinals(), presence.intersectionSpans(),
+					presence.intersectionDensePresence(), presence.intersectionSparseIds());
+		}
+		return -1L;
 	}
 
 	static LmdbNodeDomainIntersection create(LmdbNodeDomainSynopsis left, LmdbNodeDomainSynopsis right) {
@@ -95,6 +122,9 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 	}
 
 	private static long addDensePartitions(List<Partition> target, int type, long start, long end, long words) {
+		if (target == null) {
+			return words;
+		}
 		int count = Math.toIntExact(Math.min(MAX_PARTITIONS_PER_TYPE, words));
 		long ordinalsPerPartition = Math.max(Long.SIZE,
 				((end - start + count - 1L) / count + Long.SIZE - 1L) & -Long.SIZE);
@@ -105,8 +135,8 @@ final class LmdbNodeDomainIntersection implements NativeLmdbQuerySource.NodeDoma
 	}
 
 	private static long addSparsePartitions(List<Partition> target, int mode, int type, int length) {
-		if (length == 0) {
-			return 0L;
+		if (target == null || length == 0) {
+			return length;
 		}
 		int count = Math.min(MAX_PARTITIONS_PER_TYPE, length);
 		int stride = (length + count - 1) / count;

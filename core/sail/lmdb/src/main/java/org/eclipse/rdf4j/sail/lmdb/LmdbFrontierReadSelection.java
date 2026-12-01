@@ -16,8 +16,12 @@ import java.util.Map;
 import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPredicateRange;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
@@ -27,7 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 /** Scoped borrowed reader selection; neither a Dataset flag nor an epoch can construct an owned selection. */
 final class LmdbFrontierReadSelection {
 	static final LmdbFrontierReadSelection UNAVAILABLE = new LmdbFrontierReadSelection(null, null, null, null, null, 0,
-			LmdbFrontierReadPopulation.UNSUPPORTED, null, null);
+			LmdbFrontierReadPopulation.Selection.UNKNOWN, null, null, false);
 
 	private final LmdbEstimatorRuntime runtime;
 	private final TripleSource source;
@@ -35,12 +39,16 @@ final class LmdbFrontierReadSelection {
 	private final ValueStore.ReadSnapshot dictionary;
 	private final LmdbFeedbackReadAuthority authority;
 	private final int planeMask;
-	private final LmdbFrontierReadPopulation mappedPopulation;
+	private final LmdbFrontierReadPopulation.Selection graphSelection;
 	private final NativeLmdbQuerySource adjacencySource;
 	private final LmdbPinnedReadTxnSource adjacencyOwner;
+	private final boolean namedStatementIndexes;
 	/** Null for a fresh admission; otherwise bound to the exact immutable view owned by one session. */
 	private final FrontierStatisticsView admittedView;
 	private final LmdbFrontierReadSelection activeSelection;
+	private final SubjectDomainRead subjectDomainRead;
+	private final boolean adjacencySubjectProofs;
+	private final boolean frontierSubjectProofs;
 	// This selection belongs to a thread-local planning scope; recheck its authority even for cached facts.
 	private final Map<Long, AdjacencyKeyDomains> adjacencyKeyDomains = new HashMap<>();
 
@@ -49,16 +57,16 @@ final class LmdbFrontierReadSelection {
 
 	private LmdbFrontierReadSelection(LmdbEstimatorRuntime runtime, TripleSource source, TxnManager.Txn transaction,
 			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, int planeMask,
-			LmdbFrontierReadPopulation mappedPopulation, NativeLmdbQuerySource adjacencySource,
-			LmdbPinnedReadTxnSource adjacencyOwner) {
-		this(runtime, source, transaction, dictionary, authority, planeMask, mappedPopulation, adjacencySource,
-				adjacencyOwner, null, null);
+			LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
+			LmdbPinnedReadTxnSource adjacencyOwner, boolean namedStatementIndexes) {
+		this(runtime, source, transaction, dictionary, authority, planeMask, graphSelection, adjacencySource,
+				adjacencyOwner, namedStatementIndexes, null, null);
 	}
 
 	private LmdbFrontierReadSelection(LmdbEstimatorRuntime runtime, TripleSource source, TxnManager.Txn transaction,
 			ValueStore.ReadSnapshot dictionary, LmdbFeedbackReadAuthority authority, int planeMask,
-			LmdbFrontierReadPopulation mappedPopulation, NativeLmdbQuerySource adjacencySource,
-			LmdbPinnedReadTxnSource adjacencyOwner, FrontierStatisticsView admittedView,
+			LmdbFrontierReadPopulation.Selection graphSelection, NativeLmdbQuerySource adjacencySource,
+			LmdbPinnedReadTxnSource adjacencyOwner, boolean namedStatementIndexes, FrontierStatisticsView admittedView,
 			LmdbFrontierReadSelection activeSelection) {
 		this.runtime = runtime;
 		this.source = source;
@@ -66,11 +74,28 @@ final class LmdbFrontierReadSelection {
 		this.dictionary = dictionary;
 		this.authority = authority;
 		this.planeMask = planeMask;
-		this.mappedPopulation = mappedPopulation;
+		this.graphSelection = graphSelection;
 		this.adjacencySource = adjacencySource;
 		this.adjacencyOwner = adjacencyOwner;
+		this.namedStatementIndexes = namedStatementIndexes;
 		this.admittedView = admittedView;
 		this.activeSelection = activeSelection == null ? this : activeSelection;
+		// Latch availability once. A writer rollback between cache-key capture and encoding must not
+		// enable a semantic proof for an invocation whose key declared none.
+		if (activeSelection != null) {
+			adjacencySubjectProofs = activeSelection.adjacencySubjectProofs;
+			frontierSubjectProofs = activeSelection.frontierSubjectProofs;
+			subjectDomainRead = activeSelection.subjectDomainRead;
+		} else {
+			adjacencySubjectProofs = authority != null
+					&& authority.owners().stream().allMatch(LmdbPinnedReadTxnSource::supportsSubjectDomainProofs);
+			frontierSubjectProofs = authority != null
+					&& graphSelection.population() == LmdbFrontierReadPopulation.STORE_DEFAULTS
+					&& LmdbFrontierLeafAnswer.ready(runtime.frontierSettings().mode(), runtime.statisticsService());
+			subjectDomainRead = adjacencySubjectProofs || frontierSubjectProofs
+					? new SubjectDomainRead(transaction.snapshotRevision(), planeMask)
+					: null;
+		}
 	}
 
 	/** Called only inside the entry's existing paired planning pin. No source lease or statements are acquired. */
@@ -120,8 +145,9 @@ final class LmdbFrontierReadSelection {
 				adjacencyOwner = plane.owner();
 			}
 		}
+		boolean namedIndexes = planes.stream().allMatch(plane -> plane.owner().supportsNamedStatementIndex());
 		return new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, mask,
-				LmdbFrontierReadPopulation.forDataset(dataset), adjacencySource, adjacencyOwner);
+				LmdbFrontierReadPopulation.select(dataset), adjacencySource, adjacencyOwner, namedIndexes);
 	}
 
 	int representedPlaneMask() {
@@ -157,7 +183,7 @@ final class LmdbFrontierReadSelection {
 		try {
 			LmdbFrontierReadSelection admitted = view.ready() && isCurrent()
 					? new LmdbFrontierReadSelection(runtime, source, transaction, dictionary, authority, planeMask,
-							mappedPopulation, adjacencySource, adjacencyOwner, view, this)
+							graphSelection, adjacencySource, adjacencyOwner, namedStatementIndexes, view, this)
 					: UNAVAILABLE;
 			return new AdmittedView(view, admitted);
 		} catch (RuntimeException | Error failure) {
@@ -179,7 +205,11 @@ final class LmdbFrontierReadSelection {
 	}
 
 	LmdbFrontierReadPopulation population() {
-		return isCurrent() ? mappedPopulation : LmdbFrontierReadPopulation.UNSUPPORTED;
+		return isCurrent() ? graphSelection.population() : LmdbFrontierReadPopulation.UNSUPPORTED;
+	}
+
+	int selectedContextLimit(boolean named) {
+		return named ? graphSelection.namedContexts() : graphSelection.defaultContexts();
 	}
 
 	long snapshotEpoch() {
@@ -190,8 +220,76 @@ final class LmdbFrontierReadSelection {
 		return isCurrent() ? planeMask : 0;
 	}
 
+	boolean supportsNamedStatementIndex() {
+		return namedStatementIndexes && isCurrent();
+	}
+
+	record SubjectDomainRead(long snapshotRevision, int planeMask) {
+	}
+
+	SubjectDomainRead subjectDomainRead() {
+		return subjectDomainRead;
+	}
+
+	boolean describeSubjectDomain(IRI predicate, Value fixedSubject, Value fixedObject,
+			PackedProviderWork work, PackedProviderMemory memory, PackedPredicateRange output) {
+		if (subjectDomainRead == null || !isCurrent()) {
+			return false;
+		}
+		if (adjacencySubjectProofs && LmdbPredicateSubjectProof.describe(authority.owners(), dictionary, predicate,
+				fixedSubject, fixedObject, work, memory, output)) {
+			return isCurrent();
+		}
+		if (!frontierSubjectProofs || fixedSubject == null || !work.tryReserveOptional(4L)
+				|| !memory.tryReserve(256L)) {
+			return false;
+		}
+		var probe = LmdbFrontierProbeFactory.probe(dictionary.valueStore(), fixedSubject, predicate, fixedObject, null,
+				planeMask, 0);
+		var admitted = probe == null ? null : openAdmittedView(runtime.statisticsService());
+		if (admitted == null) {
+			return false;
+		}
+		try (var view = admitted.view()) {
+			if (!admitted.selection().ownsAdmittedView(view)) {
+				return false;
+			}
+			var leaf = view.estimateLeaf(probe);
+			if (!LmdbFrontierLeafAnswer.answered(runtime.frontierSettings().mode(), leaf)) {
+				return false;
+			}
+			var rows = LmdbPlanningCardinality.fromFrontier(leaf.guarantee(), leaf.pointRows(),
+					leaf.lowerRows(), leaf.upperRows());
+			if (rows.certifiedBounds() && rows.upperRows() == 0.0d && isCurrent()) {
+				output.setState(PackedPredicateRange.STATE_EMPTY);
+				return true;
+			}
+			return false;
+		}
+	}
+
+	LmdbStatementSourcePlanning statementSources(org.eclipse.rdf4j.query.algebra.StatementPattern pattern, String index,
+			TripleStore.IndexCostProfile profile) {
+		if (Integer.bitCount(planeMask) != 1 || adjacencyOwner == null
+				|| graphSelection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS || !isCurrent()) {
+			return null;
+		}
+		var s = pattern.getSubjectVar();
+		var p = pattern.getPredicateVar();
+		var o = pattern.getObjectVar();
+		long subject = s.hasValue() ? adjacencySource.idOf(s.getValue(), ValuePosition.SUBJECT) : -1L;
+		long predicate = adjacencySource.idOf(p.getValue(), ValuePosition.PREDICATE);
+		long object = o.hasValue() ? adjacencySource.idOf(o.getValue(), ValuePosition.OBJECT) : -1L;
+		if (predicate <= 0L || s.hasValue() && subject <= 0L || o.hasValue() && object <= 0L) {
+			return null;
+		}
+		var quote = adjacencyOwner.statementSources(index, subject, predicate, object, profile);
+		return isCurrent() ? quote : null;
+	}
+
 	OptionalLong adjacencyStatisticsGeneration() {
-		if (adjacencyOwner == null || mappedPopulation != LmdbFrontierReadPopulation.STORE_DEFAULTS || !isCurrent()) {
+		if (adjacencyOwner == null || graphSelection.population() != LmdbFrontierReadPopulation.STORE_DEFAULTS
+				|| !isCurrent()) {
 			return OptionalLong.empty();
 		}
 		OptionalLong generation = adjacencyOwner.adjacencyStatisticsGeneration();

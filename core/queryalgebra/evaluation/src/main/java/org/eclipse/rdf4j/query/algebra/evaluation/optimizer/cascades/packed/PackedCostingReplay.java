@@ -65,6 +65,8 @@ public final class PackedCostingReplay {
 			PackedCostEstimate[] eventEstimates = new PackedCostEstimate[eventCount + 1];
 			PackedCostContext context = new PackedCostContext();
 			PackedCostEstimate estimate = new PackedCostEstimate();
+			PackedCostEstimate independentRight = null;
+			boolean sameGeneration = request.cachedContext().equals(request.currentContext());
 			int maximumPrefix = 0;
 			for (int eventId = 1; eventId <= eventCount; eventId++) {
 				maximumPrefix = Math.max(maximumPrefix, trace.prefixRelationCount(eventId));
@@ -100,6 +102,20 @@ public final class PackedCostingReplay {
 						trace.semanticScopeMaskId(eventId));
 				context.setHashJoinMasks(trace.hashLookupMaskId(eventId), trace.hashCompatibilityMaskId(eventId));
 				context.setOperatorInputs(leftRows, rightRows, leftStateId, rightStateId);
+				PackedPhysicalInput selected = trace.selectedInput(eventId);
+				context.setSelectedInput(
+						selected == null ? null : selected.reprice(trace, eventCosts, eventEstimates, eventId));
+				PackedIndependentRightCost capturedRight = trace.independentRightCost(eventId);
+				if (capturedRight != null) {
+					PackedPhysicalInput producer = capturedRight.producer();
+					requireUnchangedIndependentRight(trace, eventId, producer, eventCosts, eventEstimates,
+							sameGeneration);
+					if (independentRight == null) {
+						independentRight = new PackedCostEstimate();
+					}
+					capturedRight.restore(independentRight);
+					context.setIndependentRightCost(independentRight, producer);
+				}
 				estimate.clear();
 				restoreProviderInput(trace, eventId, estimate, currentSession, currentStateByCachedOrdinal,
 						currentRowsByCachedOrdinal);
@@ -210,6 +226,28 @@ public final class PackedCostingReplay {
 		}
 	}
 
+	private static void requireUnchangedIndependentRight(PackedCostingTrace trace, int event,
+			PackedPhysicalInput producer, double[] costs, PackedCostEstimate[] estimates, boolean sameGeneration) {
+		// A compound planner quote also contains scope corrections that cannot be derived from a local event price.
+		// Reuse the quote when its contributors agree. A changed contributor requires the planner to rebuild the quote.
+		if (producer == null) {
+			if (!sameGeneration) {
+				throw new UnavailablePriceException("independent right cost has no replay lineage for event " + event);
+			}
+			return;
+		}
+		for (int node = 0; node < producer.size(); node++) {
+			int previous = producer.costEvent(node);
+			if (previous == 0 && sameGeneration) {
+				continue;
+			}
+			if (previous <= 0 || previous >= event || estimates[previous] == null
+					|| !trace.sameIndependentRightProducer(previous, estimates[previous], costs[previous])) {
+				throw new UnavailablePriceException("independent right cost changed for replay event " + event);
+			}
+		}
+	}
+
 	/** A current replay lacks a comparable price; callers may decline reuse without treating it as provider failure. */
 	public static final class UnavailablePriceException extends PackedCheckpointRejectedException {
 		private static final long serialVersionUID = 1L;
@@ -304,9 +342,10 @@ public final class PackedCostingReplay {
 			PackedCostSession currentSession, int[] currentStateByCachedOrdinal,
 			double[] currentRowsByCachedOrdinal) {
 		trace.restoreProviderInputCost(eventId, estimate);
-		estimate.setAccess(trace.providerInputLookupMask(eventId), trace.providerInputMissingLookupMask(eventId),
+		estimate.setRetainedAccess(trace.providerInputLookupMask(eventId),
+				trace.providerInputMissingLookupMask(eventId),
 				trace.providerInputIndexPrefixLength(eventId), trace.providerInputAccessRows(eventId),
-				trace.providerInputInvocations(eventId), stringValue(trace.providerInputIndexName(eventId)),
+				trace.providerInputInvocations(eventId), trace.providerInputIndexName(eventId),
 				stringValue(trace.providerInputEstimateSource(eventId)),
 				stringValue(trace.providerInputAccessMode(eventId)));
 		estimate.setEstimateFusion(stringValue(trace.providerInputEstimateFusion(eventId)));

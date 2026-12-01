@@ -138,7 +138,15 @@ public class LmdbNativeFactorizedTailAggregationTest {
 			SailTupleQuery preparedQuery = (SailTupleQuery) conn.prepareTupleQuery(query);
 			preparedQuery.setForcedLmdbExecutionStrategy(forcedStrategy);
 			List<BindingSet> result = QueryResults.asList(preparedQuery.evaluate());
-			return result.stream().map(Object::toString).sorted().collect(Collectors.toList());
+			// binding-name order inside a row is a property of the BindingSet's backing map, not of the result
+			return result.stream()
+					.map(row -> row.getBindingNames()
+							.stream()
+							.sorted()
+							.map(name -> name + "=" + row.getValue(name))
+							.collect(Collectors.joining(";", "[", "]")))
+					.sorted()
+					.collect(Collectors.toList());
 		}
 	}
 
@@ -148,19 +156,7 @@ public class LmdbNativeFactorizedTailAggregationTest {
 
 	private void assertSameAsGeneric(String query, String forcedStrategy) {
 		List<String> nativeRows = rows(query, forcedStrategy);
-		String previous = System.getProperty(NATIVE_FLAG);
-		List<String> genericRows;
-		try {
-			System.setProperty(NATIVE_FLAG, "false");
-			genericRows = rows(query);
-		} finally {
-			if (previous == null) {
-				System.clearProperty(NATIVE_FLAG);
-			} else {
-				System.setProperty(NATIVE_FLAG, previous);
-			}
-		}
-		assertThat(nativeRows).as("native vs generic for:\n" + query).isEqualTo(genericRows);
+		assertThat(nativeRows).as("native vs generic for:\n" + query).isEqualTo(genericRows(query));
 	}
 
 	private static String star(String select, String extra) {
@@ -578,13 +574,19 @@ public class LmdbNativeFactorizedTailAggregationTest {
 				}
 			}
 			conn.commit();
-			groupFeatures = proposalFeatures(conn.prepareTupleQuery(grouped)
+			GenericPlanNode groupPlan = conn.prepareTupleQuery(grouped)
 					.explain(Explanation.Level.Telemetry)
-					.toGenericPlanNode());
-			rowFeatures = proposalFeatures(conn.prepareTupleQuery(plain)
+					.toGenericPlanNode();
+			GenericPlanNode rowPlan = conn.prepareTupleQuery(plain)
 					.explain(Explanation.Level.Telemetry)
-					.toGenericPlanNode());
+					.toGenericPlanNode();
+			groupFeatures = NativeProposalFeatures.offering(groupPlan, "factorizedTail");
+			rowFeatures = NativeProposalFeatures.offering(rowPlan, "factorizedRows");
+			assertThat(findStrategy(groupPlan)).startsWith("factorizedTail(");
+			assertThat(findStrategy(rowPlan)).contains("enumBranches=0", "countBranches=1", "existsBranches=0");
 		}
+		assertSameAsGeneric(grouped);
+		assertSameAsGeneric(plain);
 		assertThat(strategy(plain, "factorizedRows"))
 				.as("the row comparison must retain its physical COUNT suffix, not ENUM promotion work")
 				.contains("enumBranches=0", "countBranches=1", "existsBranches=0");
@@ -622,58 +624,78 @@ public class LmdbNativeFactorizedTailAggregationTest {
 				+ groupFeatures.get("parallelAggregation").getOrDefault("INDEX_SEEK", 0D))
 						.as("parallel aggregation access work: %s", groupFeatures)
 						.isGreaterThan(0D);
-		assertThat(rowFeatures).containsKey("batch");
-		assertThat(rowFeatures.get("batch").getOrDefault("SCANNED_ROW", 0D)
-				+ rowFeatures.get("batch").getOrDefault("INDEX_SEEK", 0D))
-						.as("batch access work: %s", rowFeatures)
-						.isGreaterThan(0D);
+		for (String join : List.of("batch(hashJoin)", "batch(mergeJoin)")) {
+			assertThat(rowFeatures).containsKey(join);
+			Map<String, Double> features = rowFeatures.get(join);
+			// Each input contains 9,000 bulk triples, in addition to the small fixture.
+			assertThat(features.getOrDefault("SCANNED_ROW", 0D)).as("%s scans both inputs", join)
+					.isGreaterThanOrEqualTo(18_000D);
+			assertThat(features.getOrDefault("DECODED_ROW", 0D)).as("%s decodes both inputs", join)
+					.isGreaterThanOrEqualTo(18_000D);
+			assertThat(features.getOrDefault("INDEX_SEEK", 0D)).as("%s opens both inputs", join)
+					.isGreaterThanOrEqualTo(2D);
+		}
+		Map<String, Double> hash = rowFeatures.get("batch(hashJoin)");
+		assertThat(hash.getOrDefault("HASH_BUILD_ROW", 0D)).isGreaterThanOrEqualTo(9_000D);
+		assertThat(hash.getOrDefault("HASH_PROBE", 0D)).isGreaterThanOrEqualTo(9_000D);
 	}
 
 	@Test
 	public void orderedFactorizedTopKQuotesItsSortAndOnlyTheLimitedExpansion() throws Exception {
-		String query = "PREFIX ex: <" + EX + ">\n"
-				+ "SELECT ?s ?a ?b WHERE { ?s ex:p1 ?a . ?s ex:p2 ?b . } ORDER BY ?s LIMIT 10";
+		String join = "PREFIX ex: <" + EX + ">\nSELECT ?s ?a ?b WHERE { ?s ex:p1 ?a . ?s ex:p2 ?b . }";
+		String query = join + " ORDER BY ?s LIMIT 10";
 		List<CapturedDecision> decisions = new ArrayList<>();
 		List<Selected> selections = new ArrayList<>();
-		// This emitted-slot order cannot stream from the all-pattern IR join. Its sole specialist still has a quote,
-		// even though the compact telemetry feature metric records only decisions with multiple admitted rivals.
+		List<String> actualRows;
+		// The general sorts consume joined rows. The factorized sort orders the prefix before it expands the tail.
 		String previousInterpreter = System.setProperty("rdf4j.lmdb.kernelInterpreter.enabled", "true");
 		try (AutoCloseable capture = LmdbNativeDecisionTestAccess.captureGroups(decisions);
-				AutoCloseable selected = LmdbNativeDecisionTestAccess.captureSelections(selections);
-				SailRepositoryConnection conn = repository.getConnection()) {
-			conn.prepareTupleQuery(query).explain(Explanation.Level.Telemetry);
+				AutoCloseable selected = LmdbNativeDecisionTestAccess.captureSelections(selections)) {
+			actualRows = rows(query);
 		} finally {
 			restoreProperty("rdf4j.lmdb.kernelInterpreter.enabled", previousInterpreter);
 		}
 		List<CapturedDecision> ordered = decisions.stream()
 				.filter(decision -> decision.point().equals("ORDER"))
 				.toList();
-		assertThat(ordered).as("one actual ORDER decision, including a singleton admission").hasSize(1);
-		assertThat(ordered.getFirst().candidates()).extracting(Captured::id).containsExactly("orderedFactorizedTopK");
-		Captured offer = ordered.getFirst().candidates().getFirst();
-		assertThat(offer.admitted()).isTrue();
+		assertThat(ordered).as("one decision prices all eligible ORDER implementations").hasSize(1);
+		List<Captured> offers = ordered.getFirst().candidates();
+		assertThat(offers).extracting(Captured::id)
+				.containsExactlyInAnyOrder("orderedTopK", "orderedFullSort", "orderedFactorizedTopK");
+		List<String> names = LmdbNativeDecisionTestAccess.featureNames();
+		for (Captured offer : offers) {
+			assertThat(offer.admitted()).as("%s admission", offer.id()).isTrue();
+			assertThat(offer.expectedFeatures()).hasSize(names.size());
+			Map<String, Double> features = new LinkedHashMap<>();
+			for (int i = 0; i < names.size(); i++) {
+				features.put(names.get(i), offer.expectedFeatures()[i]);
+			}
+			assertThat(features.get("SORT_N_LOG2_N")).as("%s sort work", offer.id()).isPositive();
+			assertThat(features.get("INDEX_SEEK")).as("%s input seeks", offer.id()).isPositive();
+			assertThat(features.get("SCANNED_ROW")).as("%s input scans", offer.id()).isPositive();
+			assertThat(features.get("DECODED_ROW")).as("%s input decodes", offer.id()).isPositive();
+			assertThat(features.get("OUTPUT_MATERIALIZATION")).as("%s output limit", offer.id()).isEqualTo(10D);
+			if (offer.id().equals("orderedFactorizedTopK")) {
+				assertThat(features.get("GENERATED_ROW")).as("only the limited tail is expanded").isEqualTo(10D);
+			} else {
+				assertThat(features.get("INTERPRETED_ROW")).as("%s joined input", offer.id()).isPositive();
+			}
+		}
+		assertThat(offers).filteredOn(Captured::winner)
+				.extracting(Captured::id)
+				.containsExactly("orderedFactorizedTopK");
 		assertThat(selections).filteredOn(selection -> selection.point().equals("ORDER"))
 				.singleElement()
-				.satisfies(selection -> assertThat(selection.id()).isEqualTo("orderedFactorizedTopK"));
-		Map<String, Double> topK = new LinkedHashMap<>();
-		List<String> names = LmdbNativeDecisionTestAccess.featureNames();
-		assertThat(offer.expectedFeatures()).hasSize(names.size());
-		for (int i = 0; i < names.size(); i++) {
-			topK.put(names.get(i), offer.expectedFeatures()[i]);
-		}
-		// The prefix enters a bounded heap and only the first 10 rows are expanded. These are the exact offer's
-		// feature counts, not a rival's input-only quote or a fabricated second admission.
-		assertThat(topK.getOrDefault("SORT_N_LOG2_N", 0D)).as("top-k sort: %s", topK).isGreaterThan(0D);
-		assertThat(topK.getOrDefault("GENERATED_ROW", 0D)).as("top-k expansion: %s", topK)
-				.isLessThanOrEqualTo(10D);
-		assertThat(topK.getOrDefault("INDEX_SEEK", 0D) + topK.getOrDefault("SCANNED_ROW", 0D))
-				.as("top-k access: %s", topK)
-				.isGreaterThan(0D);
-	}
-
-	/** {@code strategy -> feature -> expected count} from the explain metric. */
-	private static Map<String, Map<String, Double>> proposalFeatures(GenericPlanNode plan) {
-		return NativeProposalFeatures.first(plan);
+				.satisfies(selection -> {
+					assertThat(selection.id()).isEqualTo("orderedFactorizedTopK");
+					assertThat(offers).filteredOn(offer -> !offer.id().equals(selection.id()))
+							.allSatisfy(rival -> assertThat(rival.expectedNanos())
+									.isGreaterThan(selection.quote().expectedNanos()));
+				});
+		// ORDER BY ?s permits any ten of the twelve tied solutions from the first hub.
+		List<String> firstHub = genericRows(join + " VALUES ?s { ex:hub1 }");
+		assertThat(firstHub).hasSize(12).doesNotHaveDuplicates();
+		assertThat(actualRows).hasSize(10).doesNotHaveDuplicates().isSubsetOf(firstHub);
 	}
 
 	@Test

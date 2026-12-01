@@ -325,6 +325,13 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder statementOrder, Resource subj, IRI pred,
 			Value obj, Resource... contexts) throws SailException {
+		return getOrderedStatements(null, statementOrder, subj, pred, obj, contexts);
+	}
+
+	@Override
+	public CloseableIteration<? extends Statement> getOrderedStatements(StatementPattern pattern,
+			StatementOrder statementOrder,
+			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 
 		CloseableIteration<? extends Statement> iteration1 = null;
 		CloseableIteration<? extends Statement> iteration2 = null;
@@ -333,8 +340,8 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 			if (comparator == null) {
 				throw new SailException("Statement ordering not supported by " + getClass().getSimpleName());
 			}
-			iteration1 = dataset1.getStatements(statementOrder, subj, pred, obj, contexts);
-			iteration2 = dataset2.getStatements(statementOrder, subj, pred, obj, contexts);
+			iteration1 = dataset1.getOrderedStatements(pattern, statementOrder, subj, pred, obj, contexts);
+			iteration2 = dataset2.getOrderedStatements(pattern, statementOrder, subj, pred, obj, contexts);
 			Comparator<Statement> cmp = statementOrder.getComparator(comparator);
 			CloseableIteration<? extends Statement> union = DualUnionIteration.getWildcardInstance(cmp, iteration1,
 					iteration2);

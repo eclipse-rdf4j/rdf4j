@@ -55,6 +55,7 @@ final class PackedJoinEnumerator {
 		private final byte[] evidenceDispositions;
 		private final byte[] physicalImplementations;
 		private final byte[] exactStateKeys;
+		private final boolean alternateFilterSchedules;
 
 		private CompletedCorrelatedLattice(int sourceRootRelationId, int semanticScopeId, int executionDomainId,
 				int[] factors,
@@ -68,7 +69,7 @@ final class PackedJoinEnumerator {
 				int[] resetContributionRelationIds, double[] resetContributionRows,
 				int[] transitionMetadataIds, int[] operatorMetadataIds, int[] costEventIds,
 				byte[] evidenceGuarantees, byte[] evidenceDispositions, byte[] physicalImplementations,
-				byte[] exactStateKeys) {
+				byte[] exactStateKeys, boolean alternateFilterSchedules) {
 			this.sourceRootRelationId = sourceRootRelationId;
 			this.semanticScopeId = semanticScopeId;
 			this.executionDomainId = executionDomainId;
@@ -98,6 +99,7 @@ final class PackedJoinEnumerator {
 			this.evidenceDispositions = evidenceDispositions;
 			this.physicalImplementations = physicalImplementations;
 			this.exactStateKeys = exactStateKeys;
+			this.alternateFilterSchedules = alternateFilterSchedules;
 		}
 	}
 
@@ -658,9 +660,7 @@ final class PackedJoinEnumerator {
 				double appendedContributionRows, int evidenceStateId, int transitionMetadataId,
 				int operatorMetadataId, int costEventId, int physicalImplementation, int continuationContextId,
 				int exactContinuationIdentityId, int costCompletionId) {
-			if (continuationContextId <= 0 && exactContinuationIdentityId <= 0) {
-				throw new IllegalArgumentException("contextual wide state requires a continuation context");
-			}
+			// With both optional identities absent, appendState compares the actual children and leaf occurrence.
 			return appendState(nodeSetId, leftChildStateId, rightChildStateId, leafFactorOrdinal, leafWinnerId,
 					outputRows, cost, appendedContributionRows, evidenceStateId, transitionMetadataId,
 					operatorMetadataId, costEventId, physicalImplementation, continuationContextId,
@@ -782,8 +782,10 @@ final class PackedJoinEnumerator {
 		private int findEquivalentContextual(int nodeSetId, int continuationContextId,
 				int exactContinuationIdentityId, int evidenceStateId, double outputRows, double cost,
 				double appendedContributionRows, int physicalImplementation, int costCompletionId) {
-			if (continuationContextId <= 0 && exactContinuationIdentityId <= 0) {
-				throw new IllegalArgumentException("contextual wide lookup requires a continuation context");
+			if (continuationContextId == 0 && exactContinuationIdentityId == 0) {
+				// A context-only probe cannot certify equality of physical inputs. The subsequent append
+				// owns the complete child structure and can deduplicate it there.
+				return 0;
 			}
 			return findEquivalent(nodeSetId, 0, 0, -1, 0, continuationContextId, exactContinuationIdentityId,
 					evidenceStateId, outputRows, cost, appendedContributionRows, physicalImplementation,
@@ -1916,6 +1918,7 @@ final class PackedJoinEnumerator {
 	private double dependentReopenFixedWork;
 	private PackedJoinHypergraph resumedFactorGraph;
 	private PackedJoinHypergraph resumedCorrelatedGraph;
+	private boolean observesPhysicalOrder;
 	private int[] resumedCorrelatedLegalExtensions;
 
 	PackedJoinEnumerator(PackedQuery query, PackedMemo memo, double[] selectedRowsByGroup,
@@ -2040,6 +2043,8 @@ final class PackedJoinEnumerator {
 
 	int optimize(int rootRelationId) {
 		long workStart = budget.workUnits();
+		boolean previousObservation = observesPhysicalOrder;
+		observesPhysicalOrder = memo.physicallyObservedGroup(memo.logicalGroupId(rootRelationId));
 		try {
 			return optimizeRegion(rootRelationId);
 		} catch (PackedProviderWork.Exhausted refused) {
@@ -2050,6 +2055,8 @@ final class PackedJoinEnumerator {
 			 */
 			absorbProviderStop(refused);
 			return saturatedInt(budget.workUnits() - workStart);
+		} finally {
+			observesPhysicalOrder = previousObservation;
 		}
 	}
 
@@ -2153,6 +2160,8 @@ final class PackedJoinEnumerator {
 				|| !inheritedPrefixSafe(rootRelationId)) {
 			return defaultWinnerId;
 		}
+		boolean previousObservation = observesPhysicalOrder;
+		observesPhysicalOrder = memo.physicallyObservedGroup(rootGroupId, true);
 		try {
 			if (query.relOperator(rootRelationId) == PackedRelOp.FILTER) {
 				return contextualizeEquivalentAccessPaths(rootRelationId, defaultWinnerId, prefixRelations,
@@ -2210,6 +2219,8 @@ final class PackedJoinEnumerator {
 			// Abandon the contextual candidate; the context-free incumbent stays the factor's winner.
 			absorbProviderStop(refused);
 			return defaultWinnerId;
+		} finally {
+			observesPhysicalOrder = previousObservation;
 		}
 	}
 
@@ -2501,8 +2512,47 @@ final class PackedJoinEnumerator {
 		}
 		contextualFactorWorkUnits = nestedWorkUnits + 1;
 
+		int winner = priceContextualUnary(relationId, defaultWinnerId, childWinnerId, inputContextId, prefixRelations,
+				prefixCount, prefixRows, prefixEvidenceStateId, bindingLayoutId, correlationMaskId,
+				semanticScopeMaskId);
+		if (observesPhysicalOrder || costSession.wantsCorrelatedInputAlternatives(relationId)) {
+			for (int alternate = memo.firstExactContinuationWinner(childGroupId, memo.anyPropertyId(), 0,
+					inputContextId, 0); alternate != 0; alternate = memo.nextExactContinuationWinner(alternate)) {
+				if (alternate == childWinnerId) {
+					continue;
+				}
+				if (!budget.tryConsume()) {
+					break;
+				}
+				priceContextualUnary(relationId, defaultWinnerId, alternate, inputContextId, prefixRelations,
+						prefixCount,
+						prefixRows, prefixEvidenceStateId, bindingLayoutId, correlationMaskId, semanticScopeMaskId);
+				contextualFactorWorkUnits++;
+			}
+			int chosen = memo.findWinner(groupId, memo.anyPropertyId(), 0, inputContextId, 0);
+			if (chosen != 0) {
+				return chosen;
+			}
+		}
+		return winner;
+	}
+
+	private int priceContextualUnary(int relationId, int defaultWinnerId, int childWinnerId, int inputContextId,
+			int[] prefixRelations, int prefixCount, double prefixRows, int prefixEvidenceStateId,
+			int bindingLayoutId, int correlationMaskId, int semanticScopeMaskId) {
+		int groupId = memo.logicalGroupId(relationId);
+		int childGroupId = memo.winnerGroupId(childWinnerId);
 		double childRows = memo.winnerOutputRows(childWinnerId);
 		double outputRows = childRows;
+		if (query.relOperator(relationId) == PackedRelOp.SLICE) {
+			int payload = query.relPayload(relationId);
+			if (query.sliceLimit(payload) == 0L || prefixRows == 0.0d) {
+				outputRows = 0.0d;
+			} else if (prefixCount == 0 && prefixRows == 1.0d) {
+				outputRows = query.sliceOutputRows(payload, childRows);
+			}
+			// A total over a correlated outer bag does not determine each invocation's OFFSET or LIMIT.
+		}
 		/*
 		 * A context-free parent's total minus a context-free child's total is not a unary cost function. Either winner
 		 * can change when another continuation is explored, and its local work was priced for different rows. Apply the
@@ -2527,7 +2577,22 @@ final class PackedJoinEnumerator {
 		resetInheritedCostContext(prefixRelations, prefixCount, prefixRows, prefixEvidenceStateId, bindingLayoutId,
 				correlationMaskId, semanticScopeMaskId);
 		costContext.setOperatorInputs(childRows, Double.NaN, winnerEvidenceStateId(childWinnerId), 0);
+		if (costSession.wantsSelectedInput(relationId)) {
+			costContext.setSelectedInput(PackedPhysicalInput.captureConsumer(memo, query, childWinnerId, budget,
+					costSession.wantsCorrelatedInputAlternatives(relationId), providerWork));
+		}
 		costSession.refineOperator(relationId, costContext, costEstimate);
+		int pricedChild = childWinnerId;
+		if (costEstimate.unaryBoundaryRelationId() != 0) {
+			pricedChild = memo.unaryBoundaryWinner(relationId, childWinnerId, costEstimate.unaryBoundaryRelationId());
+			if (pricedChild == 0) {
+				return defaultWinnerId;
+			}
+			childWork = contextualChildWork(pricedChild, prefixRows, inputContextId);
+			if (!finiteNonNegative(childWork)) {
+				return defaultWinnerId;
+			}
+		}
 		if (finiteNonNegative(costEstimate.outputRows())) {
 			outputRows = costEstimate.outputRows();
 		}
@@ -2535,7 +2600,7 @@ final class PackedJoinEnumerator {
 			totalWork = refinedOperatorWork(childWork, costEstimate);
 			if (costEstimate.hasExplicitPhysicalCost()
 					&& costEstimate.costScope() == PackedCostEstimate.CostScope.LOCAL) {
-				memo.addWinnerPhysicalCost(childWinnerId, costEstimate, inputContextId, prefixRows);
+				memo.addWinnerPhysicalCost(pricedChild, costEstimate, inputContextId, prefixRows);
 			}
 		}
 		if (costEstimate.hasExplicitPhysicalCost()) {
@@ -2942,6 +3007,10 @@ final class PackedJoinEnumerator {
 					lattice.transitionMetadataIds, lattice.operatorMetadataIds, lattice.costEventIds,
 					lattice.evidenceGuarantees, lattice.evidenceDispositions, lattice.physicalImplementations);
 			recordCompletedCorrelatedCoverage(rootFilterRelationId, lattice, targetFactorSet, targetFilterSet);
+			if (lattice.alternateFilterSchedules && targetFactors.length > 1
+					&& memo.physicallyObservedGroup(memo.logicalGroupId(rootFilterRelationId))) {
+				budget.markUnavailableCostComparison();
+			}
 			correlatedLatticeReuses++;
 			return true;
 		}
@@ -4260,6 +4329,12 @@ final class PackedJoinEnumerator {
 		int[] legalExtensions = retainedLegalExtensions != null
 				? retainedLegalExtensions
 				: dphypSingletonExtensions(hypergraph);
+		boolean alternateFilterSchedules = hasAlternateFilterSchedules(states.fullSet, filters.length, legalExtensions);
+		if (alternateFilterSchedules && memo.physicallyObservedGroup(memo.logicalGroupId(rootFilterRelationId))) {
+			// A scalar lattice certifies its best terminal. It does not expose every legal predicate placement
+			// as a complete physical input for a parent that prices the placement itself.
+			budget.markUnavailableCostComparison();
+		}
 		int inputFilterSet = semanticFilterSet(inputJoinRelationId, filters);
 		boolean providerStopped = false;
 		long stopWorkStart = budget.workUnits();
@@ -4488,7 +4563,7 @@ final class PackedJoinEnumerator {
 					states.resetContributionRelationIds, states.resetContributionRows,
 					states.transitionMetadataIds, states.operatorMetadataIds, states.costEventIds,
 					states.evidenceGuarantees, states.evidenceDispositions, states.physicalImplementations,
-					states.exactStateKeys);
+					states.exactStateKeys, alternateFilterSchedules);
 			completedCorrelatedLattices[completedCorrelatedLatticeCount++] = completedLattice;
 			recordCompletedCorrelatedCoverage(rootFilterRelationId, completedLattice, states.fullSet,
 					states.fullFilterSet);
@@ -4991,7 +5066,7 @@ final class PackedJoinEnumerator {
 		if (completeFrontier) {
 			return true;
 		}
-		if (budget.workLimitReached() || budget.deadlineReached() || budget.resourceLimitReached()) {
+		if (budget.traversalLimitReached()) {
 			return false;
 		}
 		throw new PackedMemoInvariantException("correlated DPhyp target was unreachable: factors="
@@ -5403,7 +5478,7 @@ final class PackedJoinEnumerator {
 			double candidateWork = costScheduledFilterImplementation(alternativeId, filterRelationId,
 					prefixRelations, prefixContributionRows, prefixCount, inputRows, inputWork,
 					inputEvidenceStateId, semanticScopeMaskId, candidateEstimate, parentCompletion);
-			if (!selectedTypedAlternative || candidateWork < bestWork) {
+			if (!selectedTypedAlternative || Double.compare(candidateWork, bestWork) < 0) {
 				bestWork = candidateWork;
 				selectedTypedAlternative = true;
 				copyEstimate(candidateEstimate, costEstimate);
@@ -5436,6 +5511,8 @@ final class PackedJoinEnumerator {
 			PackedDependentSubqueryCosting.publishContextualPlanInputs(query, memo, filterRelationId,
 					prefixRelations, prefixContributionRows, prefixCount, inputRows, inputEvidenceStateId, 0, 0,
 					semanticScopeMaskId, estimate);
+			PackedDependentSubqueryCosting.publishIndependentMinusRight(query, memo, implementationRelationId,
+					costContext, costSession);
 			costSession.refineOperator(implementationRelationId, costContext, estimate);
 			memo.captureUnaryPhysicalCost(estimate, costContext, parentCompletion);
 			boolean componentRefinement = estimate.hasComponentOutputRows();
@@ -5643,7 +5720,7 @@ final class PackedJoinEnumerator {
 			return 0;
 		}
 		// A deadline past which nothing priced is retained asks whether this region's stop would publish a priced plan.
-		budget.enterRegion(rootRelationId, () -> publishesPricedDenseTerminal(rootRelationId, states));
+		budget.enterRegion(rootRelationId, () -> retainsPricedDenseRegion(rootRelationId, states));
 		try {
 			return optimizeDense(rootRelationId, factors, fixedFirstOrdinal, states);
 		} finally {
@@ -5671,11 +5748,23 @@ final class PackedJoinEnumerator {
 		int workUnits = 0;
 		long workStart = budget.workUnits();
 		boolean providerStopped = false;
+		// The legality table contains actual DPhyp moves in this region. A shared assured VALUES binding
+		// can turn the next access into a keyed lookup. Protect the seed that tries these moves, including
+		// its provider work, then release the allowance before unrestricted lattice exploration.
+		boolean pendingLookup = budget.autoSearchEnabled()
+				&& hasLegalFiniteLookup(factors, fixedFirstOrdinal, legalExtensions);
+		if (pendingLookup) {
+			budget.queueOpportunity();
+		}
 		try {
 			workUnits = costSession == null || factorCount == 2
 					? 0
 					: seedDenseCostedIncumbent(rootRelationId, factors, fixedFirstOrdinal, states, legalExtensions,
 							prefixRelations, prefixContributionRows);
+			if (pendingLookup && factorCount > 2) {
+				budget.finishOpportunity();
+				pendingLookup = false;
+			}
 			boolean boundedBushyTurnTaken = false;
 			if (budget.isBounded() && costSession != null && factorCount >= 4
 					&& states.bestStateIds[states.fullSet] != 0 && !budget.resourceLimitReached()) {
@@ -5713,7 +5802,7 @@ final class PackedJoinEnumerator {
 					}
 					int subset = states.subsets[stateId];
 					int bestTerminalStateId = states.bestStateIds[states.fullSet];
-					if (bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
+					if (!observesPhysicalOrder && bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
 							&& states.costs[stateId] > states.costs[bestTerminalStateId]) {
 						break;
 					}
@@ -5734,7 +5823,7 @@ final class PackedJoinEnumerator {
 						}
 						bestTerminalStateId = states.bestStateIds[states.fullSet];
 					}
-					if (subset == states.fullSet && bestTerminalStateId != 0
+					if (!observesPhysicalOrder && subset == states.fullSet && bestTerminalStateId != 0
 							&& pendingStates.minimumCost() > states.costs[bestTerminalStateId]) {
 						break;
 					}
@@ -5791,6 +5880,9 @@ final class PackedJoinEnumerator {
 			providerStopped = true;
 			workUnits = Math.max(workUnits, saturatedInt(budget.workUnits() - workStart));
 		}
+		if (pendingLookup) {
+			budget.finishOpportunity();
+		}
 		int terminalStateId = states.bestStateIds[states.fullSet];
 		if (terminalStateId == 0 || states.parentStateIds[terminalStateId] == 0) {
 			// The greedy fallback costs new candidates; after a provider stop only retained states may be published.
@@ -5801,29 +5893,73 @@ final class PackedJoinEnumerator {
 				emitDenseWinner(rootRelationId, factors, terminalStateId, states.parentStateIds,
 						states.appendedFactorBits);
 			} else {
-				emitRetainedDenseWinner(rootRelationId, factors, terminalStateId, states.rows, states.costs,
-						states.evidenceStateIds, states.parentStateIds, states.rightChildStateIds,
-						states.contextualRightWinnerIds, states.prefixSnapshotIds,
-						states.appendedFactorBits,
-						states.appendedFactorWinnerIds,
-						states.appendedContributionRows, states.transitionMetadataIds, states.operatorMetadataIds,
-						states.physicalImplementations);
+				emitRetainedDenseTerminal(rootRelationId, factors, states, terminalStateId);
+				if (observesPhysicalOrder) {
+					for (int state = states.firstActive(states.fullSet); state != 0; state = states
+							.nextActive(states.nextSubsetStateIds[state])) {
+						if (state == terminalStateId) {
+							continue;
+						}
+						if (!admitObservedTerminal(factorCount)) {
+							break;
+						}
+						emitRetainedDenseTerminal(rootRelationId, factors, states, state);
+					}
+				}
 			}
 		}
 		return workUnits;
 	}
 
+	private boolean hasLegalFiniteLookup(int[] factors, int fixedFirst, int[] legalExtensions) {
+		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
+			int prefix = factors[ordinal];
+			if ((fixedFirst >= 0 && ordinal != fixedFirst)
+					|| query.relOperator(prefix) != PackedRelOp.BINDING_SET_ASSIGNMENT) {
+				continue;
+			}
+			int prefixBit = 1 << ordinal;
+			for (int moves = legalExtensions[prefixBit] & ~prefixBit; moves != 0; moves &= moves - 1) {
+				int next = factors[Integer.numberOfTrailingZeros(moves)];
+				if (query.relOperator(next) == PackedRelOp.STATEMENT_PATTERN
+						&& query.masksIntersect(query.relAssuredMaskId(prefix), query.relOutputMaskId(next))) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	/** Whether this region's retained complete candidate is published as the region's winner when its search ends. */
+	private void emitRetainedDenseTerminal(int rootRelation, int[] factors, DenseJoinStates states, int terminal) {
+		emitRetainedDenseWinner(rootRelation, factors, terminal, states.rows, states.costs, states.evidenceStateIds,
+				states.parentStateIds, states.rightChildStateIds, states.contextualRightWinnerIds,
+				states.prefixSnapshotIds,
+				states.appendedFactorBits, states.appendedFactorWinnerIds, states.appendedContributionRows,
+				states.transitionMetadataIds, states.operatorMetadataIds, states.physicalImplementations);
+	}
+
+	private boolean admitObservedTerminal(int factors) {
+		// Materialization walks up to 2n-1 nodes and recovers each prefix of this concrete implementation.
+		long nodes = 2L * factors - 1;
+		return budget.tryReserve(nodes * (1L + factors))
+				&& budget.tryReserveBytes(32L + nodes * (192L + 16L * factors));
+	}
+
 	private boolean publishesDenseTerminal(int rootRelationId, DenseJoinStates states, int terminalStateId) {
 		return costSession != null || states.costs[terminalStateId] < memo.winnerTotalCost(
 				memo.findWinner(memo.logicalGroupId(rootRelationId), memo.anyPropertyId(), 0, 0, 0));
 	}
 
 	/**
-	 * Whether the region's search, if it stopped now, would publish a priced complete candidate: the same retained
-	 * terminal and the same publication condition that the end of {@link #optimizeDense} uses. Constant time.
+	 * A stopped region can use its already published memo winner, even before its first full-set DP state exists.
+	 * Otherwise it needs the same complete, priced terminal that the end of {@link #optimizeDense} would publish.
 	 */
-	private boolean publishesPricedDenseTerminal(int rootRelationId, DenseJoinStates states) {
+	private boolean retainsPricedDenseRegion(int rootRelationId, DenseJoinStates states) {
+		int incumbent = memo.findWinner(memo.logicalGroupId(rootRelationId), memo.anyPropertyId(), 0, 0, 0);
+		if (incumbent != 0 && Double.isFinite(memo.winnerTotalCost(incumbent))) {
+			return true;
+		}
 		int terminalStateId = states.bestStateIds[states.fullSet];
 		return terminalStateId != 0 && states.parentStateIds[terminalStateId] != 0
 				&& Double.isFinite(states.costs[terminalStateId])
@@ -5889,12 +6025,12 @@ final class PackedJoinEnumerator {
 				}
 				int subset = states.subsets[stateId];
 				int bestTerminalStateId = states.bestStateIds[states.fullSet];
-				if (bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
+				if (!observesPhysicalOrder && bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
 						&& states.costs[stateId] > states.costs[bestTerminalStateId]) {
 					break;
 				}
 				if (subset == states.fullSet) {
-					if (bestTerminalStateId != 0
+					if (!observesPhysicalOrder && bestTerminalStateId != 0
 							&& pendingStates.minimumCost() > states.costs[bestTerminalStateId]) {
 						break;
 					}
@@ -5940,10 +6076,26 @@ final class PackedJoinEnumerator {
 		if (terminalStateId == 0 || states.parentStateIds[terminalStateId] == 0) {
 			return defaultWinnerId;
 		}
-		return emitRetainedDenseContextualWinner(rootRelationId, factors, terminalStateId, states,
+		int winner = emitRetainedDenseContextualWinner(rootRelationId, factors, terminalStateId, states,
 				inheritedRelations, inheritedContributionRows, inheritedCount, inheritedRows,
 				inheritedEvidenceStateId, bindingLayoutId, correlationMaskId, semanticScopeMaskId,
 				inheritedCostEventId, inputContextId);
+		if (observesPhysicalOrder) {
+			for (int state = states.firstActive(states.fullSet); state != 0; state = states
+					.nextActive(states.nextSubsetStateIds[state])) {
+				if (state == terminalStateId) {
+					continue;
+				}
+				if (!admitObservedTerminal(factors.length + inheritedCount)) {
+					break;
+				}
+				winner = emitRetainedDenseContextualWinner(rootRelationId, factors, state, states,
+						inheritedRelations, inheritedContributionRows, inheritedCount, inheritedRows,
+						inheritedEvidenceStateId,
+						bindingLayoutId, correlationMaskId, semanticScopeMaskId, inheritedCostEventId, inputContextId);
+			}
+		}
+		return winner;
 	}
 
 	private int costDenseInheritedSingleton(int[] factors, DenseJoinStates states, int factorOrdinal,
@@ -6138,7 +6290,7 @@ final class PackedJoinEnumerator {
 			return;
 		}
 		int incumbentStateId = states.bestStateIds[states.fullSet];
-		if (incumbentStateId != 0 && candidateCost > states.costs[incumbentStateId]) {
+		if (!observesPhysicalOrder && incumbentStateId != 0 && candidateCost > states.costs[incumbentStateId]) {
 			return;
 		}
 		int evidenceStateId = physicalJoinEstimate.evidenceStateId() != 0
@@ -6208,8 +6360,7 @@ final class PackedJoinEnumerator {
 		if (stopped) {
 			budget.recordExhaustedWorkStop();
 		}
-		if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached()
-				&& !budget.deadlineReached()) {
+		if (stopped && !budget.traversalLimitReached()) {
 			throw new PackedMemoInvariantException(
 					"contextual dense bushy DPhyp traversal stopped without a search limit");
 		}
@@ -6264,7 +6415,7 @@ final class PackedJoinEnumerator {
 			for (int rightStateId = states.firstActive(rightSubset); rightStateId != 0; rightStateId = states
 					.nextActive(states.nextSubsetStateIds[rightStateId])) {
 				int incumbentStateId = states.bestStateIds[states.fullSet];
-				double incumbentCost = incumbentStateId == 0
+				double incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 						? Double.POSITIVE_INFINITY
 						: states.costs[incumbentStateId];
 				if (saturatedAdd(states.costs[leftStateId], states.costs[rightStateId], 0.0d) > incumbentCost) {
@@ -6416,12 +6567,12 @@ final class PackedJoinEnumerator {
 				}
 				int nodeSetId = states.nodeSetIds[stateId];
 				int bestTerminalStateId = states.best(fullNodeSetId);
-				if (bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
+				if (!observesPhysicalOrder && bestTerminalStateId != 0 && !pendingStates.hasUnavailableCost()
 						&& states.costs[stateId] > states.costs[bestTerminalStateId]) {
 					break;
 				}
 				if (nodeSetId == fullNodeSetId) {
-					if (bestTerminalStateId != 0
+					if (!observesPhysicalOrder && bestTerminalStateId != 0
 							&& pendingStates.minimumCost() > states.costs[bestTerminalStateId]) {
 						break;
 					}
@@ -6465,10 +6616,25 @@ final class PackedJoinEnumerator {
 		if (terminalStateId == 0 || states.leftChildStateIds[terminalStateId] == 0) {
 			return defaultWinnerId;
 		}
-		return emitRetainedWideContextualWinner(rootRelationId, factors, terminalStateId, states,
+		int winner = emitRetainedWideContextualWinner(rootRelationId, factors, terminalStateId, states,
 				inheritedRelations, inheritedContributionRows, inheritedCount, inheritedRows,
 				inheritedEvidenceStateId, bindingLayoutId, correlationMaskId, semanticScopeMaskId,
 				inheritedCostEventId, inputContextId);
+		if (observesPhysicalOrder) {
+			for (int state = states.first(fullNodeSetId); state != 0; state = states.next(state)) {
+				if (state == terminalStateId) {
+					continue;
+				}
+				if (!admitObservedTerminal(factors.length + inheritedCount)) {
+					break;
+				}
+				winner = emitRetainedWideContextualWinner(rootRelationId, factors, state, states,
+						inheritedRelations, inheritedContributionRows, inheritedCount, inheritedRows,
+						inheritedEvidenceStateId,
+						bindingLayoutId, correlationMaskId, semanticScopeMaskId, inheritedCostEventId, inputContextId);
+			}
+		}
+		return winner;
 	}
 
 	private static int cheaperWideTransition(WideJoinStates states, int parentStateId, int factorOrdinal,
@@ -6540,7 +6706,7 @@ final class PackedJoinEnumerator {
 		}
 		int costEventId = winnerCostEventId(factorWinnerId);
 		int exactContinuationIdentityId = exactContinuationIdentity(costEstimate);
-		int continuationContextId = exactContinuationIdentityId == 0
+		int continuationContextId = exactContinuationIdentityId == 0 && !observesPhysicalOrder
 				? internWideContinuationContext(prefixRelations, prefixContributionRows, prefixCount,
 						factorRelationId, factorContributionRows, outputRows, evidenceStateId, bindingLayoutId,
 						correlationMaskId, semanticScopeMaskId, costEventId)
@@ -6643,7 +6809,7 @@ final class PackedJoinEnumerator {
 		stampPhysicalJoinAlternativeCosts(alternativePhysicalJoinEstimate, dependentCost, hashCost);
 		stampPhysicalJoinAlternativeCosts(independentPhysicalJoinEstimate, dependentCost, hashCost);
 		int incumbentStateId = states.best(fullNodeSetId);
-		double incumbentCost = incumbentStateId == 0
+		double incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 				? Double.POSITIVE_INFINITY
 				: states.costs[incumbentStateId];
 		boolean requiresHash = runtimeRequiresIndependentHashJoin(prefixRelations, prefixCount, factorRelationId);
@@ -6673,7 +6839,7 @@ final class PackedJoinEnumerator {
 				? physicalJoinEstimate.evidenceStateId()
 				: costEstimate.evidenceStateId();
 		int exactContinuationIdentityId = exactContinuationIdentity(physicalJoinEstimate);
-		int continuationContextId = exactContinuationIdentityId == 0
+		int continuationContextId = exactContinuationIdentityId == 0 && !observesPhysicalOrder
 				? internWideContinuationContext(prefixRelations, prefixContributionRows, prefixCount,
 						factors[factorOrdinal], factorContributionRows, candidateRows, evidenceStateId,
 						bindingLayoutId, correlationMaskId, semanticScopeMaskId,
@@ -6748,8 +6914,7 @@ final class PackedJoinEnumerator {
 		if (stopped) {
 			budget.recordExhaustedWorkStop();
 		}
-		if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached()
-				&& !budget.deadlineReached()) {
+		if (stopped && !budget.traversalLimitReached()) {
 			throw new PackedMemoInvariantException(
 					"contextual wide bushy DPhyp traversal stopped without a search limit");
 		}
@@ -6807,7 +6972,7 @@ final class PackedJoinEnumerator {
 			for (int rightStateId = states
 					.first(rightNodeSetId); rightStateId != 0; rightStateId = states.next(rightStateId)) {
 				int incumbentStateId = states.best(fullNodeSetId);
-				double incumbentCost = incumbentStateId == 0
+				double incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 						? Double.POSITIVE_INFINITY
 						: states.costs[incumbentStateId];
 				if (saturatedAdd(states.costs[leftStateId], states.costs[rightStateId], 0.0d) > incumbentCost) {
@@ -6847,7 +7012,7 @@ final class PackedJoinEnumerator {
 						? physicalJoinEstimate.evidenceStateId()
 						: joinEstimate.evidenceStateId();
 				int exactContinuationIdentityId = exactContinuationIdentity(physicalJoinEstimate);
-				int continuationContextId = exactContinuationIdentityId == 0
+				int continuationContextId = exactContinuationIdentityId == 0 && !observesPhysicalOrder
 						? internWideBushyContinuationContext(prefixRelations, prefixContributionRows, prefixCount,
 								rightRelations, rightContributionRows, rightCount, hashRows, evidenceStateId,
 								bindingLayoutId, correlationMaskId, semanticScopeMaskId,
@@ -6877,6 +7042,10 @@ final class PackedJoinEnumerator {
 	}
 
 	private int exactContinuationIdentity(PackedCostEstimate estimate) {
+		if (observesPhysicalOrder) {
+			// Equal suffix costs do not imply equal parent costs for two different complete physical inputs.
+			return 0;
+		}
 		int identity = costSession.exactContinuationIdentity(estimate);
 		if (identity < 0) {
 			throw new PackedMemoInvariantException("provider returned a negative exact continuation identity");
@@ -7031,8 +7200,7 @@ final class PackedJoinEnumerator {
 		if (stopped && workUnits[0] < maximumWorkUnits) {
 			budget.recordExhaustedWorkStop();
 		}
-		if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached()
-				&& !budget.deadlineReached() && workUnits[0] < maximumWorkUnits) {
+		if (stopped && !budget.traversalLimitReached() && workUnits[0] < maximumWorkUnits) {
 			throw new PackedMemoInvariantException("dense bushy DPhyp traversal stopped without a search limit");
 		}
 		return workUnits[0];
@@ -7092,7 +7260,7 @@ final class PackedJoinEnumerator {
 					return false;
 				}
 				int incumbentStateId = states.bestStateIds[states.fullSet];
-				double incumbentCost = incumbentStateId == 0
+				double incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 						? Double.POSITIVE_INFINITY
 						: states.costs[incumbentStateId];
 				boolean standaloneChildrenWithinIncumbent = saturatedAdd(states.costs[leftStateId],
@@ -7153,7 +7321,7 @@ final class PackedJoinEnumerator {
 							return false;
 						}
 						incumbentStateId = states.bestStateIds[states.fullSet];
-						incumbentCost = incumbentStateId == 0
+						incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 								? Double.POSITIVE_INFINITY
 								: states.costs[incumbentStateId];
 					}
@@ -7239,7 +7407,7 @@ final class PackedJoinEnumerator {
 										0.0d, joinEstimate, costEstimate)
 								: Double.POSITIVE_INFINITY;
 				incumbentStateId = states.bestStateIds[states.fullSet];
-				incumbentCost = incumbentStateId == 0
+				incumbentCost = observesPhysicalOrder || incumbentStateId == 0
 						? Double.POSITIVE_INFINITY
 						: states.costs[incumbentStateId];
 				if (finiteNonNegative(contextualCost) && contextualCost <= incumbentCost) {
@@ -7718,7 +7886,7 @@ final class PackedJoinEnumerator {
 						? physicalJoinEstimate.evidenceStateId()
 						: costEstimate.evidenceStateId();
 		int incumbentStateId = states.bestStateIds[states.fullSet];
-		if (incumbentStateId != 0 && candidateCost > states.costs[incumbentStateId]) {
+		if (!observesPhysicalOrder && incumbentStateId != 0 && candidateCost > states.costs[incumbentStateId]) {
 			return;
 		}
 		int transitionMetadataId = 0;
@@ -9082,6 +9250,17 @@ final class PackedJoinEnumerator {
 				publishRetainedScalarOrder(rootRelationId, orderedFactors);
 			} else {
 				emitRetainedSparseWinner(rootRelationId, factors, states, fullStateId);
+				if (observesPhysicalOrder) {
+					for (int state = states.firstRetained(fullSet); state != 0; state = states.nextRetained(state)) {
+						if (state == fullStateId) {
+							continue;
+						}
+						if (!admitObservedTerminal(factorCount)) {
+							break;
+						}
+						emitRetainedSparseWinner(rootRelationId, factors, states, state);
+					}
+				}
 			}
 		}
 		return workUnits;
@@ -9284,8 +9463,7 @@ final class PackedJoinEnumerator {
 		if (stopped) {
 			budget.recordExhaustedWorkStop();
 		}
-		if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached()
-				&& !budget.deadlineReached()) {
+		if (stopped && !budget.traversalLimitReached()) {
 			throw new PackedMemoInvariantException("sparse bushy DPhyp traversal stopped without a search limit");
 		}
 		if (!stopped && !budget.exhausted()) {
@@ -9322,8 +9500,7 @@ final class PackedJoinEnumerator {
 		if (stopped) {
 			budget.recordExhaustedWorkStop();
 		}
-		if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached()
-				&& !budget.deadlineReached()) {
+		if (stopped && !budget.traversalLimitReached()) {
 			throw new PackedMemoInvariantException(
 					"sparse singleton-continuation traversal stopped without a search limit");
 		}
@@ -9783,7 +9960,7 @@ final class PackedJoinEnumerator {
 			if (stopped) {
 				budget.recordExhaustedWorkStop();
 			}
-			if (stopped && !budget.resourceLimitReached() && !budget.workLimitReached() && !budget.deadlineReached()) {
+			if (stopped && !budget.traversalLimitReached()) {
 				throw new PackedMemoInvariantException("wide DPhyp traversal stopped without a search limit");
 			}
 		} catch (PackedProviderWork.Exhausted refused) {
@@ -9797,6 +9974,17 @@ final class PackedJoinEnumerator {
 			int rootWinnerId = memo.findWinner(rootGroupId, anyPropertyId, 0, 0, 0);
 			if (costSession != null || states.costs[terminalStateId] < memo.winnerTotalCost(rootWinnerId)) {
 				emitRetainedWideWinner(rootRelationId, factors, states, terminalStateId);
+				if (observesPhysicalOrder && costSession != null) {
+					for (int state = states.first(fullSet); state != 0; state = states.next(state)) {
+						if (state == terminalStateId) {
+							continue;
+						}
+						if (!admitObservedTerminal(factors.length)) {
+							break;
+						}
+						emitRetainedWideWinner(rootRelationId, factors, states, state);
+					}
+				}
 			}
 		}
 		return workUnits;
@@ -11935,12 +12123,12 @@ final class PackedJoinEnumerator {
 		destination.setEvidenceGuarantee(memo.physicalMetadataEvidenceGuarantee(metadataId));
 		destination.setEvidenceDisposition(memo.physicalMetadataEvidenceDisposition(metadataId));
 		destination.setCostEventId(memo.physicalMetadataCostEventId(metadataId));
-		destination.setAccess(memo.physicalMetadataLookupMask(metadataId),
+		destination.setRetainedAccess(memo.physicalMetadataLookupMask(metadataId),
 				memo.physicalMetadataMissingLookupMask(metadataId),
 				memo.physicalMetadataIndexPrefixLength(metadataId),
 				memo.physicalMetadataAccessRows(metadataId),
 				memo.physicalMetadataInvocations(metadataId),
-				(String) memo.physicalMetadataIndexName(metadataId),
+				memo.physicalMetadataIndexName(metadataId),
 				(String) memo.physicalMetadataEstimateSource(metadataId),
 				(String) memo.physicalMetadataAccessMode(metadataId));
 		destination.setEstimateProvenance((String) memo.physicalMetadataEstimateSource(metadataId),
@@ -12671,6 +12859,21 @@ final class PackedJoinEnumerator {
 
 	private static int[] dphypSingletonExtensions(PackedJoinHypergraph graph) {
 		return PackedDphypEnumerator.singletonExtensions(graph);
+	}
+
+	private static boolean hasAlternateFilterSchedules(int fullFactorSet, int filterCount, int[] legalExtensions) {
+		if (filterCount > 1) {
+			return true;
+		}
+		// Singleton extension eligibility is monotone. An earlier legal filter placement must be possible
+		// on at least one immediate predecessor of the complete factor set.
+		for (int remaining = fullFactorSet; remaining != 0; remaining &= remaining - 1) {
+			int predecessor = fullFactorSet ^ Integer.lowestOneBit(remaining);
+			if ((legalExtensions[predecessor] & ~fullFactorSet) != 0) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private PackedJoinHypergraph correlatedHypergraph(int[] factors, int[] filters,

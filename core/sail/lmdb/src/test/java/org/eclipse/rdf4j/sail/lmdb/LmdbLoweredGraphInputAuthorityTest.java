@@ -16,10 +16,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -64,7 +66,9 @@ import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Runs lowered GRAPH authority through real admitted native lookups and both prepared binding layouts. */
 class LmdbLoweredGraphInputAuthorityTest {
@@ -138,33 +142,16 @@ class LmdbLoweredGraphInputAuthorityTest {
 		}
 	}
 
-	@ParameterizedTest
-	@EnumSource(RowLayout.class)
-	void fusedFullyBoundNativeCountAndLookupRetainInheritedSelectorOrigin(RowLayout layout, @TempDir File directory)
-			throws Exception {
-		try (Fixture fixture = new Fixture(directory)) {
-			MapBindingSet selected = selected(G1);
-			Join body = new Join(fixedPattern(PREDICATE, OBJECT), fixedPattern(SECOND_PREDICATE, SECOND_OBJECT));
-			QueryRoot root = query(body, 3);
-			lower(root, selected, true);
-			assertThat(body.isIndependentInputScope()).isTrue();
-			NativeResult result = fixture.evaluate(root, selected, layout, QueryExecutionPolicy.EXPERIMENTAL);
-			assertThat(result.bag()).containsExactly("{g=urn:native-authority:g2, matched=true}");
-			assertThat(body.getAlgorithmName()).isEqualTo("BoundStatementPatternLeftJoinIteration");
-			assertThat(result.reads()).hasSize(2).allSatisfy(read -> {
-				assertThat(read.subject()).isEqualTo(SUBJECT);
-				assertThat(read.contexts()).containsExactly(G1);
-			});
-			assertThat(result.reads()).extracting(NativeRead::count).containsExactly(true, true);
-			assertThat(result.reads()).extracting(NativeRead::predicate)
-					.containsExactly(PREDICATE, SECOND_PREDICATE);
-			assertThat(result.reads()).extracting(NativeRead::object).containsExactly(OBJECT, SECOND_OBJECT);
-		}
+	private static Stream<Arguments> layoutsAndPolicies() {
+		return Arrays.stream(RowLayout.values())
+				.flatMap(layout -> Stream
+						.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)
+						.map(policy -> Arguments.of(layout, policy)));
 	}
 
 	@ParameterizedTest
-	@EnumSource(RowLayout.class)
-	void defaultPolicyKeepsTheSameGraphBagAndSelectorOriginOnOrdinaryJoin(RowLayout layout,
+	@MethodSource("layoutsAndPolicies")
+	void fullyBoundStatementLookupsRetainInheritedSelectorOrigin(RowLayout layout, QueryExecutionPolicy policy,
 			@TempDir File directory) throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
 			MapBindingSet selected = selected(G1);
@@ -172,38 +159,19 @@ class LmdbLoweredGraphInputAuthorityTest {
 			QueryRoot root = query(body, 3);
 			lower(root, selected, true);
 			assertThat(body.isIndependentInputScope()).isTrue();
-			NativeResult result = fixture.evaluate(root, selected, layout, QueryExecutionPolicy.DEFAULT);
+			NativeResult result = fixture.evaluate(root, selected, layout, policy);
 			assertThat(result.bag()).containsExactly("{g=urn:native-authority:g2, matched=true}");
-			assertThat(body.getAlgorithmName()).isEqualTo("JoinIterator");
-			assertThat(result.reads()).hasSize(2).allSatisfy(read -> {
-				assertThat(read.count()).isTrue();
-				assertThat(read.subject()).isEqualTo(SUBJECT);
-				assertThat(read.contexts()).containsExactly(G1);
-			});
-			assertThat(result.reads()).extracting(NativeRead::count).containsExactly(true, true);
-			assertThat(result.reads()).extracting(NativeRead::predicate)
-					.containsExactly(PREDICATE, SECOND_PREDICATE);
-			assertThat(result.reads()).extracting(NativeRead::object).containsExactly(OBJECT, SECOND_OBJECT);
+			assertThat(result.reads()).containsExactly(
+					new NativeRead(false, SUBJECT, PREDICATE, OBJECT, List.of(G1)),
+					new NativeRead(false, SUBJECT, SECOND_PREDICATE, SECOND_OBJECT, List.of(G1)));
+			assertRequestSelectorOnBody(fixture, body, selected, layout, policy);
 		}
 	}
 
 	@ParameterizedTest
-	@EnumSource(RowLayout.class)
-	void partiallyBoundNativeCountAndLookupRetainInheritedSelectorOrigin(RowLayout layout, @TempDir File directory)
-			throws Exception {
-		assertCountAndLookupRetainSelectorOrigin(layout, directory, QueryExecutionPolicy.EXPERIMENTAL,
-				"BoundStatementPatternLeftJoinIteration");
-	}
-
-	@ParameterizedTest
-	@EnumSource(RowLayout.class)
-	void defaultPolicyCountAndLookupRetainInheritedSelectorOrigin(RowLayout layout, @TempDir File directory)
-			throws Exception {
-		assertCountAndLookupRetainSelectorOrigin(layout, directory, QueryExecutionPolicy.DEFAULT, "JoinIterator");
-	}
-
-	private static void assertCountAndLookupRetainSelectorOrigin(RowLayout layout, File directory,
-			QueryExecutionPolicy policy, String expectedAlgorithm) throws Exception {
+	@MethodSource("layoutsAndPolicies")
+	void partiallyBoundStatementLookupRetainsInheritedSelectorOrigin(RowLayout layout, QueryExecutionPolicy policy,
+			@TempDir File directory) throws Exception {
 		try (Fixture fixture = new Fixture(directory)) {
 			MapBindingSet selected = selected(G1);
 			StatementPattern lookup = new StatementPattern(Var.of("subject", SUBJECT, true, true),
@@ -220,17 +188,22 @@ class LmdbLoweredGraphInputAuthorityTest {
 			assertThat(result.bag()).containsExactly("{g=urn:native-authority:g2, matched=true}");
 			assertThat(result.rows()).singleElement()
 					.satisfies(row -> assertThat(row.getBindingNames()).containsExactlyInAnyOrder("g", "matched"));
-			assertThat(body.getAlgorithmName()).isEqualTo(expectedAlgorithm);
-			assertThat(result.reads()).hasSize(2).allSatisfy(read -> {
-				assertThat(read.subject()).isEqualTo(SUBJECT);
-				assertThat(read.contexts()).containsExactly(G1);
-			});
-			assertThat(result.reads()).extracting(NativeRead::count).containsExactly(true, false);
-			assertThat(result.reads()).extracting(NativeRead::predicate)
-					.containsExactly(PREDICATE, SECOND_PREDICATE);
-			assertThat(result.reads().getFirst().object()).isEqualTo(OBJECT);
-			assertThat(result.reads().get(1).object()).isNull();
+			assertThat(result.reads()).containsExactly(
+					new NativeRead(false, SUBJECT, PREDICATE, OBJECT, List.of(G1)),
+					new NativeRead(false, SUBJECT, SECOND_PREDICATE, null, List.of(G1)));
+			assertRequestSelectorOnBody(fixture, body, selected, layout, policy);
 		}
+	}
+
+	private static void assertRequestSelectorOnBody(Fixture fixture, Join body, BindingSet selected, RowLayout layout,
+			QueryExecutionPolicy policy) {
+		// Inspect the inherited selector before the enclosing OPTIONAL restores its locally produced g.
+		NativeResult result = fixture.evaluate(new QueryRoot(body.clone()), selected, layout, policy);
+		assertThat(result.rows()).singleElement().satisfies(row -> {
+			assertThat(row.getValue("g")).isEqualTo(G1);
+			assertThat(BindingSetOrigin.of(row).isRequest("g")).isTrue();
+			assertThat(BindingSetOrigin.of(row).isLocal("g")).isFalse();
+		});
 	}
 
 	private static QueryRoot query(TupleExpr body, int wrapper) {

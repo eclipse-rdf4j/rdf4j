@@ -520,6 +520,14 @@ final class LmdbNativeKernelLowering {
 					: new Lowered(kernel, bindings, planBridgeReason, strict, distinctRowInput);
 		}
 
+		/** Preserve first-match witnesses and projected columns when the consuming root alone owns membership. */
+		Lowered withExternalMembership() {
+			var emit = (LmdbNativeKernelIr.Emit) kernel.terminal;
+			var plain = new Kernel(kernel.columnCount, kernel.pipeline,
+					new LmdbNativeKernelIr.Emit(emit.cols, false, emit.mods));
+			return new Lowered(plain, bindings, planBridgeReason, strictOrderCompare, distinctRowInput);
+		}
+
 		Lowered withDistinctRowInput(DistinctRowInput input) {
 			return new Lowered(kernel, bindings, planBridgeReason, strictOrderCompare, input);
 		}
@@ -658,6 +666,7 @@ final class LmdbNativeKernelLowering {
 		builder.scanPredicates = scanPredicates;
 		builder.scanVariablePredicates = scanVariablePredicates;
 		builder.distinctRetainedMask = retained;
+		builder.distinctSpineObserved = outerFilters.isEmpty();
 		List<MaskedFilter> coreFilters = new ArrayList<>(0);
 		if (!builder.lowerJoinOperand(core, coreFilters, row)) {
 			declineDistinct(declineTarget, builder.reason);
@@ -1865,7 +1874,7 @@ final class LmdbNativeKernelLowering {
 					physicalTerms[3],
 					original.contexts, original.namedContextScope, original.statementOrder, original.indexName,
 					original.range,
-					original.staticEstimate, original.accessProfile);
+					original.staticEstimate, original.accessProfile, original.accessSource, original.selectedAccess);
 			return new PhysicalPattern(physical, java.util.Arrays.copyOf(slots, count),
 					java.util.Arrays.copyOf(ids, count), java.util.Arrays.copyOf(preserveExisting, count));
 		}
@@ -2007,7 +2016,7 @@ final class LmdbNativeKernelLowering {
 			}
 			if (subject != null && object == null && pattern.o.hasSlot() && slotFresh(pattern.o.slot)) {
 				openDepth();
-				int adj = adjacency(pattern.p.constant, true, false);
+				int adj = adjacency(pattern, true, false);
 				int column = newColumn(pattern.o.slot);
 				optionalColMask |= 1L << column;
 				currentDepthNodes().add(new LmdbNativeKernelIr.LeftProbe(adj, subject, column));
@@ -2015,7 +2024,7 @@ final class LmdbNativeKernelLowering {
 			}
 			if (object != null && subject == null && pattern.s.hasSlot() && slotFresh(pattern.s.slot)) {
 				openDepth();
-				int adj = adjacency(pattern.p.constant, false, false);
+				int adj = adjacency(pattern, false, false);
 				int column = newColumn(pattern.s.slot);
 				optionalColMask |= 1L << column;
 				// never resource-assured: the null arm leaves the column unbound
@@ -2387,6 +2396,12 @@ final class LmdbNativeKernelLowering {
 			return adjacencies.size() - 1;
 		}
 
+		private int adjacency(PatternPlan pattern, boolean bySubject, boolean needsKeyEnum) {
+			adjacencies.add(new LmdbNativeKernelBindings.AdjacencyRequest(pattern.p.constant, bySubject, needsKeyEnum,
+					false, pattern.selectedAccess));
+			return adjacencies.size() - 1;
+		}
+
 		/** Whether this retry requires a fixed predicate to avoid an unavailable adjacency view. */
 		private boolean prefersPredicateScan(long predicate) {
 			return preferScans || scanPredicates != null && scanPredicates.contains(predicate);
@@ -2436,11 +2451,13 @@ final class LmdbNativeKernelLowering {
 		}
 
 		private int scan(StatementOrder order, LmdbKeyRange range) {
-			return scan(order, range, false);
+			scanSites.add(new LmdbNativeKernelBindings.ScanSite(order, range, false));
+			return scanSites.size() - 1;
 		}
 
-		private int scan(StatementOrder order, LmdbKeyRange range, boolean forceLmdb) {
-			scanSites.add(new LmdbNativeKernelBindings.ScanSite(order, range, forceLmdb));
+		private int scan(PatternPlan pattern) {
+			scanSites.add(new LmdbNativeKernelBindings.ScanSite(pattern.statementOrder, pattern.range, false,
+					pattern.selectedAccess));
 			return scanSites.size() - 1;
 		}
 
@@ -2719,7 +2736,7 @@ final class LmdbNativeKernelLowering {
 					distinctSpine = new ArrayList<>();
 					distinctWitnesses = new ArrayList<>();
 				}
-				List<List<PatternPlan>> existential = distinctRetainedMask == 0L
+				List<List<PatternPlan>> existential = distinctRetainedMask == 0L || !top || !distinctSpineObserved
 						? java.util.Collections.emptyList()
 						: existentialComponents(order, filterContext);
 				java.util.Set<SlotPlan> deferred = java.util.Collections
@@ -2794,7 +2811,9 @@ final class LmdbNativeKernelLowering {
 				}
 				return lowerJoinOperand(leftJoin.left, filters, row, false) && lowerOptionalArm(leftJoin.right);
 			}
-			if (plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
+			if (plan instanceof MaterializedMinusPlan
+					|| plan instanceof GenericEvalPlan island && island.materializedDifference != null
+					|| plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
 					|| plan instanceof NativeSubqueryPlan || plan instanceof NativeKeyedSubqueryJoinPlan
 					|| plan instanceof NativeGraphPlan || plan instanceof RowDistinctPlan
 					|| plan instanceof LateralPlan || plan instanceof TripleTermScanPlan) {
@@ -3820,14 +3839,14 @@ final class LmdbNativeKernelLowering {
 				assuredMask |= 1L << physicalPattern.s.slot;
 			}
 			if (subject != null && object == null && physicalPattern.o.hasSlot()) {
-				int adj = adjacency(physicalPattern.p.constant, true, false);
+				int adj = adjacency(physicalPattern, true, false);
 				currentDepthNodes().add(new LmdbNativeKernelIr.Probe(adj, subject, newColumn(physicalPattern.o.slot),
 						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude));
 				witnessCtxLowering(ctxActive);
 				return appendPhysicalBindings(physical, true);
 			}
 			if (object != null && subject == null && physicalPattern.s.hasSlot()) {
-				int adj = adjacency(physicalPattern.p.constant, false, false);
+				int adj = adjacency(physicalPattern, false, false);
 				currentDepthNodes().add(new LmdbNativeKernelIr.Probe(adj, object, newColumn(physicalPattern.s.slot),
 						ctxProject ? newColumn(physicalPattern.c.slot) : -1, ctxMatch, ctxExclude));
 				witnessCtxLowering(ctxActive);
@@ -3843,7 +3862,7 @@ final class LmdbNativeKernelLowering {
 					reason = reasonPrefix + "pattern-ctx-shape";
 					return false;
 				}
-				int adj = adjacency(physicalPattern.p.constant, true, false);
+				int adj = adjacency(physicalPattern, true, false);
 				currentDepthNodes().add(new LmdbNativeKernelIr.ProbeClose(adj, subject, object, true,
 						LmdbNativeKernelIr.probeCloseSeekEnabled()));
 				return appendPhysicalBindings(physical, true);
@@ -3851,7 +3870,7 @@ final class LmdbNativeKernelLowering {
 			if (subject == null && object == null && physicalPattern.s.hasSlot() && physicalPattern.o.hasSlot()) {
 				// Both endpoints fresh: enumerate the predicate's key domain. Valid at any depth — nested loops
 				// make a cartesian with earlier producers exact (e.g. a single-row VALUES seed before this).
-				int adj = adjacency(physicalPattern.p.constant, true, true);
+				int adj = adjacency(physicalPattern, true, true);
 				int keyColumn = newColumn(physicalPattern.s.slot);
 				int valueColumn = newColumn(physicalPattern.o.slot);
 				currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(adj, keyColumn, valueColumn,
@@ -4058,7 +4077,7 @@ final class LmdbNativeKernelLowering {
 				}
 			} else {
 				currentDepthNodes().add(
-						new LmdbNativeKernelIr.ScanQuad(scan(pattern.statementOrder, pattern.range, false), terms,
+						new LmdbNativeKernelIr.ScanQuad(scan(pattern), terms,
 								outCols));
 			}
 			// The equality guards belong with the scan, at the same depth, so they run per scanned quad.
@@ -4103,7 +4122,7 @@ final class LmdbNativeKernelLowering {
 				if (pattern.c.hasSlot() && contextOperand != null) {
 					arm.add(new LmdbNativeKernelIr.FilterCompareId(false, contextOperand, fixedContext));
 				}
-				arm.add(new LmdbNativeKernelIr.ScanQuad(scan(pattern.statementOrder, pattern.range, false), armTerms,
+				arm.add(new LmdbNativeKernelIr.ScanQuad(scan(pattern), armTerms,
 						outCols));
 				if (branches == null) {
 					currentDepthNodes().addAll(arm);
@@ -4171,9 +4190,36 @@ final class LmdbNativeKernelLowering {
 				return false;
 			}
 			int slot = plan.constrainedSlot;
-			if (slot < 0 || (entryMask >>> slot & 1L) == 1L || slotColumn[slot] >= 0) {
-				reason = reasonPrefix + "multi-value-slot-bound";
-				return false;
+			if (slot < 0 || plan.alternatives.length > 0 && (plan.producedMask() >>> slot & 1L) == 0L) {
+				return lowerNativeOperator(plan);
+			}
+			Operand current = expressionOperand(slot);
+			if (current != null) {
+				if (!plan.membershipEquivalent || operandMaybeNull(current)) {
+					// A nullable input can still be extended and duplicate probes can emit several compatible rows.
+					return lowerNativeOperator(plan);
+				}
+				// The input already binds this slot. Apply this occurrence's exact domain without crossing
+				// an OPTIONAL or other scope boundary, then read its statement with the existing value.
+				openDepth();
+				currentDepthNodes().add(membershipNode(plan.fallbackFilter, current));
+				return lowerPatternInline(plan.fallback);
+			}
+			if (plan.membershipEquivalent && hasNullableInputs(plan.fallback)) {
+				// OPTIONAL and UNDEF can change the usable endpoint on every row. Hand the entire access to
+				// its cursor so it can choose once the actual bindings are available.
+				return lowerNativeOperator(plan);
+			}
+			if (plan.useMembership(row, availableColumnMask(), false)) {
+				if (!lowerPattern(plan.fallback)) {
+					return false;
+				}
+				Operand value = expressionOperand(slot);
+				if (value == null || operandMaybeNull(value)) {
+					return false;
+				}
+				placeFilter(membershipNode(plan.fallbackFilter, value), depth());
+				return true;
 			}
 			openDepth();
 			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(plan.constants.clone()));
@@ -4379,20 +4425,25 @@ final class LmdbNativeKernelLowering {
 				if (slotSide == null || operandMaybeNull(slotSide)) {
 					return false;
 				}
-				int[] indices = new int[membership.accepted.length];
-				for (int i = 0; i < membership.accepted.length; i++) {
-					if (!safeResourceId(membership.accepted[i])) {
+				for (long accepted : membership.accepted) {
+					if (!membership.matchesStoredIds() && !safeResourceId(accepted)) {
 						return false;
 					}
-					indices[i] = constantIndex(membership.accepted[i]);
 				}
-				keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(membership.accepted.clone()));
-				int sipDomain = keyDomains.size() - 1;
-				placeFilter(new LmdbNativeKernelIr.FilterInConstants(slotSide, indices, sipDomain,
-						"ValueSetFilter(slot=" + membership.slot + ")"), operandDepth(slotSide));
+				placeFilter(membershipNode(membership, slotSide), operandDepth(slotSide));
 				return true;
 			}
 			return false;
+		}
+
+		private Node membershipNode(ValueSetFilter membership, Operand value) {
+			int[] constants = new int[membership.accepted.length];
+			for (int i = 0; i < constants.length; i++) {
+				constants[i] = constantIndex(membership.accepted[i]);
+			}
+			keyDomains.add(new LmdbNativeKernelBindings.DomainRequest(membership.accepted.clone()));
+			return new LmdbNativeKernelIr.FilterInConstants(value, constants, keyDomains.size() - 1,
+					"ValueSetFilter(slot=" + membership.slot + ")");
 		}
 
 		private boolean lowerHookFilter(MaskedFilter masked) {
@@ -4748,6 +4799,7 @@ final class LmdbNativeKernelLowering {
 		 * rewrite is sound solely under a DISTINCT consumer, where branch multiplicity is unobservable.
 		 */
 		long distinctRetainedMask;
+		boolean distinctSpineObserved;
 		List<DistinctRowStep> distinctSpine;
 		List<DistinctWitness> distinctWitnesses;
 
@@ -4899,7 +4951,7 @@ final class LmdbNativeKernelLowering {
 			boolean[] consumed = new boolean[children.length];
 			consumed[0] = true;
 			openDepth();
-			int rootAdj = adjacency(root.p.constant, true, true);
+			int rootAdj = adjacency(root, true, true);
 			int rootSubjectCol = newColumn(root.s.slot);
 			int rootObjectCol = newColumn(root.o.slot);
 			currentDepthNodes().add(new LmdbNativeKernelIr.EnumerateAdjKeys(rootAdj, rootSubjectCol, rootObjectCol));
@@ -4942,7 +4994,7 @@ final class LmdbNativeKernelLowering {
 				if (incident.size() == 1) {
 					PatternPlan pattern = (PatternPlan) children[incident.get(0)];
 					boolean forward = pattern.o.slot == nextVar;
-					int adj = adjacency(pattern.p.constant, forward, false);
+					int adj = adjacency(pattern, forward, false);
 					Operand key = slotOperand(forward ? pattern.s.slot : pattern.o.slot);
 					currentDepthNodes().add(new LmdbNativeKernelIr.Probe(adj, key, valueCol));
 				} else {
@@ -4951,7 +5003,7 @@ final class LmdbNativeKernelLowering {
 					for (int j = 0; j < incident.size(); j++) {
 						PatternPlan pattern = (PatternPlan) children[incident.get(j)];
 						boolean forward = pattern.o.slot == nextVar;
-						adjacencyIds[j] = adjacency(pattern.p.constant, forward, false);
+						adjacencyIds[j] = adjacency(pattern, forward, false);
 						keys[j] = slotOperand(forward ? pattern.s.slot : pattern.o.slot);
 					}
 					currentDepthNodes().add(new LmdbNativeKernelIr.Intersect(adjacencyIds, keys, valueCol));
@@ -4996,17 +5048,17 @@ final class LmdbNativeKernelLowering {
 						? Operand.constant(constantIndex(pattern.o.constant))
 						: null;
 				int[] outCols = { subjectCol, -1, objectCol, -1 };
-				sub.add(new LmdbNativeKernelIr.ScanQuad(scan(pattern.statementOrder, pattern.range, false), terms,
+				sub.add(new LmdbNativeKernelIr.ScanQuad(scan(pattern), terms,
 						outCols));
 			} else if (pattern.s.hasSlot() && pattern.o.hasSlot()) {
-				int adj = adjacency(pattern.p.constant, true, true);
+				int adj = adjacency(pattern, true, true);
 				sub.add(new LmdbNativeKernelIr.EnumerateAdjKeys(adj, subjectCol, objectCol));
 			} else if (pattern.s.isConstant()) {
-				int adj = adjacency(pattern.p.constant, true, false);
+				int adj = adjacency(pattern, true, false);
 				sub.add(new LmdbNativeKernelIr.Probe(adj, Operand.constant(constantIndex(pattern.s.constant)),
 						objectCol));
 			} else {
-				int adj = adjacency(pattern.p.constant, false, false);
+				int adj = adjacency(pattern, false, false);
 				sub.add(new LmdbNativeKernelIr.Probe(adj, Operand.constant(constantIndex(pattern.o.constant)),
 						subjectCol));
 			}
@@ -5056,17 +5108,22 @@ final class LmdbNativeKernelLowering {
 			long[] varMask = new long[n];
 			boolean[] pattern = new boolean[n];
 			for (int i = 0; i < n; i++) {
-				if (order[i] instanceof PatternPlan) {
-					PatternPlan child = (PatternPlan) order[i];
-					pattern[i] = !child.c.hasSlot();
-					if (child.s.hasSlot()) {
-						varMask[i] |= 1L << child.s.slot;
+				varMask[i] = order[i].producedMask();
+				pattern[i] = order[i] instanceof PatternPlan child && !child.c.hasSlot();
+			}
+			// A retained slot with one producer requires that pattern on the spine. Its other
+			// variables are then available to correlate hidden components, even when none is projected.
+			if (preferScans) {
+				long seenSlots = 0L, repeatedSlots = 0L;
+				for (long slots : varMask) {
+					repeatedSlots |= seenSlots & slots;
+					seenSlots |= slots;
+				}
+				long required = distinctRetainedMask & ~entryMask & ~repeatedSlots;
+				for (int i = 0; i < n; i++) {
+					if (pattern[i] && (varMask[i] & required) != 0L) {
+						anchored |= varMask[i];
 					}
-					if (child.o.hasSlot()) {
-						varMask[i] |= 1L << child.o.slot;
-					}
-				} else {
-					varMask[i] = order[i].producedMask();
 				}
 			}
 			WitnessComponents groups = witnessComponents(varMask, anchored);
@@ -5656,15 +5713,18 @@ final class LmdbNativeKernelLowering {
 		}
 
 		/**
-		 * Lowers a witness join bag with greedy dependency ordering. The compiler's derived order is planned for the
-		 * uncorrelated case (entry mask 0), so a correlated pattern may sit behind an exists-local producer. On each
-		 * round, pick the first child whose inputs are available: a VALUES/folded-IN producer is always ready, while a
-		 * graph pattern needs one available endpoint.
+		 * Prices finite-domain joins with the assured witness entry bindings, then lowers the first remaining child
+		 * whose inputs are available. A VALUES producer can start independently; a connected pattern can use a
+		 * binding from the outer query or an earlier witness child.
 		 */
 		private boolean lowerWitnessJoin(MultiJoinPlan subJoin, WitnessColumns witnessCols,
 				List<Node> pipeline) {
+			long entry = availableWitnessMask(subJoin.finiteWitnessInputs(), witnessCols);
+			if (entry != 0L && !row.encounterOrderRequired) {
+				subJoin = subJoin.priceFiniteWitness(row, entry);
+			}
 			List<SlotPlan> remaining = new ArrayList<>();
-			for (SlotPlan child : subJoin.derivedPlan(0L).order) {
+			for (SlotPlan child : subJoin.derivedPlan(entry).order) {
 				if (!(child instanceof PatternPlan) && !(child instanceof MultiValuePatternPlan)
 						&& !(child instanceof ValuesPlan)) {
 					reason = "agg:witness-child:" + child.getClass().getSimpleName();
@@ -5864,6 +5924,11 @@ final class LmdbNativeKernelLowering {
 
 		private boolean lowerWitnessPatternPlan(PatternPlan pattern, WitnessColumns witnessCols,
 				List<Node> pipeline) {
+			return lowerWitnessPatternPlan(pattern, witnessCols, pipeline, false);
+		}
+
+		private boolean lowerWitnessPatternPlan(PatternPlan pattern, WitnessColumns witnessCols,
+				List<Node> pipeline, boolean allowIndependentScan) {
 			PhysicalPattern physical = physicalPattern(pattern, witnessCols);
 			if (physical == null) {
 				return false;
@@ -5889,7 +5954,8 @@ final class LmdbNativeKernelLowering {
 				reason = "agg:witness-" + rangeDeclineReason(physicalPattern).substring(reasonPrefix.length());
 				return false;
 			}
-			if (prefersPatternScan(physicalPattern)) {
+			if (prefersPatternScan(physicalPattern)
+					|| allowIndependentScan && !witnessPatternCorrelated(physicalPattern, witnessCols)) {
 				if (lowerWitnessPatternAsScan(physicalPattern, witnessCols, pipeline)) {
 					return appendWitnessBindings(physical, witnessCols, pipeline);
 				}
@@ -5908,7 +5974,7 @@ final class LmdbNativeKernelLowering {
 						&& physicalPattern.s.slot == physicalPattern.o.slot) {
 					Operand endpoint = witnessOperand(physicalPattern.s, witnessCols);
 					if (endpoint != null) {
-						int adj = adjacency(physicalPattern.p.constant, true, false);
+						int adj = adjacency(physicalPattern, true, false);
 						pipeline.add(new LmdbNativeKernelIr.ProbeClose(adj, endpoint, endpoint, false,
 								LmdbNativeKernelIr.probeCloseSeekEnabled()));
 						return appendWitnessBindings(physical, witnessCols, pipeline);
@@ -5961,7 +6027,7 @@ final class LmdbNativeKernelLowering {
 				outCols[LmdbNativeKernelIr.ScanQuad.CTX] = scratchColumn();
 			}
 			pipeline.add(new LmdbNativeKernelIr.ScanQuad(
-					scan(pattern.statementOrder, pattern.range, false), terms, outCols));
+					scan(pattern), terms, outCols));
 			pipeline.addAll(repeats);
 			if (pattern.namedContextScope) {
 				int contextColumn = outCols[LmdbNativeKernelIr.ScanQuad.CTX];
@@ -6265,6 +6331,21 @@ final class LmdbNativeKernelLowering {
 				reason = "agg:witness-multi-value-slot-optional";
 				return false;
 			}
+			if (bound == null && plan.membershipEquivalent) {
+				long inputs = plan.fallback.producedMask() | plan.fallback.readOnlyMask();
+				long mask = availableWitnessMask(inputs, witnessCols);
+				if (plan.useMembership(row, mask, false)) {
+					if (!lowerWitnessPatternPlan(plan.fallback, witnessCols, pipeline, true)) {
+						return false;
+					}
+					Operand value = witnessOperand(Term.slot(slot), witnessCols);
+					if (value == null || operandMaybeNull(value)) {
+						return false;
+					}
+					pipeline.add(membershipNode(plan.fallbackFilter, value));
+					return true;
+				}
+			}
 			if (bound != null) {
 				int[] indices = new int[plan.constants.length];
 				for (int i = 0; i < indices.length; i++) {
@@ -6282,6 +6363,20 @@ final class LmdbNativeKernelLowering {
 				witnessCols.put(slot, column);
 			}
 			return lowerWitnessPatternPlan(plan.fallback, witnessCols, pipeline);
+		}
+
+		/** Only assured, lexically visible endpoint bindings can price a finite witness's connected access. */
+		private long availableWitnessMask(long candidates, WitnessColumns local) {
+			long available = 0L;
+			for (long remaining = candidates; remaining != 0L; remaining &= remaining - 1L) {
+				int slot = Long.numberOfTrailingZeros(remaining);
+				Integer column = local.get(slot);
+				Operand operand = column == null ? slotOperand(slot) : Operand.col(column);
+				if (operand != null && !operandMaybeNull(operand)) {
+					available |= 1L << slot;
+				}
+			}
+			return available;
 		}
 
 		private Operand witnessOperand(Term term, WitnessColumns witnessCols) {
@@ -6621,7 +6716,7 @@ final class LmdbNativeKernelLowering {
 							var request = adjacencies.get(keys.adjacency);
 							adjacencies.set(keys.adjacency, new LmdbNativeKernelBindings.AdjacencyRequest(
 									request.predicate, !request.bySubject, request.needsKeyEnum,
-									request.needsNonEmptyKeys));
+									request.needsNonEmptyKeys, request.selectedAccess));
 							replacement = keys.reversed();
 						}
 					} else if (node instanceof LmdbNativeKernelIr.EnumerateWildcard enumeration

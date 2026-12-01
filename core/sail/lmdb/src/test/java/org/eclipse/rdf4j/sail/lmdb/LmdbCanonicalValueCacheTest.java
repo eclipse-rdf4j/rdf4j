@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.lang.ref.Reference;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -34,8 +35,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Stream;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.concurrent.locks.diagnostics.ConcurrentCleaner;
 import org.eclipse.rdf4j.model.IRI;
@@ -356,16 +357,20 @@ class LmdbCanonicalValueCacheTest {
 	void abortedCanonicalShellCannotDecodeLaterReuse(int format, boolean nested) throws Exception {
 		Path valuesDirectory = directory.resolve("aborted-shell-" + format + "-" + nested);
 		LmdbStoreConfig profileConfig = new LmdbStoreConfig().setValueCacheSize(32).setInlineLiterals(false);
-		StoreProperties properties = new StoreProperties(valuesDirectory.toFile());
+		CountingValueStore initial;
 		if (format == LmdbStoreFormat.LEGACY_VERSION) {
+			// A new public dictionary writes the current format. Seed only the legacy fixture explicitly.
+			Files.createDirectories(valuesDirectory);
+			StoreProperties properties = new StoreProperties(valuesDirectory.toFile());
 			properties.setVersion(Integer.toString(format));
+			properties.save();
+			initial = new CountingValueStore(valuesDirectory, profileConfig, properties);
 		} else {
-			LmdbStoreFormat.forNewStore(profileConfig).initializeProperties(properties);
+			initial = new CountingValueStore(valuesDirectory, 32);
 		}
 		Value expected = nested ? Shape.NESTED.value() : Shape.IRI.value();
 		long id;
 		LmdbValue aborted;
-		CountingValueStore initial = new CountingValueStore(valuesDirectory, profileConfig, properties);
 		try {
 			assertStoreFormat(initial, format);
 			initial.startTransaction(true);
@@ -377,7 +382,6 @@ class LmdbCanonicalValueCacheTest {
 		} finally {
 			initial.close();
 		}
-		properties.save();
 		Value replacement = nested
 				? VF.createTripleTerm(SUBJECT, PREDICATE,
 						VF.createTripleTerm(SUBJECT, PREDICATE, VF.createLiteral("replacement", DATATYPE)))
@@ -392,7 +396,7 @@ class LmdbCanonicalValueCacheTest {
 				assertEquals(id, replacementId, "Format 2 rebuilds the aborted append from committed dictionary IDs");
 			} else {
 				assertTrue(ValueIds.getValue(replacementId) > ValueIds.getValue(id),
-						"Format 6 retains the aborted ordinal in its persisted next-ID high-water mark");
+						"The current format retains the aborted ordinal in its persisted next-ID high-water mark");
 			}
 			LmdbValue newValue = reopened.getLazyValue(replacementId);
 			assertNotSame(aborted, newValue);

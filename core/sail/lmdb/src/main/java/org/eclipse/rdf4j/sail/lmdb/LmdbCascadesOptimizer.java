@@ -61,6 +61,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.InputBindin
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PlanningMetrics;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedAutoSearchPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCacheMemory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
@@ -84,6 +85,7 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 	static final String MODE_PROPERTY = "rdf4j.optimizer.lmdb.cascades.mode";
 	static final String BUDGET_PROPERTY = "rdf4j.optimizer.lmdb.cascades.budget";
 	static final String TIMEOUT_MILLIS_PROPERTY = "rdf4j.optimizer.lmdb.cascades.timeoutMillis";
+	private static final String AUTO_PROPERTY = "rdf4j.optimizer.lmdb.cascades.auto.";
 	static final String APPLIED_METRIC = "optimizer.cascadesApplied";
 	static final String PLAN_CACHE_HIT_METRIC = "optimizer.cascadesPlanCacheHit";
 	static final String SKIP_SKETCH_JOIN_ORDER_METRIC = "optimizer.cascadesSkipSketchJoinOrder";
@@ -98,7 +100,8 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 	 * candidate evaluations in the qualification corpus. Keep the automatic ceiling at the next power of two so this
 	 * common access-enabling shape completes while remaining independent of store cardinality.
 	 */
-	private static final int DEFAULT_AUTO_BUDGET = 512;
+	private static final int UNCALIBRATED_AUTO_BUDGET = 512;
+	private static final int DEFAULT_AUTO_BUDGET = 65_536;
 	private static final int DEFAULT_BUDGETED_BUDGET = 4_096;
 	private static final long DEFAULT_TIMEOUT_MILLIS = 500L;
 
@@ -277,6 +280,10 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		if (observableRoot != installedRoot) {
 			annotatePlanningMetrics(observableRoot, mode, plan);
 			copyCacheValidationMetrics(installedRoot, observableRoot);
+			copyStringMetric(installedRoot, observableRoot, InvocationMetric.AUTO_STOP.name);
+			copyDoubleMetric(installedRoot, observableRoot, InvocationMetric.AUTO_EXECUTION_NANOS.name);
+			copyDoubleMetric(installedRoot, observableRoot, InvocationMetric.AUTO_ALLOWANCE_NANOS.name);
+			copyDoubleMetric(installedRoot, observableRoot, InvocationMetric.AUTO_ELAPSED_NANOS.name);
 		}
 		annotateObjectGuarantees(installedRoot);
 		annotateCartesianFallback(installedRoot);
@@ -462,7 +469,9 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		case EXACT -> root;
 		case AUTO -> new OptimizationGoal(root.requiredProperties(), root.semanticScope(), root.costPolicy(),
 				root.costBound(), root.excludedProperties(), OptimizationGoal.SearchMode.AUTO, Long.MAX_VALUE,
-				DEFAULT_AUTO_BUDGET, root.rowGoal(), root.estimationTier(), root.inputBindingContext());
+				positiveIntProperty(AUTO_PROPERTY + "maxWorkUnits",
+						runtime == null ? UNCALIBRATED_AUTO_BUDGET : DEFAULT_AUTO_BUDGET),
+				root.rowGoal(), root.estimationTier(), root.inputBindingContext());
 		case BUDGETED -> root.asBudgeted(Duration.ofMillis(configuredTimeoutMillis()),
 				positiveIntProperty(BUDGET_PROPERTY, DEFAULT_BUDGETED_BUDGET));
 		};
@@ -690,6 +699,8 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		InvocationMetric.MATERIALIZATION_NANOS.set(root, metrics.materializationNanos());
 		InvocationMetric.CACHE_NANOS.set(root, metrics.cacheNanos());
 		InvocationMetric.WORK_UNITS.set(root, metrics.workUnits());
+		InvocationMetric.BUDGETED_WORK_UNITS.set(root, metrics.budgetedWorkUnits());
+		InvocationMetric.MANDATORY_INCUMBENT_OFFERS.set(root, metrics.mandatoryIncumbentOffers());
 		InvocationMetric.GROUPS.set(root, metrics.groups());
 		InvocationMetric.LOGICAL_EXPRESSIONS.set(root, metrics.logicalExpressions());
 		InvocationMetric.PHYSICAL_EXPRESSIONS.set(root, metrics.physicalExpressions());
@@ -1153,9 +1164,28 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		}
 	}
 
+	static PackedAutoSearchPolicy configuredAutoPolicy() {
+		PackedAutoSearchPolicy defaults = PackedAutoSearchPolicy.DEFAULT;
+		String fraction = System.getProperty(AUTO_PROPERTY + "planningFraction");
+		return new PackedAutoSearchPolicy(autoDuration("minPlanningMillis", defaults.minimumPlanningNanos()),
+				autoDuration("maxPlanningMillis", defaults.maximumPlanningNanos()),
+				autoDuration("cheapExecutionMillis", defaults.cheapExecutionNanos()),
+				fraction == null ? defaults.planningFraction() : Double.parseDouble(fraction),
+				autoDuration("opportunityMillis", defaults.opportunityNanos()));
+	}
+
+	private static long autoDuration(String property, long defaultNanos) {
+		String value = System.getProperty(AUTO_PROPERTY + property);
+		return value == null ? defaultNanos : TimeUnit.MILLISECONDS.toNanos(Long.parseLong(value));
+	}
+
 	/** Fields written for one search; selected-plan provenance lives outside this inventory. */
 	private enum InvocationMetric {
 		MODE("optimizer.cascadesMode"),
+		AUTO_STOP("optimizer.cascadesAutoStop"),
+		AUTO_EXECUTION_NANOS("optimizer.cascadesAutoEstimatedExecutionNanos"),
+		AUTO_ALLOWANCE_NANOS("optimizer.cascadesAutoPlanningAllowanceNanos"),
+		AUTO_ELAPSED_NANOS("optimizer.cascadesAutoElapsedNanos"),
 		APPLIED(APPLIED_METRIC),
 		SKIP_SKETCH_JOIN_ORDER(SKIP_SKETCH_JOIN_ORDER_METRIC),
 		COMPLETENESS("optimizer.cascadesCompleteness"),
@@ -1183,6 +1213,8 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		MATERIALIZATION_NANOS("optimizer.cascadesMaterializationNanos"),
 		CACHE_NANOS("optimizer.cascadesCacheNanos"),
 		WORK_UNITS("optimizer.cascadesWorkUnits"),
+		BUDGETED_WORK_UNITS("optimizer.cascadesBudgetedWorkUnits"),
+		MANDATORY_INCUMBENT_OFFERS("optimizer.cascadesMandatoryIncumbentOffers"),
 		GROUPS("optimizer.cascadesGroups"),
 		LOGICAL_EXPRESSIONS("optimizer.cascadesLogicalExpressions"),
 		PHYSICAL_EXPRESSIONS("optimizer.cascadesPhysicalExpressions"),

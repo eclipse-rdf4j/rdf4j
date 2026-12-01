@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.within;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -80,7 +81,7 @@ class LmdbGenericPreboundLearnedFilterCompositionTest {
 	}
 
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Exception {
 		store = new LmdbStore(directory, config());
 		repository = new SailRepository(store);
 		repository.init();
@@ -93,6 +94,8 @@ class LmdbGenericPreboundLearnedFilterCompositionTest {
 			}
 			connection.commit();
 		}
+		// These filters are compiled on a current committed read, after startup metadata publication.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
 		assertThat(learned().size()).isZero();
 	}
 
@@ -287,7 +290,7 @@ class LmdbGenericPreboundLearnedFilterCompositionTest {
 	}
 
 	@Test
-	void snapshotOnlyGenericExecutionDoesNotTrainTheAdaptiveService() {
+	void snapshotOnlyGenericExecutionDoesNotTrainTheAdaptiveService() throws Exception {
 		LmdbStore isolated = new LmdbStore(new File(directory, "snapshot-only"),
 				config().setSketchEstimatorEvidenceMode("snapshot-only"));
 		SailRepository isolatedRepository = new SailRepository(isolated);
@@ -301,6 +304,7 @@ class LmdbGenericPreboundLearnedFilterCompositionTest {
 							vf.createLiteral((i % 4 == 0 ? "hit:" : "miss:") + i));
 				}
 				connection.commit();
+				LmdbTestUtil.awaitPostReadyInitialization(isolated, 30L, TimeUnit.SECONDS);
 				assertThat(QueryResults.asList(connection.prepareTupleQuery(QUERY).evaluate())).hasSize(ROWS / 4);
 			}
 			assertThat(isolated.getBackingStore().learnedFilterSelectivity().size()).isZero();

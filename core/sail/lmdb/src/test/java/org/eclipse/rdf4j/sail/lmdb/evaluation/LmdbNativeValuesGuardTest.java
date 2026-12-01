@@ -183,6 +183,20 @@ public class LmdbNativeValuesGuardTest {
 	}
 
 	@Test
+	public void exactNumericDomainRetainsTermBagsThroughJoinUnionAndGroup() {
+		String pattern = "{ ?s <" + EX + "p> ?v ; <" + EX + "p> ?w . "
+				+ "FILTER(sameTerm(?v, 1) || sameTerm(?v, \"1\"^^<" + XSD.LONG + ">)) "
+				+ "FILTER(sameTerm(?v, ?w)) }";
+		String composed = pattern + " UNION " + pattern;
+		var integer = subjectValue("s7", integerOne());
+		var longValue = subjectValue("s5", vf.createLiteral("1", XSD.LONG));
+		assertExplicitTermBagAndGenericParity("SELECT ?s ?v WHERE { " + composed + " }",
+				List.of(integer, integer, longValue, longValue), false);
+		assertExplicitTermBagAndGenericParity("SELECT (COUNT(*) AS ?n) WHERE { " + composed + " }",
+				List.of(valueBinding("n", vf.createLiteral("4", XSD.INTEGER))), false);
+	}
+
+	@Test
 	public void valuesExplicitIntDatatypeMatchesOnlyItsStoredTerm() {
 		String query = "SELECT ?s ?v WHERE { VALUES ?v { \"1\"^^<" + XSD.INT + "> }"
 				+ " ?s <" + EX + "p> ?v }";

@@ -667,6 +667,38 @@ final class LmdbNativeExpressionOps {
 	 * {@code xsd:integer}) and the exact-quotient-then-scale-24 division rule — the promotion became result-observable
 	 * once aggregates over expressions (M-F3) started materializing computed values.
 	 */
+	/**
+	 * The same integer as the arbitrary-precision path for two whole numbers of at most 18 digits, or null when an
+	 * operand is larger, carries a scale, or the result leaves 64 bits.
+	 */
+	private static LmdbNativeNumericValue longArithmetic(BigDecimal left, BigDecimal right, MathExpr.MathOp op) {
+		if (left.scale() != 0 || right.scale() != 0 || left.precision() > 18 || right.precision() > 18) {
+			return null;
+		}
+		long l = left.longValue();
+		long r = right.longValue();
+		long result;
+		switch (op) {
+		case PLUS:
+			// two values below 10^18 cannot leave 64 bits when added or subtracted
+			result = l + r;
+			break;
+		case MINUS:
+			result = l - r;
+			break;
+		case MULTIPLY:
+			long high = Math.multiplyHigh(l, r);
+			result = l * r;
+			if (high != result >> 63) {
+				return null;
+			}
+			break;
+		default:
+			return null;
+		}
+		return LmdbNativeNumericValue.decimal(BigDecimal.valueOf(result), CoreDatatype.XSD.INTEGER);
+	}
+
 	static LmdbNativeNumericValue compute(LmdbNativeNumericValue left, LmdbNativeNumericValue right,
 			MathExpr.MathOp op) {
 		CoreDatatype.XSD leftType = left.coreDatatype == null ? null : left.coreDatatype.asXSDDatatypeOrNull();
@@ -697,6 +729,10 @@ final class LmdbNativeExpressionOps {
 				|| op == MathExpr.MathOp.DIVIDE;
 		try {
 			if (!decimalArithmetic) {
+				LmdbNativeNumericValue exact = longArithmetic(left.decimal, right.decimal, op);
+				if (exact != null) {
+					return exact;
+				}
 				java.math.BigInteger l = left.decimal.toBigInteger();
 				java.math.BigInteger r = right.decimal.toBigInteger();
 				java.math.BigInteger result = switch (op) {

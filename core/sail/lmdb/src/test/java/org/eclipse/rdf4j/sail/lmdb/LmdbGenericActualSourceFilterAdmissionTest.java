@@ -17,8 +17,12 @@ import static org.assertj.core.api.Assertions.within;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -27,6 +31,8 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics.FilterPassEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
@@ -75,7 +81,7 @@ class LmdbGenericActualSourceFilterAdmissionTest {
 	}
 
 	@BeforeEach
-	void setUp() {
+	void setUp() throws Exception {
 		store = new LmdbStore(directory, config());
 		repository = new SailRepository(store);
 		repository.init();
@@ -88,12 +94,51 @@ class LmdbGenericActualSourceFilterAdmissionTest {
 			}
 			connection.commit();
 		}
+		// These filters are compiled on a current committed read, after startup metadata publication.
+		LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
 		assertThat(learned().size()).isZero();
 	}
 
 	@AfterEach
 	void tearDown() {
 		repository.shutDown();
+	}
+
+	@Test
+	void anObservedBuiltinFilterCannotPriceItsReplacementAsTheSameCensus() {
+		var registry = FunctionRegistry.getInstance();
+		String uri = FN.STARTS_WITH.stringValue();
+		var original = registry.get(uri).orElseThrow();
+		try (Compiled compiled = compile()) {
+			assertThat(QueryResults.asList(compiled.step.evaluate(EmptyBindingSet.getInstance()))).hasSize(ROWS / 4);
+			var first = compiled.statistics.estimateFilterPass(preparedFilter(compiled));
+			assertThat(first.getSource()).isEqualTo(FilterPassEstimate.Source.LEARNED_FILTER);
+			assertThat(first.getPassRatio()).isEqualTo(0.25d);
+			registry.add(new Function() {
+				@Override
+				public String getURI() {
+					return uri;
+				}
+
+				@Override
+				public Determinism getDeterminism() {
+					return Determinism.DETERMINISTIC;
+				}
+
+				@Override
+				public Value evaluate(ValueFactory vf, Value... args) {
+					return vf.createLiteral(true);
+				}
+			});
+			var replacement = compiled.statistics.estimateFilterPass(preparedFilter(compiled));
+			assertThat(replacement.getSource()).isNotIn(FilterPassEstimate.Source.LEARNED_FILTER,
+					FilterPassEstimate.Source.LEARNED_TEMPLATE);
+			try (var connection = repository.getConnection()) {
+				assertThat(QueryResults.asList(connection.prepareTupleQuery(QUERY).evaluate())).hasSize(ROWS);
+			}
+		} finally {
+			registry.add(original);
+		}
 	}
 
 	@Test
@@ -284,7 +329,7 @@ class LmdbGenericActualSourceFilterAdmissionTest {
 	}
 
 	@Test
-	void snapshotOnlyGenericExecutionDoesNotTrainTheAdaptiveService() {
+	void snapshotOnlyGenericExecutionDoesNotTrainTheAdaptiveService() throws Exception {
 		LmdbStore isolated = new LmdbStore(new File(directory, "snapshot-only"),
 				config().setSketchEstimatorEvidenceMode("snapshot-only"));
 		SailRepository isolatedRepository = new SailRepository(isolated);
@@ -298,6 +343,7 @@ class LmdbGenericActualSourceFilterAdmissionTest {
 							vf.createLiteral((i % 4 == 0 ? "hit:" : "miss:") + i));
 				}
 				connection.commit();
+				LmdbTestUtil.awaitPostReadyInitialization(isolated, 30L, TimeUnit.SECONDS);
 				assertThat(QueryResults.asList(connection.prepareTupleQuery(QUERY).evaluate())).hasSize(ROWS / 4);
 			}
 			assertThat(isolated.getBackingStore().learnedFilterSelectivity().size()).isZero();

@@ -74,6 +74,7 @@ final class PackedSearchCheckpoint {
 			PackedOptimizationDecision.Candidate[] candidates, PackedSearchCompletionStatus completionStatus,
 			long cumulativeWorkUnits) {
 		if (completionStatus != PackedSearchCompletionStatus.INCOMPLETE_WORK_LIMIT
+				&& completionStatus != PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT
 				&& completionStatus != PackedSearchCompletionStatus.INCOMPLETE_DEADLINE) {
 			return null;
 		}

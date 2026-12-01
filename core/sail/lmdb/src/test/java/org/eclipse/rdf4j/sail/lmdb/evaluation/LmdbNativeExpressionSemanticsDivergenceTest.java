@@ -198,10 +198,13 @@ public class LmdbNativeExpressionSemanticsDivergenceTest {
 						.contains("plannedExecutionEngine=lmdb-native", "nativePhysicalPlan=NativeRows")
 						.contains("nativeExecutionPath=batch")
 						.containsPattern("nativeInvocationsActual=[1-9][0-9]*");
+				// A sealed projection wraps the native row plan: SealedProjection(NativeRows(...)).
 				if (query.contains("FILTER(")) {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Filter");
+					assertThat(telemetry)
+							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Filter");
 				} else {
-					assertThat(telemetry).contains("nativePhysicalPlan=NativeRows(arg=Extension");
+					assertThat(telemetry)
+							.containsPattern("nativePhysicalPlan=(SealedProjection\\()?NativeRows\\(arg=Extension");
 				}
 			} else {
 				assertThat(telemetry).doesNotContain("nativeInvocationsActual=");

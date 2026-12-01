@@ -38,6 +38,27 @@ class PackedCompletionResourceAdmissionTest {
 	private static final int CPU = PackedCostDimensionRegistry.STEADY_STATE_CPU_WORK;
 
 	@Test
+	void aLocalFrontierCandidateKeepsItsPartialFootprintWithoutCertifyingChildWork() {
+		try (MemoFixture fixture = fixture(new PackedSearchBudget(PackedPlannerLimits.unbounded()))) {
+			var estimate = new PackedCostEstimate();
+			estimate.setRows(1, 1);
+			estimate.setLocalPhysicalCost(1, 0, 0, 0, 0, 0, 0, 0, 0);
+			estimate.setPeakMemoryBytes(4096, 8192, 12288);
+			var memo = fixture.memo();
+			int metadata = memo.addPhysicalMetadata(estimate, 1, 1);
+			int winner = memo.offerWinnerWithMetadata(fixture.group(), memo.anyPropertyId(), 0, 0, 0,
+					fixture.physical(), metadata, 0, 1, 1, new int[] { fixture.child() }, 0, 1);
+			int vector = memo.winnerQuantityVectorId(winner);
+			int peak = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
+			assertTrue(memo.costVectors().isKnown(vector, peak));
+			assertEquals(0, memo.costVectors().lower(vector, peak));
+			assertEquals(8192, memo.costVectors().point(vector, peak));
+			assertEquals(Double.POSITIVE_INFINITY, memo.costVectors().upper(vector, peak));
+			assertFalse(memo.costVectors().isKnown(vector, PackedCostDimensionRegistry.SOURCE_ROW_EVENTS));
+		}
+	}
+
+	@Test
 	void exactBudgetDiagnosticRefusalPreservesTheExistingScalarIncumbent() {
 		VectorBoundary boundary = firstVectorGrowth();
 		PackedSearchBudget budget = new PackedSearchBudget(new PackedPlannerLimits(Long.MAX_VALUE,

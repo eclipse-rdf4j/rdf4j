@@ -51,7 +51,6 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 	private static final int CAPACITY = 4;
 	private static final long ROOT = 1L, TAIL = 2L;
 	private static final String NS = "urn:multi-join-batch-materialization:";
-	private static final String ROUTE = LmdbNativeAttemptMetrics.PATH_BATCH;
 
 	@Test
 	void anExactSampleUsesOneNewBindingSetForEachDuplicateBagRow() throws Exception {
@@ -129,6 +128,142 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 		}
 	}
 
+	@Test
+	void mergeRunForecastUsesTheSameMinimumCapacityAsItsReader() throws Exception {
+		try (Fixture fixture = new Fixture(ROOT_ROWS, true, true)) {
+			// The left side has three rows per key and the right side has just one.
+			var join = new MultiJoinPlan(new SlotPlan[] { fixture.join.children[1], fixture.join.children[0] },
+					new MaskedFilter[0]);
+			var legs = List.of(new LmdbFrontierRowProgram.Leg(List.of("?b", "#2", "?c", ""), OUTPUT_ROWS,
+					List.of((double) ROOT_ROWS, 1d, (double) SUBJECTS * FANOUT, 1d), null, 0),
+					new LmdbFrontierRowProgram.Leg(List.of("?a", "#1", "?b", ""), ROOT_ROWS,
+							List.of((double) SUBJECTS, 1d, (double) ROOT_ROWS, 1d), null, 0));
+			fixture.set(LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, "1");
+			var single = LmdbNativeMergeJoin.forecast(join, fixture.row, legs, OUTPUT_ROWS);
+			assertThat(single).isNotNull();
+			for (int configured : List.of(1, 0, -1)) {
+				System.setProperty(LmdbNativeMergeJoin.MAX_RUN_ROWS_PROPERTY, Integer.toString(configured));
+				var forecast = LmdbNativeMergeJoin.forecast(join, fixture.row, legs, OUTPUT_ROWS);
+				assertThat(forecast).isNotNull();
+				int opens = fixture.source.statementOpens;
+				try (var proposal = LmdbNativeMergeJoin.propose(join, fixture.row, CAPACITY, forecast);
+						var cursor = proposal.open()) {
+					var batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
+					int rows = 0, count;
+					while ((count = cursor.fill(batch)) > 0) {
+						rows += count;
+					}
+					assertThat(rows).isEqualTo(OUTPUT_ROWS);
+				}
+				assertThat(fixture.source.statementOpens - opens).isEqualTo(2);
+				assertThat(forecast.quote().total().expected(Feature.INDEX_SEEK))
+						.as("the one-row right run is retained by the reader for configured capacity %s", configured)
+						.isEqualTo(single.quote().total().expected(Feature.INDEX_SEEK));
+				assertThat(forecast.peakRows()).isEqualTo(single.peakRows());
+				assertThat(forecast.runCapacity()).isOne();
+			}
+		}
+	}
+
+	@Test
+	void anInteriorBatchJoinComparesBothPhysicalImplementations() throws Exception {
+		try (Fixture fixture = new Fixture(ROOT_ROWS, true, true)) {
+			List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
+			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> decisions.add(record));
+			Map<List<Value>, Long> bag = new LinkedHashMap<>();
+			try (BatchCursor cursor = fixture.join.openBatch(fixture.row, CAPACITY)) {
+				NativeBatch batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
+				while (cursor.fill(batch) > 0) {
+					for (int i = 0; i < batch.selectedCount; i++) {
+						int physicalRow = batch.selection[i];
+						bag.merge(List.of(value(batch.get(0, physicalRow)), value(batch.get(2, physicalRow))),
+								1L, Long::sum);
+					}
+				}
+			} finally {
+				LmdbNativeDispatchLoop.observeSelections(null);
+			}
+			assertThat(bag).isEqualTo(expectedBag(0L, -1L));
+			assertThat(fixture.source.statementCloses).isEqualTo(fixture.source.statementOpens);
+			assertThat(decisions).singleElement().satisfies(decision -> {
+				assertThat(decision.entries()).filteredOn(LmdbNativeDecisionRecord.Entry::admitted)
+						.extracting(LmdbNativeDecisionRecord.Entry::id)
+						.contains(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN, LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+				assertThat(decision.winnerId()).isIn(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN,
+						LmdbNativeAttemptMetrics.BATCH_HASH_JOIN);
+			});
+		}
+	}
+
+	@Test
+	void aWeightedJoinConsumerComparesCompressedHashAndScalarMerge() throws Exception {
+		for (long scalarDemand : new long[] { 0L, -1L }) {
+			try (Fixture fixture = new Fixture(ROOT_ROWS, true, true)) {
+				List<LmdbNativeDecisionRecord> decisions = new ArrayList<>();
+				LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> decisions.add(record));
+				long multiplicities = 0;
+				try (LmdbNativeFactorCursor factors = fixture.join.openFactors(fixture.row, scalarDemand)) {
+					assertThat(factors).isNotNull();
+					while (factors.next()) {
+						multiplicities += factors.factors().countProduct(-1L, factors.multiplicity());
+					}
+				} finally {
+					LmdbNativeDispatchLoop.observeSelections(null);
+				}
+				assertThat(multiplicities).isEqualTo((long) SUBJECTS * MIDDLES * FANOUT);
+				assertThat(fixture.source.statementCloses).isEqualTo(fixture.source.statementOpens);
+				assertThat(decisions).singleElement()
+						.satisfies(decision -> assertThat(decision.entries())
+								.filteredOn(LmdbNativeDecisionRecord.Entry::admitted)
+								.extracting(LmdbNativeDecisionRecord.Entry::id)
+								.contains(LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN,
+										LmdbNativeAttemptMetrics.BATCH_HASH_JOIN));
+			}
+		}
+	}
+
+	@Test
+	void mergeQuoteIncludesTheOutputRowsEmittedByTheBatchProducer() throws Exception {
+		try (Fixture fixture = new Fixture(ROOT_ROWS, true, true);
+				LmdbNativeStrategyProposal<BatchCursor> proposal = LmdbNativeMergeJoin.propose(fixture.join,
+						fixture.row, CAPACITY)) {
+			assertThat(proposal).isNotNull();
+			double quoted = proposal.costQuote().total().expected(Feature.BATCH_ROW);
+			try (BatchCursor cursor = proposal.open()) {
+				NativeBatch batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
+				int emitted = 0;
+				while (cursor.fill(batch) > 0) {
+					emitted += batch.selectedCount;
+				}
+				assertThat(emitted).isEqualTo(OUTPUT_ROWS);
+				assertThat(quoted).isEqualTo(fixture.source.rootRows + fixture.source.tailRows + emitted);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(doubles = { 2D, 120D })
+	void hashBuildAndProbeQuotesBoundThePhysicalInputsDespiteSamplingError(double sample) throws Exception {
+		try (Fixture fixture = new Fixture(sample, true);
+				LmdbNativeStrategyProposal<BatchCursor> proposal = LmdbNativeHashJoin.propose(fixture.join, fixture.row,
+						CAPACITY)) {
+			assertThat(proposal).isNotNull();
+			LmdbNativeCostVector quoted = proposal.costQuote().total();
+			try (BatchCursor cursor = proposal.open()) {
+				NativeBatch batch = new NativeBatch(fixture.row.slots.length, CAPACITY);
+				while (cursor.fill(batch) > 0) {
+					// Fully consume the build and probe before comparing their operation counts.
+				}
+				assertThat(fixture.source.rootRows).isEqualTo(ROOT_ROWS);
+				assertThat(fixture.source.tailRows).isEqualTo(OUTPUT_ROWS);
+				assertThat(quoted.low(Feature.HASH_BUILD_ROW)).isLessThanOrEqualTo(fixture.source.rootRows);
+				assertThat(quoted.high(Feature.HASH_BUILD_ROW)).isGreaterThanOrEqualTo(fixture.source.rootRows);
+				assertThat(quoted.low(Feature.HASH_PROBE)).isLessThanOrEqualTo(fixture.source.tailRows);
+				assertThat(quoted.high(Feature.HASH_PROBE)).isGreaterThanOrEqualTo(fixture.source.tailRows);
+			}
+		}
+	}
+
 	private static void assertMaterializationBounds(Measured result) {
 		assertThat(result.quote.low(Feature.OUTPUT_MATERIALIZATION))
 				.as("physical low must not exceed measured BindingSet allocations")
@@ -149,7 +284,9 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 			assertThat(LmdbNativeWork.rowsOut(fixture.join, fixture.row, 0L)).isEqualTo(expectedRows);
 			double demand = limit < 0L ? -1D : (double) (offset + limit);
 			LmdbNativeCostVector producerFeatures;
-			try (LmdbNativeStrategyProposal<BatchCursor> producer = fixture.join.proposeBatch(fixture.row, CAPACITY)) {
+			try (LmdbNativeStrategyProposal<BatchCursor> producer = merge
+					? LmdbNativeMergeJoin.propose(fixture.join, fixture.row, CAPACITY)
+					: LmdbNativeHashJoin.propose(fixture.join, fixture.row, CAPACITY)) {
 				assertThat(producer).isNotNull();
 				LmdbNativeCostQuote quote = producer.costQuote();
 				assertThat(quote.outputRows()).isEqualTo(expectedRows);
@@ -163,7 +300,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 
 			List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-				assertThat(id).isEqualTo(ROUTE);
+				assertThat(id).isEqualTo(fixture.variant);
 				selected.add(
 						record.entries().stream().filter(entry -> entry.id().equals(id)).findFirst().orElseThrow());
 			});
@@ -265,12 +402,14 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 		final SyntheticValueSource evaluation;
 		final RowState row;
 		final MultiJoinPlan join;
+		final String variant;
 
 		Fixture(double sample, boolean knownPopulation) {
 			this(sample, knownPopulation, false);
 		}
 
 		Fixture(double sample, boolean knownPopulation, boolean merge) {
+			variant = merge ? LmdbNativeAttemptMetrics.BATCH_MERGE_JOIN : LmdbNativeAttemptMetrics.BATCH_HASH_JOIN;
 			set("rdf4j.lmdb.parallel.enabled", "false");
 			set("rdf4j.lmdb.packedFtree.enabled", "false");
 			set("rdf4j.lmdb.factorizedRows.enabled", "false");
@@ -297,7 +436,7 @@ class LmdbNativeMultiJoinBatchMaterializationBoundsTest {
 
 		NativeRowsStep step(long offset, long limit) {
 			LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
-			when(strategy.forcedExecutionStrategyName()).thenReturn(ROUTE);
+			when(strategy.forcedExecutionStrategyName()).thenReturn(variant);
 			return new NativeRowsStep(evaluation, join, row.layout, new int[] { 0, 2 }, new String[] { "a", "c" },
 					false, new int[0], new boolean[0], offset, limit, false, strategy, null, null, Set.of(), null,
 					null);

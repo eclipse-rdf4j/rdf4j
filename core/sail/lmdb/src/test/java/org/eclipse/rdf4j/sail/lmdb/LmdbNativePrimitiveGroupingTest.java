@@ -422,7 +422,11 @@ public class LmdbNativePrimitiveGroupingTest {
 			prepared.setForcedLmdbExecutionStrategy(strategy);
 			return QueryResults.asList(prepared.evaluate())
 					.stream()
-					.map(Object::toString)
+					.map(row -> row.getBindingNames()
+							.stream()
+							.sorted()
+							.map(name -> name + "=" + row.getValue(name))
+							.collect(java.util.stream.Collectors.joining(";", "[", "]")))
 					.sorted()
 					.toList();
 		}

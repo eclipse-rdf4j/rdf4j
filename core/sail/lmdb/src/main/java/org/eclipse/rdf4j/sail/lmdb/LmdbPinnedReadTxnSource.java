@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.util.Optional;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderMemory;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderWork;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 
@@ -27,6 +29,11 @@ interface LmdbPinnedReadTxnSource {
 
 	/** The dataset's read transaction while the dataset is open; empty once it has been closed. */
 	Optional<Txn> pinnedReadTxn();
+
+	/** This physical reader can bind a named LMDB statement index on the executing snapshot. */
+	default boolean supportsNamedStatementIndex() {
+		return false;
+	}
 
 	/** The paired dictionary snapshot, borrowed only while the owning dataset is retained. */
 	default Optional<ValueStore.ReadSnapshot> pinnedValueSnapshot() {
@@ -43,9 +50,26 @@ interface LmdbPinnedReadTxnSource {
 		return false;
 	}
 
+	/** Prices bounded fixed-predicate access in the reader's paired FULL adjacency and B-tree snapshots. */
+	default LmdbStatementSourcePlanning statementSources(String index, long subject, long predicate, long object,
+			TripleStore.IndexCostProfile profile) {
+		return null;
+	}
+
 	/** Generation of usable adjacency planner statistics for this retained reader, or empty when unavailable. */
 	default OptionalLong adjacencyStatisticsGeneration() {
 		return OptionalLong.empty();
+	}
+
+	/** This reader can attest fixed-predicate subject membership on its represented plane and graph population. */
+	default boolean supportsSubjectDomainProofs() {
+		return false;
+	}
+
+	/** Owned IDs for the complete bounded subject domain, or the membership result for one positive subject ID. */
+	default long[] predicateSubjects(long predicate, long fixedSubject, long fixedObject, PackedProviderWork work,
+			PackedProviderMemory memory) {
+		return null;
 	}
 
 	/** Borrows the dataset's admitted paired view for foreground planning; the owning dataset must remain open. */

@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
@@ -581,6 +582,28 @@ final class LmdbNativeParallelAggregation {
 
 		@Override
 		public RecordIterator open(long subj, long pred, long obj, long context) throws IOException {
+			return delegate().open(subj, pred, obj, context);
+		}
+
+		@Override
+		public RecordIterator open(long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().open(subj, pred, obj, context, observer);
+		}
+
+		@Override
+		public RecordIterator tryOpenIndex(String index, long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().tryOpenIndex(index, subj, pred, obj, context, observer);
+		}
+
+		@Override
+		public RecordIterator openRebound(StatementPattern pattern, long subj, long pred, long obj, long context,
+				NativeLmdbQuerySource.AdjacencyAccessObserver observer) throws IOException {
+			return delegate().openRebound(pattern, subj, pred, obj, context, observer);
+		}
+
+		private NativeLmdbQuerySource.NativeProbe delegate() {
 			if (closed) {
 				throw new IllegalStateException("retained preflight probe is closed");
 			}
@@ -590,7 +613,7 @@ final class LmdbNativeParallelAggregation {
 					throw new IllegalStateException("native query source returned a null retained probe");
 				}
 			}
-			return delegate.open(subj, pred, obj, context);
+			return delegate;
 		}
 
 		@Override

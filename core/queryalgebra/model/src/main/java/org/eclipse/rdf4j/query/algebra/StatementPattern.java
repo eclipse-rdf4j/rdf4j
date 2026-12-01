@@ -74,6 +74,10 @@ public class StatementPattern extends AbstractQueryModelNode implements TupleExp
 
 	private String indexName;
 
+	/** Executable access selected by the planner. Readers validate it against their snapshot and requested order. */
+	private String selectedStatementIndex;
+	private int selectedStatementIndexLookupMask;
+
 	private Set<String> assuredBindingNames;
 	private List<Var> varList;
 
@@ -574,5 +578,28 @@ public class StatementPattern extends AbstractQueryModelNode implements TupleExp
 	@Experimental
 	public void setIndexName(String indexName) {
 		this.indexName = indexName;
+	}
+
+	@InternalUseOnly
+	@JsonIgnore
+	public String getSelectedStatementIndex() {
+		return selectedStatementIndex;
+	}
+
+	@InternalUseOnly
+	@JsonIgnore
+	public int getSelectedStatementIndexLookupMask() {
+		return selectedStatementIndexLookupMask;
+	}
+
+	/** Bound subject, predicate, object and context contribute bits 0 through 3 respectively. */
+	@InternalUseOnly
+	public void setSelectedStatementIndex(String selectedStatementIndex, int lookupMask) {
+		if (selectedStatementIndex != null && (lookupMask & ~15) != 0) {
+			throw new IllegalArgumentException(
+					"Statement index lookup mask must have only S, P, O and C bits: " + lookupMask);
+		}
+		this.selectedStatementIndex = selectedStatementIndex;
+		this.selectedStatementIndexLookupMask = selectedStatementIndex == null ? 0 : lookupMask;
 	}
 }

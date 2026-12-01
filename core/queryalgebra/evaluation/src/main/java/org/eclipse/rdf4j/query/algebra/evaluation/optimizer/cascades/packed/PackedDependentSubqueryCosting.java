@@ -92,6 +92,28 @@ final class PackedDependentSubqueryCosting {
 		recordScalarPlans(query, memo, ownerWinnerId, conditionId(query, relationId), inputContextId);
 	}
 
+	static void publishIndependentMinusRight(PackedQuery query, PackedMemo memo, int relationId,
+			PackedCostContext context, PackedCostSession costSession) {
+		int payload = assuredMinusPayload(query, relationId);
+		if (payload == 0 || !costSession.wantsIndependentRightCost()) {
+			return;
+		}
+		int exists = query.scalarChild(query.payloadPrimary(payload), 0);
+		int subquery = query.payloadChild(query.scalarPayload(exists), 0);
+		int winner = selectedWinner(query, memo, subquery, 0);
+		if (winner != 0) {
+			memo.publishIndependentRightCost(winner, context);
+		}
+	}
+
+	private static int assuredMinusPayload(PackedQuery query, int relationId) {
+		if (query.relOperator(relationId) != PackedRelOp.ANTI_JOIN) {
+			return 0;
+		}
+		int payload = query.relPayload(relationId);
+		return query.payloadSecondary(payload) == PackedQueryView.SEMI_ANTI_MINUS_ASSURED_SHARED ? payload : 0;
+	}
+
 	private static int conditionId(PackedQuery query, int relationId) {
 		return switch (query.relOperator(relationId)) {
 		case PackedRelOp.FILTER -> query.filterCondition(relationId);

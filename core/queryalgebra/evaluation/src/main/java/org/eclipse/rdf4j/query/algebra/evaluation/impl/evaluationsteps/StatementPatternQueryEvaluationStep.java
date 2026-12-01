@@ -77,6 +77,8 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
+import com.google.common.base.Suppliers;
+
 /**
  * Evaluate the StatementPattern - taking care of graph/datasets - avoiding redoing work every call of evaluate if
  * possible.
@@ -608,7 +610,8 @@ public class StatementPatternQueryEvaluationStep
 		incrementIndexLookupCount();
 		CloseableIteration<? extends Statement> statements;
 		if (order != null) {
-			statements = tripleSource.getStatements(statementPatternForMetrics, order, subject, predicate, object, contexts);
+			statements = tripleSource.getStatements(statementPatternForMetrics, order, subject, predicate, object,
+					contexts);
 		} else if (demand != null) {
 			statements = tripleSource.getStatementsForEvaluation(demand, subject, predicate, object, contexts);
 		} else {
@@ -685,9 +688,11 @@ public class StatementPatternQueryEvaluationStep
 			return this;
 		}
 
-		var projectedConverter = preservePreboundValues(makeConvertStatementConverter(context,
+		// Restoring imported blank-node identities can inspect a caller's nested triple. Build the converter
+		// on demand, at the same point as an ordinary scan.
+		var projectedConverter = Suppliers.memoize(() -> preservePreboundValues(makeConvertStatementConverter(context,
 				omitSubject ? null : normalizedSubjectVar, omitPredicate ? null : normalizedPredicateVar,
-				omitObject ? null : normalizedObjectVar, normalizedContextVar));
+				omitObject ? null : normalizedObjectVar, normalizedContextVar)));
 		var demand = new StatementFieldSelection.Demand(statementPatternForMetrics, omitted, 0);
 		return bindings -> {
 			if (bindings != EmptyBindingSet.getInstance() || ScopedUnionInput.tracksClearedSiblingInputs()) {
@@ -975,7 +980,7 @@ public class StatementPatternQueryEvaluationStep
 	}
 
 	private ConvertStatementToBindingSetIterator getIteration(StatementFieldSelection.Demand demand,
-			BiConsumer<MutableBindingSet, Statement> projectedConverter) {
+			Supplier<BiConsumer<MutableBindingSet, Statement>> projectedConverter) {
 		Var contextVar = statementPattern.getContextVar();
 		Resource[] contexts = contextSup.apply(contextVar != null ? contextVar.getValue() : null);
 
@@ -1003,7 +1008,8 @@ public class StatementPatternQueryEvaluationStep
 			int sameTermFields = order == null ? sameTermFields(subject, predicate, object) : 0;
 			if (sameTermFields != 0) {
 				// A repeated variable: the source may skip statements that cannot pass the filter added below.
-				scanDemand = new StatementFieldSelection.Demand(statementPatternForMetrics, scanDemand == null ? 0 : scanDemand.deferredFields(),
+				scanDemand = new StatementFieldSelection.Demand(statementPatternForMetrics,
+						scanDemand == null ? 0 : scanDemand.deferredFields(),
 						sameTermFields);
 			}
 			iteration = openStatements((Resource) subject, (IRI) predicate, object, contexts, scanDemand);
@@ -1015,7 +1021,7 @@ public class StatementPatternQueryEvaluationStep
 
 			// Return an iterator that converts the statements to var bindings
 			return new ConvertStatementToBindingSetIterator(iteration,
-					projectedConverter == null ? getConvertStatementConverter() : projectedConverter, context);
+					projectedConverter == null ? getConvertStatementConverter() : projectedConverter.get(), context);
 		} catch (Throwable t) {
 			ExternalValuePreparation.closeWithSuppressed(iteration, t);
 			if (t instanceof InterruptedException) {
@@ -1035,7 +1041,8 @@ public class StatementPatternQueryEvaluationStep
 		if (demand == null) {
 			demand = getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
 					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null
-							? new StatementFieldSelection.Demand(statementPatternForMetrics, ALL_FIELDS_ON_DEMAND.deferredFields(), 0)
+							? new StatementFieldSelection.Demand(statementPatternForMetrics,
+									ALL_FIELDS_ON_DEMAND.deferredFields(), 0)
 							: NO_FIELDS_ON_DEMAND;
 			privateScanDemand = demand;
 		}

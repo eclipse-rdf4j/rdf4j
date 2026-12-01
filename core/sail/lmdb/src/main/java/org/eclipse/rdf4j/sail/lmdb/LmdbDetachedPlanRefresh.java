@@ -22,6 +22,8 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CascadesPlan;
@@ -33,9 +35,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanRefreshResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanRefreshWork;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedProviderCacheIdentity;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedSearchCompletionStatus;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy.PhysicalPlanningCapabilities;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategyFactory;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeStaticPrior;
 
 /**
  * Store-owned detached LMDB refresh blueprint.
@@ -56,7 +63,7 @@ import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
  */
 final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRefreshWork {
 
-	private static final long OBJECT_BYTES = 392L;
+	private static final long OBJECT_BYTES = 464L;
 	private static final Runnable NO_HOOK = () -> {
 	};
 	/** Test seam: runs after a refresh's planning, before its end capture. */
@@ -70,10 +77,10 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	private final LmdbPipelinePlanCache.BindingIdentity bindingIdentity;
 	private final boolean trackResultSize;
 	private final boolean preserveObservationOrder;
-	private final boolean genericDistinct;
+	private final LmdbQueryOptimizerPipeline.Finalization finalization;
 	private final boolean runtimeTelemetry;
 	private final QueryEvaluationMode queryEvaluationMode;
-	private final boolean experimentalQueryOptimizations;
+	private final EnginePolicy enginePolicy;
 	private final LmdbCascadesOptimizer.Mode mode;
 	private final long predicateRangeVersion;
 	private final LmdbPipelinePlanCache.PredicateRangeIdentity buildRangeIdentity;
@@ -81,9 +88,10 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	private final LmdbPlanAssumptions assumptions;
 	private final long buildDataRevision;
 	private final long retainedBytes;
+	private final long cheapExecutionNanos;
 	private final LmdbFilterReadContext.FamilyIdentity filterReadIdentity;
 	private final LmdbPipelinePlanCache.InputIdentity inputIdentity;
-	private final PackedProviderCacheIdentity retainedIdentity;
+	private final RetainedIdentity retainedIdentity;
 
 	LmdbDetachedPlanRefresh(LmdbEstimatorRuntime runtime,
 			LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots, PackedPlanRefreshWork packedWork,
@@ -140,7 +148,9 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		this(runtime, detachedPlanningSnapshots, packedWork, datasetIdentity, bindingIdentity, trackResultSize,
 				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
 				buildRangeIdentity, predicateRangeProofsAllowed, assumptions, buildDataRevision,
-				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, -1);
+				new EnginePolicy(QueryExecutionPolicy.of(experimentalQueryOptimizations),
+						PhysicalPlanningCapabilities.GENERIC),
+				filterReadIdentity, inputIdentity, -1);
 	}
 
 	LmdbDetachedPlanRefresh(LmdbEstimatorRuntime runtime,
@@ -150,13 +160,13 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 			boolean preserveObservationOrder, boolean runtimeTelemetry, QueryEvaluationMode queryEvaluationMode,
 			LmdbCascadesOptimizer.Mode mode, long predicateRangeVersion,
 			LmdbPipelinePlanCache.PredicateRangeIdentity buildRangeIdentity, boolean predicateRangeProofsAllowed,
-			LmdbPlanAssumptions assumptions, long buildDataRevision, boolean experimentalQueryOptimizations,
+			LmdbPlanAssumptions assumptions, long buildDataRevision, EnginePolicy enginePolicy,
 			LmdbFilterReadContext.FamilyIdentity filterReadIdentity,
 			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask) {
 		this(runtime, detachedPlanningSnapshots, packedWork, datasetIdentity, bindingIdentity, trackResultSize,
 				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
-				buildRangeIdentity, predicateRangeProofsAllowed, assumptions, buildDataRevision,
-				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, readPlaneMask, !preserveObservationOrder);
+				buildRangeIdentity, predicateRangeProofsAllowed, assumptions, buildDataRevision, enginePolicy,
+				filterReadIdentity, inputIdentity, readPlaneMask, LmdbPlanningReadLog.Log.EMPTY);
 	}
 
 	LmdbDetachedPlanRefresh(LmdbEstimatorRuntime runtime,
@@ -166,18 +176,40 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 			boolean preserveObservationOrder, boolean runtimeTelemetry, QueryEvaluationMode queryEvaluationMode,
 			LmdbCascadesOptimizer.Mode mode, long predicateRangeVersion,
 			LmdbPipelinePlanCache.PredicateRangeIdentity buildRangeIdentity, boolean predicateRangeProofsAllowed,
-			LmdbPlanAssumptions assumptions, long buildDataRevision, boolean experimentalQueryOptimizations,
+			LmdbPlanAssumptions assumptions, long buildDataRevision, EnginePolicy enginePolicy,
 			LmdbFilterReadContext.FamilyIdentity filterReadIdentity,
-			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask, boolean genericDistinct) {
-		this.genericDistinct = genericDistinct;
+			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask,
+			LmdbPlanningReadLog.Log preparedReads) {
+		this(runtime, detachedPlanningSnapshots, packedWork, datasetIdentity, bindingIdentity, trackResultSize,
+				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
+				buildRangeIdentity, predicateRangeProofsAllowed, assumptions, buildDataRevision,
+				enginePolicy, filterReadIdentity, inputIdentity, readPlaneMask, preparedReads,
+				LmdbQueryOptimizerPipeline.Finalization.forEngine(enginePolicy.physicalPlanning().statements(),
+						preserveObservationOrder));
+	}
+
+	LmdbDetachedPlanRefresh(LmdbEstimatorRuntime runtime,
+			LmdbDetachedPlanningSnapshotProvider detachedPlanningSnapshots, PackedPlanRefreshWork packedWork,
+			LmdbPipelinePlanCache.DatasetIdentity datasetIdentity,
+			LmdbPipelinePlanCache.BindingIdentity bindingIdentity, boolean trackResultSize,
+			boolean preserveObservationOrder, boolean runtimeTelemetry, QueryEvaluationMode queryEvaluationMode,
+			LmdbCascadesOptimizer.Mode mode, long predicateRangeVersion,
+			LmdbPipelinePlanCache.PredicateRangeIdentity buildRangeIdentity, boolean predicateRangeProofsAllowed,
+			LmdbPlanAssumptions assumptions, long buildDataRevision, EnginePolicy enginePolicy,
+			LmdbFilterReadContext.FamilyIdentity filterReadIdentity,
+			LmdbPipelinePlanCache.InputIdentity inputIdentity, int readPlaneMask, LmdbPlanningReadLog.Log preparedReads,
+			LmdbQueryOptimizerPipeline.Finalization finalization) {
+		this.finalization = finalization;
 		this.readPlaneMask = readPlaneMask;
 
 		this.inputIdentity = inputIdentity == null ? new LmdbPipelinePlanCache.InputIdentity(datasetIdentity,
 				bindingIdentity, buildRangeIdentity, "", filterReadIdentity, null) : inputIdentity;
 		this.retainedIdentity = new RetainedIdentity(this.inputIdentity, packedWork, buildRangeIdentity,
-				assumptions == null ? LmdbPlanAssumptions.NONE : assumptions, readPlaneMask, genericDistinct);
+				assumptions == null ? LmdbPlanAssumptions.NONE : assumptions, readPlaneMask,
+				enginePolicy.physicalPlanning(), enginePolicy.policy().graphJoinOptimization(), finalization,
+				enginePolicy.policy().experimentalQueryOptimizations(), Objects.requireNonNull(preparedReads));
 		this.filterReadIdentity = filterReadIdentity;
-		this.experimentalQueryOptimizations = experimentalQueryOptimizations;
+		this.enginePolicy = enginePolicy;
 		this.runtime = Objects.requireNonNull(runtime, "runtime");
 		this.detachedPlanningSnapshots = Objects.requireNonNull(detachedPlanningSnapshots,
 				"detachedPlanningSnapshots");
@@ -189,6 +221,9 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		this.runtimeTelemetry = runtimeTelemetry;
 		this.queryEvaluationMode = Objects.requireNonNull(queryEvaluationMode, "queryEvaluationMode");
 		this.mode = Objects.requireNonNull(mode, "mode");
+		this.cheapExecutionNanos = mode == LmdbCascadesOptimizer.Mode.AUTO
+				? LmdbCascadesOptimizer.configuredAutoPolicy().cheapExecutionNanos()
+				: 0L;
 		this.predicateRangeVersion = predicateRangeVersion;
 		this.buildRangeIdentity = Objects.requireNonNull(buildRangeIdentity, "buildRangeIdentity");
 		this.predicateRangeProofsAllowed = predicateRangeProofsAllowed;
@@ -198,11 +233,33 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	}
 
 	@Override
+	public LmdbPlanDecisionCache.PreparationStatus preparationStatus(LmdbPlanDecisionCache.EvidenceSnapshot evidence) {
+		if (retainedIdentity.preparedReads().readCount() == 0) {
+			return LmdbPlanDecisionCache.PreparationStatus.CURRENT;
+		}
+		LmdbEstimatorRuntime.PlanningRevisions revisions = runtime.capturePlanningRevisions();
+		if (!LmdbPipelinePlanCache.evidence(revisions).equals(evidence)) {
+			return LmdbPlanDecisionCache.PreparationStatus.INDETERMINATE;
+		}
+		// This precondition is intrinsic to the partial program even when optional full-plan revalidation is off.
+		var replay = retainedIdentity.preparedReads().replay(runtime, 0d);
+		if (!runtime.capturePlanningRevisions().equals(revisions)
+				|| replay.verdict() == LmdbPlanningReadLog.Verdict.CHANGED_DURING_REPLAY) {
+			return LmdbPlanDecisionCache.PreparationStatus.INDETERMINATE;
+		}
+		if (replay.verdict() == LmdbPlanningReadLog.Verdict.IDENTICAL) {
+			return LmdbPlanDecisionCache.PreparationStatus.CURRENT;
+		}
+		return LmdbPlanDecisionCache.PreparationStatus.CHANGED;
+	}
+
+	@Override
 	public LmdbPlanDecisionCache.RefreshComputation execute() {
 		if (readPlaneMask == 0) {
 			throw new IllegalStateException("Query detached refresh has no authenticated read-plane population");
 		}
-		ensureSemanticsCurrent();
+		ensurePredicateRangeVersion();
+		ensureAssumptionsCurrent(runtime.snapshotVersion(), false);
 		LmdbEstimatorRuntime.PlanningRevisions beforeSnapshot = runtime.capturePlanningRevisions();
 		try (LmdbDetachedPlanningSnapshot snapshot = readPlaneMask == -1
 				? detachedPlanningSnapshots.openDetachedPlanningSnapshot()
@@ -248,6 +305,10 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 					? LmdbPlanningReadLog.markAtPlanningStart()
 					: null;
 			try {
+				if (preparationStatus(buildEvidence) != LmdbPlanDecisionCache.PreparationStatus.CURRENT) {
+					throw new IllegalStateException("learned evidence used to prepare the detached input has changed");
+				}
+				LmdbPlanningReadLog.splice(retainedIdentity.preparedReads());
 				return planAgainstReadScope(snapshotEpoch, tripleSource, buildRevision, buildEvidence, dataset,
 						bindings, LmdbPlanningWallClockCuts.planningMark(), readLog);
 			} catch (RuntimeException | Error failure) {
@@ -269,8 +330,8 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		LmdbEstimatorRuntime.PlanningRevisions buildRevisions = buildRevision.planningRevisions();
 		boolean storeDefaults = datasetIdentity.usesStoreDefaults();
 		OptionalLong detachedSnapshotEpoch = OptionalLong.of(snapshotEpoch);
-		DefaultEvaluationStrategy evaluationStrategy = new DefaultEvaluationStrategy(tripleSource, dataset, null);
-		evaluationStrategy.setQueryExecutionPolicy(QueryExecutionPolicy.of(experimentalQueryOptimizations));
+		EvaluationStrategy evaluationStrategy = enginePolicy.bind(dataset, tripleSource, finalization);
+		boolean experimentalQueryOptimizations = enginePolicy.policy().experimentalQueryOptimizations();
 		evaluationStrategy.setQueryEvaluationMode(queryEvaluationMode);
 		LmdbPackedCostModel costModel = new LmdbPackedCostModel(runtime, detachedSnapshotEpoch, storeDefaults,
 				tripleSource, evaluationStrategy, !preserveObservationOrder,
@@ -282,6 +343,11 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		LmdbPackedPredicateRangeProvider rangeProvider = predicateRangeProofsAllowed
 				? new LmdbPackedPredicateRangeProvider(runtime)
 				: null;
+		// The prepared input's existing guarantees have already been checked against this paired reader. The
+		// detached search can acquire additional guarantees, including a newly serving subject-key directory.
+		// Validate any resulting dependency against the snapshot on which this search actually started.
+		var planningRangeIdentity = LmdbPipelinePlanCache.PredicateRangeIdentity.capture(
+				buildRangeIdentity.predicates(), runtime);
 		PackedPlanCache.Context packedContext = LmdbCascadesOptimizer.cacheContext(dataset, bindings,
 				packedWork.optimizationGoal(), costModel, rangeProvider, runtime, experimentalQueryOptimizations);
 		PackedPlanRefreshResult refreshed;
@@ -294,9 +360,16 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		LmdbPlanningReadLog.markReusedPackedWork(refreshed.refreshedPlan().metrics().planCacheHit(),
 				refreshed.refreshedPlan().selectedPlan());
 		PackedPlanDecisionSummary summary = refreshed.selectedSummary();
+		boolean ranked = summary.comparisonCompleteness() == PackedPlanDecisionSummary.ComparisonCompleteness.COMPLETE;
+		boolean exactInputIncumbent = LmdbPipelinePlanCache.exactInputIncumbent(summary);
 		if (!summary.selectedCostInterval().available()
-				|| summary.comparisonCompleteness() != PackedPlanDecisionSummary.ComparisonCompleteness.COMPLETE) {
-			// Refresh is advisory; retain the serving champion when no complete price comparison exists.
+				|| !ranked && !exactInputIncumbent
+						&& (summary.searchCompletion() != PackedSearchCompletionStatus.EXACT_COMPLETE
+								|| refreshed.recalibratedIncumbent()
+										.filter(candidate -> candidate.physicalFingerprint()
+												.equals(summary.physicalFingerprint())
+												&& candidate.costInterval().equals(summary.selectedCostInterval()))
+										.isEmpty())) {
 			throw new IllegalStateException("detached plan refresh has no complete cost comparison");
 		}
 		CascadesPlan cascadesPlan = CascadesPlanner.fromPackedResult(packedWork.optimizationGoal(),
@@ -306,17 +379,24 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		TupleExpr executable = annotator.installDetachedPlan(refreshed.refreshedPlan().selectedPlan(), cascadesPlan,
 				mode, runtimeTelemetry);
 		executable = LmdbQueryOptimizerPipeline.finalizeOrderAndLimit(executable, dataset, bindings, tripleSource,
-				experimentalQueryOptimizations, genericDistinct);
+				experimentalQueryOptimizations, finalization);
 		assumptions.annotate(executable);
 		afterPlanningForTest.run();
 		LmdbEstimatorRuntime.PlanningRevisions currentRevisions = runtime.capturePlanningRevisions();
 		LmdbPipelinePlanCache.PredicateRangeIdentity currentRangeIdentity = LmdbPipelinePlanCache.PredicateRangeIdentity
 				.capture(buildRangeIdentity.predicates(), runtime);
 		ensureSemanticsCurrent();
-		if (buildRevisions.dataRevision() != currentRevisions.dataRevision()) {
+		// The estimator and its population are pinned until publication. A newer writer advances the durable
+		// head while both scoped revision captures still agree with the worker's original reader.
+		if (buildRevisions.dataRevision() != currentRevisions.dataRevision()
+				|| buildRevisions.dataRevision() != runtime.committedDataRevision()) {
 			throw new IllegalStateException("detached refresh data changed during packed planning");
 		}
 		LmdbPlanDecisionCache.EvidenceSnapshot currentEvidence = LmdbPipelinePlanCache.evidence(currentRevisions);
+		if (!currentEvidence.equals(buildEvidence)
+				&& preparationStatus(currentEvidence) != LmdbPlanDecisionCache.PreparationStatus.CURRENT) {
+			throw new IllegalStateException("detached input preparation changed during packed planning");
+		}
 		LmdbPlanDecisionCache.EstimatedCostInterval selectedInterval = interval(summary.selectedCostInterval());
 		LmdbPlanDecisionCache.EstimatedCostInterval incumbentInterval = refreshed.recalibratedIncumbent()
 				.map(PackedPlanDecisionSummary.CandidateSummary::costInterval)
@@ -326,15 +406,17 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		// once across its complete immutable portfolio.
 		long planBytes = LmdbPipelinePlanCache.VERSION_OBJECT_BYTES;
 		boolean predicateRangeDependent = LmdbPipelinePlanCache.guaranteeDependent(summary, assumptions);
-		if (predicateRangeDependent && !buildRangeIdentity.equals(currentRangeIdentity)) {
+		if (predicateRangeDependent
+				&& (planningRangeIdentity == null || !planningRangeIdentity.equals(currentRangeIdentity))) {
 			throw new IllegalStateException("detached refresh predicate-range evidence changed during packed planning");
 		}
 		boolean committedSnapshotDependent = assumptions.committedSnapshotDependent();
-		LmdbDetachedPlanRefresh nextRefresh = new LmdbDetachedPlanRefresh(runtime, detachedPlanningSnapshots,
+		LmdbDetachedPlanRefresh nextRefresh = ranked ? new LmdbDetachedPlanRefresh(runtime, detachedPlanningSnapshots,
 				packedWork.forIncumbent(summary), datasetIdentity, bindingIdentity, trackResultSize,
 				preserveObservationOrder, runtimeTelemetry, queryEvaluationMode, mode, predicateRangeVersion,
 				currentRangeIdentity, predicateRangeProofsAllowed, assumptions, buildRevisions.dataRevision(),
-				experimentalQueryOptimizations, filterReadIdentity, inputIdentity, readPlaneMask, genericDistinct);
+				enginePolicy, filterReadIdentity, inputIdentity, readPlaneMask, retainedIdentity.preparedReads(),
+				finalization) : null;
 		// Checked after the last planning work (installation, ORDER BY and LIMIT finalization included). Refresh is
 		// advisory: the serving champion stays, and the failure never reaches a query.
 		if (LmdbPlanningWallClockCuts.count() != planningMark) {
@@ -344,15 +426,16 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		// the refresh's own log replays identical against the end capture; it is then published as planned there.
 		LmdbPlanningReadLog.Log log = readLog == null ? null : LmdbPlanningReadLog.slice(readLog);
 		LmdbPlanDecisionCache.EvidenceSnapshot publishedEvidence = buildEvidence;
-		if (log != null && !buildEvidence.equals(currentEvidence) && rescued(log, buildRevision,
+		if (!exactInputIncumbent && log != null && !buildEvidence.equals(currentEvidence) && rescued(log, buildRevision,
 				new LmdbPipelinePlanCache.Revision(currentRevisions, runtime.predicateRangeVersion(),
 						runtime.adaptiveEvidenceAllowed()))) {
 			publishedEvidence = currentEvidence;
 		}
 		return new LmdbPlanDecisionCache.RefreshComputation(publishedEvidence, currentEvidence, executable,
 				summary.physicalFingerprint(), selectedInterval, incumbentInterval,
-				LmdbPipelinePlanCache.certificate(summary, publishedEvidence.globalEpoch()),
-				LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(publishedEvidence), planBytes, 1L, true,
+				ranked ? LmdbPipelinePlanCache.certificate(summary, publishedEvidence.globalEpoch())
+						: LmdbPipelinePlanCache.unrankedCertificate(summary, publishedEvidence.globalEpoch()),
+				LmdbPlanDecisionCache.PlanStabilityEnvelope.exact(publishedEvidence), planBytes, 1L, ranked,
 				0L, predicateRangeDependent ? currentRangeIdentity : null, predicateRangeDependent,
 				committedSnapshotDependent ? buildRevisions.dataRevision() : 0L, committedSnapshotDependent,
 				nextRefresh);
@@ -393,19 +476,60 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 		memory.account(retainedIdentity);
 	}
 
+	/** Retains only the physical planning capabilities of this query. Each refresh supplies its own reader. */
+	record EnginePolicy(QueryExecutionPolicy policy, PhysicalPlanningCapabilities physicalPlanning) {
+		static EnginePolicy capture(EvaluationStrategy strategy, TripleSource source) {
+			PhysicalPlanningCapabilities physical = strategy instanceof LmdbNativeEvaluationStrategy nativeStrategy
+					&& source instanceof SailDatasetTripleTermSource reader
+							? nativeStrategy.physicalPlanningCapabilities(reader)
+							: PhysicalPlanningCapabilities.GENERIC;
+			return new EnginePolicy(strategy.getQueryExecutionPolicy(), physical);
+		}
+
+		EvaluationStrategy bind(Dataset dataset, SailDatasetTripleTermSource reader,
+				LmdbQueryOptimizerPipeline.Finalization finalization) {
+			if (physicalPlanning.statements()) {
+				EvaluationStrategy evaluator = new LmdbNativeEvaluationStrategyFactory(null)
+						.createEvaluationStrategy(dataset, reader, null, policy);
+				if (!capture(evaluator, reader).physicalPlanning().equals(physicalPlanning)) {
+					throw new IllegalStateException("Detached reader cannot bind the native planning policy");
+				}
+				return evaluator;
+			}
+			if (finalization == LmdbQueryOptimizerPipeline.Finalization.GENERIC) {
+				return new LmdbDefaultEvaluationStrategyFactory(null).createEvaluationStrategy(dataset, reader, null,
+						policy);
+			}
+			var evaluator = new DefaultEvaluationStrategy(reader, dataset, null);
+			evaluator.setQueryExecutionPolicy(policy);
+			return evaluator;
+		}
+	}
+
 	private record RetainedIdentity(LmdbPipelinePlanCache.InputIdentity input, PackedPlanRefreshWork work,
-			LmdbPipelinePlanCache.PredicateRangeIdentity ranges, LmdbPlanAssumptions assumptions, int readPlaneMask, boolean genericDistinct)
+			LmdbPipelinePlanCache.PredicateRangeIdentity ranges, LmdbPlanAssumptions assumptions, int readPlaneMask,
+			PhysicalPlanningCapabilities physicalPlanning,
+			QueryExecutionPolicy.GraphJoinOptimization graphJoinOptimization,
+			LmdbQueryOptimizerPipeline.Finalization finalization, boolean experimentalQueryOptimizations,
+			LmdbPlanningReadLog.Log preparedReads)
 			implements PackedProviderCacheIdentity {
 		@Override
 		public boolean accountRetainedMemory(
 				RetainedMemoryAccount account) {
 			account = PackedCacheMemory.ownedAccount(account);
-			if (!account.add(this, 56L)) {
+			if (!account.add(this, 64L)) {
 				return true;
 			}
+			account.add(physicalPlanning, 48L);
 			return input.accountRetainedMemory(account) && work.accountRetainedMemory(account)
-					&& ranges.accountRetainedMemory(account) && assumptions.accountCacheMemory(account);
+					&& ranges.accountRetainedMemory(account) && assumptions.accountCacheMemory(account)
+					&& preparedReads.accountRetainedMemory(account);
 		}
+	}
+
+	@Override
+	public boolean worthDeeperSearch(LmdbPlanDecisionCache.EstimatedCostInterval incumbent) {
+		return LmdbNativeStaticPrior.modeledNanos(incumbent.upper()) > cheapExecutionNanos;
 	}
 
 	@Override
@@ -422,10 +546,14 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	}
 
 	private void ensureSemanticsCurrent() {
+		ensurePredicateRangeVersion();
+		ensureAssumptionsCurrent(runtime.snapshotVersion());
+	}
+
+	private void ensurePredicateRangeVersion() {
 		if (runtime.predicateRangeVersion() != predicateRangeVersion) {
 			throw new IllegalStateException("detached refresh predicate-range semantics changed");
 		}
-		ensureAssumptionsCurrent(runtime.snapshotVersion());
 	}
 
 	/**
@@ -433,15 +561,27 @@ final class LmdbDetachedPlanRefresh implements LmdbPlanDecisionCache.DetachedRef
 	 * while those assumptions hold for the data the refresh plans against.
 	 */
 	private void ensureAssumptionsCurrent(long dataRevision) {
+		ensureAssumptionsCurrent(dataRevision, true);
+	}
+
+	private void ensureAssumptionsCurrent(long dataRevision, boolean paired) {
 		if (assumptions.committedSnapshotDependent() && dataRevision != buildDataRevision) {
 			throw new IllegalStateException(
 					"detached refresh committed-snapshot assumptions are stale: planned at data revision "
 							+ buildDataRevision + ", store is at " + dataRevision);
 		}
-		if (assumptions.guaranteeDependent() && !buildRangeIdentity
-				.equals(LmdbPipelinePlanCache.PredicateRangeIdentity.capture(buildRangeIdentity.predicates(),
-						runtime))) {
-			throw new IllegalStateException("detached refresh predicate-guarantee assumptions are stale");
+		if (assumptions.guaranteeDependent()) {
+			var current = LmdbPipelinePlanCache.PredicateRangeIdentity.capture(buildRangeIdentity.predicates(),
+					runtime);
+			// Before the worker opens its own paired dataset only lexical guarantees and the data revision are
+			// observable. The in-scope check additionally authenticates the captured subject-proof capability.
+			boolean compatible = paired ? buildRangeIdentity.equals(current)
+					: current != null && buildRangeIdentity.entries().equals(current.entries())
+							&& (buildRangeIdentity.subjectDomainRead() == null
+									|| buildRangeIdentity.subjectDomainRead().snapshotRevision() == dataRevision);
+			if (!compatible) {
+				throw new IllegalStateException("detached refresh predicate-guarantee assumptions are stale");
+			}
 		}
 	}
 

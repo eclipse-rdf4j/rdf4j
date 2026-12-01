@@ -33,6 +33,133 @@ final class PackedMemo implements AutoCloseable {
 	private static final int[] EMPTY_IDS = new int[0];
 
 	private final PackedQuery query;
+	private static final byte OBSERVED_UNBOUND = 1;
+	private static final byte OBSERVED_CORRELATED = 2;
+	private byte[] observedInputGroups;
+	private PackedObjectPool observedCandidates;
+	private PackedPhysicalInput.Scratch observedScratch;
+
+	private record ObservedCandidate(PackedPhysicalInput.ObservedProgram program, int property, int goal,
+			int context, int policy, int tier, double rows, int evidence) {
+	}
+
+	/** A consumer can inspect the whole physical subtree, including choices beneath equivalent operators. */
+	void registerPhysicalObservers(PackedCostSession session) {
+		if (session == null || observedInputGroups != null) {
+			return;
+		}
+		int[] queue = null;
+		boolean boundOnly = false;
+		for (int relation = 1; relation <= baseLogicalExpressionCount; relation++) {
+			if (query.relChildCount(relation) != 1) {
+				continue;
+			}
+			boolean unbound = session.wantsSelectedInputAlternatives(relation);
+			if (!unbound && !session.wantsCorrelatedInputAlternatives(relation)) {
+				continue;
+			}
+			if (queue == null) {
+				int capacity = groupCount + 1;
+				if (!budget.tryReserveProviderWork(baseLogicalExpressionCount)
+						|| !budget.tryReserveBytes(224L + 5L * capacity)) {
+					return;
+				}
+				queue = new int[capacity];
+				observedInputGroups = new byte[capacity];
+				observedCandidates = new PackedObjectPool(0);
+				observedScratch = new PackedPhysicalInput.Scratch();
+			}
+			int child = query.relChild(relation, 0);
+			observedInputGroups[child] |= unbound ? OBSERVED_UNBOUND : OBSERVED_CORRELATED;
+			boundOnly |= !unbound;
+		}
+		if (queue != null) {
+			propagatePhysicalObservation(queue, OBSERVED_UNBOUND);
+			if (boundOnly) {
+				propagatePhysicalObservation(queue, OBSERVED_CORRELATED);
+			}
+		}
+	}
+
+	private void propagatePhysicalObservation(int[] queue, byte observation) {
+		if (!budget.tryReserveProviderWork(groupCount)) {
+			return;
+		}
+		int count = 0;
+		for (int group = 1; group <= groupCount; group++) {
+			if ((observedInputGroups[group] & observation) != 0) {
+				queue[count++] = group;
+			}
+		}
+		for (int i = 0; i < count; i++) {
+			for (int relation = firstLogicalExpression(queue[i]); relation != 0; relation = nextLogicalExpression(
+					relation)) {
+				if (!budget.tryReserveProviderWork(1L + logicalChildCount(relation))) {
+					return;
+				}
+				for (int ordinal = 0; ordinal < logicalChildCount(relation); ordinal++) {
+					int child = logicalChildGroupId(relation, ordinal);
+					if ((observedInputGroups[child] & observation) == 0) {
+						observedInputGroups[child] |= observation;
+						queue[count++] = child;
+					}
+				}
+			}
+		}
+	}
+
+	boolean physicallyObservedGroup(int group) {
+		return physicallyObservedGroup(group, false);
+	}
+
+	boolean physicallyObservedGroup(int group, boolean inherited) {
+		// A consumer at an empty entry can still inspect a dependent descendant in its physical tree.
+		return observedInputGroups != null && group < observedInputGroups.length
+				&& (inherited ? observedInputGroups[group] != 0 : (observedInputGroups[group] & OBSERVED_UNBOUND) != 0);
+	}
+
+	private boolean recordObservedWinner(int winner) {
+		if (winners.isPhysicallyObserved(winner)) {
+			return true;
+		}
+		var program = PackedPhysicalInput.capture(this, query, winner, budget, observedScratch);
+		if (program == null) {
+			return false;
+		}
+		int metadata = winnerPhysicalMetadataId(winner);
+		var key = new ObservedCandidate(new PackedPhysicalInput.ObservedProgram(program),
+				winners.requiredPropertyId(winner),
+				winners.semanticRowGoalId(winner), winners.inputContextId(winner), winners.costPolicyId(winner),
+				winners.comparisonTier(winner), winnerOutputRows(winner),
+				metadata == 0 ? 0 : physicalMetadata.evidenceStateId(metadata));
+		if (!observedCandidates.contains(key) && budget.tryReserveBytes(240L)) {
+			var copy = program.retainObservedProgram(budget);
+			if (copy == null) {
+				return false;
+			}
+			observedCandidates.intern(new ObservedCandidate(new PackedPhysicalInput.ObservedProgram(copy),
+					key.property(), key.goal(), key.context(), key.policy(), key.tier(), key.rows(), key.evidence()));
+			winners.markPhysicallyObserved(winner);
+			markExactContinuation(winner);
+			return true;
+		}
+		return false;
+	}
+
+	private int observedIncumbent(int group, int property, int goal, int context, int policy) {
+		return physicallyObservedGroup(group, context != 0) ? winners.find(group, property, goal, context, policy) : 0;
+	}
+
+	private boolean admitObservedAlternative(int incumbent, boolean differs) {
+		if (incumbent == 0 || !differs) {
+			return false;
+		}
+		if (budget.exhausted()) {
+			budget.recordExhaustedWorkStop();
+			return false;
+		}
+		return true;
+	}
 
 	PackedStatementPatternSemanticsCodec semanticsCodec() {
 		return query.semanticsCodec();
@@ -61,6 +188,9 @@ final class PackedMemo implements AutoCloseable {
 	private final PackedDependentPlans dependentPlans = new PackedDependentPlans();
 	private PackedCostEstimate dependentCostScratch;
 	private PackedCostEstimate dependentReopenScratch;
+	private PackedCostEstimate independentRightCostScratch;
+	private int independentRightInputWinner;
+	private PackedPhysicalInput independentRightInput;
 	private PackedExpressionInterner logicalOverlay;
 
 	private int[] firstLogicalByGroup;
@@ -995,16 +1125,22 @@ final class PackedMemo implements AutoCloseable {
 		int candidateId = retainParetoCandidate(groupId, requiredPropertyId, semanticRowGoalId, inputContextId,
 				costPolicyId, physicalExpressionId, physicalMetadataId, startupCost, totalCost, childWinnerIds,
 				childOffset, childCount);
-		double lifecycleComparisonCost = lifecycleComparisonCost(physicalMetadataId, totalCost, comparisonCost,
+		double lifecycleComparisonCost = lifecycleComparisonCost(physicalExpressionId, physicalMetadataId, totalCost,
+				comparisonCost,
 				childWinnerIds, childOffset, childCount);
 		boolean robustComparisonPrimary = physicalMetadataId != 0
 				&& physicalMetadata.lifecycleEnforced(physicalMetadataId);
 		boolean lifecycleExcluded = lifecycleExcluded(physicalMetadataId)
-				|| hasExecutableFallbackChild(childWinnerIds, childOffset, childCount);
+				|| (childCount == 1
+						? winnerUsesExecutableFallback(pricedChildWinner(physicalExpressionId, physicalMetadataId,
+								childWinnerIds[childOffset]))
+						: hasExecutableFallbackChild(childWinnerIds, childOffset, childCount));
 		double peakMemoryRows = physicalMetadataId == 0 ? 0.0d
 				: physicalMetadata.peakMemoryRows(physicalMetadataId);
 		int retainedAuditable = auditableIncumbentForIncompleteReplacement(groupId, requiredPropertyId,
 				semanticRowGoalId, inputContextId, costPolicyId, physicalMetadataId);
+		int previousObserved = observedIncumbent(groupId, requiredPropertyId, semanticRowGoalId, inputContextId,
+				costPolicyId);
 		int winnerId = retainedAuditable != 0 ? retainedAuditable
 				: lifecycleExcluded
 						? winners.offerExecutableFallbackWithMetadata(groupId, requiredPropertyId, semanticRowGoalId,
@@ -1024,8 +1160,13 @@ final class PackedMemo implements AutoCloseable {
 				physicalMetadataId, tieBreakRank, startupCost, totalCost, lifecycleComparisonCost, peakMemoryRows,
 				robustComparisonPrimary, childWinnerIds, childOffset, childCount);
 		boolean searchableExactContinuation = retainExactContinuation && paretoAllowsExactContinuation(candidateId);
+		if (admitObservedAlternative(previousObserved, previousObserved != winnerId)) {
+			recordObservedWinner(previousObserved);
+		}
+		boolean observe = admitObservedAlternative(previousObserved, !scalarAccepted)
+				&& budget.tryReserveBytes(144L + Integer.BYTES * (long) childCount);
 		int materializedWinnerId = winnerId;
-		if (retainExactContinuation && !scalarAccepted) {
+		if ((retainExactContinuation || observe) && !scalarAccepted) {
 			/*
 			 * The caller is materializing one already-costed physical path. Preserve that immutable recipe row even
 			 * when Pareto proof excludes it from future search; substituting the scalar incumbent would attach the
@@ -1037,8 +1178,12 @@ final class PackedMemo implements AutoCloseable {
 					peakMemoryRows,
 					robustComparisonPrimary, childWinnerIds, childOffset, childCount);
 		}
-		boolean retained = scalarAccepted || searchableExactContinuation;
+		boolean retained = scalarAccepted;
+		if (observe) {
+			retained |= recordObservedWinner(materializedWinnerId);
+		}
 		if (searchableExactContinuation) {
+			retained = true;
 			markExactContinuation(materializedWinnerId);
 		}
 		if ((retained || retainExactContinuation) && candidateId != 0) {
@@ -1053,7 +1198,7 @@ final class PackedMemo implements AutoCloseable {
 					childOffset,
 					childCount);
 		}
-		return materializedWinnerId;
+		return retainExactContinuation ? materializedWinnerId : winnerId;
 	}
 
 	int offerExecutableFallbackWinnerWithMetadata(int groupId, int requiredPropertyId, int semanticRowGoalId,
@@ -1092,7 +1237,8 @@ final class PackedMemo implements AutoCloseable {
 		int candidateId = retainParetoCandidate(groupId, requiredPropertyId, semanticRowGoalId, inputContextId,
 				costPolicyId, physicalExpressionId, physicalMetadataId, startupCost, totalCost, childWinnerIds,
 				childOffset, childCount);
-		double lifecycleComparisonCost = lifecycleComparisonCost(physicalMetadataId, totalCost, comparisonCost,
+		double lifecycleComparisonCost = lifecycleComparisonCost(physicalExpressionId, physicalMetadataId, totalCost,
+				comparisonCost,
 				childWinnerIds, childOffset, childCount);
 		boolean robustComparisonPrimary = physicalMetadataId != 0
 				&& physicalMetadata.lifecycleEnforced(physicalMetadataId);
@@ -1106,6 +1252,8 @@ final class PackedMemo implements AutoCloseable {
 				: physicalMetadata.peakMemoryRows(physicalMetadataId);
 		int retainedAuditable = auditableIncumbentForIncompleteReplacement(groupId, requiredPropertyId,
 				semanticRowGoalId, inputContextId, costPolicyId, physicalMetadataId);
+		int previousObserved = observedIncumbent(groupId, requiredPropertyId, semanticRowGoalId, inputContextId,
+				costPolicyId);
 		int winnerId = retainedAuditable != 0 ? retainedAuditable
 				: verifiedLastGood
 						? winners.offerWithMetadata(groupId, requiredPropertyId, semanticRowGoalId, inputContextId,
@@ -1124,16 +1272,25 @@ final class PackedMemo implements AutoCloseable {
 				physicalMetadataId, tieBreakRank, startupCost, totalCost, lifecycleComparisonCost, peakMemoryRows,
 				robustComparisonPrimary, childWinnerIds, childOffset, childCount);
 		boolean searchableExactContinuation = retainExactContinuation && paretoAllowsExactContinuation(candidateId);
+		if (admitObservedAlternative(previousObserved, previousObserved != winnerId)) {
+			recordObservedWinner(previousObserved);
+		}
+		boolean observe = admitObservedAlternative(previousObserved, !scalarAccepted)
+				&& budget.tryReserveBytes(144L + Integer.BYTES * (long) childCount);
 		int materializedWinnerId = winnerId;
-		if (retainExactContinuation && !scalarAccepted) {
+		if ((retainExactContinuation || observe) && !scalarAccepted) {
 			/* Preserve the exact fallback recipe without enrolling a Pareto-rejected row in continuation search. */
 			materializedWinnerId = winners.appendContinuationWithMetadata(groupId, requiredPropertyId,
 					semanticRowGoalId, inputContextId, costPolicyId, comparisonTier, physicalExpressionId,
 					physicalMetadataId, tieBreakRank, startupCost, totalCost, lifecycleComparisonCost, peakMemoryRows,
 					robustComparisonPrimary, childWinnerIds, childOffset, childCount);
 		}
-		boolean retained = scalarAccepted || searchableExactContinuation;
+		boolean retained = scalarAccepted;
+		if (observe) {
+			retained |= recordObservedWinner(materializedWinnerId);
+		}
 		if (searchableExactContinuation) {
+			retained = true;
 			markExactContinuation(materializedWinnerId);
 		}
 		if ((retained || retainExactContinuation) && candidateId != 0) {
@@ -1148,7 +1305,7 @@ final class PackedMemo implements AutoCloseable {
 					childOffset,
 					childCount);
 		}
-		return materializedWinnerId;
+		return retainExactContinuation ? materializedWinnerId : winnerId;
 	}
 
 	private int auditableIncumbentForIncompleteReplacement(int groupId, int requiredPropertyId,
@@ -1232,9 +1389,15 @@ final class PackedMemo implements AutoCloseable {
 				&& physicalMetadata.costScope(physicalMetadataId) == PackedCostEstimate.CostScope.LOCAL) {
 			costVectorId = composeLegacyCandidateCostVector(costVectorId, inputContextId,
 					physicalMetadata.invocations(physicalMetadataId), startupCost, totalCost,
-					childWinnerIds, childOffset, childCount);
-			// Metadata vectors have no authenticated parent callback frame. Preserve legacy diagnostics only.
-			quantityVectorId = costCompletions.unknownQuantities();
+					physicalExpressionId, physicalMetadataId, childWinnerIds, childOffset, childCount);
+			// Without an authenticated frame, contributor sizes describe only a conditional working set.
+			double peak = costCompletions.peakPoint(quantityVectorId);
+			for (int ordinal = 0; ordinal < childCount; ordinal++) {
+				int child = pricedChildWinner(physicalExpressionId, physicalMetadataId,
+						childWinnerIds[childOffset + ordinal]);
+				peak = costCompletions.includeChildPeak(peak, winnerQuantityVectorId(child));
+			}
+			quantityVectorId = costCompletions.conditionalPeakQuantities(peak);
 			if (costVectorId == 0 || quantityVectorId == 0) {
 				return 0;
 			}
@@ -1283,13 +1446,15 @@ final class PackedMemo implements AutoCloseable {
 	}
 
 	private int composeLegacyCandidateCostVector(int localCostVectorId, int inputContextId, double invocations,
-			double startupCost, double totalCost, int[] childWinnerIds, int childOffset, int childCount) {
+			double startupCost, double totalCost, int physicalExpressionId, int metadataId,
+			int[] childWinnerIds, int childOffset, int childCount) {
 		if (childCostVectorScratch.length < childCount) {
 			childCostVectorScratch = Arrays.copyOf(childCostVectorScratch,
 					grownCapacity(childCostVectorScratch.length, childCount - 1));
 		}
 		for (int ordinal = 0; ordinal < childCount; ordinal++) {
-			int childWinnerId = childWinnerIds[childOffset + ordinal];
+			int childWinnerId = pricedChildWinner(physicalExpressionId, metadataId,
+					childWinnerIds[childOffset + ordinal]);
 			int childCandidateId = winnerCandidateId(childWinnerId);
 			if (childCandidateId == 0) {
 				throw new PackedMemoInvariantException(
@@ -1298,7 +1463,8 @@ final class PackedMemo implements AutoCloseable {
 			childCostVectorScratch[ordinal] = candidates.costVectorId(childCandidateId);
 		}
 		for (int ordinal = 0; ordinal < childCount; ordinal++) {
-			if (!canAddWinnerPhysicalCost(childWinnerIds[childOffset + ordinal], inputContextId, invocations)) {
+			int child = pricedChildWinner(physicalExpressionId, metadataId, childWinnerIds[childOffset + ordinal]);
+			if (!canAddWinnerPhysicalCost(child, inputContextId, invocations)) {
 				// The legacy diagnostic carrier is never the quantity view used for proof or later completion.
 				return legacyScalarCarrierVectorId(startupCost, totalCost);
 			}
@@ -1541,7 +1707,8 @@ final class PackedMemo implements AutoCloseable {
 		if (!retainPlanQualityState) {
 			return 0;
 		}
-		int complete = costCompletions.completeUnary(0, child, false, completeObjective);
+		int complete = costCompletions.completeUnary(physicalMetadataQuantityVectorId(metadata),
+				child, false, completeObjective);
 		registerPhysicalCostCompletion(metadata, complete);
 		return complete;
 	}
@@ -1754,7 +1921,7 @@ final class PackedMemo implements AutoCloseable {
 
 	boolean equalCostVector(int leftVectorId, int rightVectorId) {
 		return retainPlanQualityState && leftVectorId != 0 && rightVectorId != 0
-				&& costVectors.equalVector(leftVectorId, rightVectorId);
+				&& costVectors.comparableEquality(leftVectorId, rightVectorId);
 	}
 
 	boolean dominatesCostVector(int leftVectorId, int rightVectorId) {
@@ -1806,15 +1973,25 @@ final class PackedMemo implements AutoCloseable {
 		}
 	}
 
+	/** Raw append order for one goal, including members that later lost Pareto eligibility. */
+	int firstUnboundContinuation(int group, int property) {
+		return winners.firstContinuation(group, property, 0, 0, 0);
+	}
+
+	int nextContinuationMember(int winnerId) {
+		return winners.nextContinuation(winnerId);
+	}
+
+	boolean eligibleContinuationMember(int winnerId) {
+		int candidateId = winnerCandidateId(winnerId);
+		return candidateId == 0 || isFinalParetoCandidate(candidateId) || winners.isPhysicallyObserved(winnerId);
+	}
+
 	private int nextParetoContinuation(int winnerId) {
-		while (winnerId != 0) {
-			int candidateId = winnerCandidateId(winnerId);
-			if (candidateId == 0 || isFinalParetoCandidate(candidateId)) {
-				return winnerId;
-			}
+		while (winnerId != 0 && !eligibleContinuationMember(winnerId)) {
 			winnerId = winners.nextContinuation(winnerId);
 		}
-		return 0;
+		return winnerId;
 	}
 
 	private boolean lifecycleExcluded(int physicalMetadataId) {
@@ -1832,7 +2009,8 @@ final class PackedMemo implements AutoCloseable {
 		return false;
 	}
 
-	private double lifecycleComparisonCost(int physicalMetadataId, double totalCost, double fallbackComparisonCost,
+	private double lifecycleComparisonCost(int physicalExpressionId, int physicalMetadataId, double totalCost,
+			double fallbackComparisonCost,
 			int[] candidateChildWinnerIds, int childOffset, int childCount) {
 		if (Double.isNaN(totalCost)) {
 			// Lifecycle exclusion is retained separately; it cannot supply a comparable price for unknown work.
@@ -1848,7 +2026,8 @@ final class PackedMemo implements AutoCloseable {
 		double comparisonCost = saturatedAdd(totalCost,
 				Math.max(0.0d, localComparisonCost - physicalMetadata.objectivePointCost(physicalMetadataId)));
 		for (int ordinal = 0; ordinal < childCount; ordinal++) {
-			int childWinnerId = candidateChildWinnerIds[childOffset + ordinal];
+			int childWinnerId = pricedChildWinner(physicalExpressionId, physicalMetadataId,
+					candidateChildWinnerIds[childOffset + ordinal]);
 			double childComparisonCost = winners.comparisonCost(childWinnerId);
 			if (childComparisonCost == Double.MAX_VALUE) {
 				return Double.MAX_VALUE;
@@ -1869,6 +2048,49 @@ final class PackedMemo implements AutoCloseable {
 
 	double winnerTotalCost(int winnerId) {
 		return winners.totalCost(winnerId);
+	}
+
+	/** Finds the priced input edge in the actual winner tree. A rewrite of a covered operator invalidates the offer. */
+	int unaryBoundaryWinner(int rootRelation, int directChildWinner, int boundaryRelation) {
+		int relation = rootRelation;
+		int winner = directChildWinner;
+		while (relation > 0 && query.relChildCount(relation) == 1 && winner > 0) {
+			relation = query.relChild(relation, 0);
+			if (logicalGroupId(relation) != winnerGroupId(winner)) {
+				return 0;
+			}
+			if (relation == boundaryRelation) {
+				return winner;
+			}
+			if (physicalSourceLogicalExpressionId(winnerPhysicalExpressionId(winner)) != relation
+					|| winnerChildCount(winner) != 1) {
+				return 0;
+			}
+			winner = winnerChildWinnerId(winner, 0);
+		}
+		return 0;
+	}
+
+	/** Cost dependencies can skip unary operators executed by the selected fused strategy. */
+	private int pricedChildWinner(int physicalExpressionId, int metadataId, int directChildWinner) {
+		if (metadataId != 0
+				&& physicalMetadata.indexName(metadataId) instanceof PackedCostEstimate.OperatorAccess region
+				&& region.boundaryRelationId() != 0) {
+			return unaryBoundaryWinner(physicalSourceLogicalExpressionIds[physicalExpressionId], directChildWinner,
+					region.boundaryRelationId());
+		}
+		return directChildWinner;
+	}
+
+	private int decisionBoundaryWinner(int index) {
+		int metadata = decisionTrace.metadataId(index);
+		if (metadata == 0 || decisionTrace.childCount(index) != 1
+				|| !(physicalMetadata.indexName(metadata) instanceof PackedCostEstimate.OperatorAccess region)
+				|| region.boundaryRelationId() == 0) {
+			return 0;
+		}
+		return unaryBoundaryWinner(physicalSourceLogicalExpressionIds[decisionTrace.physicalExpressionId(index)],
+				decisionTrace.childWinnerId(index, 0), region.boundaryRelationId());
 	}
 
 	double winnerComparisonCost(int winnerId) {
@@ -2062,6 +2284,40 @@ final class PackedMemo implements AutoCloseable {
 		if (metadata != 0) {
 			physicalMetadata.restorePhysicalCost(metadata, destination);
 		}
+	}
+
+	PackedCostEstimate independentRightCost(int winnerId) {
+		if (independentRightCostScratch == null) {
+			independentRightCostScratch = new PackedCostEstimate();
+		}
+		PackedCostEstimate cost = independentRightCostScratch;
+		double objective = winnerTotalCost(winnerId);
+		double rows = winnerOutputRows(winnerId);
+		if (restoreCompleteWinnerPhysicalResources(winnerId, 0, 1.0d, cost)) {
+			cost.setOutputRowsPreservingPhysicalCost(rows);
+			if (Double.isFinite(objective)) {
+				cost.setObjectivePricePreservingPhysicalCost(objective);
+			} else {
+				cost.setUnavailableObjectivePreservingPhysicalCost();
+			}
+		} else {
+			cost.clear();
+			cost.setLocalScalarPrice(rows, objective);
+		}
+		return cost;
+	}
+
+	void publishIndependentRightCost(int winnerId, PackedCostContext context) {
+		if (independentRightInputWinner != winnerId) {
+			independentRightInput = PackedPhysicalInput.capture(this, query, winnerId, budget);
+			independentRightInputWinner = winnerId;
+		}
+		context.setIndependentRightCost(independentRightCost(winnerId), independentRightInput);
+	}
+
+	boolean winnerHasExplicitPhysicalCost(int winnerId) {
+		int metadata = winnerPhysicalMetadataId(winnerId);
+		return metadata != 0 && physicalMetadata.hasExplicitPhysicalCost(metadata);
 	}
 
 	private boolean canAddWinnerPhysicalCost(int winnerId, int expectedContext, double invocations) {
@@ -2362,9 +2618,11 @@ final class PackedMemo implements AutoCloseable {
 				if (!decisionTrace.sameDecision(index, representative)) {
 					continue;
 				}
+				int boundary = decisionBoundaryWinner(index);
 				for (int child = 0; child < decisionTrace.childCount(index); child++) {
-					int childTrace = decisionTrace.closestCandidate(decisionTrace.childEventId(index, child),
-							decisionTrace.childCost(index, child));
+					int childTrace = decisionTrace.closestCandidate(
+							boundary == 0 ? decisionTrace.childEventId(index, child) : selectedEventForWinner(boundary),
+							boundary == 0 ? decisionTrace.childCost(index, child) : winnerTotalCost(boundary));
 					if (childTrace < 0 || selectedWinnerForDecision(childTrace) == 0
 							|| containsDecision(decisionRepresentatives, decisionCount, childTrace)) {
 						continue;
@@ -2442,9 +2700,12 @@ final class PackedMemo implements AutoCloseable {
 												: 0;
 				comparisonTiers[candidate] = (byte) decisionTrace.comparisonTier(index);
 				candidateChildStarts[candidate] = childLink;
+				int boundary = decisionBoundaryWinner(index);
 				for (int child = 0; child < decisionTrace.childCount(index); child++) {
-					candidateChildEventIds[childLink] = decisionTrace.childEventId(index, child);
-					candidateChildCosts[childLink] = decisionTrace.childCost(index, child);
+					candidateChildEventIds[childLink] = boundary == 0 ? decisionTrace.childEventId(index, child)
+							: selectedEventForWinner(boundary);
+					candidateChildCosts[childLink] = boundary == 0 ? decisionTrace.childCost(index, child)
+							: winnerTotalCost(boundary);
 					childLink++;
 				}
 				candidate++;
@@ -2752,17 +3013,23 @@ final class PackedMemo implements AutoCloseable {
 	private int rebuildUnaryPlanQualityWinner(int winnerId, int replacementChildWinnerId) {
 		int originalChildWinnerId = winners.childWinnerId(winnerId, 0);
 		int metadataId = winners.physicalMetadataId(winnerId);
-		boolean additiveCost = metadataId == 0
+		int expressionId = winners.physicalExpressionId(winnerId);
+		int originalInput = pricedChildWinner(expressionId, metadataId, originalChildWinnerId);
+		int replacementInput = pricedChildWinner(expressionId, metadataId, replacementChildWinnerId);
+		if (replacementInput == 0) {
+			// This diagnostic alternate cannot execute the selected parent's fused strategy.
+			return winnerId;
+		}
+		boolean additiveCost = originalInput != originalChildWinnerId || metadataId == 0
 				|| !physicalMetadata.hasExplicitPhysicalCost(metadataId)
 				|| physicalMetadata.costScope(metadataId) == PackedCostEstimate.CostScope.LOCAL;
 		double totalCost = additiveCost
-				? replaceUnaryChildCost(winners.totalCost(winnerId), winners.totalCost(originalChildWinnerId),
-						winners.totalCost(replacementChildWinnerId))
+				? replaceUnaryChildCost(winners.totalCost(winnerId), winners.totalCost(originalInput),
+						winners.totalCost(replacementInput))
 				: winners.totalCost(winnerId);
 		double comparisonCost = additiveCost
 				? replaceUnaryChildCost(winners.comparisonCost(winnerId),
-						winners.comparisonCost(originalChildWinnerId),
-						winners.comparisonCost(replacementChildWinnerId))
+						winners.comparisonCost(originalInput), winners.comparisonCost(replacementInput))
 				: winners.comparisonCost(winnerId);
 		int[] childWinnerIds = { replacementChildWinnerId };
 		int replacementWinnerId = winners.appendContinuationWithMetadata(
