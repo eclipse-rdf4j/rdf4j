@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
@@ -20,7 +21,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.concurrent.TimeUnit;
 
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -33,17 +33,16 @@ class LmdbAlternateSynopsisOwnershipTest {
 			@TempDir(cleanup = CleanupMode.NEVER) Path evidence) throws Exception {
 		Path directory = Files.createDirectory(evidence.resolve("store"));
 		Path foreignDirectory = Files.createDirectory(evidence.resolve("foreign-store"));
-		Path target = prepareAlternate(directory).resolve("synopsis.leo");
-		Path foreign = prepareAlternate(foreignDirectory).resolve("synopsis.leo");
-		LeoSurfaceKey foreignKey = LeoSurfaceKey.fanout(33L, "object", 44L);
+		Path target = prepareAlternate(directory).resolve("synopsis.operators");
+		Path foreign = prepareAlternate(foreignDirectory).resolve("synopsis.operators");
 
 		LmdbStore donor = new LmdbStore(foreignDirectory.toFile(), config());
 		try (AutoCloseable shutdown = donor::shutDown) {
 			donor.init();
 			LmdbTestUtil.awaitPostReadyInitialization(donor, 20, TimeUnit.SECONDS);
 			var feedback = feedback(donor);
-			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 33L, 1L);
-			assertTrue(feedback.evidence(foreignKey).isPresent());
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "foreign-owner");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "foreign-owner"));
 			feedback.persistIfDirty();
 		}
 		assertTrue(Files.isRegularFile(foreign, LinkOption.NOFOLLOW_LINKS));
@@ -55,10 +54,11 @@ class LmdbAlternateSynopsisOwnershipTest {
 			store.init();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
 			var feedback = feedback(store);
-			assertTrue(feedback.evidence(foreignKey).isEmpty(), "the other store's population is ineligible");
-			var localKey = LeoSurfaceKey.fanout(33L, "object", 55L);
-			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 55L, 11L, 1L);
-			assertTrue(feedback.evidence(localKey).isPresent(), "current observations remain usable in memory");
+			assertFalse(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "foreign-owner"),
+					"the other store's population is ineligible");
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "local-owner");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "local-owner"),
+					"current observations remain usable in memory");
 			feedback.persistIfDirty();
 		}
 		assertArrayEquals(original, Files.readAllBytes(target), "the foreign envelope remains intact");
@@ -72,7 +72,7 @@ class LmdbAlternateSynopsisOwnershipTest {
 			LmdbTestUtil.awaitPostReadyInitialization(initial, 20, TimeUnit.SECONDS);
 		}
 		LmdbLegacyV4TestFixture.install(directory);
-		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
+		Files.writeString(directory.resolve("join-estimator.rjes.operators"), "foreign operator occupant");
 		LmdbStore ready = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = ready::shutDown) {
 			ready.init();

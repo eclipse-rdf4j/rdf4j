@@ -8134,7 +8134,6 @@ class LmdbSailStore implements SailStore {
 			long generationBeforeLoad = costModelDataGeneration.get();
 			var filter = resolveLearnedSidecar(Channel.FILTER, learnedStoreId);
 			var operator = resolveLearnedSidecar(Channel.OPERATOR, learnedStoreId);
-			var leo = resolveLearnedSidecar(Channel.LEO, learnedStoreId);
 			Supplier<SketchSnapshotIdentity> identitySupplier = () -> learnedSnapshotIdentity(learnedStoreId);
 			LmdbFilterSelectivityStats loaded = statsFactory == null
 					? new LmdbFilterSelectivityStats(filter.directory(), tripleStore, valueStore,
@@ -8148,10 +8147,8 @@ class LmdbSailStore implements SailStore {
 							config.getOptimizerSamplingMaxRows(), config.getBackgroundRawSamplingEnabled());
 			loaded.setSamplingViewSupplier(() -> beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
 			LmdbOperatorFeedbackStats loadedFeedback = new LmdbOperatorFeedbackStats(operator.directory(),
-					leo.directory(),
 					identitySupplier, () -> adaptiveEvidenceAllowed, this::statementMutationStamp,
-					operator.alternate() ? estimatorPersistenceLocation : null,
-					leo.alternate() ? estimatorPersistenceLocation : null, !legacyPlanningEvidenceRequiresFreshOwner);
+					operator.alternate() ? estimatorPersistenceLocation : null, !legacyPlanningEvidenceRequiresFreshOwner);
 			loadedFeedback.setPlanExecutionPublisher(frontierPlannerSettings.pipelinePlanCache()::observeExecution);
 			beforeSketchProviderPublicationForTest();
 			boolean discarded = false;
@@ -8195,7 +8192,6 @@ class LmdbSailStore implements SailStore {
 			return estimatorPersistenceLocation.resolve(true, channel, input -> owner != null && switch (channel) {
 			case FILTER -> LmdbFilterSelectivityStats.hasSidecarOwner(input, owner);
 			case OPERATOR -> LmdbOperatorFeedbackStats.hasSidecarOwner(input, owner);
-			case LEO -> LmdbLeoFeedbackStore.hasSidecarOwner(input, owner);
 			});
 		} catch (IOException unavailable) {
 			logger.warn("{} sidecar persistence is unavailable; observations remain in memory", channel, unavailable);

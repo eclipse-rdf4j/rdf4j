@@ -28,7 +28,6 @@ import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.io.CleanupMode;
@@ -125,14 +124,14 @@ class LmdbAlternateLocationSafetyTest {
 				if (kind.equals("unknown-child")) {
 					LmdbOperatorFeedbackStats feedback = runtime.feedback();
 					assertNotNull(feedback);
-					feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
-					assertTrue(feedback.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
-							"an independent real physical observation reached the provider");
+					LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "independent-operator-channel");
+					assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "independent-operator-channel"),
+							"an independent operator observation reached the provider");
 				}
 			}
 			if (kind.equals("unknown-child")) {
-				assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.leo")),
-						"the independent LEO channel retained its direct slot");
+				assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.operators")),
+						"the independent operator channel retained its direct slot");
 			}
 		}
 	}

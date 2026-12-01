@@ -23,14 +23,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Assumptions;
@@ -51,36 +49,36 @@ class LmdbAlternateSlotSafetyTest {
 		try (AutoCloseable shutdown = seed::shutDown) {
 			seed.init();
 			LmdbOperatorFeedbackStats feedback = feedback(seed);
-			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "slot-safety");
 			feedback.persistIfDirty();
 		}
-		Path leo = directory.resolve("join-estimator.rjes.leo");
-		assertTrue(Files.isRegularFile(leo));
-		byte[] original = Files.readAllBytes(leo);
+		Path operator = directory.resolve("join-estimator.rjes.operators");
+		assertTrue(Files.isRegularFile(operator));
+		byte[] original = Files.readAllBytes(operator);
 		Path foreignFilter = Files.writeString(directory.resolve("join-estimator.rjes.filters"), "foreign filter");
 
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = reopened::shutDown) {
 			reopened.init();
-			assertTrue(feedback(reopened).evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback(reopened), "slot-safety"),
 					"the independent current direct channel is still loaded");
 		}
-		assertArrayEquals(original, Files.readAllBytes(leo));
+		assertArrayEquals(original, Files.readAllBytes(operator));
 		assertEquals("foreign filter", Files.readString(foreignFilter));
 	}
 
 	@Test
 	void directPersistencePreservesACompetingOccupant(@TempDir Path directory) throws Exception {
-		Path slot = directory.resolve("join-estimator.rjes.leo");
+		Path slot = directory.resolve("join-estimator.rjes.operators");
 		byte[] foreign = "competing occupant".getBytes(StandardCharsets.UTF_8);
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = store::shutDown) {
 			store.init();
 			LmdbOperatorFeedbackStats feedback = feedback(store);
 			Files.write(slot, foreign, StandardOpenOption.CREATE_NEW);
-			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "slot-safety");
 			feedback.persistIfDirty();
-			assertTrue(feedback.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent());
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "slot-safety"));
 			assertArrayEquals(foreign, Files.readAllBytes(slot));
 		}
 		assertArrayEquals(foreign, Files.readAllBytes(slot));
@@ -88,11 +86,11 @@ class LmdbAlternateSlotSafetyTest {
 
 	@ParameterizedTest
 	@ValueSource(strings = { "before", "after", "symlink" })
-	void unknownLeoSlotIsPreservedAndObservationsRemainUsable(String timing,
+	void unknownOperatorSlotIsPreservedAndObservationsRemainUsable(String timing,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		initializeStore(directory, false);
 		LmdbLegacyV4TestFixture.install(directory);
-		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
+		Files.writeString(directory.resolve("join-estimator.rjes.operators"), "foreign operator occupant");
 		LmdbStore seed = new LmdbStore(directory.toFile(), config());
 		try (AutoCloseable shutdown = seed::shutDown) {
 			seed.init();
@@ -101,8 +99,8 @@ class LmdbAlternateSlotSafetyTest {
 		Path alternate = alternate(directory);
 		assertTrue(Files.isRegularFile(alternate.resolve("owner"), LinkOption.NOFOLLOW_LINKS),
 				"setup: real alternate owner");
-		Path slot = alternate.resolve("synopsis.leo");
-		Path protectedFile = timing.equals("symlink") ? directory.resolve("unrelated-leo") : slot;
+		Path slot = alternate.resolve("synopsis.operators");
+		Path protectedFile = timing.equals("symlink") ? directory.resolve("unrelated-operator") : slot;
 		byte[] foreign = "unrelated physical sidecar".getBytes(StandardCharsets.UTF_8);
 		if (!timing.equals("after")) {
 			Files.write(protectedFile, foreign, StandardOpenOption.CREATE_NEW);
@@ -116,7 +114,7 @@ class LmdbAlternateSlotSafetyTest {
 		}
 		try (AutoCloseable preserve = () -> assertAll(
 				() -> LmdbLegacyV4TestFixture.assertUnchanged(directory),
-				() -> assertArrayEquals(foreign, Files.readAllBytes(protectedFile), "unknown LEO slot remains intact"),
+				() -> assertArrayEquals(foreign, Files.readAllBytes(protectedFile), "unknown operator slot remains intact"),
 				() -> {
 					if (timing.equals("symlink"))
 						assertTrue(Files.isSymbolicLink(slot));
@@ -128,14 +126,10 @@ class LmdbAlternateSlotSafetyTest {
 				if (timing.equals("after")) {
 					Files.write(protectedFile, foreign, StandardOpenOption.CREATE_NEW);
 				}
-				LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-						.getEvaluationStatistics();
-				statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-				LmdbOperatorFeedbackStats feedback = statistics.estimatorRuntime().feedback();
-				assertNotNull(feedback, "setup: the real feedback provider is ready");
-				feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
-				assertTrue(feedback.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent(),
-						"the actual physical observation remains usable in memory");
+				LmdbOperatorFeedbackStats feedback = feedback(store);
+				LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "slot-safety");
+				assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "slot-safety"),
+						"the actual operator observation remains usable in memory");
 			}
 		}
 	}

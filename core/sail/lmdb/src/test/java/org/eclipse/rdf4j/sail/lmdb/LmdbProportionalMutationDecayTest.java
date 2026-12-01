@@ -18,7 +18,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
 
@@ -29,8 +28,6 @@ import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoEvidence;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.lmdb.LmdbOperatorFeedbackStats.MutationExtent;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
@@ -39,9 +36,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Mutation decay of learned evidence must be proportional to how much of the store a commit changed (regression-safe
- * learning). Previously every mutating commit halved the whole frontier model, halved every fanout surface and aged all
- * learned confidence by half a half-life, so a trickle of one-statement commits erased everything LEO had learned
- * within a handful of commits (review finding 3.7.5 (a)). A commit that rewrites a large share of the store must still
+ * learning). Previously every mutating commit halved the whole frontier model and aged all learned confidence by
+ * half a half-life, so a trickle of one-statement commits erased the learned evidence within a handful of commits
+ * (review finding 3.7.5 (a)). A commit that rewrites a large share of the store must still
  * decay by the configured floor, and an unknown extent falls back to that flat decay.
  */
 class LmdbProportionalMutationDecayTest {
@@ -53,9 +50,6 @@ class LmdbProportionalMutationDecayTest {
 	private static final long STORE_SIZE = 1_000_000L;
 	private static final int TRICKLE_COMMITS = 20;
 	private static final long HALF_HALF_LIFE_EPOCHS = 2048L;
-	private static final long FANOUT_PREDICATE = 33L;
-	private static final long FANOUT_VALUE = 44L;
-	private static final long FANOUT = 123L;
 
 	@Test
 	void trickleCommitsMustNotEraseTheFrontierModel(@TempDir Path tempDir) throws Exception {
@@ -94,33 +88,6 @@ class LmdbProportionalMutationDecayTest {
 		assertTrue(aged < HALF_HALF_LIFE_EPOCHS,
 				TRICKLE_COMMITS + " one-statement commits must age learned confidence by less than ONE bulk rewrite"
 						+ " does (" + HALF_HALF_LIFE_EPOCHS + " epochs), aged " + aged);
-	}
-
-	@Test
-	void trickleCommitsMustNotEraseFanoutSurfaceEvidence(@TempDir Path tempDir) throws Exception {
-		LmdbOperatorFeedbackStats stats = newStats(tempDir);
-		for (long epoch = 1L; epoch <= 8L; epoch++) {
-			stats.recordFanout(FANOUT_PREDICATE, LmdbLeoSurfaceStats.BoundPosition.OBJECT, FANOUT_VALUE, FANOUT,
-					epoch);
-		}
-		LeoEvidence before = fanoutEvidence(stats);
-		assertEquals(8L, before.evidenceCount(), "precondition: eight fanout samples are recorded");
-		assertEquals(FANOUT, before.rows(), 0.0d);
-
-		long stamp = 1L;
-		for (int i = 0; i < TRICKLE_COMMITS; i++) {
-			// the mutated predicate IS the learned one: predicate-targeted decay must still be proportional
-			stats.recordStoreMutation(++stamp, Set.of(FANOUT_PREDICATE), new MutationExtent(1L, STORE_SIZE));
-		}
-
-		LeoEvidence after = fanoutEvidence(stats);
-		assertEquals(FANOUT, after.rows(), 0.0d, "decay shrinks the evidence weight, never the learned fanout");
-		assertTrue(after.evidenceCount() >= 7L, TRICKLE_COMMITS
-				+ " one-statement commits must keep the fanout sample count nearly intact, kept "
-				+ after.evidenceCount() + " of 8");
-		assertTrue(after.confidence() >= 0.9d * before.confidence(),
-				"fanout confidence must keep >= 90% of its value under trickle writes (before=" + before.confidence()
-						+ ", after=" + after.confidence() + ")");
 	}
 
 	@Test
@@ -237,13 +204,6 @@ class LmdbProportionalMutationDecayTest {
 
 	private static StatementPattern sp(String subjectName, IRI predicate, String objectName) {
 		return new StatementPattern(Var.of(subjectName), Var.of("_p", predicate, true, true), Var.of(objectName));
-	}
-
-	private static LeoEvidence fanoutEvidence(LmdbOperatorFeedbackStats stats) {
-		Optional<LeoEvidence> evidence = stats
-				.evidence(LeoSurfaceKey.fanout(FANOUT_PREDICATE, "object", FANOUT_VALUE));
-		assertTrue(evidence.isPresent(), "fanout evidence must be present");
-		return evidence.get();
 	}
 
 	private static double frontierCorrection(LmdbOperatorFeedbackStats stats, FrontierLearningKey key)

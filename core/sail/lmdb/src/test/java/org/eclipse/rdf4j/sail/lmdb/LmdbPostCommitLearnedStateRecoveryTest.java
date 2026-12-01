@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -33,7 +34,6 @@ import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PatternKey;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -47,9 +47,6 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI PREDICATE = VF.createIRI("urn:test:post-commit-recovery:p");
-	private static final long LEARNED_PREDICATE_ID = 71L;
-	private static final long LEARNED_VALUE_ID = 72L;
-	private static final long LEARNED_FANOUT = 73L;
 
 	@ParameterizedTest
 	@ValueSource(strings = { "filter", "operator" })
@@ -67,7 +64,7 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 			LmdbOperatorFeedbackStats operatorStats = evaluationStatistics.estimatorRuntime().feedback();
 			assertNotNull(filterStats);
 			assertNotNull(operatorStats);
-			LeoSurfaceKey learnedKey = seedOperatorEvidence(operatorStats);
+			LmdbTestUtil.recordLearnedOperatorEvidence(operatorStats, "post-commit-recovery");
 
 			List<Long> filterReceipts = new CopyOnWriteArrayList<>();
 			List<Long> operatorReceipts = new CopyOnWriteArrayList<>();
@@ -142,7 +139,7 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 			if ("operator".equals(failedService)) {
 				assertTrue(List.of(injected.getSuppressed()).contains(resetFailure),
 						"a failed reset is retained without replacing the primary service error");
-				assertTrue(operatorStats.evidence(learnedKey).isEmpty(),
+				assertFalse(LmdbTestUtil.hasLearnedOperatorEvidence(operatorStats, "post-commit-recovery"),
 						"the provider whose reset callback failed must not expose its retained evidence");
 			}
 		} finally {
@@ -223,8 +220,9 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 			LmdbOperatorFeedbackStats operatorStats = evaluationStatistics(store.getBackingStore())
 					.estimatorRuntime()
 					.feedback();
-			LeoSurfaceKey key = seedOperatorEvidence(operatorStats);
-			assertTrue(operatorStats.evidence(key).isPresent(), "the real published feedback provider is seeded");
+			LmdbTestUtil.recordLearnedOperatorEvidence(operatorStats, "post-commit-recovery");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(operatorStats, "post-commit-recovery"),
+					"the real published feedback provider is seeded");
 			AssertionError injected = new AssertionError("injected reset observer failure");
 			operatorStats.setLearnedStateObserver(new LmdbOperatorFeedbackStats.LearnedStateObserver() {
 				@Override
@@ -233,12 +231,12 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 				}
 			});
 			assertSame(injected, assertThrows(AssertionError.class, operatorStats::reset));
-			assertTrue(operatorStats.evidence(key).isEmpty(),
+			assertFalse(LmdbTestUtil.hasLearnedOperatorEvidence(operatorStats, "post-commit-recovery"),
 					"a failed reset must fail closed instead of exposing evidence it could not clear");
 			operatorStats.setLearnedStateObserver(null);
 			assertDoesNotThrow(operatorStats::reset, "a later successful reset reconciles the provider");
-			LeoSurfaceKey recoveredKey = seedOperatorEvidence(operatorStats);
-			assertTrue(operatorStats.evidence(recoveredKey).isPresent(),
+			LmdbTestUtil.recordLearnedOperatorEvidence(operatorStats, "post-commit-recovery");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(operatorStats, "post-commit-recovery"),
 					"a successful reset permits new evidence after the provider is reconciled");
 		} finally {
 			store.shutDown();
@@ -405,11 +403,5 @@ class LmdbPostCommitLearnedStateRecoveryTest {
 
 	private static LmdbEvaluationStatistics evaluationStatistics(LmdbSailStore backing) {
 		return assertInstanceOf(LmdbEvaluationStatistics.class, backing.getEvaluationStatistics());
-	}
-
-	private static LeoSurfaceKey seedOperatorEvidence(LmdbOperatorFeedbackStats stats) {
-		stats.recordFanout(LEARNED_PREDICATE_ID, LmdbLeoSurfaceStats.BoundPosition.OBJECT, LEARNED_VALUE_ID,
-				LEARNED_FANOUT, 1L);
-		return LeoSurfaceKey.fanout(LEARNED_PREDICATE_ID, "object", LEARNED_VALUE_ID);
 	}
 }

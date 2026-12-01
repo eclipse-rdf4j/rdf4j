@@ -23,6 +23,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+
 public final class LmdbTestUtil {
 	private static final int DELETE_RETRY_ATTEMPTS = 5;
 
@@ -128,6 +136,40 @@ public final class LmdbTestUtil {
 		if (failure != null) {
 			throw new AssertionError(failure);
 		}
+	}
+
+	/** Seeds the same operator cell that a completed join observation uses, with a distinct fixture fingerprint. */
+	static void recordLearnedOperatorEvidence(LmdbOperatorFeedbackStats feedback, String fixture) {
+		Join observed = learnedJoin(fixture);
+		observed.setRuntimeTelemetryEnabled(true);
+		observed.setResultSizeEstimate(10.0d);
+		observed.setCostEstimate(20.0d);
+		observed.setDoubleMetricPlanned(TelemetryMetricNames.PLANNED_WORK_ROWS, 20.0d);
+		observed.setResultSizeActual(100L);
+		observed.setLongMetricActual(TelemetryMetricNames.OUTPUT_ROWS_ACTUAL, 100L);
+		observed.setLongMetricActual(TelemetryMetricNames.CLOSE_COUNT_ACTUAL, 1L);
+		observed.setLongMetricActual(TelemetryMetricNames.EXHAUSTED_CLOSE_COUNT_ACTUAL, 1L);
+		observed.setHasNextCallCountActual(101L);
+		observed.setHasNextTrueCountActual(100L);
+		observed.setJoinLeftBindingsConsumedActual(50L);
+		observed.setJoinRightBindingsConsumedActual(100L);
+		feedback.recordOperatorOutcome(observed);
+	}
+
+	static boolean hasLearnedOperatorEvidence(LmdbOperatorFeedbackStats feedback, String fixture) {
+		return feedback.estimate(learnedJoin(fixture), 200.0d, 100.0d, 10.0d, 20.0d) != null;
+	}
+
+	private static Join learnedJoin(String fixture) {
+		var values = SimpleValueFactory.getInstance();
+		String prefix = "urn:lmdb-test:operator-evidence:" + fixture + ":";
+		Join join = new Join(
+				new StatementPattern(Var.of("s"), Var.of("_p1", values.createIRI(prefix + "left"), true, true),
+						Var.of("x")),
+				new StatementPattern(Var.of("x"), Var.of("_p2", values.createIRI(prefix + "right"), true, true),
+						Var.of("o")));
+		PlanningGraphDomains.capture(join, PlanningGraphDomain.defaultGraph());
+		return join;
 	}
 
 	/** Waits for deferred owner initialization before tests explicitly replace or persist optional components. */

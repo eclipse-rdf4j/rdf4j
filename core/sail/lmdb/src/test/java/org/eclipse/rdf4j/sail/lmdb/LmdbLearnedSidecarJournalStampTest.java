@@ -39,7 +39,6 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.eclipse.rdf4j.sail.SailConnection;
@@ -101,10 +100,8 @@ class LmdbLearnedSidecarJournalStampTest {
 	void realStatementCommitInvalidatesPersistedLearnedSidecars(@TempDir File dataDir) throws Exception {
 		Path filterSidecar = new File(dataDir, "join-estimator.rjes.filters").toPath();
 		Path operatorSidecar = new File(dataDir, "join-estimator.rjes.operators").toPath();
-		Path leoSidecar = new File(dataDir, "join-estimator.rjes.leo").toPath();
 		byte[] staleFilterSidecar;
 		byte[] staleOperatorSidecar;
-		byte[] staleLeoSidecar;
 		LmdbStore writer = openStore(dataDir);
 		try {
 			addStatement(writer, "first");
@@ -112,7 +109,6 @@ class LmdbLearnedSidecarJournalStampTest {
 			trainAndPersistLearnedSurfaces(writer);
 			staleFilterSidecar = Files.readAllBytes(filterSidecar);
 			staleOperatorSidecar = Files.readAllBytes(operatorSidecar);
-			staleLeoSidecar = Files.readAllBytes(leoSidecar);
 			addStatement(writer, "second");
 		} finally {
 			writer.shutDown();
@@ -120,7 +116,6 @@ class LmdbLearnedSidecarJournalStampTest {
 		// Model a crash after the authoritative statement commit but before derived evidence is republished.
 		Files.write(filterSidecar, staleFilterSidecar);
 		Files.write(operatorSidecar, staleOperatorSidecar);
-		Files.write(leoSidecar, staleLeoSidecar);
 
 		LmdbStore reader = openStore(dataDir);
 		try {
@@ -132,8 +127,6 @@ class LmdbLearnedSidecarJournalStampTest {
 						"a stale sidecar must not restore its generalized filter surface");
 			}
 			assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d));
-			assertTrue(operatorStats(reader).evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isEmpty());
-
 		} finally {
 			reader.shutDown();
 		}
@@ -152,8 +145,7 @@ class LmdbLearnedSidecarJournalStampTest {
 
 		assertAll(
 				() -> assertEquals(8, persistedVersion(new File(dataDir, "join-estimator.rjes.filters"))),
-				() -> assertEquals(24, persistedVersion(new File(dataDir, "join-estimator.rjes.operators"))),
-				() -> assertEquals(7, leoPersistedVersion(new File(dataDir, "join-estimator.rjes.leo"))));
+				() -> assertEquals(24, persistedVersion(new File(dataDir, "join-estimator.rjes.operators"))));
 	}
 
 	@Test
@@ -170,10 +162,8 @@ class LmdbLearnedSidecarJournalStampTest {
 
 		Path filterSidecar = new File(dataDir, "join-estimator.rjes.filters").toPath();
 		Path operatorSidecar = new File(dataDir, "join-estimator.rjes.operators").toPath();
-		Path leoSidecar = new File(dataDir, "join-estimator.rjes.leo").toPath();
 		rewritePersistedVersion(filterSidecar, 7);
 		rewritePersistedVersion(operatorSidecar, 22);
-		rewriteLeoPersistedVersion(leoSidecar, 5);
 
 		LmdbStore reader = openStore(dataDir);
 		try {
@@ -189,10 +179,7 @@ class LmdbLearnedSidecarJournalStampTest {
 			assertAll(
 					() -> assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_TEMPLATE,
 							filterEstimate.getSource()),
-					() -> assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d)),
-					() -> assertTrue(operatorStats(reader)
-							.evidence(LeoSurfaceKey.fanout(33L, "object", 44L))
-							.isEmpty()));
+					() -> assertNull(operatorStats(reader).estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d)));
 		} finally {
 			reader.shutDown();
 		}
@@ -237,15 +224,12 @@ class LmdbLearnedSidecarJournalStampTest {
 		observed.setJoinLeftBindingsConsumedActual(50L);
 		observed.setJoinRightBindingsConsumedActual(100L);
 		operatorStats.recordOperatorOutcome(observed);
-		operatorStats.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
 		assertNotNull(operatorStats.estimate(join(), 200.0d, 100.0d, 10.0d, 20.0d));
-		assertTrue(operatorStats.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).isPresent());
 
 		field(backingStore, "filterSelectivityStats", LmdbFilterSelectivityStats.class).persistIfDirty();
 		operatorStats.persistIfDirty();
 		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.filters").isFile());
 		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.operators").isFile());
-		assertTrue(new File(store.getDataDir(), "join-estimator.rjes.leo").isFile());
 	}
 
 	private static void assertLearnedSurfacesPresent(LmdbStore store) throws Exception {
@@ -264,10 +248,7 @@ class LmdbLearnedSidecarJournalStampTest {
 							filterEstimate.getSource()),
 					() -> assertEquals(0.2d, filterEstimate.getPassRatio(), 0.000_001d),
 					() -> assertEquals(100L, filterEstimate.getEvidenceCount()),
-					() -> assertNotNull(operatorEstimate),
-					() -> assertTrue(operatorStats(store)
-							.evidence(LeoSurfaceKey.fanout(33L, "object", 44L))
-							.isPresent()));
+					() -> assertNotNull(operatorEstimate));
 		}
 	}
 
@@ -377,22 +358,9 @@ class LmdbLearnedSidecarJournalStampTest {
 		return ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).getInt();
 	}
 
-	private static int leoPersistedVersion(File sidecar) throws Exception {
-		byte[] bytes = Files.readAllBytes(sidecar.toPath());
-		ByteBuffer buffer = ByteBuffer.wrap(bytes);
-		return buffer.getInt(Integer.BYTES + buffer.getInt(0));
-	}
-
 	private static void rewritePersistedVersion(Path sidecar, int version) throws Exception {
 		byte[] bytes = Files.readAllBytes(sidecar);
 		ByteBuffer.wrap(bytes).putInt(version);
-		Files.write(sidecar, bytes);
-	}
-
-	private static void rewriteLeoPersistedVersion(Path sidecar, int version) throws Exception {
-		byte[] bytes = Files.readAllBytes(sidecar);
-		ByteBuffer buffer = ByteBuffer.wrap(bytes);
-		buffer.putInt(Integer.BYTES + buffer.getInt(0), version);
 		Files.write(sidecar, bytes);
 	}
 

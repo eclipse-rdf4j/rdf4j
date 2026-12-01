@@ -30,7 +30,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -75,12 +74,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.InvocationAggregateView;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackAccumulator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoConfidenceModel;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoEvidence;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey.UnkeyableOperatorException;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearningPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -121,7 +118,6 @@ final class LmdbOperatorFeedbackStats {
 	static final String LEARNED_MULTIPLIER = "learned_multiplier";
 
 	private static final String SIDECAR_SUFFIX = ".operators";
-	private static final String LEO_SURFACE_SUFFIX = ".leo";
 	private static final int SEMI_ANTI_PERSIST_VERSION = 13;
 	private static final int PHYSICAL_SEMI_ANTI_PERSIST_VERSION = 14;
 	private static final int INVOCATION_AGGREGATE_PERSIST_VERSION = 17;
@@ -205,18 +201,12 @@ final class LmdbOperatorFeedbackStats {
 	private static final String ACTUAL_COST_REMOTE_CALLS = "actualCostRemoteCalls";
 
 	private final Path sidecarPath;
-	private final Path leoSurfacePath;
 	private final EstimatorSidecar alternateOperatorSlot;
-	private final EstimatorSidecar alternateLeoSlot;
-	private boolean alternateLeoFailureLogged;
 	private boolean alternateOperatorFailureLogged;
 	private final Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier;
 	private final LongSupplier statementMutationStampSupplier;
 	private final BooleanSupplier adaptiveEvidenceAllowedSupplier;
 	private final boolean estimateTraceEnabled;
-	private final LmdbLeoFeedbackConfig leoFeedbackConfig;
-	private final LmdbLeoFeedbackStore leoFeedbackStore;
-	private final LmdbLeoSurfaceStats leoSurfaceStats;
 	private volatile BiConsumer<LmdbPlanDecisionCache.ExecutionObservation, LmdbFeedbackReadAuthority.Publication> planExecutionObserver;
 	private volatile LearnedStateObserver learnedStateObserver;
 	private final Map<OperatorKey, LearnedOperatorCounts> learnedByOperator = new LinkedHashMap<>();
@@ -298,7 +288,6 @@ final class LmdbOperatorFeedbackStats {
 	private long appliedStatementMutationStamp;
 	private boolean stampRegressionWarned;
 	private boolean dirty;
-	private boolean surfaceDirty;
 
 	LmdbOperatorFeedbackStats(Path estimatorPath) {
 		this(estimatorPath, () -> null, () -> true);
@@ -342,22 +331,10 @@ final class LmdbOperatorFeedbackStats {
 			BooleanSupplier adaptiveEvidenceAllowedSupplier,
 			LongSupplier statementMutationStampSupplier,
 			EstimatorPersistenceLocation alternateLocation, boolean loadPriorOwnerOperatorEvidence) {
-		this(estimatorPath, estimatorPath, snapshotIdentitySupplier, adaptiveEvidenceAllowedSupplier,
-				statementMutationStampSupplier, alternateLocation, alternateLocation, loadPriorOwnerOperatorEvidence);
-	}
-
-	LmdbOperatorFeedbackStats(Path operatorAnchor, Path leoAnchor,
-			Supplier<SketchSnapshotIdentity> snapshotIdentitySupplier,
-			BooleanSupplier adaptiveEvidenceAllowedSupplier,
-			LongSupplier statementMutationStampSupplier,
-			EstimatorPersistenceLocation alternateOperatorLocation, EstimatorPersistenceLocation alternateLeoLocation,
-			boolean loadPriorOwnerOperatorEvidence) {
-		this.sidecarPath = operatorAnchor == null ? null
-				: operatorAnchor.resolveSibling(operatorAnchor.getFileName().toString() + SIDECAR_SUFFIX);
-		this.alternateOperatorSlot = alternateOperatorLocation == null ? null
-				: new EstimatorSidecar(alternateOperatorLocation, operatorAnchor, EstimatorSidecar.Channel.OPERATOR);
-		this.alternateLeoSlot = alternateLeoLocation == null ? null
-				: new EstimatorSidecar(alternateLeoLocation, leoAnchor, EstimatorSidecar.Channel.LEO);
+		this.sidecarPath = estimatorPath == null ? null
+				: estimatorPath.resolveSibling(estimatorPath.getFileName().toString() + SIDECAR_SUFFIX);
+		this.alternateOperatorSlot = alternateLocation == null ? null
+				: new EstimatorSidecar(alternateLocation, estimatorPath, EstimatorSidecar.Channel.OPERATOR);
 		this.snapshotIdentitySupplier = Objects.requireNonNull(snapshotIdentitySupplier, "snapshotIdentitySupplier");
 		this.adaptiveEvidenceAllowedSupplier = Objects.requireNonNull(adaptiveEvidenceAllowedSupplier,
 				"adaptiveEvidenceAllowedSupplier");
@@ -365,11 +342,6 @@ final class LmdbOperatorFeedbackStats {
 		this.statementMutationStampSupplier = Objects.requireNonNull(statementMutationStampSupplier,
 				"statementMutationStampSupplier");
 		this.appliedStatementMutationStamp = requireStatementMutationStamp(statementMutationStampSupplier.getAsLong());
-		this.leoFeedbackConfig = LmdbLeoFeedbackConfig.defaultConfig();
-		this.leoSurfacePath = leoAnchor == null ? null
-				: leoAnchor.resolveSibling(leoAnchor.getFileName().toString() + LEO_SURFACE_SUFFIX);
-		this.leoFeedbackStore = new LmdbLeoFeedbackStore(leoSurfacePath, leoFeedbackConfig, alternateLeoSlot);
-		this.leoSurfaceStats = loadLeoSurfaceStats();
 		if (loadPriorOwnerOperatorEvidence) {
 			loadIfPresent();
 		}
@@ -998,8 +970,7 @@ final class LmdbOperatorFeedbackStats {
 				|| !shadowByOperator.isEmpty() || !planCandidates.isEmpty() || !semiAntiBySurface.isEmpty()
 				|| !typedSemiAntiDistinct.isEmpty() || !exactCardinalityFacts.isEmpty()
 				|| frontierLearning.keyCount() > 0 || planLifecycle.size() > 0;
-		boolean hadSurfaceEvidence = !leoSurfaceStats.isEmpty();
-		if (!hadOperatorEvidence && !hadSurfaceEvidence) {
+		if (!hadOperatorEvidence) {
 			return;
 		}
 		// Exact facts are theorem-strength only at the live statement coordinate they were minted at. A reset means
@@ -1017,13 +988,11 @@ final class LmdbOperatorFeedbackStats {
 		frontierLearning.clear();
 		planLifecycle.clear();
 		nullModeKeyCache.clear();
-		leoSurfaceStats.clear();
 		ruleSteeringBadMisses = 0;
 		ruleSteeringCooldownUntilEpoch = 0L;
 		feedbackEpoch++;
 		legacyClockTicks++;
-		dirty |= hadOperatorEvidence;
-		surfaceDirty |= hadSurfaceEvidence;
+		dirty = true;
 	}
 
 	synchronized void recordStoreMutation() {
@@ -1093,8 +1062,7 @@ final class LmdbOperatorFeedbackStats {
 				|| !shadowByOperator.isEmpty() || !planCandidates.isEmpty() || !semiAntiBySurface.isEmpty()
 				|| !typedSemiAntiDistinct.isEmpty()
 				|| frontierLearning.keyCount() > 0;
-		boolean hasSurfaceEvidence = !leoSurfaceStats.isEmpty();
-		if (!hasLegacyEvidence && !hasSurfaceEvidence && !lifecycleChanged) {
+		if (!hasLegacyEvidence && !lifecycleChanged) {
 			return;
 		}
 		// Runtime distinct totals are dataset observations, not theorem-safe identities. The typed key does not retain
@@ -1114,25 +1082,15 @@ final class LmdbOperatorFeedbackStats {
 		double decayFactor = mutationDecayFactor(extent, floorFactor);
 		long decayEpochs = mutationDecayEpochs(extent);
 		long nextEpoch = Math.addExact(feedbackEpoch, decayEpochs);
-		boolean surfaceChanged;
-		if (predicateIds != null && !predicateIds.isEmpty()) {
-			surfaceChanged = leoSurfaceStats.decayPredicates(predicateIds, nextEpoch, decayFactor);
-		} else {
-			surfaceChanged = leoSurfaceStats.decayAll(nextEpoch, decayFactor);
-		}
 		if (frontierMutationDecayEnabled() && frontierLearning.keyCount() > 0) {
 			// The frontier NIG model previously survived mutations at full posterior weight; shrinking the
 			// evidence per mutating commit makes stale calibration fade instead of requiring an equal volume
 			// of contradicting observations to un-learn. Keys carry no predicate identity, so decay is global.
 			frontierLearning.decay(decayFactor);
 		}
-		if (!hasLegacyEvidence && !surfaceChanged && !lifecycleChanged) {
-			return;
-		}
 		feedbackEpoch = nextEpoch;
 		legacyClockTicks += decayEpochs;
-		dirty |= hasLegacyEvidence || lifecycleChanged;
-		surfaceDirty |= surfaceChanged;
+		dirty = true;
 	}
 
 	public void observe(TupleExpr tupleExpr, boolean completedRoot) {
@@ -2794,76 +2752,6 @@ final class LmdbOperatorFeedbackStats {
 		return rollout().planLifecycleEnforced();
 	}
 
-	public synchronized Optional<LeoEvidence> evidence(LeoSurfaceKey key) {
-		return adaptiveEvidenceAllowed() ? fanoutEvidence(key) : Optional.empty();
-	}
-
-	synchronized void recordFanout(long predicateId, LmdbLeoSurfaceStats.BoundPosition position, long valueId,
-			long fanout, long epoch) {
-		recordFanout(predicateId, position, valueId, LmdbLeoSurfaceStats.ANY_CONTEXT_ID, fanout, epoch);
-	}
-
-	synchronized void recordFanout(long predicateId, LmdbLeoSurfaceStats.BoundPosition position, long valueId,
-			long contextId, long fanout, long epoch) {
-		if (!adaptiveEvidenceAllowed()) {
-			return;
-		}
-		if (leoSurfaceStats.recordFanout(predicateId, position, valueId, contextId, fanout, epoch)) {
-			surfaceDirty = true;
-		}
-	}
-
-	synchronized Optional<LeoEvidence> estimateFanout(long predicateId, LmdbLeoSurfaceStats.BoundPosition position,
-			long valueId, long contextId) {
-		if (!adaptiveEvidenceAllowed()) {
-			return Optional.empty();
-		}
-		return leoSurfaceStats.estimateFanout(predicateId, position, valueId, contextId)
-				.or(() -> leoSurfaceStats.bucketEstimate(predicateId, position, valueId, contextId))
-				.or(() -> leoSurfaceStats.predicateEstimate(predicateId, position, valueId, contextId))
-				.map(LmdbOperatorFeedbackStats::fanoutEvidence);
-	}
-
-	private Optional<LeoEvidence> fanoutEvidence(LeoSurfaceKey key) {
-		if (key == null || !"fanout".equals(key.operatorKind())) {
-			return Optional.empty();
-		}
-		Optional<Long> predicateId = parseLong(key.predicateId());
-		Optional<Long> valueId = parseLong(key.valueId());
-		Optional<Long> contextId = key.accessPathId().isBlank()
-				? Optional.of(LmdbLeoSurfaceStats.ANY_CONTEXT_ID)
-				: parseLong(key.accessPathId());
-		Optional<LmdbLeoSurfaceStats.BoundPosition> position = boundPosition(key.boundPosition());
-		if (predicateId.isEmpty() || valueId.isEmpty() || contextId.isEmpty() || position.isEmpty()) {
-			return Optional.empty();
-		}
-		return estimateFanout(predicateId.get(), position.get(), valueId.get(), contextId.get());
-	}
-
-	private static LeoEvidence fanoutEvidence(LmdbLeoSurfaceStats.FanoutEstimate estimate) {
-		return LeoEvidence.persistedFanoutHistogram(estimate.rows(), estimate.rows(), estimate.confidence(),
-				estimate.evidenceCount(), estimate.source());
-	}
-
-	private static Optional<Long> parseLong(String value) {
-		try {
-			return Optional.of(Long.parseLong(value));
-		} catch (RuntimeException e) {
-			return Optional.empty();
-		}
-	}
-
-	private static Optional<LmdbLeoSurfaceStats.BoundPosition> boundPosition(String value) {
-		if (value == null) {
-			return Optional.empty();
-		}
-		return switch (value) {
-		case "subject" -> Optional.of(LmdbLeoSurfaceStats.BoundPosition.SUBJECT);
-		case "object" -> Optional.of(LmdbLeoSurfaceStats.BoundPosition.OBJECT);
-		default -> Optional.empty();
-		};
-	}
-
 	private static void trace(String event, TupleExpr node, OperatorKey key, String details) {
 		if (!Boolean.getBoolean(ESTIMATE_TRACE_PROPERTY)) {
 			return;
@@ -2906,18 +2794,15 @@ final class LmdbOperatorFeedbackStats {
 		if (!adaptiveEvidenceAllowed()) {
 			return;
 		}
-		if (!dirty && !surfaceDirty) {
+		if (!dirty) {
 			return;
 		}
 		SketchSnapshotIdentity snapshotIdentity = currentSnapshotIdentity();
 		if (snapshotIdentity == null) {
 			return;
 		}
-		if (dirty && persistOperatorFeedback(snapshotIdentity)) {
+		if (persistOperatorFeedback(snapshotIdentity)) {
 			dirty = false;
-		}
-		if (surfaceDirty && persistLeoSurfaces(snapshotIdentity)) {
-			surfaceDirty = false;
 		}
 	}
 
@@ -3013,35 +2898,6 @@ final class LmdbOperatorFeedbackStats {
 		if (!alternateOperatorFailureLogged) {
 			alternateOperatorFailureLogged = true;
 			logger.warn("Operator sidecar persistence is unavailable; observations remain in memory", failure);
-		}
-	}
-
-	private boolean persistLeoSurfaces(SketchSnapshotIdentity snapshotIdentity) {
-		if (leoSurfacePath == null) {
-			return false;
-		}
-		try {
-			leoFeedbackStore.persist(snapshotIdentity.token(), appliedStatementMutationStamp, leoSurfaceStats,
-					new UUID(snapshotIdentity.storeIdHigh(), snapshotIdentity.storeIdLow()));
-			return true;
-		} catch (IOException e) {
-			if (alternateLeoSlot != null && !alternateLeoFailureLogged) {
-				alternateLeoFailureLogged = true;
-				logger.warn("LEO sidecar persistence is unavailable; observations remain in memory", e);
-			}
-			return false;
-		}
-	}
-
-	private LmdbLeoSurfaceStats loadLeoSurfaceStats() {
-		SketchSnapshotIdentity currentIdentity = currentSnapshotIdentity();
-		if (currentIdentity == null) {
-			return new LmdbLeoSurfaceStats(leoFeedbackConfig);
-		}
-		try {
-			return leoFeedbackStore.load(currentIdentity.token(), appliedStatementMutationStamp);
-		} catch (IOException | RuntimeException e) {
-			return new LmdbLeoSurfaceStats(leoFeedbackConfig);
 		}
 	}
 

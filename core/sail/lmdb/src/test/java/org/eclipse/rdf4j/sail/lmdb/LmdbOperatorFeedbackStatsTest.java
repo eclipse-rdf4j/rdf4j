@@ -71,7 +71,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearningPolicy;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -2374,19 +2373,6 @@ class LmdbOperatorFeedbackStatsTest {
 		assertNull(stats.estimate(defaultGraphJoin(spConstSubject("urn:person:c", P3, "x"), sp("x", P2, "o")),
 				100, 1_000, 10, 20),
 				"Predicate constants stay exact so feedback does not cross unrelated predicates");
-	}
-
-	@Test
-	void operatorFeedbackServiceExposesAndPersistsFanoutEvidence(@TempDir Path tempDir) throws Exception {
-		Path estimatorPath = estimatorPath(tempDir);
-		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		stats.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 123L, 1L);
-
-		assertEquals(123.0d, stats.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).orElseThrow().rows());
-		stats.persistIfDirty();
-
-		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-		assertEquals(123.0d, reloaded.evidence(LeoSurfaceKey.fanout(33L, "object", 44L)).orElseThrow().rows());
 	}
 
 	@Test

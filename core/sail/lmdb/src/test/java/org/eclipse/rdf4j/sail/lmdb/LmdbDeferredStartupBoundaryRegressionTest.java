@@ -38,7 +38,6 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.SailConnection;
 import org.eclipse.rdf4j.sail.SailException;
@@ -87,7 +86,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 	@Test
 	void earlyCloseDoesNotExposeStaleLearnedEvidence(@TempDir(cleanup = CleanupMode.NEVER) Path directory)
 			throws Exception {
-		LeoSurfaceKey key = seedLearnedEvidence(directory);
+		seedLearnedEvidence(directory);
 		Gate gate = new Gate();
 		HeldStore store = new HeldStore(directory, config(), gate);
 		SailRepository repository = new SailRepository(store);
@@ -108,7 +107,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			try (var connection = reopened.getConnection()) {
 				assertEquals(2L, connection.size(), "the commit made before early close remains durable");
 			}
-			assertTrue(feedback(reopened).evidence(key).isEmpty(),
+			assertFalse(LmdbTestUtil.hasLearnedOperatorEvidence(feedback(reopened), "early-close"),
 					"a stale sidecar must not appear current after closing before provider startup");
 		}
 	}
@@ -1152,7 +1151,7 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 		}
 	}
 
-	private static LeoSurfaceKey seedLearnedEvidence(Path directory) throws Exception {
+	private static void seedLearnedEvidence(Path directory) throws Exception {
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		SailRepository repository = new SailRepository(store);
 		repository.init();
@@ -1160,12 +1159,10 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			add(repository, "one");
 			var feedback = feedback(store);
-			LeoSurfaceKey key = LeoSurfaceKey.fanout(33L, "object", 44L);
-			feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 11L, 1L);
-			assertTrue(feedback.evidence(key).isPresent());
+			LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "early-close");
+			assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "early-close"));
 			feedback.persistIfDirty();
-			assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.leo")));
-			return key;
+			assertTrue(Files.isRegularFile(directory.resolve("join-estimator.rjes.operators")));
 		} finally {
 			repository.shutDown();
 		}

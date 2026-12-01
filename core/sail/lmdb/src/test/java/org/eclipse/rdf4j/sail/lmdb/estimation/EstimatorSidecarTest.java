@@ -150,10 +150,10 @@ class EstimatorSidecarTest {
 				ByteBuffer.wrap(invalid).putLong(32, Long.MAX_VALUE);
 			Files.write(fixture.target, invalid, StandardOpenOption.TRUNCATE_EXISTING);
 		} else if (kind.equals("wrong-channel")) {
-			EstimatorSidecar leo = new EstimatorSidecar(fixture.location, fixture.directory,
-					EstimatorSidecar.Channel.LEO);
-			leo.write(out -> out.writeUTF("valid"));
-			Files.copy(fixture.directory.resolveSibling("synopsis.leo"), fixture.target);
+			EstimatorSidecar operator = new EstimatorSidecar(fixture.location, fixture.directory,
+					EstimatorSidecar.Channel.OPERATOR);
+			operator.write(out -> out.writeUTF("valid"));
+			Files.copy(fixture.directory.resolveSibling("synopsis.operators"), fixture.target);
 		} else {
 			Fixture other = fixture(root.resolve("other"));
 			EstimatorSidecar otherFilter = new EstimatorSidecar(other.location, other.directory,

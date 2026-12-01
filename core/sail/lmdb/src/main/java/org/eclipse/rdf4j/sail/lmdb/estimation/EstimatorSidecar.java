@@ -47,8 +47,7 @@ public final class EstimatorSidecar {
 
 	public enum Channel {
 		FILTER(1, ".filters"),
-		OPERATOR(3, ".operators"),
-		LEO(4, ".leo");
+		OPERATOR(3, ".operators");
 
 		final int id;
 		final String suffix;

@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.sail.NotifyingSailConnection;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -50,21 +49,20 @@ class LmdbAlternateReceiptGapTest {
 			add(initial, "urn:receipt-gap:one");
 		}
 		LmdbLegacyV4TestFixture.install(directory);
-		Files.writeString(directory.resolve("join-estimator.rjes.leo"), "foreign LEO occupant");
+		Files.writeString(directory.resolve("join-estimator.rjes.operators"), "foreign operator occupant");
 		try (AutoCloseable preserve = () -> LmdbLegacyV4TestFixture.assertUnchanged(directory)) {
 			StoreProperties saved = new StoreProperties(directory.toFile());
 			assertTrue(saved.load());
 			UUID identity = saved.getOrCreateStoreId();
-			Path snapshot = directory.resolve(".rdf4j-estimator-" + identity).resolve("synopsis.leo");
-			LeoSurfaceKey key = LeoSurfaceKey.fanout(33L, "object", 44L);
+			Path snapshot = directory.resolve(".rdf4j-estimator-" + identity).resolve("synopsis.operators");
 			byte[] staleSidecar;
 			LmdbStore warm = new LmdbStore(directory.toFile(), config());
 			try (AutoCloseable shutdown = warm::shutDown) {
 				warm.init();
 				LmdbTestUtil.awaitPostReadyInitialization(warm, 20, TimeUnit.SECONDS);
 				var feedback = feedback(warm);
-				feedback.recordFanout(33L, LmdbLeoSurfaceStats.BoundPosition.OBJECT, 44L, 33L, 1L);
-				assertTrue(feedback.evidence(key).isPresent());
+				LmdbTestUtil.recordLearnedOperatorEvidence(feedback, "receipt-gap");
+				assertTrue(LmdbTestUtil.hasLearnedOperatorEvidence(feedback, "receipt-gap"));
 				feedback.persistIfDirty();
 				staleSidecar = Files.readAllBytes(snapshot);
 			}
@@ -99,7 +97,7 @@ class LmdbAlternateReceiptGapTest {
 				LmdbTestUtil.awaitPostReadyInitialization(reopened, 20, TimeUnit.SECONDS);
 				assertEquals(commitAnother ? 2 : 1, statementCount(reopened),
 						"setup: the exact committed statement bag survives reopening");
-				assertEquals(!commitAnother, feedback(reopened).evidence(key).isPresent(),
+				assertEquals(!commitAnother, LmdbTestUtil.hasLearnedOperatorEvidence(feedback(reopened), "receipt-gap"),
 						"only sidecar evidence for the current statement mutation receipt may be used");
 			}
 		}
