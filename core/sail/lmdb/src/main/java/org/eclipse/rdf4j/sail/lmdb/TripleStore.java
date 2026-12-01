@@ -4104,6 +4104,19 @@ class TripleStore implements Closeable {
 		return hasTriples(txn, subj, pred, obj, context, explicit, null);
 	}
 
+	record ExactStatementMatch(String indexName, boolean matched) {
+	}
+
+	/** Checks one physical quad key and identifies the index used. */
+	ExactStatementMatch exactStatementMatch(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
+			throws IOException {
+		return withGeneration(txn, generation -> {
+			TripleIndex index = generation.indexes.getFirst();
+			boolean matched = exactTripleExists(txn, index, subj, pred, obj, context, explicit);
+			return new ExactStatementMatch(index.toString(), matched);
+		});
+	}
+
 	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			CursorCancellation cancellation) throws IOException {
 		CursorCancellation scanCancellation = cancellation == null ? null : cancellation.forWorker();

@@ -87,7 +87,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	public static final Resource[] ALL_CONTEXT = new Resource[0];
 	private static final Function<Value, Resource[]> RETURN_NULL_VALUE_RESOURCE_ARRAY = v -> null;
 	private static final int DIRECT_LOOKUP_CACHE_MAX_ENTRIES = 1024;
-	private static final int DIRECT_LOOKUP_CACHE_MAX_STATEMENTS = 8;
+	private static final int DIRECT_LOOKUP_CACHE_MAX_ROWS = 8;
 
 	private final StatementPattern statementPattern;
 	private final StatementPattern statementPatternForMetrics;
@@ -119,7 +119,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final Var normalizedObjectVar;
 	private final Var normalizedContextVar;
 
-	private volatile Map<DirectLookupKey, List<Statement>> directLookupCache;
+	private volatile Map<DirectLookupKey, DirectLookupResult> directLookupCache;
 	private final PreparedRestrictionPlan restrictionPlan;
 
 	// We try to do as much work as possible in the constructor.
@@ -544,16 +544,23 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			statements = tripleSource.getStatements(subject, predicate, object, contexts);
 		}
 		try {
-			if (statements instanceof IndexReportingIterator reporting) {
-				String indexName = reporting.getIndexName();
-				statementPattern.setIndexName(indexName);
-				statementPatternForMetrics.setIndexName(indexName);
-			}
+			recordIndexName(statements);
 			return statements;
 		} catch (Throwable failure) {
 			ExternalValuePreparation.closeWithSuppressed(statements, failure);
 			throw failure;
 		}
+	}
+
+	private void recordIndexName(CloseableIteration<?> source) {
+		if (source instanceof IndexReportingIterator reporting) {
+			setIndexName(reporting.getIndexName());
+		}
+	}
+
+	private void setIndexName(String indexName) {
+		statementPattern.setIndexName(indexName);
+		statementPatternForMetrics.setIndexName(indexName);
 	}
 
 	@Override
@@ -707,37 +714,58 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		DirectLookupKey directLookupKey = getDirectLookupKey((Resource) subject, (IRI) predicate, object, contexts);
 		boolean reuseBindings = directLookupKey != null
 				&& canReuseBindingsWithoutConversion(bindings, contextValue, subject, predicate, object);
-		List<Statement> cachedDirectLookup = getCachedDirectLookup(directLookupKey);
+		DirectLookupResult cachedDirectLookup = getCachedDirectLookup(directLookupKey);
 		if (cachedDirectLookup != null) {
-			if (cachedDirectLookup.isEmpty()) {
+			if (cachedDirectLookup.count() == 0) {
 				return null;
 			}
 			if (reuseBindings) {
-				return new RepeatedBindingSetIteration(cachedDirectLookup.size(), bindings);
+				return new RepeatedBindingSetIteration(cachedDirectLookup.count(), bindings);
 			}
-			return new JoinStatementWithBindingSetIterator(
-					new CloseableIteratorIteration<>(cachedDirectLookup.iterator()),
-					getConverter(), bindings, context);
+			if (cachedDirectLookup.statements() != null) {
+				return new JoinStatementWithBindingSetIterator(
+						new CloseableIteratorIteration<>(cachedDirectLookup.statements().iterator()),
+						getConverter(), bindings, context);
+			}
 		}
 
-		CloseableIteration<? extends Statement> iteration = null;
+		CloseableIteration<?> iteration = null;
 		try {
-			// A direct lookup retains its statements beyond this read, so only a consumed-at-once scan may be lazy.
-			iteration = openStatements((Resource) subject, (IRI) predicate, object, contexts,
-					directLookupKey == null ? privateScanDemand() : null);
+			if (reuseBindings && getClass() == StatementPatternQueryEvaluationStep.class
+					&& filterContextOrEqualVariables(statementPattern, subject, predicate, object, contexts) == null) {
+				CloseableIteration<Boolean> matches = tripleSource.tryGetStatementMatches((Resource) subject,
+						(IRI) predicate, object, contexts);
+				if (matches != null) {
+					iteration = matches;
+					incrementIndexLookupCount();
+					recordIndexName(matches);
+					if (matches instanceof EmptyIteration) {
+						putCachedDirectLookup(directLookupKey, DirectLookupResult.EMPTY);
+						return null;
+					}
+					return new DirectLookupBindingSetIteration(directLookupKey, matches, bindings);
+				}
+			}
 
-			if (iteration instanceof EmptyIteration) {
-				putCachedDirectLookup(directLookupKey, List.of());
+			// A direct lookup retains its statements beyond this read, so only a consumed-at-once scan may be lazy.
+			CloseableIteration<? extends Statement> statements = openStatements((Resource) subject, (IRI) predicate,
+					object, contexts,
+					directLookupKey == null ? privateScanDemand() : null);
+			iteration = statements;
+
+			if (statements instanceof EmptyIteration) {
+				putCachedDirectLookup(directLookupKey, DirectLookupResult.EMPTY);
 				return null;
 			}
 
-			iteration = handleFilter(contexts, (Resource) subject, (IRI) predicate, object, iteration);
+			statements = handleFilter(contexts, (Resource) subject, (IRI) predicate, object, statements);
+			iteration = statements;
 			if (directLookupKey != null) {
-				return new DirectLookupBindingSetIteration(directLookupKey, iteration, bindings,
+				return new DirectLookupBindingSetIteration(directLookupKey, statements, bindings,
 						reuseBindings ? null : getConverter());
 			}
 
-			return new JoinStatementWithBindingSetIterator(iteration, getConverter(), bindings, context);
+			return new JoinStatementWithBindingSetIterator(statements, getConverter(), bindings, context);
 		} catch (Throwable t) {
 			ExternalValuePreparation.closeWithSuppressed(iteration, t);
 			if (t instanceof InterruptedException) {
@@ -776,9 +804,9 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 
 		Value object = getObjectVar != null ? getObjectVar.apply(bindings) : null;
 		DirectLookupKey directLookupKey = getDirectLookupKey((Resource) subject, (IRI) predicate, object, contexts);
-		List<Statement> cachedDirectLookup = getCachedDirectLookup(directLookupKey);
+		DirectLookupResult cachedDirectLookup = getCachedDirectLookup(directLookupKey);
 		if (cachedDirectLookup != null) {
-			return !cachedDirectLookup.isEmpty();
+			return cachedDirectLookup.count() != 0;
 		}
 
 		try {
@@ -789,7 +817,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				boolean hasStatement = tripleSource.hasStatements((Resource) subject, (IRI) predicate, object,
 						contexts);
 				if (!hasStatement) {
-					putCachedDirectLookup(directLookupKey, List.of());
+					putCachedDirectLookup(directLookupKey, DirectLookupResult.EMPTY);
 				}
 				return hasStatement;
 			}
@@ -846,11 +874,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				: bindings.hasBinding(var.getName()));
 	}
 
-	private List<Statement> getCachedDirectLookup(DirectLookupKey directLookupKey) {
+	private DirectLookupResult getCachedDirectLookup(DirectLookupKey directLookupKey) {
 		if (directLookupKey == null) {
 			return null;
 		}
-		Map<DirectLookupKey, List<Statement>> cache = directLookupCache;
+		Map<DirectLookupKey, DirectLookupResult> cache = directLookupCache;
 		if (cache == null) {
 			return null;
 		}
@@ -859,18 +887,23 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		}
 	}
 
-	private void putCachedDirectLookup(DirectLookupKey directLookupKey, List<Statement> statements) {
+	private void putCachedDirectLookup(DirectLookupKey directLookupKey, DirectLookupResult result) {
 		if (directLookupKey == null) {
 			return;
 		}
-		Map<DirectLookupKey, List<Statement>> cache = getDirectLookupCache();
+		Map<DirectLookupKey, DirectLookupResult> cache = getDirectLookupCache();
 		synchronized (cache) {
-			cache.put(directLookupKey, statements);
+			if (result.statements() == null) {
+				// Another cursor may already have cached statements needed by converting inputs for this key.
+				cache.putIfAbsent(directLookupKey, result);
+			} else {
+				cache.put(directLookupKey, result);
+			}
 		}
 	}
 
-	private Map<DirectLookupKey, List<Statement>> getDirectLookupCache() {
-		Map<DirectLookupKey, List<Statement>> cache = directLookupCache;
+	private Map<DirectLookupKey, DirectLookupResult> getDirectLookupCache() {
+		Map<DirectLookupKey, DirectLookupResult> cache = directLookupCache;
 		if (cache == null) {
 			synchronized (this) {
 				cache = directLookupCache;
@@ -878,7 +911,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					cache = new LinkedHashMap<>(DIRECT_LOOKUP_CACHE_MAX_ENTRIES + 1, 0.75f, true) {
 
 						@Override
-						protected boolean removeEldestEntry(Map.Entry<DirectLookupKey, List<Statement>> eldest) {
+						protected boolean removeEldestEntry(Map.Entry<DirectLookupKey, DirectLookupResult> eldest) {
 							return size() > DIRECT_LOOKUP_CACHE_MAX_ENTRIES;
 						}
 					};
@@ -887,6 +920,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			}
 		}
 		return cache;
+	}
+
+	/** A completed lookup may know its multiplicity even when its statements were never read. */
+	private record DirectLookupResult(int count, List<Statement> statements) {
+		private static final DirectLookupResult EMPTY = new DirectLookupResult(0, List.of());
 	}
 
 	private ConvertStatementToBindingSetIterator getIteration() {
@@ -1203,7 +1241,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	}
 
 	private void incrementIndexLookupCount() {
-		if (!statementPatternForMetrics.isRuntimeTelemetryEnabled() && !statementPattern.isRuntimeTelemetryEnabled()) {
+		if (!reportsLookupTelemetry()) {
 			return;
 		}
 		long next = statementPatternForMetrics
@@ -1213,6 +1251,10 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					+ 1L;
 		}
 		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+	}
+
+	private boolean reportsLookupTelemetry() {
+		return statementPatternForMetrics.isRuntimeTelemetryEnabled() || statementPattern.isRuntimeTelemetryEnabled();
 	}
 
 	private static final class DirectLookupKey {
@@ -1492,20 +1534,33 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			implements IndexReportingIterator, CooperativeCancellation {
 
 		private final DirectLookupKey key;
-		private final CloseableIteration<? extends Statement> source;
+		private final CloseableIteration<?> source;
 		private final IndexReportingIterator indexReporter;
 		private final BindingSet bindings;
 		private final BiConsumer<MutableBindingSet, Statement> converter;
+		private final boolean matchesOnly;
 		private List<Statement> cacheCandidate = List.of();
+		private int matchCount;
 		private volatile boolean cancellationRequested;
 
 		private DirectLookupBindingSetIteration(DirectLookupKey key, CloseableIteration<? extends Statement> source,
 				BindingSet bindings, BiConsumer<MutableBindingSet, Statement> converter) {
+			this(key, source, bindings, converter, false);
+		}
+
+		private DirectLookupBindingSetIteration(DirectLookupKey key, CloseableIteration<Boolean> source,
+				BindingSet bindings) {
+			this(key, source, bindings, null, true);
+		}
+
+		private DirectLookupBindingSetIteration(DirectLookupKey key, CloseableIteration<?> source, BindingSet bindings,
+				BiConsumer<MutableBindingSet, Statement> converter, boolean matchesOnly) {
 			this.key = key;
 			this.source = source;
 			indexReporter = source instanceof IndexReportingIterator reporter ? reporter : null;
 			this.bindings = bindings;
 			this.converter = converter;
+			this.matchesOnly = matchesOnly;
 		}
 
 		@Override
@@ -1521,7 +1576,16 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				List<Statement> completed = Thread.currentThread().isInterrupted() ? null : cacheCandidate;
 				close();
 				if (completed != null && !cancellationRequested) {
-					putCachedDirectLookup(key, List.copyOf(completed));
+					if (matchesOnly) {
+						if (matchCount <= DIRECT_LOOKUP_CACHE_MAX_ROWS) {
+							putCachedDirectLookup(key,
+									matchCount == 0 ? DirectLookupResult.EMPTY
+											: new DirectLookupResult(matchCount, null));
+						}
+					} else {
+						putCachedDirectLookup(key, completed.isEmpty() ? DirectLookupResult.EMPTY
+								: new DirectLookupResult(completed.size(), List.copyOf(completed)));
+					}
 				}
 				return false;
 			} catch (RuntimeException | Error failure) {
@@ -1536,7 +1600,15 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				throw new NoSuchElementException();
 			}
 			try {
-				Statement statement = source.next();
+				Object row = source.next();
+				if (matchesOnly) {
+					if (matchCount <= DIRECT_LOOKUP_CACHE_MAX_ROWS) {
+						matchCount++;
+					}
+					return bindings;
+				}
+
+				Statement statement = (Statement) row;
 				BindingSet result = bindings;
 				if (converter != null) {
 					MutableBindingSet converted = context.createBindingSet(bindings);
@@ -1544,11 +1616,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					result = converted;
 				}
 				if (cacheCandidate != null) {
-					if (cacheCandidate.size() == DIRECT_LOOKUP_CACHE_MAX_STATEMENTS) {
+					if (cacheCandidate.size() == DIRECT_LOOKUP_CACHE_MAX_ROWS) {
 						cacheCandidate = null;
 					} else {
 						if (cacheCandidate.isEmpty()) {
-							cacheCandidate = new ArrayList<>(DIRECT_LOOKUP_CACHE_MAX_STATEMENTS);
+							cacheCandidate = new ArrayList<>(DIRECT_LOOKUP_CACHE_MAX_ROWS);
 						}
 						cacheCandidate.add(statement);
 					}
@@ -1563,7 +1635,15 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		@Override
 		protected void handleClose() {
 			cacheCandidate = null;
-			source.close();
+			try (source) {
+				// A match cursor can choose a physical index only when a selected graph is probed.
+				if (matchesOnly && indexReporter != null && reportsLookupTelemetry()) {
+					String indexName = indexReporter.getIndexName();
+					if (indexName != null && !indexName.isEmpty()) {
+						setIndexName(indexName);
+					}
+				}
+			}
 		}
 
 		@Override

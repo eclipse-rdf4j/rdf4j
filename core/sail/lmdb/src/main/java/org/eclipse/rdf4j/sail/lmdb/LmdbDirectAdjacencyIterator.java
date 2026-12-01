@@ -43,6 +43,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 	private long key;
 	private long pred;
 	private long boundContext;
+	private boolean boundNeighborExact;
 	private int direction;
 	private String indexName = "";
 	private final long[] quad = new long[4];
@@ -107,6 +108,7 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 			this.key = key;
 			this.pred = pred;
 			this.boundContext = boundContext;
+			this.boundNeighborExact = boundNeighbor > 0;
 			this.direction = direction;
 			this.indexName = indexName;
 			this.chunkStart = 0;
@@ -283,6 +285,22 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 			KernelRuntime.closeCursor(this, failure);
 			throw failure;
 		}
+	}
+
+	/** Advances one row of the exact range selected by {@link #initBoundNeighbor}; the owning guard closes it. */
+	boolean nextBoundMatch() {
+		assert boundNeighborExact;
+		if (request.isClosed()) {
+			return false;
+		}
+		enterCancellation();
+		if (pos < end) {
+			pos++;
+			return true;
+		}
+		request.sealExhaustion();
+		checkpointCancellation();
+		return false;
 	}
 
 	@Override

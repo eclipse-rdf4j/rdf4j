@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -22,6 +23,7 @@ import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
@@ -36,10 +38,26 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
+
+	@Test
+	void reusableFullyBoundLookupConsumesMatchesWithoutRetrievingStatements() {
+		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = true;
+
+		lookup.assertFullResult();
+
+		assertThat(lookup.tripleSource.statementLookups).isZero();
+		assertThat(lookup.tripleSource.matchLookups).isOne();
+		assertThat(lookup.tripleSource.lastMatchIteration.consumed).isEqualTo(3);
+		assertThat(lookup.tripleSource.lastMatchIteration.isClosed()).isTrue();
+	}
 
 	@Test
 	void fullyBoundLookupOnlyConsumesTheRequestedRowAcrossNamedGraphs() {
@@ -70,60 +88,71 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		assertThat(lookup.tripleSource.lastIteration.isClosed()).isTrue();
 	}
 
-	@Test
-	void partiallyReadFullyBoundLookupReopensAndReturnsAllRows() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void partiallyReadFullyBoundLookupReopensAndReturnsAllRows(boolean matchesOnly) {
 		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = matchesOnly;
 
 		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
 			assertThat(iteration.next()).isSameAs(lookup.bindings);
 		}
-		assertThat(lookup.tripleSource.lastIteration.consumed).isOne();
-		assertThat(lookup.tripleSource.lastIteration.isClosed()).isTrue();
+		assertThat(lookup.tripleSource.lastLookup().consumed).isOne();
+		assertThat(lookup.tripleSource.lastLookup().isClosed()).isTrue();
 
 		lookup.assertFullResult();
 
-		assertThat(lookup.tripleSource.statementLookups).isEqualTo(2);
+		assertThat(lookup.tripleSource.lookups()).isEqualTo(2);
 	}
 
-	@Test
-	void drainedSmallFullyBoundLookupReusesCachedRows() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void drainedSmallFullyBoundLookupReusesCachedRows(boolean matchesOnly) {
 		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = matchesOnly;
 
 		lookup.assertFullResult();
-		assertThat(lookup.tripleSource.lastIteration.isClosed()).isTrue();
+		assertThat(lookup.tripleSource.lastLookup().isClosed()).isTrue();
 		lookup.assertFullResult();
 
 		assertThat(lookup.tripleSource.statementCountCalls).isZero();
-		assertThat(lookup.tripleSource.statementLookups).isOne();
+		assertThat(lookup.tripleSource.lookups()).isOne();
 	}
 
-	@Test
-	void cancelledFullyBoundLookupReopensAndReturnsAllRows() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void cancelledFullyBoundLookupReopensAndReturnsAllRows(boolean matchesOnly) {
 		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = matchesOnly;
 
 		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
 			assertThat(iteration.next()).isSameAs(lookup.bindings);
 			assertThat(CooperativeCancellation.forward(iteration)).isTrue();
-			assertThat(lookup.tripleSource.lastIteration.cancelled).isTrue();
+			assertThat(lookup.tripleSource.lastLookup().cancelled).isTrue();
 			assertThat(iteration.hasNext()).isFalse();
 		}
-		assertThat(lookup.tripleSource.lastIteration.consumed).isOne();
-		assertThat(lookup.tripleSource.lastIteration.isClosed()).isTrue();
+		assertThat(lookup.tripleSource.lastLookup().consumed).isOne();
+		assertThat(lookup.tripleSource.lastLookup().isClosed()).isTrue();
 
 		lookup.assertFullResult();
 
-		assertThat(lookup.tripleSource.statementLookups).isEqualTo(2);
+		assertThat(lookup.tripleSource.lookups()).isEqualTo(2);
 	}
 
-	@Test
-	void fullyBoundLookupReportsLiveIndexMetrics() {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fullyBoundLookupReportsLiveIndexMetrics(boolean matchesOnly) {
 		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = matchesOnly;
+		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
 
 		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
 			assertThat(iteration).isInstanceOf(IndexReportingIterator.class);
 			IndexReportingIterator metrics = (IndexReportingIterator) iteration;
 			assertThat(metrics.getIndexName()).isEqualTo("spoc");
 			assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
+			assertThat(lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
+					.isOne();
 			assertThat(metrics.getSourceRowsScannedActual()).isZero();
 
 			assertThat(iteration.next()).isSameAs(lookup.bindings);
@@ -132,6 +161,88 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 			assertThat(metrics.getSourceRowsMatchedActual()).isOne();
 			assertThat(metrics.getSourceRowsFilteredActual()).isZero();
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void fullyBoundLookupReportsLazyIndexNameWhenClosed(boolean drain) {
+		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.tripleSource.useStatementMatches = true;
+		lookup.tripleSource.lazyMatchIndexName = true;
+		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
+
+		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
+			assertThat(lookup.statementPattern.getIndexName()).isEmpty();
+			assertThat(iteration.next()).isSameAs(lookup.bindings);
+			if (drain) {
+				while (iteration.hasNext()) {
+					iteration.next();
+				}
+			}
+		}
+		assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
+	}
+
+	@Test
+	void matchesForBoundContextCannotSupplyAnUnboundContextForTheSameLookup() {
+		NamedGraphLookup lookup = new NamedGraphLookup(1);
+		lookup.tripleSource.useStatementMatches = true;
+		IRI graph = lookup.dataset.getNamedGraphs().iterator().next();
+		StatementPattern statementPattern = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
+				Var.of("s"), Var.of("p"), Var.of("o"), Var.of("g"));
+		QueryEvaluationContext context = new QueryEvaluationContext.Minimal(lookup.dataset);
+		StatementPatternQueryEvaluationStep evaluationStep = new StatementPatternQueryEvaluationStep(statementPattern,
+				context, lookup.tripleSource);
+		MutableBindingSet boundContext = context.createBindingSet(lookup.bindings);
+		boundContext.addBinding("g", graph);
+
+		try (CloseableIteration<BindingSet> iteration = evaluationStep.evaluate(boundContext)) {
+			assertThat(iteration.next()).isSameAs(boundContext);
+			assertThat(iteration.hasNext()).isFalse();
+		}
+		assertThat(lookup.tripleSource.matchLookups).isOne();
+		assertThat(evaluationStep.hasStatement(lookup.bindings)).isTrue();
+		assertThat(lookup.tripleSource.statementLookups).isZero();
+
+		for (int i = 0; i < 2; i++) {
+			try (CloseableIteration<BindingSet> iteration = evaluationStep.evaluate(lookup.bindings)) {
+				assertThat(iteration.next().getValue("g")).isEqualTo(graph);
+				assertThat(iteration.hasNext()).isFalse();
+			}
+		}
+		assertThat(lookup.tripleSource.statementLookups).isOne();
+		assertThat(lookup.tripleSource.matchLookups).isOne();
+	}
+
+	@Test
+	void unrestrictedNamedGraphLookupStillFiltersDefaultGraphStatements() {
+		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		TrackingFullyBoundTripleSource tripleSource = new TrackingFullyBoundTripleSource();
+		tripleSource.useStatementMatches = true;
+		StatementPatternQueryEvaluationStep evaluationStep = new StatementPatternQueryEvaluationStep(
+				lookup.statementPattern, new QueryEvaluationContext.Minimal((Dataset) null), tripleSource);
+
+		try (CloseableIteration<BindingSet> iteration = evaluationStep.evaluate(lookup.bindings)) {
+			assertThat(iteration.hasNext()).isFalse();
+		}
+		assertThat(tripleSource.statementLookups).isOne();
+		assertThat(tripleSource.matchLookups).isZero();
+	}
+
+	@Test
+	void orderedFullyBoundLookupStillUsesOrderedStatements() {
+		NamedGraphLookup lookup = new NamedGraphLookup(1);
+		lookup.tripleSource.useStatementMatches = true;
+		lookup.statementPattern.setOrder(lookup.statementPattern.getSubjectVar());
+		StatementPatternQueryEvaluationStep evaluationStep = new StatementPatternQueryEvaluationStep(
+				lookup.statementPattern, new QueryEvaluationContext.Minimal(lookup.dataset), lookup.tripleSource);
+
+		try (CloseableIteration<BindingSet> iteration = evaluationStep.evaluate(lookup.bindings)) {
+			assertThat(iteration.next()).isEqualTo(lookup.bindings);
+			assertThat(iteration.hasNext()).isFalse();
+		}
+		assertThat(lookup.tripleSource.lastOrder).isEqualTo(StatementOrder.S);
+		assertThat(lookup.tripleSource.matchLookups).isZero();
 	}
 
 	@Test
@@ -232,8 +343,13 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		private final List<Statement> statements;
 		private int statementCountCalls;
 		private int statementLookups;
+		private int matchLookups;
+		private boolean useStatementMatches;
+		private boolean lazyMatchIndexName;
 		private Resource[] lastContexts;
-		private TrackingStatementIteration lastIteration;
+		private StatementOrder lastOrder;
+		private TrackingIteration<Statement> lastIteration;
+		private TrackingIteration<Boolean> lastMatchIteration;
 
 		private TrackingFullyBoundTripleSource() {
 			statements = List.of(statement);
@@ -251,8 +367,36 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 				Resource... contexts) throws QueryEvaluationException {
 			statementLookups++;
 			lastContexts = contexts;
-			lastIteration = new TrackingStatementIteration(statements);
+			lastIteration = new TrackingIteration<>(statements);
 			return lastIteration;
+		}
+
+		@Override
+		public CloseableIteration<? extends Statement> getStatements(StatementOrder order, Resource subj,
+				IRI pred, Value obj, Resource... contexts) {
+			lastOrder = order;
+			return getStatements(subj, pred, obj, contexts);
+		}
+
+		@Override
+		public CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
+			if (!useStatementMatches) {
+				return null;
+			}
+			matchLookups++;
+			lastContexts = contexts;
+			lastMatchIteration = new TrackingIteration<>(Collections.nCopies(statements.size(), Boolean.TRUE));
+			lastMatchIteration.lazyIndexName = lazyMatchIndexName;
+			return lastMatchIteration;
+		}
+
+		private TrackingIteration<?> lastLookup() {
+			return useStatementMatches ? lastMatchIteration : lastIteration;
+		}
+
+		private int lookups() {
+			return statementLookups + matchLookups;
 		}
 
 		@Override
@@ -268,15 +412,16 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		}
 	}
 
-	private static final class TrackingStatementIteration extends AbstractCloseableIteration<Statement>
+	private static final class TrackingIteration<T> extends AbstractCloseableIteration<T>
 			implements CooperativeCancellation, IndexReportingIterator {
 
-		private final Iterator<Statement> iterator;
+		private final Iterator<T> iterator;
 		private int consumed;
 		private boolean cancelled;
+		private boolean lazyIndexName;
 
-		private TrackingStatementIteration(List<Statement> statements) {
-			iterator = statements.iterator();
+		private TrackingIteration(List<T> rows) {
+			iterator = rows.iterator();
 		}
 
 		@Override
@@ -285,7 +430,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		}
 
 		@Override
-		public Statement next() {
+		public T next() {
 			if (!hasNext()) {
 				throw new NoSuchElementException();
 			}
@@ -304,7 +449,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 
 		@Override
 		public String getIndexName() {
-			return "spoc";
+			return lazyIndexName && consumed == 0 ? "" : "spoc";
 		}
 
 		@Override
