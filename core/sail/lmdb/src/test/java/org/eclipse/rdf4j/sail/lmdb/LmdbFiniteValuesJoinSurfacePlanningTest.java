@@ -58,13 +58,13 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentKeyability;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.CascadesPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationCompleteness;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.StatisticsEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostEstimate;
@@ -74,6 +74,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanningResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedRuleProofs;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -405,16 +406,18 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					.getEvaluationStatistics();
 			// This standalone input scan reads the loaded local default-graph library names.
 			PlanningGraphDomains.capture(name, PlanningGraphDomain.defaultGraph());
-			StatisticsEstimate input = statistics.statementPattern(name, Set.of()).orElseThrow();
-			StatisticsEstimate filtered = statistics.filter(name, selectedNames, input, Set.of()).orElseThrow();
+			BagEstimate input = statistics.estimatorRuntime()
+					.estimate(name, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = statistics.estimatorRuntime()
+					.estimateFilter(name, selectedNames, input, Set.of(), EstimationTier.STANDARD, false);
 
-			FiniteRelationEstimate relation = filtered.bag()
+			FiniteRelationEstimate relation = filtered
 					.relationContaining(Set.of("branchName"))
 					.orElseThrow(() -> new AssertionError(
 							"The safe finite filter must retain its query-owned value domain: " + filtered));
 			assertEquals(2.0d, relation.rows(), 0.0d);
 			assertEquals(List.of("branchName"), relation.variables());
-			assertTrue(filtered.bag().relationContaining(Set.of("branch", "branchName")).isEmpty(),
+			assertTrue(filtered.relationContaining(Set.of("branch", "branchName")).isEmpty(),
 					"Mapped statistics must not manufacture an exact statement output relation");
 			assertEquals(2.0d, filtered.rows(), 0.0d);
 			assertTrue(filtered.workRows() >= input.workRows() + input.rows(),

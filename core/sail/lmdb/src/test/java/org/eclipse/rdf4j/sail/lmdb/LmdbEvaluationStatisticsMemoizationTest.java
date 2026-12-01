@@ -69,12 +69,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinOrderPlanner;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider.QueryOptimizationScope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.BindingUniverse;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.StatisticsEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
@@ -131,12 +131,14 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		StatementPattern second = pattern("x", SECOND, "y");
 		Join joined = new Join(first.clone(), second.clone());
 		PlanningGraphDomains.capture(joined, PlanningGraphDomain.defaultGraph());
-		StatisticsEstimate firstEstimate = statistics.statementPattern(first, Set.of()).orElseThrow();
-		StatisticsEstimate joinEstimate = statistics.multiPatternJoin(List.of(first, second), Set.of()).orElseThrow();
+		BagEstimate firstEstimate = statistics.estimatorRuntime()
+				.estimate(first, Set.of(), EstimationTier.STANDARD, false);
+		BagEstimate joinEstimate = statistics.estimatorRuntime()
+				.estimate(joined, Set.of(), EstimationTier.STANDARD, false);
 		assertEquals(statistics.getCardinality(first), firstEstimate.rows());
 		assertEquals(statistics.getCardinality(joined), joinEstimate.rows());
-		assertTrue(firstEstimate.bag().variables().containsKey("s"));
-		assertTrue(joinEstimate.bag().variables().keySet().containsAll(Set.of("s", "x", "y")));
+		assertTrue(firstEstimate.variables().containsKey("s"));
+		assertTrue(joinEstimate.variables().keySet().containsAll(Set.of("s", "x", "y")));
 	}
 
 	@Test
@@ -194,15 +196,18 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		LmdbEvaluationStatistics statistics = statistics();
 		StatementPattern input = pattern("s", FIRST, "x");
 		ValueConstant trueCondition = new ValueConstant(VF.createLiteral(true));
-		StatisticsEstimate tenRows = selectedInputEstimate(10.0d);
-		StatisticsEstimate hundredRows = selectedInputEstimate(100.0d);
-		StatisticsEstimate tenFiltered = statistics.filter(input, trueCondition, tenRows, Set.of()).orElseThrow();
-		StatisticsEstimate hundredFiltered = statistics.filter(input, trueCondition, hundredRows, Set.of())
-				.orElseThrow();
+		BagEstimate tenRows = selectedInputEstimate(10.0d);
+		BagEstimate hundredRows = selectedInputEstimate(100.0d);
+		BagEstimate tenFiltered = statistics.estimatorRuntime()
+				.estimateFilter(input, trueCondition, tenRows, Set.of(),
+						EstimationTier.STANDARD, false);
+		BagEstimate hundredFiltered = statistics.estimatorRuntime()
+				.estimateFilter(input, trueCondition, hundredRows,
+						Set.of(), EstimationTier.STANDARD, false);
 		assertEquals(tenFiltered.rows() * 10.0d, hundredFiltered.rows(), 0.0d,
 				"Filter costing must retain the selected memo input's row scale");
-		assertEquals(tenFiltered.bag().variable("s").boundRows() * 10.0d,
-				hundredFiltered.bag().variable("s").boundRows(), 0.0d,
+		assertEquals(tenFiltered.variable("s").boundRows() * 10.0d,
+				hundredFiltered.variable("s").boundRows(), 0.0d,
 				"Filter costing must retain proportional selected-input binding evidence");
 	}
 
@@ -563,11 +568,10 @@ class LmdbEvaluationStatisticsMemoizationTest {
 		return query;
 	}
 
-	private static StatisticsEstimate selectedInputEstimate(double rows) {
-		BagEstimate bag = BagEstimate.exact(rows, "selected-memo-input")
+	private static BagEstimate selectedInputEstimate(double rows) {
+		return BagEstimate.exact(rows, "selected-memo-input")
 				.withVariable("s", VariableEstimate.bound(rows, rows))
 				.withVariable("x", VariableEstimate.bound(rows, rows));
-		return StatisticsEstimate.fromBag(bag, "selected-memo-input");
 	}
 
 	private static BindingSetAssignment values(int... values) {
@@ -1450,13 +1454,16 @@ class LmdbEvaluationStatisticsMemoizationTest {
 				Filter filter = qualifiedFirstFilter(query);
 				assertFiniteInDeclinesRawSampling(sail.getBackingStore(), filter);
 				StatementPattern pattern = (StatementPattern) filter.getArg();
-				StatisticsEstimate input = read.statistics().statementPattern(pattern, Set.of()).orElseThrow();
-				StatisticsEstimate filtered = read.statistics()
-						.filter(pattern, filter.getCondition(), input, Set.of())
-						.orElseThrow();
+				BagEstimate input = read.statistics()
+						.estimatorRuntime()
+						.estimate(pattern, Set.of(), EstimationTier.STANDARD, false);
+				BagEstimate filtered = read.statistics()
+						.estimatorRuntime()
+						.estimateFilter(pattern, filter.getCondition(), input, Set.of(), EstimationTier.STANDARD,
+								false);
 				assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d,
 						"temporal term matches do not establish complete SPARQL value-equality evidence");
-				assertTrue(filtered.bag().finiteRelations().isEmpty());
+				assertTrue(filtered.finiteRelations().isEmpty());
 			}
 			assertDateSelection(repository, query);
 		} finally {

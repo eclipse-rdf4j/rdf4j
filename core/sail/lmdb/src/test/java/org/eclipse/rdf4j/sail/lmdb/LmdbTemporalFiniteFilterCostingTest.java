@@ -38,9 +38,10 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.EstimationTier;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomain;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.PlanningGraphDomains;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.StatisticsEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -95,19 +96,21 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			StatisticsEstimate input = statistics.statementPattern(scheduled, Set.of()).orElseThrow();
-			StatisticsEstimate filtered = statistics.filter(scheduled, selectedTimes, input, Set.of()).orElseThrow();
+			BagEstimate input = statistics.estimatorRuntime()
+					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = statistics.estimatorRuntime()
+					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
 
 			assertTrue(input.rows() > 4.0d, "The fixture must distinguish finite evidence from the 0.5 fallback");
 			assertEquals(2.0d, filtered.rows(), 0.0d,
 					"Observed exact typed terms should provide the incomplete point estimate without "
 							+ "claiming that all SPARQL value-equal aliases were counted");
-			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.bag().source());
+			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.source());
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d,
 					"Value-equal lexical aliases prevent exact-support claims");
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterLowerRatio"), 0.0d);
 			assertEquals(1.0d, filtered.metrics().get("optimizer.filterUpperRatio"), 0.0d);
-			assertTrue(filtered.bag().finiteRelations().isEmpty(),
+			assertTrue(filtered.finiteRelations().isEmpty(),
 					"A temporal value-equality probe must not publish an exact term relation");
 		} finally {
 			repository.shutDown();
@@ -154,17 +157,19 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			StatisticsEstimate input = statistics.statementPattern(scheduled, Set.of()).orElseThrow();
-			StatisticsEstimate filtered = statistics.filter(scheduled, selectedTimes, input, Set.of()).orElseThrow();
+			BagEstimate input = statistics.estimatorRuntime()
+					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = statistics.estimatorRuntime()
+					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
 
 			assertEquals(10.0d, input.rows(), 0.0d);
 			assertEquals(2.0d, filtered.rows(), 0.0d,
 					"Bounded canonical typed probes should recover generator-produced aliases from mapped Omni evidence");
-			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.bag().source());
+			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.source());
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d);
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterLowerRatio"), 0.0d);
 			assertEquals(1.0d, filtered.metrics().get("optimizer.filterUpperRatio"), 0.0d);
-			assertTrue(filtered.bag().finiteRelations().isEmpty(),
+			assertTrue(filtered.finiteRelations().isEmpty(),
 					"Canonical aliases improve the point estimate without becoming an exact term restriction");
 		} finally {
 			repository.shutDown();
@@ -211,17 +216,19 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			StatisticsEstimate input = statistics.statementPattern(scheduled, Set.of()).orElseThrow();
-			StatisticsEstimate filtered = statistics.filter(scheduled, selectedTimes, input, Set.of()).orElseThrow();
+			BagEstimate input = statistics.estimatorRuntime()
+					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = statistics.estimatorRuntime()
+					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
 
 			assertEquals(10.0d, input.rows(), 0.0d);
 			assertEquals(5.0d, filtered.rows(), 0.0d,
 					"Without a persisted canonical-value refinement, mapped costing must remain conservative");
-			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.bag().source());
+			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.source());
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d);
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterLowerRatio"), 0.0d);
 			assertEquals(1.0d, filtered.metrics().get("optimizer.filterUpperRatio"), 0.0d);
-			assertTrue(filtered.bag().finiteRelations().isEmpty(),
+			assertTrue(filtered.finiteRelations().isEmpty(),
 					"Value-equality aliases are costing evidence, not an exact term relation");
 		} finally {
 			repository.shutDown();
@@ -327,9 +334,11 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			StatisticsEstimate input = statistics.statementPattern(scheduled, Set.of()).orElseThrow();
-			StatisticsEstimate filtered = statistics.filter(scheduled, selectedTimes, input, Set.of()).orElseThrow();
-			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.bag().source());
+			BagEstimate input = statistics.estimatorRuntime()
+					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = statistics.estimatorRuntime()
+					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
+			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.source());
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d);
 
 			new LmdbFilterSimplifierOptimizer(statistics).optimize(root, null, null);

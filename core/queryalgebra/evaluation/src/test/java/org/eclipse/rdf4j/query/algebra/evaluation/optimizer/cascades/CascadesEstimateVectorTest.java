@@ -72,42 +72,42 @@ class CascadesEstimateVectorTest {
 	}
 
 	@Test
-	void vectorRoundTripPreservesRobustDimensions() {
+	void vectorIntervalPreservesRobustBounds() {
 		EstimateVector vector = new EstimateVector(20.0d, 10.0d, 80.0d, 30.0d, 2.0d, 3.0d, 5.0d,
 				2.0d, 8.0d, 3.0d, 9.0d, 70.0d, 0.60d, 4.0d, "source", Map.of());
 
-		EstimateVector roundTripped = StatisticsEstimate.fromVector(vector, "round-trip").vector();
+		QErrorInterval interval = vector.interval("round-trip");
 
-		assertEquals(8.0d, roundTripped.rowQErrorMax());
-		assertEquals(9.0d, roundTripped.workQErrorMax());
-		assertEquals(70.0d, roundTripped.uncertaintyRows());
-		assertEquals(0.60d, roundTripped.confidence());
-		assertEquals(4.0d, roundTripped.evidenceCount());
-		assertEquals(5.0d, roundTripped.pageWalkRows());
+		assertEquals(10.0d, interval.lowerRows());
+		assertEquals(20.0d, interval.estimateRows());
+		assertEquals(80.0d, interval.upperRows());
+		assertEquals(8.0d, interval.qError());
+		assertEquals(0.60d, interval.confidence());
+		assertEquals("round-trip", interval.source());
+		assertEquals(30.0d, vector.workRows());
+		assertEquals(9.0d, vector.workQErrorMax());
+		assertEquals(70.0d, vector.uncertaintyRows());
+		assertEquals(4.0d, vector.evidenceCount());
+		assertEquals(5.0d, vector.pageWalkRows());
 	}
 
 	@Test
-	void fromBagCountsSketchRelationsAsEvidence() {
+	void bagRetainsSketchRelationEvidence() {
 		BagEstimate bag = BagEstimate.heuristic(20.0d, "sketch-bag")
 				.withSketchRelation(Set.of("x"), new TestSketch(10.0d, 20.0d));
 
-		EstimateVector vector = StatisticsEstimate.fromBag(bag, "sketch-provider").vector();
-
-		assertEquals(1.0d, vector.evidenceCount());
-		assertEquals(1.0d, vector.metrics().get("optimizer.vectorEvidenceCount"));
+		assertEquals(10.0d, bag.variable("x").sketch().distinctRows());
+		assertEquals(1, bag.evidenceProfile().allSketches().size());
 	}
 
 	@Test
-	void fromBagPreservesExactCardinalityEvidence() {
-		EstimateVector vector = StatisticsEstimate.fromBag(BagEstimate.exact(20.0d, "exact-bag"),
-				"exact-provider").vector();
+	void exactBagRetainsCountedCardinalityEvidence() {
+		BagEstimate bag = BagEstimate.exact(20.0d, "exact-bag");
 
-		assertEquals(20.0d, vector.rows());
-		assertEquals(20.0d, vector.lowerRows());
-		assertEquals(20.0d, vector.upperRows());
-		assertEquals(1.0d, vector.rowQErrorMax());
-		assertEquals(0.0d, vector.uncertaintyRows());
-		assertEquals(1.0d, vector.confidence());
+		assertEquals(20.0d, bag.rows());
+		assertEquals(20.0d, bag.workRows());
+		assertEquals(1.0d, bag.confidence());
+		assertTrue(bag.isExact());
 	}
 
 	private record TestSketch(double distinctRows, double innerProduct) implements DistributionSketch {

@@ -26,14 +26,6 @@ public record EstimateVector(double rows, double lowerRows, double upperRows, do
 		double workQErrorMax, double uncertaintyRows, double confidence, double evidenceCount, String source,
 		Map<String, Double> metrics) {
 
-	private static final String VECTOR_ROW_Q_ERROR_MEAN = "optimizer.vectorRowQErrorMean";
-	private static final String VECTOR_ROW_Q_ERROR_MAX = "optimizer.vectorRowQErrorMax";
-	private static final String VECTOR_WORK_Q_ERROR_MEAN = "optimizer.vectorWorkQErrorMean";
-	private static final String VECTOR_WORK_Q_ERROR_MAX = "optimizer.vectorWorkQErrorMax";
-	private static final String VECTOR_UNCERTAINTY_ROWS = "optimizer.vectorUncertaintyRows";
-	private static final String VECTOR_CONFIDENCE = "optimizer.vectorConfidence";
-	private static final String VECTOR_EVIDENCE_COUNT = "optimizer.vectorEvidenceCount";
-
 	public EstimateVector {
 		rows = finiteNonNegative(rows, 0.0d);
 		lowerRows = finiteNonNegative(lowerRows, rows);
@@ -72,47 +64,6 @@ public record EstimateVector(double rows, double lowerRows, double upperRows, do
 				source == null ? "heuristic" : source, Map.of());
 	}
 
-	public static EstimateVector fromStatistics(StatisticsEstimate estimate) {
-		if (estimate == null) {
-			return heuristic(1.0d, 16.0d, "missing-statistics");
-		}
-		QErrorInterval interval = estimate.qErrorInterval();
-		Map<String, Double> metrics = estimate.metrics();
-		double rowQErrorMean = firstQError(metrics, interval.qError(), VECTOR_ROW_Q_ERROR_MEAN,
-				"plannedOperatorFeedbackRowQErrorMean", "plannedOperatorFeedbackRowQErrorMax",
-				"plannedCardinalityQError");
-		double rowQErrorMax = firstQError(metrics, rowQErrorMean, VECTOR_ROW_Q_ERROR_MAX,
-				"plannedOperatorFeedbackRowQErrorMax", "plannedOperatorFeedbackRowQErrorMean",
-				"plannedCardinalityQError");
-		double workQErrorMean = firstQError(metrics, rowQErrorMean, VECTOR_WORK_Q_ERROR_MEAN,
-				"plannedOperatorFeedbackWorkQErrorMean", "plannedOperatorFeedbackWorkQErrorMax",
-				"plannedOperatorFeedbackRowQErrorMean", "plannedOperatorFeedbackRowQErrorMax",
-				"plannedCardinalityQError");
-		double workQErrorMax = firstQError(metrics, workQErrorMean, VECTOR_WORK_Q_ERROR_MAX,
-				"plannedOperatorFeedbackWorkQErrorMax", "plannedOperatorFeedbackWorkQErrorMean",
-				"plannedOperatorFeedbackRowQErrorMax", "plannedOperatorFeedbackRowQErrorMean",
-				"plannedCardinalityQError");
-		double confidence = firstMetric(metrics, interval.confidence(), VECTOR_CONFIDENCE,
-				"plannedOperatorFeedbackConfidence", "plannedCardinalityConfidence", "plannedFilterConfidence");
-		double uncertaintyRows = firstMetric(metrics, interval.uncertaintyRows(), VECTOR_UNCERTAINTY_ROWS,
-				"plannedOperatorFeedbackUncertaintyRows", "plannedUncertaintyRows");
-		return new EstimateVector(estimate.rows(), interval.lowerRows(), interval.upperRows(), estimate.workRows(),
-				firstMetric(metrics, 0.0d, "plannedMemoryRows"),
-				firstMetric(metrics, 0.0d, "plannedSeeks"),
-				firstMetric(metrics, 0.0d, "optimizer.pageWalkRows", "plannedBoundLookupPageWalkRows",
-						"plannedBoundLookupPageWalkRawRows"),
-				rowQErrorMean, rowQErrorMax, workQErrorMean, workQErrorMax, uncertaintyRows, confidence,
-				firstMetric(metrics, 0.0d, VECTOR_EVIDENCE_COUNT, "plannedOperatorFeedbackEvidence",
-						"plannedOmniEvidenceCount", "plannedFilterEvidenceCount", "sampleCountActual"),
-				estimate.method(), metrics);
-	}
-
-	public StatisticsEstimate toStatistics(String method) {
-		String effectiveMethod = method == null || method.isBlank() ? source : method;
-		return new StatisticsEstimate(rows, interval(effectiveMethod), workRows, effectiveMethod,
-				metricsWithVectorValues());
-	}
-
 	public QErrorInterval interval(String sourceOverride) {
 		return new QErrorInterval(lowerRows, rows, upperRows, rowQErrorMax, confidence,
 				sourceOverride == null || sourceOverride.isBlank() ? source : sourceOverride);
@@ -143,21 +94,6 @@ public record EstimateVector(double rows, double lowerRows, double upperRows, do
 				appendSource(sourceSuffix), mergedMetrics);
 	}
 
-	private Map<String, Double> metricsWithVectorValues() {
-		Map<String, Double> copy = new LinkedHashMap<>(metrics);
-		copy.put(VECTOR_ROW_Q_ERROR_MEAN, rowQErrorMean);
-		copy.put(VECTOR_ROW_Q_ERROR_MAX, rowQErrorMax);
-		copy.put(VECTOR_WORK_Q_ERROR_MEAN, workQErrorMean);
-		copy.put(VECTOR_WORK_Q_ERROR_MAX, workQErrorMax);
-		copy.put(VECTOR_UNCERTAINTY_ROWS, uncertaintyRows);
-		copy.put(VECTOR_CONFIDENCE, confidence);
-		copy.put(VECTOR_EVIDENCE_COUNT, evidenceCount);
-		copy.put("plannedMemoryRows", memoryRows);
-		copy.put("plannedSeeks", seeks);
-		copy.put("optimizer.pageWalkRows", pageWalkRows);
-		return Map.copyOf(copy);
-	}
-
 	private String appendSource(String suffix) {
 		return suffix == null || suffix.isBlank() ? source : source + "+" + suffix;
 	}
@@ -173,26 +109,6 @@ public record EstimateVector(double rows, double lowerRows, double upperRows, do
 		Map<String, Double> copy = new LinkedHashMap<>(base);
 		copy.put(name, value);
 		return copy;
-	}
-
-	private static double firstMetric(Map<String, Double> metrics, double fallback, String... names) {
-		for (String name : names) {
-			Double value = metrics == null ? null : metrics.get(name);
-			if (value != null && Double.isFinite(value) && value >= 0.0d) {
-				return value;
-			}
-		}
-		return fallback;
-	}
-
-	private static double firstQError(Map<String, Double> metrics, double fallback, String... names) {
-		for (String name : names) {
-			Double value = metrics == null ? null : metrics.get(name);
-			if (value != null && Double.isFinite(value) && value >= 1.0d) {
-				return value;
-			}
-		}
-		return finiteQError(fallback, 4.0d);
 	}
 
 	private static double inferredQError(double lower, double estimate, double upper) {
