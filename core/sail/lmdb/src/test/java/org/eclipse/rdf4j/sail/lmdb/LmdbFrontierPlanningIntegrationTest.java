@@ -106,7 +106,7 @@ class LmdbFrontierPlanningIntegrationTest {
 			assertEquals(FrontierStatisticsAvailability.READY,
 					backingStore.frontierStatisticsStatus().availability());
 			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability(),
-					"the legacy query index must also be ready to reproduce the PAYLOAD_WRITER route");
+					"the mapped Frontier statistics must be ready after rebuild");
 
 			StatementPattern first = new StatementPattern(
 					Var.of("subject"), Var.of("firstPredicate", firstPredicate), Var.of("firstValue"));

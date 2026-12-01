@@ -16,8 +16,6 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 /** Purpose recorded for a temporary reservation against the hard query-local Frontier budget. */
 @Experimental
 public enum FrontierMemoryPurpose {
-	PAYLOAD_WRITER,
-	PAYLOAD_LEASE,
 	BRIDGE_EMISSION,
 	TARGET_COALESCING,
 	RESAMPLING,

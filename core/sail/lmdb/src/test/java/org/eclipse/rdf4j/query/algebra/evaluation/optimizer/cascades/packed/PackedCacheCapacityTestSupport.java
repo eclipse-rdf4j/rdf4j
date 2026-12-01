@@ -39,7 +39,7 @@ public final class PackedCacheCapacityTestSupport {
 		return Math.max(peak, total(actual.settled().roots(), actual.settled().separatelyReservedBytes()));
 	}
 
-	/** Mandatory full/stripped graph envelope plus one complete optional evidence bundle, excluding two. */
+	/** Capacity for the reachable full and stripped publication phases, excluding two complete bundles. */
 	public static long evidenceCapacity(TupleExpr first, TupleExpr second, PackedPlanCache.Context context,
 			PackedCostModel model, PackedStatementPatternSemanticsCodec codec) {
 		PackedStatementPatternSemanticsCodec owned = codec.cacheOwnershipCodec();
@@ -62,29 +62,24 @@ public final class PackedCacheCapacityTestSupport {
 		long e2 = separate(two.plan());
 		long q1 = separate(strippedOne);
 		long q2 = separate(strippedTwo);
-		long d1 = Math.subtractExact(e1, q1);
-		long d2 = Math.subtractExact(e2, q2);
-		assertTrue(e1 > 0L && e2 > 0L && q1 >= 0L && q2 >= 0L && d1 > 0L && d2 > 0L);
+		assertTrue(q1 >= 0L && q2 >= 0L && e1 > q1 && e2 > q2);
 		assertEquals(Math.addExact(e1, e2), two.settled().separatelyReservedBytes());
 		List<PackedPlanCache.OwnershipRoot> strippedFlight = replace(two.flight().roots(), one.plan(), strippedOne);
-		long mandatory = Math.max(total(one.flight().roots(), 0L),
-				total(append(one.flight().roots(), strippedOne, one.query()), q1));
-		mandatory = Math.max(mandatory, total(append(one.flight().roots(), one.plan(), one.query()), q1));
-		mandatory = Math.max(mandatory, total(two.flight().roots(), q1));
-		mandatory = Math.max(mandatory, total(append(two.flight().roots(), two.plan(), two.query()),
-				Math.addExact(q1, q2)));
-		mandatory = Math.max(mandatory, total(strippedFlight, q1));
-		mandatory = Math.max(mandatory, total(append(strippedFlight, strippedTwo, two.query()),
-				Math.addExact(q1, q2)));
-		long budget = Math.addExact(mandatory, Math.max(d1, d2));
 		long twoFull = total(two.settled().roots(), Math.addExact(e1, e2));
 		long currentGraph = graph(two.flight().roots());
+		long firstPublication = total(append(one.flight().roots(), one.plan(), one.query()), e1);
+		long secondFlight = Math.addExact(currentGraph, e1);
+		long incomingAdmission = Math.addExact(currentGraph, e2);
 		long postStripPressure = total(strippedFlight, Math.addExact(q1, e2));
 		long postStripPublication = total(append(strippedFlight, two.plan(), two.query()), Math.addExact(q1, e2));
-		assertTrue(Math.addExact(currentGraph, e2) <= budget,
+		long budget = Math.max(Math.max(firstPublication, secondFlight),
+				Math.max(incomingAdmission, Math.max(postStripPressure, postStripPublication)));
+		assertTrue(incomingAdmission <= budget,
 				"incoming evidence must pass the individual-refusal branch before its root is reserved");
 		assertTrue(Math.addExact(currentGraph, Math.addExact(e1, e2)) > budget,
-				"the actual owned pre-incoming-root condition must require an evidence victim");
+				() -> "the actual owned pre-incoming-root condition must require an evidence victim"
+						+ " (graph=" + currentGraph + ", first=" + e1 + ", incoming=" + e2 + ", budget=" + budget
+						+ ", postStripPublication=" + postStripPublication + ')');
 		assertTrue(twoFull > budget,
 				"the actual two-full settled state must overflow independently");
 		assertTrue(postStripPressure <= budget,

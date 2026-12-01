@@ -20,19 +20,11 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
  * Immutable, resource-free Frontier evidence detached from one query-local arena.
  *
  * <p>
- * State ordinal zero means “no state”. Parent ordinals are topologically earlier than their children. Inline payloads
- * own copied primitive arrays; replayable payloads retain only their deterministic descriptor and digest. The bundle
- * never retains an arena token, payload lease, store cursor, or snapshot handle.
+ * State ordinal zero means “no state”. Parent ordinals are topologically earlier than their children. The bundle
+ * retains each state's summary, identity and lineage independently of the query's arena and store reader.
  */
 @Experimental
 public final class FrontierEvidenceBundle {
-
-	/** Detached payload representation. */
-	public enum PayloadKind {
-		NONE,
-		INLINE,
-		REPLAYABLE_EXACT
-	}
 
 	private static final long OBJECT_BYTES = 96L;
 	private static final long ARRAY_HEADER_BYTES = 16L;
@@ -46,9 +38,6 @@ public final class FrontierEvidenceBundle {
 	private final int[] firstParentOrdinals;
 	private final int[] secondParentOrdinals;
 	private final int[] operationRecipeIds;
-	private final EvidenceCalibrationSummary[] calibrations;
-	private final Payload[] payloads;
-	private final boolean[] sharesFirstParentPayload;
 	private final long[] digestHigh;
 	private final long[] digestLow;
 	private final long retainedBytes;
@@ -56,9 +45,7 @@ public final class FrontierEvidenceBundle {
 	FrontierEvidenceBundle(int[] requestedStateOrdinals, FrontierStateKey[] keys, FrontierLayout[] layouts,
 			EvidenceStateSummary[] summaries, FrontierStateOperation[] operations,
 			FrontierStateDisposition[] dispositions, int[] firstParentOrdinals,
-			int[] secondParentOrdinals, int[] operationRecipeIds, EvidenceCalibrationSummary[] calibrations,
-			Payload[] payloads, boolean[] sharesFirstParentPayload, long[] digestHigh, long[] digestLow,
-			long retainedBytes) {
+			int[] secondParentOrdinals, int[] operationRecipeIds, long[] digestHigh, long[] digestLow) {
 		this.requestedStateOrdinals = requestedStateOrdinals.clone();
 		this.keys = keys.clone();
 		this.layouts = layouts.clone();
@@ -68,13 +55,10 @@ public final class FrontierEvidenceBundle {
 		this.firstParentOrdinals = firstParentOrdinals.clone();
 		this.secondParentOrdinals = secondParentOrdinals.clone();
 		this.operationRecipeIds = operationRecipeIds.clone();
-		this.calibrations = calibrations.clone();
-		this.payloads = payloads.clone();
-		this.sharesFirstParentPayload = sharesFirstParentPayload.clone();
 		this.digestHigh = digestHigh.clone();
 		this.digestLow = digestLow.clone();
-		this.retainedBytes = retainedBytes;
 		int stateArrayLength = summaries.length;
+		this.retainedBytes = retainedArrayBytes(requestedStateOrdinals.length, stateArrayLength);
 		if (stateArrayLength == 0
 				|| keys.length != stateArrayLength
 				|| layouts.length != stateArrayLength
@@ -83,9 +67,6 @@ public final class FrontierEvidenceBundle {
 				|| firstParentOrdinals.length != stateArrayLength
 				|| secondParentOrdinals.length != stateArrayLength
 				|| operationRecipeIds.length != stateArrayLength
-				|| calibrations.length != stateArrayLength
-				|| payloads.length != stateArrayLength
-				|| sharesFirstParentPayload.length != stateArrayLength
 				|| digestHigh.length != stateArrayLength
 				|| digestLow.length != stateArrayLength) {
 			throw new IllegalArgumentException("detached Frontier state columns must be aligned");
@@ -95,13 +76,9 @@ public final class FrontierEvidenceBundle {
 			Objects.requireNonNull(summaries[ordinal], "detached Frontier summary");
 			Objects.requireNonNull(operations[ordinal], "detached Frontier operation");
 			Objects.requireNonNull(dispositions[ordinal], "detached Frontier disposition");
-			Objects.requireNonNull(payloads[ordinal], "detached Frontier payload descriptor");
 			if (firstParentOrdinals[ordinal] < 0 || firstParentOrdinals[ordinal] >= ordinal
 					|| secondParentOrdinals[ordinal] < 0 || secondParentOrdinals[ordinal] >= ordinal) {
 				throw new IllegalArgumentException("detached Frontier parents must precede their child");
-			}
-			if (sharesFirstParentPayload[ordinal] && firstParentOrdinals[ordinal] == 0) {
-				throw new IllegalArgumentException("shared Frontier payload is missing its first parent");
 			}
 		}
 		for (int requested : requestedStateOrdinals) {
@@ -118,9 +95,7 @@ public final class FrontierEvidenceBundle {
 		}
 		return new FrontierEvidenceBundle(new int[requestedStateCount], new FrontierStateKey[1],
 				new FrontierLayout[1], new EvidenceStateSummary[1], new FrontierStateOperation[1],
-				new FrontierStateDisposition[1], new int[1], new int[1], new int[1],
-				new EvidenceCalibrationSummary[1], new Payload[] { Payload.none() },
-				new boolean[1], new long[1], new long[1], retainedArrayBytes(requestedStateCount, 1));
+				new FrontierStateDisposition[1], new int[1], new int[1], new int[1], new long[1], new long[1]);
 	}
 
 	public int stateCount() {
@@ -182,60 +157,6 @@ public final class FrontierEvidenceBundle {
 		return operationRecipeIds[stateOrdinal];
 	}
 
-	public EvidenceCalibrationSummary calibration(int stateOrdinal) {
-		checkStateOrdinal(stateOrdinal);
-		return calibrations[stateOrdinal];
-	}
-
-	public PayloadKind payloadKind(int stateOrdinal) {
-		return payload(stateOrdinal).kind;
-	}
-
-	boolean sharesFirstParentPayload(int stateOrdinal) {
-		checkStateOrdinal(stateOrdinal);
-		return sharesFirstParentPayload[stateOrdinal];
-	}
-
-	public FrontierMaskStrata masks(int stateOrdinal) {
-		return payload(stateOrdinal).masks;
-	}
-
-	public int exactCount(int stateOrdinal, int stratum) {
-		Payload payload = payload(stateOrdinal);
-		payload.checkStratum(stratum);
-		return payload.exactCounts[stratum];
-	}
-
-	public int residualCount(int stateOrdinal, int stratum) {
-		Payload payload = payload(stateOrdinal);
-		payload.checkStratum(stratum);
-		return payload.residualCounts[stratum];
-	}
-
-	public double exactWeight(int stateOrdinal, int stratum, int index) {
-		Payload payload = inlinePayload(stateOrdinal);
-		return payload.exactWeights[payload.exactIndex(stratum, index)];
-	}
-
-	public double residualWeight(int stateOrdinal, int stratum, int index) {
-		Payload payload = inlinePayload(stateOrdinal);
-		return payload.residualWeights[payload.residualIndex(stratum, index)];
-	}
-
-	public long exactTermId(int stateOrdinal, int stratum, int index, int frontierSlot) {
-		Payload payload = inlinePayload(stateOrdinal);
-		payload.checkFrontierSlot(frontierSlot);
-		int tuple = payload.exactIndex(stratum, index);
-		return payload.exactTermIds[tuple * payload.width + frontierSlot];
-	}
-
-	public long residualTermId(int stateOrdinal, int stratum, int index, int frontierSlot) {
-		Payload payload = inlinePayload(stateOrdinal);
-		payload.checkFrontierSlot(frontierSlot);
-		int tuple = payload.residualIndex(stratum, index);
-		return payload.residualTermIds[tuple * payload.width + frontierSlot];
-	}
-
 	public long digestHigh(int stateOrdinal) {
 		checkStateOrdinal(stateOrdinal);
 		return digestHigh[stateOrdinal];
@@ -246,39 +167,8 @@ public final class FrontierEvidenceBundle {
 		return digestLow[stateOrdinal];
 	}
 
-	/** Returns the high word of the detached tuple-payload digest, excluding snapshot and lineage identity. */
-	public long contentDigestHigh(int stateOrdinal) {
-		return payload(stateOrdinal).digestHigh();
-	}
-
-	/** Returns the low word of the detached tuple-payload digest, excluding snapshot and lineage identity. */
-	public long contentDigestLow(int stateOrdinal) {
-		return payload(stateOrdinal).digestLow();
-	}
-
 	public long retainedBytes() {
 		return retainedBytes;
-	}
-
-	long payloadDigestHigh(int stateOrdinal) {
-		return payload(stateOrdinal).digestHigh();
-	}
-
-	long payloadDigestLow(int stateOrdinal) {
-		return payload(stateOrdinal).digestLow();
-	}
-
-	private Payload payload(int stateOrdinal) {
-		checkStateOrdinal(stateOrdinal);
-		return payloads[stateOrdinal];
-	}
-
-	private Payload inlinePayload(int stateOrdinal) {
-		Payload payload = payload(stateOrdinal);
-		if (payload.kind != PayloadKind.INLINE) {
-			throw new IllegalStateException("detached Frontier payload is not inline");
-		}
-		return payload;
 	}
 
 	private void checkStateOrdinal(int stateOrdinal) {
@@ -288,185 +178,18 @@ public final class FrontierEvidenceBundle {
 	}
 
 	private static long retainedArrayBytes(int requestedCount, int stateArrayLength) {
-		long bytes = align(OBJECT_BYTES);
-		bytes = saturatedAdd(bytes, arrayBytes(requestedCount, Integer.BYTES));
-		bytes = saturatedAdd(bytes, 12L * arrayBytes(stateArrayLength, Long.BYTES));
-		bytes = saturatedAdd(bytes, arrayBytes(stateArrayLength, Byte.BYTES));
-		return bytes;
+		return align(OBJECT_BYTES) + arrayBytes(requestedCount, Integer.BYTES)
+				+ 5L * arrayBytes(stateArrayLength, Long.BYTES)
+				+ 3L * arrayBytes(stateArrayLength, Integer.BYTES)
+				+ 2L * arrayBytes(stateArrayLength, Long.BYTES);
 	}
 
 	private static long arrayBytes(int length, int elementBytes) {
 		return align(ARRAY_HEADER_BYTES + (long) length * elementBytes);
 	}
 
-	private static long saturatedAdd(long left, long right) {
-		return Long.MAX_VALUE - left < right ? Long.MAX_VALUE : left + right;
-	}
-
 	private static long align(long bytes) {
 		return bytes + 7L & ~7L;
-	}
-
-	static final class Payload {
-		private static final Payload NONE = new Payload(PayloadKind.NONE, null, new int[0], new int[0],
-				new long[0], new double[0], new long[0], new double[0], 0L, 0L);
-
-		private final PayloadKind kind;
-		private final FrontierMaskStrata masks;
-		private final int width;
-		private final int[] exactCounts;
-		private final int[] residualCounts;
-		private final int[] exactStarts;
-		private final int[] residualStarts;
-		private final long[] exactTermIds;
-		private final double[] exactWeights;
-		private final long[] residualTermIds;
-		private final double[] residualWeights;
-		private final long digestHigh;
-		private final long digestLow;
-		private final long retainedBytes;
-
-		private Payload(PayloadKind kind, FrontierMaskStrata masks, int[] exactCounts, int[] residualCounts,
-				long[] exactTermIds, double[] exactWeights, long[] residualTermIds, double[] residualWeights,
-				long digestHigh, long digestLow) {
-			this(kind, masks, exactCounts, residualCounts, exactTermIds, exactWeights, residualTermIds, residualWeights,
-					digestHigh, digestLow, true);
-		}
-
-		private Payload(PayloadKind kind, FrontierMaskStrata masks, int[] exactCounts, int[] residualCounts,
-				long[] exactTermIds, double[] exactWeights, long[] residualTermIds, double[] residualWeights,
-				long digestHigh, long digestLow, boolean copyColumns) {
-			this.kind = Objects.requireNonNull(kind, "kind");
-			this.masks = masks;
-			width = masks == null ? 0 : masks.layout().size();
-			this.exactCounts = copyColumns ? exactCounts.clone() : exactCounts;
-			this.residualCounts = copyColumns ? residualCounts.clone() : residualCounts;
-			exactStarts = starts(this.exactCounts);
-			residualStarts = starts(this.residualCounts);
-			this.exactTermIds = copyColumns ? exactTermIds.clone() : exactTermIds;
-			this.exactWeights = copyColumns ? exactWeights.clone() : exactWeights;
-			this.residualTermIds = copyColumns ? residualTermIds.clone() : residualTermIds;
-			this.residualWeights = copyColumns ? residualWeights.clone() : residualWeights;
-			this.digestHigh = digestHigh;
-			this.digestLow = digestLow;
-			if (kind == PayloadKind.INLINE) {
-				int exactCount = total(this.exactCounts);
-				int residualCount = total(this.residualCounts);
-				if (masks == null
-						|| this.exactCounts.length != masks.stratumCount()
-						|| this.residualCounts.length != masks.stratumCount()
-						|| this.exactWeights.length != exactCount
-						|| this.residualWeights.length != residualCount
-						|| this.exactTermIds.length != Math.multiplyExact(exactCount, width)
-						|| this.residualTermIds.length != Math.multiplyExact(residualCount, width)) {
-					throw new IllegalArgumentException("detached inline Frontier payload columns are not aligned");
-				}
-			}
-			long bytes = align(80L);
-			bytes = saturatedAdd(bytes, arrayBytes(this.exactCounts.length, Integer.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.residualCounts.length, Integer.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.exactStarts.length, Integer.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.residualStarts.length, Integer.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.exactTermIds.length, Long.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.exactWeights.length, Double.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.residualTermIds.length, Long.BYTES));
-			bytes = saturatedAdd(bytes, arrayBytes(this.residualWeights.length, Double.BYTES));
-			retainedBytes = bytes;
-		}
-
-		static Payload none() {
-			return NONE;
-		}
-
-		/** Shares the immutable columns of a sealed resident payload with its detached evidence owner. */
-		static Payload inlineShared(FrontierPayloadBlock block, long digestHigh, long digestLow) {
-			if (block.digestHigh() != digestHigh || block.digestLow() != digestLow) {
-				throw new IllegalStateException("resident Frontier payload digest changed before detachment");
-			}
-			return new Payload(
-					PayloadKind.INLINE,
-					block.masks,
-					counts(block.exactOffsets),
-					counts(block.residualOffsets),
-					block.exactTermIds,
-					block.exactWeights,
-					block.residualTermIds,
-					block.residualWeights,
-					digestHigh,
-					digestLow,
-					false);
-		}
-
-		static Payload replayableExact(FrontierMaskStrata masks, long digestHigh, long digestLow) {
-			return new Payload(PayloadKind.REPLAYABLE_EXACT, masks, new int[0], new int[0], new long[0],
-					new double[0], new long[0], new double[0], digestHigh, digestLow);
-		}
-
-		long retainedBytes() {
-			return retainedBytes;
-		}
-
-		long digestHigh() {
-			return digestHigh;
-		}
-
-		long digestLow() {
-			return digestLow;
-		}
-
-		private int exactIndex(int stratum, int index) {
-			checkIndex(stratum, index, exactCounts, "exact");
-			return exactStarts[stratum] + index;
-		}
-
-		private int residualIndex(int stratum, int index) {
-			checkIndex(stratum, index, residualCounts, "residual");
-			return residualStarts[stratum] + index;
-		}
-
-		private void checkStratum(int stratum) {
-			if (masks == null || stratum < 0 || stratum >= masks.stratumCount()) {
-				throw new IndexOutOfBoundsException("detached Frontier stratum " + stratum);
-			}
-		}
-
-		private void checkFrontierSlot(int frontierSlot) {
-			if (frontierSlot < 0 || frontierSlot >= width) {
-				throw new IndexOutOfBoundsException("detached Frontier slot " + frontierSlot);
-			}
-		}
-
-		private static void checkIndex(int stratum, int index, int[] counts, String kind) {
-			if (stratum < 0 || stratum >= counts.length || index < 0 || index >= counts[stratum]) {
-				throw new IndexOutOfBoundsException("detached " + kind + " Frontier tuple");
-			}
-		}
-
-		private static int[] starts(int[] counts) {
-			int[] starts = new int[counts.length];
-			int offset = 0;
-			for (int index = 0; index < counts.length; index++) {
-				starts[index] = offset;
-				offset = Math.addExact(offset, counts[index]);
-			}
-			return starts;
-		}
-
-		private static int total(int[] counts) {
-			int total = 0;
-			for (int count : counts) {
-				total = Math.addExact(total, count);
-			}
-			return total;
-		}
-
-		private static int[] counts(int[] offsets) {
-			int[] counts = new int[offsets.length - 1];
-			for (int index = 0; index < counts.length; index++) {
-				counts[index] = offsets[index + 1] - offsets[index];
-			}
-			return counts;
-		}
 	}
 
 	@Override

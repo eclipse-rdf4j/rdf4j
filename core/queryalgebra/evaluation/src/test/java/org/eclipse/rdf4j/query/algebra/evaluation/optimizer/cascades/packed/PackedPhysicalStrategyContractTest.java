@@ -478,7 +478,7 @@ class PackedPhysicalStrategyContractTest {
 		FrontierMemoryLimitException failure;
 		try (var external = new FrontierStateArena(64 * 1024L)) {
 			failure = assertThrows(FrontierMemoryLimitException.class,
-					() -> external.reserveTemporary(Long.MAX_VALUE, FrontierMemoryPurpose.PAYLOAD_LEASE));
+					() -> external.reserveTemporary(Long.MAX_VALUE, FrontierMemoryPurpose.ARRAY_GROWTH));
 		}
 		var cleanup = new IllegalStateException("actual provider cleanup");
 		assertSame(failure, assertThrows(FrontierMemoryLimitException.class,

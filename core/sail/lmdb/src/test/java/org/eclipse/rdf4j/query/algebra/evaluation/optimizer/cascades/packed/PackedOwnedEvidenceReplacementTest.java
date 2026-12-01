@@ -39,16 +39,15 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierEvidenc
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierLaneFamily;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierMaskStrata;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierPayloadWriter;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateArena;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDisposition;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateKey;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateOperation;
 import org.eclipse.rdf4j.sail.lmdb.LmdbOwnedCacheCodecTestSupport;
 import org.junit.jupiter.api.Test;
 
 class PackedOwnedEvidenceReplacementTest {
 	private static final int ROWS = 8192;
+	private static final int SUMMARY_LINEAGE_DEPTH = 512;
 	private static final PackedStatementPatternSemanticsCodec CODEC = LmdbOwnedCacheCodecTestSupport.codec();
 	private static final PackedPlanCache.Context CONTEXT = new PackedPlanCache.Context(1, 2, 3, 4, 5, 6, 7);
 	private static final PackedCostModel MODEL = new ExactTableCostModel();
@@ -231,8 +230,7 @@ class PackedOwnedEvidenceReplacementTest {
 	}
 
 	/**
-	 * Genuine public cost-session/payload protocol over an immutable one-column test table, not native/source
-	 * authority.
+	 * Cost-session summaries for an immutable one-column test table.
 	 */
 	private static final class ExactTableCostModel implements PackedCostModel {
 		@Override
@@ -251,16 +249,13 @@ class PackedOwnedEvidenceReplacementTest {
 							FrontierMaskStrata.of(FrontierLayout.of("object"), 1, new long[] { 1L }),
 							0L, 0L, 0L, 0L, 0L, 0L, FrontierLaneFamily.DESIGN, 0, 1);
 					arena.declareCanonicalStates(key);
-					try (FrontierPayloadWriter writer = arena.newPayloadWriter(key, new int[] { ROWS },
-							new int[] { 0 })) {
-						long[] tuple = new long[1];
-						for (int row = 0; row < ROWS; row++) {
-							tuple[0] = row + 1L;
-							writer.putExact(0, row, 1.0d, tuple, 0);
-						}
-						return arena.internPayload(key, EvidenceStateSummary.exact(ROWS),
-								FrontierStateOperation.EXACT_LEAF, null, null, 0, writer);
+					EvidenceStateSummary summary = EvidenceStateSummary.exact(ROWS);
+					EvidenceStateRef current = arena.intern(key, summary);
+					// Give the measured cache budget enough detached evidence to force one eviction.
+					for (int step = 1; step <= SUMMARY_LINEAGE_DEPTH; step++) {
+						current = arena.deriveBoundBoundary(current, key.frontier(), summary, step);
 					}
+					return current;
 				}
 
 				@Override
@@ -268,7 +263,7 @@ class PackedOwnedEvidenceReplacementTest {
 					output.setRows(ROWS, ROWS);
 					output.setEvidenceStateId(state.stateId());
 					output.setEvidenceGuarantee(state.summary().guarantee());
-					output.setEvidenceDisposition(FrontierStateDisposition.COMPOSABLE_PAYLOAD);
+					output.setEvidenceDisposition(FrontierStateDisposition.BOUND_ONLY);
 				}
 
 				@Override

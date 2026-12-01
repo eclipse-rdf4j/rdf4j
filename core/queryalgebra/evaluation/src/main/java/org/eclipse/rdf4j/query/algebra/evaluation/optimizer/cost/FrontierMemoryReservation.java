@@ -35,12 +35,6 @@ public final class FrontierMemoryReservation implements AutoCloseable {
 		return bytes;
 	}
 
-	void transferToResident(long residentBytes) {
-		FrontierStateArena current = requireOpen();
-		current.transferTemporaryToResident(chargedBytes, residentBytes);
-		arena = null;
-	}
-
 	void transferToMetadata(long metadataBytes) {
 		FrontierStateArena current = requireOpen();
 		current.transferTemporaryToMetadata(chargedBytes, metadataBytes);
