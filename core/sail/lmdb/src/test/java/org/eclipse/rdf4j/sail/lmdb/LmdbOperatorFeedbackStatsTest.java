@@ -70,8 +70,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCostTestSupport;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedQueryView;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearningPolicy;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanCandidate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanRanking;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
@@ -2205,20 +2203,6 @@ class LmdbOperatorFeedbackStatsTest {
 	}
 
 	@Test
-	void planCandidateFeedbackProducesShadowRankingAdvice(@TempDir Path tempDir) throws Exception {
-		LmdbOperatorFeedbackStats stats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		Join plan = join("s", "x", "o");
-
-		stats.observePlanCandidate(plan, "rule-a", 10.0d, 1_000.0d, 0, false);
-		stats.observePlanCandidate(plan, "rule-b", 10.0d, 100.0d, 1, true);
-
-		assertTrue(stats.planRankingAdvice(plan).isPresent(),
-				"Top-k candidate telemetry should expose shadow plan-ranking advice");
-		assertTrue(stats.debugEvidence(plan).contains("planCandidates"),
-				"Debug evidence should show collected plan-candidate observations");
-	}
-
-	@Test
 	void persistsAndResetsWithEstimatorRevision(@TempDir Path tempDir) throws Exception {
 		Path estimatorPath = estimatorPath(tempDir);
 		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
@@ -2344,21 +2328,6 @@ class LmdbOperatorFeedbackStatsTest {
 				"Persisted feedback must keep the conservative confidence/variance state");
 		assertEquals(before.correctionConfidence(), after.correctionConfidence(), 0.000001d,
 				"Persisted feedback must keep the application confidence used by Cascades");
-	}
-
-	@Test
-	void operatorFeedbackExposesLeoMemoEvidence(@TempDir Path tempDir) throws Exception {
-		LmdbOperatorFeedbackStats stats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-		Union observed = defaultGraphUnion(sp("page", P1, "review"), sp("person", P2, "award"));
-		completeCostFeedback(observed, 1_000, 10, 100, 1_000);
-		stats.recordOperatorOutcome(observed);
-
-		var feedback = stats.memoFeedback(defaultGraphUnion(sp("page", P1, "review"), sp("person", P2, "award")), null,
-				null);
-		assertTrue(!feedback.isEmpty(), "Cascades memo groups should receive learned operator evidence");
-		assertTrue(feedback.bestEvidence().isPresent(), "The LEO surface should expose a best cardinality candidate");
-		assertTrue(feedback.bestEvidence().get().rows() > 100.0d,
-				"The memo evidence should carry the learned row correction");
 	}
 
 	@Test
@@ -2720,35 +2689,6 @@ class LmdbOperatorFeedbackStatsTest {
 			assertTrue(stats.shouldRecordDirectEvidence(join));
 			assertEquals(false, stats.shouldExposePlanningEvidence(join));
 		} finally {
-			restoreProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, previousProfile);
-		}
-	}
-
-	@Test
-	void planCandidateActualOutcomeCanRankPhysicalRule(@TempDir Path tempDir) throws Exception {
-		String previous = System.getProperty(LmdbOperatorFeedbackStats.COMPLETED_TREE_RESCUE_PROPERTY);
-		String previousProfile = System.getProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY);
-		System.setProperty(LmdbOperatorFeedbackStats.COMPLETED_TREE_RESCUE_PROPERTY, "true");
-		System.setProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, "safe-cardinality-correction");
-		try {
-			LmdbOperatorFeedbackStats stats = new LmdbOperatorFeedbackStats(estimatorPath(tempDir));
-			LeoPlanCandidate slow = new LeoPlanCandidate("slow", "slow-rule", join("s", "x", "o"), 1000, 1000,
-					1000);
-			LeoPlanCandidate fast = new LeoPlanCandidate("fast", "fast-rule", join("s", "x", "o"), 1000, 1000,
-					1000);
-			stats.observePlanCandidate(slow, false, "shadow");
-			stats.observePlanCandidate(fast, true, "shadow");
-			Join observed = join("s", "x", "o");
-			observed.setStringMetricPlanned("plannedLeoCandidateRuleId", "fast-rule");
-			completeCostFeedback(observed, 10, 1000, 1000, 10);
-			stats.recordCompletedQuery(observed);
-
-			LeoPlanRanking ranking = stats.rankPlanCandidates(List.of(slow, fast));
-
-			assertEquals("fast", ranking.bestCandidateId());
-			assertTrue(ranking.bestConfidence() > 0.0d);
-		} finally {
-			restoreProperty(LmdbOperatorFeedbackStats.COMPLETED_TREE_RESCUE_PROPERTY, previous);
 			restoreProperty(LeoRolloutProfile.ROLLOUT_PROFILE_PROPERTY, previousProfile);
 		}
 	}

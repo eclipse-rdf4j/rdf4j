@@ -25,7 +25,8 @@ import org.slf4j.LoggerFactory;
  * <p>
  * The constants form a ladder: every rung enables a superset of the features enabled by the rungs below it, so moving
  * up never silently drops a safety net such as plan-lifecycle enforcement. {@link #EXPERIMENTAL_FULL} enables every
- * feature.
+ * feature. The legacy rule-steering and reranking names retain their observation, explain, cardinality correction and
+ * lifecycle settings for existing configurations.
  * <p>
  * Parsing fails closed: a value that is not a known profile name resolves to {@link #OFF} (never to the caller's
  * fallback), so a misspelled or negatively phrased configuration value cannot enable learned corrections.
@@ -81,11 +82,12 @@ public enum LeoRolloutProfile {
 		return cardinalityCorrectionEnabled;
 	}
 
-	/** Whether learned rule hints may change rule priorities. */
+	/** Legacy profile marker for the retired rule-priority hints. */
 	public boolean ruleSteeringEnabled() {
 		return ruleSteeringEnabled;
 	}
 
+	/** Legacy profile marker for the retired plan reranking. */
 	public boolean planRerankingEnabled() {
 		return planRerankingEnabled;
 	}

@@ -74,20 +74,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics.Semi
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.InvocationAggregateView;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackAccumulator;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.RuntimeFeedbackTarget;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.BindingShape;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.BindingUniverse;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoConfidenceModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoEvidence;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoLearnedEvidenceService;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoMemoFeedback;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorKey.UnkeyableOperatorException;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoOperatorLearningPolicy;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanCandidate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanRanking;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanRankingAdvice;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRolloutProfile;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoRuleHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoSurfaceKey;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
@@ -98,7 +90,7 @@ import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
+final class LmdbOperatorFeedbackStats {
 
 	private static final Logger logger = LoggerFactory.getLogger(LmdbOperatorFeedbackStats.class);
 	static final String FRONTIER_EXACT_CARDINALITY_FACTS_PROPERTY = "rdf4j.optimizer.lmdb.frontierExactCardinalityFacts";
@@ -164,10 +156,7 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 	private static final String LEO_POISON_SKIP_REASON = "optimizer.leoFeedbackPoisonSkipReason";
 	private static final String LEO_RULE_STEERING_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering";
 	private static final String LEO_MUTATION_POLICY_PROPERTY = "rdf4j.optimizer.lmdb.leoMutationPolicy";
-	private static final String LEO_PLAN_RERANKING_PROPERTY = "rdf4j.optimizer.lmdb.leoPlanReranking";
 	private static final String LEO_MUTATION_FULL_RESET_THRESHOLD_PROPERTY = "rdf4j.optimizer.lmdb.leoMutation.fullResetThreshold";
-	private static final String LEO_RULE_STEERING_MIN_CONFIDENCE_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering.minConfidence";
-	private static final String LEO_RULE_STEERING_MAX_DELTA_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering.maxPriorityDelta";
 	private static final String LEO_RULE_STEERING_BAD_MISS_BUDGET_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering.badMissBudget";
 	private static final String LEO_RULE_STEERING_BAD_MISS_Q_ERROR_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering.badMissQError";
 	private static final String LEO_RULE_STEERING_COOLDOWN_EPOCHS_PROPERTY = "rdf4j.optimizer.lmdb.leoRuleSteering.cooldownEpochs";
@@ -272,10 +261,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 	private FrontierLearningModel frontierLearning = new FrontierLearningModel();
 	private PlanLifecycleStore planLifecycle = new PlanLifecycleStore(MAX_ENTRIES);
 	private final IdentityHashMap<TupleExpr, OperatorKey> nullModeKeyCache = new IdentityHashMap<>();
-	// Canonical LeoOperatorKey per planning-side node; memo expressions are structurally stable during a
-	// Cascades search, so identity-keyed caching is safe there. Runtime feedback paths bypass this cache
-	// because executed trees may be restructured after the search.
-	private final IdentityHashMap<TupleExpr, Map<String, LeoOperatorKey>> planningLeoKeyCache = new IdentityHashMap<>();
 
 	private long feedbackEpoch;
 	/*
@@ -1032,7 +1017,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		frontierLearning.clear();
 		planLifecycle.clear();
 		nullModeKeyCache.clear();
-		planningLeoKeyCache.clear();
 		leoSurfaceStats.clear();
 		ruleSteeringBadMisses = 0;
 		ruleSteeringCooldownUntilEpoch = 0L;
@@ -2525,7 +2509,7 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		if (observation == null) {
 			return;
 		}
-		OperatorKey key = planShadowKeyFor(root, false);
+		OperatorKey key = planShadowKeyFor(root);
 		if (key == null) {
 			return;
 		}
@@ -2541,125 +2525,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		markPlanFeedbackRecorded(root);
 		trace("record-plan-shadow", root, key, "actualRows=" + observation.actualRows()
 				+ ", actualWorkRows=" + observation.actualWorkRows());
-	}
-
-	public synchronized void observePlanCandidate(TupleExpr tupleExpr, String ruleId, double estimatedRows,
-			double estimatedWorkRows, int candidateRank, boolean accepted) {
-		if (!adaptiveEvidenceAllowed()) {
-			return;
-		}
-		OperatorKey key = planShadowKeyFor(tupleExpr);
-		if (key == null || !isFiniteNonNegative(estimatedRows) || !isFiniteNonNegative(estimatedWorkRows)) {
-			return;
-		}
-		planCandidates.computeIfAbsent(key, ignored -> new PlanCandidateCounts())
-				.add(ruleId, estimatedRows, estimatedWorkRows, candidateRank, accepted, nextFeedbackEpoch());
-		evictOldestIfNeeded(planCandidates);
-		dirty = true;
-	}
-
-	public synchronized void observePlanCandidate(LeoPlanCandidate candidate, boolean accepted, String reason) {
-		if (!adaptiveEvidenceAllowed()) {
-			return;
-		}
-		if (candidate == null || candidate.tupleExpr() == null || !rollout().observationEnabled()) {
-			return;
-		}
-		OperatorKey key = planCandidateKeyFor(candidate);
-		if (key == null) {
-			return;
-		}
-		planCandidates.computeIfAbsent(key, ignored -> new PlanCandidateCounts())
-				.addCandidate(candidate, accepted, reason, nextFeedbackEpoch());
-		evictOldestIfNeeded(planCandidates);
-		dirty = true;
-	}
-
-	public synchronized Optional<LeoPlanRankingAdvice> planRankingAdvice(TupleExpr tupleExpr) {
-		if (!adaptiveEvidenceAllowed()) {
-			return Optional.empty();
-		}
-		if (shadowByOperator.isEmpty() && planCandidates.isEmpty()) {
-			return Optional.empty();
-		}
-		OperatorKey key = planShadowKeyFor(tupleExpr);
-		ShadowOperatorCounts actualCounts = key == null ? null : shadowByOperator.get(key);
-		PlanCandidateCounts candidateCounts = key == null ? null : planCandidates.get(key);
-		if (key == null || (actualCounts == null && candidateCounts == null)) {
-			return Optional.empty();
-		}
-		String candidateId = candidateCounts == null ? "chosen" : candidateCounts.bestCandidateId();
-		double expectedRows = actualCounts == null ? Double.NaN : actualCounts.meanRows();
-		double expectedWorkRows = actualCounts == null ? candidateCounts.meanAcceptedWorkRows()
-				: actualCounts.meanWorkRows();
-		long evidence = (actualCounts == null ? 0L : actualCounts.sampleCount)
-				+ (candidateCounts == null ? 0L : candidateCounts.sampleCount);
-		double confidence = Math.min(0.80d, 0.25d + Math.log10(evidence + 1.0d) * 0.20d);
-		String reason = candidateCounts == null
-				? "shadow completed-plan feedback only"
-				: "shadow top-k candidate feedback; accepted=" + candidateCounts.acceptedCount;
-		return Optional.of(new LeoPlanRankingAdvice(key.fingerprint(), candidateId, expectedRows, expectedWorkRows,
-				confidence, evidence, true, reason));
-	}
-
-	@Override
-	public synchronized LeoPlanRanking rankPlanCandidates(List<LeoPlanCandidate> candidates) {
-		if (candidates == null || candidates.isEmpty()) {
-			return LeoPlanRanking.empty();
-		}
-		if (!adaptiveEvidenceAllowed()) {
-			return LeoPlanRanking.byCost(candidates, "snapshot-only");
-		}
-		if (shadowByOperator.isEmpty() && planCandidates.isEmpty()) {
-			return LeoPlanRanking.byCost(candidates, "lmdb-plan-ranking-no-evidence");
-		}
-		List<LeoPlanRanking.ScoredCandidate> scored = new ArrayList<>(candidates.size());
-		for (LeoPlanCandidate candidate : candidates) {
-			if (candidate == null) {
-				continue;
-			}
-			double costScore = candidate.costScore();
-			double learnedScore = costScore;
-			double confidence = 0.0d;
-			String source = "cost";
-			TupleExpr tupleExpr = candidate.tupleExpr();
-			OperatorKey key = planCandidateKeyFor(candidate);
-			PlanCandidateCounts planCounts = key == null ? null : planCandidates.get(key);
-			if (planCounts == null) {
-				key = planCandidateKeyFor(tupleExpr, null, true);
-				planCounts = key == null ? null : planCandidates.get(key);
-			}
-			if (planCounts != null) {
-				learnedScore = planCounts.learnedScore(costScore);
-				confidence = planCounts.confidence(feedbackEpoch);
-				source = "plan-candidate:" + key;
-			} else {
-				ShadowOperatorCounts counts = key == null ? null : shadowByOperator.get(key);
-				if (counts == null) {
-					key = planShadowKeyFor(tupleExpr);
-					counts = key == null ? null : shadowByOperator.get(key);
-				}
-				if (counts != null && counts.sampleCount > 0L) {
-					learnedScore = counts.meanWorkRows();
-					confidence = confidence(counts.sampleCount);
-					source = "plan-shadow:" + key;
-				}
-			}
-			scored.add(new LeoPlanRanking.ScoredCandidate(candidate, learnedScore, costScore, confidence, source));
-		}
-		if (scored.isEmpty()) {
-			return LeoPlanRanking.empty();
-		}
-		scored.sort(java.util.Comparator.comparingDouble(LeoPlanRanking.ScoredCandidate::learnedScore)
-				.thenComparingDouble(LeoPlanRanking.ScoredCandidate::costScore));
-		String costWinner = scored.stream()
-				.min(java.util.Comparator.comparingDouble(LeoPlanRanking.ScoredCandidate::costScore))
-				.map(candidate -> candidate.candidate().candidateId())
-				.orElse("");
-		String learnedWinner = scored.getFirst().candidate().candidateId();
-		boolean wouldChange = !Objects.equals(costWinner, learnedWinner);
-		return new LeoPlanRanking(List.copyOf(scored), wouldChange,
-				rollout().planRerankingEnabled() ? "lmdb-plan-ranking-active" : "lmdb-plan-ranking-shadow");
 	}
 
 	private boolean recordShadowOutcome(TupleExpr node, InvocationAggregateObservation aggregate) {
@@ -2929,54 +2794,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		return rollout().planLifecycleEnforced();
 	}
 
-	public synchronized LeoMemoFeedback memoFeedback(TupleExpr tupleExpr, BindingUniverse universe,
-			BindingShape bindingShape) {
-		if (!adaptiveEvidenceAllowed()) {
-			return LeoMemoFeedback.empty();
-		}
-		if (tupleExpr == null) {
-			return LeoMemoFeedback.empty();
-		}
-		if (!supportsOperatorFeedback(tupleExpr)) {
-			return planRankingAdvice(tupleExpr)
-					.map(advice -> {
-						List<LeoRuleHint> hints = planRankingHints(tupleExpr, advice);
-						if (hints.stream().anyMatch(hint -> hint.priorityDelta() != 0)) {
-							tupleExpr.setStringMetricPlanned(LEO_RULE_STEERING_APPLIED, "true");
-						}
-						return LeoMemoFeedback.of(List.of(), hints);
-					})
-					.orElseGet(LeoMemoFeedback::empty);
-		}
-		double baseRows = memoBaseRows(tupleExpr);
-		double baseWorkRows = memoBaseWorkRows(tupleExpr, baseRows);
-		String planningContext = bindingShapeContext(universe, bindingShape, tupleExpr);
-		if (!planningContext.isBlank()) {
-			tupleExpr.setStringMetricPlanned(LEO_BINDING_SHAPE_KEY, planningContext);
-		}
-		String executionMode = physicalExecutionMode(tupleExpr, null);
-		if (executionMode != null && !executionMode.isBlank()) {
-			tupleExpr.setStringMetricPlanned(LEO_PHYSICAL_IMPLEMENTATION, executionMode);
-		}
-		OperatorEstimate estimate = estimate(tupleExpr, Double.NaN, Double.NaN, baseRows, baseWorkRows,
-				executionMode, planningContext);
-		if (estimate == null) {
-			return planRankingAdvice(tupleExpr)
-					.map(advice -> LeoMemoFeedback.of(List.of(), planRankingHints(tupleExpr, advice)))
-					.orElseGet(LeoMemoFeedback::empty);
-		}
-		LeoEvidence evidence = new LeoEvidence(estimate.rows(), estimate.workRows(), estimate.correctionConfidence(),
-				estimate.evidenceCount(), estimate.rowQErrorMean(), estimate.rowQErrorMax(),
-				estimate.workQErrorMean(), estimate.workQErrorMax(), estimate.uncertaintyRows(),
-				estimate.source(), LeoEvidence.Kind.SCALAR_OPERATOR_FEEDBACK, false);
-		List<LeoRuleHint> hints = new ArrayList<>(ruleHints(tupleExpr, baseRows, baseWorkRows, estimate));
-		planRankingAdvice(tupleExpr).ifPresent(advice -> hints.addAll(planRankingHints(tupleExpr, advice)));
-		if (hints.stream().anyMatch(hint -> hint.priorityDelta() != 0)) {
-			tupleExpr.setStringMetricPlanned(LEO_RULE_STEERING_APPLIED, "true");
-		}
-		return LeoMemoFeedback.of(List.of(evidence), hints);
-	}
-
 	public synchronized Optional<LeoEvidence> evidence(LeoSurfaceKey key) {
 		return adaptiveEvidenceAllowed() ? fanoutEvidence(key) : Optional.empty();
 	}
@@ -3005,17 +2822,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 				.or(() -> leoSurfaceStats.bucketEstimate(predicateId, position, valueId, contextId))
 				.or(() -> leoSurfaceStats.predicateEstimate(predicateId, position, valueId, contextId))
 				.map(LmdbOperatorFeedbackStats::fanoutEvidence);
-	}
-
-	private static double memoBaseRows(TupleExpr tupleExpr) {
-		return finiteOr(tupleExpr.getCostFeedbackExpectedRows(), tupleExpr.getResultSizeEstimate());
-	}
-
-	private static double memoBaseWorkRows(TupleExpr tupleExpr, double baseRows) {
-		double workRows = finiteOr(tupleExpr.getCostFeedbackExpectedWorkRows(),
-				finiteOr(tupleExpr.getDoubleMetricPlanned(TelemetryMetricNames.PLANNED_WORK_ROWS),
-						tupleExpr.getCostEstimate()));
-		return isFiniteNonNegative(workRows) ? workRows : baseRows;
 	}
 
 	private Optional<LeoEvidence> fanoutEvidence(LeoSurfaceKey key) {
@@ -3410,7 +3216,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			frontierLearning = loadedFrontierLearning;
 			planLifecycle = loadedPlanLifecycle;
 			nullModeKeyCache.clear();
-			planningLeoKeyCache.clear();
 			feedbackEpoch = Math.max(feedbackEpoch, loadedEpoch);
 			// Loading runs once, from the constructor, before any reader: the restored clock is the revision's base.
 			planningRevisionBase = Math.max(planningRevisionBase, feedbackEpoch);
@@ -4049,18 +3854,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		return normalized.isBlank() ? "" : "|bindingShape=" + normalized;
 	}
 
-	private static String bindingShapeContext(BindingUniverse universe, BindingShape bindingShape,
-			TupleExpr tupleExpr) {
-		BindingShape shape = bindingShape == null ? BindingShape.from(tupleExpr, universe) : bindingShape;
-		if (shape == null || shape.equals(BindingShape.empty())) {
-			return "";
-		}
-		return "possible=" + shape.possible()
-				+ ";assured=" + shape.assured()
-				+ ";nullable=" + shape.nullable()
-				+ ";local=" + shape.localBindOutputs();
-	}
-
 	private static String normalize(String value) {
 		return value == null ? "" : value.trim();
 	}
@@ -4261,10 +4054,9 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 
 	/**
 	 * Ticks the clock for an accepted typed publication. The tick is not planning evidence by itself: whatever the
-	 * publication changes advances the planning revision through its own counter. The exceptions are the readers that
-	 * take this clock as "now": the learned operator and multiplier confidences and the plan-candidate confidence decay
-	 * with it, and a pending rule-steering cooldown expires on it, so while any of them holds state every tick is
-	 * planning evidence.
+	 * publication changes advances the planning revision through its own counter. Learned operator and multiplier
+	 * confidences decay with the clock. Retained plan-candidate outcomes and pending rule-steering cooldowns also
+	 * count every clock tick toward the planning revision.
 	 */
 	private long advanceObservationClock() {
 		if (!learnedByOperator.isEmpty() || !learnedMultipliers.isEmpty() || !planCandidates.isEmpty()
@@ -4321,45 +4113,15 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 	}
 
 	private OperatorKey planShadowKeyFor(TupleExpr node) {
-		return planShadowKeyFor(node, true);
-	}
-
-	private OperatorKey planShadowKeyFor(TupleExpr node, boolean planningStable) {
 		if (node == null) {
 			return null;
 		}
-		LeoOperatorKey leoKey = planningLeoKey(node, "", planningStable);
+		LeoOperatorKey leoKey = inspectableLeoKey(node, "", LeoOperatorKey.ConstantMode.EXACT);
 		if (leoKey == null) {
 			return null;
 		}
 		return new OperatorKey("leo:plan:" + leoKey.operatorType(), leoKey.structuralFingerprint(), "", "",
 				"mode=" + leoKey.executionMode(), displayBindings(node), "");
-	}
-
-	private LeoOperatorKey planningLeoKey(TupleExpr node, String executionMode, boolean planningStable) {
-		if (!planningStable) {
-			return inspectableLeoKey(node, executionMode, LeoOperatorKey.ConstantMode.EXACT);
-		}
-		Map<String, LeoOperatorKey> byMode = planningLeoKeyCache.get(node);
-		if (byMode != null) {
-			LeoOperatorKey cached = byMode.get(executionMode);
-			if (cached != null) {
-				return cached;
-			}
-		}
-		LeoOperatorKey key = inspectableLeoKey(node, executionMode, LeoOperatorKey.ConstantMode.EXACT);
-		if (key == null) {
-			return null;
-		}
-		if (byMode == null) {
-			if (planningLeoKeyCache.size() > KEY_CACHE_MAX_SIZE) {
-				planningLeoKeyCache.clear();
-			}
-			byMode = new HashMap<>(4);
-			planningLeoKeyCache.put(node, byMode);
-		}
-		byMode.put(executionMode, key);
-		return key;
 	}
 
 	private static LeoOperatorKey inspectableLeoKey(TupleExpr node, String executionMode,
@@ -4380,46 +4142,28 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		}
 		String plannedLogicalFingerprint = root == null ? ""
 				: root.getStringMetricPlanned(PLANNED_LEO_CANDIDATE_LOGICAL_FINGERPRINT);
-		OperatorKey genericKey = planCandidateKeyFor(root, null, plannedLogicalFingerprint, "", false);
+		OperatorKey genericKey = planCandidateKeyFor(root, null, plannedLogicalFingerprint, "");
 		if (genericKey != null && !genericKey.equals(ruleKey)) {
 			publishPrepared(() -> planCandidates.computeIfAbsent(genericKey, ignored -> new PlanCandidateCounts())
 					.addActualOutcome(observation, appliedFeedbackEpoch(epoch)));
 		}
 	}
 
-	private OperatorKey planCandidateKeyFor(LeoPlanCandidate candidate) {
-		if (candidate == null || candidate.tupleExpr() == null) {
-			return null;
-		}
-		return planCandidateKeyFor(candidate.tupleExpr(), candidate.ruleId(), candidate.logicalFingerprint(),
-				candidate.physicalFingerprint());
-	}
-
 	private OperatorKey planCandidateKeyFor(TupleExpr node, String ruleId) {
-		return planCandidateKeyFor(node, ruleId, false);
-	}
-
-	private OperatorKey planCandidateKeyFor(TupleExpr node, String ruleId, boolean planningStable) {
 		String plannedLogicalFingerprint = node == null ? ""
 				: node.getStringMetricPlanned(PLANNED_LEO_CANDIDATE_LOGICAL_FINGERPRINT);
 		String plannedPhysicalFingerprint = node == null ? ""
 				: node.getStringMetricPlanned(PLANNED_LEO_CANDIDATE_PHYSICAL_FINGERPRINT);
-		return planCandidateKeyFor(node, ruleId, plannedLogicalFingerprint, plannedPhysicalFingerprint,
-				planningStable);
+		return planCandidateKeyFor(node, ruleId, plannedLogicalFingerprint, plannedPhysicalFingerprint);
 	}
 
 	private OperatorKey planCandidateKeyFor(TupleExpr node, String ruleId, String logicalFingerprint,
 			String physicalFingerprint) {
-		return planCandidateKeyFor(node, ruleId, logicalFingerprint, physicalFingerprint, true);
-	}
-
-	private OperatorKey planCandidateKeyFor(TupleExpr node, String ruleId, String logicalFingerprint,
-			String physicalFingerprint, boolean planningStable) {
 		if (node == null) {
 			return null;
 		}
 		String mode = physicalExecutionMode(node, null);
-		LeoOperatorKey leoKey = planningLeoKey(node, mode, planningStable);
+		LeoOperatorKey leoKey = inspectableLeoKey(node, mode, LeoOperatorKey.ConstantMode.EXACT);
 		if (leoKey == null) {
 			return null;
 		}
@@ -4470,64 +4214,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		}
 		return new OperatorKey(prefix + leoKey.operatorType(), leoKey.structuralFingerprint(), "", "",
 				"mode=" + leoKey.executionMode(), displayBindings(node), "");
-	}
-
-	private List<LeoRuleHint> ruleHints(TupleExpr tupleExpr, double baseRows, double baseWorkRows,
-			OperatorEstimate estimate) {
-		double minConfidence = doubleProperty(LEO_RULE_STEERING_MIN_CONFIDENCE_PROPERTY, 0.55d);
-		if (tupleExpr == null || estimate == null || estimate.correctionConfidence() < minConfidence) {
-			return List.of();
-		}
-		boolean apply = ruleSteeringActive();
-		int maxDelta = Math.max(1, intProperty(LEO_RULE_STEERING_MAX_DELTA_PROPERTY, 14));
-		int medium = apply ? Math.max(1, maxDelta / 2) : 0;
-		int strong = apply ? maxDelta : 0;
-		String prefix = apply ? "learned: " : "shadow: ";
-		List<LeoRuleHint> hints = new ArrayList<>();
-		double workRatio = isFiniteNonNegative(baseWorkRows) && baseWorkRows > 0.0d
-				? estimate.workRows() / baseWorkRows
-				: Double.NaN;
-		if (tupleExpr instanceof Join) {
-			if (Double.isFinite(workRatio) && workRatio >= 4.0d) {
-				hints.add(LeoRuleHint.of("lmdb-connected-join-plan", strong,
-						prefix + "learned probe work is high; favor global connected planning",
-						estimate.correctionConfidence()));
-				hints.add(LeoRuleHint.of("lmdb-inner-join-bound-lookup", -medium,
-						prefix + "learned probe work is high; de-prioritize bound lookup",
-						estimate.correctionConfidence()));
-			} else if (Double.isFinite(workRatio) && workRatio <= 0.35d) {
-				hints.add(LeoRuleHint.of("lmdb-inner-join-bound-lookup", medium,
-						prefix + "learned fanout is tiny; prefer bound lookup", estimate.correctionConfidence()));
-			}
-		} else if (tupleExpr instanceof LeftJoin && Double.isFinite(workRatio) && workRatio >= 4.0d) {
-			hints.add(LeoRuleHint.of("lmdb-optional-rhs-anchored-lookup", -medium,
-					prefix + "learned optional RHS fanout is expensive", estimate.correctionConfidence()));
-		} else if ((tupleExpr instanceof ArbitraryLengthPath || tupleExpr instanceof ZeroLengthPath)
-				&& Double.isFinite(workRatio) && workRatio <= 0.50d) {
-			hints.add(LeoRuleHint.of("lmdb-property-path", medium,
-					prefix + "learned endpoint mode reduced property-path work", estimate.correctionConfidence()));
-		}
-		return hints.isEmpty() ? List.of() : List.copyOf(hints);
-	}
-
-	private List<LeoRuleHint> planRankingHints(TupleExpr tupleExpr, LeoPlanRankingAdvice advice) {
-		if (tupleExpr == null || advice == null
-				|| !advice.usable(doubleProperty(LEO_RULE_STEERING_MIN_CONFIDENCE_PROPERTY, 0.55d))) {
-			return List.of();
-		}
-		boolean apply = Boolean.getBoolean(LEO_PLAN_RERANKING_PROPERTY) && ruleSteeringActive()
-				&& !advice.shadowOnly();
-		int delta = apply ? Math.max(1, intProperty(LEO_RULE_STEERING_MAX_DELTA_PROPERTY, 14) / 2) : 0;
-		String rule = tupleExpr instanceof Join ? "lmdb-connected-join-plan" : "lmdb-cascades-plan";
-		String prefix = apply ? "learned: " : "shadow: ";
-		return List.of(LeoRuleHint.of(rule, delta,
-				prefix + "plan-level feedback favors candidate " + advice.candidateId() + "; "
-						+ advice.reason(),
-				advice.confidence()));
-	}
-
-	private boolean ruleSteeringActive() {
-		return Boolean.getBoolean(LEO_RULE_STEERING_PROPERTY) && feedbackEpoch >= ruleSteeringCooldownUntilEpoch;
 	}
 
 	private void updateRuleSteeringSafety(TupleExpr node, OperatorObservation observation, long epoch) {
@@ -4604,7 +4290,7 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 					.append(shadowCounts.sampleCount)
 					.append('\n');
 		}
-		OperatorKey planKey = planShadowKeyFor(tupleExpr, false);
+		OperatorKey planKey = planShadowKeyFor(tupleExpr);
 		ShadowOperatorCounts planCounts = planKey == null ? null : shadowByOperator.get(planKey);
 		if (planCounts != null) {
 			builder.append("plan ").append(planKey).append(" samples=").append(planCounts.sampleCount).append('\n');
@@ -5488,14 +5174,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			lastObservedEpoch = Math.max(lastObservedEpoch, epoch);
 		}
 
-		double meanRows() {
-			return sampleCount <= 0L ? Double.NaN : actualRowsSum / sampleCount;
-		}
-
-		double meanWorkRows() {
-			return sampleCount <= 0L ? Double.NaN : actualWorkRowsSum / sampleCount;
-		}
-
 		boolean hasEvidence() {
 			return sampleCount > 0L;
 		}
@@ -5535,44 +5213,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		private long lastObservedEpoch;
 		private final Map<String, CandidateStats> candidates = new LinkedHashMap<>();
 
-		void add(String ruleId, double estimatedRows, double estimatedWorkRows, int candidateRank, boolean accepted,
-				long epoch) {
-			String candidateId = candidateId(ruleId, candidateRank);
-			sampleCount++;
-			estimatedRowsSum += nonNegative(estimatedRows);
-			estimatedWorkRowsSum += nonNegative(estimatedWorkRows);
-			if (accepted) {
-				acceptedCount++;
-				acceptedWorkRowsSum += nonNegative(estimatedWorkRows);
-			} else {
-				rejectedCount++;
-			}
-			lastObservedEpoch = Math.max(lastObservedEpoch, epoch);
-			candidates.computeIfAbsent(candidateId, ignored -> new CandidateStats())
-					.add(estimatedRows, estimatedWorkRows, accepted, epoch);
-		}
-
-		void addCandidate(LeoPlanCandidate candidate, boolean accepted, String reason, long epoch) {
-			if (candidate == null) {
-				return;
-			}
-			sampleCount++;
-			if (accepted) {
-				acceptedCount++;
-				acceptedWorkRowsSum += nonNegative(candidate.estimatedWorkRows());
-			} else {
-				rejectedCount++;
-			}
-			estimatedRowsSum += nonNegative(candidate.estimatedRows());
-			estimatedWorkRowsSum += nonNegative(candidate.estimatedWorkRows());
-			costScoreSum += nonNegative(candidate.costScore());
-			lastObservedEpoch = Math.max(lastObservedEpoch, epoch);
-			String candidateId = candidate.candidateId().isBlank() ? candidateId(candidate.ruleId(), 0)
-					: candidate.candidateId();
-			candidates.computeIfAbsent(candidateId, ignored -> new CandidateStats())
-					.add(candidate.estimatedRows(), candidate.estimatedWorkRows(), accepted, epoch);
-		}
-
 		void addActualOutcome(OperatorObservation observation, long epoch) {
 			if (observation == null) {
 				return;
@@ -5596,65 +5236,8 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			return best;
 		}
 
-		double meanAcceptedWorkRows() {
-			if (acceptedCount > 0L) {
-				return acceptedWorkRowsSum / acceptedCount;
-			}
-			return sampleCount <= 0L ? Double.NaN : estimatedWorkRowsSum / sampleCount;
-		}
-
-		double learnedScore(double fallback) {
-			if (actualOutcomeCount > 0L) {
-				double mean = actualWorkRowsSum / actualOutcomeCount;
-				if (isFiniteNonNegative(mean)) {
-					return mean;
-				}
-			}
-			if (acceptedCount > 0L && sampleCount > 0L) {
-				double acceptance = (double) acceptedCount / sampleCount;
-				double meanCost = costScoreSum / sampleCount;
-				if (isFiniteNonNegative(meanCost)) {
-					return meanCost * (1.0d + Math.max(0.0d, 0.5d - acceptance));
-				}
-			}
-			double acceptedMean = meanAcceptedWorkRows();
-			return isFiniteNonNegative(acceptedMean) ? acceptedMean : fallback;
-		}
-
 		boolean hasEvidence() {
 			return sampleCount > 0L || actualOutcomeCount > 0L;
-		}
-
-		String summary() {
-			double meanActualRows = actualOutcomeCount <= 0L ? Double.NaN : actualRowsSum / actualOutcomeCount;
-			double meanActualWork = actualOutcomeCount <= 0L ? Double.NaN : actualWorkRowsSum / actualOutcomeCount;
-			return "observations=" + sampleCount
-					+ ", accepted=" + acceptedCount
-					+ ", rejected=" + rejectedCount
-					+ ", actualOutcomes=" + actualOutcomeCount
-					+ ", meanActualRows=" + meanActualRows
-					+ ", meanActualWork=" + meanActualWork;
-		}
-
-		double confidence(long currentEpoch) {
-			long samples = Math.max(sampleCount, actualOutcomeCount);
-			if (samples <= 0L) {
-				return 0.0d;
-			}
-			double base = actualOutcomeCount > 0L
-					? Math.min(0.92d, 0.45d + Math.log10(actualOutcomeCount + 1.0d) * 0.28d)
-					: Math.min(0.45d, 0.15d + Math.log10(samples + 1.0d) * 0.12d);
-			long age = Math.max(0L, currentEpoch - lastObservedEpoch);
-			if (age <= 0L) {
-				return base;
-			}
-			double decay = Math.pow(0.5d, (double) age / Math.max(1.0d, CONFIDENCE_DECAY_HALF_LIFE_EPOCHS));
-			return Math.max(0.02d, base * decay);
-		}
-
-		@Override
-		public String toString() {
-			return summary();
 		}
 
 		void writeTo(DataOutputStream out) throws IOException {
@@ -5703,11 +5286,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			return counts;
 		}
 
-		private static String candidateId(String ruleId, int candidateRank) {
-			String normalizedRule = ruleId == null || ruleId.isBlank() ? "unknown" : ruleId.trim();
-			return normalizedRule + "#" + Math.max(0, candidateRank);
-		}
-
 		private static double nonNegative(double value) {
 			return isFiniteNonNegative(value) ? value : 0.0d;
 		}
@@ -5719,16 +5297,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 		private double estimatedRowsSum;
 		private double estimatedWorkRowsSum;
 		private long lastObservedEpoch;
-
-		void add(double estimatedRows, double estimatedWorkRows, boolean accepted, long epoch) {
-			sampleCount++;
-			estimatedRowsSum += nonNegative(estimatedRows);
-			estimatedWorkRowsSum += nonNegative(estimatedWorkRows);
-			if (accepted) {
-				acceptedCount++;
-			}
-			lastObservedEpoch = Math.max(lastObservedEpoch, epoch);
-		}
 
 		double meanWorkRows() {
 			return sampleCount <= 0L ? Double.NaN : estimatedWorkRowsSum / sampleCount;
@@ -5750,10 +5318,6 @@ final class LmdbOperatorFeedbackStats implements LeoLearnedEvidenceService {
 			stats.estimatedWorkRowsSum = in.readDouble();
 			stats.lastObservedEpoch = in.readLong();
 			return stats;
-		}
-
-		private static double nonNegative(double value) {
-			return isFiniteNonNegative(value) ? value : 0.0d;
 		}
 	}
 

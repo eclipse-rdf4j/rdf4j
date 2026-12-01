@@ -15,7 +15,8 @@ LMDB currently has two statistical populations. Frontier V2 is the admitted, map
 - [x] Verified that old estimator files stay untouched and that retained query behavior is exercised on the final build.
 - [x] 2026-12-01. Verified the baseline for the remaining planner retirements.
 - [x] 2026-12-01. Removed unused rules, template cache and feedback correction.
-- [ ] Retire disconnected ranking and verify feedback.
+- [x] 2026-12-01. Retired disconnected ranking and verified feedback.
+- [ ] Verify rollout profiles and benchmark selections.
 
 ## Context and orientation
 
@@ -66,3 +67,5 @@ Next retire the six query-algebra LEO types used to rank hypothetical candidates
 From the repository root, use `python3 .codex/skills/mvnf/scripts/mvnf.py --workspace planner-retirement OptimizerRuleCatalogTest --retain-logs` for packed rules. Use the same runner with `LmdbEvaluationStatisticsMemoizationTest#optimizationScopeOwnsAndReleasesRuntimeCaches`, `CascadesEstimateVectorTest`, `LmdbPlanningRevisionVersionTest` and `LmdbLegacyFeedbackFailureRecoveryTest` for their respective contracts. Keep baseline and final reports in distinct run directories. After the changes, inspect the built query-algebra JAR for the retired resources and classes and run the focused feedback tests against the freshly installed artifacts.
 
 The first follow-up milestone passed the matched 57-test query-algebra selection and the LMDB scope and native result checks. The clean evaluation JAR contains the packed guard and estimate vector and excludes the three old rule resources and the feedback-correction class. The corrected read-authority fixture passed both recovery tests before retiring the ranking API.
+
+The six LEO types and their ranking methods were removed after a second clean 125-module build and matched 57-test query-algebra and 47-test LMDB runs. The separately committed regression at `d9e6f70648` observes completed-plan counts and row/work totals on both sides of a sidecar reopen. Both original failure-recovery assertions passed. A final companion change removes unused capability flags from the rollout profiles and exercises each distinct live configuration in the workload benchmark.

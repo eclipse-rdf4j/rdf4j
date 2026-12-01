@@ -1,12 +1,12 @@
 # Which planner and estimator files can leave PR #5826?
 
-At the V8 retirement commit, **12 PR-added files have lost their production purpose**. They belong to four small groups listed below. A thirteenth file can go with an intentional change to query explanations. The current LMDB optimizer still enters through `CascadesPlanner`, and the native engine still uses physical planners at open time.
+After retiring V8, the branch removed **12 PR-added files** whose last production consumers belonged to earlier planners. The four groups are listed below. Removing a thirteenth file would require an intentional change to query explanations. The current LMDB optimizer still enters through `CascadesPlanner`, and the native engine still uses physical planners at open time.
 
 ## Scope
 
 The reviewed tree is `311e34cfd9acf9733b594e02a1614d39a7786f07`. Its diff from the PR's recorded `develop` base, `3f5ba76532`, has 3,600 paths with rename detection enabled. Of those, 1,016 have identical contents at the same path on upstream `main` at `ea5cd33409`. The count is useful when sizing the PR. Identical contents alone say nothing about whether the branch needs a feature. [PR #5826](https://github.com/eclipse-rdf4j/rdf4j/pull/5826)
 
-This is a source and history review. It traces production entry points, resource loaders, registrations, benchmark controls and tests. The branch has since removed the obsolete rule resources, per-query template cache, and object cost-model adjustment. The packed rule, estimate and LMDB execution checks passed. [Implementation and verification](../execplans/GH-0000-retire-lmdb-quad-synopsis-v8.md#follow-up-after-v8-retirement)
+This is a source and history review. It traces production entry points, resource loaders, registrations, benchmark controls and tests. The branch has since removed all four groups. The same 57 query-algebra and 47 LMDB cases passed on both sides of the final LEO removal. They cover packed planning, a selected and executed native index, completed-plan feedback, reopening the feedback store and recovery after an interrupted publication. [Implementation and verification](../execplans/GH-0000-retire-lmdb-quad-synopsis-v8.md#follow-up-after-v8-retirement)
 
 ## Retirements already on the branch
 
@@ -18,16 +18,16 @@ This is a source and history review. It traces production entry points, resource
 | First Frontier implementation | The former Frontier sessions, memo and 28 production files under `lmdb/frontier` were removed. The current generation has different readers and builders. [Frontier cleanup](https://github.com/eclipse-rdf4j/rdf4j/commit/d13767b49c) |
 | Optional LMDB V8 quad synopsis | The store no longer builds or maintains V8. Existing estimator files stay in place and are ignored. The eight unused `lmdb-compat/v6-pre-domain-*` fixtures were removed. The separate V2 and V4 test resources exercise real store opens and writes in the presence of old files. [V8 retirement](https://github.com/eclipse-rdf4j/rdf4j/commit/311e34cfd9) |
 
-## Twelve files to delete with their remaining references
+## Twelve retired files and their former callers
 
-All twelve are absent from both the PR base and the compared upstream main. For each group, the remaining references identify the accompanying edits.
+All twelve are absent from both the PR base and the compared upstream main. Their retirement kept the packed planner and its actual learning paths in place.
 
-| Group | Exact files | Why they can go and what to change with them |
+| Group | Exact files | What was removed and what still runs |
 | --- | --- | --- |
-| Old declarative rules (3) | `join-associate-left.yaml`, `join-associate-right.yaml`, `join-commute.yaml` | The object planner's resource loader was their last consumer. Packed planning uses the Java rule catalog and proof guards. Delete the three resources while preserving join enumeration and guard tests. [Resource directory][rules] · [Packed guard validator][guards] |
-| Per-query template cache (2) | `PlanTemplateCache.java`, `PlanTemplateCacheTest.java` | The old connected-join planner was the final user of template lookups. Each optimization scope still allocates the cache. Remove the field, runtime accessor and cache-identity assertion. The independent scope-presence check, packed plan cache and pipeline plan cache remain live. [Scope allocation][scope] · [Runtime accessor][runtime] |
-| LEO rule steering and candidate ranking (6) | `LeoLearnedEvidenceService.java`, `LeoMemoFeedback.java`, `LeoRuleHint.java`, `LeoPlanRankingAdvice.java`, `LeoPlanCandidate.java`, `LeoPlanRanking.java` | The remaining runtime methods delegate within this group. No current planner calls the ranking API or consumes the memo rule hints. Remove the delegates and direct API tests. Change the planning-revision test that calls `observePlanCandidate` to use actual selected-plan observation. Preserve the persisted candidate-outcome map, physical feedback, the planning-revision cooldown and the failure-recovery test that exercises that cooldown. [Types][leo] · [Observation and ranking paths][feedback] · [Planning-revision test][revision-test] · [Failure recovery][failure-test] |
-| Object cost-model adjustment (1) | `FeedbackCorrection.java` | After the old cost model disappeared, only two cases in `CascadesEstimateVectorTest` invoke `EstimateVector.applyFeedback`. Remove that method and those cases together. Other `EstimateVector` operations and mapped Frontier learning are in use. [EstimateVector][vector] |
+| Old declarative rules (3) | `join-associate-left.yaml`, `join-associate-right.yaml`, `join-commute.yaml` | The object planner's resource loader was their last consumer. Packed planning uses the Java rule catalog and proof guards. The packed join enumeration and guard tests still run. [Resource directory][rules] · [Packed guard validator][guards] |
+| Per-query template cache (2) | `PlanTemplateCache.java`, `PlanTemplateCacheTest.java` | The old connected-join planner was the final user of template lookups. Removing the field and runtime accessor eliminated an allocation from each optimization scope. The cache-identity assertion was removed with the dedicated test. The independent scope-presence check, packed plan cache and pipeline plan cache remain live. [Scope allocation][scope] · [Runtime accessor][runtime] |
+| LEO rule steering and candidate ranking (6) | `LeoLearnedEvidenceService.java`, `LeoMemoFeedback.java`, `LeoRuleHint.java`, `LeoPlanRankingAdvice.java`, `LeoPlanCandidate.java`, `LeoPlanRanking.java` | The packed planner had no entry into the old ranking delegates or memo rule hints. The delegates and their exclusive tests were removed. The planning-revision test now records a completed plan, reopens the sidecar and checks that observations accumulate. Physical feedback and the planning-revision cooldown still run. [Types][leo] · [Observation and ranking paths][feedback] · [Planning-revision test][revision-test] · [Failure recovery][failure-test] |
+| Object cost-model adjustment (1) | `FeedbackCorrection.java` | Two direct tests were the final callers of `EstimateVector.applyFeedback`. The method and those cases were removed together. Other `EstimateVector` operations and mapped Frontier learning are in use. [EstimateVector][vector] |
 
 **One additional file changes an explain contract.** `RejectedAlternative.java` has no in-tree construction site. The packed adapter passes an empty rejected-alternatives list into `PlanProvenance`. Remove this type with the public record component, formatter and empty explain field if that diagnostic is retired. Keep the populated packed search counters. [Packed adapter][adapter] · [Provenance annotator][annotator]
 

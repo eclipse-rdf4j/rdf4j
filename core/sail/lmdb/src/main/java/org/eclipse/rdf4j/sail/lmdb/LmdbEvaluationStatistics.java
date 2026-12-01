@@ -38,9 +38,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryOptimizationScopeProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.StatisticsEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoLearnedEvidenceService;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanCandidate;
-import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.leo.LeoPlanRanking;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackContract;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
@@ -50,8 +47,7 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.LmdbStatisticsService;
 /** Thin RDF4J interface adapter over the unified LMDB estimation runtime. */
 class LmdbEvaluationStatistics extends EvaluationStatistics
 		implements JoinFactorCostModel, QueryOptimizationScopeProvider,
-		LmdbPredicateObjectDomainSource, LeoLearnedEvidenceService,
-		LmdbEstimatorRuntimeProvider {
+		LmdbPredicateObjectDomainSource, LmdbEstimatorRuntimeProvider {
 
 	static final String OPERATOR_FEEDBACK_TRACKING_PROPERTY = "rdf4j.optimizer.lmdb.operatorFeedbackTracking";
 	static final String OPERATOR_FEEDBACK_DETAILED_RUNTIME_PROPERTY = "rdf4j.optimizer.lmdb.operatorFeedbackDetailedRuntime";
@@ -565,11 +561,4 @@ class LmdbEvaluationStatistics extends EvaluationStatistics
 							captureFeedbackAuthority());
 		}
 	}
-
-	@Override
-	public LeoPlanRanking rankPlanCandidates(List<LeoPlanCandidate> candidates) {
-		return runtime.feedback() == null ? LeoLearnedEvidenceService.super.rankPlanCandidates(candidates)
-				: runtime.feedback().rankPlanCandidates(candidates);
-	}
-
 }

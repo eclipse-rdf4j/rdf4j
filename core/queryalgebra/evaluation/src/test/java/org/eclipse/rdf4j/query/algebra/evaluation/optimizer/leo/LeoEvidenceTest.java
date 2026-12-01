@@ -55,20 +55,6 @@ class LeoEvidenceTest {
 	}
 
 	@Test
-	void memoFeedbackKeepsBestEvidenceAndRuleHints() {
-		LeoEvidence scalar = LeoEvidence.scalarCorrection(10.0d, 12.0d, 0.70d, 2L, "scalar");
-		LeoEvidence finite = LeoEvidence.exactFiniteRelation(7.0d, 8.0d, "finite");
-		LeoRuleHint hint = LeoRuleHint.of("lmdb-materialized-minus-anti-semi", 50,
-				"correlated-minus high q-error", 0.80d);
-
-		LeoMemoFeedback feedback = LeoMemoFeedback.of(List.of(scalar, finite), List.of(hint));
-
-		assertSame(finite, feedback.bestEvidence().orElseThrow());
-		assertEquals(50, feedback.priorityDelta("lmdb-materialized-minus-anti-semi"));
-		assertEquals(0, feedback.priorityDelta("generic-physical-implementation"));
-	}
-
-	@Test
 	void surfaceKeyUsesBindingMasksAndCardinalityBuckets() {
 		BindingUniverse universe = BindingUniverse.create();
 		BindingMask left = universe.maskOf(Set.of("branchName"));
