@@ -41,7 +41,6 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
-import org.eclipse.rdf4j.sail.lmdb.NamespaceIdLayout;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 
@@ -91,6 +90,7 @@ final class PartitionValueDictionaryBuilder {
 	private static final long ADAPTIVE_REFERENCE_BYTES = 32L;
 	private static final long ADAPTIVE_FIXED_SCRATCH_BYTES = 1024L;
 	private static final int ADAPTIVE_MAX_RECORDS = 256;
+	private static final int NAMESPACE_RANGE = 0;
 	private static final int INLINE_RANGE = -1;
 	private static final int PLANNED_RANGE = -2;
 
@@ -258,7 +258,7 @@ final class PartitionValueDictionaryBuilder {
 		return planRanges(countsByPartition, false);
 	}
 
-	private static long[][] planRanges(long[][] countsByPartition, boolean reservedNamespaces) throws IOException {
+	static long[][] planRanges(long[][] countsByPartition, boolean typedNamespaces) throws IOException {
 		if (countsByPartition == null) {
 			throw new IOException("Partition dictionary ID counts are missing");
 		}
@@ -272,7 +272,7 @@ final class PartitionValueDictionaryBuilder {
 				throw new IOException("Invalid partition dictionary ID counts for partition " + partition);
 			}
 			startsByPartition[partition] = Arrays.copyOf(nextByType, nextByType.length);
-			for (int type = ValueIds.T_PTR; type <= ValueIds.T_TRIPLE; type++) {
+			for (int type = NAMESPACE_RANGE; type <= ValueIds.T_TRIPLE; type++) {
 				long count = counts[type];
 				if (count < 0L) {
 					throw new IOException("Negative partition dictionary ID count for " + idTypeName(type));
@@ -281,9 +281,7 @@ final class PartitionValueDictionaryBuilder {
 					continue;
 				}
 				long firstOrdinal = nextByType[type];
-				long limit = reservedNamespaces && type != ValueIds.T_PTR
-						? NamespaceIdLayout.MAX_ORDINARY_RANK
-						: MAX_ID_ORDINAL;
+				long limit = typedNamespaces && type == NAMESPACE_RANGE ? Integer.MAX_VALUE : MAX_ID_ORDINAL;
 				if (firstOrdinal > limit || count - 1L > limit - firstOrdinal) {
 					throw new IOException("Partition dictionary ID range exceeds the encodable ordinal for "
 							+ idTypeName(type));
@@ -306,7 +304,7 @@ final class PartitionValueDictionaryBuilder {
 			for (PreparedPartition partition : prepared) {
 				countsByPartition[partition.partition()] = partition.countsByType();
 			}
-			long[][] startsByPartition = planRanges(countsByPartition, config.usesReservedNamespaceIds());
+			long[][] startsByPartition = planRanges(countsByPartition, config.usesTypedNamespaceIds());
 			for (PreparedPartition partition : prepared) {
 				checkCancelled();
 				writePartition(partition, startsByPartition[partition.partition()]);
@@ -360,7 +358,7 @@ final class PartitionValueDictionaryBuilder {
 					prepared.add(prepareAdaptivePartition(partition, source.runCounts[partition],
 							source.maximumKeyBytes[partition], scheduler, countsByPartition[partition]));
 				}
-				startsByPartition = planRanges(countsByPartition, config.usesReservedNamespaceIds());
+				startsByPartition = planRanges(countsByPartition, config.usesTypedNamespaceIds());
 				for (PreparedPartition partition : prepared) {
 					checkCancelled();
 					writePartition(partition, startsByPartition[partition.partition()], scheduler);
@@ -1318,7 +1316,7 @@ final class PartitionValueDictionaryBuilder {
 		long id;
 		boolean persisted;
 		if (CanonicalTermCodec.isNamespace(entry.key)) {
-			id = idRanges.next(ValueIds.T_PTR);
+			id = idRanges.nextNamespace();
 			persisted = true;
 		} else {
 			Value value;
@@ -1348,7 +1346,7 @@ final class PartitionValueDictionaryBuilder {
 
 	private int rangeType(MutableEntry entry) throws IOException {
 		if (CanonicalTermCodec.isNamespace(entry.key)) {
-			return ValueIds.T_PTR;
+			return NAMESPACE_RANGE;
 		}
 		Value value;
 		try {
@@ -1372,13 +1370,7 @@ final class PartitionValueDictionaryBuilder {
 		return switch (value) {
 		case IRI ignored -> {
 			long plannedId = predicateIdPlan.idFor(canonicalKey);
-			if (plannedId == 0L) {
-				yield idRanges.next(ValueIds.T_URI);
-			}
-			yield config.usesReservedNamespaceIds()
-					? ValueIds.createId(ValueIds.T_URI,
-							NamespaceIdLayout.ordinaryOrdinal(ValueIds.referenceOrdinal(plannedId)))
-					: plannedId;
+			yield plannedId == 0L ? idRanges.next(ValueIds.T_URI) : plannedId;
 		}
 		case Literal literal -> idRanges.nextLiteral(literal);
 		case BNode ignored -> idRanges.next(ValueIds.T_BNODE);
@@ -1389,7 +1381,7 @@ final class PartitionValueDictionaryBuilder {
 
 	private static String idTypeName(int type) {
 		return switch (type) {
-		case ValueIds.T_PTR -> "T_PTR";
+		case NAMESPACE_RANGE -> "namespace";
 		case ValueIds.T_URI -> "T_URI";
 		case ValueIds.T_LITERAL -> "T_LITERAL";
 		case ValueIds.T_BNODE -> "T_BNODE";
@@ -1525,7 +1517,7 @@ final class PartitionValueDictionaryBuilder {
 		}
 
 		private void verifyCounts(long[] expectedCounts) throws IOException {
-			for (int type = ValueIds.T_PTR; type <= ValueIds.T_TRIPLE; type++) {
+			for (int type = NAMESPACE_RANGE; type <= ValueIds.T_TRIPLE; type++) {
 				if (nextByType[type] - startsByType[type] != expectedCounts[type]) {
 					throw new IOException("Partition dictionary assigned an unexpected number of " + idTypeName(type)
 							+ " IDs");
@@ -1537,6 +1529,11 @@ final class PartitionValueDictionaryBuilder {
 			return ValueIds.createId(type, nextOrdinal(type, MAX_ID_ORDINAL));
 		}
 
+		private long nextNamespace() throws IOException {
+			long limit = format.usesTypedNamespaceIds() ? Integer.MAX_VALUE : MAX_ID_ORDINAL;
+			return ValueIds.createId(format.namespaceIdType(), nextOrdinal(NAMESPACE_RANGE, limit));
+		}
+
 		private long nextLiteral(Literal literal) throws IOException {
 			long limit = format.usesCoreDatatypeLiteralReferences()
 					? ValueIds.MAX_CORE_LITERAL_REFERENCE_ORDINAL
@@ -1546,20 +1543,12 @@ final class PartitionValueDictionaryBuilder {
 		}
 
 		private long nextOrdinal(int type, long ordinalLimit) throws IOException {
-			boolean reservedNamespaces = format.usesReservedNamespaceIds();
-			long rankLimit = reservedNamespaces && type != ValueIds.T_PTR
-					? NamespaceIdLayout.ordinaryRankAtOrBelow(ordinalLimit)
-					: ordinalLimit;
-			long rank = nextByType[type];
-			if (rank <= 0L || rank > rankLimit) {
+			long ordinal = nextByType[type];
+			if (ordinal <= 0L || ordinal > ordinalLimit) {
 				throw new IOException("Partition dictionary ID range exhausted for " + idTypeName(type));
 			}
-			nextByType[type] = rank + 1L;
-			if (!reservedNamespaces) {
-				return rank;
-			}
-			return type == ValueIds.T_PTR ? NamespaceIdLayout.namespaceOrdinalForRank(rank)
-					: NamespaceIdLayout.ordinaryOrdinal(rank);
+			nextByType[type] = ordinal + 1L;
+			return ordinal;
 		}
 	}
 

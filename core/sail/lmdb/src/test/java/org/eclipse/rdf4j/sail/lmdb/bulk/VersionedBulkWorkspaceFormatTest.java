@@ -57,7 +57,7 @@ class VersionedBulkWorkspaceFormatTest {
 		Path target = temporaryDirectory.resolve("new-generation");
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {
 			Properties persisted = BulkLoadWorkspace.inspect(BulkLoadWorkspace.controlDirectory(target));
-			assertThat(persisted.getProperty("version")).isEqualTo("3");
+			assertThat(persisted.getProperty("version")).isEqualTo("4");
 			assertThat(persisted.getProperty(FORMAT_PROPERTY)).isEqualTo("8");
 		}
 	}
@@ -211,7 +211,7 @@ class VersionedBulkWorkspaceFormatTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "3,missing", "2,7" })
+	@CsvSource({ "3,missing", "2,7", "3,8", "4,7" })
 	void workspaceSchemaAndFormatMustAgree(String schemaVersion, String encodedFormat) throws Exception {
 		Path target = temporaryDirectory.resolve("inconsistent-state");
 		try (BulkLoadWorkspace ignored = BulkLoadWorkspace.open(target, null)) {

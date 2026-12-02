@@ -156,8 +156,9 @@ class LmdbBackupMetadataTest {
 				if (replayed) {
 					assertThat(connection.hasStatement(replayedSubject, predicate, replayedObject, false)).isTrue();
 					long replayedId = dictionary.getId(replayedSubject, false);
-					if (restored.getFormat().usesReservedNamespaceIds()) {
-						assertThat(ValueIds.referenceOrdinal(replayedId)).isGreaterThanOrEqualTo(1025L);
+					if (restored.getFormat().usesTypedNamespaceIds()) {
+						assertThat(ValueIds.getIdType(dictionary.getRecordView(replayedId).namespaceId()))
+								.isEqualTo(ValueIds.T_NAMESPACE);
 						assertThat(ValueIds.referenceOrdinal(dictionary.getRecordView(replayedId).namespaceId()))
 								.isBetween(1L, 1024L);
 					}

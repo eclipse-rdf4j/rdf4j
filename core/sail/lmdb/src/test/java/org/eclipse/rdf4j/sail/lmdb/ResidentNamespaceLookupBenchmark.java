@@ -142,7 +142,7 @@ public final class ResidentNamespaceLookupBenchmark {
 	private static Outcome forwardPhysical(Fixture fixture, ResidentNamespaces resident) {
 		long checksum = 0;
 		for (long id : fixture.physicalRequests) {
-			int decodedRank = NamespaceIdLayout.reservedRank(ValueIds.getValue(id));
+			int decodedRank = NamespaceIdLayout.rank(id);
 			checksum += resident.get(decodedRank).length();
 		}
 		return new Outcome(fixture.requests.length, 0, fixture.requests.length, checksum);
@@ -289,7 +289,7 @@ public final class ResidentNamespaceLookupBenchmark {
 		for (int rank = 0; rank < rows.size(); rank++) {
 			CatalogueRow row = rows.get(rank);
 			ordinals[rank] = row.ordinal;
-			physicalNamespaceIds[rank] = ValueIds.createId(ValueIds.T_PTR, NamespaceIdLayout.namespaceOrdinal(rank));
+			physicalNamespaceIds[rank] = NamespaceIdLayout.idForRank(rank);
 			namespaces[rank] = row.namespace;
 			misses[rank] = row.namespace + "__unobserved_namespace__/";
 			if (ranksByOrdinal.put(row.ordinal, rank) != null || ranksByNamespace.put(row.namespace, rank) != null) {

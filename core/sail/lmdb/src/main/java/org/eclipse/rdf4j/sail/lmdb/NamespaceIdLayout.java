@@ -13,126 +13,33 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.nio.ByteBuffer;
 
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
-
-/** Format 8 reference-ordinal allocation. All encoded references still carry their existing type tags. */
-@InternalUseOnly
-public final class NamespaceIdLayout {
-
-	static final int PAGE_SHIFT = 10;
-	static final int PAGE_SIZE = 1 << PAGE_SHIFT;
-	static final int PAGE_COUNT = 891;
-	public static final int MAX_RESERVED_NAMESPACES = PAGE_COUNT * PAGE_SIZE;
-	private static final int PAGE_MASK = PAGE_SIZE - 1;
-	private static final int PAGE_BIAS = 4;
-	private static final int FIRST_BAND_PAGES = 12;
-	private static final int LAST_RESERVED_PAGE = 98_304;
-	static final long LAST_RESERVED_ORDINAL = (long) (LAST_RESERVED_PAGE - PAGE_BIAS + 1) * PAGE_SIZE;
-	private static final long MAX_ORDINAL = (1L << 56) - 1L;
-	public static final long MAX_ORDINARY_RANK = MAX_ORDINAL - MAX_RESERVED_NAMESPACES;
-	static final int MAX_COUNTER_BYTES = Varint.calcLengthUnsigned(MAX_ORDINARY_RANK + 1)
-			+ Varint.calcLengthUnsigned(MAX_RESERVED_NAMESPACES);
+/** Format-8 namespace keys and allocation watermarks. */
+final class NamespaceIdLayout {
+	static final int MAX_COUNTER_BYTES = Varint.calcLengthUnsigned(ReferenceCountProof.MAX_NEXT_ID)
+			+ Varint.calcLengthUnsigned(Integer.MAX_VALUE);
 
 	private NamespaceIdLayout() {
 	}
 
-	/** Returns the zero-based namespace rank of a reserved physical ordinal, or -1. */
-	public static int reservedRank(long ordinal) {
-		if (ordinal <= 0 || ordinal > LAST_RESERVED_ORDINAL) {
-			return -1;
-		}
-		int index = (int) ordinal - 1;
-		if (index < FIRST_BAND_PAGES * PAGE_SIZE) {
-			return (index & PAGE_SIZE) == 0 ? ((index >>> (PAGE_SHIFT + 1)) << PAGE_SHIFT) + (index & PAGE_MASK) : -1;
-		}
-		int page = (index >>> PAGE_SHIFT) + PAGE_BIAS;
-		int band = band(page);
-		if ((page & ((1 << band) - 1)) != 0) {
-			return -1;
-		}
-		int block = (page >>> band) + (2 << band) - 6;
-		return (block << PAGE_SHIFT) + (index & PAGE_MASK);
+	static long idForRank(int rank) {
+		return ValueIds.createId(ValueIds.T_NAMESPACE, (long) rank + 1);
 	}
 
-	/** Maps a zero-based namespace rank in the reserved range to a one-based physical ordinal. */
-	public static long namespaceOrdinal(int rank) {
-		if (rank < 0 || rank >= MAX_RESERVED_NAMESPACES) {
-			throw new IllegalArgumentException("Namespace rank is outside the reserved range: " + rank);
+	static int ordinal(long id) {
+		long ordinal = ValueIds.referenceOrdinal(id);
+		if (ValueIds.getIdType(id) != ValueIds.T_NAMESPACE || ordinal <= 0 || ordinal > Integer.MAX_VALUE) {
+			throw new IllegalArgumentException("Invalid namespace ID: " + id);
 		}
-		int block = rank >>> PAGE_SHIFT;
-		int period = Integer.highestOneBit((block + 6) / 3);
-		int page = (block - 2 * period + 6) * period;
-		return ordinal(page, rank & PAGE_MASK);
+		return (int) ordinal;
 	}
 
-	/** Maps a fresh namespace family's one-based rank, including overflow, to a physical ordinal. */
-	public static long namespaceOrdinalForRank(long rank) {
-		return rank > MAX_RESERVED_NAMESPACES ? ordinaryOrdinal(rank - MAX_RESERVED_NAMESPACES)
-				: namespaceOrdinal(Math.toIntExact(rank - 1));
+	static int rank(long id) {
+		return ordinal(id) - 1;
 	}
 
-	/** Maps a one-based ordinary rank to a one-based physical ordinal without probing reserved slots. */
-	public static long ordinaryOrdinal(long rank) {
-		if (rank <= 0 || rank > MAX_ORDINARY_RANK) {
-			throw new IllegalArgumentException("Ordinary reference rank is outside the encodable range: " + rank);
-		}
-		if (rank > LAST_RESERVED_ORDINAL - MAX_RESERVED_NAMESPACES) {
-			return rank + MAX_RESERVED_NAMESPACES;
-		}
-		int index = (int) rank - 1;
-		int ordinaryPage = index >>> PAGE_SHIFT;
-		if (ordinaryPage < FIRST_BAND_PAGES / 2) {
-			return ordinal(PAGE_BIAS + 2 * ordinaryPage + 1, index & PAGE_MASK);
-		}
-		// A complete band with period s starts at page s² and contains 3*s*(s-1) ordinary pages.
-		// There are (s-1)*(s-2) ordinary pages in all preceding bands. The bit length locates this band or
-		// its immediate predecessor, so one comparison resolves the boundary.
-		int period = 1 << band(ordinaryPage + 1);
-		if (ordinaryPage >= ordinaryPagesBeforeBand(2 * period)) {
-			period *= 2;
-		}
-		int withinBand = ordinaryPage - ordinaryPagesBeforeBand(period);
-		int page = period * period + (withinBand / (period - 1)) * period + withinBand % (period - 1) + 1;
-		return ordinal(page, index & PAGE_MASK);
-	}
-
-	/** Number of ordinary slots at or below a physical ordinal, including across reserved runs. */
-	public static long ordinaryRankAtOrBelow(long ordinal) {
-		return ordinal <= 0L ? 0L : ordinal - reservedSlotsAtOrBelow(ordinal);
-	}
-
-	/** Number of reserved slots at or below a physical ordinal. */
-	static int reservedSlotsAtOrBelow(long ordinal) {
-		if (ordinal <= 0) {
-			return 0;
-		}
-		if (ordinal >= LAST_RESERVED_ORDINAL) {
-			return MAX_RESERVED_NAMESPACES;
-		}
-		int index = (int) ordinal - 1;
-		int page = (index >>> PAGE_SHIFT) + PAGE_BIAS;
-		int band = band(page);
-		int block = (page >>> band) + (2 << band) - 6;
-		int slots = (page & ((1 << band) - 1)) == 0 ? (index & PAGE_MASK) + 1 : PAGE_SIZE;
-		return (block << PAGE_SHIFT) + slots;
-	}
-
-	private static int band(int page) {
-		return (Integer.SIZE - 1 - Integer.numberOfLeadingZeros(page)) >>> 1;
-	}
-
-	private static int ordinaryPagesBeforeBand(int period) {
-		return (period - 1) * (period - 2);
-	}
-
-	private static long ordinal(int page, int slot) {
-		return ((long) (page - PAGE_BIAS) << PAGE_SHIFT) + slot + 1;
-	}
-
-	record AllocationCounters(long nextOrdinaryRank, int nextNamespaceRank) {
+	record AllocationCounters(long nextOrdinaryId, int lastNamespaceOrdinal) {
 		AllocationCounters {
-			if (nextOrdinaryRank <= 0 || nextOrdinaryRank > MAX_ORDINARY_RANK + 1
-					|| nextNamespaceRank < 0 || nextNamespaceRank > MAX_RESERVED_NAMESPACES) {
+			if (nextOrdinaryId <= 0 || nextOrdinaryId > ReferenceCountProof.MAX_NEXT_ID || lastNamespaceOrdinal < 0) {
 				throw new IllegalArgumentException("Invalid format 8 allocation watermarks");
 			}
 		}
@@ -140,23 +47,23 @@ public final class NamespaceIdLayout {
 
 	static AllocationCounters readAllocationCounters(ByteBuffer encoded) {
 		try {
-			long nextOrdinaryRank = readCanonicalUnsigned(encoded);
-			int nextNamespaceRank = Math.toIntExact(readCanonicalUnsigned(encoded));
+			var counters = new AllocationCounters(readCanonicalUnsigned(encoded),
+					Math.toIntExact(readCanonicalUnsigned(encoded)));
 			if (encoded.hasRemaining()) {
 				throw new IllegalArgumentException("Trailing format 8 allocation data");
 			}
-			return new AllocationCounters(nextOrdinaryRank, nextNamespaceRank);
+			return counters;
 		} catch (RuntimeException malformed) {
 			throw new IllegalArgumentException("Malformed format 8 allocation watermarks", malformed);
 		}
 	}
 
 	private static long readCanonicalUnsigned(ByteBuffer encoded) {
-		int position = encoded.position();
-		long value = Varint.readUnsigned(encoded);
-		if (encoded.position() - position != Varint.calcLengthUnsigned(value)) {
-			throw new IllegalArgumentException("Noncanonical format 8 allocation watermark");
+		int start = encoded.position();
+		long result = Varint.readUnsigned(encoded);
+		if (result < 0 || encoded.position() - start != Varint.calcLengthUnsigned(result)) {
+			throw new IllegalArgumentException("Invalid allocation watermark encoding");
 		}
-		return value;
+		return result;
 	}
 }

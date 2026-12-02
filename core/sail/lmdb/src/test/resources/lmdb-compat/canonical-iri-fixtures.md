@@ -2,7 +2,7 @@
 
 Independent binaries built from their original source commits wrote these stores. Existing format-2 and format-7
 generations remain readable and writable in their original layouts. Fresh generations use format 8, with canonical
-IRIs and reserved namespace IDs. The unreleased format 6 is unsupported.
+IRIs and a dedicated type for sequential namespace IDs. The unreleased format 6 is unsupported.
 
 | Asset | Purpose | Original writer | Persisted format | Producer commit |
 | --- | --- | --- | --- | --- |

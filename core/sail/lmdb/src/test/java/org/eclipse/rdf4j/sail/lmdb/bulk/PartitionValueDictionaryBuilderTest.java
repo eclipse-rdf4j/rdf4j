@@ -46,7 +46,7 @@ class PartitionValueDictionaryBuilderTest {
 	Path temporaryDirectory;
 
 	@Test
-	void mapsPredicateAndNamespaceRanksIntoTheCurrentPhysicalLayout() throws Exception {
+	void assignsTypedNamespaceAndUnshiftedPredicateWindow() throws Exception {
 		long memoryBudgetBytes = 1024L * 1024L;
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setInlineLiterals(false);
 		Path directory = Files.createDirectory(temporaryDirectory.resolve("reserved-ranks"));
@@ -68,9 +68,9 @@ class PartitionValueDictionaryBuilderTest {
 		List<PartitionValueDictionary.Entry> entries = new ArrayList<>();
 		dictionary.forEachEntry(entries::add);
 		assertThat(ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encode(predicate)).id()))
-				.isEqualTo(1025L);
+				.isEqualTo(1L);
 		assertThat(ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encode(subject)).id()))
-				.isEqualTo(1089L);
+				.isEqualTo(65L);
 		assertThat(
 				ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encodeNamespace(subject.getNamespace()))
 						.id())).isEqualTo(1L);
@@ -264,7 +264,7 @@ class PartitionValueDictionaryBuilderTest {
 			try (PartitionValueDictionary.PartitionReader reader = dictionary.openPartition(largePartition)) {
 				long largeValueId = reader.lookup(CanonicalTermCodec.encode(largeValue));
 				assertThat(ValueIds.getIdType(largeValueId)).isEqualTo(ValueIds.T_BNODE);
-				assertThat(ValueIds.referenceOrdinal(largeValueId)).isEqualTo(1025L);
+				assertThat(ValueIds.referenceOrdinal(largeValueId)).isEqualTo(1L);
 			}
 		}
 	}
@@ -345,6 +345,21 @@ class PartitionValueDictionaryBuilderTest {
 	}
 
 	@Test
+	void namespaceRangeCanEndAtTheIntLimitWithTrailingEmptyPartitions() throws Exception {
+		long[][] counts = new long[3][ValueIds.T_TRIPLE + 1];
+		counts[0][ValueIds.T_PTR] = Integer.MAX_VALUE - 1L;
+		counts[1][ValueIds.T_PTR] = 1;
+		long[][] starts = PartitionValueDictionaryBuilder.planRanges(counts, true);
+		assertThat(starts[0][ValueIds.T_PTR]).isEqualTo(1L);
+		assertThat(starts[1][ValueIds.T_PTR]).isEqualTo(Integer.MAX_VALUE);
+
+		counts[2][ValueIds.T_PTR] = 1;
+		assertThatThrownBy(() -> PartitionValueDictionaryBuilder.planRanges(counts, true))
+				.isInstanceOf(IOException.class)
+				.hasMessageContaining("namespace");
+	}
+
+	@Test
 	void capsDictionaryMergeFanInByFileDescriptorsAndMemory() {
 		PartitionValueDictionaryBuilder.MergeFanInPlan descriptorLimited = PartitionValueDictionaryBuilder
 				.planMergeFanIn(20, 20L, 6, Long.MAX_VALUE, BulkCodec.NONE, 128L);
@@ -417,7 +432,7 @@ class PartitionValueDictionaryBuilderTest {
 
 		PartitionValueDictionary.Entry predicateEntry = findEntry(entries, CanonicalTermCodec.encode(predicate));
 		assertThat(ValueIds.referenceOrdinal(predicatePlan.idFor(predicateEntry.key()))).isEqualTo(1L);
-		assertThat(ValueIds.getValue(predicateEntry.id())).isEqualTo(1025L);
+		assertThat(ValueIds.getValue(predicateEntry.id())).isEqualTo(1L);
 
 		byte[] namespaceKey = CanonicalTermCodec.encodeNamespace(shared.getNamespace());
 		PartitionValueDictionary.Entry namespaceEntry = findEntry(entries, namespaceKey);

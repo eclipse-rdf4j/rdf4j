@@ -217,7 +217,7 @@ class LmdbLegacyReferenceCountRepairTest {
 
 	@ParameterizedTest
 	@ValueSource(ints = { LmdbStoreFormat.LEGACY_VERSION, LmdbStoreFormat.CANONICAL_IRI_VERSION,
-			LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION })
+			LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION })
 	void ongoingCountsRemainCorrectAndOptedInRecoveryRepairsHistoricalCounts(int version) throws Exception {
 		boolean legacy = version == LmdbStoreFormat.LEGACY_VERSION;
 		if (legacy) {
@@ -270,7 +270,7 @@ class LmdbLegacyReferenceCountRepairTest {
 					LmdbCompatibilityFixtures.nativeGet(directory, "ref_counts", new byte[] { 0 }));
 		}
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", ReferenceCountProof.KEY))
-				.hasSize(version == LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION
+				.hasSize(version == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION
 						? ReferenceCountProof.NAMESPACE_LAYOUT_BYTES
 						: ReferenceCountProof.BYTES);
 	}

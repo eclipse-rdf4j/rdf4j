@@ -14,55 +14,52 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.Test;
 
 class NamespaceIdLayoutTest {
 
 	@Test
-	void mapsEveryReservedSlotAndTheOrdinaryPageBoundaries() {
-		int reserved = 0;
-		long ordinary = 0;
-		for (int page = 4; page <= 98_304; page++) {
-			long first = (long) (page - 4) * 1024 + 1;
-			int band = (31 - Integer.numberOfLeadingZeros(page)) / 2;
-			if (page % (1 << band) == 0) {
-				for (int slot = 0; slot < 1024; slot++) {
-					long ordinal = first + slot;
-					assertEquals(reserved, NamespaceIdLayout.reservedRank(ordinal));
-					assertEquals(ordinal, NamespaceIdLayout.namespaceOrdinal(reserved));
-					reserved++;
-				}
-				assertEquals(ordinary, NamespaceIdLayout.ordinaryRankAtOrBelow(first + 1023));
-			} else {
-				assertEquals(-1, NamespaceIdLayout.reservedRank(first));
-				assertEquals(-1, NamespaceIdLayout.reservedRank(first + 1023));
-				assertEquals(first, NamespaceIdLayout.ordinaryOrdinal(ordinary + 1));
-				ordinary += 1024;
-				assertEquals(first + 1023, NamespaceIdLayout.ordinaryOrdinal(ordinary));
-				assertEquals(ordinary, NamespaceIdLayout.ordinaryRankAtOrBelow(first + 1023));
-			}
+	void typedOwnerKeysSortInOrdinalOrderBeforeOrdinaryOwners() {
+		long first = NamespaceIdLayout.idForRank(0);
+		long last = NamespaceIdLayout.idForRank(Integer.MAX_VALUE - 1);
+		byte[] firstKey = ValueStoreRecordCodec.idKey(first);
+		byte[] lastKey = ValueStoreRecordCodec.idKey(last);
+		byte[] ordinaryKey = ValueStoreRecordCodec.idKey(ValueIds.createId(ValueIds.T_URI, 1));
+		assertTrue(Arrays.compareUnsigned(firstKey, lastKey) < 0);
+		assertTrue(Arrays.compareUnsigned(lastKey, ordinaryKey) < 0);
+		ByteBuffer key = ByteBuffer.wrap(lastKey);
+		assertTrue(ValueStoreRecordCodec.isNamespaceIdKey(key));
+		assertEquals(ValueStoreRecordCodec.ID_KEY, key.get());
+		assertEquals(last, ValueStoreRecordCodec.readIdKeyPayload(key));
+		assertEquals(0, key.remaining());
+	}
+
+	@Test
+	void mapsOnlyTypedPositiveIntOrdinals() {
+		for (int ordinal : new int[] { 1, 1024, 1025, 912_384, 912_385, Integer.MAX_VALUE }) {
+			long id = NamespaceIdLayout.idForRank(ordinal - 1);
+			assertEquals(ordinal, NamespaceIdLayout.ordinal(id));
+			assertEquals(ordinal - 1, NamespaceIdLayout.rank(id));
+			assertEquals(ValueIds.T_NAMESPACE, ValueIds.getIdType(id));
 		}
-		assertEquals(912_384, reserved);
-		assertEquals(100_660_224, NamespaceIdLayout.namespaceOrdinal(reserved - 1));
-		assertEquals(100_660_225, NamespaceIdLayout.ordinaryOrdinal(ordinary + 1));
-		assertEquals(1025, NamespaceIdLayout.namespaceOrdinalForRank((long) reserved + 1));
-		assertEquals(-1, NamespaceIdLayout.reservedRank(100_660_225L));
-		assertEquals((1L << 56) - 1, NamespaceIdLayout.ordinaryOrdinal(NamespaceIdLayout.MAX_ORDINARY_RANK));
-		assertThrows(IllegalArgumentException.class, () -> NamespaceIdLayout.namespaceOrdinal(-1));
-		assertThrows(IllegalArgumentException.class, () -> NamespaceIdLayout.ordinaryOrdinal(0));
+		assertThrows(IllegalArgumentException.class, () -> NamespaceIdLayout.ordinal(0));
 		assertThrows(IllegalArgumentException.class,
-				() -> NamespaceIdLayout.ordinaryOrdinal(NamespaceIdLayout.MAX_ORDINARY_RANK + 1));
+				() -> NamespaceIdLayout.ordinal(ValueIds.createId(ValueIds.T_URI, 1)));
+		assertThrows(IllegalArgumentException.class,
+				() -> NamespaceIdLayout.ordinal(ValueIds.createId(ValueIds.T_NAMESPACE, (long) Integer.MAX_VALUE + 1)));
 	}
 
 	@Test
 	void bothWatermarksAreCanonicalAndTransactionBound() {
 		var counters = new NamespaceIdLayout.AllocationCounters(24_319L, 90_004);
 		ByteBuffer record = ByteBuffer.allocate(NamespaceIdLayout.MAX_COUNTER_BYTES);
-		Varint.writeUnsigned(record, counters.nextOrdinaryRank());
-		Varint.writeUnsigned(record, counters.nextNamespaceRank());
+		Varint.writeUnsigned(record, counters.nextOrdinaryId());
+		Varint.writeUnsigned(record, counters.lastNamespaceOrdinal());
 		assertEquals(counters, NamespaceIdLayout.readAllocationCounters(record.flip()));
 		assertThrows(IllegalArgumentException.class,
 				() -> NamespaceIdLayout.readAllocationCounters(ByteBuffer.wrap(new byte[] { 1 })));

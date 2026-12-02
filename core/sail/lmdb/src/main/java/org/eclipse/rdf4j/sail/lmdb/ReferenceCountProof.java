@@ -27,7 +27,7 @@ final class ReferenceCountProof {
 	static final long MAX_NEXT_ID = 1L << 56;
 	private static final int MAGIC = 0x52434558; // RCEX
 	private static final byte SCHEMA = 1;
-	private static final byte NAMESPACE_LAYOUT_SCHEMA = 2;
+	private static final byte NAMESPACE_LAYOUT_SCHEMA = 3;
 	// Counts active scalar-owner namespace/datatype dependencies and three child edges of each live SPOC term.
 	private static final byte OWNER_GRAPH_ALGORITHM = 1;
 
@@ -42,7 +42,7 @@ final class ReferenceCountProof {
 	}
 
 	static byte[] encode(byte[] generation, long transactionId, NamespaceIdLayout.AllocationCounters counters) {
-		return encode(generation, transactionId, counters.nextOrdinaryRank(), counters.nextNamespaceRank());
+		return encode(generation, transactionId, counters.nextOrdinaryId(), counters.lastNamespaceOrdinal());
 	}
 
 	private static byte[] encode(byte[] generation, long transactionId, long nextId, int namespaceRank) {

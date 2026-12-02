@@ -68,7 +68,7 @@ class LmdbNativeFormatFenceTest {
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
 			assertThat(fence)
 					.as("the native catalog must identify its writer before the first bulk record")
-					.containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION);
+					.containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION, (byte) ValueIds.T_NAMESPACE);
 		} finally {
 			values.close();
 		}
@@ -77,12 +77,12 @@ class LmdbNativeFormatFenceTest {
 	@Test
 	void newFenceSurvivesClearGcAndReopen() throws Exception {
 		createStore(true);
-		assertThat(readFence()).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION);
+		assertThat(readFence()).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION, (byte) ValueIds.T_NAMESPACE);
 		writeMetadata((byte) 127, new byte[] { 42 });
 		LmdbStore store = new LmdbStore(directory.toFile(), config());
 		store.init();
 		store.shutDown();
-		assertThat(readFence()).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION);
+		assertThat(readFence()).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION, (byte) ValueIds.T_NAMESPACE);
 		assertThat(readMetadata((byte) 127)).containsExactly((byte) 42);
 	}
 
@@ -93,7 +93,7 @@ class LmdbNativeFormatFenceTest {
 		LmdbStoreFormat format = LmdbStoreFormat.forNewStore(config);
 		format.initializeProperties(properties);
 		BNode node = SimpleValueFactory.getInstance().createBNode("fenced");
-		long id = ValueIds.createId(ValueIds.T_BNODE, NamespaceIdLayout.ordinaryOrdinal(11L));
+		long id = ValueIds.createId(ValueIds.T_BNODE, 11L);
 		byte[] data = ValueStoreRecordCodec.bnodeData(node);
 		List<ValueStore.BulkRecord> records = new ArrayList<>(List.of(
 				new ValueStore.BulkRecord(data, ValueStoreRecordCodec.idKey(id)),
@@ -107,7 +107,7 @@ class LmdbNativeFormatFenceTest {
 			assertThat(values.getValue(id)).isEqualTo(node);
 			assertThat(values.getId(node, false)).isEqualTo(id);
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
-			assertThat(fence).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION);
+			assertThat(fence).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION, (byte) ValueIds.T_NAMESPACE);
 		} finally {
 			values.close();
 		}
@@ -122,7 +122,7 @@ class LmdbNativeFormatFenceTest {
 			assertThat(values.getFormat().usesCoreDatatypeLiteralReferences()).isTrue();
 			assertThat(values.getFormat().getVersion()).isEqualTo(LmdbStoreFormat.CURRENT_VERSION);
 			byte[] fence = values.getTxnManager().doWithPriority((stack, txn) -> readFence(stack, txn));
-			assertThat(fence).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION);
+			assertThat(fence).containsExactly((byte) LmdbStoreFormat.CURRENT_VERSION, (byte) ValueIds.T_NAMESPACE);
 			var literal = SimpleValueFactory.getInstance().createLiteral("fresh prepared dictionary identity");
 			values.startTransaction(true);
 			ValueStore.FreshValueSession session = values.startFreshValueSessionIfEmpty();
@@ -155,7 +155,8 @@ class LmdbNativeFormatFenceTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "false,-1", "true,-1", "false,2", "true,2", "false,6", "true,6", "false,7", "true,7", "false,99",
+	@CsvSource({ "false,-1", "true,-1", "false,2", "true,2", "false,6", "true,6", "false,7", "true,7", "false,8",
+			"true,8", "false,99",
 			"true,99" })
 	void missingOrInconsistentNativeFenceRejectsBeforeMutation(boolean clear, int marker) throws Exception {
 		createStore(clear);

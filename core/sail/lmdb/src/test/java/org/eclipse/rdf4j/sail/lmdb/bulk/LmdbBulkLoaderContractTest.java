@@ -1155,13 +1155,13 @@ class LmdbBulkLoaderContractTest {
 		Map<String, Long> ids = readValueIds(target, config);
 		long id = ids.get(popularPredicate);
 		assertThat(ValueIds.getIdType(id)).isEqualTo(ValueIds.T_URI);
-		assertThat(ValueIds.getValue(id)).isEqualTo(1025L);
+		assertThat(ValueIds.getValue(id)).isEqualTo(1L);
 		var window = rarePredicates.stream()
 				.mapToLong(iri -> ValueIds.referenceOrdinal(ids.get(iri)))
-				.filter(ordinal -> ordinal <= 1088L)
+				.filter(ordinal -> ordinal <= 64L)
 				.sorted()
 				.toArray();
-		assertThat(window).containsExactly(LongStream.rangeClosed(1026L, 1088L).toArray());
+		assertThat(window).containsExactly(LongStream.rangeClosed(2L, 64L).toArray());
 	}
 
 	@Test

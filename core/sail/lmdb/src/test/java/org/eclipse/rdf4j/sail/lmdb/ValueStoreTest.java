@@ -475,9 +475,9 @@ public class ValueStoreTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "7,1", "8,1025" })
-	public void assignedFreshValuesReserveLowUriIdsForPredicatesAcrossCommits(int format, long firstOrdinal)
-			throws Exception {
+	@ValueSource(ints = { 7, 8 })
+	public void assignedFreshValuesReserveLowUriIdsForPredicatesAcrossCommits(int format) throws Exception {
+		long firstOrdinal = 1;
 		File valuesDir = createPredicateFormatStore(format);
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		IRI firstSubject = valueFactory.createIRI("urn:reserved:subject:1");
@@ -519,9 +519,9 @@ public class ValueStoreTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "7,1", "8,1025" })
-	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence(int format, long firstOrdinal)
-			throws Exception {
+	@ValueSource(ints = { 7, 8 })
+	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence(int format) throws Exception {
+		long firstOrdinal = 1;
 		createPredicateFormatStore(format);
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Value[] values = new Value[67];

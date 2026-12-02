@@ -269,13 +269,7 @@ final class RetiredValueIdStore {
 					return LmdbStoreFormat.LEGACY_VERSION;
 				}
 				E(result);
-				ByteBuffer encoded = value.mv_data();
-				if (encoded.remaining() != 1
-						|| !LmdbStoreFormat
-								.isSupportedModernVersion(Byte.toUnsignedInt(encoded.get(encoded.position())))) {
-					throw new IOException("Unsupported ValueStore native format fence");
-				}
-				return Byte.toUnsignedInt(encoded.get(encoded.position()));
+				return decodeFormatFence(value.mv_data());
 			});
 		} finally {
 			if (environment != 0L) {
@@ -312,13 +306,24 @@ final class RetiredValueIdStore {
 				return;
 			}
 			E(rc);
-			ByteBuffer encodedFormat = value.mv_data();
-			if (format.isLegacy() || encodedFormat.remaining() != 1
-					|| encodedFormat.get(encodedFormat.position()) != format.getVersion()) {
+			if (format.isLegacy() || decodeFormatFence(value.mv_data()) != format.getVersion()) {
 				throw new IOException("ValueStore native format fence does not agree with LmdbStore format "
 						+ format.getVersion());
 			}
 		}
+	}
+
+	private static int decodeFormatFence(ByteBuffer encoded) throws IOException {
+		ByteBuffer bytes = encoded.duplicate();
+		if (bytes.hasRemaining()) {
+			int version = Byte.toUnsignedInt(bytes.get());
+			if (version == LmdbStoreFormat.CANONICAL_IRI_VERSION && !bytes.hasRemaining()
+					|| version == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION && bytes.remaining() == 1
+							&& bytes.get() == ValueIds.T_NAMESPACE) {
+				return version;
+			}
+		}
+		throw new IOException("Unsupported ValueStore native format fence");
 	}
 
 	private static void validateMissingFormatFence(LmdbStoreFormat format, boolean newNativeGeneration)
@@ -337,9 +342,15 @@ final class RetiredValueIdStore {
 		int metadata = openDatabaseWithTxn(txn, "gc_meta", MDB_CREATE);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			MDBVal key = MDBVal.calloc(stack).mv_data(stack.bytes(new byte[] { FORMAT_KEY }));
-			MDBVal value = MDBVal.calloc(stack).mv_data(stack.bytes(new byte[] { (byte) format.getVersion() }));
+			MDBVal value = MDBVal.calloc(stack).mv_data(stack.bytes(formatFence(format.getVersion())));
 			E(mdb_put(txn, metadata, key, value, MDB_NOOVERWRITE));
 		}
+	}
+
+	static byte[] formatFence(int version) {
+		return version == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION
+				? new byte[] { (byte) version, ValueIds.T_NAMESPACE }
+				: new byte[] { (byte) version };
 	}
 
 	private static void syncBootEpoch(long env) throws IOException {

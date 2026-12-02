@@ -176,7 +176,7 @@ class FreshValueReservationTest {
 	}
 
 	@ParameterizedTest
-	@ValueSource(ints = { LmdbStoreFormat.CANONICAL_IRI_VERSION, LmdbStoreFormat.RESERVED_NAMESPACE_IDS_VERSION })
+	@ValueSource(ints = { LmdbStoreFormat.CANONICAL_IRI_VERSION, LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION })
 	void sharedDatatypeNamespaceIsReservedOncePerNativeTree(int version) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setAutoGrow(true)
 				.setValueDBSize(64L * 1024)
@@ -220,7 +220,7 @@ class FreshValueReservationTest {
 			}
 			assertTrue(requiredBytes > baselineRequiredBytes, "the longer namespace must contribute native bytes");
 			// Each native tree that stores the shared namespace contributes one UTF-8 payload and page rounding.
-			int namespaceCopies = store.getFormat().usesReservedNamespaceIds() ? 2 : 1;
+			int namespaceCopies = store.getFormat().usesTypedNamespaceIds() ? 2 : 1;
 			long namespaceDeltaBound = namespaceCopies * (ValueStore.utf8LengthUpperBound(namespace)
 					- ValueStore.utf8LengthUpperBound(shortNamespace) + 2L * pageSize(store));
 			assertTrue(requiredBytes - baselineRequiredBytes <= namespaceDeltaBound,

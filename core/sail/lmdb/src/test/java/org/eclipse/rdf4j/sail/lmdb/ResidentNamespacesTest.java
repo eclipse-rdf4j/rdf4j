@@ -35,6 +35,8 @@ class ResidentNamespacesTest {
 		builder.put(1023, utf8("urn:α😀:"));
 		builder.put(1024, utf8("urn:é:"));
 		builder.put(912_383, utf8("urn:é:"));
+		builder.put(912_384, utf8("urn:past-old-cap:"));
+		builder.put(Integer.MAX_VALUE - 1, utf8("urn:last:"));
 		builder.put(41, utf8("urn:?:"));
 		builder.put(42, utf8(""));
 		ResidentNamespaces view = builder.build();
@@ -45,13 +47,16 @@ class ResidentNamespacesTest {
 		assertEquals(1023, view.find(utf8("skipurn:α😀:suffix"), 4, utf8("urn:α😀:").length));
 		assertEquals(1024, view.find("urn:é:"));
 		assertEquals(912_383, view.find("urn:é:"));
+		assertEquals(912_384, view.find("urn:past-old-cap:"));
+		assertEquals(Integer.MAX_VALUE - 1, view.find("urn:last:"));
+		assertEquals("urn:last:", view.get(Integer.MAX_VALUE - 1));
 		assertEquals(41, view.find("urn:\ud800:"));
 		assertEquals(42, view.find(""));
 		assertEquals(-1, view.find("urn:α😀"));
 		assertEquals(-1, view.find("urn:α😀:leaf"));
 		assertNull(view.get(-1));
-		assertNull(view.get(912_384));
-		assertThrows(IndexOutOfBoundsException.class, () -> builder.put(912_384, utf8("urn:invalid:")));
+		assertNull(view.get(Integer.MAX_VALUE));
+		assertThrows(IndexOutOfBoundsException.class, () -> builder.put(Integer.MAX_VALUE, utf8("urn:invalid:")));
 		assertThrows(IllegalArgumentException.class, () -> builder.put(64, new byte[] { (byte) 0xC0, (byte) 0x80 }));
 		assertThrows(IllegalArgumentException.class, () -> builder.put(64, utf8("urn:copy:")));
 		assertNull(builder.get(64));

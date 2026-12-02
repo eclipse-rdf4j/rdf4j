@@ -41,6 +41,10 @@ public class ValueIds {
 	@Experimental
 	public static final int T_CORE_LITERAL = 5;
 
+	/** Internal reference to an IRI namespace in format 8. */
+	@Experimental
+	public static final int T_NAMESPACE = 6;
+
 	/** Compact RDF term-kind codes used by primitive adjacency batches. */
 	@Experimental
 	public static final int TERM_KIND_UNKNOWN = 0;
@@ -334,7 +338,7 @@ public class ValueIds {
 			return TERM_KIND_LITERAL;
 		}
 		return switch (getIdType(id)) {
-		case T_PTR -> TERM_KIND_POINTER;
+		case T_PTR, T_NAMESPACE -> TERM_KIND_POINTER;
 		case T_URI -> TERM_KIND_IRI;
 		case T_LITERAL, T_CORE_LITERAL -> TERM_KIND_LITERAL;
 		case T_BNODE -> TERM_KIND_BNODE;

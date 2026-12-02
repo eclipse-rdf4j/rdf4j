@@ -38,8 +38,8 @@ class LmdbCanonicalIriFormatPolicyTest {
 
 	@Test
 	void freshStandaloneAndOwningGenerationsUseReservedNamespaces() {
-		assertThat(LmdbStoreFormat.forNewStore(config()).usesReservedNamespaceIds()).isTrue();
-		assertThat(LmdbStoreFormat.fromProperties(new StoreProperties(), config()).usesReservedNamespaceIds()).isTrue();
+		assertThat(LmdbStoreFormat.forNewStore(config()).usesTypedNamespaceIds()).isTrue();
+		assertThat(LmdbStoreFormat.fromProperties(new StoreProperties(), config()).usesTypedNamespaceIds()).isTrue();
 	}
 
 	@Test
@@ -211,7 +211,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		store.init();
 		try {
 			assertThat(store.getFormat().getVersion()).isEqualTo(version);
-			assertThat(store.getFormat().usesReservedNamespaceIds()).isEqualTo(version == 8);
+			assertThat(store.getFormat().usesTypedNamespaceIds()).isEqualTo(version == 8);
 			try (NotifyingSailConnection connection = store.getConnection()) {
 				var values = SimpleValueFactory.getInstance();
 				connection.begin();
@@ -235,7 +235,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		}
 		assertThat(readProperties().getVersion()).isEqualTo(Integer.toString(version));
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", new byte[] { 3 }))
-				.isEqualTo(version == 2 ? null : new byte[] { (byte) version });
+				.isEqualTo(expectedNativeFence(version));
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config());
 		reopened.init();
 		try {
@@ -285,7 +285,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		try {
 			assertThat(values.getFormat().getVersion()).isEqualTo(version);
 			assertThat(values.getFormat().usesCanonicalIriEncoding()).isEqualTo(version != 2);
-			assertThat(values.getFormat().usesReservedNamespaceIds()).isEqualTo(version == 8);
+			assertThat(values.getFormat().usesTypedNamespaceIds()).isEqualTo(version == 8);
 			assertThat(values.getId(value)).isEqualTo(id);
 			assertThat(values.getValue(id).stringValue()).isEqualTo(value.stringValue());
 		} finally {
@@ -399,7 +399,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 		}
 		assertThat(readProperties().getVersion()).isEqualTo(Integer.toString(version));
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, "gc_meta", new byte[] { 3 }))
-				.containsExactly((byte) version);
+				.containsExactly(expectedNativeFence(version));
 	}
 
 	@ParameterizedTest
@@ -447,6 +447,14 @@ class LmdbCanonicalIriFormatPolicyTest {
 		properties.setProperty(StoreProperties.VERSION_KEY, Integer.toString(unsupportedVersion));
 		LmdbCompatibilityFixtures.save(directory, properties);
 		assertRejectedWithoutMutation();
+	}
+
+	private static byte[] expectedNativeFence(int version) {
+		return switch (version) {
+		case 2 -> null;
+		case 8 -> new byte[] { 8, ValueIds.T_NAMESPACE };
+		default -> new byte[] { (byte) version };
+		};
 	}
 
 	private void assertRejectedWithoutMutation() throws Exception {

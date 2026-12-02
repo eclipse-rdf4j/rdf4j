@@ -30,15 +30,15 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 /**
  * Immutable persisted value identity and writer capabilities, resolved before either native environment is opened.
  * Version 2 retains the 6.1.0-compatible representation. Versions 7 and 8 use a single lexical IRI split, and version 8
- * reserves low dictionary ordinals for namespaces. Opening or clearing an existing generation preserves its format.
+ * assigns namespaces their own sequential ID type. Opening or clearing an existing generation preserves its format.
  */
 @InternalUseOnly
 public final class LmdbStoreFormat {
 
 	public static final int LEGACY_VERSION = 2;
 	public static final int CANONICAL_IRI_VERSION = 7;
-	public static final int RESERVED_NAMESPACE_IDS_VERSION = 8;
-	public static final int CURRENT_VERSION = RESERVED_NAMESPACE_IDS_VERSION;
+	public static final int TYPED_NAMESPACE_IDS_VERSION = 8;
+	public static final int CURRENT_VERSION = TYPED_NAMESPACE_IDS_VERSION;
 
 	// LocalRepositoryManager commits this Turtle configuration before assigning the same directory to a Sail.
 	// Its .part file is uncommitted metadata and is deliberately not accepted as a fresh generation.
@@ -80,7 +80,7 @@ public final class LmdbStoreFormat {
 	}
 
 	public static boolean isSupportedModernVersion(int version) {
-		return version == CANONICAL_IRI_VERSION || version == RESERVED_NAMESPACE_IDS_VERSION;
+		return version == CANONICAL_IRI_VERSION || version == TYPED_NAMESPACE_IDS_VERSION;
 	}
 
 	static boolean isSupportedModernVersion(String encodedVersion) {
@@ -270,9 +270,13 @@ public final class LmdbStoreFormat {
 		return isSupportedModernVersion(version);
 	}
 
-	/** The namespace ordinal reservation is fixed when a generation is first written. */
-	public boolean usesReservedNamespaceIds() {
-		return version == RESERVED_NAMESPACE_IDS_VERSION;
+	/** Whether this generation stores namespaces with their own dictionary ID type. */
+	public boolean usesTypedNamespaceIds() {
+		return version == TYPED_NAMESPACE_IDS_VERSION;
+	}
+
+	public int namespaceIdType() {
+		return usesTypedNamespaceIds() ? ValueIds.T_NAMESPACE : ValueIds.T_PTR;
 	}
 
 	public boolean inlinesLiterals() {

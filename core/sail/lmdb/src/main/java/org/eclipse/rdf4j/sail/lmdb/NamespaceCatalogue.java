@@ -32,9 +32,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.BitSet;
 import java.util.zip.CRC32C;
 
+import org.eclipse.collections.impl.set.mutable.primitive.IntHashSet;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
@@ -43,12 +43,11 @@ import org.lwjgl.util.lmdb.MDBVal;
 final class NamespaceCatalogue {
 	static final String DATABASE_NAME = "namespaces_v8";
 	private static final int HEADER = -1;
-	private static final long OVERFLOW_FINGERPRINT = 0x71ef0b536ac83df6L;
-	static final int HEADER_BYTES = Integer.BYTES + 2 * Long.BYTES + 1;
+	static final int HEADER_BYTES = Integer.BYTES + 2 * Long.BYTES;
 	private int dbi;
 	private volatile View current;
 
-	record View(long transaction, ResidentNamespaces names, int count, long fingerprint, boolean overflow) {
+	record View(long transaction, ResidentNamespaces names, int count, long fingerprint) {
 	}
 
 	void close() {
@@ -67,7 +66,7 @@ final class NamespaceCatalogue {
 	synchronized void advanceAfterMaintenance(long previousId, long committedId) {
 		View view = current;
 		if (view != null && view.transaction == previousId) {
-			current = new View(committedId, view.names, view.count, view.fingerprint, view.overflow);
+			current = new View(committedId, view.names, view.count, view.fingerprint);
 		}
 	}
 
@@ -105,7 +104,7 @@ final class NamespaceCatalogue {
 
 	Edit rebuild(long txn) throws IOException {
 		E(mdb_drop(txn, dbi, false));
-		return new Edit(new View(0, ResidentNamespaces.empty(), 0, 0L, false));
+		return new Edit(new View(0, ResidentNamespaces.empty(), 0, 0L));
 	}
 
 	private Edit load(long txn) throws IOException {
@@ -136,14 +135,13 @@ final class NamespaceCatalogue {
 						}
 						long transaction = value.getLong();
 						long savedFingerprint = value.getLong();
-						byte overflow = value.get();
-						if (transaction <= 0 || transaction > mdb_txn_id(txn) || (overflow != 0 && overflow != 1)
-								|| savedFingerprint != certificate(transaction, fingerprint, overflow == 1)) {
+						if (transaction <= 0 || transaction > mdb_txn_id(txn)
+								|| savedFingerprint != certificate(transaction, fingerprint)) {
 							return null;
 						}
-						result = new View(transaction, builder.build(), count, fingerprint, overflow == 1);
+						result = new View(transaction, builder.build(), count, fingerprint);
 					} else {
-						if (rank < 0 || rank >= NamespaceIdLayout.MAX_RESERVED_NAMESPACES) {
+						if (rank < 0 || rank >= Integer.MAX_VALUE) {
 							return null;
 						}
 						byte[] bytes = new byte[Math.toIntExact(data.mv_size())];
@@ -170,8 +168,8 @@ final class NamespaceCatalogue {
 		}
 	}
 
-	private static long certificate(long transaction, long fingerprint, boolean overflow) {
-		return Long.rotateLeft(transaction, 17) ^ fingerprint ^ (overflow ? OVERFLOW_FINGERPRINT : 0L);
+	private static long certificate(long transaction, long fingerprint) {
+		return Long.rotateLeft(transaction, 17) ^ fingerprint;
 	}
 
 	private static long entryHash(int rank, byte[] bytes) {
@@ -188,7 +186,6 @@ final class NamespaceCatalogue {
 		private ResidentNamespaces.Builder updates;
 		private int count;
 		private long fingerprint;
-		private boolean overflow;
 		private boolean dirty;
 		private ResidentNamespaces prepared;
 
@@ -196,7 +193,6 @@ final class NamespaceCatalogue {
 			this.base = base;
 			count = base.count;
 			fingerprint = base.fingerprint;
-			overflow = base.overflow;
 		}
 
 		private ResidentNamespaces.Builder updates() {
@@ -218,27 +214,14 @@ final class NamespaceCatalogue {
 			return base.transaction;
 		}
 
-		BitSet populatedRanks() {
-			BitSet ranks = new BitSet();
-			base.names.forEachWithPrefix(new byte[0], 0, 0, ranks::set);
+		IntHashSet populatedRanks() {
+			IntHashSet ranks = new IntHashSet();
+			base.names.forEachWithPrefix(new byte[0], 0, 0, ranks::add);
 			return ranks;
 		}
 
-		void allowOverflow() {
-			dirty |= !overflow;
-			overflow = true;
-		}
-
-		boolean hasOverflow() {
-			return overflow;
-		}
-
 		void put(long txn, long id, byte[] record) throws IOException {
-			int rank = NamespaceIdLayout.reservedRank(ValueIds.getValue(id));
-			if (rank < 0) {
-				allowOverflow();
-				return;
-			}
+			int rank = NamespaceIdLayout.rank(id);
 			byte[] bytes = Arrays.copyOfRange(record, 1, record.length);
 			String old = get(rank);
 			updates().put(rank, bytes);
@@ -260,10 +243,7 @@ final class NamespaceCatalogue {
 		}
 
 		void remove(long txn, long id) throws IOException {
-			int rank = NamespaceIdLayout.reservedRank(ValueIds.getValue(id));
-			if (rank < 0) {
-				return;
-			}
+			int rank = NamespaceIdLayout.rank(id);
 			String old = get(rank);
 			if (old == null) {
 				throw new IOException("Missing live namespace catalogue rank " + rank);
@@ -284,8 +264,7 @@ final class NamespaceCatalogue {
 					long transaction = mdb_txn_id(txn);
 					header.putInt(count)
 							.putLong(transaction)
-							.putLong(certificate(transaction, fingerprint, overflow))
-							.put((byte) (overflow ? 1 : 0))
+							.putLong(certificate(transaction, fingerprint))
 							.flip();
 					E(mdb_put(txn, dbi, rankKey(stack, HEADER), MDBVal.calloc(stack).mv_data(header), 0));
 				}
@@ -294,7 +273,7 @@ final class NamespaceCatalogue {
 		}
 
 		private View view(long committedId) {
-			return new View(committedId, prepared == null ? base.names : prepared, count, fingerprint, overflow);
+			return new View(committedId, prepared == null ? base.names : prepared, count, fingerprint);
 		}
 	}
 

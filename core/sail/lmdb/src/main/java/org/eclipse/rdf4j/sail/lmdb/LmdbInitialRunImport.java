@@ -377,7 +377,7 @@ final class LmdbInitialRunImport implements Closeable {
 		if (format == null || !format.usesCanonicalIriEncoding()) {
 			throw new IllegalArgumentException("Initial import requires a canonical LmdbStore format");
 		}
-		return format.usesReservedNamespaceIds() ? MARKER_FILE_NAME : FORMAT_SEVEN_MARKER_FILE_NAME;
+		return format.usesTypedNamespaceIds() ? MARKER_FILE_NAME : FORMAT_SEVEN_MARKER_FILE_NAME;
 	}
 
 	private static long saturatedMultiply(long left, long right) {

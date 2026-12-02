@@ -147,10 +147,10 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 	}
 
 	@Test
-	void repairsCorruptOverflowCertificateBeforeLexicalLookup() throws Exception {
+	void repairsCorruptCertificateForNamespaceAboveFormerCap() throws Exception {
 		IRI iri = Values.iri("urn:over:item");
-		long namespaceId = ValueIds.createId(ValueIds.T_PTR, NamespaceIdLayout.ordinaryOrdinal(1L));
-		long iriId = ValueIds.createId(ValueIds.T_URI, NamespaceIdLayout.ordinaryOrdinal(2L));
+		long namespaceId = ValueIds.createId(ValueIds.T_NAMESPACE, 912_385L);
+		long iriId = ValueIds.createId(ValueIds.T_URI, 2L);
 		try (var store = open()) {
 			byte[] namespaceData = ValueStoreRecordCodec.namespaceData(iri.getNamespace());
 			byte[] iriData = ValueStoreRecordCodec.iriData(iri, namespaceId, store.getFormat());
@@ -168,9 +168,8 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 		}
 		byte[] headerKey = key(-1);
 		byte[] header = LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME, headerKey);
-		assertThat(header[header.length - 1]).isEqualTo((byte) 1);
 		byte[] corrupted = header.clone();
-		corrupted[corrupted.length - 1] = 0;
+		corrupted[corrupted.length - 1] ^= 1;
 		LmdbCompatibilityFixtures.nativePut(directory, NamespaceCatalogue.DATABASE_NAME, headerKey, corrupted);
 		try (var repaired = open()) {
 			assertThat(repaired.getId(iri, false)).isEqualTo(iriId);
@@ -179,7 +178,7 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 		byte[] repairedHeader = LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME,
 				headerKey);
 		assertThat(repairedHeader).hasSameSizeAs(header);
-		assertThat(repairedHeader[repairedHeader.length - 1]).isEqualTo((byte) 1);
+		assertThat(repairedHeader).isNotEqualTo(corrupted);
 	}
 
 	@Test
@@ -253,7 +252,7 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 
 	private static byte[] namespaceKey(ValueStore store, long id) throws IOException {
 		long namespaceId = store.getRecordView(id).namespaceId();
-		int rank = NamespaceIdLayout.reservedRank(ValueIds.referenceOrdinal(namespaceId));
+		int rank = NamespaceIdLayout.rank(namespaceId);
 		assertThat(rank).isNotNegative();
 		return key(rank);
 	}
