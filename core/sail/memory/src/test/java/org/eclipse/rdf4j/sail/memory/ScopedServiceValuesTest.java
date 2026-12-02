@@ -35,6 +35,8 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.SKOSXL;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BooleanQuery;
 import org.eclipse.rdf4j.query.QueryParseOptions;
@@ -60,6 +62,49 @@ import com.sun.net.httpserver.HttpServer;
 class ScopedServiceValuesTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void constructsVersionedPreferredLabelIriFromCurrentInput() throws IOException {
+		try (var fixture = new QueryEndpointPair(); var connection = fixture.client.getConnection()) {
+			IRI graph = iri("g1");
+			IRI resource = iri("s1");
+			IRI label = iri("prefLabel");
+			Literal preferred = VF.createLiteral("preferred");
+			try (var data = fixture.queryEndpoint.getConnection()) {
+				data.add(resource, SKOSXL.PREF_LABEL, label, graph);
+				data.add(label, RDF.TYPE, SKOSXL.LABEL, graph);
+				data.add(label, SKOSXL.LITERAL_FORM, preferred, graph);
+			}
+			TupleQuery query = connection.prepareTupleQuery("""
+					PREFIX skosxl: <http://www.w3.org/2008/05/skos-xl#>
+					PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+					SELECT * WHERE {
+					  GRAPH ?graph {
+					    ?resource skosxl:prefLabel ?prefLabel .
+					    ?prefLabel ?prefP ?prefO .
+					    FILTER(?prefP != rdf:type)
+					    BIND(IRI(CONCAT(STR(?prefLabel), "_", ?versionId)) AS ?versionedPrefLabel)
+					  }
+					}
+					""");
+			for (String revision : List.of("v1", "v42")) {
+				query.setBinding("versionId", VF.createLiteral(revision));
+				var expected = new MapBindingSet(6);
+				expected.addBinding("graph", graph);
+				expected.addBinding("resource", resource);
+				expected.addBinding("prefLabel", label);
+				expected.addBinding("prefP", SKOSXL.LITERAL_FORM);
+				expected.addBinding("prefO", preferred);
+				expected.addBinding("versionedPrefLabel", iri("prefLabel_" + revision));
+				try (var result = query.evaluate()) {
+					assertThat(result.getBindingNames()).containsExactlyInAnyOrder(
+							"graph", "resource", "prefLabel", "prefP", "prefO", "versionedPrefLabel");
+					assertThat(QueryResults.asList(result)).containsExactly(expected);
+				}
+			}
+			assertThat(fixture.queryRequests).hasSize(2);
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(strings = {
