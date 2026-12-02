@@ -18399,7 +18399,7 @@ class LmdbSailStore implements SailStore {
 					return null;
 				}
 				if (contexts.length > 1) {
-					return guardedGraphMatches(subject, predicate, object, contexts.clone(), cancellation);
+					return guardedGraphMatches(subject, predicate, object, contexts, cancellation);
 				}
 				if (contexts.length != 0) {
 					long context = statementContextId(this, contexts[0]);
@@ -18435,14 +18435,27 @@ class LmdbSailStore implements SailStore {
 
 		private CloseableIteration<? extends Boolean> guardedGraphMatches(long subject, long predicate, long object,
 				Resource[] contexts, CursorCancellation cancellation) {
+			Resource[] captured = contexts.clone();
+			Function<Value, Value> capturer = statementReplayCapturer();
+			for (int i = 0; i < captured.length; i++) {
+				if (cancellation != null) {
+					cancellation.poll();
+				}
+				Resource graph = captured[i];
+				// Triple terms cannot name a graph. Only mutable graph names need an owned identity for later lookup.
+				if (graph != null && !graph.isTripleTerm()
+						&& LmdbValue.ChildVersion.capture(graph) != LmdbValue.ChildVersion.IMMUTABLE) {
+					captured[i] = (Resource) capturer.apply(graph);
+				}
+			}
 			return guardSnapshot(new StatementMatchIteration(null, cancellation) {
 				private int nextContext;
 
 				@Override
 				boolean advance() throws IOException {
-					while (nextContext < contexts.length) {
+					while (nextContext < captured.length) {
 						pollContextLookup();
-						long context = statementContextId(LmdbSailDataset.this, contexts[nextContext++]);
+						long context = statementContextId(LmdbSailDataset.this, captured[nextContext++]);
 						if (context != LmdbValue.UNKNOWN_ID
 								&& matchInContext(subject, predicate, object, context)) {
 							return true;

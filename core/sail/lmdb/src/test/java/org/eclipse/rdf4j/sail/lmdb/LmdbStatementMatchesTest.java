@@ -64,6 +64,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbBNode;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -167,6 +169,56 @@ class LmdbStatementMatchesTest {
 				assertEquals(0, fixture.materializations.get());
 				assertPointMetrics(dataset, OBJECT, 1, direct ? "direct" : "spoc");
 				assertPointMetrics(dataset, OTHER_OBJECT, 0, direct ? "direct" : "spoc");
+			}
+		}
+	}
+
+	@Test
+	void multiGraphMatchesCaptureMutableOperandsBeforeTheFirstPull(@TempDir File directory) throws IOException {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH);
+			fixture.add();
+			var factory = fixture.store.getBackingStore().getValueFactory();
+			var graph = (LmdbIRI) factory.createIRI(FIRST_GRAPH.stringValue());
+			var missing = (LmdbIRI) factory.createIRI(MISSING.stringValue());
+			Resource[] contexts = { graph, null, graph, missing };
+			try (var dataset = fixture.dataset();
+					var ordinary = dataset.getStatements(SUBJECT, PREDICATE, OBJECT, contexts)) {
+				fixture.graphLookups.set(0);
+				try (var matches = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, contexts)) {
+					assertEquals(0, fixture.graphLookups.get());
+					graph.setNamespaceAndIri(MISSING.getNamespace(), MISSING.getLocalName());
+					missing.setNamespaceAndIri(FIRST_GRAPH.getNamespace(), FIRST_GRAPH.getLocalName());
+					Arrays.fill(contexts, MISSING);
+					int count = 0;
+					while (ordinary.hasNext()) {
+						ordinary.next();
+						assertTrue(matches.hasNext());
+						assertSame(Boolean.TRUE, matches.next());
+						count++;
+					}
+					assertEquals(3, count);
+					assertFalse(matches.hasNext());
+				}
+			}
+		}
+	}
+
+	@Test
+	void repeatedStoredBlankNodeGraphKeepsItsIdentityBetweenPulls(@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(Values.bnode("ledger"));
+			try (var dataset = fixture.dataset(); var graphs = dataset.getContextIDs()) {
+				var graph = (LmdbBNode) graphs.next();
+				boolean initialized = graph.isInitialized();
+				try (var matches = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, graph, graph)) {
+					assertEquals(initialized, graph.isInitialized());
+					assertSame(Boolean.TRUE, matches.next());
+					assertEquals("ledger", graph.getID());
+					graph.setID("missing");
+					assertSame(Boolean.TRUE, matches.next());
+					assertFalse(matches.hasNext());
+				}
 			}
 		}
 	}
