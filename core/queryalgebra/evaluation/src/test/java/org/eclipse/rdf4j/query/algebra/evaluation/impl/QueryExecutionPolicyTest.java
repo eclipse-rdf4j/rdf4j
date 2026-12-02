@@ -56,7 +56,8 @@ class QueryExecutionPolicyTest {
 	void customStrategyMustHonorTheSelectedLangTagCase() {
 		var strategy = mock(EvaluationStrategy.class, CALLS_REAL_METHODS);
 		assertThrows(UnsupportedOperationException.class,
-				() -> strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47)));
+				() -> strategy
+						.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47)));
 	}
 
 	@ParameterizedTest

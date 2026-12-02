@@ -140,7 +140,8 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 	}
 
 	public QueryExecutionPolicy getQueryExecutionPolicy() {
-		return QueryExecutionPolicy.of(experimentalQueryOptimizations).withGraphJoinOptimization(graphJoinOptimization)
+		return QueryExecutionPolicy.of(experimentalQueryOptimizations)
+				.withGraphJoinOptimization(graphJoinOptimization)
 				.withLangTagCase(langTagCase);
 	}
 
@@ -245,7 +246,8 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 
 		try {
 			setLangTagCase(Configurations.getLiteralValue(graph, implNode, CONFIG.Sail.langTagCase)
-					.map(value -> LangTagCase.valueOf(value.getLabel())).orElse(LangTagCase.LOWERCASE));
+					.map(value -> LangTagCase.valueOf(value.getLabel()))
+					.orElse(LangTagCase.LOWERCASE));
 			Configurations.getLiteralValue(graph, implNode, CONFIG.Sail.experimentalQueryOptimizations,
 					EXPERIMENTAL_QUERY_OPTIMIZATIONS)
 					.ifPresent(value -> setExperimentalQueryOptimizations(value.booleanValue()));

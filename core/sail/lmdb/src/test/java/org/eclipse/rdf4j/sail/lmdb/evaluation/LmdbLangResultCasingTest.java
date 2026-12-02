@@ -48,7 +48,8 @@ class LmdbLangResultCasingTest {
 		var repository = new SailRepository(store);
 		try (var connection = repository.getConnection()) {
 			var vf = SimpleValueFactory.getInstance();
-			connection.add(vf.createIRI("urn:test:s"), vf.createIRI("urn:test:p"), vf.createLiteral("match", "zh-hans"));
+			connection.add(vf.createIRI("urn:test:s"), vf.createIRI("urn:test:p"),
+					vf.createLiteral("match", "zh-hans"));
 			connection.add(vf.createIRI("urn:test:t"), vf.createIRI("urn:test:p"), vf.createLiteral("other", "fr-ca"));
 			var query = connection.prepareTupleQuery("""
 					SELECT ?v (LANG(?v) AS ?tag) WHERE {
