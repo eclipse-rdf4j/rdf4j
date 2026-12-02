@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -338,12 +339,13 @@ final class LmdbNativeScalarExpressionCompiler {
 		}
 		if (expr instanceof Lang) {
 			LmdbNativeCompiledValue value = compileChildValue(((Lang) expr).getArg());
+			LangTagCase tagCase = source.queryExecutionPolicy().langTagCase();
 			return value == null ? null : string(value.requiredMask, row -> {
 				LmdbNativeValueCodec.DecodedValue decoded = value.evaluator.eval(row);
 				if (!decoded.literal()) {
 					return null;
 				}
-				return decoded.language().orElse("");
+				return tagCase.format(decoded.language().orElse(""));
 			});
 		}
 		if (expr instanceof FunctionCall call && LmdbNativeFunctionLibrary.entry(call) != null

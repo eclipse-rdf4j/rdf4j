@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphRestrictionMode;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -37,6 +38,26 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class QueryExecutionPolicyTest {
+
+	@Test
+	void langTagCaseIsIndependentOfTheOptimizationProfile() {
+		for (QueryExecutionPolicy profile : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
+			var bcp47 = profile.withLangTagCase(LangTagCase.BCP47);
+			assertSame(LangTagCase.BCP47, bcp47.withGraphJoinOptimization(GraphJoinOptimization.OFF).langTagCase());
+			var independent = profile.withGraphJoinOptimization(GraphJoinOptimization.FORCE_INDEPENDENT)
+					.withLangTagCase(LangTagCase.BCP47);
+			assertSame(GraphJoinOptimization.FORCE_INDEPENDENT, independent.graphJoinOptimization());
+			assertEquals(profile.experimentalQueryOptimizations(), independent.experimentalQueryOptimizations());
+			assertSame(profile, bcp47.withLangTagCase(LangTagCase.LOWERCASE));
+		}
+	}
+
+	@Test
+	void customStrategyMustHonorTheSelectedLangTagCase() {
+		var strategy = mock(EvaluationStrategy.class, CALLS_REAL_METHODS);
+		assertThrows(UnsupportedOperationException.class,
+				() -> strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47)));
+	}
 
 	@ParameterizedTest
 	@EnumSource(GraphRestrictionMode.class)

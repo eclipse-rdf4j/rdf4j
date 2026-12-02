@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -21,6 +22,7 @@ import java.io.OutputStream;
 import java.util.List;
 import java.util.Properties;
 
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -35,11 +37,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 /**
  * Genuine cold-process aliases must match an independently populated MemoryStore under both dispatcher settings. Legacy
  * IDs and bytes remain intact while RDF language equality governs joins, DISTINCT, and grouping.
  */
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 public class LmdbNativeLegacyLanguageTagStoreTest {
 
 	private static final String EX = "urn:legacy:";
@@ -149,5 +154,24 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?s WHERE { ?s ex:label ?label . FILTER(?label = \"language value\"@en) }";
 		assertSameRowCount(query);
+	}
+
+	@Test
+	public void langProjectsLowercaseForBothLegacySpellings() {
+		String query = "PREFIX ex: <" + EX + ">\n"
+				+ "SELECT ?label (LANG(?label) AS ?tag) WHERE { ?s ex:label ?label }";
+		assertAll(() -> assertLangProjection(query, false), () -> assertLangProjection(query, true));
+	}
+
+	private void assertLangProjection(String query, boolean nativeEnabled) {
+		List<BindingSet> results = rows(query, nativeEnabled);
+		assertThat(results)
+				.extracting(row -> ((Literal) row.getValue("label")).getLanguage().orElseThrow())
+				.containsExactlyInAnyOrder("en", "EN");
+		Literal expected = SimpleValueFactory.getInstance().createLiteral("en");
+		assertThat(results)
+				.as("LANG projection with native evaluation enabled=%s", nativeEnabled)
+				.extracting(row -> row.getValue("tag"))
+				.containsExactly(expected, expected);
 	}
 }

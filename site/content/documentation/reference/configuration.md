@@ -195,6 +195,10 @@ Base Sail implementations are responsible for persistence of data and handling o
 Base Sails commonly take the following parameter:
 
 - `config:sail.defaultQueryEvaluationMode` (string). Specifies the default query evaluation mode used for SPARQL queries on this store. Expected values are `STRICT` or `STANDARD`. 
+- `config:sail.langTagCase` (string, default `LOWERCASE`). Selects the spelling returned by SPARQL `LANG`.
+  With `LOWERCASE`, `LANG("bonjour"@fr-CA)` returns `"fr-ca"`. With `BCP47`, it returns `"fr-CA"`, and
+  `LANG("中文"@zh-hans)` returns `"zh-Hans"`. Configure the base Sail before initializing the repository.
+  Java applications can use `BaseSailConfig.setLangTagCase(QueryExecutionPolicy.LangTagCase.BCP47)`.
 - `config:sail.experimentalQueryOptimizations` (boolean, default `false`). Enables optional query planning, learned
   estimates, additional shared ordered access, seek hints, eager indexed replay and extra calendar exact-term ordering
   ties. Existing backend ordering and explicitly enabled native-engine physical operators remain available. Correctness

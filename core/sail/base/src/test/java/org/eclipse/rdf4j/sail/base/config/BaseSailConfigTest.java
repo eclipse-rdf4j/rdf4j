@@ -39,6 +39,21 @@ public class BaseSailConfigTest {
 	private static final IRI LEGACY_GRAPH_JOIN_OPTIMIZATION = iri(BaseSailSchema.NAMESPACE, "graphJoinOptimization");
 
 	@Test
+	void langTagCaseRoundTripsAndRejectsUnknownModes() {
+		var predicate = iri(CONFIG.NAMESPACE, "sail.langTagCase");
+		var config = new BaseSailConfig("stub") {
+		};
+		var input = bnode();
+		var graph = new ModelBuilder().add(input, predicate, literal("BCP47")).build();
+		config.parse(graph, input);
+		var exported = new LinkedHashModel();
+		assertThat(exported.contains(config.export(exported), predicate, literal("BCP47"))).isTrue();
+		graph.remove(input, predicate, null);
+		graph.add(input, predicate, literal("unknown"));
+		assertThatExceptionOfType(SailConfigException.class).isThrownBy(() -> config.parse(graph, input));
+	}
+
+	@Test
 	public void testHistoricGraphRestrictionPredicatesExportUsingGraphJoinOptimization() {
 		assertGraphJoinOptimizationMigration(false, MODERN_GRAPH_JOIN_OPTIMIZATION);
 		assertGraphJoinOptimizationMigration(true, LEGACY_GRAPH_JOIN_OPTIMIZATION);
