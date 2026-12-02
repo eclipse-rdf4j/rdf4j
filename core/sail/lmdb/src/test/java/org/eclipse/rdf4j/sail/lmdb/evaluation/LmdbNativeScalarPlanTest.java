@@ -93,17 +93,17 @@ class LmdbNativeScalarPlanTest {
 	@Test
 	void nativeReplacePrecompilesTheBoundRegexAndFlags() {
 		var codec = mock(LmdbNativeValueCodec.class);
-		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("NATIVE-one"));
+		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("CAFÉ-one"));
 		var worker = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), codec, null);
-		String regex = "native-([a-z]+)";
+		String regex = "café-([a-z]+)";
 		var expression = new FunctionCall(FN.REPLACE.stringValue(), Var.of("value"),
 				new ValueConstant(literal(regex)), new ValueConstant(literal("$1")), Var.of("flags", literal("i")));
 		var plan = NativeScalarPlan.value(expression, name -> 0, false, 0L, false, false);
 		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
 			var step = plan.bindValue(worker);
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
 			assertThat(LmdbNativeValueCodec.toValue(step.evaluator.eval(reader(42L)))).isEqualTo(literal("one"));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
 		}
 	}
 

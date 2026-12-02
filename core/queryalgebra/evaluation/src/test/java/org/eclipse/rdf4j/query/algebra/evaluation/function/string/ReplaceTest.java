@@ -87,14 +87,14 @@ public class ReplaceTest {
 				Var.of("replacement"), new ValueConstant(f.createLiteral("i")));
 		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
 			var step = strategy.precompile(call, new QueryEvaluationContext.Minimal(null));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
 			var row = new MapBindingSet();
 			row.addBinding("text", f.createLiteral("PRECOMPILED-one", "en", Literal.BaseDirection.RTL));
 			row.addBinding("replacement", f.createLiteral("$2"));
 			assertEquals(f.createLiteral("one", "en", Literal.BaseDirection.RTL), step.evaluate(row));
 			row.setBinding("replacement", f.createLiteral("$1"));
 			assertEquals(f.createLiteral("PRECOMPILED", "en", Literal.BaseDirection.RTL), step.evaluate(row));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
 		}
 	}
 
@@ -149,12 +149,12 @@ public class ReplaceTest {
 		row.addBinding("text", f.createLiteral("DYNAMICÉ"));
 		row.addBinding("regex", f.createLiteral(regex));
 		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
-			for (String flags : new String[] { "iu", "i", "ui" }) {
+			for (String flags : new String[] { "i", "", "iu", "ui" }) {
 				row.setBinding("flags", f.createLiteral(flags));
-				assertEquals(f.createLiteral(flags.equals("i") ? "DYNAMICÉ" : "-"), step.evaluate(row));
+				assertEquals(f.createLiteral(flags.isEmpty() ? "DYNAMICÉ" : "-"), step.evaluate(row));
 			}
 			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
-			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			compiler.verify(() -> Pattern.compile(regex, 0));
 		}
 	}
 

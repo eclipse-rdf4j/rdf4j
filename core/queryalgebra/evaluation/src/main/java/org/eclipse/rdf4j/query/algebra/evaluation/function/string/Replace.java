@@ -172,20 +172,6 @@ public class Replace implements Function {
 			return 0;
 		}
 		checkSimpleLiteral(flags);
-		String label = flags.getLabel();
-		int bits = 0;
-		for (int i = 0; i < label.length(); i++) {
-			bits |= switch (label.charAt(i)) {
-			case 's' -> Pattern.DOTALL;
-			case 'm' -> Pattern.MULTILINE;
-			case 'i' -> Pattern.CASE_INSENSITIVE;
-			case 'x' -> Pattern.COMMENTS;
-			case 'q' -> Pattern.LITERAL;
-			case 'd' -> Pattern.UNIX_LINES;
-			case 'u' -> Pattern.UNICODE_CASE;
-			default -> throw new ValueExprEvaluationException(label);
-			};
-		}
-		return bits;
+		return RegexCache.flags(flags.getLabel());
 	}
 }
