@@ -69,6 +69,12 @@ public class ExternalValueTripleSource implements TripleSource {
 	}
 
 	@Override
+	public CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return delegate.tryGetStatementMatches(subj, pred, obj, contexts);
+	}
+
+	@Override
 	public CloseableIteration<? extends Statement> getStatements(StatementOrder order, Resource subj, IRI pred,
 			Value obj, Resource... contexts) {
 		var result = delegate.getStatements(order, subj, pred, obj, contexts);

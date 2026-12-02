@@ -31,17 +31,50 @@ import java.util.concurrent.TimeoutException;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class ValueStoreDetachedSnapshotReadTest {
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void emptyTripleTermIndexSkipsComponentLookupsUntilDictionaryDetaches(boolean prepared, @TempDir Path dataDir)
+			throws Exception {
+		var config = new LmdbStoreConfig("spoc,posc").setValueDBSize(1024L * 1024L).setForceSync(false);
+		var values = new ValueStore(dataDir.resolve("values").toFile(), config);
+		var subject = Values.iri("urn:term:subject");
+		var predicate = Values.iri("urn:term:predicate");
+		var term = Values.tripleTerm(subject, predicate, Values.tripleTerm(subject, predicate, Values.literal("v")));
+		try (var triples = new TripleStore(dataDir.resolve("triples").toFile(), config, values);
+				var triple = triples.getTxnManager().createReadTxnPinned(triples::getDataRevision);
+				var reserved = values.reserveReadSnapshot();
+				var snapshot = reserved.start(triple)) {
+			Value input = prepared ? values.valueCapturer(snapshot).apply(term) : term;
+			var before = values.snapshotIdLookups();
+			assertEquals(LmdbValue.UNKNOWN_ID, values.getStatementId(snapshot, input));
+			assertEquals(before, values.snapshotIdLookups(), "an empty term index needs no component dictionary reads");
+
+			assertTrue(values.growMapForEstimatedWrite(Math.multiplyExact(values.mapSizeBytes(), 2L), null));
+			assertTrue(snapshot.dictionaryDetached());
+			values.startTransaction(true);
+			long id = values.storeValue(term);
+			values.commit();
+			assertEquals(id, values.getStatementId(snapshot, input), "a detached dictionary can supply later IDs");
+		} finally {
+			values.close();
+		}
+	}
 
 	@Test
 	void projectedLiteralReuseRequiresDecodedUnchangedDatatype(@TempDir Path dataDir) throws Exception {
