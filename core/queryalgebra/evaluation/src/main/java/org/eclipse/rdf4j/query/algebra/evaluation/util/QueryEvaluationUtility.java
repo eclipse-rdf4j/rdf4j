@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
+import org.eclipse.rdf4j.model.PureValueTermAccess;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -101,6 +102,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -536,6 +538,35 @@ public class QueryEvaluationUtility {
 	public static boolean supportsPureValueFactoryTermConstruction(ValueFactory valueFactory) {
 		return valueFactory != null
 				&& valueFactory.getClass().isAnnotationPresent(PureValueFactoryTermConstruction.class);
+	}
+
+	/** The source factory, source input preparer, and input value accessors are separate speculative operations. */
+	@InternalUseOnly
+	public record GraphPreparationSafety(boolean pureValueFactory, boolean noValuePreparer) {
+		public static GraphPreparationSafety from(TripleSource source) {
+			return new GraphPreparationSafety(supportsPureValueFactoryTermConstruction(source.getValueFactory()),
+					source.getValuePreparer() == null);
+		}
+
+		public static GraphPreparationSafety assumingNoPreparer(boolean pureValueFactory) {
+			return new GraphPreparationSafety(pureValueFactory, true);
+		}
+	}
+
+	/** Reads performed by statement operand copying must not invoke overridable application or store code. */
+	@InternalUseOnly
+	public static boolean isSpeculativelyReadableTerm(Value value) {
+		if (value == null) {
+			return false;
+		}
+		if (!value.getClass().isAnnotationPresent(PureValueTermAccess.class)) {
+			return false;
+		}
+		if (value instanceof Literal literal) {
+			IRI datatype = literal.getDatatype();
+			return datatype == null || isSpeculativelyReadableTerm(datatype);
+		}
+		return value instanceof IRI;
 	}
 
 	/** Only captured builtin implementations have a known callback and occurrence contract. */
@@ -1181,7 +1212,11 @@ public class QueryEvaluationUtility {
 		 * runs before any row is read. Runtime effects can instead be protected by a statement witness.
 		 */
 		public GraphBodySafety graphBodySafety(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
-			int effects = graphEffects(ensureNode(body), sourceValueFactoryIsTrusted);
+			return graphBodySafety(body, GraphPreparationSafety.assumingNoPreparer(sourceValueFactoryIsTrusted));
+		}
+
+		public GraphBodySafety graphBodySafety(TupleExpr body, GraphPreparationSafety preparation) {
+			int effects = graphEffects(ensureNode(body), preparation);
 			return new GraphBodySafety((effects & MEMBERSHIP_REQUIREMENTS) != 0,
 					(effects & OUTPUT_WITNESSES_MEMBERSHIP) != 0);
 		}
@@ -1189,18 +1224,18 @@ public class QueryEvaluationUtility {
 		public record GraphBodySafety(boolean requiresMembershipBeforeEvaluation, boolean outputWitnessesMembership) {
 		}
 
-		private int graphEffects(QueryModelNode node, boolean sourceValueFactoryIsTrusted) {
+		private int graphEffects(QueryModelNode node, GraphPreparationSafety preparation) {
 			if (node instanceof Graph) {
 				// Each nested GRAPH selects its own context, including catalog access for statement-free bodies.
 				return MEMBERSHIP_BEFORE_RUNTIME;
 			}
 			if (node instanceof StatementPattern pattern) {
 				int effects = 0;
-				if (pattern.getVarList()
+				if (!preparation.noValuePreparer() || pattern.getVarList()
 						.stream()
 						.anyMatch(var -> var.hasValue()
-								&& (!sourceValueFactoryIsTrusted
-										|| !(var.getValue() instanceof IRI || var.getValue() instanceof Literal)))) {
+								&& (!preparation.pureValueFactory()
+										|| !isSpeculativelyReadableTerm(var.getValue())))) {
 					effects |= MEMBERSHIP_BEFORE_PREPARATION;
 				}
 				if (pattern.getScope() != Scope.DEFAULT_CONTEXTS) {
@@ -1218,8 +1253,8 @@ public class QueryEvaluationUtility {
 			}
 			if (node.getClass() == Filter.class) {
 				Filter filter = (Filter) node;
-				int argument = graphEffects(filter.getArg(), sourceValueFactoryIsTrusted);
-				int condition = graphEffects(filter.getCondition(), sourceValueFactoryIsTrusted);
+				int argument = graphEffects(filter.getArg(), preparation);
+				int condition = graphEffects(filter.getCondition(), preparation);
 				// Adaptive FILTER placement can descend through JOIN, UNION and other FILTERs. Every
 				// candidate site must supply a statement witness before the condition can run.
 				return argument | (condition & ((argument & ALL_FILTER_SITES_WITNESS_MEMBERSHIP) == 0
@@ -1228,14 +1263,14 @@ public class QueryEvaluationUtility {
 			}
 			if (node.getClass() == Extension.class) {
 				Extension extension = (Extension) node;
-				int argument = graphEffects(extension.getArg(), sourceValueFactoryIsTrusted);
+				int argument = graphEffects(extension.getArg(), preparation);
 				boolean witnessed = (argument & OUTPUT_WITNESSES_MEMBERSHIP) != 0;
 				int requirements = witnessed ? MEMBERSHIP_BEFORE_PREPARATION : MEMBERSHIP_REQUIREMENTS;
 				int effects = argument & MEMBERSHIP_REQUIREMENTS;
 				// Extension expressions are prepared eagerly, but evaluated on rows emitted by the argument.
 				// Filter placement stops at this operator.
 				for (ExtensionElem element : extension.getElements()) {
-					effects |= graphEffects(element.getExpr(), sourceValueFactoryIsTrusted) & requirements;
+					effects |= graphEffects(element.getExpr(), preparation) & requirements;
 				}
 				return effects | (witnessed ? WITNESSED : 0);
 			}
@@ -1245,7 +1280,7 @@ public class QueryEvaluationUtility {
 			int operandIndex = 0;
 			boolean nonconstantOperand = false;
 			for (QueryModelNode child : childrenByNode.getOrDefault(node, List.of())) {
-				int effects = graphEffects(child, sourceValueFactoryIsTrusted);
+				int effects = graphEffects(child, preparation);
 				required |= effects & MEMBERSHIP_REQUIREMENTS;
 				nonconstantOperand |= (effects & COMPILES_AS_NONCONSTANT) != 0;
 				if (node instanceof TupleExpr && !(child instanceof TupleExpr)) {
@@ -1259,15 +1294,17 @@ public class QueryEvaluationUtility {
 				operandIndex++;
 			}
 			if (node instanceof ValueExpr scalar) {
-				return required | scalarGraphEffects(scalar, sourceValueFactoryIsTrusted,
+				return required | scalarGraphEffects(scalar, preparation,
 						(first & COMPILES_AS_NONCONSTANT) != 0, nonconstantOperand);
 			}
 			if (node instanceof DescribeOperator || node instanceof TripleRef
 					|| node instanceof ZeroLengthPath zeroPath
-							&& (zeroPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
+							&& (zeroPath.getScope() != Scope.DEFAULT_CONTEXTS || !preparation.pureValueFactory()
+									|| !preparation.noValuePreparer())
 					|| node instanceof ArbitraryLengthPath arbitraryPath
-							&& (arbitraryPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
-					|| node instanceof Group group && (!sourceValueFactoryIsTrusted
+							&& (arbitraryPath.getScope() != Scope.DEFAULT_CONTEXTS || !preparation.pureValueFactory()
+									|| !preparation.noValuePreparer())
+					|| node instanceof Group group && (!preparation.pureValueFactory()
 							|| group.getGroupElements()
 									.stream()
 									.anyMatch(e -> !canSkipAggregateUpdate(e.getOperator())))) {
@@ -1287,10 +1324,11 @@ public class QueryEvaluationUtility {
 			return required;
 		}
 
-		private int scalarGraphEffects(ValueExpr scalar, boolean sourceValueFactoryIsTrusted,
+		private int scalarGraphEffects(ValueExpr scalar, GraphPreparationSafety preparation,
 				boolean firstOperandNonconstant, boolean nonconstantOperand) {
 			if (scalar instanceof Var var) {
-				return var.hasValue() ? 0 : COMPILES_AS_NONCONSTANT;
+				return var.hasValue() ? isSpeculativelyReadableTerm(var.getValue()) ? 0
+						: MEMBERSHIP_BEFORE_PREPARATION : COMPILES_AS_NONCONSTANT;
 			}
 			if (scalar instanceof FunctionCall call) {
 				// An exact builtin implementation cannot call back into a different context. A deterministic
@@ -1312,7 +1350,7 @@ public class QueryEvaluationUtility {
 			}
 			boolean compilesAsNonconstant = compilesAsNonconstant(scalar, firstOperandNonconstant, nonconstantOperand);
 			int effects = compilesAsNonconstant ? COMPILES_AS_NONCONSTANT : 0;
-			if (!sourceValueFactoryIsTrusted && usesSourceValueFactory(scalar)) {
+			if (!preparation.pureValueFactory() && usesSourceValueFactory(scalar)) {
 				effects |= compilesAsNonconstant ? MEMBERSHIP_BEFORE_RUNTIME : MEMBERSHIP_BEFORE_PREPARATION;
 			}
 			return effects;

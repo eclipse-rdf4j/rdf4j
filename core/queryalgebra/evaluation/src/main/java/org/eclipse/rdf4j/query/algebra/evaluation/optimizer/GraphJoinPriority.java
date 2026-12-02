@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionC
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -76,14 +77,14 @@ final class GraphJoinPriority {
 		if (!safety.isRepeatable(root) || safety.mayRaiseQueryFatalError(root) || safety.containsLateral(root)) {
 			return null;
 		}
-		boolean trustedFactory = QueryEvaluationUtility
-				.supportsPureValueFactoryTermConstruction(source.getValueFactory());
+		GraphPreparationSafety preparation = GraphPreparationSafety.from(source);
+		boolean trustedFactory = preparation.pureValueFactory();
 		if (!trustedFactory && safety.mayUseSourceValueFactory(root)) {
 			return null;
 		}
 		var analysis = new GraphJoinPriority(safety);
 		for (Graph graph : discovery.graphs) {
-			if (GraphBodyMembership.of(graph.getArg(), trustedFactory) != GraphBodyMembership.UNSUPPORTED) {
+			if (GraphBodyMembership.of(graph.getArg(), preparation) != GraphBodyMembership.UNSUPPORTED) {
 				Set<String> names = RestrictionCompiler.potentialGraphSeeks(graph);
 				if (!names.isEmpty()) {
 					graph.setQueryModelMetadata(SEEK_NAMES, new Candidate(analysis.pass, Set.copyOf(names)));

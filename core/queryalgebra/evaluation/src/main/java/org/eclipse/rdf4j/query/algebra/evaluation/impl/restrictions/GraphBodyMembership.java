@@ -15,6 +15,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 
 /**
  * Membership rule for a repeatable GRAPH body. A witnessed body produces no solutions without a statement in its active
@@ -34,11 +35,15 @@ public enum GraphBodyMembership {
 	}
 
 	public static GraphBodyMembership of(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
+		return of(body, GraphPreparationSafety.assumingNoPreparer(sourceValueFactoryIsTrusted));
+	}
+
+	public static GraphBodyMembership of(TupleExpr body, GraphPreparationSafety preparation) {
 		var safety = QueryEvaluationUtility.querySafetySnapshot(body, QueryExecutionPolicy.EXPERIMENTAL);
 		if (!safety.isRepeatable(body) || safety.mayRaiseQueryFatalError(body)) {
 			return UNSUPPORTED;
 		}
-		var graphSafety = safety.graphBodySafety(body, sourceValueFactoryIsTrusted);
+		var graphSafety = safety.graphBodySafety(body, preparation);
 		if (graphSafety.requiresMembershipBeforeEvaluation()) {
 			return UNSUPPORTED;
 		}

@@ -17,7 +17,9 @@ import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -28,17 +30,28 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -47,7 +60,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMembership;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -62,6 +77,145 @@ class GraphBindSourceValueFactoryTest {
 	private static final IRI INPUT = VF.createIRI("urn:factory:input");
 	private static final IRI SUBJECT = VF.createIRI("urn:factory:subject");
 	private static final IRI PREDICATE = VF.createIRI("urn:factory:predicate");
+
+	@Test
+	void missingBoundGraphDoesNotRunStatementValuePreparer() {
+		var failure = new IllegalStateException("statement value preparer");
+		var preparations = new AtomicInteger();
+		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
+			preparations.incrementAndGet();
+			throw failure;
+		});
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		QueryEvaluationStep step = strategy.precompile(query("?g ?s", "?s ?p ?o"),
+				new QueryEvaluationContext.Minimal(null));
+
+		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing graph failure").isNull();
+		assertThat(preparations).as("missing graph preparations").hasValue(0);
+		assertThat(evaluateFailure(step, bindings(PRESENT))).as("present graph failure").isSameAs(failure);
+		assertThat(preparations).as("present graph preparations").hasValue(1);
+	}
+
+	@Test
+	void missingBoundGraphDoesNotDecodeCustomStatementTerms() {
+		var failure = new IllegalStateException("statement term decoder");
+		var reads = new AtomicInteger();
+		var fail = new AtomicBoolean();
+		List<Value> values = List.of(new DemandingIRI(reads, fail, failure),
+				new DemandingLiteral(reads, fail, failure),
+				VF.createLiteral("body", new DemandingIRI(reads, fail, failure)));
+		for (Value value : values) {
+			for (boolean guarded : List.of(false, true)) {
+				fail.set(false);
+				TupleExpr pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", value));
+				TupleExpr body = guarded ? new Union(pattern, new SingletonSet()) : pattern;
+				var graph = new Graph(Var.of("g"), body);
+				var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true);
+				QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
+						new QueryEvaluationContext.Minimal(null));
+				reads.set(0);
+				fail.set(true);
+
+				assertThat(evaluateFailure(step, bindings(MISSING)))
+						.as("missing graph for %s, guarded=%s", value.getClass().getSimpleName(), guarded)
+						.isNull();
+				assertThat(reads).as("missing graph term reads").hasValue(0);
+				assertThat(source.contextIDScans).as("missing graph catalog reads").hasValue(1);
+				assertThat(source.statementContextRequests).as("missing graph statement scans").isEmpty();
+			}
+		}
+	}
+
+	@Test
+	void fixedMissingGraphDoesNotRunStatementValuePreparerAfterOptimization() {
+		var failure = new IllegalStateException("fixed graph statement value preparer");
+		var preparations = new AtomicInteger();
+		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
+			preparations.incrementAndGet();
+			throw failure;
+		});
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		TupleExpr optimized = strategy.optimize(fixedGraphQuery(MISSING, "?s :predicate ?o"),
+				new EvaluationStatistics(), EmptyBindingSet.getInstance());
+		QueryEvaluationStep step = strategy.precompile(optimized);
+
+		assertThat(preparations).as("preparations before missing graph evaluation").hasValue(0);
+		assertThat(evaluateFailure(step, EmptyBindingSet.getInstance())).as("missing fixed graph failure").isNull();
+		assertThat(preparations).as("missing fixed graph preparations").hasValue(0);
+	}
+
+	@Test
+	void fixedGraphOptimizerRequiresReadableStatementTerms() {
+		var failure = new IllegalStateException("optimizer statement term decoder");
+		var reads = new AtomicInteger();
+		var fail = new AtomicBoolean();
+		var graph = new Graph(Var.of("g", MISSING, false, true),
+				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", new DemandingIRI(reads, fail, failure))));
+		var root = new QueryRoot(graph);
+		fail.set(true);
+		new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, true).optimize(root, null,
+				EmptyBindingSet.getInstance());
+
+		assertThat(findGraph(root) == graph).as("graph with demandful statement term retained").isTrue();
+		assertThat(reads).as("optimizer term reads").hasValue(0);
+	}
+
+	@Test
+	void missingBoundGraphDoesNotDecodeCustomScalarConstant() {
+		var failure = new IllegalStateException("scalar term decoder");
+		var reads = new AtomicInteger();
+		var fail = new AtomicBoolean();
+		var value = new DemandingIRI(reads, fail, failure);
+		var graph = new Graph(Var.of("g"),
+				new Extension(new SingletonSet(), new ExtensionElem(new Str(Var.of("v", value)), "result")));
+		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true);
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
+				new QueryEvaluationContext.Minimal(null));
+		reads.set(0);
+		fail.set(true);
+
+		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing graph scalar failure").isNull();
+		assertThat(reads).as("missing graph scalar reads").hasValue(0);
+	}
+
+	@Test
+	void missingGuardedGraphDoesNotRunStatementValuePreparer() {
+		var failure = new IllegalStateException("guarded statement value preparer");
+		var preparations = new AtomicInteger();
+		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
+			preparations.incrementAndGet();
+			throw failure;
+		});
+		TupleExpr pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var graph = new Graph(Var.of("g"), new Union(new Join(new SingletonSet(), pattern), new SingletonSet()));
+		QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
+				new QueryEvaluationContext.Minimal(null));
+
+		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing guarded graph failure").isNull();
+		assertThat(preparations).as("missing guarded graph preparations").hasValue(0);
+	}
+
+	@Test
+	void sourceAwareFixedGraphLoweringKeepsSafeTermFastPath() {
+		var preparation = GraphPreparationSafety.assumingNoPreparer(true);
+		var optimizer = new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, preparation);
+		var safeGraph = new Graph(Var.of("g", MISSING, false, true),
+				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", PREDICATE)));
+		var safeRoot = new QueryRoot(safeGraph);
+		optimizer.optimize(safeRoot, null, EmptyBindingSet.getInstance());
+		assertThat(findGraph(safeRoot)).as("safe graph lowered").isNull();
+
+		var failure = new IllegalStateException("unsafe optimizer term");
+		var reads = new AtomicInteger();
+		var fail = new AtomicBoolean(true);
+		var unsafeGraph = new Graph(Var.of("g", MISSING, false, true),
+				new StatementPattern(Var.of("s"), Var.of("p"),
+						Var.of("o", new DemandingIRI(reads, fail, failure))));
+		var unsafeRoot = new QueryRoot(unsafeGraph);
+		optimizer.optimize(unsafeRoot, null, EmptyBindingSet.getInstance());
+		assertThat(findGraph(unsafeRoot) == unsafeGraph).as("unsafe graph retained").isTrue();
+		assertThat(reads).as("unsafe optimizer term reads").hasValue(0);
+	}
 
 	@Test
 	void missingBoundGraphDoesNotInvokeThrowingSourceFactoryButPresentGraphDoes() {
@@ -383,19 +537,75 @@ class GraphBindSourceValueFactoryTest {
 		}
 	}
 
+	private static final class DemandingIRI extends SimpleIRI {
+		private final AtomicInteger reads;
+		private final AtomicBoolean fail;
+		private final RuntimeException failure;
+
+		private DemandingIRI(AtomicInteger reads, AtomicBoolean fail, RuntimeException failure) {
+			super("urn:factory:body");
+			this.reads = reads;
+			this.fail = fail;
+			this.failure = failure;
+		}
+
+		@Override
+		public String stringValue() {
+			reads.incrementAndGet();
+			if (fail.get()) {
+				throw failure;
+			}
+			return super.stringValue();
+		}
+	}
+
+	private static final class DemandingLiteral extends SimpleLiteral {
+		private final AtomicInteger reads;
+		private final AtomicBoolean fail;
+		private final RuntimeException failure;
+
+		private DemandingLiteral(AtomicInteger reads, AtomicBoolean fail, RuntimeException failure) {
+			super("body");
+			this.reads = reads;
+			this.fail = fail;
+			this.failure = failure;
+		}
+
+		@Override
+		public String getLabel() {
+			reads.incrementAndGet();
+			if (fail.get()) {
+				throw failure;
+			}
+			return super.getLabel();
+		}
+	}
+
 	private static final class CatalogSource extends EmptyTripleSource implements StatementRestrictionSourceProvider {
 		private final List<Resource> contexts;
 		private final List<Statement> statements;
 		private final boolean statementContextsWitnessGraphMembership;
+		private final Function<Value, Value> valuePreparer;
 		private final AtomicInteger contextIDScans = new AtomicInteger();
 		private final List<List<Resource>> statementContextRequests = new ArrayList<>();
 
 		private CatalogSource(ValueFactory valueFactory, List<Resource> contexts, List<Statement> statements,
 				boolean statementContextsWitnessGraphMembership) {
+			this(valueFactory, contexts, statements, statementContextsWitnessGraphMembership, null);
+		}
+
+		private CatalogSource(ValueFactory valueFactory, List<Resource> contexts, List<Statement> statements,
+				boolean statementContextsWitnessGraphMembership, Function<Value, Value> valuePreparer) {
 			super(valueFactory);
 			this.contexts = List.copyOf(contexts);
 			this.statements = List.copyOf(statements);
 			this.statementContextsWitnessGraphMembership = statementContextsWitnessGraphMembership;
+			this.valuePreparer = valuePreparer;
+		}
+
+		@Override
+		public Function<Value, Value> getValuePreparer() {
+			return valuePreparer;
 		}
 
 		@Override

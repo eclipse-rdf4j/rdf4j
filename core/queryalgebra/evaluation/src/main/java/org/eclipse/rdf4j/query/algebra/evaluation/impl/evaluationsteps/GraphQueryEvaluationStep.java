@@ -76,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionP
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourcePlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -156,8 +157,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			this.namedGraphs = Set.copyOf(names);
 		}
 		this.capturer = source.getValueCapturer();
-		boolean sourceValueFactoryIsTrusted = QueryEvaluationUtility
-				.supportsPureValueFactoryTermConstruction(source.getValueFactory());
+		GraphPreparationSafety preparation = GraphPreparationSafety.from(source);
 		this.strategy = strategy;
 		this.specializer = specializer;
 		this.fixedBodyValidator = fixedBodyValidator != null && graph.getClass() == Graph.class
@@ -171,8 +171,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						&& source instanceof StatementRestrictionSourceProvider provider
 						&& provider.statementContextsWitnessGraphMembership(),
 				strategy != null && (strategy.isTrackTime() || strategy.isTrackResultSize()),
-				sourceValueFactoryIsTrusted);
-		this.restrictionPlan = prepareRestrictionPlan(standardGraphBodyEvaluation, sourceValueFactoryIsTrusted);
+				preparation);
+		this.restrictionPlan = prepareRestrictionPlan(standardGraphBodyEvaluation, preparation.pureValueFactory());
 	}
 
 	private boolean canProbeContext(GraphBindingPlan plan, Resource name) {

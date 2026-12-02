@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMem
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ProjectionIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -66,8 +67,14 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 
 	public static Function<BindingSet, GraphBindingPlan> prepare(Graph graph, boolean certified, boolean trackSteps,
 			boolean sourceValueFactoryIsTrusted) {
+		return prepare(graph, certified, trackSteps,
+				GraphPreparationSafety.assumingNoPreparer(sourceValueFactoryIsTrusted));
+	}
+
+	public static Function<BindingSet, GraphBindingPlan> prepare(Graph graph, boolean certified, boolean trackSteps,
+			GraphPreparationSafety preparation) {
 		TupleExpr body = graph.getArg();
-		GraphBodyMembership membership = certified ? GraphBodyMembership.of(body, sourceValueFactoryIsTrusted)
+		GraphBodyMembership membership = certified ? GraphBodyMembership.of(body, preparation)
 				: GraphBodyMembership.UNSUPPORTED;
 		if (membership == GraphBodyMembership.UNSUPPORTED) {
 			var original = new GraphBindingPlan(body, membership, NEVER, Set.of());
@@ -87,7 +94,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		if (assignments.stream()
 				.anyMatch(values -> !(values
 						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource))) {
-			return input -> prepareCurrentValues(graph, name, input, trackSteps, sourceValueFactoryIsTrusted);
+			return input -> prepareCurrentValues(graph, name, input, trackSteps, preparation);
 		}
 		// Rows are immutable for execution, but programmatic algebra can replace a source or edit its header.
 		var domains = assignments.stream().map(ValuesDomain::new).toList();
@@ -95,7 +102,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		return input -> {
 			for (ValuesDomain domain : domains) {
 				if (!domain.isCurrent()) {
-					return prepareCurrentValues(graph, name, input, trackSteps, sourceValueFactoryIsTrusted);
+					return prepareCurrentValues(graph, name, input, trackSteps, preparation);
 				}
 			}
 			return prepared.apply(input);
@@ -113,9 +120,9 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 	}
 
 	private static GraphBindingPlan prepareCurrentValues(Graph graph, String name, BindingSet input,
-			boolean trackSteps, boolean sourceValueFactoryIsTrusted) {
+			boolean trackSteps, GraphPreparationSafety preparation) {
 		TupleExpr body = graph.getArg();
-		GraphBodyMembership membership = GraphBodyMembership.of(body, sourceValueFactoryIsTrusted);
+		GraphBodyMembership membership = GraphBodyMembership.of(body, preparation);
 		if (membership == GraphBodyMembership.UNSUPPORTED) {
 			return new GraphBindingPlan(body, membership, NEVER, Set.of());
 		}
@@ -123,7 +130,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		if (snapshot == null) {
 			return new GraphBindingPlan(body, membership, NEVER, Set.of());
 		}
-		return compile(snapshot, name, GraphBodyMembership.of(snapshot, sourceValueFactoryIsTrusted)).apply(input);
+		return compile(snapshot, name, GraphBodyMembership.of(snapshot, preparation)).apply(input);
 	}
 
 	private static Function<BindingSet, GraphBindingPlan> compile(TupleExpr body, String name,

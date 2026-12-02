@@ -38,6 +38,8 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -50,37 +52,42 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
 public class GraphScopeOptimizer implements QueryOptimizer {
 
 	private final GraphJoinOptimization mode;
-	private final boolean sourceValueFactoryIsTrusted;
+	private final GraphPreparationSafety preparation;
 	private final boolean sourceAware;
 
 	/**
 	 * Creates a standalone algebra optimizer with its historical lowering contract. Source-aware query pipelines should
-	 * use {@link #GraphScopeOptimizer(QueryExecutionPolicy, boolean)} so the source factory controls term preparation.
+	 * use {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
 	 */
 	public GraphScopeOptimizer() {
-		this(QueryExecutionPolicy.DEFAULT, true, false);
+		this(QueryExecutionPolicy.DEFAULT, GraphPreparationSafety.assumingNoPreparer(true), false);
 	}
 
 	/**
 	 * Standalone variant; source-aware pipelines should use
-	 * {@link #GraphScopeOptimizer(QueryExecutionPolicy, boolean)}.
+	 * {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
 	 */
 	public GraphScopeOptimizer(QueryExecutionPolicy policy) {
-		this(policy, true, false);
+		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false);
 	}
 
 	/**
-	 * @param sourceValueFactoryIsTrusted whether this query source has been audited for speculative IRI/literal copying
+	 * Conservative source-aware variant for callers that only know the factory's construction contract.
 	 */
 	@InternalUseOnly
 	public GraphScopeOptimizer(QueryExecutionPolicy policy, boolean sourceValueFactoryIsTrusted) {
-		this(policy, sourceValueFactoryIsTrusted, true);
+		this(policy, new GraphPreparationSafety(sourceValueFactoryIsTrusted, false), true);
 	}
 
-	private GraphScopeOptimizer(QueryExecutionPolicy policy, boolean sourceValueFactoryIsTrusted,
+	@InternalUseOnly
+	public GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation) {
+		this(policy, preparation, true);
+	}
+
+	private GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation,
 			boolean sourceAware) {
 		mode = policy.graphJoinOptimization();
-		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
+		this.preparation = preparation;
 		this.sourceAware = sourceAware;
 	}
 
@@ -181,8 +188,8 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 				QueryAlgebraBindingAnalysis.ReadOnlyContext input = analysis.contextAt(graph);
 				super.meet(graph);
 				Value name = graph.getGraphName().getValue();
-				if (graph.getParentNode() != null && name instanceof Resource && !requiresSemanticSelection(name)
-						&& mayLowerGraphPattern(graph)
+				if (graph.getParentNode() != null && name instanceof Resource && mayLowerGraphPattern(graph)
+						&& !requiresSemanticSelection(name)
 						&& hasCompatibleInput(graph.getGraphName(), input)
 						&& (dataset == null || !dataset.getNamedGraphResources().isEmpty()
 								&& dataset.getNamedGraphResources()
@@ -289,7 +296,9 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 			// Standalone callers request the historical structural rewrite without supplying a source to certify.
 			return true;
 		}
-		if (!sourceValueFactoryIsTrusted || !(graph.getGraphName().getValue() instanceof IRI)) {
+		if (!preparation.pureValueFactory() || !preparation.noValuePreparer()
+				|| !(graph.getGraphName().getValue() instanceof IRI)
+				|| !QueryEvaluationUtility.isSpeculativelyReadableTerm(graph.getGraphName().getValue())) {
 			return false;
 		}
 		return statementTermsAreFactorySafe(graph.getArg());
@@ -300,7 +309,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 			for (Var variable : ((StatementPattern) expression).getVarList()) {
 				if (variable.hasValue()) {
 					Value value = variable.getValue();
-					if (!value.isIRI() && !value.isLiteral()) {
+					if (!QueryEvaluationUtility.isSpeculativelyReadableTerm(value)) {
 						return false;
 					}
 				}

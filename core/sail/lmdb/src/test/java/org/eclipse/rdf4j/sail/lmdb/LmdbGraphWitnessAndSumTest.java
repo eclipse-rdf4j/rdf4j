@@ -79,7 +79,7 @@ class LmdbGraphWitnessAndSumTest {
 		}
 		assertThat(reference.opens).isEqualTo(96);
 		assertThat(reference.scanned).isEqualTo(9216);
-		assertThat(actual.opens).as("%s body opens", operator).isEqualTo(2);
+		assertThat(actual.opens).as("%s existing-graph body opens", operator).isEqualTo(1);
 		assertThat(actual.scanned).as("%s source rows scanned", operator).isEqualTo(operator.equals("MINUS") ? 2 : 96);
 	}
 
