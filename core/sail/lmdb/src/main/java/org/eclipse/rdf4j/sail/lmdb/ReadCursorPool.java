@@ -22,9 +22,9 @@ import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 
 /**
- * Read cursors belonging to one transaction. All operations run under its monitor. An index can retain one idle
- * cursor. The live list includes borrowed handles so ending the transaction closes them even if an iterator is
- * still outstanding. Only opening and destroying native cursors change the list.
+ * Read cursors belonging to one transaction. All operations run under its monitor. An index can retain one idle cursor.
+ * The live list includes borrowed handles so ending the transaction closes them even if an iterator is still
+ * outstanding. Only opening and destroying native cursors change the list.
  */
 final class ReadCursorPool {
 	private static final Cursor[] EMPTY = new Cursor[0];
