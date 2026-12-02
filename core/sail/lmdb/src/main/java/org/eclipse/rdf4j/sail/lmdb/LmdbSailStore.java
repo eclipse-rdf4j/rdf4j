@@ -18379,6 +18379,9 @@ class LmdbSailStore implements SailStore {
 
 			try {
 				ValueStore.ReadSnapshot values = readView.valueSnapshot();
+				if (obj instanceof TripleTerm && values.hasNoTripleTerms()) {
+					return NO_STATEMENT_MATCHES;
+				}
 				long subject = valueStore.getStatementId(values, subj, ValuePosition.SUBJECT);
 				if (subject == LmdbValue.UNKNOWN_ID) {
 					return NO_STATEMENT_MATCHES;

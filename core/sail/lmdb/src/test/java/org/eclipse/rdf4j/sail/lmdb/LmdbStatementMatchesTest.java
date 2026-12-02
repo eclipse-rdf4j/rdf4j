@@ -182,6 +182,29 @@ class LmdbStatementMatchesTest {
 	}
 
 	@Test
+	void absentTripleTermSkipsAllStatementIdsInThePinnedView(@TempDir File directory) {
+		var inner = Values.tripleTerm(SUBJECT, PREDICATE, OBJECT);
+		var outer = Values.tripleTerm(SUBJECT, PREDICATE, inner);
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH);
+			try (SailDataset original = fixture.dataset()) {
+				fixture.statementIdLookups.set(0);
+				assertMatches(original, outer, 0, FIRST_GRAPH);
+				assertEquals(0, fixture.statementIdLookups.get());
+				try (var connection = fixture.repository.getConnection()) {
+					connection.add(SUBJECT, PREDICATE, outer, FIRST_GRAPH);
+				}
+				assertMatches(original, outer, 0);
+				try (SailDataset current = fixture.dataset()) {
+					assertMatches(current, outer, 1, FIRST_GRAPH);
+					assertMatches(current, inner, 0);
+					assertMatches(current, OBJECT, 1);
+				}
+			}
+		}
+	}
+
+	@Test
 	void checksWildcardMembershipAgainstThePinnedGraphDomain(@TempDir File directory) throws IOException {
 		try (Fixture fixture = new Fixture(directory, true)) {
 			fixture.add();
@@ -321,6 +344,7 @@ class LmdbStatementMatchesTest {
 
 	private static final class Fixture implements AutoCloseable {
 		private final AtomicInteger materializations = new AtomicInteger();
+		private final AtomicInteger statementIdLookups = new AtomicInteger();
 		private final AtomicInteger graphLookups = new AtomicInteger();
 		private final LmdbStore store;
 		private final SailRepository repository;
@@ -342,6 +366,7 @@ class LmdbStatementMatchesTest {
 								@Override
 								long getStatementId(ReadSnapshot snapshot, Value value, int positionMask)
 										throws IOException {
+									statementIdLookups.incrementAndGet();
 									if (positionMask == ValuePosition.CONTEXT) {
 										graphLookups.incrementAndGet();
 									}

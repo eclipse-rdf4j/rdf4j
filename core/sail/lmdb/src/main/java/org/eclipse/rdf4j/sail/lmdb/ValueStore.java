@@ -1775,11 +1775,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private long bulkStoredTripleTermCount() throws IOException {
-		return readTransaction(env, (stack, txn) -> {
-			MDBStat stat = MDBStat.malloc(stack);
-			E(mdb_stat(txn, tripleTermSpocIndex.getDB(true), stat));
-			return stat.ms_entries();
-		});
+		return readTransaction(env, this::storedTripleTermCount);
+	}
+
+	private long storedTripleTermCount(MemoryStack stack, long txn) throws IOException {
+		MDBStat stat = MDBStat.malloc(stack);
+		E(mdb_stat(txn, tripleTermSpocIndex.getDB(true), stat));
+		return stat.ms_entries();
 	}
 
 	/** Called only by the native owner after the canonical loader has verified all generated streams. */
@@ -10415,6 +10417,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return proof.identity().id();
 				}
 			}
+			if (value instanceof TripleTerm && snapshot.hasNoTripleTerms()) {
+				return LmdbValue.UNKNOWN_ID;
+			}
 			// The preparer validates and admits the snapshot once while resolving the prepared identity.
 			return snapshot.valuePreparer.resolve(prepared, true);
 		}
@@ -10424,6 +10429,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (id != LmdbValue.UNKNOWN_ID) {
 				return id;
 			}
+		}
+		if (value instanceof TripleTerm && snapshot.hasNoTripleTerms()) {
+			return LmdbValue.UNKNOWN_ID;
 		}
 		return getId(snapshot, value);
 	}
@@ -11760,6 +11768,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Accessed under the snapshot's Txn monitor. Each wrapper retains only the captured epoch.
 		private ValueStoreRevision[] stablePositionedRevisions;
 		private volatile boolean dictionaryDetached;
+		private volatile Boolean emptyTripleTermIndex;
 		private volatile boolean termSnapshotUsed;
 		private volatile LmdbSailStore.MapGrowthToken dictionaryGrowthToken;
 		private volatile SnapshotLookupCache lookupCache;
@@ -11921,6 +11930,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return dictionaryGrowthToken;
 		}
 
+		/** Checks term membership only on demand, using the mandatory SPOC index of this dictionary reader. */
+		boolean hasNoTripleTerms() throws IOException {
+			ensureValid();
+			Boolean empty = emptyTripleTermIndex;
+			if (empty != null) {
+				return empty;
+			}
+			long stamp = txnManager.acquireReadBarrier();
+			try {
+				synchronized (txn) {
+					ensureValid();
+					if (emptyTripleTermIndex == null) {
+						try (MemoryStack stack = stackPush()) {
+							emptyTripleTermIndex = storedTripleTermCount(stack, txn.get()) == 0;
+						}
+					}
+					return emptyTripleTermIndex;
+				}
+			} finally {
+				txnManager.lockManager().unlockRead(stamp);
+			}
+		}
+
 		boolean dictionaryDetached() {
 			return dictionaryDetached;
 		}
@@ -11959,6 +11991,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					preparationGeneration.live = false;
 					preparationGeneration = new PreparedLmdbValue.Generation(preparationOwner);
 					dictionaryGrowthToken = token;
+					// Detached lookups can see newly appended IDs through a fresh dictionary reader.
+					emptyTripleTermIndex = Boolean.FALSE;
 					dictionaryDetached = true;
 					txn.invalidateAndReset(LmdbSailStore.MapResizeKind.VALUE_STORE);
 					txn.close();
