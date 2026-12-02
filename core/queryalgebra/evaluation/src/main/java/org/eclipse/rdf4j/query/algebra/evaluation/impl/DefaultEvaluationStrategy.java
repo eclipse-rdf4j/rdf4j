@@ -2302,22 +2302,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
-		// RDF4J currently rejects an unregistered function during preparation. SPARQL 1.2 defines failed
-		// invocations as expression errors. Section 17.6 leaves the treatment of unregistered IRIs unspecified.
-		// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
-		// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#extensionFunctions
-		// The discussion defining SPARQL expression errors is at https://github.com/w3c/sparql-query/pull/265.
-		// An early draft explicitly required rejection, and the working group discussed removing that wording.
-		// https://www.w3.org/TR/2005/WD-rdf-sparql-query-20050419/#extensionFunctions
-		// https://lists.w3.org/Archives/Public/public-rdf-dawg/2004OctDec/0575.html
-		org.eclipse.rdf4j.query.algebra.evaluation.function.Function function = QueryEvaluationUtility
-				.resolveFunction(node)
-				.orElseThrow(() -> new QueryEvaluationException("Unknown function '" + node.getURI() + "'"));
+		var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
 
 		// the NOW function is a special case as it needs to keep a shared
 		// return
 		// value for the duration of the query.
-		if (function.getClass() == Now.class) {
+		if (function != null && function.getClass() == Now.class) {
 			return prepare((Now) function, context);
 		}
 
@@ -2325,9 +2315,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 
-		BlankNodeEffects ownEffects = QueryEvaluationUtility.functionEffects(node, function);
-		boolean allConstant = ownEffects.isEmpty() && QueryEvaluationUtility.isSafeForPlanConstantFolding(
-				function, getQueryExecutionPolicy(), ownEffects);
+		BlankNodeEffects ownEffects = function == null ? BlankNodeEffects.NONE
+				: QueryEvaluationUtility.functionEffects(node, function);
+		boolean allConstant = function != null && ownEffects.isEmpty()
+				&& QueryEvaluationUtility.canFoldFunctionCall(node, function, getQueryExecutionPolicy(), ownEffects);
 		BlankNodeEffects effects = ownEffects;
 		for (int i = 0; i < args.size(); i++) {
 			QueryValueEvaluationStep operand = precompile(args.get(i), context);
@@ -2335,6 +2326,23 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			BlankNodeEffects operandEffects = operand.blankNodeEffects();
 			effects = effects.merge(operandEffects);
 			allConstant &= operandEffects.isEmpty() && operand.isConstant();
+		}
+		if (function == null) {
+			// RDF4J treats an unregistered IRI as a failed invocation. Evaluate its operands on demand so
+			// FILTER, COALESCE and IF can apply their expression-error rules to the call.
+			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
+			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#extensionFunctions
+			// https://github.com/w3c/sparql-query/pull/265
+			// The early draft and working-group discussion document the earlier rejection rule.
+			// https://www.w3.org/TR/2005/WD-rdf-sparql-query-20050419/#extensionFunctions
+			// https://lists.w3.org/Archives/Public/public-rdf-dawg/2004OctDec/0575.html
+			String message = "Unknown function '" + node.getURI() + "'";
+			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
+				for (QueryValueEvaluationStep operand : argSteps) {
+					operand.evaluate(bindings);
+				}
+				throw new ValueExprEvaluationException(message);
+			}, effects);
 		}
 		if (allConstant) {
 			try {

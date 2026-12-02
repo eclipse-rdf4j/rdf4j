@@ -66,6 +66,16 @@ class DefaultEvaluationStrategyValueExprErrorTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
+	@Test
+	void unresolvedFunctionRaisesAValueErrorOnEvaluation() {
+		var call = new FunctionCall("urn:test:unregistered");
+		QueryValueEvaluationStep step = strategy().precompile(call, context());
+		assertThat(step.isConstant()).isFalse();
+		assertThatThrownBy(() -> step.evaluate(EmptyBindingSet.getInstance()))
+				.isInstanceOf(ValueExprEvaluationException.class)
+				.hasMessageContaining(call.getURI());
+	}
+
 	@ParameterizedTest
 	@ValueSource(strings = { "DATATYPE(?term)", "COALESCE(DATATYPE(?term))",
 			"COALESCE(DATATYPE(?term), <urn:fallback>)", "COALESCE(?unbound, DATATYPE(?term), <urn:fallback>)" })

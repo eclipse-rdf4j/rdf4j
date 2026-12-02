@@ -310,10 +310,10 @@ public class ConstantOptimizer implements QueryOptimizer {
 			super.meet(functionCall);
 
 			if (QueryEvaluationUtility.resolveFunction(functionCall)
-					.filter(function -> !QueryEvaluationUtility.isSafeForPlanConstantFolding(function,
+					.filter(function -> QueryEvaluationUtility.canFoldFunctionCall(functionCall, function,
 							strategy.getQueryExecutionPolicy(),
 							QueryEvaluationUtility.functionEffects(functionCall, function)))
-					.isPresent()) {
+					.isEmpty()) {
 				return;
 			}
 
