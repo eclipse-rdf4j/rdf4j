@@ -12,11 +12,18 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -29,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -77,6 +85,46 @@ public class ReplaceTest {
 			row.setBinding("replacement", f.createLiteral("$1"));
 			assertEquals(f.createLiteral("PRECOMPILED", "en", Literal.BaseDirection.RTL), step.evaluate(row));
 			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+		}
+	}
+
+	@Test
+	void distinctRegexCacheMissesCanCompileConcurrently() throws Exception {
+		// These distinct keys have the same hash. A cache segment must not serialize their compilation.
+		String prefix = UUID.randomUUID().toString();
+		String first = prefix + "Aa";
+		String second = prefix + "BB";
+		assertEquals(first.hashCode(), second.hashCode());
+		var started = new CountDownLatch(1);
+		var release = new CountDownLatch(1);
+		try (var workers = Executors.newFixedThreadPool(3)) {
+			var firstLoad = workers.submit(() -> {
+				try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+					compiler.when(() -> Pattern.compile(first, 0)).thenAnswer(call -> {
+						started.countDown();
+						release.await();
+						return call.callRealMethod();
+					});
+					return RegexCache.compile(first, 0);
+				}
+			});
+			try {
+				assertTrue(started.await(10, TimeUnit.SECONDS));
+				var sameLoad = workers.submit(() -> {
+					try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+						Pattern pattern = RegexCache.compile(first, 0);
+						compiler.verify(() -> Pattern.compile(first, 0), never());
+						return pattern;
+					}
+				});
+				var secondLoad = workers.submit(() -> RegexCache.compile(second, 0));
+				assertEquals(second, secondLoad.get(5, TimeUnit.SECONDS).pattern());
+				release.countDown();
+				assertSame(firstLoad.get(), sameLoad.get(5, TimeUnit.SECONDS));
+			} finally {
+				release.countDown();
+			}
+			assertSame(firstLoad.get(), RegexCache.compile(first, 0));
 		}
 	}
 

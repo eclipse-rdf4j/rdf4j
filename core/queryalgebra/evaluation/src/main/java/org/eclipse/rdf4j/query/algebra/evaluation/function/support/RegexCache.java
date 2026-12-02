@@ -18,8 +18,11 @@ import java.util.regex.PatternSyntaxException;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 
-import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.util.concurrent.ExecutionError;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 
 /**
  * Bounded cache of compiled regular expressions keyed by pattern and SPARQL {@code REGEX} flags. Compiling a
@@ -34,7 +37,10 @@ public final class RegexCache {
 	private record Key(String regex, int flags) {
 	}
 
-	private static final Cache<Key, Pattern> CACHE = CacheBuilder.newBuilder().maximumSize(MAX_ENTRIES).build();
+	private static final LoadingCache<Key, Pattern> CACHE = CacheBuilder.newBuilder()
+			.maximumSize(MAX_ENTRIES)
+			.concurrencyLevel(Runtime.getRuntime().availableProcessors())
+			.build(CacheLoader.from(key -> Pattern.compile(key.regex(), key.flags())));
 
 	private RegexCache() {
 	}
@@ -53,10 +59,14 @@ public final class RegexCache {
 
 	/** Reuse the compiled expression for these Java flag bits, preserving the caller's flag semantics. */
 	public static Pattern compile(String regex, int flags) {
-		Key key = new Key(regex, flags);
-		Pattern existing = CACHE.getIfPresent(key);
-		return existing != null ? existing
-				: CACHE.asMap().computeIfAbsent(key, missing -> Pattern.compile(missing.regex, missing.flags));
+		try {
+			return CACHE.getUnchecked(new Key(regex, flags));
+		} catch (UncheckedExecutionException e) {
+			// Pattern.compile only throws unchecked exceptions. Preserve them for each caller's error handling.
+			throw (RuntimeException) e.getCause();
+		} catch (ExecutionError e) {
+			throw (Error) e.getCause();
+		}
 	}
 
 	/**
