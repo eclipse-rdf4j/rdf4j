@@ -29,7 +29,6 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
@@ -77,6 +76,8 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbOperatorFeedbackStatsTest {
 	private static final SketchSnapshotIdentity TEST_SNAPSHOT_IDENTITY = new SketchSnapshotIdentity(0x1234L, 0x5678L,
@@ -109,7 +110,7 @@ class LmdbOperatorFeedbackStatsTest {
 	}
 
 	@Test
-	void approximateSemiAntiDistinctFeedbackRoundTripsVersion23(@TempDir Path tempDir) throws Exception {
+	void approximateSemiAntiDistinctFeedbackRoundTripsVersion24(@TempDir Path tempDir) throws Exception {
 		Path estimatorPath = estimatorPath(tempDir);
 		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
 		LogicalLearningKey logical = LogicalLearningKey.of(
@@ -251,32 +252,26 @@ class LmdbOperatorFeedbackStatsTest {
 		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
 		assertTrue(typedPhysicalCorrection(reloaded, descriptor, FrontierCostDimension.SOURCE_ROWS_SCANNED,
 				1_000.0d) < 1_000.0d, "Current-version feedback must preserve the declared source posterior");
-
-		// Version 23 learned corrections with a linear EWMA, counted invalid samples and keyed colliding operator
-		// fingerprints; a sidecar in that format is dropped once and relearned rather than reinterpreted.
-		byte[] versionTwentyThree = Arrays.copyOf(currentVersion, currentVersion.length);
-		ByteBuffer.wrap(versionTwentyThree).putInt(23);
-		Files.write(sidecar, versionTwentyThree);
-		LmdbOperatorFeedbackStats previousFormatReloaded = persistentStats(estimatorPath);
-		assertTrue(frontierCorrectionMissing(previousFormatReloaded, key,
-				FrontierCostDimension.SOURCE_ROWS_SCANNED, 1_000.0d, false),
-				"A version-23 sidecar must be discarded, not reinterpreted in the version-24 format");
-
-		byte[] versionTwentyTwo = Arrays.copyOf(currentVersion, currentVersion.length);
-		ByteBuffer.wrap(versionTwentyTwo).putInt(22);
-		Files.write(sidecar, versionTwentyTwo);
-		LmdbOperatorFeedbackStats legacyReloaded = persistentStats(estimatorPath);
-		assertTrue(frontierCorrectionMissing(legacyReloaded, key,
-				FrontierCostDimension.SOURCE_ROWS_SCANNED, 1_000.0d, false),
-				"Version-22's raw LMDB transaction stamp must not be reinterpreted as a statement-mutation stamp");
 	}
 
-	@Test
-	void versionNineteenResidualLogicalStateIsDeterministicallyQuarantined(@TempDir Path tempDir)
-			throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 8, 12, 13, 14, 15, 16, 17, 19, 22, 23, 26 })
+	void unsupportedVersionSidecarIsIgnoredAndPreserved(int schema, @TempDir Path tempDir) throws Exception {
 		Path estimatorPath = estimatorPath(tempDir);
 		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		LogicalLearningKey logical = LogicalLearningKey.of("difference", "legacy-residual-expression", "children",
+		Union legacy = defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2"));
+		completeBinary(legacy, 144_000, 7, 7, 72_000, 72_000);
+		stats.recordOperatorOutcome(legacy);
+		FrontierLearningKey frontier = FrontierLearningKey.of(
+				"join", "JOIN", 17L, 23L, "spoc-prefix", "spoc", "prefix");
+		Join topology = join("s", "x", "o");
+		completeCostFeedback(topology, 400L, 100.0d, 1_100.0d, 650.0d);
+		topology.setStringMetricPlanned("optimizer.frontierLearningKey", frontier.externalForm());
+		topology.setStringMetricPlanned("optimizer.costEventDigest", "event-sidecar-topology");
+		topology.setStringMetricPlanned("optimizer.frontierStateDigest", "state-sidecar-topology");
+		topology.setStringMetricPlanned("plannedFrontierGuarantee", "measure_unbiased");
+		stats.recordOperatorOutcome(topology);
+		LogicalLearningKey logical = LogicalLearningKey.of("difference", "expression", "children",
 				"predicates", "x", "none", "bag|duplicate-sensitive|sparql-unbound", "default");
 		LearningApplicability applicability = new LearningApplicability(
 				11L, 0L, "unconditional", 19L, 23L, 1L);
@@ -284,28 +279,40 @@ class LmdbOperatorFeedbackStatsTest {
 				"spoc", "per-binding", "none", "none", "none", "bound");
 		Join observed = join("s", "x", "o");
 		completeCostFeedback(observed, 400L, 100.0d, 1_100.0d, 650.0d);
-		observed.setStringMetricPlanned("optimizer.frontierLearningKey", FrontierLearningKey.of(
-				"join", "JOIN@legacy-residual", 17L, 23L, "spoc-prefix", "spoc", "prefix").externalForm());
+		observed.setStringMetricPlanned("optimizer.frontierLearningKey", frontier.externalForm());
 		observed.setStringMetricPlanned("optimizer.logicalLearningKey", logical.externalForm());
 		observed.setStringMetricPlanned("optimizer.learningApplicability", applicability.externalForm());
 		observed.setStringMetricPlanned("optimizer.physicalResidualKey", physical.externalForm());
-		observed.setStringMetricPlanned("optimizer.costEventDigest", "event-v19-residual");
-		observed.setStringMetricPlanned("optimizer.frontierStateDigest", "state-v19-residual");
+		observed.setStringMetricPlanned("optimizer.costEventDigest", "event-sidecar-schema");
+		observed.setStringMetricPlanned("optimizer.frontierStateDigest", "state-sidecar-schema");
 		observed.setStringMetricPlanned("plannedFrontierGuarantee", "measure_unbiased");
 
 		stats.recordOperatorOutcome(observed);
-		assertNotNull(stats.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS));
 		stats.persistIfDirty();
 
 		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
-		byte[] versionNineteen = Files.readAllBytes(sidecar);
-		ByteBuffer.wrap(versionNineteen).putInt(19);
-		Files.write(sidecar, versionNineteen);
+		byte[] payload = Files.readAllBytes(sidecar);
+		assertEquals(24, ByteBuffer.wrap(payload).getInt());
+		LmdbOperatorFeedbackStats supported = persistentStats(estimatorPath);
+		assertNotNull(supported.estimate(legacy, 72_000, 72_000, 7, 7));
+		assertTrue(frontierCorrection(supported, frontier, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false) > 100.0d);
+		assertNotNull(supported.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS));
+
+		// Only change the header so the otherwise valid payload cannot fail later validation by accident.
+		ByteBuffer.wrap(payload).putInt(schema);
+		Files.write(sidecar, payload);
 
 		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-		assertNull(reloaded.logicalDimensionEstimate(
-				logical, applicability, FrontierCostDimension.OUTPUT_ROWS, 100.0d),
-				"V19 stored output rows as a raw-relative residual and must never be reinterpreted as absolute logical truth");
+		assertNull(reloaded.estimate(legacy, 72_000, 72_000, 7, 7));
+		assertTrue(frontierCorrectionMissing(reloaded, frontier, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false));
+		assertNull(reloaded.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS));
+		Union next = defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2"));
+		completeBinary(next, 144_000, 7, 7, 72_000, 72_000);
+		reloaded.recordOperatorOutcome(next);
+		assertNotNull(reloaded.estimate(next, 72_000, 72_000, 7, 7));
+		reloaded.persistIfDirty();
+		assertArrayEquals(payload, Files.readAllBytes(sidecar),
+				"An unsupported direct occupant must be preserved even when new feedback is ready to write");
 	}
 
 	@Test
@@ -468,98 +475,6 @@ class LmdbOperatorFeedbackStatsTest {
 		assertTrue(decision.eligible());
 		assertEquals(revisionBeforePlanning, stats.planningRevision(),
 				"Observational monitoring admission must not invalidate the plan being compiled");
-	}
-
-	@Test
-	void versionSeventeenTopologyModelIsDeterministicallyQuarantined(@TempDir Path tempDir) throws Exception {
-		Path estimatorPath = estimatorPath(tempDir);
-		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		FrontierLearningKey key = FrontierLearningKey.of(
-				"join", "JOIN@legacy-v17", 37L, 41L, "spoc-prefix", "spoc", "prefix");
-		Join observed = join("s", "x", "o");
-		completeCostFeedback(observed, 400, 100, 1_100, 650);
-		observed.setStringMetricPlanned("optimizer.frontierLearningKey", key.externalForm());
-		observed.setStringMetricPlanned("optimizer.costEventDigest", "event-v17");
-		observed.setStringMetricPlanned("optimizer.frontierStateDigest", "state-v17");
-		observed.setStringMetricPlanned("plannedFrontierGuarantee", "measure_unbiased");
-		stats.recordOperatorOutcome(observed);
-		stats.persistIfDirty();
-
-		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
-		byte[] versionSeventeen = withoutLogicalPhysicalAndLifecycleTail(Files.readAllBytes(sidecar));
-		ByteBuffer.wrap(versionSeventeen).putInt(17);
-		Files.write(sidecar, versionSeventeen);
-
-		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-		assertTrue(frontierCorrectionMissing(reloaded, key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false),
-				"V17 topology-keyed cardinalities must be consumed and quarantined, never reinterpreted as logical truth");
-	}
-
-	@Test
-	void versionSixteenRawTransactionStampSidecarIsDiscardedOnLoad(@TempDir Path tempDir) throws Exception {
-		Path estimatorPath = estimatorPath(tempDir);
-		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		Union survivor = defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2"));
-		completeBinary(survivor, 144_000, 7, 7, 72_000, 72_000);
-		stats.recordOperatorOutcome(survivor);
-		FrontierLearningKey key = FrontierLearningKey.of(
-				"join", "JOIN", 83L, 23L, "spoc-prefix", "spoc", "prefix");
-		Join observed = join("s", "x", "o");
-		completeCostFeedback(observed, 400, 100, 1_100, 650);
-		observed.setStringMetricPlanned("optimizer.frontierLearningKey", key.externalForm());
-		observed.setStringMetricPlanned("optimizer.costEventDigest", "event-v16");
-		observed.setStringMetricPlanned("optimizer.frontierStateDigest", "state-v16");
-		observed.setStringMetricPlanned("plannedFrontierGuarantee", "measure_unbiased");
-		stats.recordOperatorOutcome(observed);
-		stats.persistIfDirty();
-
-		// Rewrite the v17 sidecar as v16: drop the trailing exact-cardinality-fact section (empty here — one
-		// 4-byte count); everything before it is byte-identical between the two versions.
-		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
-		byte[] versionSeventeen = withoutLogicalPhysicalAndLifecycleTail(Files.readAllBytes(sidecar));
-		byte[] versionSixteen = Arrays.copyOf(versionSeventeen, versionSeventeen.length - Integer.BYTES);
-		ByteBuffer.wrap(versionSixteen).putInt(16);
-		Files.write(sidecar, versionSixteen);
-
-		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-		assertNull(reloaded.estimate(defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2")), 72_000, 72_000, 7, 7),
-				"The v16 raw transaction stamp cannot establish freshness under statement-mutation semantics");
-		assertTrue(frontierCorrectionMissing(reloaded, key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false),
-				"A version-16 frontier model pairs cumulative actuals with per-invocation predictions for"
-						+ " re-invoked operators and predates the group-canonical OUTPUT_ROWS families; partially"
-						+ " retaining it would leave incommensurate corrections live");
-	}
-
-	@Test
-	void versionFifteenFrontierModelIsDiscardedOnLoad(@TempDir Path tempDir) throws Exception {
-		Path estimatorPath = estimatorPath(tempDir);
-		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		FrontierLearningKey key = FrontierLearningKey.of(
-				"join", "JOIN", 81L, 23L, "spoc-prefix", "spoc", "prefix");
-		Join observed = join("s", "x", "o");
-		completeCostFeedback(observed, 400, 100, 1_100, 650);
-		observed.setStringMetricPlanned("optimizer.frontierLearningKey", key.externalForm());
-		observed.setStringMetricPlanned("optimizer.costEventDigest", "event-v15");
-		observed.setStringMetricPlanned("optimizer.frontierStateDigest", "state-v15");
-		observed.setStringMetricPlanned("plannedFrontierGuarantee", "measure_unbiased");
-		stats.recordOperatorOutcome(observed);
-		stats.persistIfDirty();
-
-		// Rewrite the v17 sidecar as v15: drop the 8-byte data stamp after the 24-byte identity and the trailing
-		// exact-cardinality-fact section (empty here — one 4-byte count).
-		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
-		byte[] versionSeventeen = withoutLogicalPhysicalAndLifecycleTail(Files.readAllBytes(sidecar));
-		byte[] versionFifteen = new byte[versionSeventeen.length - Long.BYTES - Integer.BYTES];
-		System.arraycopy(versionSeventeen, 0, versionFifteen, 0, 4 + 24);
-		System.arraycopy(versionSeventeen, 4 + 24 + Long.BYTES, versionFifteen, 4 + 24,
-				versionSeventeen.length - 4 - 24 - Long.BYTES - Integer.BYTES);
-		ByteBuffer.wrap(versionFifteen).putInt(15);
-		Files.write(sidecar, versionFifteen);
-
-		LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-		assertTrue(frontierCorrectionMissing(reloaded, key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false),
-				"A version-15 frontier model predates the topology keys and coherence guards; partially applying"
-						+ " it can leave poisoned corrections live without the evidence that compensated them");
 	}
 
 	@Test
@@ -2220,59 +2135,6 @@ class LmdbOperatorFeedbackStatsTest {
 		assertNull(
 				resetReloaded.estimate(defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2")), 72_000, 72_000, 7, 7),
 				"Reset feedback should persist as empty");
-	}
-
-	@Test
-	void rejectsGenuineVersionTwelveThroughFourteenOperatorSidecars(@TempDir Path tempDir) throws Exception {
-		Path estimatorPath = estimatorPath(tempDir);
-		LmdbOperatorFeedbackStats stats = persistentStats(estimatorPath);
-		Union observed = defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2"));
-		completeBinary(observed, 144_000, 7, 7, 72_000, 72_000);
-		stats.recordOperatorOutcome(observed);
-		stats.persistIfDirty();
-
-		Path sidecar = estimatorPath.resolveSibling(estimatorPath.getFileName() + ".operators");
-		byte[] versionSeventeen = withoutLogicalPhysicalAndLifecycleTail(Files.readAllBytes(sidecar));
-		for (int version = 12; version <= 14; version++) {
-			Files.write(sidecar, emptyFrontierTailRemoved(versionSeventeen, version));
-			LmdbOperatorFeedbackStats reloaded = persistentStats(estimatorPath);
-			assertNull(reloaded.estimate(
-					defaultGraphUnion(sp("s", P1, "o1"), sp("s", P2, "o2")), 72_000, 72_000, 7, 7),
-					"Version " + version + " lacks an unambiguous statement-mutation coordinate");
-		}
-	}
-
-	private static byte[] emptyFrontierTailRemoved(byte[] versionSeventeen, int targetVersion) {
-		/*
-		 * This fixture deliberately starts from a persisted state with no semi/anti, Frontier-key or exact-fact
-		 * entries. The v17 format prefixes the payload with an 8-byte data stamp after the 24-byte identity, and its
-		 * suffix is exactly: semi/anti count (4), Frontier revision (8), exact-key count (4), legacy-prior count (4),
-		 * exact-fact count (4). Removing the schema-specific bytes produces a genuine legacy EOF rather than leaving
-		 * newer bytes for an old reader to ignore.
-		 */
-		int identityBytes = 4 + 24;
-		byte[] stampless = new byte[versionSeventeen.length - Long.BYTES];
-		System.arraycopy(versionSeventeen, 0, stampless, 0, identityBytes);
-		System.arraycopy(versionSeventeen, identityBytes + Long.BYTES, stampless, identityBytes,
-				versionSeventeen.length - identityBytes - Long.BYTES);
-		int frontierTailBytes = Long.BYTES + 3 * Integer.BYTES;
-		int semiAntiCountBytes = targetVersion == 12 ? Integer.BYTES : 0;
-		byte[] legacy = Arrays.copyOf(stampless,
-				stampless.length - frontierTailBytes - semiAntiCountBytes);
-		ByteBuffer.wrap(legacy).putInt(targetVersion);
-		return legacy;
-	}
-
-	private static byte[] withoutLogicalPhysicalAndLifecycleTail(byte[] currentVersion) {
-		assertEquals(24, ByteBuffer.wrap(currentVersion).getInt());
-		/*
-		 * These compatibility fixtures contain no typed logical/physical entries, LEO-plus calibration/censoring state,
-		 * or lifecycle entries. V21 adds five empty model-map counts before the v17 exact-fact count, plus an empty
-		 * lifecycle tail consisting of a revision, entry count, and history count. Remove only those bytes to recover
-		 * the genuine v17 payload.
-		 */
-		return Arrays.copyOf(currentVersion,
-				currentVersion.length - Long.BYTES - 8 * Integer.BYTES);
 	}
 
 	@Test

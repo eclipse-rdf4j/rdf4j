@@ -38,6 +38,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.sail.lmdb.sketch.SketchSnapshotIdentity;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Codec/accounting unit controls; the separate native publication test supplies actual execution evidence. */
 class LmdbPhysicalEventIdentityTest {
@@ -181,7 +183,7 @@ class LmdbPhysicalEventIdentityTest {
 		assertThrows(IOException.class, () -> fixture.model.writeTo(new DataOutputStream(new ByteArrayOutputStream())));
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 		fixture.model.writeTo(new DataOutputStream(bytes), true);
-		FrontierLearningModel read = FrontierLearningModel.readFrom(input(bytes.toByteArray()), true, true);
+		FrontierLearningModel read = FrontierLearningModel.readFrom(input(bytes.toByteArray()), true);
 		assertEquals(1, read.physicalInventory().independentCells());
 		assertEquals(0, read.physicalInventory().leasedCells(), "runtime leases are never persisted");
 		var old = read.physicalPosterior(fixture.logical, fixture.physical, fixture.applicability,
@@ -206,9 +208,9 @@ class LmdbPhysicalEventIdentityTest {
 		byte[] tagged = bytes.toByteArray();
 		assertEquals(1, tagged[24], "minimal empty legacy sections put the first identity tag at byte24");
 		tagged[24] = 99;
-		assertThrows(IOException.class, () -> FrontierLearningModel.readFrom(input(tagged), true, true));
+		assertThrows(IOException.class, () -> FrontierLearningModel.readFrom(input(tagged), true));
 		byte[] truncated = Arrays.copyOf(bytes.toByteArray(), bytes.size() - 1);
-		assertThrows(IOException.class, () -> FrontierLearningModel.readFrom(input(truncated), true, true));
+		assertThrows(IOException.class, () -> FrontierLearningModel.readFrom(input(truncated), true));
 		assertEquals(1, model.physicalInventory().leasedCells(), "failed decode cannot mutate a live old model");
 		model.release(lease);
 	}
@@ -262,7 +264,7 @@ class LmdbPhysicalEventIdentityTest {
 		long before = model.independentPhysicalKeyBytes();
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 		model.writeTo(new DataOutputStream(bytes), true);
-		FrontierLearningModel read = FrontierLearningModel.readFrom(input(bytes.toByteArray()), true, true);
+		FrontierLearningModel read = FrontierLearningModel.readFrom(input(bytes.toByteArray()), true);
 		assertEquals(64, read.physicalInventory().independentCells());
 		assertEquals(before, read.independentPhysicalKeyBytes(),
 				"the production decode context must restore source/frame/DAG/workspace sharing across prefix cells");
@@ -364,6 +366,75 @@ class LmdbPhysicalEventIdentityTest {
 		assertArrayEquals(fixture.raw, Files.readAllBytes(sidecar), "readback cannot rewrite the genuine fixture");
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 24, 25 })
+	void persistedFamilyPriorSurvivesPublicationAndReopen(int schema, @TempDir Path directory) throws Exception {
+		Path estimator = directory.resolve("join-estimator.rjes");
+		Path sidecar = directory.resolve("join-estimator.rjes.operators");
+		var identity = new SketchSnapshotIdentity(1L, 2L, 3L);
+		writeSidecarWithFamilyPrior(sidecar, schema, identity);
+		byte[] previous = Files.readAllBytes(sidecar);
+		var key = FrontierLearningKey.of("filter", "filter", 0L, 0L, "scan", "spoc", "prefix");
+		var feedback = new LmdbOperatorFeedbackStats(estimator, () -> identity);
+		var correction = feedback.frontierCorrection(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false);
+		assertTrue(correction.orElseThrow() > 100.0d, "The persisted family prior must contribute to the posterior");
+
+		var logical = LogicalLearningKey.of("filter", "a", "b", "c", "x", "none", "bag", "default");
+		feedback.planLifecycleDecision(logical, PHYSICAL, APPLICABILITY,
+				new PlanLifecycleStore.ObjectiveEnvelope(1.0d, 2.0d, 3.0d));
+		feedback.persistIfDirty();
+		byte[] published = Files.readAllBytes(sidecar);
+		assertFalse(Arrays.equals(previous, published), "The normal writer must have published the new state");
+		try (var header = input(published)) {
+			assertEquals(schema, header.readInt());
+		}
+		var reopened = new LmdbOperatorFeedbackStats(estimator, () -> identity);
+		assertEquals(correction, reopened.frontierCorrection(key, FrontierCostDimension.OUTPUT_ROWS, 100.0d, false));
+		assertEquals(schema == 25 ? 1 : 0, reopened.physicalInventory().independentCells());
+	}
+
+	private static void writeSidecarWithFamilyPrior(Path sidecar, int schema, SketchSnapshotIdentity identity)
+			throws IOException {
+		boolean tagged = schema == 25;
+		var model = new FrontierLearningModel();
+		if (tagged) {
+			var lease = model.resolvePhysical(key("source", "frame"), PHYSICAL, APPLICABILITY, false);
+			assertNotNull(lease);
+			model.release(lease);
+		}
+		var modelBytes = new ByteArrayOutputStream();
+		model.writeTo(new DataOutputStream(modelBytes), tagged);
+		try (var modelTail = input(modelBytes.toByteArray());
+				var out = new DataOutputStream(Files.newOutputStream(sidecar))) {
+			out.writeInt(schema);
+			identity.writeTo(out);
+			out.writeLong(0L); // Statement mutation stamp
+			out.writeLong(0L); // Feedback epoch
+			out.writeLong(0L); // Steering cooldown
+			out.writeInt(0); // Steering misses
+			for (int section = 0; section < 5; section++) {
+				out.writeInt(0); // Empty operator feedback maps before the Frontier model
+			}
+			out.writeLong(modelTail.readLong());
+			assertEquals(0, modelTail.readInt(), "The fixture has no exact legacy cells");
+			out.writeInt(0);
+			assertEquals(0, modelTail.readInt(), "The new model starts with no migrated family priors");
+			out.writeInt(1);
+			out.writeUTF("filter");
+			out.writeInt(1);
+			out.writeByte(FrontierCostDimension.OUTPUT_ROWS.ordinal());
+			out.writeDouble(1.0d); // Weight
+			out.writeLong(1L); // Count
+			out.writeDouble(1.0d); // Sum
+			out.writeDouble(1.0d); // Sum of squares
+			out.writeLong(0L); // Last epoch
+			modelTail.transferTo(out);
+			out.writeInt(0); // Exact cardinality facts
+			new PlanLifecycleStore(1).writeTo(out);
+			out.writeInt(0); // Typed semi/anti distinct feedback
+		}
+	}
+
 	@Test
 	void truncatedSidecarCannotPartiallyInstallThePreviouslyDecodedModel(@TempDir Path directory) throws Exception {
 		LegacyFixture fixture = fixture();
@@ -458,7 +529,7 @@ class LmdbPhysicalEventIdentityTest {
 			assertEquals(0, in.readInt(), "this genuine native control has no legacy compatibility-surface entries");
 		}
 		int start = raw.length - in.available();
-		FrontierLearningModel model = FrontierLearningModel.readFrom(in, true);
+		FrontierLearningModel model = FrontierLearningModel.readFrom(in);
 		int end = raw.length - in.available();
 		List<String> fields = identity.lines().toList();
 		return new LegacyFixture(raw, start, end, model, LogicalLearningKey.parse(fields.get(0)),

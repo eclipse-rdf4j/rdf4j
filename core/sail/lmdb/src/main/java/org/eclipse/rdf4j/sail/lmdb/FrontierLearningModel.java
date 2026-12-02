@@ -998,24 +998,6 @@ final class FrontierLearningModel {
 		}
 	}
 
-	synchronized void importLegacyFamilyPrior(String operatorFamily, FrontierCostDimension dimension,
-			double predicted, double actual, long observations) {
-		if (operatorFamily == null || operatorFamily.isBlank() || dimension == null || observations <= 0L
-				|| !finiteNonNegative(predicted) || !finiteNonNegative(actual)) {
-			return;
-		}
-		double logError = Math.log1p(actual) - Math.log1p(predicted);
-		if (!Double.isFinite(logError)) {
-			return;
-		}
-		String familyKey = operatorFamily.trim().toLowerCase(java.util.Locale.ROOT);
-		planningVisibleMutations++;
-		legacyPosteriorMutations++;
-		legacyFamilyPriors.computeIfAbsent(familyKey, ignored -> new DimensionCounts())
-				.observeWeighted(dimension, Math.clamp(logError, -MAX_ABS_LOG_ERROR, MAX_ABS_LOG_ERROR),
-						Math.min(1.0d, observations * 0.05d), 0L);
-	}
-
 	synchronized int keyCount() {
 		return exact.size() + logicalExact.size() + physicalExact.size();
 	}
@@ -1182,17 +1164,12 @@ final class FrontierLearningModel {
 	}
 
 	static FrontierLearningModel readFrom(DataInputStream in) throws IOException {
-		return readFrom(in, true);
+		return readFrom(in, false);
 	}
 
-	static FrontierLearningModel readFrom(DataInputStream in, boolean includesLeoPlus) throws IOException {
-		return readFrom(in, includesLeoPlus, false);
-	}
-
-	static FrontierLearningModel readFrom(DataInputStream in, boolean includesLeoPlus,
-			boolean taggedPhysicalKeys) throws IOException {
+	static FrontierLearningModel readFrom(DataInputStream in, boolean taggedPhysicalKeys) throws IOException {
 		FrontierLearningModel model = new FrontierLearningModel();
-		readLegacySections(in, model);
+		readLegacyPosteriorSections(in, model);
 		int logicalCount = boundedCount(in.readInt(), MAX_KEYS * 4, "logical learning key");
 		for (int index = 0; index < logicalCount; index++) {
 			model.logicalExact.put(LogicalPosteriorKey.readFrom(in), DimensionCounts.readFrom(in));
@@ -1210,28 +1187,26 @@ final class FrontierLearningModel {
 			}
 		}
 		model.physicalTableHighWaterEntries = physicalCount;
-		if (includesLeoPlus) {
-			int calibrationCount = boundedCount(in.readInt(), MAX_KEYS * 4, "learning feature calibration");
-			for (int index = 0; index < calibrationCount; index++) {
-				model.featureCalibrations.put(LearningApplicability.readFrom(in), FeatureCalibration.readFrom(in));
-			}
-			int logicalCensorCount = boundedCount(in.readInt(), MAX_KEYS * 4, "logical censored observation");
-			for (int index = 0; index < logicalCensorCount; index++) {
-				LogicalLearningKey logicalKey = LogicalLearningKey.readFrom(in);
-				LearningApplicability applicability = LearningApplicability.readFrom(in);
-				FrontierCostDimension dimension = readDimension(in);
-				model.logicalCensored.put(new LogicalCensorKey(logicalKey, applicability, dimension),
-						CensoredObservationBounds.readFrom(in));
-			}
-			int physicalCensorCount = boundedCount(in.readInt(), MAX_KEYS * 4, "physical censored observation");
-			for (int index = 0; index < physicalCensorCount; index++) {
-				LogicalLearningKey logicalKey = LogicalLearningKey.readFrom(in);
-				PhysicalResidualKey physicalKey = PhysicalResidualKey.readFrom(in);
-				LearningApplicability applicability = LearningApplicability.readFrom(in);
-				FrontierCostDimension dimension = readDimension(in);
-				model.physicalCensored.put(new PhysicalCensorKey(logicalKey, physicalKey, applicability, dimension),
-						CensoredObservationBounds.readFrom(in));
-			}
+		int calibrationCount = boundedCount(in.readInt(), MAX_KEYS * 4, "learning feature calibration");
+		for (int index = 0; index < calibrationCount; index++) {
+			model.featureCalibrations.put(LearningApplicability.readFrom(in), FeatureCalibration.readFrom(in));
+		}
+		int logicalCensorCount = boundedCount(in.readInt(), MAX_KEYS * 4, "logical censored observation");
+		for (int index = 0; index < logicalCensorCount; index++) {
+			LogicalLearningKey logicalKey = LogicalLearningKey.readFrom(in);
+			LearningApplicability applicability = LearningApplicability.readFrom(in);
+			FrontierCostDimension dimension = readDimension(in);
+			model.logicalCensored.put(new LogicalCensorKey(logicalKey, applicability, dimension),
+					CensoredObservationBounds.readFrom(in));
+		}
+		int physicalCensorCount = boundedCount(in.readInt(), MAX_KEYS * 4, "physical censored observation");
+		for (int index = 0; index < physicalCensorCount; index++) {
+			LogicalLearningKey logicalKey = LogicalLearningKey.readFrom(in);
+			PhysicalResidualKey physicalKey = PhysicalResidualKey.readFrom(in);
+			LearningApplicability applicability = LearningApplicability.readFrom(in);
+			FrontierCostDimension dimension = readDimension(in);
+			model.physicalCensored.put(new PhysicalCensorKey(logicalKey, physicalKey, applicability, dimension),
+					CensoredObservationBounds.readFrom(in));
 		}
 		model.evictOldestExactKey();
 		model.evictOldest(model.logicalExact);
@@ -1247,12 +1222,8 @@ final class FrontierLearningModel {
 		return DIMENSIONS[ordinal];
 	}
 
-	/** Consumes the version-17 topology-keyed model so callers can deterministically quarantine it. */
-	static void discardLegacyFrom(DataInputStream in) throws IOException {
-		readLegacySections(in, new FrontierLearningModel());
-	}
-
-	private static void readLegacySections(DataInputStream in, FrontierLearningModel model) throws IOException {
+	private static void readLegacyPosteriorSections(DataInputStream in, FrontierLearningModel model)
+			throws IOException {
 		model.revision = Math.max(0L, in.readLong());
 		int keyCount = boundedCount(in.readInt(), MAX_KEYS * 4, "Frontier learning key");
 		for (int index = 0; index < keyCount; index++) {
@@ -1846,10 +1817,6 @@ final class FrontierLearningModel {
 				}
 			}
 			return false;
-		}
-
-		void observeWeighted(FrontierCostDimension dimension, double value, double weight, long epoch) {
-			statistics(dimension, true).observe(value, weight, epoch);
 		}
 
 		SufficientStatistics statistics(FrontierCostDimension dimension) {

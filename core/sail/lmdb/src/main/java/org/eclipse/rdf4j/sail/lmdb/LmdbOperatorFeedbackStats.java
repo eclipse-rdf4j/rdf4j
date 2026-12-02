@@ -118,15 +118,8 @@ final class LmdbOperatorFeedbackStats {
 	static final String LEARNED_MULTIPLIER = "learned_multiplier";
 
 	private static final String SIDECAR_SUFFIX = ".operators";
-	private static final int SEMI_ANTI_PERSIST_VERSION = 13;
-	private static final int PHYSICAL_SEMI_ANTI_PERSIST_VERSION = 14;
-	private static final int INVOCATION_AGGREGATE_PERSIST_VERSION = 17;
-	private static final int LOGICAL_PHYSICAL_PERSIST_VERSION = 18;
-	private static final int PLAN_LIFECYCLE_PERSIST_VERSION = 19;
-	private static final int ABSOLUTE_LOGICAL_PERSIST_VERSION = 20;
-	private static final int LEO_PLUS_PERSIST_VERSION = 21;
-	private static final int PERSIST_VERSION = 24;
-	// Only a retained independent physical identity changes the legacy24 byte layout.
+	private static final int UNTAGGED_PHYSICAL_PERSIST_SCHEMA = 24;
+	// Only a retained independent physical identity changes the schema-24 byte layout.
 	private static final int PHYSICAL_EVENT_PERSIST_SCHEMA = 25;
 	static final String SIDECAR_DATA_STAMP_CHECK_PROPERTY = "rdf4j.optimizer.lmdb.sidecarDataStampCheck";
 	private static final int MAX_ENTRIES = 2048;
@@ -2831,16 +2824,19 @@ final class LmdbOperatorFeedbackStats {
 
 	static boolean hasSidecarOwner(DataInputStream input, UUID owner) throws IOException {
 		int schema = input.readInt();
-		return (schema == PERSIST_VERSION || schema == PHYSICAL_EVENT_PERSIST_SCHEMA)
+		return isSupportedSchema(schema)
 				&& input.readLong() == owner.getMostSignificantBits()
 				&& input.readLong() == owner.getLeastSignificantBits() && input.readLong() >= 0L;
 	}
 
+	private static boolean isSupportedSchema(int schema) {
+		return schema == UNTAGGED_PHYSICAL_PERSIST_SCHEMA || schema == PHYSICAL_EVENT_PERSIST_SCHEMA;
+	}
+
 	private void writeOperatorPayload(DataOutputStream out, SketchSnapshotIdentity snapshotIdentity)
 			throws IOException {
-		int schema = frontierLearning.requiresPhysicalEventSchema() ? PHYSICAL_EVENT_PERSIST_SCHEMA
-				: PERSIST_VERSION;
-		out.writeInt(schema);
+		boolean taggedPhysicalKeys = frontierLearning.requiresPhysicalEventSchema();
+		out.writeInt(taggedPhysicalKeys ? PHYSICAL_EVENT_PERSIST_SCHEMA : UNTAGGED_PHYSICAL_PERSIST_SCHEMA);
 		snapshotIdentity.writeTo(out);
 		// The journal sequence distinguishes statement changes from metadata-only LMDB commits.
 		out.writeLong(appliedStatementMutationStamp);
@@ -2872,7 +2868,7 @@ final class LmdbOperatorFeedbackStats {
 			entry.getKey().writeTo(out);
 			entry.getValue().writeTo(out);
 		}
-		frontierLearning.writeTo(out, schema >= PHYSICAL_EVENT_PERSIST_SCHEMA);
+		frontierLearning.writeTo(out, taggedPhysicalKeys);
 		int exactFactCount = 0;
 		for (ExactCardinalityCell cell : exactCardinalityFacts.values()) {
 			exactFactCount += cell.hasFact() ? 1 : 0;
@@ -2928,11 +2924,11 @@ final class LmdbOperatorFeedbackStats {
 		Map<SemiAntiSurfaceKey, SemiAntiCounts> loadedSemiAnti = new LinkedHashMap<>();
 		Map<TypedSemiAntiDistinctKey, TypedSemiAntiDistinctCounts> loadedTypedSemiAntiDistinct = new LinkedHashMap<>();
 		Map<String, ExactCardinalityCell> loadedExactFacts = new LinkedHashMap<>();
-		FrontierLearningModel loadedFrontierLearning = new FrontierLearningModel();
-		PlanLifecycleStore loadedPlanLifecycle = new PlanLifecycleStore(MAX_ENTRIES);
-		long loadedEpoch = 0L;
-		long loadedSteeringCooldownUntilEpoch = 0L;
-		int loadedSteeringBadMisses = 0;
+		FrontierLearningModel loadedFrontierLearning;
+		PlanLifecycleStore loadedPlanLifecycle;
+		long loadedEpoch;
+		long loadedSteeringCooldownUntilEpoch;
+		int loadedSteeringBadMisses;
 		try (EstimatorSidecar.Payload envelope = alternateOperatorSlot == null ? null : alternateOperatorSlot.open();
 				DataInputStream in = alternateOperatorSlot == null
 						? new DataInputStream(Files.newInputStream(sidecarPath, LinkOption.NOFOLLOW_LINKS))
@@ -2940,8 +2936,8 @@ final class LmdbOperatorFeedbackStats {
 			if (in == null) {
 				return;
 			}
-			int version = in.readInt();
-			if (version != PERSIST_VERSION && version != PHYSICAL_EVENT_PERSIST_SCHEMA) {
+			int schema = in.readInt();
+			if (!isSupportedSchema(schema)) {
 				return;
 			}
 			SketchSnapshotIdentity persistedIdentity = SketchSnapshotIdentity.readFrom(in);
@@ -2953,93 +2949,39 @@ final class LmdbOperatorFeedbackStats {
 					&& persistedStatementMutationStamp != appliedStatementMutationStamp) {
 				return;
 			}
-			if (version >= 10) {
-				loadedEpoch = Math.max(0L, in.readLong());
-			}
-			if (version >= 11) {
-				loadedSteeringCooldownUntilEpoch = Math.max(0L, in.readLong());
-				loadedSteeringBadMisses = Math.max(0, in.readInt());
-			}
+			loadedEpoch = Math.max(0L, in.readLong());
+			loadedSteeringCooldownUntilEpoch = Math.max(0L, in.readLong());
+			loadedSteeringBadMisses = Math.max(0, in.readInt());
 			int entries = in.readInt();
 			if (entries < 0 || entries > MAX_ENTRIES * 4) {
 				return;
 			}
 			for (int i = 0; i < entries; i++) {
 				OperatorKey key = OperatorKey.readFrom(in);
-				LearnedOperatorCounts counts = LearnedOperatorCounts.readFrom(in, version);
+				LearnedOperatorCounts counts = LearnedOperatorCounts.readFrom(in);
 				if (counts.sampleCount > 0L) {
 					loaded.put(key, counts);
 				}
 			}
-			if (version >= 10) {
-				readMultiplierEntries(in, loadedMultipliers);
-				readShadowEntries(in, loadedShadow);
+			readMultiplierEntries(in, loadedMultipliers);
+			readShadowEntries(in, loadedShadow);
+			readPlanCandidateEntries(in, loadedPlanCandidates);
+			readSemiAntiEntries(in, loadedSemiAnti);
+			loadedFrontierLearning = FrontierLearningModel.readFrom(in, schema == PHYSICAL_EVENT_PERSIST_SCHEMA);
+			int factCount = in.readInt();
+			if (factCount < 0 || factCount > MAX_ENTRIES * 4) {
+				return;
 			}
-			if (version >= 11) {
-				readPlanCandidateEntries(in, loadedPlanCandidates);
+			for (int i = 0; i < factCount; i++) {
+				String factKey = in.readUTF();
+				double rows = in.readDouble();
+				long statementMutationStamp = in.readLong();
+				if (isFiniteNonNegative(rows)) {
+					loadedExactFacts.put(factKey, new ExactCardinalityCell(rows, statementMutationStamp));
+				}
 			}
-			if (version >= SEMI_ANTI_PERSIST_VERSION) {
-				readSemiAntiEntries(in, loadedSemiAnti, version);
-			}
-			/*
-			 * Version-15 files DO carry a serialized frontier model, but it predates the topology-suffixed join keys
-			 * and the recording-coherence guards — its exact-key corrections can contain drift poison that the new keys
-			 * would only partially orphan (leaving e.g. crushed leaf-scan costs live while the join corrections that
-			 * compensated them go cold). Version-16 models are discarded for the same reason a generation later: they
-			 * pair cumulative actuals with per-invocation predictions for re-invoked operators (and pre-date the
-			 * group-canonical OUTPUT_ROWS families), so partially retaining them would leave e.g. a 4.9x VALUES-anchor
-			 * inflation live while the commensurate observations that should replace it start from zero. Discard and
-			 * fall back to the legacy prior import; the model relearns coherently under the new recording rules.
-			 * Versions 18 and 19 have typed keys, but their logical posterior stores raw-relative residuals. Version 20
-			 * changes that payload to absolute logical truth, so older typed models, exact facts, and lifecycle state
-			 * are consumed for deterministic validation and then quarantined rather than silently changing meaning.
-			 */
-			if (version >= LOGICAL_PHYSICAL_PERSIST_VERSION) {
-				FrontierLearningModel persistedFrontierLearning = FrontierLearningModel.readFrom(
-						in, version >= LEO_PLUS_PERSIST_VERSION, version >= PHYSICAL_EVENT_PERSIST_SCHEMA);
-				if (version >= ABSOLUTE_LOGICAL_PERSIST_VERSION) {
-					loadedFrontierLearning = persistedFrontierLearning;
-				}
-				int factCount = in.readInt();
-				if (factCount < 0 || factCount > MAX_ENTRIES * 4) {
-					return;
-				}
-				for (int i = 0; i < factCount; i++) {
-					String factKey = in.readUTF();
-					double rows = in.readDouble();
-					long statementMutationStamp = in.readLong();
-					if (version >= ABSOLUTE_LOGICAL_PERSIST_VERSION && isFiniteNonNegative(rows)) {
-						loadedExactFacts.put(factKey, new ExactCardinalityCell(rows, statementMutationStamp));
-					}
-				}
-				if (version >= PLAN_LIFECYCLE_PERSIST_VERSION) {
-					PlanLifecycleStore persistedPlanLifecycle = PlanLifecycleStore.readFrom(in, MAX_ENTRIES);
-					if (version >= ABSOLUTE_LOGICAL_PERSIST_VERSION) {
-						loadedPlanLifecycle = persistedPlanLifecycle;
-					}
-				}
-				if (version >= PERSIST_VERSION) {
-					readTypedSemiAntiDistinctEntries(in, loadedTypedSemiAntiDistinct);
-				}
-			} else if (version == INVOCATION_AGGREGATE_PERSIST_VERSION) {
-				/*
-				 * V17 stored topology-keyed cardinality and physical corrections. Consume it only so the file is
-				 * validated deterministically; neither those corrections nor its topology-keyed facts are safe to
-				 * reinterpret as canonical logical truth.
-				 */
-				FrontierLearningModel.discardLegacyFrom(in);
-				int quarantinedFactCount = in.readInt();
-				if (quarantinedFactCount < 0 || quarantinedFactCount > MAX_ENTRIES * 4) {
-					return;
-				}
-				for (int i = 0; i < quarantinedFactCount; i++) {
-					in.readUTF();
-					in.readDouble();
-					in.readLong();
-				}
-			} else {
-				importLegacyFrontierPriors(loadedFrontierLearning, loaded, loadedMultipliers);
-			}
+			loadedPlanLifecycle = PlanLifecycleStore.readFrom(in, MAX_ENTRIES);
+			readTypedSemiAntiDistinctEntries(in, loadedTypedSemiAntiDistinct);
 			if (envelope != null) {
 				envelope.verify();
 			}
@@ -3094,9 +3036,7 @@ final class LmdbOperatorFeedbackStats {
 				return false;
 			}
 			DataInputStream header = envelope.input();
-			int version = header.readInt();
-			if ((version != PERSIST_VERSION && version != PHYSICAL_EVENT_PERSIST_SCHEMA)
-					|| !SketchSnapshotIdentity.readFrom(header).equals(identity)) {
+			if (!isSupportedSchema(header.readInt()) || !SketchSnapshotIdentity.readFrom(header).equals(identity)) {
 				return false;
 			}
 			long stamp = header.readLong();
@@ -3799,40 +3739,6 @@ final class LmdbOperatorFeedbackStats {
 		}
 	}
 
-	private static void importLegacyFrontierPriors(FrontierLearningModel target,
-			Map<OperatorKey, LearnedOperatorCounts> operators,
-			Map<OperatorKey, LearnedMultiplierCounts> multipliers) {
-		for (Map.Entry<OperatorKey, LearnedOperatorCounts> entry : operators.entrySet()) {
-			LearnedOperatorCounts counts = entry.getValue();
-			String family = legacyOperatorFamily(entry.getKey().operatorType());
-			target.importLegacyFamilyPrior(family, FrontierCostDimension.OUTPUT_ROWS, counts.plannedRowsSum,
-					counts.actualRowsSum, counts.sampleCount);
-			target.importLegacyFamilyPrior(family, FrontierCostDimension.SOURCE_ROWS_SCANNED,
-					counts.plannedWorkRowsSum, counts.actualWorkRowsSum, counts.sampleCount);
-		}
-		for (Map.Entry<OperatorKey, LearnedMultiplierCounts> entry : multipliers.entrySet()) {
-			LearnedMultiplierCounts counts = entry.getValue();
-			String family = legacyOperatorFamily(entry.getKey().operatorType());
-			target.importLegacyFamilyPrior(family, FrontierCostDimension.OUTPUT_ROWS, counts.plannedRowsSum,
-					counts.actualRowsSum, counts.sampleCount);
-			double workRatio = counts.confidenceModel.workCorrectionRatio();
-			double plannedWork = workRatio > 0.0d && Double.isFinite(workRatio)
-					? counts.actualWorkRowsSum / workRatio
-					: Double.NaN;
-			target.importLegacyFamilyPrior(family, FrontierCostDimension.SOURCE_ROWS_SCANNED, plannedWork,
-					counts.actualWorkRowsSum, counts.sampleCount);
-		}
-	}
-
-	private static String legacyOperatorFamily(String operatorType) {
-		if (operatorType == null || operatorType.isBlank()) {
-			return "unknown";
-		}
-		int separator = operatorType.lastIndexOf(':');
-		String family = separator < 0 ? operatorType : operatorType.substring(separator + 1);
-		return family.isBlank() ? "unknown" : family.toLowerCase(java.util.Locale.ROOT);
-	}
-
 	private static void readShadowEntries(DataInputStream in, Map<OperatorKey, ShadowOperatorCounts> target)
 			throws IOException {
 		int entries = in.readInt();
@@ -3863,8 +3769,7 @@ final class LmdbOperatorFeedbackStats {
 		}
 	}
 
-	private static void readSemiAntiEntries(DataInputStream in, Map<SemiAntiSurfaceKey, SemiAntiCounts> target,
-			int version)
+	private static void readSemiAntiEntries(DataInputStream in, Map<SemiAntiSurfaceKey, SemiAntiCounts> target)
 			throws IOException {
 		int entries = in.readInt();
 		if (entries < 0 || entries > MAX_ENTRIES * 4) {
@@ -3872,7 +3777,7 @@ final class LmdbOperatorFeedbackStats {
 		}
 		for (int i = 0; i < entries; i++) {
 			SemiAntiSurfaceKey key = SemiAntiSurfaceKey.readFrom(in);
-			SemiAntiCounts counts = SemiAntiCounts.readFrom(in, version);
+			SemiAntiCounts counts = SemiAntiCounts.readFrom(in);
 			if (counts.observationCount > 0L) {
 				target.put(key, counts);
 			}
@@ -4442,7 +4347,7 @@ final class LmdbOperatorFeedbackStats {
 			out.writeLong(rhsSourceRowsScanned);
 		}
 
-		private static SemiAntiCounts readFrom(DataInputStream in, int version) throws IOException {
+		private static SemiAntiCounts readFrom(DataInputStream in) throws IOException {
 			SemiAntiCounts counts = new SemiAntiCounts();
 			counts.observationCount = nonNegative(in.readLong());
 			counts.outerRows = nonNegative(in.readLong());
@@ -4459,10 +4364,8 @@ final class LmdbOperatorFeedbackStats {
 			counts.hashProbeRows = nonNegative(in.readLong());
 			counts.cacheLookups = nonNegative(in.readLong());
 			counts.strategyChanges = nonNegative(in.readLong());
-			if (version >= PHYSICAL_SEMI_ANTI_PERSIST_VERSION) {
-				counts.physicalObservationCount = nonNegative(in.readLong());
-				counts.rhsSourceRowsScanned = nonNegative(in.readLong());
-			}
+			counts.physicalObservationCount = nonNegative(in.readLong());
+			counts.rhsSourceRowsScanned = nonNegative(in.readLong());
 			return counts;
 		}
 
@@ -4877,7 +4780,7 @@ final class LmdbOperatorFeedbackStats {
 			}
 		}
 
-		static LearnedOperatorCounts readFrom(DataInputStream in, int version) throws IOException {
+		static LearnedOperatorCounts readFrom(DataInputStream in) throws IOException {
 			LearnedOperatorCounts counts = new LearnedOperatorCounts();
 			counts.sampleCount = in.readLong();
 			counts.plannedRowsSum = in.readDouble();
@@ -4897,54 +4800,33 @@ final class LmdbOperatorFeedbackStats {
 			counts.workQErrorSampleCount = in.readLong();
 			counts.workQErrorSum = in.readDouble();
 			counts.workQErrorMax = in.readDouble();
-			if (version >= 9) {
-				long confidenceSampleCount = in.readLong();
-				double rowCorrectionRatio = in.readDouble();
-				double workCorrectionRatio = in.readDouble();
-				double rowQErrorMean = in.readDouble();
-				double rowQErrorMax = in.readDouble();
-				double rowQErrorDecayed = in.readDouble();
-				double workQErrorMean = in.readDouble();
-				double workQErrorMax = in.readDouble();
-				double workQErrorDecayed = in.readDouble();
-				double logRatioVariance = in.readDouble();
-				long lastEpoch = in.readLong();
-				double confidence = in.readDouble();
-				counts.confidenceModel = LeoConfidenceModel.fromPersisted(confidenceSampleCount,
-						rowCorrectionRatio, workCorrectionRatio, rowQErrorMean, rowQErrorMax, rowQErrorDecayed,
-						workQErrorMean, workQErrorMax, workQErrorDecayed, logRatioVariance, lastEpoch, confidence);
-			} else {
-				counts.confidenceModel = counts.reconstructedConfidenceModel();
+			long confidenceSampleCount = in.readLong();
+			double rowCorrectionRatio = in.readDouble();
+			double workCorrectionRatio = in.readDouble();
+			double rowQErrorMean = in.readDouble();
+			double rowQErrorMax = in.readDouble();
+			double rowQErrorDecayed = in.readDouble();
+			double workQErrorMean = in.readDouble();
+			double workQErrorMax = in.readDouble();
+			double workQErrorDecayed = in.readDouble();
+			double logRatioVariance = in.readDouble();
+			long lastEpoch = in.readLong();
+			double confidence = in.readDouble();
+			counts.confidenceModel = LeoConfidenceModel.fromPersisted(confidenceSampleCount,
+					rowCorrectionRatio, workCorrectionRatio, rowQErrorMean, rowQErrorMax, rowQErrorDecayed,
+					workQErrorMean, workQErrorMax, workQErrorDecayed, logRatioVariance, lastEpoch, confidence);
+			counts.lastObservedEpoch = Math.max(0L, in.readLong());
+			int generalizedSignatureCount = in.readInt();
+			if (generalizedSignatureCount < 0 || generalizedSignatureCount > 1024) {
+				throw new IOException("Invalid generalized-signature count: " + generalizedSignatureCount);
 			}
-			if (version >= 10) {
-				counts.lastObservedEpoch = Math.max(0L, in.readLong());
-				int generalizedSignatureCount = in.readInt();
-				if (generalizedSignatureCount < 0 || generalizedSignatureCount > 1024) {
-					throw new IOException("Invalid generalized-signature count: " + generalizedSignatureCount);
+			for (int i = 0; i < generalizedSignatureCount; i++) {
+				String signature = readString(in);
+				if (!signature.isBlank()) {
+					counts.generalizedSignatures.add(signature);
 				}
-				for (int i = 0; i < generalizedSignatureCount; i++) {
-					String signature = readString(in);
-					if (!signature.isBlank()) {
-						counts.generalizedSignatures.add(signature);
-					}
-				}
-			} else {
-				counts.lastObservedEpoch = counts.confidenceModel.lastEpoch();
 			}
 			return counts;
-		}
-
-		private LeoConfidenceModel reconstructedConfidenceModel() {
-			if (sampleCount <= 0L) {
-				return LeoConfidenceModel.empty();
-			}
-			double rowRatio = plannedRowsSum > 0.0d ? actualRowsSum / plannedRowsSum : 1.0d;
-			double workRatio = plannedWorkRowsSum > 0.0d ? actualWorkRowsSum / plannedWorkRowsSum : rowRatio;
-			double rowQErrorMean = qErrorMean(rowQErrorSum, rowQErrorSampleCount);
-			double workQErrorMean = qErrorMean(workQErrorSum, workQErrorSampleCount);
-			return LeoConfidenceModel.fromPersisted(sampleCount, rowRatio, workRatio, rowQErrorMean,
-					finiteQErrorMax(rowQErrorMax), rowQErrorMean, workQErrorMean, finiteQErrorMax(workQErrorMax),
-					workQErrorMean, 0.0d, sampleCount, Double.NaN);
 		}
 
 		private static double nonNegative(double value) {
