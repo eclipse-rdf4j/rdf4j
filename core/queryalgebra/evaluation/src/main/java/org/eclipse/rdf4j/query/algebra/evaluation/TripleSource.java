@@ -68,6 +68,18 @@ public interface TripleSource extends AvailableStatementOrder {
 		return getStatements(subj, pred, obj, contexts);
 	}
 
+	/**
+	 * Optionally opens an unordered lookup for a bound subject, predicate and object. The iterator must yield one
+	 * {@link Boolean#TRUE} for each statement that {@link #getStatements(Resource, IRI, Value, Resource...)} would
+	 * yield for the same operands and contexts, preserving multiplicity and the read view. Consumers can stop after any
+	 * match and close the cursor. A null return declines the lookup and allows ordinary statement retrieval.
+	 */
+	@InternalUseOnly
+	default CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return null;
+	}
+
 	/** Returns each non-null named storage context once, from the same read view as statement retrieval. */
 	default CloseableIteration<? extends Resource> getContextIDs() throws QueryEvaluationException {
 		Function<Value, Value> capturer = getValueCapturer();

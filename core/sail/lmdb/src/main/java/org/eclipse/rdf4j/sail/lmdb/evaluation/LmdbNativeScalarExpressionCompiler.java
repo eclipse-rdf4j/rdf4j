@@ -18,6 +18,7 @@ import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
@@ -34,6 +35,8 @@ import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 
@@ -252,6 +255,15 @@ final class LmdbNativeScalarExpressionCompiler {
 		if (entry.evaluator == null) {
 			return null;
 		}
+		if (FN.REPLACE.stringValue().equals(entry.uri)) {
+			Value flags = args.size() == 4 ? constantOperand(args.get(3)) : null;
+			if (args.size() == 3 || flags != null) {
+				Replace.Prepared prepared = Replace.prepare(constantOperand(args.get(1)), flags);
+				if (prepared != null) {
+					return compilePreparedReplace(prepared, args.get(0), args.get(2));
+				}
+			}
+		}
 		LmdbNativeFunctionLibrary.FunctionEvaluator evaluator = entry.evaluator;
 		if (entry.inlineFastPath != null && LmdbNativeFunctionLibrary.inlineFastPathEnabled() && args.size() == 1
 				&& args.get(0) instanceof Var && !((Var) args.get(0)).hasValue()) {
@@ -288,6 +300,36 @@ final class LmdbNativeScalarExpressionCompiler {
 				decoded[i] = compiled[i].evaluator.eval(row);
 			}
 			return evaluator.apply(decoded);
+		});
+	}
+
+	private static Value constantOperand(ValueExpr expr) {
+		return switch (expr) {
+		case ValueConstant constant -> constant.getValue();
+		case Var var -> var.getValue();
+		default -> null;
+		};
+	}
+
+	private LmdbNativeCompiledValue compilePreparedReplace(Replace.Prepared prepared, ValueExpr textExpr,
+			ValueExpr replacementExpr) {
+		LmdbNativeCompiledValue text = compileChildValue(textExpr);
+		LmdbNativeCompiledValue replacement = compileChildValue(replacementExpr);
+		if (text == null || replacement == null) {
+			return null;
+		}
+		return value(text.requiredMask | replacement.requiredMask, row -> {
+			Value arg = LmdbNativeValueCodec.toValue(text.evaluator.eval(row));
+			Value substitute = LmdbNativeValueCodec.toValue(replacement.evaluator.eval(row));
+			if (arg == null || substitute == null) {
+				return LmdbNativeValueCodec.DecodedValue.ERROR;
+			}
+			try {
+				return LmdbNativeValueCodec
+						.fromValue(prepared.evaluate(SimpleValueFactory.getInstance(), arg, substitute));
+			} catch (ValueExprEvaluationException typeError) {
+				return LmdbNativeValueCodec.DecodedValue.ERROR;
+			}
 		});
 	}
 

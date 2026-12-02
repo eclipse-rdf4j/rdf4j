@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementFieldSelection;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.sail.SailException;
 
 /**
@@ -229,6 +230,28 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset {
 			throw t;
 		}
 
+	}
+
+	@Override
+	public CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		var first = dataset1.tryGetStatementMatches(subj, pred, obj, contexts);
+		if (first == null) {
+			return null;
+		}
+		CloseableIteration<? extends Boolean> second = null;
+		try {
+			second = dataset2.tryGetStatementMatches(subj, pred, obj, contexts);
+			if (second != null) {
+				return preserveReporting(DualUnionIteration.getWildcardInstance(first, second), first, second);
+			}
+		} catch (RuntimeException | Error failure) {
+			ExternalValuePreparation.closeWithSuppressed(second, failure);
+			ExternalValuePreparation.closeWithSuppressed(first, failure);
+			throw failure;
+		}
+		first.close();
+		return null;
 	}
 
 	@Override
