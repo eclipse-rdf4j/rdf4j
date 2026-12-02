@@ -23,10 +23,12 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.BNode;
@@ -64,8 +66,8 @@ class GraphComparisons {
 	private static final HashFunction hashFunction = Hashing.sha256();
 
 	private static final HashCode initialHashCode = hashFunction.hashString("", StandardCharsets.UTF_8);
-	private static final HashCode outgoing = hashFunction.hashString("+", StandardCharsets.UTF_8);
-	private static final HashCode incoming = hashFunction.hashString("-", StandardCharsets.UTF_8);
+	private static final HashCode focus = hashFunction.hashString("focus", StandardCharsets.UTF_8);
+	private static final HashCode defaultGraph = hashFunction.hashString("default graph", StandardCharsets.UTF_8);
 	private static final HashCode distinguisher = hashFunction.hashString("@", StandardCharsets.UTF_8);
 
 	/**
@@ -77,10 +79,8 @@ class GraphComparisons {
 	 * are considered isomorphic if for each of the graphs in one model, an isomorphic graph exists in the other model,
 	 * and the context identifiers of these graphs are identical.
 	 *
-	 * @implNote The algorithm used by this comparison is a depth-first search for an iso-canonical blank node mapping
-	 *           for each model, and using that as a basis for comparison. The algorithm is described in detail in:
-	 *           Hogan, A. (2017). Canonical forms for isomorphic and equivalent RDF graphs: algorithms for leaning and
-	 *           labelling blank nodes. ACM Transactions on the Web (TWEB), 11(4), 1-62.
+	 * @implNote Refine candidate blank-node mappings by hashing incident quads, then check a one-to-one mapping against
+	 *           the complete models. Ambiguous partitions require a search over the remaining candidates.
 	 * @see <a href="http://www.w3.org/TR/rdf11-concepts/#graph-isomorphism">RDF Concepts &amp; Abstract Syntax, section
 	 *      3.6 (Graph Comparison)</a>
 	 * @see <a href="http://aidanhogan.com/docs/rdf-canonicalisation.pdf">Hogan, A. (2017). Canonical forms for
@@ -100,91 +100,33 @@ class GraphComparisons {
 			return false;
 		}
 
-		if (model1.contexts().size() > 1) {
-			// model contains more than one context (including the null context). We compare per individual context.
-			for (Resource context : model1.contexts()) {
-				Model contextInModel1 = model1.filter(null, null, null, context);
-				if (context != null && context.isBNode()) {
-					// context identifier is a blank node. We to find blank node identifiers in the other model that map
-					// iso-canonically.
-					Map<BNode, HashCode> mapping1 = getIsoCanonicalMapping(model1);
-					Multimap<HashCode, BNode> partitionMapping2 = partitionMapping(getIsoCanonicalMapping(model2));
-
-					Collection<BNode> contextCandidates = partitionMapping2.get(mapping1.get(context));
-					if (contextCandidates.isEmpty()) {
-						return false;
-					}
-
-					boolean foundIsomorphicBlankNodeContext = false;
-					for (BNode context2 : contextCandidates) {
-						Model contextInModel2 = model2.filter(null, null, null, context2);
-						if (contextInModel1.size() != contextInModel2.size()) {
-							continue;
-						}
-						if (isomorphicSingleContext(contextInModel1, contextInModel2)) {
-							foundIsomorphicBlankNodeContext = true;
-							break;
-						}
-					}
-					if (!foundIsomorphicBlankNodeContext) {
-						return false;
-					}
-				} else {
-					// context identifier is an iri. Simple per-context check will suffice.
-					Model contextInModel2 = model2.filter(null, null, null, context);
-					if (contextInModel1.size() != contextInModel2.size()) {
-						return false;
-					}
-					final Model canonicalizedContext1 = isoCanonicalize(contextInModel1);
-					final Model canonicalizedContext2 = isoCanonicalize(contextInModel2);
-					if (!canonicalizedContext1.equals(canonicalizedContext2)) {
-						return false;
-					}
-				}
-			}
-			return true;
-		} else {
-			// only one context (the null context), so we're dealing with one graph only.
-			return isomorphicSingleContext(model1, model2);
-		}
-	}
-
-	private static boolean isomorphicSingleContext(Model model1, Model model2) {
-		final Map<BNode, HashCode> mapping1 = getIsoCanonicalMapping(model1);
-		if (mapping1.isEmpty()) {
-			// no blank nodes in model1 - simple collection equality will do
+		Partitioning left = hashBNodes(model1);
+		if (left.getNodes().isEmpty()) {
 			return model1.equals(model2);
 		}
-		final Map<BNode, HashCode> mapping2 = getIsoCanonicalMapping(model2);
-
-		if (mappingsIncompatible(mapping1, mapping2)) {
+		Partitioning right = hashBNodes(model2);
+		Multimap<HashCode, BNode> leftGroups = left.getCurrentHashCodeMapping();
+		Multimap<HashCode, BNode> rightGroups = right.getCurrentHashCodeMapping();
+		if (!leftGroups.keys().equals(rightGroups.keys())) {
 			return false;
 		}
 
-		// Compatible blank node mapping found. We need to check that statements not involving blank nodes are equal in
-		// both models.
-		Optional<Statement> missingInModel2 = model1.stream()
-				.filter(st -> !containsBNodeDeep(st))
-				.filter(st -> !model2.contains(st))
-				.findAny();
-
-		// Because we have previously already checked that the models are the same size, we don't have to check both
-		// ways to establish model equality.
-		return missingInModel2.isEmpty();
-	}
-
-	private static boolean mappingsIncompatible(Map<BNode, HashCode> mapping1, Map<BNode, HashCode> mapping2) {
-		if (mapping1.size() != mapping2.size()) {
-			return true;
-		}
-		Set<HashCode> values1 = new HashSet<>(mapping1.values());
-		Set<HashCode> values2 = new HashSet<>(mapping2.values());
-
-		if (!(values1.equals(values2))) {
-			return true;
+		if (left.isFine()) {
+			// Each node has a single candidate. Verify the complete quads with that renaming.
+			Function<BNode, BNode> rename = node -> rightGroups.get(left.getCurrentHashCode(node)).iterator().next();
+			AtomicBoolean matches = new AtomicBoolean(true);
+			model1.forEach(st -> {
+				if (matches.get() && !model2.contains((Resource) rename(st.getSubject(), rename), st.getPredicate(),
+						rename(st.getObject(), rename), (Resource) rename(st.getContext(), rename))) {
+					matches.set(false);
+				}
+			});
+			return matches.get();
 		}
 
-		return false;
+		// Symmetric neighborhoods admit multiple candidates. Verify one consistent mapping across all graphs.
+		return Models.matchModels(model1, model2, BNode.class::isInstance,
+				(a, b) -> left.getCurrentHashCode(a).equals(right.getCurrentHashCode(b)));
 	}
 
 	protected static Model isoCanonicalize(Model m) {
@@ -204,30 +146,27 @@ class GraphComparisons {
 	protected static Set<BNode> getBlankNodes(Model m) {
 		final Set<BNode> blankNodes = new HashSet<>();
 
-		m.forEach(st -> {
-			if (st.getSubject().isBNode()) {
-				blankNodes.add((BNode) st.getSubject());
-			}
-			if (st.getObject().isBNode()) {
-				blankNodes.add((BNode) st.getObject());
-			}
-			if (st.getContext() != null && st.getContext().isBNode()) {
-				blankNodes.add((BNode) st.getContext());
-			}
-
-			TripleTerm t = Values.tripleTerm(st);
-			while (t.getObject().isTripleTerm()) {
-				t = (TripleTerm) t.getObject();
-
-				if (t.getSubject().isBNode()) {
-					blankNodes.add((BNode) t.getSubject());
-				}
-				if (t.getObject().isBNode()) {
-					blankNodes.add((BNode) t.getObject());
-				}
-			}
-		});
+		m.forEach(st -> collectBlankNodes(st, blankNodes));
 		return blankNodes;
+	}
+
+	private static void collectBlankNodes(Statement st, Set<BNode> nodes) {
+		if (st.getSubject() instanceof BNode subject) {
+			nodes.add(subject);
+		}
+		if (st.getContext() instanceof BNode context) {
+			nodes.add(context);
+		}
+		Value object = st.getObject();
+		while (object instanceof TripleTerm triple) {
+			if (triple.getSubject() instanceof BNode subject) {
+				nodes.add(subject);
+			}
+			object = triple.getObject();
+		}
+		if (object instanceof BNode blank) {
+			nodes.add(blank);
+		}
 	}
 
 	private static Map<BNode, HashCode> distinguish(Model m, Partitioning partitioning,
@@ -318,39 +257,26 @@ class GraphComparisons {
 	private static Model labelModel(Model original, Map<BNode, HashCode> hash) {
 		Model result = new DynamicModelFactory().createEmptyModel();
 
+		Function<BNode, BNode> rename = node -> createCanonicalBNode(node, hash);
 		for (Statement st : original) {
-			if (st.getSubject().isBNode() || st.getObject().isBNode() || st.getObject().isTripleTerm()
-					|| (st.getContext() != null && st.getContext().isBNode())) {
-				Resource subject = st.getSubject().isBNode()
-						? createCanonicalBNode((BNode) st.getSubject(), hash)
-						: st.getSubject();
-				IRI predicate = st.getPredicate();
-				Resource context = (st.getContext() != null && st.getContext().isBNode())
-						? createCanonicalBNode((BNode) st.getContext(), hash)
-						: st.getContext();
-				Value object;
-				if (st.getObject().isBNode()) {
-					object = createCanonicalBNode((BNode) st.getObject(), hash);
-				} else if (st.getObject().isTripleTerm()) {
-					TripleTerm tripleTerm = (TripleTerm) st.getObject();
-					object = Values.tripleTerm(
-							tripleTerm.getSubject().isBNode()
-									? createCanonicalBNode((BNode) tripleTerm.getSubject(), hash)
-									: tripleTerm.getSubject(),
-							tripleTerm.getPredicate(),
-							tripleTerm.getObject().isBNode()
-									? createCanonicalBNode((BNode) tripleTerm.getObject(), hash)
-									: tripleTerm.getObject());
-				} else {
-					object = st.getObject();
-				}
-
-				result.add(subject, predicate, object, context);
-			} else {
-				result.add(st);
-			}
+			result.add((Resource) rename(st.getSubject(), rename), st.getPredicate(),
+					rename(st.getObject(), rename), (Resource) rename(st.getContext(), rename));
 		}
 		return result;
+	}
+
+	private static Value rename(Value value, Function<BNode, BNode> mapping) {
+		if (value instanceof BNode blank) {
+			return mapping.apply(blank);
+		}
+		if (value instanceof TripleTerm triple) {
+			Resource subject = (Resource) rename(triple.getSubject(), mapping);
+			Value object = rename(triple.getObject(), mapping);
+			if (subject != triple.getSubject() || object != triple.getObject()) {
+				return Values.tripleTerm(subject, triple.getPredicate(), object);
+			}
+		}
+		return value;
 	}
 
 	protected static Partitioning hashBNodes(Model m) {
@@ -359,63 +285,27 @@ class GraphComparisons {
 
 	private static Partitioning hashBNodes(Model m, Partitioning partitioning) {
 		if (partitioning == null) {
-			final Set<BNode> blankNodes = getBlankNodes(m);
-			partitioning = new Partitioning(blankNodes);
+			partitioning = new Partitioning(getBlankNodes(m));
 		}
-
 		if (!partitioning.getNodes().isEmpty()) {
+			Set<BNode> incident = new HashSet<>();
 			do {
 				partitioning.nextIteration();
-				for (BNode b : partitioning.getNodes()) {
-					for (Statement st : m.getStatements(b, null, null)) {
-						HashCode c = hashTuple(
-								partitioning.getPreviousHashCode(st.getObject()),
+				for (Statement st : m) {
+					incident.clear();
+					collectBlankNodes(st, incident);
+					for (BNode node : incident) {
+						// Mark every occurrence of this node, retaining fixed terms, their positions and the graph.
+						HashCode quad = hashTuple(partitioning.hashTerm(st.getSubject(), node),
 								partitioning.getPreviousHashCode(st.getPredicate()),
-								outgoing);
-						partitioning.setCurrentHashCode(b,
-								hashBag(c, partitioning.getCurrentHashCode(b)));
+								partitioning.hashTerm(st.getObject(), node),
+								st.getContext() == null ? defaultGraph : partitioning.hashTerm(st.getContext(), node));
+						partitioning.setCurrentHashCode(node, hashBag(partitioning.getCurrentHashCode(node), quad));
 					}
-					for (Statement st : m.getStatements(null, null, b)) {
-						HashCode c = hashTuple(
-								partitioning.getPreviousHashCode(st.getSubject()),
-								partitioning.getPreviousHashCode(st.getPredicate()),
-								incoming);
-						partitioning.setCurrentHashCode(b,
-								hashBag(c, partitioning.getCurrentHashCode(b)));
-					}
-
-					for (Statement st : m.getStatements(null, null, null)) {
-						if (st.getObject().isTripleTerm()) {
-							hashBNodeInTripleTerms((TripleTerm) st.getObject(), b, partitioning);
-						}
-					}
-
 				}
 			} while (!partitioning.isFullyDistinguished());
 		}
 		return partitioning;
-	}
-
-	private static void hashBNodeInTripleTerms(TripleTerm t, BNode b, Partitioning partitioning) {
-		if (t.getSubject().equals(b)) {
-			HashCode c = hashTuple(
-					partitioning.getPreviousHashCode(t.getObject()),
-					partitioning.getPreviousHashCode(t.getPredicate()),
-					outgoing);
-			partitioning.setCurrentHashCode(b,
-					hashBag(c, partitioning.getCurrentHashCode(b)));
-		}
-		if (t.getObject().equals(b)) {
-			HashCode c = hashTuple(
-					partitioning.getPreviousHashCode(t.getSubject()),
-					partitioning.getPreviousHashCode(t.getPredicate()),
-					incoming);
-			partitioning.setCurrentHashCode(b,
-					hashBag(c, partitioning.getCurrentHashCode(b)));
-		}
-		if (t.getObject().isTripleTerm()) {
-			hashBNodeInTripleTerms((TripleTerm) t.getObject(), b, partitioning);
-		}
 	}
 
 	protected static HashCode hashTuple(HashCode... hashCodes) {
@@ -479,16 +369,20 @@ class GraphComparisons {
 		}
 
 		public HashCode getPreviousHashCode(Value value) {
+			return hashTerm(value, null);
+		}
+
+		private HashCode hashTerm(Value value, BNode marked) {
 			if (value.isBNode()) {
-				return previousNodeMapping.get((BNode) value);
+				return value.equals(marked) ? focus : previousNodeMapping.get(value);
 			}
 			if (value.isLiteral()) {
 				return getStaticLiteralHashCode((Literal) value);
 			}
 			if (value.isTripleTerm()) {
-				return hashTuple(getPreviousHashCode(((TripleTerm) value).getSubject()),
-						getPreviousHashCode(((TripleTerm) value).getPredicate()),
-						getPreviousHashCode(((TripleTerm) value).getObject()));
+				TripleTerm triple = (TripleTerm) value;
+				return hashTuple(hashTerm(triple.getSubject(), marked), getPreviousHashCode(triple.getPredicate()),
+						hashTerm(triple.getObject(), marked));
 			}
 			return staticValueMapping.computeIfAbsent(value,
 					v -> hashFunction.hashString(v.stringValue(), StandardCharsets.UTF_8));
@@ -578,7 +472,7 @@ class GraphComparisons {
 						l.getLanguage()
 								.map(lang -> hashFunction.hashString(
 										Literals.isValidLanguageTag(lang) ? Literals.normalizeLanguageTag(lang)
-												: lang.toLowerCase(),
+												: lang.toLowerCase(Locale.ROOT),
 										StandardCharsets.UTF_8))
 								.ifPresent(h -> hashSequence.add(h));
 						hashSequence
@@ -624,53 +518,4 @@ class GraphComparisons {
 		}
 	}
 
-	/**
-	 * Checks if a statement contains blank nodes at any level, including nested triple terms.
-	 * <p>
-	 * This deep check is necessary because RDF 1.2 and SPARQL 1.2 now permit blank nodes within triple terms, whereas
-	 * they were forbidden in earlier RDF-star specifications. The method recursively examines nested triple terms to
-	 * detect blank nodes at any depth.
-	 * <p>
-	 * Checks performed:
-	 * <ul>
-	 * <li>Statement subject, object, and context (if present)</li>
-	 * <li>Nested triple term subjects and objects (recursively)</li>
-	 * </ul>
-	 *
-	 * @param st the statement to examine
-	 * @return true if the statement or any nested triple term contains a blank node, false otherwise
-	 */
-	private static boolean containsBNodeDeep(Statement st) {
-		if (st.getSubject().isBNode() || st.getObject().isBNode()
-				|| st.getContext() instanceof BNode) {
-			return true;
-		}
-
-		if (st.getObject().isTripleTerm()) {
-			return tripleContainsBNode((TripleTerm) st.getObject());
-		}
-
-		return false;
-	}
-
-	/**
-	 * Recursively checks if a triple term contains blank nodes at any nesting level.
-	 * <p>
-	 * With RDF 1.2 allowing blank nodes in triple terms, this recursive check ensures blank nodes are detected even in
-	 * deeply nested triple term structures.
-	 *
-	 * @param t the triple term to examine
-	 * @return true if the triple term or any nested triple term contains a blank node, false otherwise
-	 */
-	private static boolean tripleContainsBNode(TripleTerm t) {
-		if (t.getSubject().isBNode() || t.getObject().isBNode()) {
-			return true;
-		}
-
-		if (t.getObject().isTripleTerm()) {
-			return tripleContainsBNode((TripleTerm) t.getObject());
-		}
-
-		return false;
-	}
 }
