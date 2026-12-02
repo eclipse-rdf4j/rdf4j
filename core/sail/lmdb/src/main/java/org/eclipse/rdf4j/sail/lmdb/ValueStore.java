@@ -130,6 +130,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.BNodeIdResolver;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.StoredBNodeIdResolver;
@@ -182,6 +183,7 @@ import org.slf4j.LoggerFactory;
  */
 @Experimental
 @InternalUseOnly
+@PureValueFactoryTermConstruction
 public class ValueStore extends AbstractValueFactory implements BNodeIdResolver, StoredBNodeIdResolver {
 	@Override
 	public boolean hasStoredBNodeId(String id) {
@@ -11117,6 +11119,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			@Override
 			public boolean canOmitUnusedStatementBindings() {
+				return true;
+			}
+
+			@Override
+			public boolean allowsGraphBodySpeculation() {
 				return true;
 			}
 

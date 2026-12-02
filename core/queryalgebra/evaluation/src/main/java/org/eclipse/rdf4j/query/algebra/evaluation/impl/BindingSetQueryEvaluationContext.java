@@ -113,6 +113,11 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean allowsPathStepReuse() {
 		return delegate.allowsPathStepReuse();
 	}

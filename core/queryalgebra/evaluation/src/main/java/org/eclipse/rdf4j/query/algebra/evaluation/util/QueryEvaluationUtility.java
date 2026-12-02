@@ -32,7 +32,9 @@ import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -42,30 +44,54 @@ import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
+import org.eclipse.rdf4j.query.algebra.BinaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.DescribeOperator;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.IRIFunction;
+import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Label;
+import org.eclipse.rdf4j.query.algebra.Lang;
+import org.eclipse.rdf4j.query.algebra.LangDir;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.LocalName;
+import org.eclipse.rdf4j.query.algebra.MathExpr;
+import org.eclipse.rdf4j.query.algebra.Namespace;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.Sample;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
+import org.eclipse.rdf4j.query.algebra.Str;
+import org.eclipse.rdf4j.query.algebra.StrLangDir;
+import org.eclipse.rdf4j.query.algebra.TripleComponent;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
+import org.eclipse.rdf4j.query.algebra.UnaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
@@ -498,6 +524,25 @@ public class QueryEvaluationUtility {
 		return FunctionRegistry.getInstance().get(node.getURI());
 	}
 
+	@InternalUseOnly
+	public static boolean supportsPureValueFactoryTermConstruction(ValueFactory valueFactory) {
+		return valueFactory != null
+				&& valueFactory.getClass().isAnnotationPresent(PureValueFactoryTermConstruction.class);
+	}
+
+	/** Whether preparing or evaluating this expression may construct a value through the source factory. */
+	@InternalUseOnly
+	public static boolean mayUseSourceValueFactory(ValueExpr expression) {
+		var snapshot = snapshotFor(expression);
+		return snapshot.summaries.get(snapshot.ensureNode(expression)).mayUseSourceValueFactory;
+	}
+
+	private static boolean usesSourceValueFactory(ValueExpr scalar) {
+		return scalar instanceof Str || scalar instanceof Label || scalar instanceof Lang
+				|| scalar instanceof LangDir || scalar instanceof StrLangDir || scalar instanceof Namespace
+				|| scalar instanceof LocalName || scalar instanceof IRIFunction || scalar instanceof MathExpr;
+	}
+
 	/** The declaration and the implementation used for preparation must come from the same registry lookup. */
 	public static BlankNodeEffects functionEffects(FunctionCall call, Function function) {
 		if (call instanceof PinnedFunctionCall pinned && pinned.function == function && pinned.effects != null) {
@@ -682,6 +727,13 @@ public class QueryEvaluationUtility {
 	@Experimental
 	public static final class QuerySafetySnapshot {
 		private static final NodeSafetySummary[] NO_CHILDREN = new NodeSafetySummary[0];
+		private static final int MEMBERSHIP_BEFORE_PREPARATION = 1;
+		private static final int MEMBERSHIP_BEFORE_RUNTIME = 2;
+		private static final int MEMBERSHIP_REQUIREMENTS = MEMBERSHIP_BEFORE_PREPARATION | MEMBERSHIP_BEFORE_RUNTIME;
+		private static final int COMPILES_AS_NONCONSTANT = 4;
+		private static final int OUTPUT_WITNESSES_MEMBERSHIP = 8;
+		private static final int ALL_FILTER_SITES_WITNESS_MEMBERSHIP = 16;
+		private static final int WITNESSED = OUTPUT_WITNESSES_MEMBERSHIP | ALL_FILTER_SITES_WITNESS_MEMBERSHIP;
 		private final QueryModelPreparation valuesPreparation;
 		private final QueryExecutionPolicy policy;
 		private final Map<QueryModelNode, NodeSafetySummary> summaries = new IdentityHashMap<>();
@@ -839,6 +891,8 @@ public class QueryEvaluationUtility {
 			boolean containsExtension = node instanceof Extension;
 			boolean hasUnpinnedFunctions = node instanceof FunctionCall && !(node instanceof PinnedFunctionCall);
 			boolean hasScopedExtensionFunctions = false;
+			boolean mayUseSourceValueFactory = node instanceof FunctionCall || node instanceof BNodeGenerator
+					|| node instanceof ValueExpr scalar && usesSourceValueFactory(scalar);
 			NodeSafetySummary[] capturedChildren = children.isEmpty() ? NO_CHILDREN
 					: new NodeSafetySummary[children.size()];
 
@@ -853,6 +907,7 @@ public class QueryEvaluationUtility {
 				mappingParameterized |= childSummary.mappingParameterized;
 				containsLateral |= childSummary.containsLateral;
 				containsExtension |= childSummary.containsExtension;
+				mayUseSourceValueFactory |= childSummary.mayUseSourceValueFactory;
 				if (!(node instanceof Service)) {
 					hasUnpinnedFunctions |= childSummary.hasUnpinnedFunctions;
 					hasScopedExtensionFunctions |= childSummary.hasScopedExtensionFunctions;
@@ -875,9 +930,8 @@ public class QueryEvaluationUtility {
 				repeatable = false;
 				fatal = true;
 			}
-
 			return new NodeSafetySummary(repeatable, fatal, mappingParameterized, containsLateral,
-					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions,
+					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, mayUseSourceValueFactory,
 					isBindingInjectionShape(node, capturedChildren),
 					captureNameInputs(node, capturedChildren));
 		}
@@ -1073,6 +1127,166 @@ public class QueryEvaluationUtility {
 		public boolean mayRaiseQueryFatalError(QueryModelNode node) {
 			node = ensureNode(node);
 			return summaries.get(node).mayRaiseQueryFatalError;
+		}
+
+		/**
+		 * Classifies a repeatable GRAPH body for a source whose statements certify named graph membership. Preparation
+		 * runs before any row is read. Runtime effects can instead be protected by a statement witness.
+		 */
+		public GraphBodySafety graphBodySafety(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
+			int effects = graphEffects(ensureNode(body), sourceValueFactoryIsTrusted);
+			return new GraphBodySafety((effects & MEMBERSHIP_REQUIREMENTS) != 0,
+					(effects & OUTPUT_WITNESSES_MEMBERSHIP) != 0);
+		}
+
+		public record GraphBodySafety(boolean requiresMembershipBeforeEvaluation, boolean outputWitnessesMembership) {
+		}
+
+		private int graphEffects(QueryModelNode node, boolean sourceValueFactoryIsTrusted) {
+			if (node instanceof Graph) {
+				// Each nested GRAPH selects its own context, including catalog access for statement-free bodies.
+				return MEMBERSHIP_BEFORE_RUNTIME;
+			}
+			if (node instanceof StatementPattern pattern) {
+				int effects = 0;
+				if (pattern.getVarList()
+						.stream()
+						.anyMatch(var -> var.hasValue()
+								&& (!sourceValueFactoryIsTrusted
+										|| !(var.getValue() instanceof IRI || var.getValue() instanceof Literal)))) {
+					effects |= MEMBERSHIP_BEFORE_PREPARATION;
+				}
+				if (pattern.getScope() != Scope.DEFAULT_CONTEXTS) {
+					effects |= MEMBERSHIP_BEFORE_RUNTIME;
+				} else if (node.getClass() == StatementPattern.class && pattern.getContextVar() == null) {
+					effects |= WITNESSED;
+				}
+				return effects;
+			}
+			if (node.getClass() == EmptySet.class || node.getClass() == BindingSetAssignment.class
+					&& ((BindingSetAssignment) node)
+							.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource rows
+					&& !rows.iterator().hasNext()) {
+				return WITNESSED;
+			}
+			if (node.getClass() == Filter.class) {
+				Filter filter = (Filter) node;
+				int argument = graphEffects(filter.getArg(), sourceValueFactoryIsTrusted);
+				int condition = graphEffects(filter.getCondition(), sourceValueFactoryIsTrusted);
+				// Adaptive FILTER placement can descend through JOIN, UNION and other FILTERs. Every
+				// candidate site must supply a statement witness before the condition can run.
+				return argument | (condition & ((argument & ALL_FILTER_SITES_WITNESS_MEMBERSHIP) == 0
+						? MEMBERSHIP_REQUIREMENTS
+						: MEMBERSHIP_BEFORE_PREPARATION));
+			}
+			if (node.getClass() == Extension.class) {
+				Extension extension = (Extension) node;
+				int argument = graphEffects(extension.getArg(), sourceValueFactoryIsTrusted);
+				boolean witnessed = (argument & OUTPUT_WITNESSES_MEMBERSHIP) != 0;
+				int requirements = witnessed ? MEMBERSHIP_BEFORE_PREPARATION : MEMBERSHIP_REQUIREMENTS;
+				int effects = argument & MEMBERSHIP_REQUIREMENTS;
+				// Extension expressions are prepared eagerly, but evaluated on rows emitted by the argument.
+				// Filter placement stops at this operator.
+				for (ExtensionElem element : extension.getElements()) {
+					effects |= graphEffects(element.getExpr(), sourceValueFactoryIsTrusted) & requirements;
+				}
+				return effects | (witnessed ? WITNESSED : 0);
+			}
+			int required = 0;
+			int first = 0;
+			int second = 0;
+			int operandIndex = 0;
+			boolean nonconstantOperand = false;
+			for (QueryModelNode child : childrenByNode.getOrDefault(node, List.of())) {
+				int effects = graphEffects(child, sourceValueFactoryIsTrusted);
+				required |= effects & MEMBERSHIP_REQUIREMENTS;
+				nonconstantOperand |= (effects & COMPILES_AS_NONCONSTANT) != 0;
+				if (node instanceof TupleExpr && !(child instanceof TupleExpr)) {
+					continue;
+				}
+				if (operandIndex == 0) {
+					first = effects;
+				} else if (operandIndex == 1) {
+					second = effects;
+				}
+				operandIndex++;
+			}
+			if (node instanceof ValueExpr scalar) {
+				return required | scalarGraphEffects(scalar, sourceValueFactoryIsTrusted,
+						(first & COMPILES_AS_NONCONSTANT) != 0, nonconstantOperand);
+			}
+			if (node instanceof DescribeOperator || node instanceof TripleRef
+					|| node instanceof ZeroLengthPath zeroPath
+							&& (zeroPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
+					|| node instanceof ArbitraryLengthPath arbitraryPath
+							&& (arbitraryPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
+					|| node instanceof Group && !sourceValueFactoryIsTrusted) {
+				required |= MEMBERSHIP_BEFORE_RUNTIME;
+			}
+			Class<?> type = node.getClass();
+			if (type == Join.class || type == Union.class) {
+				int output = type == Join.class ? first | second : first & second;
+				return required | (output & OUTPUT_WITNESSES_MEMBERSHIP)
+						| (first & second & ALL_FILTER_SITES_WITNESS_MEMBERSHIP);
+			}
+			if (type == Projection.class || type == Distinct.class || type == LeftJoin.class
+					|| type == Difference.class) {
+				// FILTER placement stops at these operators. A left join or difference emits a left row.
+				return required | ((first & OUTPUT_WITNESSES_MEMBERSHIP) != 0 ? WITNESSED : 0);
+			}
+			return required;
+		}
+
+		private int scalarGraphEffects(ValueExpr scalar, boolean sourceValueFactoryIsTrusted,
+				boolean firstOperandNonconstant, boolean nonconstantOperand) {
+			if (scalar instanceof Var var) {
+				return var.hasValue() ? 0 : COMPILES_AS_NONCONSTANT;
+			}
+			if (scalar instanceof FunctionCall call) {
+				Function function = call instanceof PinnedFunctionCall ? resolveFunction(call).orElse(null) : null;
+				// An exact builtin implementation cannot call back into a different context. A deterministic
+				// declaration alone does not establish that contract or confine failures to a single row.
+				if (function == null || !DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass())) {
+					return MEMBERSHIP_BEFORE_PREPARATION;
+				}
+				// Constant folding invokes the function while preparing the body, even inside a row-dependent
+				// parent. Otherwise the function is only called when a row reaches this expression.
+				return nonconstantOperand ? COMPILES_AS_NONCONSTANT | MEMBERSHIP_BEFORE_RUNTIME
+						: MEMBERSHIP_BEFORE_PREPARATION;
+			}
+			if (scalar instanceof TripleComponent || scalar instanceof ValueExprTripleRef) {
+				// These built-in expressions use meetOther and produce a value only on demand.
+				return COMPILES_AS_NONCONSTANT;
+			}
+			if (unknownNodes.contains(scalar)) {
+				return MEMBERSHIP_BEFORE_PREPARATION;
+			}
+			boolean compilesAsNonconstant = compilesAsNonconstant(scalar, firstOperandNonconstant, nonconstantOperand);
+			int effects = compilesAsNonconstant ? COMPILES_AS_NONCONSTANT : 0;
+			if (!sourceValueFactoryIsTrusted && usesSourceValueFactory(scalar)) {
+				effects |= compilesAsNonconstant ? MEMBERSHIP_BEFORE_RUNTIME : MEMBERSHIP_BEFORE_PREPARATION;
+			}
+			return effects;
+		}
+
+		private static boolean compilesAsNonconstant(ValueExpr scalar, boolean firstOperandNonconstant,
+				boolean nonconstantOperand) {
+			return switch (scalar) {
+			case If ignored -> true;
+			case Coalesce ignored -> true;
+			case Or ignored -> true;
+			// A constant false LHS may fold AND despite a row-dependent RHS. STRLANGDIR may try
+			// all operands when its lexical operand is constant.
+			case And ignored -> firstOperandNonconstant;
+			case StrLangDir ignored -> firstOperandNonconstant;
+			case Bound ignored -> firstOperandNonconstant;
+			// REGEX can prepare its pattern and flags early, but only the all-constant case
+			// produces a constant value step.
+			case Regex ignored -> nonconstantOperand;
+			case BinaryValueOperator ignored -> nonconstantOperand;
+			case UnaryValueOperator ignored -> nonconstantOperand;
+			default -> false;
+			};
 		}
 
 		public boolean usesMappingParameterizedEvaluation(QueryModelNode node) {
@@ -1475,12 +1689,13 @@ public class QueryEvaluationUtility {
 		private final boolean containsExtension;
 		private final boolean hasUnpinnedFunctions;
 		private final boolean hasScopedExtensionFunctions;
+		private final boolean mayUseSourceValueFactory;
 		private final boolean injectionShapeSafe;
 		private final NameFactInputs nameInputs;
 
 		private NodeSafetySummary(boolean repeatable, boolean mayRaiseQueryFatalError,
 				boolean mappingParameterized, boolean containsLateral, boolean containsExtension,
-				boolean hasUnpinnedFunctions, boolean hasScopedExtensionFunctions,
+				boolean hasUnpinnedFunctions, boolean hasScopedExtensionFunctions, boolean mayUseSourceValueFactory,
 				boolean injectionShapeSafe, NameFactInputs nameInputs) {
 			this.repeatable = repeatable;
 			this.mayRaiseQueryFatalError = mayRaiseQueryFatalError;
@@ -1489,6 +1704,7 @@ public class QueryEvaluationUtility {
 			this.containsExtension = containsExtension;
 			this.hasUnpinnedFunctions = hasUnpinnedFunctions;
 			this.hasScopedExtensionFunctions = hasScopedExtensionFunctions;
+			this.mayUseSourceValueFactory = mayUseSourceValueFactory;
 			this.injectionShapeSafe = injectionShapeSafe;
 			this.nameInputs = nameInputs;
 		}
@@ -1508,6 +1724,7 @@ public class QueryEvaluationUtility {
 					&& containsExtension == summary.containsExtension
 					&& hasUnpinnedFunctions == summary.hasUnpinnedFunctions
 					&& hasScopedExtensionFunctions == summary.hasScopedExtensionFunctions
+					&& mayUseSourceValueFactory == summary.mayUseSourceValueFactory
 					&& injectionShapeSafe == summary.injectionShapeSafe
 					&& nameInputs.sameInputs(summary.nameInputs);
 		}
@@ -1515,7 +1732,8 @@ public class QueryEvaluationUtility {
 		@Override
 		public int hashCode() {
 			return Objects.hash(repeatable, mayRaiseQueryFatalError, mappingParameterized, containsLateral,
-					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, injectionShapeSafe,
+					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, mayUseSourceValueFactory,
+					injectionShapeSafe,
 					nameInputs.inputHashCode());
 		}
 	}

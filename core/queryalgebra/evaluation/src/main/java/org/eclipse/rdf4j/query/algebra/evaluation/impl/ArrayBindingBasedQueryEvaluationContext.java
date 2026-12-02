@@ -150,6 +150,11 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return context.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean allowsPathStepReuse() {
 		return context.allowsPathStepReuse();
 	}

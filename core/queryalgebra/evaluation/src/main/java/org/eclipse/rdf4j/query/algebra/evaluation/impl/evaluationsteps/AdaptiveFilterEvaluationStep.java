@@ -1575,6 +1575,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
+		public boolean allowsGraphBodySpeculation() {
+			return delegate.allowsGraphBodySpeculation();
+		}
+
+		@Override
 		public boolean allowsPathStepReuse() {
 			return delegate.allowsPathStepReuse();
 		}

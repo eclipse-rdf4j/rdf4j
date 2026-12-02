@@ -313,6 +313,16 @@ public interface QueryEvaluationContext {
 	}
 
 	/**
+	 * Certifies that GRAPH evaluation can speculatively evaluate a body and move compatible binding writes into its
+	 * input. Binding accessors, row construction, and binding writes must have their standard mapping semantics without
+	 * observable callbacks tied to the original operator, order, or number of invocations.
+	 */
+	@InternalUseOnly
+	default boolean allowsGraphBodySpeculation() {
+		return getClass() == Minimal.class;
+	}
+
+	/**
 	 * Whether the read dataset, active graph, path substitutions, and execution ownership stay fixed for prepared path
 	 * steps. The ordinary implicit dataset is stable. Contexts backed by a caller-mutable dataset or scope retain
 	 * per-invocation preparation.

@@ -12,6 +12,7 @@
 
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -39,9 +40,16 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 
 	private final ValueFactory vf;
+	private final boolean sourceValueFactoryIsTrusted;
 
 	public RegexAsStringFunctionOptimizer(ValueFactory vf) {
+		this(vf, QueryEvaluationUtility.supportsPureValueFactoryTermConstruction(vf));
+	}
+
+	@InternalUseOnly
+	public RegexAsStringFunctionOptimizer(ValueFactory vf, boolean sourceValueFactoryIsTrusted) {
 		this.vf = vf;
+		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 	}
 
 	/**
@@ -49,15 +57,17 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 	 */
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
-		tupleExpr.visit(new RegexAsStringFunctionVisitor(vf));
+		tupleExpr.visit(new RegexAsStringFunctionVisitor(vf, sourceValueFactoryIsTrusted));
 	}
 
 	private static class RegexAsStringFunctionVisitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 		private final ValueFactory vf;
+		private final boolean sourceValueFactoryIsTrusted;
 
-		protected RegexAsStringFunctionVisitor(ValueFactory vf) {
+		protected RegexAsStringFunctionVisitor(ValueFactory vf, boolean sourceValueFactoryIsTrusted) {
 			super(false);
 			this.vf = vf;
+			this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 		}
 
 		@Override
@@ -104,7 +114,7 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 
 		private void strendsCandidate(Regex node, String regex) {
 			final String potential = regex.substring(0, regex.length() - 1);
-			if (plain(potential)) {
+			if (plain(potential) && mayConstructLiteralBeforeGraphMembership(node)) {
 				ValueConstant vc = new ValueConstant(vf.createLiteral(potential));
 				replaceWithBuiltin(node, FN.ENDS_WITH.stringValue(), StrEnds.class, vc);
 			}
@@ -112,7 +122,7 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 
 		private void strstartsCandidate(Regex node, String regex) {
 			final String potential = regex.substring(1);
-			if (plain(potential)) {
+			if (plain(potential) && mayConstructLiteralBeforeGraphMembership(node)) {
 				ValueConstant vc = new ValueConstant(vf.createLiteral(potential));
 				replaceWithBuiltin(node, FN.STARTS_WITH.stringValue(), StrStarts.class, vc);
 			}
@@ -133,10 +143,14 @@ public class RegexAsStringFunctionOptimizer implements QueryOptimizer {
 
 		private void equalsCandidate(Regex node, String regex) {
 			final String potential = regex.substring(1, regex.length() - 1);
-			if (plain(potential)) {
+			if (plain(potential) && mayConstructLiteralBeforeGraphMembership(node)) {
 				ValueConstant vc = new ValueConstant(vf.createLiteral(potential));
 				node.replaceWith(new Compare(node.getArg().clone(), vc, Compare.CompareOp.EQ));
 			}
+		}
+
+		private boolean mayConstructLiteralBeforeGraphMembership(Regex node) {
+			return sourceValueFactoryIsTrusted || !GraphScopeOptimizer.isWithinGraph(node);
 		}
 	}
 }

@@ -17,6 +17,7 @@ import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
@@ -49,13 +50,47 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
 public class GraphScopeOptimizer implements QueryOptimizer {
 
 	private final GraphJoinOptimization mode;
+	private final boolean sourceValueFactoryIsTrusted;
+	private final boolean sourceAware;
 
+	/**
+	 * Creates a standalone algebra optimizer with its historical lowering contract. Source-aware query pipelines should
+	 * use {@link #GraphScopeOptimizer(QueryExecutionPolicy, boolean)} so the source factory controls term preparation.
+	 */
 	public GraphScopeOptimizer() {
-		this(QueryExecutionPolicy.DEFAULT);
+		this(QueryExecutionPolicy.DEFAULT, true, false);
 	}
 
+	/**
+	 * Standalone variant; source-aware pipelines should use
+	 * {@link #GraphScopeOptimizer(QueryExecutionPolicy, boolean)}.
+	 */
 	public GraphScopeOptimizer(QueryExecutionPolicy policy) {
+		this(policy, true, false);
+	}
+
+	/**
+	 * @param sourceValueFactoryIsTrusted whether this query source has been audited for speculative IRI/literal copying
+	 */
+	@InternalUseOnly
+	public GraphScopeOptimizer(QueryExecutionPolicy policy, boolean sourceValueFactoryIsTrusted) {
+		this(policy, sourceValueFactoryIsTrusted, true);
+	}
+
+	private GraphScopeOptimizer(QueryExecutionPolicy policy, boolean sourceValueFactoryIsTrusted,
+			boolean sourceAware) {
 		mode = policy.graphJoinOptimization();
+		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
+		this.sourceAware = sourceAware;
+	}
+
+	static boolean isWithinGraph(QueryModelNode node) {
+		for (QueryModelNode current = node; current != null; current = current.getParentNode()) {
+			if (current instanceof Graph) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Structural routing hint. Actual restriction admission uses prepared scopes, source and operator certificates. */
@@ -147,6 +182,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 				super.meet(graph);
 				Value name = graph.getGraphName().getValue();
 				if (graph.getParentNode() != null && name instanceof Resource && !requiresSemanticSelection(name)
+						&& mayLowerGraphPattern(graph)
 						&& hasCompatibleInput(graph.getGraphName(), input)
 						&& (dataset == null || !dataset.getNamedGraphResources().isEmpty()
 								&& dataset.getNamedGraphResources()
@@ -246,6 +282,34 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	private static boolean containsStatementPattern(TupleExpr expression) {
 		return expression instanceof StatementPattern || expression instanceof Join join
 				&& (containsStatementPattern(join.getLeftArg()) || containsStatementPattern(join.getRightArg()));
+	}
+
+	private boolean mayLowerGraphPattern(Graph graph) {
+		if (!sourceAware) {
+			// Standalone callers request the historical structural rewrite without supplying a source to certify.
+			return true;
+		}
+		if (!sourceValueFactoryIsTrusted || !(graph.getGraphName().getValue() instanceof IRI)) {
+			return false;
+		}
+		return statementTermsAreFactorySafe(graph.getArg());
+	}
+
+	private static boolean statementTermsAreFactorySafe(TupleExpr expression) {
+		if (expression.getClass() == StatementPattern.class) {
+			for (Var variable : ((StatementPattern) expression).getVarList()) {
+				if (variable.hasValue()) {
+					Value value = variable.getValue();
+					if (!value.isIRI() && !value.isLiteral()) {
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+		return expression.getClass() == Join.class
+				&& statementTermsAreFactorySafe(((Join) expression).getLeftArg())
+				&& statementTermsAreFactorySafe(((Join) expression).getRightArg());
 	}
 
 	/**

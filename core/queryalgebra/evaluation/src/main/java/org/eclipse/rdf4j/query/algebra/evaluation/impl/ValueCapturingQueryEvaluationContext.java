@@ -127,6 +127,12 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation()
+				&& capturer instanceof OwnedValueCapturer owned && owned.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean allowsPathStepReuse() {
 		return delegate.allowsPathStepReuse();
 	}

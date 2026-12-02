@@ -81,6 +81,11 @@ final class LmdbQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return delegate.getBlankNodeAllocationScope();
 	}

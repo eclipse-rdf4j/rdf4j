@@ -92,6 +92,11 @@ final class BindingSubstitutionQueryEvaluationContext implements QueryEvaluation
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean allowsPathStepReuse() {
 		return delegate.allowsPathStepReuse();
 	}

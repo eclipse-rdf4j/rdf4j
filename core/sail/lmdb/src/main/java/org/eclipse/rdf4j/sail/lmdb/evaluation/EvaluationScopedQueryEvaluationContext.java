@@ -154,6 +154,11 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return structural.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return queryScope.values.getBlankNodeAllocationScope();
 	}

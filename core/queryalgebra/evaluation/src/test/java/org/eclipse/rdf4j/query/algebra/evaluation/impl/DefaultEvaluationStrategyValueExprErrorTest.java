@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
+import org.eclipse.rdf4j.query.algebra.Regex;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
@@ -42,6 +43,8 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class DefaultEvaluationStrategyValueExprErrorTest {
 
@@ -124,6 +127,51 @@ class DefaultEvaluationStrategyValueExprErrorTest {
 				() -> strategy.precompile(expression, context()));
 
 		assertThat(step.evaluate(EmptyBindingSet.getInstance())).isEqualTo(value("fallback"));
+	}
+
+	@Test
+	void constantInvalidRegexRespectsLazyAndErrorHandlingExpressions() {
+		DefaultEvaluationStrategy strategy = strategy();
+		Regex invalid = new Regex(constant("x"), constant("["), null);
+		QueryValueEvaluationStep conditional = strategy.precompile(
+				new If(Var.of("selected"), invalid.clone(), constant("fallback")), context());
+		QueryValueEvaluationStep recovery = strategy.precompile(
+				new Coalesce(List.of(invalid.clone(), constant("fallback"))), context());
+		QueryValueEvaluationStep and = strategy.precompile(
+				new And(new ValueConstant(VF.createLiteral(false)), invalid.clone()), context());
+		QueryValueEvaluationStep or = strategy.precompile(
+				new Or(new ValueConstant(VF.createLiteral(true)), invalid.clone()), context());
+
+		assertThat(conditional.evaluate(binding("selected", false))).isEqualTo(value("fallback"));
+		assertThatThrownBy(() -> conditional.evaluate(binding("selected", true)))
+				.isInstanceOf(ValueExprEvaluationException.class);
+		assertThat(recovery.evaluate(EmptyBindingSet.getInstance())).isEqualTo(value("fallback"));
+		assertThat(and.evaluate(EmptyBindingSet.getInstance())).isEqualTo(VF.createLiteral(false));
+		assertThat(or.evaluate(EmptyBindingSet.getInstance())).isEqualTo(VF.createLiteral(true));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "[, ''", "x, z" })
+	void invalidConstantRegexPatternOrFlagsDoesNotSuppressDemandedText(String pattern, String flags) {
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null) {
+			@Override
+			protected QueryValueEvaluationStep prepare(Var var, QueryEvaluationContext context) {
+				if (!var.getName().equals("text")) {
+					return super.prepare(var, context);
+				}
+				return bindings -> {
+					throw new QueryEvaluationException("text evaluation failure");
+				};
+			}
+		};
+		Regex invalid = new Regex(Var.of("text"), constant(pattern), constant(flags));
+		QueryValueEvaluationStep step = strategy.precompile(
+				new If(Var.of("selected"), invalid, constant("fallback")), context());
+
+		assertThat(step.evaluate(binding("selected", false))).isEqualTo(value("fallback"));
+		assertThatThrownBy(() -> step.evaluate(binding("selected", true)))
+				.isExactlyInstanceOf(QueryEvaluationException.class)
+				.hasMessage("text evaluation failure");
 	}
 
 	@Test

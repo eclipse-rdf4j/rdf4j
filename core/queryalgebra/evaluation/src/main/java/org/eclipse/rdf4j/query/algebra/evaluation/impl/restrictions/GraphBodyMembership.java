@@ -13,20 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
-import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
-import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
-import org.eclipse.rdf4j.query.algebra.Difference;
-import org.eclipse.rdf4j.query.algebra.Distinct;
-import org.eclipse.rdf4j.query.algebra.EmptySet;
-import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.Join;
-import org.eclipse.rdf4j.query.algebra.LeftJoin;
-import org.eclipse.rdf4j.query.algebra.Projection;
-import org.eclipse.rdf4j.query.algebra.SingletonSet;
-import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
-import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
-import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
@@ -41,74 +28,20 @@ public enum GraphBodyMembership {
 	GUARDED,
 	WITNESSED;
 
+	/** A source-independent cost estimate assuming ordinary term construction. */
 	public static GraphBodyMembership of(TupleExpr body) {
+		return of(body, true);
+	}
+
+	public static GraphBodyMembership of(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
 		var safety = QueryEvaluationUtility.querySafetySnapshot(body, QueryExecutionPolicy.EXPERIMENTAL);
-		return of(body, safety);
-	}
-
-	private static GraphBodyMembership of(TupleExpr body, QueryEvaluationUtility.QuerySafetySnapshot safety) {
-		GraphBodyMembership structural = structural(body, safety);
-		if (structural != UNSUPPORTED
-				|| !safety.isRepeatable(body) || safety.mayRaiseQueryFatalError(body)) {
-			return structural;
-		}
-		// The exact guard-removal criterion depends on the joined candidate bag, not its syntax. A repeatable,
-		// non-fatal body may be evaluated before membership and checked by the final GRAPH compatibility gate.
-		return GUARDED;
-	}
-
-	private static GraphBodyMembership structural(TupleExpr body,
-			QueryEvaluationUtility.QuerySafetySnapshot safety) {
-		if (body.getClass() == StatementPattern.class) {
-			StatementPattern statement = (StatementPattern) body;
-			return statement.getScope() == StatementPattern.Scope.DEFAULT_CONTEXTS
-					&& statement.getContextVar() == null ? WITNESSED : UNSUPPORTED;
-		}
-		if (body.getClass() == EmptySet.class) {
-			return WITNESSED;
-		}
-		if (body.getClass() == BindingSetAssignment.class
-				&& ((BindingSetAssignment) body)
-						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource rows
-				&& !rows.iterator().hasNext()) {
-			return WITNESSED;
-		}
-		if (body.getClass() == SingletonSet.class || body.getClass() == BindingSetAssignment.class
-				&& ((BindingSetAssignment) body).hasRepeatableBindingSets()) {
-			// Check the actual compatible output before requiring membership. VALUES can be mutable.
-			return GUARDED;
-		}
-		if (body.getClass() == Filter.class) {
-			Filter filter = (Filter) body;
-			return safety.isRepeatable(filter.getCondition()) && !safety.mayRaiseQueryFatalError(filter.getCondition())
-					? of(filter.getArg(), safety)
-					: UNSUPPORTED;
-		}
-		if (body.getClass() == Projection.class || body.getClass() == Distinct.class) {
-			return of(((UnaryTupleOperator) body).getArg(), safety);
-		}
-		if (body.getClass() == LeftJoin.class && ((LeftJoin) body).hasCondition()
-				&& (!safety.isRepeatable(((LeftJoin) body).getCondition())
-						|| safety.mayRaiseQueryFatalError(((LeftJoin) body).getCondition()))) {
+		if (!safety.isRepeatable(body) || safety.mayRaiseQueryFatalError(body)) {
 			return UNSUPPORTED;
 		}
-		if (body.getClass() != Join.class && body.getClass() != Union.class
-				&& body.getClass() != LeftJoin.class && body.getClass() != Difference.class) {
+		var graphSafety = safety.graphBodySafety(body, sourceValueFactoryIsTrusted);
+		if (graphSafety.requiresMembershipBeforeEvaluation()) {
 			return UNSUPPORTED;
 		}
-		BinaryTupleOperator binary = (BinaryTupleOperator) body;
-		GraphBodyMembership left = of(binary.getLeftArg(), safety);
-		GraphBodyMembership right = of(binary.getRightArg(), safety);
-		if (left == UNSUPPORTED || right == UNSUPPORTED) {
-			return UNSUPPORTED;
-		}
-		if (body instanceof LeftJoin || body instanceof Difference) {
-			// Both operators retain or discard an original left row. A right match alone proves nothing.
-			return left;
-		}
-		// Every UNION arm must witness membership. A mandatory JOIN needs just one such operand.
-		boolean witnessed = body instanceof Join ? left == WITNESSED || right == WITNESSED
-				: left == WITNESSED && right == WITNESSED;
-		return witnessed ? WITNESSED : GUARDED;
+		return graphSafety.outputWitnessesMembership() ? WITNESSED : GUARDED;
 	}
 }

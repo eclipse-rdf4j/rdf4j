@@ -61,8 +61,14 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 	private static final Predicate<Value> NEVER = value -> false;
 
 	public static Function<BindingSet, GraphBindingPlan> prepare(Graph graph, boolean certified, boolean trackSteps) {
+		return prepare(graph, certified, trackSteps, false);
+	}
+
+	public static Function<BindingSet, GraphBindingPlan> prepare(Graph graph, boolean certified, boolean trackSteps,
+			boolean sourceValueFactoryIsTrusted) {
 		TupleExpr body = graph.getArg();
-		GraphBodyMembership membership = certified ? GraphBodyMembership.of(body) : GraphBodyMembership.UNSUPPORTED;
+		GraphBodyMembership membership = certified ? GraphBodyMembership.of(body, sourceValueFactoryIsTrusted)
+				: GraphBodyMembership.UNSUPPORTED;
 		if (membership == GraphBodyMembership.UNSUPPORTED) {
 			var original = new GraphBindingPlan(body, membership, NEVER, Set.of());
 			return input -> original;
@@ -81,7 +87,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		if (assignments.stream()
 				.anyMatch(values -> !(values
 						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource))) {
-			return input -> prepareCurrentValues(graph, name, input, trackSteps);
+			return input -> prepareCurrentValues(graph, name, input, trackSteps, sourceValueFactoryIsTrusted);
 		}
 		// Rows are immutable for execution, but programmatic algebra can replace a source or edit its header.
 		var domains = assignments.stream().map(ValuesDomain::new).toList();
@@ -89,7 +95,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		return input -> {
 			for (ValuesDomain domain : domains) {
 				if (!domain.isCurrent()) {
-					return prepareCurrentValues(graph, name, input, trackSteps);
+					return prepareCurrentValues(graph, name, input, trackSteps, sourceValueFactoryIsTrusted);
 				}
 			}
 			return prepared.apply(input);
@@ -107,9 +113,9 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 	}
 
 	private static GraphBindingPlan prepareCurrentValues(Graph graph, String name, BindingSet input,
-			boolean trackSteps) {
+			boolean trackSteps, boolean sourceValueFactoryIsTrusted) {
 		TupleExpr body = graph.getArg();
-		GraphBodyMembership membership = GraphBodyMembership.of(body);
+		GraphBodyMembership membership = GraphBodyMembership.of(body, sourceValueFactoryIsTrusted);
 		if (membership == GraphBodyMembership.UNSUPPORTED) {
 			return new GraphBindingPlan(body, membership, NEVER, Set.of());
 		}
@@ -117,7 +123,7 @@ public record GraphBindingPlan(TupleExpr body, GraphBodyMembership membership,
 		if (snapshot == null) {
 			return new GraphBindingPlan(body, membership, NEVER, Set.of());
 		}
-		return compile(snapshot, name, GraphBodyMembership.of(snapshot)).apply(input);
+		return compile(snapshot, name, GraphBodyMembership.of(snapshot, sourceValueFactoryIsTrusted)).apply(input);
 	}
 
 	private static Function<BindingSet, GraphBindingPlan> compile(TupleExpr body, String name,

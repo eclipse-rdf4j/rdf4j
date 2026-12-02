@@ -46,6 +46,8 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -70,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionL
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.StatementRestrictionSourceProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
@@ -149,6 +152,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			this.namedGraphs = Set.copyOf(names);
 		}
 		this.capturer = source.getValueCapturer();
+		boolean sourceValueFactoryIsTrusted = QueryEvaluationUtility
+				.supportsPureValueFactoryTermConstruction(source.getValueFactory());
 		this.strategy = strategy;
 		this.specializer = specializer;
 		this.fixedBodyValidator = fixedBodyValidator != null && graph.getClass() == Graph.class
@@ -158,9 +163,11 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 				&& isReusableFixedBody(graph.getArg()) ? fixedBodyValidator : null;
 		this.bindingPlan = GraphBindingPlan.prepare(graph,
 				standardGraphBodyEvaluation && !graph.getGraphName().isConstant()
+						&& context.allowsGraphBodySpeculation()
 						&& source instanceof StatementRestrictionSourceProvider provider
 						&& provider.statementContextsWitnessGraphMembership(),
-				strategy != null && (strategy.isTrackTime() || strategy.isTrackResultSize()));
+				strategy != null && (strategy.isTrackTime() || strategy.isTrackResultSize()),
+				sourceValueFactoryIsTrusted);
 		this.restrictionPlan = prepareRestrictionPlan();
 	}
 
@@ -310,12 +317,13 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			graph.setStringMetricPlanned("graphRestrictionRefusal", "no-useful-seek");
 			return null;
 		}
+		boolean bodyMayOpenCatalog = namedGraphs == null && hasNestedGraph(graph.getArg());
 		return new PreparedRestrictionPlan(
 				new RestrictionBlueprint("graph/original-selector", RestrictionBlueprint.Realization.REPLAY),
 				layout, context, seekNames, (input, owner) -> {
 					var view = sourcePlan.open(owner);
 					if (view != null && view.source() == source) {
-						return new SelectedBodies(input, owner, layout, seekNames);
+						return new SelectedBodies(input, owner, layout, seekNames, bodyMayOpenCatalog);
 					}
 					graph.setStringMetricActual("graphRestrictionRefusal", "source-capability-missing");
 					if (requiresRestriction()) {
@@ -324,6 +332,32 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 					return RestrictionCompiler.replayInvocation(this, input, strategy.getCollectionFactory(), capturer,
 							graph);
 				});
+	}
+
+	private static boolean hasNestedGraph(TupleExpr body) {
+		class GraphFinder extends AbstractQueryModelVisitor<RuntimeException> {
+			private boolean found;
+
+			@Override
+			public void meet(Graph graph) {
+				found = true;
+			}
+
+			@Override
+			public void meet(Service service) {
+				// The remote body cannot open this source's catalog.
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (!found) {
+					super.meetNode(node);
+				}
+			}
+		}
+		var finder = new GraphFinder();
+		body.visit(finder);
+		return finder.found;
 	}
 
 	private boolean requiresRestriction() {
@@ -363,6 +397,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		private final RestrictionLayout layout;
 		private final int graphSlot;
 		private final int[] candidateSlots;
+		private final boolean bodyMayOpenCatalog;
 		private final LinkedHashMap<GraphSelection, PreparedBody> reusable = new LinkedHashMap<>(16, 0.75f, true);
 		private final Map<GraphSelection, PreparedBody> barriers = new LinkedHashMap<>();
 		private final List<Resource> catalogPrefix = new ArrayList<>();
@@ -370,6 +405,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		private volatile CloseableIteration<? extends Resource> catalogSource;
 		private volatile boolean catalogCancelled;
 		private boolean catalogExhausted;
+		private boolean catalogMayReplayPrefix;
 		private Boolean fixedMember;
 		private GraphBindingPlan invocationPlan;
 		private int[] supplierSlots;
@@ -388,12 +424,13 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		}
 
 		private SelectedBodies(BindingSet input, InvocationOwner owner, RestrictionLayout layout,
-				Set<String> seekNames) {
+				Set<String> seekNames, boolean bodyMayOpenCatalog) {
 			this.input = input;
 			this.owner = owner;
 			this.layout = layout;
 			this.graphSlot = graph.getGraphName().isConstant() ? -1 : layout.slot(graph.getGraphName().getName());
 			this.candidateSlots = seekNames.stream().mapToInt(layout::slot).filter(slot -> slot >= 0).toArray();
+			this.bodyMayOpenCatalog = bodyMayOpenCatalog;
 		}
 
 		@Override
@@ -442,11 +479,17 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 			if (required instanceof IRI && (namedGraphs != null || canProbeContext(invocationPlan(), required))) {
 				// Keep ENUMERATED selector semantics. The frame supplies a context parameter, never body input.
-				return namedGraphs != null && !namedGraphs.contains(required) ? new EmptyIteration<>()
-						: new SingletonIteration<>(capture(required));
+				boolean absent = namedGraphs != null ? !namedGraphs.contains(required)
+						: catalogProvesAbsent(required);
+				return absent ? new EmptyIteration<>() : new SingletonIteration<>(capture(required));
 			}
 			Resource selected = findCatalogName(required);
 			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
+		}
+
+		private boolean catalogProvesAbsent(Resource name) {
+			// The retained catalog is complete for this read view once its source is exhausted.
+			return catalogExhausted && !catalogByName.containsKey(name);
 		}
 
 		private Resource findCatalogName(Resource required) {
@@ -461,6 +504,11 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						break;
 					}
 				}
+			}
+			if (selected != null && bodyMayOpenCatalog) {
+				// An exact seek only needs its selected name. Release the live cursor before the body
+				// opens another catalog, retaining names already seen without exhausting the unused tail.
+				releaseCatalogCursor();
 			}
 			return selected;
 		}
@@ -477,7 +525,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 			while (!catalogCancelled && current.hasNext()) {
 				Resource graphName = current.next();
-				if (graphName != null) {
+				if (graphName != null && (!catalogMayReplayPrefix || !catalogSawName(graphName))) {
 					Resource owned = capture(graphName);
 					catalogPrefix.add(owned);
 					catalogByName.put(owned, owned);
@@ -488,11 +536,24 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return null;
 		}
 
+		private boolean catalogSawName(Resource name) {
+			Resource previous = catalogByName.get(name);
+			if (previous != null && (name instanceof RemoteBNode || previous instanceof RemoteBNode)) {
+				return catalogPrefix.stream().anyMatch(candidate -> sameGraphIdentity(candidate, name));
+			}
+			return previous != null;
+		}
+
 		private void closeCatalog() {
 			catalogExhausted = true;
+			releaseCatalogCursor();
+		}
+
+		private void releaseCatalogCursor() {
 			var current = catalogSource;
 			catalogSource = null;
 			if (current != null) {
+				catalogMayReplayPrefix = !catalogExhausted;
 				current.close();
 			}
 		}
@@ -724,13 +785,19 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 										&& !isDefaultAlias(resource) && canProbeContext(selectedPlan(), resource)
 										&& !(restricted != null && requiresRestriction()
 												&& restricted.requiresBodySeek(origin, frame));
-								if (restricted != null && !restricted.selects(resource, frame)
-										|| !probeFirst && !(restricted == null ? isMember(resource)
-												: restricted.fixedMember(resource))) {
+								if (restricted != null && !restricted.selects(resource, frame)) {
+									return null;
+								}
+								if (probeFirst) {
+									if (restricted != null && restricted.catalogProvesAbsent(resource)) {
+										return null;
+									}
+									membershipPending = plan.membership() == GraphBodyMembership.GUARDED;
+								} else if (!(restricted == null ? isMember(resource)
+										: restricted.fixedMember(resource))) {
 									return null;
 								}
 								selected = capture(resource);
-								membershipPending = probeFirst && plan.membership() == GraphBodyMembership.GUARDED;
 							}
 							openChild(origin);
 						} else if (bindings.hasBinding(graphName.getName())) {
