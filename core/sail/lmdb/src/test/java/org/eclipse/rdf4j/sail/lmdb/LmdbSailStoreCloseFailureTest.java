@@ -189,7 +189,7 @@ class LmdbSailStoreCloseFailureTest {
 		Throwable failure = null;
 		try {
 			Throwable actual = assertThrows(IllegalStateException.class,
-					() -> new LmdbSailStore(directory.toFile(), properties, config, false, format,
+					() -> new LmdbSailStore(directory.toFile(), properties, config, format,
 							QueryExecutionPolicy.of(false), null, values -> {
 								openedValues.set(values);
 								throw primary;
@@ -223,7 +223,7 @@ class LmdbSailStoreCloseFailureTest {
 		Throwable failure = null;
 		try {
 			IOException actual = assertThrows(IOException.class,
-					() -> new LmdbSailStore(directory.toFile(), ownerProperties, config, true,
+					() -> new LmdbSailStore(directory.toFile(), ownerProperties, config,
 							(root, properties, selected) -> {
 								ValueStore created = new ValueStore(root, properties, selected) {
 									@Override
@@ -335,7 +335,7 @@ class LmdbSailStoreCloseFailureTest {
 		config.setExperimentalQueryOptimizations(true);
 		LmdbSailStore backing = new LmdbSailStore(directory.toFile(),
 				LmdbOwningTestStoreMetadata.open(directory.toFile(), config),
-				config, true, ValueStore::new, TripleStore::new, PersistentSetFactory::new,
+				config, ValueStore::new, TripleStore::new, PersistentSetFactory::new,
 				(path, triples, values, sampling, millis, rows, background) -> new LmdbFilterSelectivityStats(path,
 						triples, values, sampling, millis, rows, background) {
 					@Override
@@ -399,16 +399,16 @@ class LmdbSailStoreCloseFailureTest {
 		LmdbStoreFormat.forNewStore(config).initializeProperties(properties);
 		properties.getOrCreateStoreId();
 		properties.save();
-		return new LmdbSailStore(directory.toFile(), properties, config, false, values, TripleStore::new);
+		return new LmdbSailStore(directory.toFile(), properties, config, values, TripleStore::new);
 	}
 
 	private LmdbStore store(LmdbStoreConfig config, LmdbSailStore.ValueStoreFactory values,
 			LmdbSailStore.TripleStoreFactory triples) {
 		return new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig selected,
-					boolean sketch) throws IOException {
-				return new LmdbSailStore(root, properties, selected, false, values, triples);
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig selected)
+					throws IOException {
+				return new LmdbSailStore(root, properties, selected, values, triples);
 			}
 		};
 	}

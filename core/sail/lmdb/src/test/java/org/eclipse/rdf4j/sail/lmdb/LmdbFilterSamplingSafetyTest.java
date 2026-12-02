@@ -453,9 +453,9 @@ class LmdbFilterSamplingSafetyTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, ValueStore::new, TripleStore::new,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new, TripleStore::new,
 					PersistentSetFactory::new, (path, triples, values, enabled, millis, rows, background) -> {
 						stats = new LmdbFilterSelectivityStats(path, triples, values, enabled, millis, rows,
 								background);

@@ -211,9 +211,9 @@ class LmdbPairedDomainQualificationLifecycleTest {
 		var config = PairedDomainQualificationTestSupport.config(false, false, true);
 		LmdbStore store = new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig effective,
-					boolean sketch) throws IOException {
-				return new LmdbSailStore(root, properties, effective, false,
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig effective)
+					throws IOException {
+				return new LmdbSailStore(root, properties, effective,
 						(values, manifest, selected) -> new ValueStore(values, manifest, selected) {
 							@Override
 							void syncForDomainQualification(long environment) throws IOException {

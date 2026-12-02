@@ -458,7 +458,7 @@ class LmdbMapGrowthCoordinatorTest {
 						nativeWritesCompleted.countDown();
 					}
 				};
-		LmdbSailStore store = new LmdbSailStore(dataDir.toFile(), new StoreProperties(), config, false, ValueStore::new,
+		LmdbSailStore store = new LmdbSailStore(dataDir.toFile(), new StoreProperties(), config, ValueStore::new,
 				tripleStoreFactory);
 		ExecutorService owner = Executors.newSingleThreadExecutor();
 		AtomicReference<SailSink> sinkReference = new AtomicReference<>();

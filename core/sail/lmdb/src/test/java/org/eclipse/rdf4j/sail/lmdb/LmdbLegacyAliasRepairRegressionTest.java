@@ -185,9 +185,9 @@ class LmdbLegacyAliasRepairRegressionTest {
 		AtomicBoolean unknownAtBatch = new AtomicBoolean();
 		LmdbStore interrupted = new LmdbStore(directory.toFile(), prepared.config()) {
 			@Override
-			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(path, properties, config, sketches,
+			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(path, properties, config,
 						LmdbStoreFormat.fromProperties(properties, config), getQueryExecutionPolicy(), null,
 						openedValues::set);
 			}

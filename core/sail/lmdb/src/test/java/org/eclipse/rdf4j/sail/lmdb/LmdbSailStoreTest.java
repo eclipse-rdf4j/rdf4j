@@ -896,9 +896,9 @@ public class LmdbSailStoreTest {
 			AtomicReference<TripleWriteHook> alignedWrites, AtomicReference<TripleWriteHook> preparedWrites) {
 		return new LmdbStore(directory, config) {
 			@Override
-			LmdbSailStore createBackingStore(File dir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dir, properties, storeConfig, sketchBasedJoinEstimatorEnabled, null,
+			LmdbSailStore createBackingStore(File dir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException, SailException {
+				return new LmdbSailStore(dir, properties, storeConfig, null,
 						(tripleDirectory, storeProperties, tripleConfig, valueStore) -> new TripleStore(
 								tripleDirectory, storeProperties, tripleConfig, valueStore) {
 							@Override
@@ -985,9 +985,9 @@ public class LmdbSailStoreTest {
 		// writer-admission and native-transaction state diverge (a hang or "intervening native LMDB writer").
 		LmdbStore sail = new LmdbStore(new File(dataDir, "bulk-default-small-ingest"), config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, storeConfig,
 						(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory,
 								valueProperties, valueConfig, false, null,
 								LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1066,9 +1066,9 @@ public class LmdbSailStoreTest {
 		// maintenance commits of this fresh store keep their real behaviour and are not counted.
 		LmdbStore store = new LmdbStore(storeDir, config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, storeConfig, sketchBasedJoinEstimatorEnabled, null,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, storeConfig, null,
 						(tripleDirectory, storeProperties, tripleConfig, valueStore) -> new TripleStore(
 								tripleDirectory, storeProperties, tripleConfig, valueStore) {
 							@Override
@@ -1827,9 +1827,9 @@ public class LmdbSailStoreTest {
 		repo = new SailRepository(new LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc").setBulkOperationSize(256)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, storeProperties, valueConfig) -> new ValueStore(valueDirectory,
 								storeProperties,
 								valueConfig, false, null,
@@ -1878,9 +1878,9 @@ public class LmdbSailStoreTest {
 		repo = new SailRepository(new LmdbStore(dataDir,
 				new LmdbStoreConfig("spoc,posc").setBulkOperationSize(256)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled, null,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, config, null,
 						(tripleDirectory, storeProperties, tripleConfig, valueStore) -> new TripleStore(
 								tripleDirectory, storeProperties, tripleConfig, valueStore) {
 							@Override
@@ -2825,9 +2825,9 @@ public class LmdbSailStoreTest {
 		repo.shutDown();
 		LmdbStore sail = new LmdbStore(new File(dataDir, "bulk-failure-rollback"), config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, storeConfig, sketchBasedJoinEstimatorEnabled, null,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, storeConfig, null,
 						(tripleDirectory, storeProperties, tripleConfig, valueStore) -> new TripleStore(
 								tripleDirectory, storeProperties, tripleConfig, valueStore) {
 							@Override
@@ -3078,8 +3078,8 @@ public class LmdbSailStoreTest {
 			return new LmdbStore(directory, config) {
 				@Override
 				LmdbSailStore createBackingStore(File dataDirectory, StoreProperties properties,
-						LmdbStoreConfig storeConfig, boolean sketches) throws IOException {
-					return new LmdbSailStore(dataDirectory, properties, storeConfig, sketches, null,
+						LmdbStoreConfig storeConfig) throws IOException {
+					return new LmdbSailStore(dataDirectory, properties, storeConfig, null,
 							(tripleDirectory, tripleProperties, tripleConfig, values) -> new TripleStore(
 									tripleDirectory, tripleProperties, tripleConfig, values) {
 								@Override

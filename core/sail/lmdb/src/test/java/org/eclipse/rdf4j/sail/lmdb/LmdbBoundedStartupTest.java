@@ -98,8 +98,8 @@ class LmdbBoundedStartupTest {
 			};
 			LmdbStore store = new LmdbStore(directory.toFile(), config) {
 				@Override
-				LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings,
-						boolean sketches) throws IOException {
+				LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings)
+						throws IOException {
 					LmdbSailStore.ValueStoreFactory factory = (path, stored, options) -> new ValueStore(path, stored,
 							options, false, overlay ? holdScan : null, LmdbStoreFormat.fromProperties(stored, options),
 							true) {
@@ -120,7 +120,7 @@ class LmdbBoundedStartupTest {
 							super.startValueOverlayWarmupAfterStoreInitialization();
 						}
 					};
-					LmdbSailStore owner = new LmdbSailStore(data, properties, settings, false, factory,
+					LmdbSailStore owner = new LmdbSailStore(data, properties, settings, factory,
 							TripleStore::new);
 					if (!overlay) {
 						// the paused applier keeps the requested build pending; the initializer must not wait for it
@@ -563,8 +563,8 @@ class LmdbBoundedStartupTest {
 		var config = new LmdbStoreConfig();
 		config.setExperimentalQueryOptimizations(true);
 		try (var store = new LmdbSailStore(directory.toFile(),
-				LmdbOwningTestStoreMetadata.open(directory.toFile(), config), config,
-				true, ValueStore::new, TripleStore::new, PersistentSetFactory::new, stats)) {
+				LmdbOwningTestStoreMetadata.open(directory.toFile(), config), config, ValueStore::new, TripleStore::new,
+				PersistentSetFactory::new, stats)) {
 			assertFalse(loaded.get(), "optional sidecars must remain unavailable until readiness");
 		}
 	}
@@ -664,9 +664,9 @@ class LmdbBoundedStartupTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches) {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config) {
 				@Override
 				void startBackgroundMaintenanceAfterInitialization() {
 					maintenanceStarts.incrementAndGet();

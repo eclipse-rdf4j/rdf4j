@@ -501,7 +501,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 	void memoryOnlyPropertiesStillPermitValidatedPairedDomains(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		StoreProperties properties = new StoreProperties();
-		try (LmdbSailStore backing = new LmdbSailStore(directory.toFile(), properties, config(), false)) {
+		try (LmdbSailStore backing = new LmdbSailStore(directory.toFile(), properties, config())) {
 			backing.startBackgroundMaintenanceAfterInitialization();
 			backing.awaitPostReadyInitialization(30, TimeUnit.SECONDS);
 			try (var source = backing.getExplicitSailSource();
@@ -569,7 +569,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 			LmdbStoreConfig settings = config();
 			LmdbStoreFormat.forNewStore(settings).initializeProperties(properties);
 			LmdbStore.writeCoreLiteralReferenceMarker(directory);
-			backing = new LmdbSailStore(directory.toFile(), properties, settings, false);
+			backing = new LmdbSailStore(directory.toFile(), properties, settings);
 			try (LmdbSailStore owned = backing) {
 				owned.startBackgroundMaintenanceAfterInitialization();
 				owned.awaitPostReadyInitialization(30, TimeUnit.SECONDS);
@@ -606,7 +606,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 			LegacyStoreDiscovery.discover(directory.toFile(), properties);
 			assertEquals(0L, properties.verifiedValueTransactionId);
 			assertEquals(0L, properties.verifiedTripleTransactionId);
-			backing = new LmdbSailStore(directory.toFile(), properties, config(), false);
+			backing = new LmdbSailStore(directory.toFile(), properties, config());
 			try (LmdbSailStore owned = backing) {
 				owned.startBackgroundMaintenanceAfterInitialization();
 				owned.awaitPostReadyInitialization(30, TimeUnit.SECONDS);
@@ -1319,7 +1319,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 				properties.getOrCreateStoreId();
 				properties.save();
 				LmdbSailStore backing = files.guardNativeClose.get()
-						? new LmdbSailStore(directory.toFile(), properties, config, false,
+						? new LmdbSailStore(directory.toFile(), properties, config,
 								(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 										valueConfig) {
 									@Override
@@ -1410,7 +1410,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 							}
 						}
 						: files.guardFinalPublication.get()
-								? new LmdbSailStore(directory.toFile(), properties, config, false, format,
+								? new LmdbSailStore(directory.toFile(), properties, config, format,
 										QueryExecutionPolicy.of(config.isExperimentalQueryOptimizations())) {
 									@Override
 									void completeWriterRollback(Object owner) {
@@ -1418,7 +1418,7 @@ class LmdbDeferredDomainDurablePublicationTest {
 										files.failFinalPublicationOnWorker();
 									}
 								}
-								: new LmdbSailStore(directory.toFile(), properties, config, false, format,
+								: new LmdbSailStore(directory.toFile(), properties, config, format,
 										QueryExecutionPolicy.of(config.isExperimentalQueryOptimizations()));
 				fixture = new Fixture(directoryLock, backing, properties, files);
 				try {

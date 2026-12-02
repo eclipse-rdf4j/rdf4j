@@ -132,8 +132,8 @@ class LmdbSketchPostReadyTest {
 		private final AtomicReference<LmdbFilterSelectivityStats> loaded = new AtomicReference<>();
 		private final LmdbStore store = new LmdbStore(directory.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
+			LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
 				LmdbSailStore.FilterSelectivityStatsFactory stats = (path, triples, values, enabled, millis, rows,
 						raw) -> {
 					LmdbFilterSelectivityStats result = new LmdbFilterSelectivityStats(path, triples, values,
@@ -157,10 +157,10 @@ class LmdbSketchPostReadyTest {
 					loaded.set(result);
 					return result;
 				};
-				return new LmdbSailStore(data, properties, settings, sketches, null, TripleStore::new,
+				return new LmdbSailStore(data, properties, settings, null, TripleStore::new,
 						PersistentSetFactory::new, stats) {
 					@Override
-					void beforeSketchProviderPublicationForTest() {
+					void beforeLearnedProviderPublicationForTest() {
 						entered.countDown();
 						try {
 							release.await();

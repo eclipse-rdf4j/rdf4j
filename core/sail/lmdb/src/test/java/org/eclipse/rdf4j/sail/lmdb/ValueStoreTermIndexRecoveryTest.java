@@ -843,10 +843,9 @@ class ValueStoreTermIndexRecoveryTest {
 					.setForceSync(true);
 			LmdbStore store = new LmdbStore(storeDir.toFile(), config) {
 				@Override
-				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-						boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-					LmdbSailStore backingStore = super.createBackingStore(dataDir, properties, storeConfig,
-							sketchBasedJoinEstimatorEnabled);
+				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+						throws IOException, SailException {
+					LmdbSailStore backingStore = super.createBackingStore(dataDir, properties, storeConfig);
 					backingStore.valueStore().setTermIndexMaintenanceObserver(phase -> {
 						if (!phase.equals("published")) {
 							return;

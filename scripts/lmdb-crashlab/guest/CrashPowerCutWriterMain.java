@@ -354,9 +354,9 @@ public final class CrashPowerCutWriterMain {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, storeProperties, storeConfig, valueStore) -> {
 						tripleDirectory = dir.toPath();
 						return new TripleStore(dir, storeProperties, storeConfig, valueStore) {
@@ -412,10 +412,9 @@ public final class CrashPowerCutWriterMain {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config,
-					sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, storeProperties, storeConfig, valueStore) -> {
 						tripleStore = new PausingTripleStore(dir, storeProperties, storeConfig, valueStore, scenario,
 								armed);

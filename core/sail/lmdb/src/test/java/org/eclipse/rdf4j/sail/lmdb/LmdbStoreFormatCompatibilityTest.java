@@ -219,8 +219,7 @@ class LmdbStoreFormatCompatibilityTest {
 		store.init();
 		try {
 			LmdbSailStore overflow = store.createOverflowStore(
-					Files.createDirectory(directory.resolve("delta")).toFile(),
-					false);
+					Files.createDirectory(directory.resolve("delta")).toFile());
 			try {
 				ValueStore values = (ValueStore) overflow.getValueFactory();
 				SimpleValueFactory vf = SimpleValueFactory.getInstance();

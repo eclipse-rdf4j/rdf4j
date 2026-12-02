@@ -80,9 +80,9 @@ public class LmdbValueGcRecoveryTest {
 		AtomicReference<Throwable> secondFailure = new AtomicReference<>();
 		LmdbStore store = new LmdbStore(dataDir, options) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchEnabled) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketchEnabled,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueOptions) -> new ValueStore(valueDirectory,
 								valueProperties, valueOptions) {
 							private final ThreadLocal<Boolean> attemptedInlineGc = ThreadLocal.withInitial(() -> false);
@@ -275,7 +275,6 @@ public class LmdbValueGcRecoveryTest {
 		AtomicInteger gcCalls = new AtomicInteger();
 		AtomicReference<ValueStore> values = new AtomicReference<>();
 		try (LmdbSailStore store = new LmdbSailStore(dataDir, LmdbOwningTestStoreMetadata.open(dataDir, config), config,
-				false,
 				(directory, properties, options) -> {
 					ValueStore valueStore = new ValueStore(directory, properties, options) {
 						@Override
@@ -342,7 +341,6 @@ public class LmdbValueGcRecoveryTest {
 		AtomicReference<ValueStore> values = new AtomicReference<>();
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc");
 		try (LmdbSailStore store = new LmdbSailStore(dataDir, LmdbOwningTestStoreMetadata.open(dataDir, config), config,
-				false,
 				(directory, properties, options) -> {
 					ValueStore dictionary = new ValueStore(directory, properties, options) {
 						@Override
@@ -530,9 +528,9 @@ public class LmdbValueGcRecoveryTest {
 		LmdbStore store = new LmdbStore(diagnosticDir,
 				new LmdbStoreConfig("spoc,posc,ospc").setAsyncValueCleanupBatchSize(1)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean estimatorEnabled) throws IOException {
-				return new LmdbSailStore(directory, properties, config, estimatorEnabled,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig,
 								false, null, LmdbStoreFormat.resolveDictionary(valueDir, valueProperties, valueConfig),

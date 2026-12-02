@@ -48,9 +48,9 @@ class LmdbSailStoreFailedCloseAuthorityTest {
 		AtomicBoolean firstValueClose = new AtomicBoolean(true);
 		LmdbStore firstStore = new LmdbStore(directory.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig selected,
-					boolean sketch) throws IOException {
-				return new LmdbSailStore(root, properties, selected, false,
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig selected)
+					throws IOException {
+				return new LmdbSailStore(root, properties, selected,
 						(values, manifest, effective) -> new ValueStore(values, manifest, effective) {
 							@Override
 							public void close() throws IOException {

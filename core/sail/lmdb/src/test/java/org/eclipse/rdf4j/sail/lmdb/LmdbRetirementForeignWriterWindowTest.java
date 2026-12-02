@@ -3433,9 +3433,9 @@ class LmdbRetirementForeignWriterWindowTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches, (path, props, settings) -> {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, (path, props, settings) -> {
 				ProbeValues created = new ProbeValues(path, props, settings);
 				values.set(created);
 				return created;

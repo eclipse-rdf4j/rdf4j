@@ -225,11 +225,11 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 				.setFrontierSynopsisBudgetBytes(32L * 1024L * 1024L);
 		LmdbStore store = new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(path, properties, settings, sketches) {
+			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(path, properties, settings) {
 					@Override
-					void beforeSketchProviderPublicationForTest() {
+					void beforeLearnedProviderPublicationForTest() {
 						gate.entered.countDown();
 						try {
 							gate.release.await();
@@ -659,9 +659,9 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 				.setBulkOperationSize(0);
 		LmdbStore store = new LmdbStore(directory.toFile(), settings) {
 			@Override
-			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(path, properties, config, sketches, null,
+			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(path, properties, config, null,
 						(triplePath, props, tripleConfig, values) -> new TripleStore(triplePath, props, tripleConfig,
 								values) {
 							@Override
@@ -1190,9 +1190,9 @@ class LmdbDeferredStartupBoundaryRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches, null,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config, null,
 					(tripleDir, props, settings, values) -> new TripleStore(tripleDir, props, settings, values) {
 						@Override
 						void startBackgroundIndexRebuild() {

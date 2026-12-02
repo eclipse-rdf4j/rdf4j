@@ -150,9 +150,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		AtomicBoolean failAfterCommit = new AtomicBoolean();
 		LmdbStore sail = new LmdbStore(directory, config(true, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled) {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig) {
 					@Override
 					public SailSource getExplicitSailSource() {
 						return failAfterFlush(super.getExplicitSailSource(), failAfterCommit);
@@ -474,9 +474,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		CountDownLatch releaseAfterCommit = new CountDownLatch(1);
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketches,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false, null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig),
 								true) {
@@ -775,9 +775,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		};
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								scanHook, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -938,9 +938,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		};
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								scanHook, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1021,9 +1021,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		AtomicBoolean interruptNextDeferral = new AtomicBoolean();
 		LmdbStore sail = new LmdbStore(directory, config(true, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {
@@ -1083,9 +1083,9 @@ class LmdbInitialNoneImportAccelerationTest {
 		CountDownLatch releaseCompletion = new CountDownLatch(1);
 		LmdbStore sail = new LmdbStore(directory, config(false, true)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, storeConfig, sketchBasedJoinEstimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig storeConfig)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig, false,
 								null, LmdbStoreFormat.fromProperties(valueProperties, valueConfig), true) {

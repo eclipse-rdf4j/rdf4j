@@ -3929,9 +3929,9 @@ class LmdbDirectAdjacencyQueryTest {
 		ThreadLocal<Runnable> afterAuthoritativeOpen = new ThreadLocal<>();
 		openStore("spoc,posc", DirectAdjacencyMode.SHADOW, null, null, config -> new LmdbStore(dataDir, config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, settings, sketches, ValueStore::new,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, settings, ValueStore::new,
 						(tripleDir, tripleProperties, tripleSettings, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleSettings, values) {
 							@Override

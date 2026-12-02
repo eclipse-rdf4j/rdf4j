@@ -219,9 +219,9 @@ class LmdbFrontierAcknowledgementRebuildTest {
 					.setOptimizerSamplingEnabled(false);
 			store = new LmdbStore(directory.toFile(), config) {
 				@Override
-				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings,
-						boolean sketches) throws IOException, SailException {
-					return new LmdbSailStore(dataDir, properties, settings, sketches, null,
+				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings)
+						throws IOException, SailException {
+					return new LmdbSailStore(dataDir, properties, settings, null,
 							(tripleDir, tripleProperties, tripleSettings, values) -> new TripleStore(tripleDir,
 									tripleProperties, tripleSettings, values) {
 								@Override

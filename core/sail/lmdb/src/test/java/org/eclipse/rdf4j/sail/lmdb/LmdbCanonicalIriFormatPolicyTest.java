@@ -224,7 +224,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 				connection.commit();
 			}
 			LmdbSailStore overflow = store.createOverflowStore(
-					Files.createDirectories(directory.resolve("delta")).toFile(), false);
+					Files.createDirectories(directory.resolve("delta")).toFile());
 			try {
 				assertThat(overflow.valueStore().getFormat()).isSameAs(store.getFormat());
 			} finally {
@@ -600,7 +600,7 @@ class LmdbCanonicalIriFormatPolicyTest {
 					.setDateTimeIdEncoding(StoreProperties.DATE_TIME_ID_ENCODING_ZERO_FRACTION_V1);
 			LmdbStore.writeCoreLiteralReferenceMarker(directory);
 		}
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config(), false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config());
 		try {
 			properties.save();
 		} finally {

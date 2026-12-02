@@ -180,9 +180,9 @@ class LmdbBackgroundIndexGenerationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches, (LmdbSailStore.ValueStoreFactory) null,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, (LmdbSailStore.ValueStoreFactory) null,
 					(tripleDirectory, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDirectory,
 							tripleProperties, tripleConfig, values) {
 						@Override

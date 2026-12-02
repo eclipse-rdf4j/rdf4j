@@ -559,7 +559,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			properties.save();
 			properties.resolveOwnerIdentity(ownerIdentity);
 
-			backingStore = createBackingStore(dataDir, properties, config, false);
+			backingStore = createBackingStore(dataDir, properties, config);
 			properties.completeNativeGenerationRecreation();
 			postCommitPublisher = backingStore.backupPublisher();
 			backupService = new LmdbBackupServiceImpl(this, backingStore, config, postCommitPublisher);
@@ -574,7 +574,7 @@ public class LmdbStore extends AbstractNotifyingSail
 			this.store = new SnapshotSailStore(backingStore, () -> new MemoryOverflowModel() {
 				@Override
 				protected LmdbSailStore createSailStore(File dataDir) throws IOException, SailException {
-					return createOverflowStore(dataDir, false);
+					return createOverflowStore(dataDir);
 				}
 			}) {
 
@@ -742,7 +742,7 @@ public class LmdbStore extends AbstractNotifyingSail
 	}
 
 	/** Creates the disk-backed transaction delta when its in-memory model reaches the overflow threshold. */
-	LmdbSailStore createOverflowStore(File directory, boolean ignoredSketchEstimatorEnabled) throws IOException {
+	LmdbSailStore createOverflowStore(File directory) throws IOException {
 		StoreProperties overflowProperties = new StoreProperties();
 		LmdbStoreFormat overflowFormat = getFormat();
 		if (overflowFormat.isLegacy()) {
@@ -848,8 +848,8 @@ public class LmdbStore extends AbstractNotifyingSail
 		return getSailStore();
 	}
 
-	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled) throws IOException, SailException {
+	LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+			throws IOException, SailException {
 		return new LmdbSailStore(dataDir, properties, config, format,
 				getQueryExecutionPolicy(), offlineMaintenance, false,
 				!validationOnlyOpen && explicitEvalStratFactory == null);

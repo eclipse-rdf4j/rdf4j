@@ -227,8 +227,8 @@ class LmdbLegacyAliasPlanningAdmissionRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory values = (path, stored, selected) -> new ValueStore(path, stored, selected,
 					false, null, LmdbStoreFormat.fromProperties(stored, selected), true) {
 				@Override
@@ -248,7 +248,7 @@ class LmdbLegacyAliasPlanningAdmissionRegressionTest {
 					super.rollback();
 				}
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, values, TripleStore::new) {
+			return new LmdbSailStore(directory, properties, config, values, TripleStore::new) {
 				@Override
 				void startBackgroundMaintenanceAfterInitialization() {
 					// Keep unrelated maintenance out of the held native planning transaction.

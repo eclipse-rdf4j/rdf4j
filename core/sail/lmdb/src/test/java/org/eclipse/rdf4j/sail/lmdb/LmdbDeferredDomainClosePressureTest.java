@@ -195,9 +195,9 @@ class LmdbDeferredDomainClosePressureTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(path, props, settings) -> new ValueStore(path, props, settings) {
 						@Override
 						void syncForDomainQualification(long environment) throws IOException {

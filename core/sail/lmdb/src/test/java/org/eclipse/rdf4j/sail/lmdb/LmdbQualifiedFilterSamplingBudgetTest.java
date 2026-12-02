@@ -1057,9 +1057,9 @@ class LmdbQualifiedFilterSamplingBudgetTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(LmdbSailStore.ValueStoreFactory) null,
 					(triples, props, settings, values) -> new TripleStore(triples, props, settings, values) {
 						@Override

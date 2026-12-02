@@ -209,9 +209,9 @@ class LmdbSailStoreVirtualThreadTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new,
 					(dir, props, cfg, values) -> triples = new ObservedTriples(dir, props, cfg, values));
 		}
 	}

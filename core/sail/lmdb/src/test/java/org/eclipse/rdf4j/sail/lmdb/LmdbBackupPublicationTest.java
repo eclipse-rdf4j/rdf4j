@@ -42,7 +42,7 @@ class LmdbBackupPublicationTest {
 				new LmdbStoreConfig().setBackupJournalEnabled(true));
 		store.init();
 		Path overflowDirectory = Files.createDirectory(directory.resolve("overflow"));
-		try (LmdbSailStore overflow = store.createOverflowStore(overflowDirectory.toFile(), false);
+		try (LmdbSailStore overflow = store.createOverflowStore(overflowDirectory.toFile());
 				SailSourceModel model = new SailSourceModel(overflow)) {
 			List<Commit> commits = capture(store);
 			var vf = SimpleValueFactory.getInstance();
@@ -89,7 +89,7 @@ class LmdbBackupPublicationTest {
 				new LmdbStoreConfig().setBackupJournalEnabled(true).setAsyncValueCleanup(asyncCleanup));
 		store.init();
 		Path overflowDirectory = Files.createDirectory(directory.resolve("overflow"));
-		try (LmdbSailStore overflow = store.createOverflowStore(overflowDirectory.toFile(), false)) {
+		try (LmdbSailStore overflow = store.createOverflowStore(overflowDirectory.toFile())) {
 			long baseline = overflow.getTripleStore().getRequiredBackupTxnId();
 			var vf = SimpleValueFactory.getInstance();
 			var first = vf.createStatement(vf.createIRI("urn:first"), vf.createIRI("urn:p"), vf.createLiteral("one"));

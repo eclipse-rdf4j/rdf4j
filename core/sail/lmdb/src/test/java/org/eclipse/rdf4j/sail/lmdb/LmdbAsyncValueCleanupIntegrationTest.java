@@ -320,7 +320,7 @@ class LmdbAsyncValueCleanupIntegrationTest {
 				@Override
 				protected LmdbSailStore createSailStore(File temporaryDirectory) throws IOException {
 					overflowDirectory.set(temporaryDirectory);
-					LmdbSailStore overflow = store.createOverflowStore(temporaryDirectory, false);
+					LmdbSailStore overflow = store.createOverflowStore(temporaryDirectory);
 					overflowStore.set(overflow);
 					return overflow;
 				}
@@ -971,7 +971,7 @@ class LmdbAsyncValueCleanupIntegrationTest {
 				.setTripleTermIndexes("spoc,cspo");
 		properties.save();
 		long originalId;
-		LmdbSailStore legacy = new LmdbSailStore(directory, properties, configuration(false), false);
+		LmdbSailStore legacy = new LmdbSailStore(directory, properties, configuration(false));
 		try {
 			try (SailSink sink = legacy.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.approve(SUBJECT, PREDICATE, OBJECT, null);
@@ -1294,9 +1294,9 @@ class LmdbAsyncValueCleanupIntegrationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						private boolean workerGcPending;

@@ -49,8 +49,7 @@ class LmdbReplayReservationCloseRaceTest {
 		AtomicReference<Thread> driver = new AtomicReference<>();
 		AtomicInteger closedDuringReservation = new AtomicInteger();
 		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
-				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
-				false, ValueStore::new, TripleStore::new) {
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config, ValueStore::new, TripleStore::new) {
 			@Override
 			void beforeGrowthAdmissionCheck() {
 				if (!Thread.currentThread().getName().startsWith("LmdbMapGrowth-")

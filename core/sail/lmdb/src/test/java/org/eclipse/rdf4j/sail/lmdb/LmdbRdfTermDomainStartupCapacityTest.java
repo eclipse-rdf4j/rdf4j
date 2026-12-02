@@ -875,9 +875,9 @@ class LmdbRdfTermDomainStartupCapacityTest {
 	private static LmdbStore instrumentedStore(Path directory, LmdbStoreConfig config, Probe probe) {
 		return new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean estimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dataDir, properties, config, estimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(valueDir, valueProperties, valueConfig) -> {
 							// The paired writer must durably retire mismatched authority before dictionary startup.
 							assertStartupAuthority(valueProperties, probe.seed);

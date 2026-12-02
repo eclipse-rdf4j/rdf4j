@@ -436,11 +436,11 @@ class LmdbPhysicalEventPublicationTest {
 		CountDownLatch publish = new CountDownLatch(1);
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(path, properties, settings, sketches) {
+			LmdbSailStore createBackingStore(File path, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(path, properties, settings) {
 					@Override
-					void beforeSketchProviderPublicationForTest() {
+					void beforeLearnedProviderPublicationForTest() {
 						loaded.countDown();
 						try {
 							if (!publish.await(30, TimeUnit.SECONDS)) {

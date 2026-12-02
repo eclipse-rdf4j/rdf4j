@@ -1939,8 +1939,8 @@ class LmdbForegroundFilterSamplingEpochTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (directory, storeProperties, storeConfig) -> {
 				ValueStore created = new SamplingValueStore(directory, storeProperties, storeConfig, pause);
 				valueStore.set(created);
@@ -1961,7 +1961,7 @@ class LmdbForegroundFilterSamplingEpochTest {
 				filterStats.set(created);
 				return created;
 			};
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, valueStoreFactory,
+			return new LmdbSailStore(dataDir, properties, config, valueStoreFactory,
 					tripleStoreFactory, PersistentSetFactory::new, statsFactory);
 		}
 

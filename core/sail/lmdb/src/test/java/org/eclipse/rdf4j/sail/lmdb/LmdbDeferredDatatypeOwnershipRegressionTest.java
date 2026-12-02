@@ -187,9 +187,9 @@ class LmdbDeferredDatatypeOwnershipRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketches, null,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, null,
 					(path, stored, selected, values) -> {
 						triples = new TripleStore(path, stored, selected, values);
 						return triples;

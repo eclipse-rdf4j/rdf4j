@@ -130,9 +130,9 @@ class LmdbDeferredDomainPublicationForeignWriterTest {
 	private static LmdbStore instrumentedStore(Path directory, Gate gate) {
 		return new LmdbStore(directory.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean estimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dataDir, properties, config, estimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig),
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,

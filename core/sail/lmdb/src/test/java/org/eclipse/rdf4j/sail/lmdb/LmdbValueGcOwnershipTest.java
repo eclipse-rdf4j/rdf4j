@@ -100,8 +100,7 @@ class LmdbValueGcOwnershipTest {
 
 	@Test
 	void interruptedPublicationDrainReportsFailureAfterClosingNativeReaders() throws Exception {
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), config(),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), config());
 		AtomicReference<SailClosable> publication = new AtomicReference<>(
 				store.getExplicitSailSource().beginPublication());
 		AtomicReference<Throwable> closeFailure = new AtomicReference<>();
@@ -159,8 +158,7 @@ class LmdbValueGcOwnershipTest {
 		SailException rollbackFailure = new SailException("injected idle writer rollback failure");
 		AtomicBoolean failRollback = new AtomicBoolean();
 		LmdbStoreConfig options = config().setBulkOperationSize(0);
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), options,
-				false) {
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()), options) {
 			@Override
 			void rollback() {
 				super.rollback();
@@ -532,7 +530,7 @@ class LmdbValueGcOwnershipTest {
 		Literal component = vf.createLiteral("shared canonical triple-term component");
 		TripleTerm removed = vf.createTripleTerm(vf.createIRI("urn:ownership:inner"), predicate, component);
 		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties,
-				config().setValueEvictionInterval(60_000L), false);
+				config().setValueEvictionInterval(60_000L));
 		try {
 			try (SailSink sink = store.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				sink.approve(oldSubject, predicate, removed, null);
@@ -779,9 +777,9 @@ class LmdbValueGcOwnershipTest {
 		LmdbStore reopened = new LmdbStore(directory.toFile(),
 				config().setAsyncValueCleanup(false).setValueDBSize(capacityBeforeCleanup)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, options, sketches) {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, options) {
 					@Override
 					void startBackgroundMaintenanceAfterInitialization() {
 						startMaintenance.set(super::startBackgroundMaintenanceAfterInitialization);
@@ -866,9 +864,9 @@ class LmdbValueGcOwnershipTest {
 		CountDownLatch rebuildPaused = new CountDownLatch(1);
 		LmdbStore verified = new LmdbStore(directory.toFile(), options) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, config, sketches,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(LmdbSailStore.ValueStoreFactory) null,
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleConfig, values) {
@@ -928,8 +926,7 @@ class LmdbValueGcOwnershipTest {
 		assertThat(properties.load()).isTrue();
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
 		IRI predicate = vf.createIRI("urn:ownership:predicate");
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0));
 		store.enableMultiThreading = false;
 		SailSink owner = store.getExplicitSailSource().sink(IsolationLevels.NONE);
 		owner.approve(vf.createIRI("urn:ownership:owner"), predicate, vf.createLiteral("uncommitted"), null);
@@ -973,7 +970,7 @@ class LmdbValueGcOwnershipTest {
 		AtomicBoolean interruptRollback = new AtomicBoolean();
 		SailException rollbackFailure = new SailException("idle rollback cleanup failure");
 		LmdbSailStore store = new LmdbSailStore(directory.toFile(), new StoreProperties(directory.toFile()),
-				config().setBulkOperationSize(0), false) {
+				config().setBulkOperationSize(0)) {
 			@Override
 			void rollback() {
 				super.rollback();
@@ -1031,8 +1028,7 @@ class LmdbValueGcOwnershipTest {
 		StoreProperties properties = new StoreProperties(directory.toFile());
 		assertThat(properties.load()).isTrue();
 		SimpleValueFactory vf = SimpleValueFactory.getInstance();
-		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0),
-				false);
+		LmdbSailStore store = new LmdbSailStore(directory.toFile(), properties, config().setBulkOperationSize(0));
 		store.enableMultiThreading = true;
 		CountDownLatch workerEntered = new CountDownLatch(1);
 		CountDownLatch releaseWorker = new CountDownLatch(1);

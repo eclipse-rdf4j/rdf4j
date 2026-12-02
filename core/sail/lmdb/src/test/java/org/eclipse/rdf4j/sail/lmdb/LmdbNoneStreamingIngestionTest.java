@@ -6132,7 +6132,7 @@ class LmdbNoneStreamingIngestionTest {
 			initialized.shutDown();
 			assertTrue(properties.load(), "owning initialization publishes coherent format capabilities");
 		}
-		return new LmdbSailStore(directory, properties, config, false, ValueStore::new, tripleStoreFactory);
+		return new LmdbSailStore(directory, properties, config, ValueStore::new, tripleStoreFactory);
 	}
 
 	private static void flushConnectionWriter(LmdbStoreConnection writer) throws SailException {
@@ -6914,13 +6914,13 @@ class LmdbNoneStreamingIngestionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (valueDirectory, storeProperties,
 					storeConfig) -> new ContinuationProbeValueStore(valueDirectory, storeProperties, storeConfig,
 							writerThread,
 							continuationSuspended, demandReadWhileSuspended);
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(dataDir, properties, config,
 					valueStoreFactory, TripleStore::new);
 		}
 	}
@@ -6997,8 +6997,8 @@ class LmdbNoneStreamingIngestionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (valueDir, storeProperties, storeConfig) -> {
 				ObservingValueStore valueStore = new ObservingValueStore(valueDir, storeProperties, storeConfig);
 				values.set(valueStore);
@@ -7011,7 +7011,7 @@ class LmdbNoneStreamingIngestionTest {
 				triples.set(tripleStore);
 				return tripleStore;
 			};
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(dataDir, properties, config,
 					valueStoreFactory, tripleStoreFactory);
 		}
 	}
@@ -7027,8 +7027,8 @@ class LmdbNoneStreamingIngestionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.PersistentSetFactoryFactory setFactoryFactory = setDataDir -> new RecordingPersistentSetFactory(
 					setDataDir, setMutations);
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (valueDir, storeProperties, storeConfig) -> {
@@ -7043,7 +7043,7 @@ class LmdbNoneStreamingIngestionTest {
 				triples.set(tripleStore);
 				return tripleStore;
 			};
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(dataDir, properties, config,
 					valueStoreFactory, tripleStoreFactory, setFactoryFactory, LmdbFilterSelectivityStats::new);
 		}
 

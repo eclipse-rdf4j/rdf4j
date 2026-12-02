@@ -87,9 +87,9 @@ class LmdbReadAttemptCancellationTest {
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig()
 				.setMapGrowthReadDrainTimeoutMillis(100)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled) {
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config) {
 					@Override
 					Future<?> submitReplayRetirement(Runnable retirement) {
 						boolean connectionReplay = submissions.incrementAndGet() == (queued ? 5 : 1);

@@ -309,7 +309,6 @@ class NativeRemapAccessTest {
 				.setTripleDBSize(16L * 1024 * 1024);
 		LmdbSailStore store = new LmdbSailStore(dataDir.toFile(),
 				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
-				false,
 				(valueDir, properties, valueConfig) -> {
 					ValueStore valueStore = new ValueStore(valueDir, properties, valueConfig);
 					values.set(valueStore);

@@ -1422,13 +1422,12 @@ class LmdbPreparedBulkStoreTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (valueDir, valueProperties,
 					valueConfig) -> new StartupMaintenanceProbeValueStore(valueDir, valueProperties, valueConfig,
 							observations);
-			return new StartupMaintenanceProbeSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
-					valueStoreFactory, gate);
+			return new StartupMaintenanceProbeSailStore(dataDir, properties, config, valueStoreFactory, gate);
 		}
 	}
 
@@ -1437,9 +1436,9 @@ class LmdbPreparedBulkStoreTest {
 		private final ScheduledMaintenanceGate gate;
 
 		private StartupMaintenanceProbeSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+				ValueStoreFactory valueStoreFactory,
 				ScheduledMaintenanceGate gate) throws IOException {
-			super(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, valueStoreFactory, TripleStore::new);
+			super(dataDir, properties, config, valueStoreFactory, TripleStore::new);
 			this.gate = gate;
 		}
 

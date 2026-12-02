@@ -1085,9 +1085,9 @@ class LmdbInitialRunImportTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, ValueStore::new, TripleStore::new) {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, ValueStore::new, TripleStore::new) {
 				@Override
 				void awaitInitialRunImport(Object owner) throws SailException {
 					super.awaitInitialRunImport(owner);
@@ -1112,9 +1112,9 @@ class LmdbInitialRunImportTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDir, storeProperties, settings) -> {
 						values = new FailingLookupValueStore(valueDir, storeProperties, settings);
 						return values;
@@ -1131,9 +1131,9 @@ class LmdbInitialRunImportTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled, null, TripleStore::new) {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config, null, TripleStore::new) {
 				@Override
 				long freshNoneValueLimit() {
 					return limit;

@@ -122,8 +122,8 @@ class ValueStoreLegacyDatatypeSeedingTest {
 		XSD_NAMESPACE_PROBES.set(0);
 		LmdbStore lmdbStore = new LmdbStore(store.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketchEnabled) throws IOException {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
 				LmdbSailStore.ValueStoreFactory values = (path, stored, settings) -> new ValueStore(path, stored,
 						settings, false, null, LmdbStoreFormat.fromProperties(stored, settings), true) {
 					@Override
@@ -135,7 +135,7 @@ class ValueStoreLegacyDatatypeSeedingTest {
 						return super.findIdInTransaction(data, create, coreDatatype, stack, txn);
 					}
 				};
-				return new LmdbSailStore(dataDir, properties, options, sketchEnabled, values, TripleStore::new);
+				return new LmdbSailStore(dataDir, properties, options, values, TripleStore::new);
 			}
 		};
 		SailRepository repository = new SailRepository(lmdbStore);
@@ -165,8 +165,8 @@ class ValueStoreLegacyDatatypeSeedingTest {
 		int[] dictionaryReads = new int[1];
 		LmdbStore lmdbStore = new LmdbStore(store.toFile(), config()) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketchEnabled) throws IOException {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
 				LmdbSailStore.ValueStoreFactory values = (path, stored, settings) -> {
 					ValueStore opened = new ValueStore(path, stored, settings, false, null,
 							LmdbStoreFormat.fromProperties(stored, settings), true);
@@ -179,7 +179,7 @@ class ValueStoreLegacyDatatypeSeedingTest {
 					}
 					return opened;
 				};
-				return new LmdbSailStore(dataDir, properties, options, sketchEnabled, values, TripleStore::new);
+				return new LmdbSailStore(dataDir, properties, options, values, TripleStore::new);
 			}
 		};
 		SailRepository repository = new SailRepository(lmdbStore);
@@ -208,8 +208,8 @@ class ValueStoreLegacyDatatypeSeedingTest {
 		CREATING_LOOKUPS.set(0);
 		LmdbStore lmdbStore = new LmdbStore(store.toFile(), exact) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketchEnabled) throws IOException {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
 				LmdbSailStore.ValueStoreFactory values = (path, stored, settings) -> new ValueStore(path, stored,
 						settings, false, null, LmdbStoreFormat.fromProperties(stored, settings), true) {
 					@Override
@@ -222,7 +222,7 @@ class ValueStoreLegacyDatatypeSeedingTest {
 						return super.findIdInTransaction(data, create, coreDatatype, stack, txn);
 					}
 				};
-				return new LmdbSailStore(dataDir, properties, options, sketchEnabled, values, TripleStore::new);
+				return new LmdbSailStore(dataDir, properties, options, values, TripleStore::new);
 			}
 		};
 		SailRepository repository = new SailRepository(lmdbStore);

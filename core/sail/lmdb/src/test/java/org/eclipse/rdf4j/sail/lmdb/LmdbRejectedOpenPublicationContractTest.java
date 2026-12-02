@@ -421,8 +421,8 @@ class LmdbRejectedOpenPublicationContractTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			backingEntered = true;
 			if (verifyIdentity) {
 				StoreProperties durable = new StoreProperties(directory);
@@ -435,7 +435,7 @@ class LmdbRejectedOpenPublicationContractTest {
 			if (failAtBacking) {
 				throw new IOException(BACKING_FAILURE);
 			}
-			return super.createBackingStore(directory, properties, config, sketchEnabled);
+			return super.createBackingStore(directory, properties, config);
 		}
 	}
 

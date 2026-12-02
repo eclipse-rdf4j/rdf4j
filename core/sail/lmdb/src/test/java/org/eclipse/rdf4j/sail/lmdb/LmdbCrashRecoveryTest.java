@@ -1330,7 +1330,7 @@ class LmdbCrashRecoveryTest {
 			Set<String> target = TripleIndex.parseIndexSpecList(args[1]);
 			boolean beforeManifestCommit = args.length > 2 && BEFORE_MANIFEST_COMMIT.equals(args[2]);
 			AtomicReference<LmdbSailStore> owner = new AtomicReference<>();
-			try (LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, false, ValueStore::new,
+			try (LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, nativeProperties, settings, values) -> new TripleStore(dir, nativeProperties, settings,
 							values) {
 						@Override
@@ -2158,10 +2158,9 @@ class LmdbCrashRecoveryTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(java.io.File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config,
-					sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(java.io.File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, storeProperties, storeConfig, valueStore) -> {
 						tripleStore = new PausingTripleStore(dir, storeProperties, storeConfig, valueStore, pausePoint,
 								pauseArmed);
@@ -2501,10 +2500,9 @@ class LmdbCrashRecoveryTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config,
-					sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, storeProperties, storeConfig, valueStore) -> {
 						TripleStore created = new TripleStore(dir, storeProperties, storeConfig, valueStore);
 						tripleStore.set(created);
@@ -2537,9 +2535,9 @@ class LmdbCrashRecoveryTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(dir, storeProperties, storeConfig, valueStore) -> new PostCommitFailureTripleStore(dir,
 							storeProperties, storeConfig, valueStore, failAfterNativeCommit, failNamespaceRead));
 		}

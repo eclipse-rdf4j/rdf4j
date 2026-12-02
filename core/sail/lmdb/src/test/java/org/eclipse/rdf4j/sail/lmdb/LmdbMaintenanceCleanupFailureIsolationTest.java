@@ -253,9 +253,9 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						@Override
@@ -330,9 +330,9 @@ class LmdbMaintenanceCleanupFailureIsolationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						@Override

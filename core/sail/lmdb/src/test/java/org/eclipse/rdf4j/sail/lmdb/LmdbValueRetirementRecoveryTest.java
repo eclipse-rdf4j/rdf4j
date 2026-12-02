@@ -131,8 +131,8 @@ class LmdbValueRetirementRecoveryTest {
 		LmdbStore reopened = new LmdbStore(dataDir, config.setTripleTermIndexes("spoc,cspo,posc")) {
 			@Override
 			LmdbSailStore createBackingStore(File directory, StoreProperties properties,
-					LmdbStoreConfig storeConfig, boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, storeConfig, sketches,
+					LmdbStoreConfig storeConfig) throws IOException {
+				return new LmdbSailStore(directory, properties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> {
 							ValueStore store = new ValueStore(valueDir, valueProperties, valueConfig) {
 								@Override
@@ -330,8 +330,8 @@ class LmdbValueRetirementRecoveryTest {
 		LmdbStore reopened = new LmdbStore(dataDir, config) {
 			@Override
 			LmdbSailStore createBackingStore(File directory, StoreProperties storeProperties,
-					LmdbStoreConfig storeConfig, boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, storeProperties, storeConfig, sketches,
+					LmdbStoreConfig storeConfig) throws IOException {
+				return new LmdbSailStore(directory, storeProperties, storeConfig,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig) {
 							@Override
@@ -541,9 +541,9 @@ class LmdbValueRetirementRecoveryTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties, valueConfig) {
 						@Override
 						public void commit() throws IOException {

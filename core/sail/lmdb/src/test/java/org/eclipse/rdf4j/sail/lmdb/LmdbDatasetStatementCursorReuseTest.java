@@ -416,9 +416,9 @@ class LmdbDatasetStatementCursorReuseTest {
 			}
 			store = new LmdbStore(directory, config()) {
 				@Override
-				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-						boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-					return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+						throws IOException {
+					return new LmdbSailStore(dataDir, properties, config,
 							ValueStore::new, (tripleDir, tripleProperties, tripleConfig,
 									values) -> observed(
 											new TripleStore(tripleDir, tripleProperties, tripleConfig, values)));

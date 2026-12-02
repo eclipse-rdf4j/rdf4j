@@ -141,14 +141,14 @@ class LmdbParentExplicitNestedDrainTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
 			LmdbSailStore.ValueStoreFactory factory = (valueDir, valueProperties, valueConfig) -> {
 				ProbeValues created = new ProbeValues(valueDir, valueProperties, valueConfig);
 				values.set(created);
 				return created;
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, factory, TripleStore::new);
+			return new LmdbSailStore(directory, properties, config, factory, TripleStore::new);
 		}
 	}
 

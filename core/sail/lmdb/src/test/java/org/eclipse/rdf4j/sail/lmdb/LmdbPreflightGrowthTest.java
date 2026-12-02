@@ -175,9 +175,9 @@ class LmdbPreflightGrowthTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
 						@Override
 						long estimateWriteBytes(SailSource.WritePreflight estimate) {

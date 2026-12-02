@@ -67,9 +67,9 @@ class LmdbDeferredDomainStartupWriterOverlapTest {
 		AtomicBoolean userHookUsed = new AtomicBoolean();
 		LmdbStore store = new LmdbStore(directory.toFile(), config(1L)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean estimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dataDir, properties, config, estimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig),
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,
@@ -149,9 +149,9 @@ class LmdbDeferredDomainStartupWriterOverlapTest {
 		AtomicInteger injectedFaults = new AtomicInteger();
 		LmdbStore store = new LmdbStore(directory.toFile(), config(8L * 1024L * 1024L)) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-					boolean estimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dataDir, properties, config, estimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig),
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,

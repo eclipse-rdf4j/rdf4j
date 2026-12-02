@@ -823,9 +823,9 @@ class SnapshotPositiveLookupLifecycleTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> {
 						values = new InspectingValueStore(valueDirectory, valueProperties, valueConfig);
 						return values;

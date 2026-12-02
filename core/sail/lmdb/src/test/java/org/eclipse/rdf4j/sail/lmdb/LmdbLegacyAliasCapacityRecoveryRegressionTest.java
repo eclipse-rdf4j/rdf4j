@@ -236,15 +236,15 @@ class LmdbLegacyAliasCapacityRecoveryRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory factory = (path, stored, selected) -> {
 				ValueStore created = new ValueStore(path, stored, selected, false, null,
 						LmdbStoreFormat.fromProperties(stored, selected), true);
 				values = created;
 				return created;
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, factory,
+			return new LmdbSailStore(directory, properties, config, factory,
 					(path, stored, selected, values) -> new TripleStore(path, stored, selected, values));
 		}
 	}

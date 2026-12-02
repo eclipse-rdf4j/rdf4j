@@ -2668,9 +2668,9 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean estimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, estimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties, valueConfig,
 							false, null, LmdbStoreFormat.resolveDictionary(valueDir, valueProperties, valueConfig),
 							true) {
@@ -2701,9 +2701,9 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties, valueConfig) {
 						@Override
 						FrozenStatementCapacityException frozenCapacity(Throwable cause) {
@@ -2751,9 +2751,9 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> {
 						valueStore = new ValueStore(valueDir, valueProperties, valueConfig) {
 							@Override
@@ -2849,9 +2849,9 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			LmdbSailStore backingStore = new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> {
 						valueStore = new PausingCommitValueStore(valueDir, valueProperties, valueConfig);
 						return valueStore;

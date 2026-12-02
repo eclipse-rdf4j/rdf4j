@@ -102,7 +102,7 @@ class LmdbConstructorCleanupTest {
 		StoreProperties properties = new StoreProperties(storeDirectory.toFile());
 		assertTrue(properties.load(), "owning initialization publishes coherent format capabilities");
 		try (LmdbSailStore backing = new LmdbSailStore(storeDirectory.toFile(),
-				properties, durableConfig, false, ValueStore::new, TripleStore::new,
+				properties, durableConfig, ValueStore::new, TripleStore::new,
 				factory, LmdbFilterSelectivityStats::new)) {
 			assertNull(factoryReference.get(),
 					"the optional factory must remain unopened before a writer mutates data");
@@ -177,7 +177,7 @@ class LmdbConstructorCleanupTest {
 		estimatorConfig.setExperimentalQueryOptimizations(true);
 		try (LmdbSailStore backing = new LmdbSailStore(storeDirectory.toFile(),
 				LmdbOwningTestStoreMetadata.open(storeDirectory.toFile(), estimatorConfig), estimatorConfig,
-				true, valueStoreFactory, tripleStoreFactory, setFactoryFactory, statsFactory)) {
+				valueStoreFactory, tripleStoreFactory, setFactoryFactory, statsFactory)) {
 			assertEquals(1L, estimatorAttempted.getCount(), "construction must not load optional estimator state");
 			backing.startBackgroundMaintenanceAfterInitialization();
 			assertTrue(estimatorAttempted.await(30, TimeUnit.SECONDS));

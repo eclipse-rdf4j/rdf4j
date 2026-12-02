@@ -744,9 +744,9 @@ class LmdbPlanCacheRevalidationStoreTest {
 				store = new LmdbStore(directory.toFile(), config) {
 					@Override
 					LmdbSailStore createBackingStore(File dataDir, StoreProperties properties,
-							LmdbStoreConfig settings, boolean sketches) throws IOException, SailException {
+							LmdbStoreConfig settings) throws IOException, SailException {
 						// LmdbStore's own backing store, but a scheduled Frontier refresh waits for the release.
-						return new LmdbSailStore(dataDir, properties, settings, sketches, getFormat(),
+						return new LmdbSailStore(dataDir, properties, settings, getFormat(),
 								getQueryExecutionPolicy(), false) {
 							@Override
 							void runScheduledFrontierRebuild() {

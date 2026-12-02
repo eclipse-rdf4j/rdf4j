@@ -92,7 +92,7 @@ class LmdbZeroFractionDateTimeTest {
 				.setTripleTermIndexes("spoc,cspo");
 		legacyProperties.save();
 		long[] oldIds = new long[3];
-		LmdbSailStore legacy = new LmdbSailStore(directory, legacyProperties, config(), false);
+		LmdbSailStore legacy = new LmdbSailStore(directory, legacyProperties, config());
 		try {
 			try (SailSink sink = legacy.getExplicitSailSource().sink(IsolationLevels.READ_COMMITTED)) {
 				List<Literal> literals = zeroFractions();

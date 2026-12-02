@@ -70,9 +70,9 @@ class LmdbNativeBulkCheckpointTest {
 		var config = new LmdbStoreConfig("spoc").setDirectAdjacencyEnabled(false).setForceSync(false);
 		store = new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(dataDir, properties, settings, sketches, ValueStore::new,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, settings, ValueStore::new,
 						(tripleDir, tripleProperties, tripleSettings, values) -> new TripleStore(tripleDir,
 								tripleProperties, tripleSettings, values) {
 							@Override

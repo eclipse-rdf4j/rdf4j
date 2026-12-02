@@ -149,9 +149,9 @@ class LmdbDeferredProviderRealQueryRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches, null,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config, null,
 					(tripleDir, props, settings, values) -> new TripleStore(tripleDir, props, settings, values) {
 						@Override
 						void startBackgroundIndexRebuild() {

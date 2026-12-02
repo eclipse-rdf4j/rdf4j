@@ -65,9 +65,9 @@ class LmdbDeferredFrontierProviderViewTest {
 		config.setExperimentalQueryOptimizations(true);
 		LmdbStore store = new LmdbStore(root.resolve("store").toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings,
-					boolean sketches) throws IOException, SailException {
-				return new LmdbSailStore(directory, properties, settings, sketches, null,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException, SailException {
+				return new LmdbSailStore(directory, properties, settings, null,
 						(tripleDir, props, tripleSettings, values) -> new TripleStore(tripleDir, props, tripleSettings,
 								values) {
 							@Override
@@ -79,7 +79,7 @@ class LmdbDeferredFrontierProviderViewTest {
 							}
 						}) {
 					@Override
-					void beforeSketchProviderPublicationForTest() {
+					void beforeLearnedProviderPublicationForTest() {
 						beforePair.countDown();
 						awaitGate(releasePair, "provider publication");
 					}

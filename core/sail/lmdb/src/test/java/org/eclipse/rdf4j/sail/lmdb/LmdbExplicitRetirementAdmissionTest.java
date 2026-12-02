@@ -210,9 +210,9 @@ class LmdbExplicitRetirementAdmissionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketches) {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config) {
 				@Override
 				void beforeWriterAuthorityPromotion(Object owner) {
 					Runnable observer = publicationObserver;

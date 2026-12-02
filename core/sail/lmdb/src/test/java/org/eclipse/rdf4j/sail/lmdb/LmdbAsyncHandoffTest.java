@@ -667,7 +667,7 @@ class LmdbAsyncHandoffTest {
 			AtomicReference<ControlledTripleStore> store = new AtomicReference<>();
 			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(false).setBulkOperationSize(0);
 			backing = new LmdbSailStore(directory.toFile(),
-					LmdbOwningTestStoreMetadata.open(directory.toFile(), config), config, false,
+					LmdbOwningTestStoreMetadata.open(directory.toFile(), config), config,
 					(dir, props, cfg) -> new ValueStore(dir, props, cfg) {
 
 						private boolean resolvingBatch;

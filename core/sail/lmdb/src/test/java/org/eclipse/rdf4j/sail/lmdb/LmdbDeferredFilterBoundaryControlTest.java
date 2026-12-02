@@ -1647,8 +1647,8 @@ class LmdbDeferredFilterBoundaryControlTest {
 			store = new LmdbStore(root.resolve("store").toFile(), config()) {
 				@Override
 				LmdbSailStore createBackingStore(File directory, StoreProperties properties,
-						LmdbStoreConfig settings, boolean sketches) throws IOException, SailException {
-					return new LmdbSailStore(directory, properties, settings, sketches, null,
+						LmdbStoreConfig settings) throws IOException, SailException {
+					return new LmdbSailStore(directory, properties, settings, null,
 							(tripleDir, props, config, values) -> new TripleStore(tripleDir, props, config, values) {
 								@Override
 								void startBackgroundIndexRebuild() {
@@ -1667,7 +1667,7 @@ class LmdbDeferredFilterBoundaryControlTest {
 								}
 							}) {
 						@Override
-						void beforeSketchProviderPublicationForTest() {
+						void beforeLearnedProviderPublicationForTest() {
 							if (holdProvider.get()) {
 								providerEntered.countDown();
 								try {

@@ -2121,9 +2121,9 @@ class LmdbSynchronousIngestTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> new ObservedValues(dir, props, cfg, events),
 					(dir, props, cfg, values) -> triples = new ObservedTriples(dir, props, cfg, values, events));
 		}

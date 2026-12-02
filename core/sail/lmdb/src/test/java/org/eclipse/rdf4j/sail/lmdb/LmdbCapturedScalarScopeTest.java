@@ -89,9 +89,9 @@ class LmdbCapturedScalarScopeTest {
 			LmdbStore store = new LmdbStore(new File(args[0]),
 					new LmdbStoreConfig("spoc,posc").setSketchEstimatorEnabled(false)) {
 				@Override
-				LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-						boolean sketch) throws IOException, SailException {
-					return new LmdbSailStore(directory, properties, config, sketch,
+				LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+						throws IOException, SailException {
+					return new LmdbSailStore(directory, properties, config,
 							(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory,
 									valueProperties, valueConfig) {
 								@Override

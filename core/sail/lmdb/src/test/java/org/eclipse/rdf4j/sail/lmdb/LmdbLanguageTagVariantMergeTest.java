@@ -685,9 +685,9 @@ class LmdbLanguageTagVariantMergeTest {
 	private LmdbStore recordingInternalValues(List<LmdbValue> coldInternalValues) {
 		return new LmdbStore(storeDir, config()) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketchEnabled) throws IOException {
-				return new LmdbSailStore(dataDir, properties, options, sketchEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, options,
 						(directory, state, settings) -> new ValueStore(directory, state, settings) {
 							@Override
 							<T extends Value> T protectExternalValue(T value) {

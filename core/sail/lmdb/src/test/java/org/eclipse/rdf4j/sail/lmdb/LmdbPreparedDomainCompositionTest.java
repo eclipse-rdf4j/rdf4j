@@ -80,10 +80,9 @@ class LmdbPreparedDomainCompositionTest {
 		AtomicReference<ObservedTripleStore> observed = new AtomicReference<>();
 		LmdbStore store = new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig selected,
-					boolean sketchEnabled) throws IOException {
-				assertFalse(sketchEnabled, "fresh prepared route requires the actual sketch-free store profile");
-				return new LmdbSailStore(dataDir, properties, selected, false, null,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig selected)
+					throws IOException {
+				return new LmdbSailStore(dataDir, properties, selected, null,
 						(dir, props, cfg, values) -> {
 							ObservedTripleStore triples = new ObservedTripleStore(dir, props, cfg, values);
 							observed.set(triples);

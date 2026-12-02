@@ -2304,9 +2304,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);
@@ -2329,9 +2329,9 @@ class LmdbStoreFlushReproductionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled, ValueStore::new,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config, ValueStore::new,
 					(tripleDirectory, storeProperties, storeConfig, valueStore) -> {
 						GenerationRecordingTripleStore tripleStore = new GenerationRecordingTripleStore(tripleDirectory,
 								storeProperties, storeConfig, valueStore);

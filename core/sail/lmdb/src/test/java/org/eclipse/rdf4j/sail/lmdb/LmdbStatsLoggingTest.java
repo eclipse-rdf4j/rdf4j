@@ -160,7 +160,7 @@ class LmdbStatsLoggingTest {
 	@CsvSource({ "false,0", "true,0", "false,1024", "true,1024" })
 	void logsBeforeNativeWritesAndAfterCommit(boolean threaded, int bulkOperationSize) throws IOException {
 		LmdbStoreConfig config = config().setBulkOperationSize(bulkOperationSize);
-		try (LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), config, false)) {
+		try (LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), config)) {
 			store.enableMultiThreading = threaded;
 			LmdbStats before = store.getLmdbStats();
 			try (SailSink sink = store.getExplicitSailSource().sink(IsolationLevels.NONE)) {
@@ -247,7 +247,7 @@ class LmdbStatsLoggingTest {
 	void rollbackDoesNotLogACommittedSnapshot() throws IOException {
 		// Exercise a native rollback, after writes have reached LMDB rather than remaining in the approval buffer.
 		LmdbStoreConfig config = config().setBulkOperationSize(0);
-		try (LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), config, false)) {
+		try (LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), config)) {
 			store.enableMultiThreading = false;
 			LmdbStats before = store.getLmdbStats();
 			try (SailSink sink = store.getExplicitSailSource().sink(IsolationLevels.NONE)) {
@@ -330,7 +330,7 @@ class LmdbStatsLoggingTest {
 					}
 				};
 		LmdbStoreConfig storeConfig = config().setAutoGrow(false).setBulkOperationSize(bulkOperationSize);
-		LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), storeConfig, false,
+		LmdbSailStore store = new LmdbSailStore(dataDir, new StoreProperties(), storeConfig,
 				valueStoreFactory, TripleStore::new);
 		store.enableMultiThreading = false;
 		appender.list.clear();
@@ -483,7 +483,7 @@ class LmdbStatsLoggingTest {
 		private boolean failStats;
 
 		CountingStatsStore(File dataDir) throws IOException {
-			super(dataDir, new StoreProperties(), config(), false);
+			super(dataDir, new StoreProperties(), config());
 		}
 
 		@Override

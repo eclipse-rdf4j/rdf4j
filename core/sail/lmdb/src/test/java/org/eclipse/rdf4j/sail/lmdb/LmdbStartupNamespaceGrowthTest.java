@@ -287,9 +287,9 @@ class LmdbStartupNamespaceGrowthTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(dataDir, properties, config,
 					(valueDir, valueProperties, valueConfig) -> {
 						capturedValueStore = new ValueStore(valueDir, valueProperties, valueConfig);
 						valueMapBytesAtCreation = capturedValueStore.mapSizeBytes();

@@ -288,7 +288,7 @@ class LmdbFrozenReplayTest {
 	@Test
 	@Timeout(value = 10, unit = TimeUnit.SECONDS)
 	void shutdownWakesQueuedPublisherBeforeHeldPublicationCloses(@TempDir Path directory) throws Exception {
-		LmdbSailStore backing = new LmdbSailStore(directory.toFile(), new StoreProperties(), smallMapConfig(), false,
+		LmdbSailStore backing = new LmdbSailStore(directory.toFile(), new StoreProperties(), smallMapConfig(),
 				ValueStore::new, TripleStore::new);
 		Object owner = new Object();
 		var publication = backing.getExplicitSailSource().beginPublication(owner);
@@ -5088,10 +5088,10 @@ class LmdbFrozenReplayTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			if (captureNativeAdmission) {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 								valueProperties, valueConfig, probe),
 						(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new CountingTripleStore(
@@ -5120,14 +5120,14 @@ class LmdbFrozenReplayTest {
 				};
 			}
 			if (asyncQueueCapacity != null) {
-				return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 								valueProperties, valueConfig, probe),
 						(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new CountingTripleStore(
 								tripleDirectory, tripleProperties, tripleConfig, valueStore, probe),
 						asyncQueueCapacity);
 			}
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new CountingValueStore(valueDirectory,
 							valueProperties,
 							valueConfig, probe),

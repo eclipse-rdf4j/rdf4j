@@ -178,10 +178,10 @@ class LegacyStoreIdentityDurabilityTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean estimation) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			this.properties = properties;
-			return super.createBackingStore(directory, properties, config, estimation);
+			return super.createBackingStore(directory, properties, config);
 		}
 	}
 

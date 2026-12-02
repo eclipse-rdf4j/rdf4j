@@ -7283,36 +7283,28 @@ class LmdbSailStore implements SailStore {
 	 */
 	public LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
 			throws IOException, SailException {
-		this(dataDir, properties, config, false,
+		this(dataDir, properties, config,
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy());
 	}
 
-	/** @deprecated The historical sketch-synopsis flag is accepted for compatibility. */
-	@Deprecated
-	public LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled)
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy)
 			throws IOException, SailException {
-		this(dataDir, properties, config);
+		this(dataDir, properties, config, format, queryExecutionPolicy, null);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy)
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy, boolean offlineReferenceCountMaintenance)
 			throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy, null);
-	}
-
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
-			boolean offlineReferenceCountMaintenance) throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				offlineReferenceCountMaintenance, false);
 	}
 
 	/** Internal transaction deltas are disposable input, not independently recoverable backup generations. */
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
-			boolean offlineReferenceCountMaintenance, boolean temporaryOverflow) throws IOException, SailException {
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy, boolean offlineReferenceCountMaintenance,
+			boolean temporaryOverflow) throws IOException, SailException {
 		this(dataDir, properties, config, format, queryExecutionPolicy, offlineReferenceCountMaintenance,
 				temporaryOverflow, !temporaryOverflow);
 	}
@@ -7326,38 +7318,35 @@ class LmdbSailStore implements SailStore {
 				offlineReferenceCountMaintenance, temporaryOverflow, classicLearnedServicesAllowed);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
-			Runnable duringValueOverlayWarmupScanForTest) throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy, Runnable duringValueOverlayWarmupScanForTest)
+			throws IOException, SailException {
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, null);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
-			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest)
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, LmdbStoreFormat format,
+			QueryExecutionPolicy queryExecutionPolicy, Runnable duringValueOverlayWarmupScanForTest,
+			Consumer<ValueStore> afterValueStoreOpenForTest)
 			throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, null, TripleStore::new,
 				PersistentSetFactory::new, null);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory) throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
+		this(dataDir, properties, config, valueStoreFactory, tripleStoreFactory,
 				PersistentSetFactory::new, null);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, int asyncQueueCapacity) throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, valueStoreFactory, tripleStoreFactory,
+		this(dataDir, properties, config, valueStoreFactory, tripleStoreFactory,
 				asyncQueueCapacity, false);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, int asyncQueueCapacity, boolean temporaryOverflow)
 			throws IOException, SailException {
 		this(dataDir, properties, config,
@@ -7367,29 +7356,28 @@ class LmdbSailStore implements SailStore {
 				asyncQueueCapacity, false, temporaryOverflow, !temporaryOverflow);
 	}
 
-	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, ValueStoreFactory valueStoreFactory,
+	LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config, ValueStoreFactory valueStoreFactory,
 			TripleStoreFactory tripleStoreFactory, PersistentSetFactoryFactory setFactoryFactory,
 			FilterSelectivityStatsFactory statsFactory) throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled,
+		this(dataDir, properties, config,
 				LmdbStoreFormat.resolveDictionary(new File(dataDir, "values"), properties, config),
 				config.getQueryExecutionPolicy(), null, null,
 				valueStoreFactory, tripleStoreFactory, setFactoryFactory, statsFactory);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory)
 			throws IOException, SailException {
-		this(dataDir, properties, config, ignoredSketchEstimatorEnabled, format, queryExecutionPolicy,
+		this(dataDir, properties, config, format, queryExecutionPolicy,
 				duringValueOverlayWarmupScanForTest, afterValueStoreOpenForTest, valueStoreFactory, tripleStoreFactory,
 				setFactoryFactory, statsFactory, 1024);
 	}
 
 	private LmdbSailStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-			boolean ignoredSketchEstimatorEnabled, LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
+			LmdbStoreFormat format, QueryExecutionPolicy queryExecutionPolicy,
 			Runnable duringValueOverlayWarmupScanForTest, Consumer<ValueStore> afterValueStoreOpenForTest,
 			ValueStoreFactory valueStoreFactory, TripleStoreFactory tripleStoreFactory,
 			PersistentSetFactoryFactory setFactoryFactory, FilterSelectivityStatsFactory statsFactory,
@@ -8150,7 +8138,7 @@ class LmdbSailStore implements SailStore {
 					identitySupplier, () -> adaptiveEvidenceAllowed, this::statementMutationStamp,
 					operator.alternate() ? estimatorPersistenceLocation : null, !legacyPlanningEvidenceRequiresFreshOwner);
 			loadedFeedback.setPlanExecutionPublisher(frontierPlannerSettings.pipelinePlanCache()::observeExecution);
-			beforeSketchProviderPublicationForTest();
+			beforeLearnedProviderPublicationForTest();
 			boolean discarded = false;
 			while (true) {
 				sinkStoreAccessLock.lock();
@@ -8501,7 +8489,7 @@ class LmdbSailStore implements SailStore {
 	}
 
 	/** Observational interleaving seam; no optional state has been published at this point. */
-	void beforeSketchProviderPublicationForTest() {
+	void beforeLearnedProviderPublicationForTest() {
 	}
 
 	/** The public static maintenance entry point owns the directory and exposes no concurrent connections. */

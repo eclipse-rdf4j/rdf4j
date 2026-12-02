@@ -272,14 +272,14 @@ class LmdbRetirementLivenessRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory factory = (valuesDir, props, settings) -> {
 				ProbeValues created = new ProbeValues(valuesDir, props, settings);
 				values.set(created);
 				return created;
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, factory, TripleStore::new);
+			return new LmdbSailStore(directory, properties, config, factory, TripleStore::new);
 		}
 	}
 

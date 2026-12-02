@@ -188,8 +188,8 @@ class LmdbMaintenanceGrowthTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.ValueStoreFactory valueStoreFactory = (valueDir, valueProperties, valueConfig) -> {
 				StartupMetadataProbeValueStore created = new StartupMetadataProbeValueStore(valueDir, valueProperties,
 						valueConfig, startupThread);
@@ -203,7 +203,7 @@ class LmdbMaintenanceGrowthTest {
 				tripleStore.set(created);
 				return created;
 			};
-			return new LmdbSailStore(dataDir, properties, config, sketchBasedJoinEstimatorEnabled,
+			return new LmdbSailStore(dataDir, properties, config,
 					valueStoreFactory, tripleStoreFactory);
 		}
 

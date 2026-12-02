@@ -43,9 +43,9 @@ class LmdbPostReadyRetirementHorizonTest {
 				.setValueOverlayEnabled(false);
 		LmdbStore store = new LmdbStore(directory, config) {
 			@Override
-			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(root, properties, options, sketches,
+			LmdbSailStore createBackingStore(File root, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
+				return new LmdbSailStore(root, properties, options,
 						(path, valueProperties, valueConfig) -> new ValueStore(path, valueProperties, valueConfig) {
 							@Override
 							void startIndexRebuildAfterStoreInitialization() {

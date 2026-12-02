@@ -221,9 +221,9 @@ class LmdbLegacyMalformedOwnerReclamationRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketches, null,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config, null,
 					(path, stored, selected, values) -> {
 						triples = new TripleStore(path, stored, selected, values);
 						return triples;

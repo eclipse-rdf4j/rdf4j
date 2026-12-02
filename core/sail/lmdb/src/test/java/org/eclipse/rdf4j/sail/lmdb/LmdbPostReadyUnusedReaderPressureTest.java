@@ -96,9 +96,9 @@ class LmdbPostReadyUnusedReaderPressureTest {
 		AtomicBoolean first = new AtomicBoolean(true);
 		LmdbStore reopened = new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File path, StoreProperties props, LmdbStoreConfig settings,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(path, props, settings, sketches,
+			LmdbSailStore createBackingStore(File path, StoreProperties props, LmdbStoreConfig settings)
+					throws IOException {
+				return new LmdbSailStore(path, props, settings,
 						(valueDir, valueProps, valueConfig) -> new ValueStore(valueDir, valueProps, valueConfig) {
 							@Override
 							int reclaimPersistedUnusedIdsBatch(int max) throws IOException {

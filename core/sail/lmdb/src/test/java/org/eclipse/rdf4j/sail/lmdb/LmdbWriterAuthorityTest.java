@@ -150,9 +150,9 @@ class LmdbWriterAuthorityTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					ValueStore::new, TripleStore::new) {
 				@Override
 				void beforeWriterAuthorityRelease(Object owner) {

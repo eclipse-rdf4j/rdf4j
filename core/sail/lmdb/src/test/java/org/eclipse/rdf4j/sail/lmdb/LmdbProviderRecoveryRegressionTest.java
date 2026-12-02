@@ -246,8 +246,8 @@ class LmdbProviderRecoveryRegressionTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException, SailException {
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
 			LmdbSailStore.FilterSelectivityStatsFactory statsFactory = (path, triples, values, enabled, millis, rows,
 					raw) -> {
 				LmdbFilterSelectivityStats stats = new LmdbFilterSelectivityStats(path, triples, values, enabled,
@@ -256,7 +256,7 @@ class LmdbProviderRecoveryRegressionTest {
 				filterStats.set(stats);
 				return stats;
 			};
-			return new LmdbSailStore(directory, properties, config, sketches, null,
+			return new LmdbSailStore(directory, properties, config, null,
 					(tripleDir, props, settings, values) -> new TripleStore(tripleDir, props, settings, values) {
 						@Override
 						public void commit() throws IOException {

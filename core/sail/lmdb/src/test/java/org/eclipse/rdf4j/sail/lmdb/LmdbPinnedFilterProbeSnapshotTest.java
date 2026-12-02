@@ -655,9 +655,9 @@ class LmdbPinnedFilterProbeSnapshotTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean estimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, estimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> values = new ValueStore(valueDirectory,
 							valueProperties, valueConfig),
 					(tripleDirectory, tripleProperties, tripleConfig, dictionary) -> triples = new TripleStore(

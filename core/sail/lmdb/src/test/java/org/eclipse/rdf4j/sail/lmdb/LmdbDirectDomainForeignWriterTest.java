@@ -454,7 +454,7 @@ class LmdbDirectDomainForeignWriterTest {
 			Lock lock = new DirectoryLockManager(directory.toFile()).lockOrFail();
 			try {
 				StoreProperties properties = new StoreProperties();
-				LmdbSailStore backing = new LmdbSailStore(directory.toFile(), properties, config, false,
+				LmdbSailStore backing = new LmdbSailStore(directory.toFile(), properties, config,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig),
 						(tripleDir, tripleProperties, tripleConfig, values) -> new TripleStore(tripleDir,

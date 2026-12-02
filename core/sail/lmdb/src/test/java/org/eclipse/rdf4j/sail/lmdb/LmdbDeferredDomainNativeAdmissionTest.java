@@ -445,9 +445,9 @@ class LmdbDeferredDomainNativeAdmissionTest {
 			}
 
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings,
-					boolean estimatorEnabled) throws IOException, SailException {
-				return new LmdbSailStore(dataDir, properties, settings, estimatorEnabled,
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings)
+					throws IOException, SailException {
+				return new LmdbSailStore(dataDir, properties, settings,
 						(valueDir, valueProperties, valueConfig) -> new ValueStore(valueDir, valueProperties,
 								valueConfig) {
 							private void recordScanValue(LmdbValue value) {

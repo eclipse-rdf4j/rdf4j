@@ -153,9 +153,9 @@ class LmdbGrowthLifecycleRegressionTest {
 		CountDownLatch releaseCleanup = new CountDownLatch(1);
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketches, null, TripleStore::new) {
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config, null, TripleStore::new) {
 					@Override
 					void beforeWriterAuthorityRelease(Object owner) {
 						if (Thread.currentThread().getName().equals("LmdbValueCleanup")
@@ -213,9 +213,9 @@ class LmdbGrowthLifecycleRegressionTest {
 		LmdbStore store = new LmdbStore(dataDir.toFile(), new LmdbStoreConfig("spoc,posc")
 				.setAsyncValueCleanup(false)) {
 			@Override
-			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-					boolean sketches) throws IOException {
-				return new LmdbSailStore(directory, properties, config, sketches,
+			LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+					throws IOException {
+				return new LmdbSailStore(directory, properties, config,
 						(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory,
 								valueProperties, valueConfig, false, null,
 								LmdbStoreFormat.resolveDictionary(valueDirectory, valueProperties, valueConfig), true) {
@@ -456,8 +456,7 @@ class LmdbGrowthLifecycleRegressionTest {
 				.setMapGrowthReadDrainTimeoutMillis(0)
 				.setAutoGrow(true);
 		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
-				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
-				false, (dir, properties, cfg) -> {
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config, (dir, properties, cfg) -> {
 					ValueStore valueStore = new ValueStore(dir, properties, cfg);
 					dictionary.set(valueStore);
 					return valueStore;
@@ -547,8 +546,7 @@ class LmdbGrowthLifecycleRegressionTest {
 				.setMapGrowthReadDrainTimeoutMillis(0)
 				.setAutoGrow(true);
 		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
-				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
-				false, (dir, properties, cfg) -> {
+				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config, (dir, properties, cfg) -> {
 					ValueStore valueStore = new ValueStore(dir, properties, cfg);
 					dictionary.set(valueStore);
 					return valueStore;
@@ -685,7 +683,6 @@ class LmdbGrowthLifecycleRegressionTest {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setBulkOperationSize(0);
 		LmdbSailStore backing = new LmdbSailStore(dataDir.toFile(),
 				LmdbOwningTestStoreMetadata.open(dataDir.toFile(), config), config,
-				false,
 				(dir, properties, cfg) -> new BlockingValueStore(dir, properties, cfg, mutationEntered, releaseMutation,
 						closeEnvironmentEntered, valueStoreCalls, blockFirstValue),
 				TripleStore::new);

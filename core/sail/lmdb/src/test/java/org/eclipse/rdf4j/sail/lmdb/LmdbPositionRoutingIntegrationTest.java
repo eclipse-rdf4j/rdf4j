@@ -117,9 +117,9 @@ class LmdbPositionRoutingIntegrationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketch) throws IOException {
-			return new LmdbSailStore(directory, properties, config, sketch,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(directory, properties, config,
 					(valueDirectory, valueProperties, valueConfig) -> new ValueStore(valueDirectory, valueProperties,
 							valueConfig) {
 						@Override

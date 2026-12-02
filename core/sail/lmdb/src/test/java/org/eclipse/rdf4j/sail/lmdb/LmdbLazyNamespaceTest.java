@@ -268,9 +268,9 @@ class LmdbLazyNamespaceTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketches) throws IOException {
-			return new LmdbSailStore(data, properties, config, false, ValueStore::new,
+		LmdbSailStore createBackingStore(File data, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException {
+			return new LmdbSailStore(data, properties, config, ValueStore::new,
 					(dir, nativeProperties, settings, values) -> new TripleStore(dir, nativeProperties, settings,
 							values) {
 						@Override

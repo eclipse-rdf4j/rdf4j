@@ -583,8 +583,8 @@ class LmdbLanguageTagReconcileWitnessTest {
 	private static LmdbStore recordingStore(Path directory, LmdbStoreConfig config, Recorded recorded) {
 		return new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options,
-					boolean sketchEnabled) throws IOException {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig options)
+					throws IOException {
 				LmdbSailStore.ValueStoreFactory values = (path, stored, settings) -> new ValueStore(path, stored,
 						settings, false, null, LmdbStoreFormat.fromProperties(stored, settings), true) {
 					@Override
@@ -604,7 +604,7 @@ class LmdbLanguageTagReconcileWitnessTest {
 						recorded.afterMigration = lastTransactionId();
 					}
 				};
-				return new LmdbSailStore(dataDir, properties, options, sketchEnabled, values, TripleStore::new);
+				return new LmdbSailStore(dataDir, properties, options, values, TripleStore::new);
 			}
 		};
 	}

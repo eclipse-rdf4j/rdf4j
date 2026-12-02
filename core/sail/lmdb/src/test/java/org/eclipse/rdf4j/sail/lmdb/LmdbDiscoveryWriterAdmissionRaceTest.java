@@ -243,13 +243,13 @@ class LmdbDiscoveryWriterAdmissionRaceTest {
 	private static LmdbStore gatedStore(Path directory, LmdbStoreConfig config, Gate gate) {
 		return new LmdbStore(directory.toFile(), config) {
 			@Override
-			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig selected,
-					boolean estimatorEnabled) throws IOException, SailException {
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig selected)
+					throws IOException, SailException {
 				gate.properties.set(properties);
 				if (gate.boundary == Boundary.AFTER_DISCOVERY) {
 					gate.hold();
 				}
-				return new LmdbSailStore(dataDir, properties, selected, estimatorEnabled,
+				return new LmdbSailStore(dataDir, properties, selected,
 						(valueDir, valueProperties, valueConfig) -> {
 							gate.qualifiedBeforeValue = valueProperties.rdfTermDomainQualifiedAtOpen;
 							VALUE_GATE.set(gate);

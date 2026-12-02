@@ -69,12 +69,12 @@ class LmdbAlternateReceiptGapTest {
 			AtomicInteger dirtyBeforeBacking = new AtomicInteger();
 			LmdbStore gap = new LmdbStore(directory.toFile(), config()) {
 				@Override
-				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig cfg,
-						boolean enabled) throws IOException, SailException {
+				LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig cfg)
+						throws IOException, SailException {
 					// The value remains unchanged; the existing setter records it as dirty before construction.
 					properties.setRdfTermDomainsVersion(properties.getRdfTermDomainsVersion());
 					dirtyBeforeBacking.incrementAndGet();
-					return super.createBackingStore(dataDir, properties, cfg, enabled);
+					return super.createBackingStore(dataDir, properties, cfg);
 				}
 			};
 			try (AutoCloseable shutdown = gap::shutDown) {

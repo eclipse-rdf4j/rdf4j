@@ -1242,9 +1242,9 @@ class LmdbFrozenSpillReplayTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchBasedJoinEstimatorEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, sketchBasedJoinEstimatorEnabled,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					ValueStore::new,
 					(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new ProbeTripleStore(
 							tripleDirectory, tripleProperties, tripleConfig, valueStore, probe, false));
@@ -1362,7 +1362,7 @@ class LmdbFrozenSpillReplayTest {
 
 		private SpillCandidateStore(File dataDir, LmdbStoreConfig config, Probe probe)
 				throws IOException, SailException {
-			super(dataDir, new StoreProperties(), config, false, ValueStore::new,
+			super(dataDir, new StoreProperties(), config, ValueStore::new,
 					(tripleDirectory, tripleProperties, tripleConfig, valueStore) -> new ProbeTripleStore(
 							tripleDirectory, tripleProperties, tripleConfig, valueStore, probe, true),
 					1024, true);

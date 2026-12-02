@@ -159,7 +159,7 @@ class LmdbInjectedStatementIteratorTest {
 		IRI failingContext = Values.iri("urn:unreadable-context");
 		IllegalStateException failure = new IllegalStateException("Context resolution failed");
 		List<RecordIterator> opened = new ArrayList<>();
-		try (LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(), new LmdbStoreConfig(), false,
+		try (LmdbSailStore store = new LmdbSailStore(directory, new StoreProperties(), new LmdbStoreConfig(),
 				(dir, props, config) -> new ValueStore(dir, props, config) {
 					@Override
 					long getStatementId(ReadSnapshot snapshot, Value value) throws IOException {

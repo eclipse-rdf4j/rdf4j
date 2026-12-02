@@ -1681,9 +1681,9 @@ class AdaptiveReplayIntegrationTest {
 		}
 
 		@Override
-		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config,
-				boolean sketchEnabled) throws IOException, SailException {
-			return new LmdbSailStore(directory, properties, config, false,
+		LmdbSailStore createBackingStore(File directory, StoreProperties properties, LmdbStoreConfig config)
+				throws IOException, SailException {
+			return new LmdbSailStore(directory, properties, config,
 					(dir, props, cfg) -> values = new FaultyValueStore(dir, props, cfg),
 					(dir, props, cfg, dictionary) -> triples = new FaultyTripleStore(dir, props, cfg, dictionary)) {
 				@Override
