@@ -530,11 +530,18 @@ public class QueryEvaluationUtility {
 				&& valueFactory.getClass().isAnnotationPresent(PureValueFactoryTermConstruction.class);
 	}
 
+	/** Only captured builtin implementations have a known callback and occurrence contract. */
+	@InternalUseOnly
+	public static boolean isPinnedDeterministicBuiltin(FunctionCall call) {
+		Function function = call instanceof PinnedFunctionCall ? resolveFunction(call).orElse(null) : null;
+		return function != null && DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass());
+	}
+
 	/** Whether preparing or evaluating this expression may construct a value through the source factory. */
 	@InternalUseOnly
 	public static boolean mayUseSourceValueFactory(ValueExpr expression) {
 		var snapshot = snapshotFor(expression);
-		return snapshot.summaries.get(snapshot.ensureNode(expression)).mayUseSourceValueFactory;
+		return snapshot.mayUseSourceValueFactory(expression);
 	}
 
 	private static boolean usesSourceValueFactory(ValueExpr scalar) {
@@ -1129,6 +1136,11 @@ public class QueryEvaluationUtility {
 			return summaries.get(node).mayRaiseQueryFatalError;
 		}
 
+		/** Whether a changed invocation could call the supplied value factory. */
+		public boolean mayUseSourceValueFactory(QueryModelNode node) {
+			return summaries.get(ensureNode(node)).mayUseSourceValueFactory;
+		}
+
 		/**
 		 * Classifies a repeatable GRAPH body for a source whose statements certify named graph membership. Preparation
 		 * runs before any row is read. Runtime effects can instead be protected by a statement witness.
@@ -1243,10 +1255,9 @@ public class QueryEvaluationUtility {
 				return var.hasValue() ? 0 : COMPILES_AS_NONCONSTANT;
 			}
 			if (scalar instanceof FunctionCall call) {
-				Function function = call instanceof PinnedFunctionCall ? resolveFunction(call).orElse(null) : null;
 				// An exact builtin implementation cannot call back into a different context. A deterministic
 				// declaration alone does not establish that contract or confine failures to a single row.
-				if (function == null || !DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass())) {
+				if (!isPinnedDeterministicBuiltin(call)) {
 					return MEMBERSHIP_BEFORE_PREPARATION;
 				}
 				// Constant folding invokes the function while preparing the body, even inside a row-dependent

@@ -467,6 +467,11 @@ public final class RestrictionCompiler {
 		return names;
 	}
 
+	/** Keys that can physically restrict this operand in its original scope. */
+	public static Set<String> potentialSeeks(TupleExpr node) {
+		return potentialSeeks(node, Set.of());
+	}
+
 	private static Set<String> potentialSeeks(TupleExpr node, Set<StatementPattern> consumed) {
 		OriginalPathDescriptor path = OriginalPathDescriptor.forRegion(node);
 		if (path != null) {

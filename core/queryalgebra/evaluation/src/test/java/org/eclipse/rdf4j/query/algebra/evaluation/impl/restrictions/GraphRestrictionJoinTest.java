@@ -383,6 +383,69 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
+	void optimizedUnionSupplierOnlyReadsSelectedContexts() {
+		List<Resource> names = IntStream.range(0, 96).mapToObj(i -> (Resource) iri("g" + i)).toList();
+		List<Statement> statements = names.stream().map(g -> VF.createStatement(g, PREDICATE, g, g)).toList();
+		RecordingTripleSource source = witnessedSource(names, statements);
+		String graph = "GRAPH ?g { ?s :p ?o }";
+		String supplier = "{ { VALUES ?g { :g1 } } UNION { VALUES ?g { :missing } } }";
+		var expected = row(Map.of("g", iri("g1"), "s", iri("g1"), "o", iri("g1")));
+		for (String body : List.of(graph + " " + supplier, supplier + " " + graph)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, GraphJoinOptimization.AUTO)).containsExactly(expected);
+			assertThat(source.accesses).as(body)
+					.containsExactlyInAnyOrder(
+							new Access(null, PREDICATE, null, List.of(iri("g1"))),
+							new Access(null, PREDICATE, null, List.of(iri("missing"))));
+			assertThat(source.catalogOpens).isZero();
+		}
+	}
+
+	@Test
+	void optimizedGraphSupplierPreservesPartialBindingsAndMembership() {
+		IRI empty = iri("empty");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, empty),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		String supplier = "{ { VALUES ?g { :G UNDEF } } UNION { VALUES ?g { :G :empty :missing 123 } } }";
+		String guarded = "GRAPH ?g { VALUES ?o { :v } }";
+		String witnessed = "GRAPH ?g { ?g :p ?o }";
+		var nonemptyRow = row(Map.of("g", GRAPH, "o", iri("v")));
+		var emptyRow = row(Map.of("g", empty, "o", iri("v")));
+		var statementRow = row(Map.of("g", GRAPH, "o", GRAPH));
+		for (var mode : GraphJoinOptimization.values()) {
+			if (mode == GraphJoinOptimization.REQUIRE_RESTRICTED) {
+				// The cheaper one-row graph stays on the left. The ordinary UNION has no reverse-probe plan.
+				assertThatThrownBy(() -> optimizeAndEvaluate(source, supplier + " " + guarded, mode))
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining("Required GRAPH restriction could not be certified");
+			} else {
+				assertThat(optimizeAndEvaluate(source, supplier + " " + guarded, mode))
+						.as("guarded %s", mode)
+						.containsExactlyInAnyOrder(nonemptyRow, nonemptyRow, nonemptyRow, emptyRow, emptyRow);
+			}
+			assertThat(optimizeAndEvaluate(source, witnessed + " " + supplier, mode))
+					.as("witnessed %s", mode)
+					.containsExactly(statementRow, statementRow, statementRow);
+		}
+		source.resetObservations();
+		String selective = "{ { VALUES ?g { :empty } } UNION { VALUES ?g { :missing } } } "
+				+ "GRAPH ?g { { VALUES ?o { :v } } UNION { ?s :p ?o } }";
+		assertThat(optimizeAndEvaluate(source, selective, GraphJoinOptimization.REQUIRE_RESTRICTED))
+				.containsExactly(emptyRow);
+		assertThat(source.catalogOpens).isPositive();
+		assertThat(source.accesses).noneMatch(access -> access.contexts().contains(GRAPH));
+	}
+
+	private static List<BindingSet> optimizeAndEvaluate(RecordingTripleSource source, String body,
+			GraphJoinOptimization mode) {
+		var stats = new EvaluationStatistics();
+		var strategy = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+		var input = EmptyBindingSet.getInstance();
+		return evaluate(strategy, strategy.optimize(parse("*", body), stats, input), input);
+	}
+
+	@Test
 	void optimizedCompetingSuppliersSelectOnlyTheirCompatibleGraph() {
 		IRI other = iri("other");
 		IRI selects = iri("selects");
@@ -408,9 +471,11 @@ class GraphRestrictionJoinTest {
 				VF.createStatement(subject, PREDICATE, subject, GRAPH)));
 		String supplier = "VALUES (?g ?outer) { (:G :other) } GRAPH ?g { ";
 		for (String name : List.of("?g", "?outer")) {
-			assertThat(evaluate(source, parse("?g", supplier + "?s :p ?o FILTER(BOUND(" + name + ")) }")))
+			String query = supplier + "?s :p ?o FILTER(BOUND(" + name + ")) }";
+			assertThat(evaluate(source, parse("?g", query)))
 					.as(name)
 					.isEmpty();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO)).as(name).isEmpty();
 		}
 		assertThat(evaluate(source, parse("?g ?z",
 				supplier + "?s :p ?o BIND(COALESCE(?g, :fallback) AS ?z) }")))
@@ -623,6 +688,48 @@ class GraphRestrictionJoinTest {
 			assertThat(QueryResults.asList(rows)).containsExactly(row(Map.of("g", GRAPH, "payload", GRAPH)));
 		}
 		assertThat(writes).hasValue(1);
+	}
+
+	@Test
+	void outerCallbackObservesTheSameOccurrencesAfterGraphPlanning() {
+		IRI other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		List<List<Value>> calls = new ArrayList<>();
+		Function observer = new Function() {
+			@Override
+			public String getURI() {
+				return NAMESPACE + "observe-graph-order";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				calls.add(List.of(args));
+				return factory.createLiteral(true);
+			}
+		};
+		FunctionRegistry registry = FunctionRegistry.getInstance();
+		registry.add(observer);
+		try {
+			String query = "VALUES ?i { :a :b } VALUES ?g { :H :G } GRAPH ?g { ?s :p ?o } "
+					+ "FILTER(:observe-graph-order(?g, ?i))";
+			var expected = optimizeAndEvaluate(source, query, GraphJoinOptimization.FORCE_INDEPENDENT);
+			assertThat(expected).hasSize(4);
+			assertThat(calls).isNotEmpty();
+			var originalCalls = List.copyOf(calls);
+			calls.clear();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(calls).containsExactlyElementsOf(originalCalls);
+		} finally {
+			registry.remove(observer);
+		}
 	}
 
 	@Test
@@ -1446,6 +1553,10 @@ class GraphRestrictionJoinTest {
 		source.resetObservations();
 		assertThat(evaluate(source, parse(query), null, EmptyBindingSet.getInstance(), GraphJoinOptimization.AUTO))
 				.isEmpty();
+		assertThat(source.accesses).containsExactly(new Access(null, RDF.TYPE, containerProperty, List.of(GRAPH)));
+
+		source.resetObservations();
+		assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO)).isEmpty();
 		assertThat(source.accesses).containsExactly(new Access(null, RDF.TYPE, containerProperty, List.of(GRAPH)));
 
 		source.resetObservations();
