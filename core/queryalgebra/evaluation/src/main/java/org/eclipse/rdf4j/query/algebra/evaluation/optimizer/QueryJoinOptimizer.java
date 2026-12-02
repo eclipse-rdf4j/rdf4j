@@ -1123,7 +1123,6 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			List<TupleExpr> tupleExprs = new ArrayList<>(statementRun);
 			Deque<TupleExpr> ret = new ArrayDeque<>();
 			Set<String> prefixBindingNames = new HashSet<>(entryBindingNames);
-			Map<TupleExpr, Double> prefixCardinalities = new IdentityHashMap<>();
 
 			while (!tupleExprs.isEmpty()) {
 				if (ret.isEmpty()) {
@@ -1148,10 +1147,6 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				double bestCost = Double.POSITIVE_INFINITY;
 				boolean bestCandidateConnected = false;
 				boolean startingRun = ret.isEmpty();
-				if (!startingRun) {
-					TupleExpr last = ret.getLast();
-					prefixCardinalities.put(last, statistics.getCardinality(last) * filterCostMultiplier(last));
-				}
 				boolean anyConnected = !startingRun && anyConnectedByRealBinding(prefixBindingNames, tupleExprs);
 				for (TupleExpr cand : tupleExprs) {
 					boolean connectedToPrefix = connectedOrOutputsNothing(prefixBindingNames, cand);
@@ -1167,15 +1162,19 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 					double candidateCost = Double.POSITIVE_INFINITY;
 					boolean candidateConnected = connectedToPrefix;
-					if (connectedToPrefix || !startingRun) {
-						// Each candidate will be probed by the same prefix rows. Compare matches per input
-						// binding, since the preceding patterns used for pair estimates can differ greatly in size.
-						for (var previous : prefixCardinalities.entrySet()) {
-							double inputRows = previous.getValue();
-							if (inputRows > 0 && Double.isFinite(inputRows)) {
-								double fanOut = getCard.apply(previous.getKey(), cand) / inputRows;
-								candidateCost = Math.min(candidateCost, normalizeCost(fanOut));
-							}
+					if (connectedToPrefix) {
+						for (TupleExpr prev : ret) {
+							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
+						}
+						if (Double.isInfinite(candidateCost)) {
+							candidateCost = normalizeCost(
+									statistics.getCardinality(cand) * filterCostMultiplier(cand));
+						}
+					} else if (!startingRun) {
+						// Nothing left is connected to the prefix, so a cross product is unavoidable here. The cheapest
+						// candidate starts the next group of connected arguments.
+						for (TupleExpr prev : ret) {
+							candidateCost = Math.min(candidateCost, normalizeCost(getCard.apply(prev, cand)));
 						}
 						if (Double.isInfinite(candidateCost)) {
 							candidateCost = normalizeCost(
