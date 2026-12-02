@@ -23,9 +23,9 @@ import org.eclipse.rdf4j.model.util.Literals;
 public final class QueryExecutionPolicy {
 
 	/**
-	 * Spelling of the string returned by <a href="https://www.w3.org/TR/sparql12-query/#func-lang">SPARQL LANG</a>.
-	 * RDF language tags are case-insensitive. Subsequent string comparisons can observe the chosen spelling.
-	 * See the <a href="https://github.com/w3c/rdf-tests/pull/379#issuecomment-5794898789">W3C test discussion</a>.
+	 * Spelling of the string returned by <a href="https://www.w3.org/TR/sparql12-query/#func-lang">SPARQL LANG</a>. RDF
+	 * language tags are case-insensitive. Subsequent string comparisons can observe the chosen spelling. See the
+	 * <a href="https://github.com/w3c/rdf-tests/pull/379#issuecomment-5794898789">W3C test discussion</a>.
 	 */
 	public enum LangTagCase {
 		/** Lowercase every subtag, e.g. {@code zh-hans} and {@code fr-ca}. */
