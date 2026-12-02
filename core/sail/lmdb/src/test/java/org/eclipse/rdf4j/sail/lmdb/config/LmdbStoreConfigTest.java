@@ -43,6 +43,33 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbStoreConfigTest {
 
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2048 })
+	void explicitResidentNamespaceBlocksRoundTrip(int blocks) {
+		IRI property = Values.iri(LmdbStoreSchema.NAMESPACE, "residentNamespaceMaxBlocks");
+		Model input = new LinkedHashModel();
+		Resource node = new LmdbStoreConfig().export(input);
+		input.add(node, property, Values.literal(blocks));
+
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		config.parse(input, node);
+		assertThat(config.getResidentNamespaceMaxBlocks()).isEqualTo(blocks);
+		Model output = new LinkedHashModel();
+		Resource exported = config.export(output);
+		assertThat(output.filter(exported, property, null).objects()).containsExactly(Values.literal(blocks));
+	}
+
+	@Test
+	void residentNamespaceBlocksDefaultTo1024AndRejectNegativeValues() {
+		LmdbStoreConfig config = new LmdbStoreConfig();
+		assertThat(config.getResidentNamespaceMaxBlocks()).isEqualTo(1024);
+		assertThatIllegalArgumentException().isThrownBy(() -> config.setResidentNamespaceMaxBlocks(-1));
+		Model input = new LinkedHashModel();
+		Resource node = config.export(input);
+		input.add(node, LmdbStoreSchema.RESIDENT_NAMESPACE_MAX_BLOCKS, Values.literal(-1));
+		assertThatExceptionOfType(SailConfigException.class).isThrownBy(() -> config.parse(input, node));
+	}
+
 	@Test
 	void graphJoinOptimizationIsAppliedByStoreConstructor() {
 		LmdbStoreConfig config = new LmdbStoreConfig();

@@ -64,6 +64,39 @@ class ResidentNamespacesTest {
 	}
 
 	@Test
+	void admitsAtMost1024Blocks() {
+		ResidentNamespaces.Builder builder = ResidentNamespaces.empty().edit();
+		for (int page = 0; page <= 1024; page++) {
+			builder.put(page * 1024, utf8("urn:block:" + page + ":"));
+		}
+		ResidentNamespaces view = builder.build();
+		assertEquals("urn:block:1023:", view.get(1023 * 1024));
+		assertNull(view.get(1024 * 1024));
+		assertEquals(-1, view.find("urn:block:1024:"));
+		builder.remove(1023 * 1024);
+		builder.put(1024 * 1024, utf8("urn:block:1024:"));
+		assertEquals(1024 * 1024, builder.build().find("urn:block:1024:"));
+		assertEquals("urn:block:1023:", view.get(1023 * 1024));
+	}
+
+	@Test
+	void admitsSmallNamesWithinBudgetAfterSkippingAnOversizedName() {
+		ResidentNamespaces.Builder builder = ResidentNamespaces.empty(12 * 1024L, 1024).edit();
+		String large = "urn:" + "猫".repeat(2_000) + ":";
+		builder.put(0, utf8("urn:kept:"));
+		builder.put(1, utf8(large));
+		builder.put(2, utf8("urn:also-kept:"));
+		ResidentNamespaces view = builder.build();
+		assertEquals(0, view.find("urn:kept:"));
+		assertEquals(-1, view.find(large));
+		assertEquals(2, view.find("urn:also-kept:"));
+
+		builder.put(0, utf8(large));
+		assertNull(builder.build().get(0));
+		assertEquals("urn:kept:", view.get(0));
+	}
+
+	@Test
 	void expandsAndShrinksBranchingNodesWithoutChangingOlderViews() {
 		ResidentNamespaces.Builder builder = ResidentNamespaces.empty().edit();
 		String stem = "urn:fanout:";

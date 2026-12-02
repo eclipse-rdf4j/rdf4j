@@ -24,6 +24,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_del;
 import static org.lwjgl.util.lmdb.LMDB.mdb_drop;
+import static org.lwjgl.util.lmdb.LMDB.mdb_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_put;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_id;
 
@@ -31,10 +32,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.zip.CRC32C;
 
-import org.eclipse.collections.impl.set.mutable.primitive.IntHashSet;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
@@ -44,10 +43,19 @@ final class NamespaceCatalogue {
 	static final String DATABASE_NAME = "namespaces_v8";
 	private static final int HEADER = -1;
 	static final int HEADER_BYTES = Integer.BYTES + 2 * Long.BYTES;
+	private static final ByteBuffer EMPTY_NAME = ByteBuffer.allocate(0);
+	private final ResidentNamespaces empty;
 	private int dbi;
 	private volatile View current;
 
+	NamespaceCatalogue(int maxBlocks) {
+		empty = ResidentNamespaces.empty(maxBlocks);
+	}
+
 	record View(long transaction, ResidentNamespaces names, int count, long fingerprint) {
+		boolean complete() {
+			return names.size() == count;
+		}
 	}
 
 	void close() {
@@ -104,7 +112,7 @@ final class NamespaceCatalogue {
 
 	Edit rebuild(long txn) throws IOException {
 		E(mdb_drop(txn, dbi, false));
-		return new Edit(new View(0, ResidentNamespaces.empty(), 0, 0L));
+		return new Edit(new View(0, empty, 0, 0L));
 	}
 
 	private Edit load(long txn) throws IOException {
@@ -115,7 +123,7 @@ final class NamespaceCatalogue {
 			try {
 				MDBVal key = MDBVal.malloc(stack);
 				MDBVal data = MDBVal.malloc(stack);
-				ResidentNamespaces.Builder builder = ResidentNamespaces.empty().edit();
+				ResidentNamespaces.Builder builder = empty.edit();
 				int count = 0;
 				long fingerprint = 0L;
 				View result = null;
@@ -144,10 +152,7 @@ final class NamespaceCatalogue {
 						if (rank < 0 || rank >= Integer.MAX_VALUE) {
 							return null;
 						}
-						byte[] bytes = new byte[Math.toIntExact(data.mv_size())];
-						if (bytes.length != 0) {
-							data.mv_data().get(bytes);
-						}
+						ByteBuffer bytes = nameBytes(data);
 						try {
 							builder.put(rank, bytes);
 						} catch (IllegalArgumentException invalid) {
@@ -172,9 +177,9 @@ final class NamespaceCatalogue {
 		return Long.rotateLeft(transaction, 17) ^ fingerprint;
 	}
 
-	private static long entryHash(int rank, byte[] bytes) {
+	private static long entryHash(int rank, ByteBuffer bytes) {
 		CRC32C crc = new CRC32C();
-		crc.update(bytes, 0, bytes.length);
+		crc.update(bytes.duplicate());
 		long hash = (crc.getValue() << 32) | Integer.toUnsignedLong(rank);
 		hash ^= hash >>> 33;
 		hash *= 0xff51afd7ed558ccdL;
@@ -210,51 +215,75 @@ final class NamespaceCatalogue {
 			return updates == null ? base.names.get(rank) : updates.get(rank);
 		}
 
+		boolean complete() {
+			return (updates == null ? base.names.size() : updates.size()) == count;
+		}
+
+		int count() {
+			return count;
+		}
+
 		long recordedTransaction() {
 			return base.transaction;
 		}
 
-		IntHashSet populatedRanks() {
-			IntHashSet ranks = new IntHashSet();
-			base.names.forEachWithPrefix(new byte[0], 0, 0, ranks::add);
-			return ranks;
+		boolean matches(long txn, long id, byte[] record) throws IOException {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				ByteBuffer stored = storedName(stack, txn, rankKey(stack, NamespaceIdLayout.rank(id)));
+				return stored != null && stored.equals(nameBytes(record));
+			}
 		}
 
 		void put(long txn, long id, byte[] record) throws IOException {
 			int rank = NamespaceIdLayout.rank(id);
-			byte[] bytes = Arrays.copyOfRange(record, 1, record.length);
-			String old = get(rank);
-			updates().put(rank, bytes);
-			if (old == null) {
-				count++;
-			} else {
-				fingerprint ^= entryHash(rank, old.getBytes(StandardCharsets.UTF_8));
-			}
-			fingerprint ^= entryHash(rank, bytes);
+			ByteBuffer bytes = nameBytes(record);
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				MDBVal key = rankKey(stack, rank);
-				MDBVal data = MDBVal.calloc(stack).mv_size(bytes.length);
+				ByteBuffer old = previousName(stack, txn, key, rank);
+				if (old != null && old.equals(bytes)) {
+					return;
+				}
+				long previousHash = old == null ? 0L : entryHash(rank, old);
+				long newHash = entryHash(rank, bytes);
+				updates().put(rank, bytes);
+				MDBVal data = MDBVal.calloc(stack).mv_size(bytes.remaining());
 				E(mdb_put(txn, dbi, key, data, MDB_RESERVE));
-				if (bytes.length != 0) {
+				if (bytes.hasRemaining()) {
 					data.mv_data().put(bytes);
 				}
+				if (old == null) {
+					count++;
+				}
+				fingerprint ^= previousHash ^ newHash;
 			}
 			dirty = true;
 		}
 
 		void remove(long txn, long id) throws IOException {
 			int rank = NamespaceIdLayout.rank(id);
-			String old = get(rank);
-			if (old == null) {
-				throw new IOException("Missing live namespace catalogue rank " + rank);
-			}
-			updates().remove(rank);
 			try (MemoryStack stack = MemoryStack.stackPush()) {
-				E(mdb_del(txn, dbi, rankKey(stack, rank), null));
+				MDBVal key = rankKey(stack, rank);
+				ByteBuffer old = previousName(stack, txn, key, rank);
+				if (old == null) {
+					throw new IOException("Missing live namespace catalogue rank " + rank);
+				}
+				long previousHash = entryHash(rank, old);
+				E(mdb_del(txn, dbi, key, null));
+				if (get(rank) != null) {
+					updates().remove(rank);
+				}
+				count--;
+				fingerprint ^= previousHash;
 			}
-			count--;
-			fingerprint ^= entryHash(rank, old.getBytes(StandardCharsets.UTF_8));
 			dirty = true;
+		}
+
+		private ByteBuffer previousName(MemoryStack stack, long txn, MDBVal key, int rank) throws IOException {
+			String resident = get(rank);
+			if (resident != null) {
+				return ByteBuffer.wrap(resident.getBytes(StandardCharsets.UTF_8));
+			}
+			return complete() ? null : storedName(stack, txn, key);
 		}
 
 		void seal(long txn, boolean force) throws IOException {
@@ -275,6 +304,19 @@ final class NamespaceCatalogue {
 		private View view(long committedId) {
 			return new View(committedId, prepared == null ? base.names : prepared, count, fingerprint);
 		}
+	}
+
+	private ByteBuffer storedName(MemoryStack stack, long txn, MDBVal key) throws IOException {
+		MDBVal data = MDBVal.malloc(stack);
+		return E(mdb_get(txn, dbi, key, data)) == MDB_SUCCESS ? nameBytes(data) : null;
+	}
+
+	private static ByteBuffer nameBytes(MDBVal data) {
+		return data.mv_size() == 0L ? EMPTY_NAME : data.mv_data();
+	}
+
+	private static ByteBuffer nameBytes(byte[] record) {
+		return ByteBuffer.wrap(record, 1, record.length - 1);
 	}
 
 	private static MDBVal rankKey(MemoryStack stack, int rank) {

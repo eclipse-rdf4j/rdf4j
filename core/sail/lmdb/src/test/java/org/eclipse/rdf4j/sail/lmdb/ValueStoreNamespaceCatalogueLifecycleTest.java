@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class ValueStoreNamespaceCatalogueLifecycleTest {
@@ -213,6 +214,75 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME, rowKey)).isNull();
 	}
 
+	@ParameterizedTest
+	@CsvSource({ "false,0", "false,1", "true,0", "true,1" })
+	void standaloneGarbageCollectionRemovesNamespace(boolean autoGrow, int residentBlocks) throws Exception {
+		byte[] rowKey;
+		try (var store = new CountingValueStore(directory.resolve("values"), config().setAutoGrow(autoGrow)
+				.setResidentNamespaceMaxBlocks(residentBlocks)
+				.setValueEvictionInterval(60_000L))) {
+			store.startTransaction(false);
+			long iriId = store.storeValue(FIRST);
+			store.commit();
+			rowKey = namespaceKey(store, iriId);
+			var dependencies = new HashSet<Long>();
+			store.gcIds(List.of(iriId), dependencies);
+			assertThat(dependencies).containsExactly(store.getRecordView(iriId).namespaceId());
+			store.gcIds(dependencies, new HashSet<>());
+			assertThat(store.getId(FIRST, false)).isEqualTo(LmdbValue.UNKNOWN_ID);
+		}
+		assertThat(LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME, rowKey)).isNull();
+	}
+
+	@Test
+	void keepsNonresidentNamespacesUsableAcrossBulkWriteAndRebuild() throws Exception {
+		List<ValueStore.BulkRecord> records = new ArrayList<>();
+		IRI iri = Values.iri("urn:block1:item");
+		long uriId = ValueIds.createId(ValueIds.T_URI, 1);
+		long namespaceId = NamespaceIdLayout.idForRank(1024);
+		LmdbStoreConfig capped = config().setResidentNamespaceMaxBlocks(1);
+		try (var store = new CountingValueStore(directory.resolve("values"), capped)) {
+			for (int block = 0; block <= 1; block++) {
+				byte[] name = ValueStoreRecordCodec.namespaceData("urn:block" + block + ":");
+				byte[] id = ValueStoreRecordCodec.idKey(NamespaceIdLayout.idForRank(block * 1024));
+				records.add(new ValueStore.BulkRecord(name, id));
+				records.add(new ValueStore.BulkRecord(id, name));
+			}
+			byte[] data = ValueStoreRecordCodec.iriData(iri, namespaceId, store.getFormat());
+			byte[] id = ValueStoreRecordCodec.idKey(uriId);
+			records.add(new ValueStore.BulkRecord(data, id));
+			records.add(new ValueStore.BulkRecord(id, data));
+			records.sort((left, right) -> Arrays.compareUnsigned(left.key(), right.key()));
+			var input = records.iterator();
+			store.appendBulkRecords(() -> input.hasNext() ? input.next() : null, 256, 64 * 1024L);
+			assertNonresidentIri(store, iri, uriId);
+		}
+		assertThat(LmdbCompatibilityFixtures.nativeValueEntryCount(directory, NamespaceCatalogue.DATABASE_NAME))
+				.isEqualTo(3);
+		LmdbCompatibilityFixtures.nativePut(directory, NamespaceCatalogue.DATABASE_NAME, key(-1), null);
+		try (var reopened = new CountingValueStore(directory.resolve("values"), capped)) {
+			assertNonresidentIri(reopened, iri, uriId);
+			reopened.startTransaction(true);
+			assertThat(reopened.getId(iri, false)).isEqualTo(uriId);
+			long other = reopened.storeValue(Values.iri("urn:block1:other"));
+			assertThat(reopened.getRecordView(other).namespaceId()).isEqualTo(namespaceId);
+			reopened.commit();
+		}
+		assertThat(LmdbCompatibilityFixtures.nativeValueEntryCount(directory, NamespaceCatalogue.DATABASE_NAME))
+				.isEqualTo(3);
+	}
+
+	private static void assertNonresidentIri(CountingValueStore store, IRI iri, long id) throws IOException {
+		try (var reservation = store.reserveReadSnapshot(); var snapshot = reservation.start()) {
+			assertThat(store.getId(snapshot, iri)).isEqualTo(id);
+			assertThat(store.getValue(snapshot, id).stringValue()).isEqualTo(iri.stringValue());
+		}
+		store.reads = 0;
+		assertThat(store.getValue(id).stringValue()).isEqualTo(iri.stringValue());
+		assertThat(store.reads).as("the IRI and nonresident namespace both need dictionary reads").isEqualTo(2);
+		assertThat(store.getId(iri, false)).isEqualTo(id);
+	}
+
 	@Test
 	void catalogueRepairDoesNotReviveARetiredNamespace() throws Exception {
 		byte[] retiredKey;
@@ -273,7 +343,11 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 		private int reads;
 
 		private CountingValueStore(Path dictionary) throws IOException {
-			super(dictionary.toFile(), config());
+			this(dictionary, config());
+		}
+
+		private CountingValueStore(Path dictionary, LmdbStoreConfig config) throws IOException {
+			super(dictionary.toFile(), config);
 		}
 
 		@Override
