@@ -47,11 +47,11 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Validates a batch of requested access grants against an effective-permissions graph. Grants can come from
- * permissions inherited through a group or from an explicit grant. In the pending-grant case an administrator
- * previews a grant before committing it. The two cases must produce the same result bag. The named graph cases pair
- * each request with a second copy that either also specifies the graph or leaves it unspecified. The legacy graph
- * cases use the supported parser compatibility mode to put the context variable on the statement pattern.
+ * Validates a batch of requested access grants against an effective-permissions graph. Grants can come from permissions
+ * inherited through a group or from an explicit grant. In the pending-grant case an administrator previews a grant
+ * before committing it. The two cases must produce the same result bag. The named graph cases pair each request with a
+ * second copy that either also specifies the graph or leaves it unspecified. The legacy graph cases use the supported
+ * parser compatibility mode to put the context variable on the statement pattern.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.AverageTime)
@@ -118,7 +118,8 @@ public class LmdbBoundJoinQueryBenchmark {
 						graph);
 			}
 			if (usesLegacyGraphAlgebra()) {
-				connection.setQueryParseOptions(QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.LEGACY));
+				connection
+						.setQueryParseOptions(QueryParseOptions.DEFAULT.withGraphAlgebraMode(GraphAlgebraMode.LEGACY));
 			}
 			prepared = connection.prepareTupleQuery(query());
 			prepared.setIncludeInferred(true);

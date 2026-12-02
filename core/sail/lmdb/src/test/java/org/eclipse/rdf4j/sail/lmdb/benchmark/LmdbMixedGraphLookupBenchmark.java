@@ -54,9 +54,9 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Correlated supplier-award lookups against one named procurement ledger. For each key the first outer binding
- * names the ledger, and later bindings can leave it to the graph pattern to supply. Each batch uses a fresh
- * evaluation step. The score covers one key with its initial lookup and all follow-up lookups.
+ * Correlated supplier-award lookups against one named procurement ledger. For each key the first outer binding names
+ * the ledger, and later bindings can leave it to the graph pattern to supply. Each batch uses a fresh evaluation step.
+ * The score covers one key with its initial lookup and all follow-up lookups.
  */
 @State(Scope.Thread)
 @Warmup(iterations = 5, time = 1)
@@ -235,7 +235,8 @@ public class LmdbMixedGraphLookupBenchmark {
 			}
 		}
 		if (checksum != expectedChecksum) {
-			throw new IllegalStateException("Unexpected lookup checksum " + checksum + ", expected " + expectedChecksum);
+			throw new IllegalStateException(
+					"Unexpected lookup checksum " + checksum + ", expected " + expectedChecksum);
 		}
 		return checksum;
 	}
