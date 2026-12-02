@@ -68,9 +68,27 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.EffectClass;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 @Isolated("Temporarily replaces a built-in function in the shared registry")
 class LmdbNativeScalarPlanTest {
+
+	@ParameterizedTest
+	@CsvSource({ "'[', X, fallback", "'', -, fallback", "(b), $2, ac", "z, $, fallback", "b, $, fallback" })
+	void nativeCoalesceRecoversFromReplaceErrors(String pattern, String replacement, String expected) {
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("abc"));
+		var worker = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), codec, null);
+		var coalesce = new Coalesce();
+		coalesce.addArgument(new FunctionCall(FN.REPLACE.stringValue(), Var.of("value"),
+				new ValueConstant(literal(pattern)), new ValueConstant(literal(replacement))));
+		coalesce.addArgument(new ValueConstant(literal("fallback")));
+		var plan = NativeScalarPlan.value(coalesce, name -> 0, false, 0L, false, false);
+		var step = plan.bindValue(worker);
+		assertThat(step).isNotNull();
+		assertThat(LmdbNativeValueCodec.toValue(step.evaluator.eval(reader(42L)))).isEqualTo(literal(expected));
+	}
 
 	@Test
 	void nativeReplacePrecompilesTheBoundRegexAndFlags() {

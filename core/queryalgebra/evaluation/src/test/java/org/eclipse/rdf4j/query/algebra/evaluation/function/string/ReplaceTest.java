@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -20,17 +22,19 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -40,11 +44,17 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /**
  * @author jeen
@@ -156,9 +166,119 @@ public class ReplaceTest {
 		var step = strategy.precompile(call, new QueryEvaluationContext.Minimal(null));
 		var row = new MapBindingSet();
 		row.addBinding("text", f.createLiteral("text"));
-		assertThrows(PatternSyntaxException.class, () -> step.evaluate(row));
+		assertThrows(ValueExprEvaluationException.class, () -> step.evaluate(row));
 		assertThrows(ValueExprEvaluationException.class, () -> replaceFunc.evaluate(f, f.createLiteral("x"),
-				f.createLiteral("."), f.createLiteral("y"), f.createLiteral("q")));
+				f.createLiteral("."), f.createLiteral("y"), f.createLiteral("!")));
+	}
+
+	@ParameterizedTest
+	@MethodSource("invalidOperands")
+	void reportsXPathExpressionErrors(String regex, String replacement, String code) {
+		var failure = assertThrows(ValueExprEvaluationException.class, () -> replaceFunc.evaluate(f,
+				f.createLiteral("abc"), f.createLiteral(regex), f.createLiteral(replacement)));
+		assertTrue(failure.getMessage().contains(code), failure::getMessage);
+	}
+
+	private static Stream<Arguments> invalidOperands() {
+		return Stream.of(
+				Arguments.of("[", "X", "FORX0002"),
+				Arguments.of("", "-", "FORX0003"),
+				Arguments.of("z?", "-", "FORX0003"),
+				Arguments.of("^$", "-", "FORX0003"),
+				Arguments.of("z", "$", "FORX0004"),
+				Arguments.of("b", "$", "FORX0004"),
+				Arguments.of("z", "\\", "FORX0004"),
+				Arguments.of("b", "\\n", "FORX0004"),
+				Arguments.of("b", "${name}", "FORX0004"),
+				Arguments.of("b", "$٢", "FORX0004"),
+				Arguments.of("z", "\\\\$", "FORX0004"));
+	}
+
+	@ParameterizedTest
+	@MethodSource("validReplacements")
+	void expandsXPathCapturingGroups(String regex, String replacement, String expected) {
+		var text = f.createLiteral("abc", "en", Literal.BaseDirection.RTL);
+		var pattern = f.createLiteral(regex);
+		var substitute = f.createLiteral(replacement);
+		var result = f.createLiteral(expected, "en", Literal.BaseDirection.RTL);
+		assertEquals(result, replaceFunc.evaluate(f, text, pattern, substitute));
+		assertEquals(result, Replace.prepare(pattern, null).evaluate(f, text, substitute));
+	}
+
+	private static Stream<Arguments> validReplacements() {
+		return Stream.of(
+				Arguments.of("(b)", "$2", "ac"),
+				Arguments.of("b", "$0/$1", "ab/c"),
+				Arguments.of("(a)|(b)", "[$1$2]", "[a][b]c"),
+				Arguments.of("b()", "[$1]", "a[]c"),
+				Arguments.of("(b)", "$12", "ab2c"),
+				Arguments.of("(b)", "$23", "a3c"),
+				Arguments.of("(b)", "$0$21", "ab1c"),
+				Arguments.of("(b)", "$0002", "ac"),
+				Arguments.of("(b)", "$99999999999999999999", "a9999999999999999999c"),
+				Arguments.of("()()()()()()()()()(b)", "$10-$1", "ab-c"),
+				Arguments.of("(b)", "\\$2", "a$2c"),
+				Arguments.of("(b)", "\\\\$2", "a\\c"));
+	}
+
+	@Test
+	void quotedPatternUsesLiteralReplacement() {
+		var text = f.createLiteral("a[b");
+		var regex = f.createLiteral("[");
+		var flags = f.createLiteral("q");
+		var replacement = f.createLiteral("$1\\");
+		var expected = f.createLiteral("a$1\\b");
+		assertEquals(expected, replaceFunc.evaluate(f, text, regex, replacement, flags));
+		assertEquals(expected, Replace.prepare(regex, flags).evaluate(f, text, replacement));
+		assertThrows(ValueExprEvaluationException.class,
+				() -> replaceFunc.evaluate(f, text, f.createLiteral(""), replacement, flags));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "'[', X,", "'', -,", "(b), $2, ac", "z, $,", "b, $," })
+	void bindAndCoalescePreserveSolutions(String pattern, String replacement, String expected) {
+		String query = """
+				SELECT ?text ?bound ?recovered ?dynamic WHERE {
+				  VALUES (?text ?pattern ?replacement) { ("abc" "%1$s" "%2$s") }
+				  BIND(REPLACE(?text, "%1$s", "%2$s") AS ?bound)
+				  BIND(COALESCE(REPLACE(?text, "%1$s", "%2$s"), "fallback") AS ?recovered)
+				  BIND(COALESCE(REPLACE(?text, ?pattern, ?replacement), "fallback") AS ?dynamic)
+				}
+				""".formatted(pattern, replacement);
+		var expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		try (var rows = strategy.evaluate(expression, EmptyBindingSet.getInstance())) {
+			var row = rows.next();
+			assertEquals(f.createLiteral("abc"), row.getValue("text"));
+			if (expected == null) {
+				assertNull(row.getValue("bound"));
+			} else {
+				assertEquals(f.createLiteral(expected), row.getValue("bound"));
+			}
+			var recovered = f.createLiteral(expected == null ? "fallback" : expected);
+			assertEquals(recovered, row.getValue("recovered"));
+			assertEquals(recovered, row.getValue("dynamic"));
+			assertFalse(rows.hasNext());
+		}
+	}
+
+	@Test
+	void aReplacementErrorAffectsOnlyItsSolution() {
+		String query = """
+				SELECT ?result WHERE {
+				  VALUES (?row ?pattern ?replacement) {
+				    (1 "z" "$") (2 "(b)" "$2") (3 "[" "X") (4 "b" "X")
+				  }
+				  BIND(REPLACE("abc", ?pattern, ?replacement) AS ?bound)
+				  BIND(COALESCE(REPLACE("abc", "[", "X"), ?bound, "fallback") AS ?result)
+				} ORDER BY ?row
+				""";
+		var expression = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null).getTupleExpr();
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		try (var rows = strategy.evaluate(expression, EmptyBindingSet.getInstance())) {
+			assertEquals(List.of("fallback", "ac", "fallback", "aXc"),
+					rows.stream().map(row -> row.getValue("result").stringValue()).toList());
+		}
 	}
 
 	@Test
