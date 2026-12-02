@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.IRIFunction;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
@@ -487,9 +488,9 @@ final class FactorCostCacheKey {
 	private record OpaqueStructuralFingerprint(IdentityFingerprint source, List<PhysicalInputContract> physicalInputs) {
 	}
 
-	/** Physical work identities supplement logical equality without changing the public algebra contract. */
+	/** Fields omitted by algebra equality that affect execution or planning. */
 	private record PhysicalInputContract(int position, Set<String> names, boolean independentInputScope,
-			boolean inheritedContextOrigin, long rawKinds, Filter.ConditionBindingScope conditionScope) {
+			boolean inheritedContextOrigin, long rawKinds, Filter.ConditionBindingScope conditionScope, String iriBase) {
 	}
 
 	private static class PhysicalInputVisitor extends AbstractQueryModelVisitor<RuntimeException> {
@@ -509,12 +510,14 @@ final class FactorCostCacheKey {
 			long rawKinds = node instanceof StatementPattern statement
 					? LmdbValueIdFilter.fromStatementPattern(statement).semanticKindWord()
 					: 0L;
-			if (!names.isEmpty() || !conditionScope.isAuto() || independent || inherited || rawKinds != 0L) {
+			String iriBase = node instanceof IRIFunction iri ? iri.getBaseURI() : null;
+			if (!names.isEmpty() || !conditionScope.isAuto() || independent || inherited || rawKinds != 0L
+					|| iriBase != null) {
 				if (contracts.isEmpty()) {
 					contracts = new ArrayList<>();
 				}
 				contracts.add(new PhysicalInputContract(ordinal, Set.copyOf(names), independent, inherited, rawKinds,
-						conditionScope));
+						conditionScope, iriBase));
 			}
 		}
 
@@ -557,6 +560,8 @@ final class FactorCostCacheKey {
 			} else if (node instanceof Filter filter) {
 				hash = hashStep(hash, filter.getRequiredInputBindingNames());
 				hash = hashStep(hash, filter.getConditionBindingScope());
+			} else if (node instanceof IRIFunction iri) {
+				hash = hashStep(hash, iri.getBaseURI());
 			}
 			node.visitChildren(this);
 			hash = hashStep(hash, "end");

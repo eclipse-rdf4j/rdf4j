@@ -17,6 +17,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -38,6 +39,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 
@@ -222,7 +225,47 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		}
 	}
 
-	private static final class TrackingFullyBoundTripleSource implements TripleSource {
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void directLookupAddsBindingReadThroughCustomAccessor(boolean valuedObject) {
+		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null) {
+			@Override
+			public Function<BindingSet, Value> getValue(String variableName) {
+				return "o".equals(variableName) ? row -> row.getValue("source") : super.getValue(variableName);
+			}
+		};
+		TrackingFullyBoundTripleSource tripleSource = new TrackingFullyBoundTripleSource() {
+			@Override
+			public Function<Value, Value> getValuePreparer() {
+				// Keep the exact object so the valued-variable case exercises the identity check.
+				return Function.identity();
+			}
+		};
+		Statement statement = tripleSource.statement;
+		Value object = statement.getObject();
+		StatementPattern pattern = new StatementPattern(
+				Var.of("s", statement.getSubject(), false, true),
+				Var.of("p", statement.getPredicate(), false, true),
+				valuedObject ? Var.of("o", object) : Var.of("o"));
+		StatementPatternQueryEvaluationStep step = new StatementPatternQueryEvaluationStep(pattern, context,
+				tripleSource);
+		MutableBindingSet input = context.createBindingSet();
+		input.addBinding("source", object);
+
+		for (int lookup = 0; lookup < 2; lookup++) {
+			try (CloseableIteration<BindingSet> rows = step.evaluate(input)) {
+				assertThat(rows.hasNext()).isTrue();
+				BindingSet result = rows.next();
+				assertThat(result.getValue("o")).isEqualTo(object);
+				assertThat(result.getValue("source")).isSameAs(object);
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(tripleSource.lookups).isEqualTo(1);
+		}
+		assertThat(input.hasBinding("o")).isFalse();
+	}
+
+	private static class TrackingFullyBoundTripleSource implements TripleSource {
 
 		private final ValueFactory valueFactory = SimpleValueFactory.getInstance();
 		private final Statement statement = valueFactory.createStatement(
@@ -234,6 +277,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		private int statementLookups;
 		private Resource[] lastContexts;
 		private TrackingStatementIteration lastIteration;
+		private int lookups;
 
 		private TrackingFullyBoundTripleSource() {
 			statements = List.of(statement);
@@ -251,6 +295,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 				Resource... contexts) throws QueryEvaluationException {
 			statementLookups++;
 			lastContexts = contexts;
+			lookups++;
 			lastIteration = new TrackingStatementIteration(statements);
 			return lastIteration;
 		}

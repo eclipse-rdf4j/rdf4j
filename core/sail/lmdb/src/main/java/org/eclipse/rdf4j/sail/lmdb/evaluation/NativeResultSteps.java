@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.NoSuchElementException;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -122,6 +124,7 @@ final class NativeResultSteps {
 		};
 	}
 
+	/** Maps one input row to one output row without advancing the delegate inside the mapper. */
 	static CloseableIteration<BindingSet> mapBindings(CloseableIteration<BindingSet> delegate,
 			Function<BindingSet, BindingSet> mapper) {
 		try {
@@ -133,7 +136,7 @@ final class NativeResultSteps {
 	}
 
 	private static final class MappedBindings implements CloseableIteration<BindingSet>, CooperativeCancellation,
-			NativeExecutionContextCarrier {
+			NativeExecutionContextCarrier, BufferedIteration {
 		private final CloseableIteration<BindingSet> delegate;
 		private final Function<BindingSet, BindingSet> mapper;
 		private final NativeExecutionContext context;
@@ -150,6 +153,11 @@ final class NativeResultSteps {
 		@Override
 		public NativeExecutionContext executionContext() {
 			return context;
+		}
+
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return BufferedIteration.bufferedRowsSource(delegate);
 		}
 
 		@Override

@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -28,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -42,7 +44,10 @@ import org.eclipse.rdf4j.common.iteration.TimeLimitIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleTripleTerm;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.features.SailResultValueExtractor;
@@ -60,6 +65,26 @@ class RepositoryValueIterationTest {
 		ACCEPTED,
 		DECLINED,
 		FAILED
+	}
+
+	@Test
+	void repositorySnapshotRetainsCompactMappingFromOriginCarrier(@TempDir File directory) throws IOException {
+		Value value = SimpleValueFactory.getInstance().createIRI("urn:compact:source");
+		var layout = new MapBindingSet.CompactLayout(new String[] { "value" });
+		MapBindingSet mapping = layout.snapshot(new Value[] { value }, 1);
+		BindingSet row = BindingSetOrigin.produced(mapping, Set.of("value"));
+		var source = new CloseableIteratorIteration<>(List.of(row).iterator());
+		try (ObservedValues store = new ObservedValues(directory);
+				var result = new RepositoryValueIteration<>(source, SailResultValueExtractor.BINDING_SETS, store,
+						null, ignored -> {})) {
+			MapBindingSet snapshot = assertInstanceOf(MapBindingSet.class, result.next());
+			assertNotNull(snapshot.compactSnapshot());
+			assertSame(value, snapshot.getValue("value"));
+			assertFalse(BindingSetOrigin.isTrackedInput(snapshot));
+			assertTrue(BindingSetOrigin.of(row).isLocal("value"));
+			snapshot.removeBinding("value");
+			assertSame(value, row.getValue("value"));
+		}
 	}
 
 	@ParameterizedTest

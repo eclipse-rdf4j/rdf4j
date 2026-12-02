@@ -2440,7 +2440,7 @@ class LmdbRetirementForeignWriterWindowTest {
 	}
 
 	@Test
-	void dictionaryIdentityMonitorWaitPrecedesNativeOwnership(
+	void dictionaryIdentityGateWaitPrecedesNativeOwnership(
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setForceSync(true)
 				.setInlineLiterals(false)
@@ -2483,7 +2483,8 @@ class LmdbRetirementForeignWriterWindowTest {
 					recovered.complete(failure);
 				}
 			});
-			assertTrue(awaitDictionaryMonitorWaitOrCompletion(recovery, recovered));
+			assertTrue(awaitAssociationWaitOrCompletion(recovery, recovered));
+			assertFalse(recovered.isDone(), "the retirement writer must wait for the active dictionary reader");
 			WriterTransaction tripleWriter = backing.getTripleStore().currentWriterTransaction();
 			WriterTransaction valueWriter = values.currentWriterTransaction();
 			int statementWhileHeld = backing.getTripleStore().getTxnManager().availableOrdinaryPermits();
@@ -3054,7 +3055,7 @@ class LmdbRetirementForeignWriterWindowTest {
 					&& java.util.Arrays.stream(thread.getStackTrace())
 							.anyMatch(frame -> frame.getClassName().equals(ValueStore.class.getName())
 									&& (frame.getMethodName().equals("acquireAssociationGate")
-											|| frame.getMethodName().equals("awaitValueReaderAdmission")))) {
+											|| frame.getMethodName().equals("awaitRetirementAssociationAdmission")))) {
 				return true;
 			}
 			Thread.onSpinWait();
@@ -3128,19 +3129,6 @@ class LmdbRetirementForeignWriterWindowTest {
 					.anyMatch(frame -> frame.getClassName().equals(LmdbSailStore.class.getName())
 							&& frame.getMethodName().equals("acquireWriterLease"))) {
 				return false;
-			}
-			Thread.onSpinWait();
-		}
-		return false;
-	}
-
-	private static boolean awaitDictionaryMonitorWaitOrCompletion(Thread thread, CompletableFuture<?> outcome) {
-		long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-		while (System.nanoTime() < until) {
-			if (outcome.isDone() || thread.getState() == Thread.State.BLOCKED
-					&& java.util.Arrays.stream(thread.getStackTrace())
-							.anyMatch(frame -> frame.getClassName().equals(ValueStore.class.getName()))) {
-				return true;
 			}
 			Thread.onSpinWait();
 		}

@@ -559,10 +559,11 @@ def main():
             collector.loose_javascript(directory.resolve())
         data = collector.finish()
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        (args.output_dir / 'third-party-inventory.json').write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
-        (args.output_dir / 'third-party-notices.html').write_text(render(data), encoding='utf-8')
+        (args.output_dir / 'third-party-inventory.json').write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+        (args.output_dir / 'third-party-notices.html').write_text(render(data), encoding='utf-8', newline='\n')
         (args.output_dir / 'third-party-review-template.json').write_text(
-            json.dumps(review_template(data), indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+            json.dumps(review_template(data), indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
         print(f"Collected {len(data['components'])} components, {len(data['texts'])} distinct texts, {len(data['issues'])} unresolved items.")
         return 0 if data['complete'] or args.allow_incomplete else 1
     except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile) as error:

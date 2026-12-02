@@ -340,6 +340,19 @@ final class LmdbQueryValueIdentity {
 						active.remove(value);
 						continue;
 					}
+					if (value instanceof PreparedLmdbValue.Prepared prepared) {
+						// A prepared result's payload is immutable after publication. The dictionary association may
+						// change independently. Follow the ready payload without invoking its lazy decode path.
+						Value payload = allowLoadedNative ? prepared.state().payload : null;
+						if (payload == null || active.containsKey(payload)) {
+							return null;
+						}
+						pending.push(new Pending(value, new Value[] { payload }, 0L));
+						if (!captured.containsKey(payload)) {
+							pending.push(new Pending(payload, null, 0L));
+						}
+						continue;
+					}
 					Value[] children;
 					long version = 0L;
 					if (value instanceof LmdbValue nativeValue) {
@@ -380,6 +393,11 @@ final class LmdbQueryValueIdentity {
 						}
 					}
 				} else {
+					if (value instanceof PreparedLmdbValue.Prepared) {
+						captured.put(value, captured.get(frame.children()[0]));
+						active.remove(value);
+						continue;
+					}
 					Value ready = value;
 					if (value instanceof LmdbValue nativeValue) {
 						ready = nativeValue.copyInitializedValue(child -> {

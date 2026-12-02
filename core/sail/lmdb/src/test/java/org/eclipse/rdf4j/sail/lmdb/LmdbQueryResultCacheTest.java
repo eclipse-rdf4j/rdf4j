@@ -15,7 +15,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.File;
+import java.io.Serializable;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -38,8 +40,10 @@ import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
@@ -47,6 +51,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
+import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -103,6 +108,77 @@ class LmdbQueryResultCacheTest {
 		assertThat(second).isEqualTo(first);
 		assertThat(stats().stores()).isEqualTo(1);
 		assertThat(stats().hits()).isEqualTo(1);
+	}
+
+	@Test
+	void independentlyPreparedValuesQueriesReturnTheirOwnRows() {
+		String one = "SELECT ?x WHERE { VALUES ?x { \"a\\\";y=\\\"b\" } }";
+		String two = "SELECT ?x WHERE { VALUES (?x ?y) { (\"a\" \"b\") } }";
+		assertThat(values(one, "x")).containsExactly(VF.createLiteral("a\";y=\"b"));
+		assertThat(values(two, "x")).containsExactly(VF.createLiteral("a"));
+		assertThat(values(one, "x")).containsExactly(VF.createLiteral("a\";y=\"b"));
+		assertThat(stats().stores()).isEqualTo(2);
+		assertThat(stats().hits()).isEqualTo(1);
+	}
+
+	@Test
+	void cacheUsesCurrentRowsOfRepeatableValuesSource() {
+		var table = new ArrayList<BindingSet>();
+		var row = new MapBindingSet();
+		row.addBinding("x", VF.createLiteral("first"));
+		table.add(row);
+		var source = new TableRows(table);
+		assertThat(evaluateValues(source)).containsExactly(VF.createLiteral("first"));
+		row.setBinding("x", VF.createLiteral("second"));
+		table.add(row);
+		assertThat(evaluateValues(source)).containsExactly(VF.createLiteral("second"), VF.createLiteral("second"));
+		assertThat(evaluateValues(List.copyOf(table))).containsExactly(VF.createLiteral("second"),
+				VF.createLiteral("second"));
+		assertThat(stats().stores()).isEqualTo(2);
+		assertThat(stats().hits()).isEqualTo(1);
+	}
+
+	private List<Value> evaluateValues(List<BindingSet> rows) {
+		var assignment = new BindingSetAssignment();
+		assignment.setDeclaredBindingNames(Set.of("x"));
+		assignment.setBindingSets(rows);
+		try (var connection = repository.getConnection()) {
+			var query = new SailTupleQuery(new ParsedTupleQuery(new QueryRoot(assignment)), connection);
+			query.setLmdbResultCacheRequested(true);
+			try (var result = query.evaluate()) {
+				return result.stream().map(bindings -> bindings.getValue("x")).toList();
+			}
+		}
+	}
+
+	/** A view of a table whose rows are supplied at evaluation time. */
+	private static final class TableRows extends AbstractList<BindingSet> implements Serializable {
+		private static final long serialVersionUID = 1L;
+		private final transient List<BindingSet> table;
+
+		TableRows(List<BindingSet> table) {
+			this.table = table;
+		}
+
+		@Override
+		public BindingSet get(int index) {
+			return table.get(index);
+		}
+
+		@Override
+		public int size() {
+			return table.size();
+		}
+	}
+
+	@Test
+	void repeatedEvaluationOfTheSamePreparedQueryHitsTheCache() {
+		try (RepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery query = hinted(connection, TYPE_COUNTS);
+			List<String> first = rows(query);
+			assertThat(rows(query)).isEqualTo(first);
+			assertThat(stats().hits()).isEqualTo(1);
+		}
 	}
 
 	@Test

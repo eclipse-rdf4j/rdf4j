@@ -5548,6 +5548,7 @@ public class SyntaxTreeBuilder
 			case DECIMAL_POSITIVE:
 			case DOUBLE_POSITIVE: {
 				NumericLiteralPositive();
+				MultiplicativeSuffix();
 				ASTMath jjtn003 = new ASTMath(JJTMATH);
 				boolean jjtc003 = true;
 				jjtree.openNodeScope(jjtn003);
@@ -5566,6 +5567,7 @@ public class SyntaxTreeBuilder
 			case DECIMAL_NEGATIVE:
 			case DOUBLE_NEGATIVE: {
 				NumericLiteralNegative();
+				MultiplicativeSuffix();
 				ASTMath jjtn004 = new ASTMath(JJTMATH);
 				boolean jjtc004 = true;
 				jjtree.openNodeScope(jjtn004);
@@ -5590,6 +5592,10 @@ public class SyntaxTreeBuilder
 
 	final public void MultiplicativeExpression() throws ParseException {
 		UnaryExpression();
+		MultiplicativeSuffix();
+	}
+
+	final public void MultiplicativeSuffix() throws ParseException {
 		label_33: while (true) {
 			switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 			case STAR:

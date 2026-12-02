@@ -25,8 +25,11 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
+import org.eclipse.rdf4j.query.impl.BindingSetSnapshots;
 
 /**
  * Results of tuple queries whose caller asked for caching, kept until the store's next write.
@@ -49,6 +52,21 @@ final class LmdbQueryResultCache {
 	/** What makes two evaluations the same query: the algebra, its inputs, the dataset and inferencing. */
 	record Key(Object algebra, LmdbPipelinePlanCache.BindingIdentity bindings,
 			LmdbPipelinePlanCache.DatasetIdentity dataset, boolean includeInferred) {
+
+		/** Freezes repeatable VALUES on the private expression used by both the cache and the evaluation. */
+		static Key prepare(TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred) {
+			expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(BindingSetAssignment assignment) {
+					List<BindingSet> rows = new ArrayList<>();
+					for (BindingSet row : assignment.getBindingSets()) {
+						rows.add(row == null ? null : BindingSetSnapshots.copyOf(row));
+					}
+					assignment.setBindingSets(rows);
+				}
+			});
+			return of(expression, dataset, bindings, includeInferred);
+		}
 
 		static Key of(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings, boolean includeInferred) {
 			TupleExpr detached = LmdbCacheValueCopies.copy(tupleExpr, false);

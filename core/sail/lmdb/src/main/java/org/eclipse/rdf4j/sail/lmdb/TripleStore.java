@@ -344,6 +344,7 @@ class TripleStore implements Closeable {
 		final List<List<IndexAccessPath>> accessPaths;
 		final AtomicInteger renewingCursors = new AtomicInteger();
 		final TripleIndex.IndexSelection ordered;
+		private final int[][] accessPrefixes;
 
 		IndexGeneration(List<TripleIndex> indexes) {
 			this.indexes = List.copyOf(indexes);
@@ -363,6 +364,7 @@ class TripleStore implements Closeable {
 				catalog.add(List.copyOf(paths));
 			}
 			accessPaths = List.copyOf(catalog);
+			accessPrefixes = accessPrefixes(this);
 		}
 
 		int statementPrefix(String name, int mask, StatementOrder order, LmdbKeyRange range, boolean encounterOrder) {
@@ -5718,24 +5720,24 @@ class TripleStore implements Closeable {
 	/** Snapshot-local index shapes and entry count, captured once during native plan compilation. */
 	NativeLmdbQuerySource.IndexAccessProfile indexAccessProfile(Txn txn, boolean explicit, boolean adjacencyPossible,
 			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
-		return selectGeneration(txn, generation -> {
-			int[][] prefixes = new int[StatementOrder.values().length + 1][16];
-			for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
-				StatementOrder order = orderIndex == 0 ? null : StatementOrder.values()[orderIndex - 1];
-				for (int mask = 0; mask < 16; mask++) {
-					TripleIndex index = order == null ? generation.best[mask]
-							: generation.ordered.getBestCompatibleOrderedIndex(order, mask);
-					if (index == null) {
-						prefixes[orderIndex][mask] = -1;
-						continue;
-					}
-					prefixes[orderIndex][mask] = index.indexPrefixComponentMask(mask);
-				}
+		return selectGeneration(txn,
+				generation -> new NativeLmdbQuerySource.IndexAccessProfile(statTripleCount(txn, explicit), 1,
+						generation.accessPrefixes, adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork,
+						incomingAdjacencyWork, generation::statementPrefix));
+	}
+
+	private static int[][] accessPrefixes(IndexGeneration generation) {
+		StatementOrder[] orders = StatementOrder.values();
+		int[][] prefixes = new int[orders.length + 1][generation.best.length];
+		for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
+			StatementOrder order = orderIndex == 0 ? null : orders[orderIndex - 1];
+			for (int mask = 0; mask < generation.best.length; mask++) {
+				TripleIndex index = order == null ? generation.best[mask]
+						: generation.ordered.getBestCompatibleOrderedIndex(order, mask);
+				prefixes[orderIndex][mask] = index == null ? -1 : index.indexPrefixComponentMask(mask);
 			}
-			return new NativeLmdbQuerySource.IndexAccessProfile(statTripleCount(txn, explicit), 1, prefixes,
-					adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork, incomingAdjacencyWork,
-					generation::statementPrefix);
-		});
+		}
+		return prefixes;
 	}
 
 	private static String orderedIndexName(IndexGeneration generation, StatementOrder order, long subj, long pred,
