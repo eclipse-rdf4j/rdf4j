@@ -67,7 +67,6 @@ import javax.xml.namespace.QName;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.PureValueTermAccess;
 
 /**
  * Base class for {@link Literal}, offering common functionality.
@@ -212,7 +211,6 @@ public abstract class AbstractLiteral implements Literal {
 		return px && py && x.get().equalsIgnoreCase(y.get()) || !px && !py;
 	}
 
-	@PureValueTermAccess
 	static class TypedLiteral extends AbstractLiteral {
 
 		private static final long serialVersionUID = -19640527584237291L;
@@ -275,7 +273,6 @@ public abstract class AbstractLiteral implements Literal {
 		}
 	}
 
-	@PureValueTermAccess
 	static class TaggedLiteral extends AbstractLiteral {
 
 		private static final long serialVersionUID = -19640527584237291L;
@@ -321,7 +318,6 @@ public abstract class AbstractLiteral implements Literal {
 		}
 	}
 
-	@PureValueTermAccess
 	static class BooleanLiteral extends AbstractLiteral {
 
 		private static final long serialVersionUID = -1162147873619834622L;

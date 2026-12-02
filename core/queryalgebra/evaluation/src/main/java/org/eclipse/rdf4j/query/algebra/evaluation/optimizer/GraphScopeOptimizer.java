@@ -38,7 +38,6 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -297,21 +296,17 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 			return true;
 		}
 		if (!preparation.pureValueFactory() || !preparation.noValuePreparer()
-				|| !(graph.getGraphName().getValue() instanceof IRI)
-				|| !QueryEvaluationUtility.isSpeculativelyReadableTerm(graph.getGraphName().getValue())) {
+				|| !(graph.getGraphName().getValue() instanceof IRI)) {
 			return false;
 		}
 		return statementTermsAreFactorySafe(graph.getArg());
 	}
 
-	private static boolean statementTermsAreFactorySafe(TupleExpr expression) {
+	private boolean statementTermsAreFactorySafe(TupleExpr expression) {
 		if (expression.getClass() == StatementPattern.class) {
 			for (Var variable : ((StatementPattern) expression).getVarList()) {
-				if (variable.hasValue()) {
-					Value value = variable.getValue();
-					if (!QueryEvaluationUtility.isSpeculativelyReadableTerm(value)) {
-						return false;
-					}
+				if (variable.hasValue() && !preparation.canCopyStatementConstant(variable.getValue())) {
+					return false;
 				}
 			}
 			return true;

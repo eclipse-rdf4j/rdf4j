@@ -35,7 +35,6 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
-import org.eclipse.rdf4j.model.PureValueTermAccess;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
@@ -540,7 +539,7 @@ public class QueryEvaluationUtility {
 				&& valueFactory.getClass().isAnnotationPresent(PureValueFactoryTermConstruction.class);
 	}
 
-	/** The source factory, source input preparer, and input value accessors are separate speculative operations. */
+	/** Source capabilities used when preparing a GRAPH body before named graph membership is known. */
 	@InternalUseOnly
 	public record GraphPreparationSafety(boolean pureValueFactory, boolean noValuePreparer) {
 		public static GraphPreparationSafety from(TripleSource source) {
@@ -551,22 +550,11 @@ public class QueryEvaluationUtility {
 		public static GraphPreparationSafety assumingNoPreparer(boolean pureValueFactory) {
 			return new GraphPreparationSafety(pureValueFactory, true);
 		}
-	}
 
-	/** Reads performed by statement operand copying must not invoke overridable application or store code. */
-	@InternalUseOnly
-	public static boolean isSpeculativelyReadableTerm(Value value) {
-		if (value == null) {
-			return false;
+		/** {@link PureValueFactoryTermConstruction} covers copying IRI and literal constants. */
+		public boolean canCopyStatementConstant(Value value) {
+			return pureValueFactory && (value instanceof IRI || value instanceof Literal);
 		}
-		if (!value.getClass().isAnnotationPresent(PureValueTermAccess.class)) {
-			return false;
-		}
-		if (value instanceof Literal literal) {
-			IRI datatype = literal.getDatatype();
-			return datatype == null || isSpeculativelyReadableTerm(datatype);
-		}
-		return value instanceof IRI;
 	}
 
 	/** Only captured builtin implementations have a known callback and occurrence contract. */
@@ -1233,9 +1221,7 @@ public class QueryEvaluationUtility {
 				int effects = 0;
 				if (!preparation.noValuePreparer() || pattern.getVarList()
 						.stream()
-						.anyMatch(var -> var.hasValue()
-								&& (!preparation.pureValueFactory()
-										|| !isSpeculativelyReadableTerm(var.getValue())))) {
+						.anyMatch(var -> var.hasValue() && !preparation.canCopyStatementConstant(var.getValue()))) {
 					effects |= MEMBERSHIP_BEFORE_PREPARATION;
 				}
 				if (pattern.getScope() != Scope.DEFAULT_CONTEXTS) {
@@ -1327,8 +1313,7 @@ public class QueryEvaluationUtility {
 		private int scalarGraphEffects(ValueExpr scalar, GraphPreparationSafety preparation,
 				boolean firstOperandNonconstant, boolean nonconstantOperand) {
 			if (scalar instanceof Var var) {
-				return var.hasValue() ? isSpeculativelyReadableTerm(var.getValue()) ? 0
-						: MEMBERSHIP_BEFORE_PREPARATION : COMPILES_AS_NONCONSTANT;
+				return var.hasValue() ? 0 : COMPILES_AS_NONCONSTANT;
 			}
 			if (scalar instanceof FunctionCall call) {
 				// An exact builtin implementation cannot call back into a different context. A deterministic

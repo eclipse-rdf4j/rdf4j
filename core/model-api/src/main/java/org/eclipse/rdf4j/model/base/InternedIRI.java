@@ -18,7 +18,6 @@ import java.lang.reflect.Field;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
-import org.eclipse.rdf4j.model.PureValueTermAccess;
 import org.eclipse.rdf4j.model.Value;
 
 /**
@@ -28,7 +27,6 @@ import org.eclipse.rdf4j.model.Value;
  * (https://shipilev.net/jvm/anatomy-quarks/10-string-intern/).
  */
 @InternalUseOnly
-@PureValueTermAccess
 public final class InternedIRI implements IRI {
 	private static final long serialVersionUID = 169243429049169159L;
 

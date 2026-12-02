@@ -17,9 +17,13 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -27,12 +31,22 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.And;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
+import org.eclipse.rdf4j.query.algebra.Compare;
+import org.eclipse.rdf4j.query.algebra.Datatype;
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Regex;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
@@ -40,15 +54,99 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DefaultEvaluationStrategyValueExprErrorTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+
+	@ParameterizedTest
+	@ValueSource(strings = { "DATATYPE(?term)", "COALESCE(DATATYPE(?term))",
+			"COALESCE(DATATYPE(?term), <urn:fallback>)", "COALESCE(?unbound, DATATYPE(?term), <urn:fallback>)" })
+	void bindPropagatesTermAccessorFailure(String expression) {
+		var failure = new QueryEvaluationException("Cannot read datatype");
+		var input = new ListBindingSet(List.of("term"), brokenDatatype(failure));
+		var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?result WHERE { BIND(" + expression + " AS ?result) }", null);
+		assertThatThrownBy(() -> QueryResults.asList(strategy().precompile(query.getTupleExpr()).evaluate(input)))
+				.isSameAs(failure);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "IF(false, DATATYPE(?term), <urn:fallback>)",
+			"COALESCE(?unbound, <urn:fallback>, DATATYPE(?term))" })
+	void unselectedOperandDoesNotReadTerm(String expression) {
+		var input = new ListBindingSet(List.of("term"), brokenDatatype(new QueryEvaluationException("unused")));
+		var query = QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL,
+				"SELECT ?result WHERE { BIND(" + expression + " AS ?result) }", null);
+		try (var rows = strategy().precompile(query.getTupleExpr()).evaluate(input)) {
+			assertThat(QueryResults.asList(rows)).containsExactly(new ListBindingSet(List.of("result"),
+					VF.createIRI("urn:fallback")));
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void filterPropagatesTermAccessorFailureDuringPreparation(boolean filteredValuesJoin) {
+		var failure = new QueryEvaluationException("Cannot read datatype");
+		var datatype = new Datatype(new ValueConstant(brokenDatatype(failure)));
+		var values = new BindingSetAssignment();
+		values.setBindingSets(List.of(new ListBindingSet(List.of("expected"), XSD.STRING)));
+		TupleExpr input = filteredValuesJoin ? new Join(new SingletonSet(), values) : values;
+		var filter = new Filter(input, new Compare(Var.of("expected"), datatype, Compare.CompareOp.EQ));
+		assertThatThrownBy(
+				() -> QueryResults.asList(strategy().precompile(filter).evaluate(EmptyBindingSet.getInstance())))
+						.isSameAs(failure);
+	}
+
+	@Test
+	void optionalSubqueryPropagatesTermAccessorFailureInFilter() {
+		var failure = new QueryEvaluationException("Cannot read datatype");
+		var datatype = new Datatype(new ValueConstant(brokenDatatype(failure)));
+		var condition = new Compare(datatype, new ValueConstant(XSD.STRING), Compare.CompareOp.EQ);
+		var optional = new LeftJoin(new SingletonSet(), new Slice(new SingletonSet(), 0, 1), condition);
+		assertThatThrownBy(
+				() -> QueryResults.asList(strategy().precompile(optional).evaluate(EmptyBindingSet.getInstance())))
+						.isSameAs(failure);
+	}
+
+	@Test
+	void coalescePropagatesTermAccessorFailureInConstantArgument() {
+		var failure = new QueryEvaluationException("Cannot read datatype");
+		var expression = new Coalesce(List.of(new Datatype(new ValueConstant(brokenDatatype(failure))),
+				constant("fallback")));
+		assertThatThrownBy(() -> strategy().precompile(expression, context()).evaluate(EmptyBindingSet.getInstance()))
+				.isSameAs(failure);
+	}
+
+	@Test
+	void constantBuiltinPropagatesTermAccessorFailure() {
+		var failure = new QueryEvaluationException("Cannot read label");
+		Literal term = new SimpleLiteral("text") {
+			@Override
+			public String getLabel() {
+				throw failure;
+			}
+		};
+		var expression = new FunctionCall(FN.STRING_LENGTH.stringValue(), new ValueConstant(term));
+		assertThatThrownBy(() -> strategy().precompile(expression, context()).evaluate(EmptyBindingSet.getInstance()))
+				.isSameAs(failure);
+	}
+
+	private static Literal brokenDatatype(QueryEvaluationException failure) {
+		return new SimpleLiteral("text") {
+			@Override
+			public IRI getDatatype() {
+				throw failure;
+			}
+		};
+	}
 
 	@Test
 	void successfulConstantMathRemainsConstant() throws Exception {

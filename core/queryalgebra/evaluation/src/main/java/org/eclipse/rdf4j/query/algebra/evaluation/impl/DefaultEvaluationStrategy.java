@@ -2339,7 +2339,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				return new QueryValueEvaluationStep.ConstantQueryValueEvaluationStep(res);
-			} catch (QueryEvaluationException ex) {
+			} catch (ValueExprEvaluationException ex) {
 				return new QueryValueEvaluationStep.Fail("Constant failure: " + ex.getMessage());
 			}
 		} else {
@@ -2479,11 +2479,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		List<ValueExpr> args = node.getArguments();
 		List<QueryValueEvaluationStep> compiledArgs = new ArrayList<>(args.size());
 		for (ValueExpr arg : args) {
-			try {
-				compiledArgs.add(prepareOperand(arg, context));
-			} catch (QueryEvaluationException e) {
-				// no need to add as it would have been ignored anyway.
-			}
+			compiledArgs.add(precompileOrFail(arg, context));
 		}
 
 		int size = compiledArgs.size();
@@ -2497,7 +2493,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2513,12 +2509,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 				try {
 					return expr.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				try {
 					return expr2.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2534,7 +2530,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 			}
 

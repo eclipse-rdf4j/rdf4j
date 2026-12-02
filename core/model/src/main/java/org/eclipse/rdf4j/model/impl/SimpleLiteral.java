@@ -20,7 +20,6 @@ import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.PureValueTermAccess;
 import org.eclipse.rdf4j.model.base.AbstractLiteral;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
@@ -32,7 +31,6 @@ import org.eclipse.rdf4j.model.util.Literals;
  * @author Arjohn Kampman
  * @author David Huynh
  */
-@PureValueTermAccess
 public class SimpleLiteral extends AbstractLiteral {
 
 	/*-----------*

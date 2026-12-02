@@ -17,7 +17,6 @@ import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -79,6 +78,28 @@ class GraphBindSourceValueFactoryTest {
 	private static final IRI PREDICATE = VF.createIRI("urn:factory:predicate");
 
 	@Test
+	void fixedGraphLowersWithOrdinaryCustomTerms() {
+		var optimizer = new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, GraphPreparationSafety.from(
+				new CatalogSource(VF, List.of(PRESENT), List.of(), true)));
+		IRI customGraph = new SimpleIRI(PRESENT.stringValue()) {
+		};
+		IRI customIri = new SimpleIRI(INPUT.stringValue()) {
+		};
+		Literal customLiteral = new SimpleLiteral("body") {
+		};
+		for (IRI selector : List.of(PRESENT, customGraph)) {
+			for (Value object : List.of(INPUT, customIri, customLiteral, VF.createLiteral("body", customIri))) {
+				var graph = new Graph(Var.of("g", selector, false, true),
+						new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", object)));
+				var root = new QueryRoot(graph);
+				optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+				assertThat(root.getArg()).as("lowering %s with %s", selector, object)
+						.isInstanceOf(StatementPattern.class);
+			}
+		}
+	}
+
+	@Test
 	void missingBoundGraphDoesNotRunStatementValuePreparer() {
 		var failure = new IllegalStateException("statement value preparer");
 		var preparations = new AtomicInteger();
@@ -97,31 +118,31 @@ class GraphBindSourceValueFactoryTest {
 	}
 
 	@Test
-	void missingBoundGraphDoesNotDecodeCustomStatementTerms() {
-		var failure = new IllegalStateException("statement term decoder");
-		var reads = new AtomicInteger();
-		var fail = new AtomicBoolean();
-		List<Value> values = List.of(new DemandingIRI(reads, fail, failure),
-				new DemandingLiteral(reads, fail, failure),
-				VF.createLiteral("body", new DemandingIRI(reads, fail, failure)));
-		for (Value value : values) {
-			for (boolean guarded : List.of(false, true)) {
-				fail.set(false);
-				TupleExpr pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", value));
-				TupleExpr body = guarded ? new Union(pattern, new SingletonSet()) : pattern;
-				var graph = new Graph(Var.of("g"), body);
-				var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true);
-				QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
+	void boundGraphMatchesOrdinaryCustomStatementTerms() {
+		IRI datatype = new SimpleIRI("urn:factory:datatype") {
+		};
+		for (Value term : List.of(datatype, new SimpleLiteral("body") {
+		}, VF.createLiteral("body", datatype))) {
+			for (boolean withEmptyGroup : List.of(false, true)) {
+				var source = new CatalogSource(VF, List.of(PRESENT),
+						List.of(VF.createStatement(SUBJECT, PREDICATE, term, PRESENT)), true);
+				var pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", term));
+				var graph = new Graph(Var.of("g"), withEmptyGroup ? new Union(pattern, new SingletonSet()) : pattern);
+				var step = new DefaultEvaluationStrategy(source, null).precompile(graph,
 						new QueryEvaluationContext.Minimal(null));
-				reads.set(0);
-				fail.set(true);
-
-				assertThat(evaluateFailure(step, bindings(MISSING)))
-						.as("missing graph for %s, guarded=%s", value.getClass().getSimpleName(), guarded)
-						.isNull();
-				assertThat(reads).as("missing graph term reads").hasValue(0);
-				assertThat(source.contextIDScans).as("missing graph catalog reads").hasValue(1);
-				assertThat(source.statementContextRequests).as("missing graph statement scans").isEmpty();
+				try (var rows = step.evaluate(bindings(MISSING))) {
+					assertThat(QueryResults.asList(rows)).isEmpty();
+				}
+				try (var rows = step.evaluate(bindings(PRESENT))) {
+					var matches = QueryResults.asList(rows);
+					assertThat(matches).hasSize(withEmptyGroup ? 2 : 1);
+					assertThat(matches).filteredOn(row -> row.hasBinding("s"))
+							.extracting(row -> row.getValue("s"))
+							.containsExactly(SUBJECT);
+				}
+				if (!withEmptyGroup) {
+					assertThat(source.contextIDScans).as("statements witness graph membership").hasValue(0);
+				}
 			}
 		}
 	}
@@ -145,37 +166,36 @@ class GraphBindSourceValueFactoryTest {
 	}
 
 	@Test
-	void fixedGraphOptimizerRequiresReadableStatementTerms() {
-		var failure = new IllegalStateException("optimizer statement term decoder");
-		var reads = new AtomicInteger();
-		var fail = new AtomicBoolean();
-		var graph = new Graph(Var.of("g", MISSING, false, true),
-				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", new DemandingIRI(reads, fail, failure))));
-		var root = new QueryRoot(graph);
-		fail.set(true);
-		new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, true).optimize(root, null,
-				EmptyBindingSet.getInstance());
-
-		assertThat(findGraph(root) == graph).as("graph with demandful statement term retained").isTrue();
-		assertThat(reads).as("optimizer term reads").hasValue(0);
+	void fixedGraphDefersBlankNodeAndTripleTermConstruction() {
+		var preparation = GraphPreparationSafety.assumingNoPreparer(true);
+		var optimizer = new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, preparation);
+		for (Value term : List.of(VF.createBNode("id"), VF.createTripleTerm(SUBJECT, PREDICATE, INPUT))) {
+			var graph = new Graph(Var.of("g", PRESENT, false, true),
+					new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", term)));
+			var root = new QueryRoot(graph);
+			optimizer.optimize(root, null, EmptyBindingSet.getInstance());
+			assertThat(root.getArg()).isSameAs(graph);
+		}
 	}
 
 	@Test
-	void missingBoundGraphDoesNotDecodeCustomScalarConstant() {
-		var failure = new IllegalStateException("scalar term decoder");
-		var reads = new AtomicInteger();
-		var fail = new AtomicBoolean();
-		var value = new DemandingIRI(reads, fail, failure);
+	void boundGraphWithCustomScalarConstantPreservesMembership() {
+		var constant = new SimpleIRI(INPUT.stringValue()) {
+		};
 		var graph = new Graph(Var.of("g"),
-				new Extension(new SingletonSet(), new ExtensionElem(new Str(Var.of("v", value)), "result")));
+				new Extension(new SingletonSet(), new ExtensionElem(new Str(Var.of("v", constant)), "result")));
 		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true);
-		QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
+		assertThat(GraphBodyMembership.of(graph.getArg(), GraphPreparationSafety.from(source)))
+				.isEqualTo(GraphBodyMembership.GUARDED);
+		var step = new DefaultEvaluationStrategy(source, null).precompile(graph,
 				new QueryEvaluationContext.Minimal(null));
-		reads.set(0);
-		fail.set(true);
-
-		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing graph scalar failure").isNull();
-		assertThat(reads).as("missing graph scalar reads").hasValue(0);
+		try (var rows = step.evaluate(bindings(MISSING))) {
+			assertThat(QueryResults.asList(rows)).isEmpty();
+		}
+		try (var rows = step.evaluate(bindings(PRESENT))) {
+			assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("result"))
+					.containsExactly(VF.createLiteral(INPUT.stringValue()));
+		}
 	}
 
 	@Test
@@ -193,28 +213,6 @@ class GraphBindSourceValueFactoryTest {
 
 		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing guarded graph failure").isNull();
 		assertThat(preparations).as("missing guarded graph preparations").hasValue(0);
-	}
-
-	@Test
-	void sourceAwareFixedGraphLoweringKeepsSafeTermFastPath() {
-		var preparation = GraphPreparationSafety.assumingNoPreparer(true);
-		var optimizer = new GraphScopeOptimizer(QueryExecutionPolicy.DEFAULT, preparation);
-		var safeGraph = new Graph(Var.of("g", MISSING, false, true),
-				new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o", PREDICATE)));
-		var safeRoot = new QueryRoot(safeGraph);
-		optimizer.optimize(safeRoot, null, EmptyBindingSet.getInstance());
-		assertThat(findGraph(safeRoot)).as("safe graph lowered").isNull();
-
-		var failure = new IllegalStateException("unsafe optimizer term");
-		var reads = new AtomicInteger();
-		var fail = new AtomicBoolean(true);
-		var unsafeGraph = new Graph(Var.of("g", MISSING, false, true),
-				new StatementPattern(Var.of("s"), Var.of("p"),
-						Var.of("o", new DemandingIRI(reads, fail, failure))));
-		var unsafeRoot = new QueryRoot(unsafeGraph);
-		optimizer.optimize(unsafeRoot, null, EmptyBindingSet.getInstance());
-		assertThat(findGraph(unsafeRoot) == unsafeGraph).as("unsafe graph retained").isTrue();
-		assertThat(reads).as("unsafe optimizer term reads").hasValue(0);
 	}
 
 	@Test
@@ -534,50 +532,6 @@ class GraphBindSourceValueFactoryTest {
 				throw coreDatatypeLiteralFailure;
 			}
 			return super.createLiteral(label, datatype);
-		}
-	}
-
-	private static final class DemandingIRI extends SimpleIRI {
-		private final AtomicInteger reads;
-		private final AtomicBoolean fail;
-		private final RuntimeException failure;
-
-		private DemandingIRI(AtomicInteger reads, AtomicBoolean fail, RuntimeException failure) {
-			super("urn:factory:body");
-			this.reads = reads;
-			this.fail = fail;
-			this.failure = failure;
-		}
-
-		@Override
-		public String stringValue() {
-			reads.incrementAndGet();
-			if (fail.get()) {
-				throw failure;
-			}
-			return super.stringValue();
-		}
-	}
-
-	private static final class DemandingLiteral extends SimpleLiteral {
-		private final AtomicInteger reads;
-		private final AtomicBoolean fail;
-		private final RuntimeException failure;
-
-		private DemandingLiteral(AtomicInteger reads, AtomicBoolean fail, RuntimeException failure) {
-			super("body");
-			this.reads = reads;
-			this.fail = fail;
-			this.failure = failure;
-		}
-
-		@Override
-		public String getLabel() {
-			reads.incrementAndGet();
-			if (fail.get()) {
-				throw failure;
-			}
-			return super.getLabel();
 		}
 	}
 
