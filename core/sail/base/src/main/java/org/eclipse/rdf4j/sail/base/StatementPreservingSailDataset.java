@@ -31,4 +31,10 @@ abstract class StatementPreservingSailDataset extends DelegatingSailDataset {
 			Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		return getDelegate().getOrderedStatements(pattern, order, subj, pred, obj, contexts);
 	}
+
+	@Override
+	public CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return getDelegate().tryGetStatementMatches(subj, pred, obj, contexts);
+	}
 }

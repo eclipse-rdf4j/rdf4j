@@ -165,6 +165,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunction;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Now;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.string.Replace;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BindingSetAssignmentQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.EncodedTripleTermQueryEvaluationStep;
@@ -3094,6 +3095,17 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					: null;
 			ExternalValueSourceMemo functionSource = new ExternalValueSourceMemo(tripleSource, factory);
 			if (ownEffects.isEmpty() && isBuiltInFunction(function)) {
+				if (function.getClass() == Replace.class) {
+					Replace.Prepared prepared = prepareReplacePattern(argSteps);
+					if (prepared != null) {
+						QueryValueEvaluationStep text = argSteps[0];
+						QueryValueEvaluationStep replacement = argSteps[2];
+						return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> prepared.evaluate(
+								tripleSource.getValueFactory(), text.evaluate(bindings),
+								replacement.evaluate(bindings)),
+								effects);
+					}
+				}
 				// Built-in functions compute from their arguments and never retain them or call back into the
 				// store, so their arguments need no external lifetime protection and no replay deferral.
 				return QueryValueEvaluationStep.withBlankNodeEffects(
@@ -3120,6 +3132,20 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				return result;
 			};
 			return QueryValueEvaluationStep.withBlankNodeEffects(evaluate, effects);
+		}
+	}
+
+	private static Replace.Prepared prepareReplacePattern(QueryValueEvaluationStep[] args) {
+		if ((args.length != 3 && args.length != 4) || !args[1].isConstant()
+				|| (args.length == 4 && !args[3].isConstant())) {
+			return null;
+		}
+		BindingSet empty = EmptyBindingSet.getInstance();
+		try {
+			return Replace.prepare(args[1].evaluate(empty), args.length == 3 ? null : args[3].evaluate(empty));
+		} catch (QueryEvaluationException invalidOperand) {
+			// Preserve the ordinary argument evaluation order and errors when a row needs this call.
+			return null;
 		}
 	}
 

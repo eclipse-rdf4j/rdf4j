@@ -1080,9 +1080,7 @@ final class TxnManager {
 				failure = appendCloseFailure(failure, cleanupFailure);
 			}
 		}
-		// Closed cursor entries can remain in a caller's thread-local pool. Their transaction manager must not retain
-		// the maintenance owner through either callback after its last reader has retired, even when native cleanup
-		// failed.
+		// Release the maintenance owner after its last reader has retired, even when native cleanup failed.
 		readerRetirementListener = null;
 		admissionObserverForTest = null;
 		rethrowCloseFailure(failure);
@@ -1583,6 +1581,8 @@ final class TxnManager {
 		private long txn;
 		/** {@code false} for foreign transactions wrapped via {@link TxnManager#createTxn(long)}. */
 		private final boolean owned;
+		/** Accessed under this transaction's monitor. Foreign transactions own their own cursors. */
+		final ReadCursorPool recordCursors;
 		/** The admission semaphore for this lease; may change when this transaction is recycled. */
 		private Semaphore readerPermit;
 		private final Pool valuePool = pools[POOL_ROTATION.getAndIncrement() & (CACHED_POOLS - 1)];
@@ -1629,6 +1629,7 @@ final class TxnManager {
 		private Txn(long txn, boolean owned, boolean resetOnWrite, Semaphore readerPermit) {
 			this.txn = txn;
 			this.owned = owned;
+			this.recordCursors = owned ? new ReadCursorPool(txn) : null;
 			this.resetOnWrite = resetOnWrite;
 			this.readerPermit = readerPermit;
 			this.nativeTransactionId = txn == NULL ? 0L : mdb_txn_id(txn);
@@ -1639,6 +1640,8 @@ final class TxnManager {
 		private Txn(Txn viewOf) {
 			this.txn = 0L;
 			this.owned = false;
+			// A view reads through the target's native handle under the target's monitor, so it shares that pool.
+			this.recordCursors = viewOf.recordCursors;
 			this.resetOnWrite = false;
 			this.readerPermit = null;
 			this.viewOf = viewOf;
@@ -2081,6 +2084,9 @@ final class TxnManager {
 			valueLookupScope = null;
 			dictionaryLookupScope = null;
 			if (active) {
+				if (recordCursors != null) {
+					recordCursors.closeIdle();
+				}
 				mdb_txn_reset(txn);
 				active = false;
 				signalReaderInactive();
@@ -2096,6 +2102,7 @@ final class TxnManager {
 		 *         (i.e. {@link TxnManager#close()}) already took ownership of this transaction.
 		 */
 		private boolean release() {
+			recordCursors.closeAll();
 			switch (mode) {
 			case RESET:
 				// keep the LMDB reader (and stay tracked in `open`) for reuse, but hand back the permit
@@ -2131,6 +2138,7 @@ final class TxnManager {
 
 		private synchronized void abortAndMarkClosed() {
 			try {
+				recordCursors.closeAll();
 				releaseSpares();
 				if (!closed) {
 					mdb_txn_abort(txn);

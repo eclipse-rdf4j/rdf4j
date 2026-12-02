@@ -240,13 +240,17 @@ public class LmdbLiteral extends AbstractLiteral implements LmdbValue {
 	}
 
 	@InternalUseOnly
-	public record InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype) {
+	public record InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype,
+			CoreDatatype coreDatatype) {
+		public InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype) {
+			this(label, language, baseDirection, datatype, null);
+		}
 	}
 
 	/** Copies the loaded fields without calling payload getters or resolving a deferred datatype. */
 	@InternalUseOnly
 	public InitializedPayload copyInitializedPayload() {
-		return initialized ? new InitializedPayload(label, language, baseDirection, datatype) : null;
+		return initialized ? new InitializedPayload(label, language, baseDirection, datatype, coreDatatype) : null;
 	}
 
 	private void payloadChanged() {
@@ -345,13 +349,26 @@ public class LmdbLiteral extends AbstractLiteral implements LmdbValue {
 	@Override
 	public CoreDatatype getCoreDatatype() {
 		if (!initialized) {
-			CoreDatatype encoded = encodedCoreDatatype();
-			if (encoded != null) {
-				return encoded;
-			}
+			return lazyCoreDatatype();
+		}
+		CoreDatatype cached = coreDatatype;
+		if (cached != null && datatypeVersion == ChildVersion.IMMUTABLE) {
+			return cached;
+		}
+		return resolveCoreDatatype();
+	}
+
+	private CoreDatatype lazyCoreDatatype() {
+		CoreDatatype encoded = encodedCoreDatatype();
+		if (encoded != null) {
+			return encoded;
 		}
 		init();
-		checkDatatypeVersion();
+		return resolveCoreDatatype();
+	}
+
+	private CoreDatatype resolveCoreDatatype() {
+		checkDatatypeVersion(datatypeVersion);
 		if (!stableDatatype()) {
 			return CoreDatatype.from(SimpleValueFactory.getInstance().createIRI(datatype.stringValue()));
 		}
@@ -401,7 +418,7 @@ public class LmdbLiteral extends AbstractLiteral implements LmdbValue {
 		payloadChanged();
 		this.coreDatatype = coreDatatype;
 		datatype = coreDatatype.getIri();
-		datatypeVersion = null;
+		datatypeVersion = ChildVersion.capture(datatype);
 	}
 
 	@Override

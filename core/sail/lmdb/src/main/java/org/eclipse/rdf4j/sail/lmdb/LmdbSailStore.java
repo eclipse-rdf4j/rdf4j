@@ -89,6 +89,7 @@ import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.DualUnionIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
@@ -149,6 +150,7 @@ import org.eclipse.rdf4j.sail.base.StableStatementSailDataset;
 import org.eclipse.rdf4j.sail.base.StatementInput;
 import org.eclipse.rdf4j.sail.base.StreamingWritePreflight;
 import org.eclipse.rdf4j.sail.base.TemporaryFlushingException;
+import org.eclipse.rdf4j.sail.lmdb.TripleStore.ExactStatementMatch;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.ReaderReservation;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
@@ -16824,7 +16826,7 @@ class LmdbSailStore implements SailStore {
 	/**
 	 * A sibling read-only view for intra-query parallelism: it owns one untracked read transaction pinned to the same
 	 * snapshot as its source and is confined to the worker thread that uses it. The shared value store is safe to read
-	 * concurrently; per-thread LMDB cursor pooling comes from {@code TripleStore.CursorPool}.
+	 * concurrently. Each worker's read transaction owns its record cursors.
 	 */
 	/**
 	 * Exact-first fan-out mean for the optimizer: the direct adjacency index (when the supplied read view serves the
@@ -18737,6 +18739,10 @@ class LmdbSailStore implements SailStore {
 	final class LmdbSailDataset
 			implements SailDataset, NativeLmdbQuerySource, LmdbPinnedReadTxnSource, LmdbPhysicalReadComposition,
 			StableStatementSailDataset, BNodeIdResolver {
+
+		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
+		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
+		private static final ExactStatementMatch DIRECT_STATEMENT_MISS = new ExactStatementMatch("direct", false);
 
 		private final boolean explicit;
 		private final ReadView readView;
@@ -20890,6 +20896,12 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public boolean has(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
 				CursorCancellation cancellation) throws IOException {
+			return has(subj, pred, obj, context, observer, cancellation, null);
+		}
+
+		/** Point-match cursors also record the index selected by the existence probe. */
+		private boolean has(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
+				CursorCancellation cancellation, StatementMatchIteration pointMatches) throws IOException {
 			long readStamp = acquireNativeSourceReadLock();
 			try {
 				assertNativeSourceOpen();
@@ -20897,23 +20909,24 @@ class LmdbSailStore implements SailStore {
 					return false;
 				}
 				if (directEligible() && directAdjacency.offersUniversalCandidate(adjacencyView)) {
-					return hasArbitrated(subj, pred, obj, context, observer, cancellation);
+					return hasArbitrated(subj, pred, obj, context, observer, cancellation, pointMatches);
 				}
 				if (directEligible()) {
 					int direct = directAdjacency.tryHas(adjacencyView, subj, pred, obj, context, explicit,
 							cancellation);
 					if (direct >= 0) {
-						return direct == 1;
+						return directPointResult(direct == 1, pointMatches);
 					}
 				}
-				return tripleStore.hasTriples(txn, subj, pred, obj, context, explicit, cancellation);
+				return lmdbMembership(subj, pred, obj, context, cancellation, pointMatches);
 			} finally {
 				nativeSourceLock.unlockRead(readStamp);
 			}
 		}
 
 		private boolean hasArbitrated(long subj, long pred, long obj, long context,
-				AdjacencyAccessObserver observer, CursorCancellation cancellation) throws IOException {
+				AdjacencyAccessObserver observer, CursorCancellation cancellation, StatementMatchIteration pointMatches)
+				throws IOException {
 			double adjacencyRows = directAdjacency.estimateResultRows(adjacencyView, subj, pred, obj, context,
 					explicit, cancellation);
 			double adjacencyWork = directAdjacency.estimateUniversalWork(adjacencyView, null, subj, pred, obj,
@@ -20948,7 +20961,8 @@ class LmdbSailStore implements SailStore {
 								observer.ineligible("INELIGIBLE_ADJACENCY[openReturnedNull]", null, subj, pred, obj,
 										context);
 							}
-							return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation);
+							return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation,
+									pointMatches);
 						}
 						result = iterator.next() != null;
 						long scanned = iterator.getSourceRowsScannedActual();
@@ -20959,21 +20973,34 @@ class LmdbSailStore implements SailStore {
 				statementAccessEvidence.completed(regime, adjacencyKey, System.nanoTime() - started, actualWork);
 				observeOutranked(observer, "LMDB", winner, null, subj, pred, obj, context);
 				observeSelected(observer, winner, adjacencyKey, null, subj, pred, obj, context);
-				return result;
+				return directPointResult(result, pointMatches);
 			}
 			observeOutranked(observer, "ADJACENCY", winner, null, subj, pred, obj, context);
-			return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation);
+			return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation, pointMatches);
 		}
 
 		private boolean hasLmdb(long subj, long pred, long obj, long context, AdjacencyAccessObserver observer,
-				long regime, int lmdbKey, double lmdbWork, CursorCancellation cancellation) throws IOException {
+				long regime, int lmdbKey, double lmdbWork, CursorCancellation cancellation,
+				StatementMatchIteration pointMatches) throws IOException {
 			long started = System.nanoTime();
-			boolean result = tripleStore.hasTriples(txn, subj, pred, obj, context, explicit, cancellation);
+			boolean result = lmdbMembership(subj, pred, obj, context, cancellation, pointMatches);
 			statementAccessEvidence.completed(regime, lmdbKey, System.nanoTime() - started,
 					result ? 1D : Math.max(1D, lmdbWork));
 			observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, null, subj, pred, obj,
 					context);
 			return result;
+		}
+
+		private boolean directPointResult(boolean matched, StatementMatchIteration pointMatches) {
+			return pointMatches == null ? matched
+					: pointMatches.recordPointMatch(matched ? DIRECT_STATEMENT_HIT : DIRECT_STATEMENT_MISS);
+		}
+
+		private boolean lmdbMembership(long subj, long pred, long obj, long context, CursorCancellation cancellation,
+				StatementMatchIteration pointMatches) throws IOException {
+			return pointMatches == null ? tripleStore.hasTriples(txn, subj, pred, obj, context, explicit, cancellation)
+					: pointMatches
+							.recordPointMatch(tripleStore.exactStatementMatch(txn, subj, pred, obj, context, explicit));
 		}
 
 		@Override
@@ -22114,6 +22141,292 @@ class LmdbSailStore implements SailStore {
 			long objectId = object == null ? LmdbValue.UNKNOWN_ID : valueStore.getStatementId(values, object);
 			RecordIterator records = carrier.access().open(this, explicit, subjectId, predicateId, objectId);
 			return new LmdbStatementIterator(records, valueStore, values, subject, predicate, object, null);
+		}
+
+		@Override
+		public CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+				Resource... contexts) {
+			// A legacy semantic scan can combine aliases or suppress inferred duplicates after inspecting the terms.
+			if (subj == null || pred == null || obj == null || valueStore.getFormat().isLegacy()
+					|| snapshotRevision < 0L || !txn.isReadOnly()) {
+				return null;
+			}
+			ensureSnapshot();
+			CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
+			checkMatchCancellation(cancellation);
+			if (!hasStatementsInSource()) {
+				return NO_STATEMENT_MATCHES;
+			}
+
+			try {
+				ValueStore.ReadSnapshot values = readView.valueSnapshot();
+				if (obj instanceof TripleTerm && values.hasNoTripleTerms()) {
+					return NO_STATEMENT_MATCHES;
+				}
+				long subject = valueStore.getStatementId(values, subj, ValuePosition.SUBJECT);
+				if (subject == LmdbValue.UNKNOWN_ID) {
+					return NO_STATEMENT_MATCHES;
+				}
+				long predicate = valueStore.getStatementId(values, pred, ValuePosition.PREDICATE);
+				if (predicate == LmdbValue.UNKNOWN_ID) {
+					return NO_STATEMENT_MATCHES;
+				}
+				long object = valueStore.getStatementId(values, obj, ValuePosition.OBJECT);
+				if (object == LmdbValue.UNKNOWN_ID) {
+					return NO_STATEMENT_MATCHES;
+				}
+				// Signed inline IDs need the ordinary statement access path's boundness rules.
+				if (subject <= 0 || predicate <= 0 || object <= 0) {
+					return null;
+				}
+				if (contexts.length > 1) {
+					return guardedGraphMatches(subject, predicate, object, contexts, cancellation);
+				}
+				if (contexts.length != 0) {
+					long context = statementContextId(this, contexts[0]);
+					if (context == LmdbValue.UNKNOWN_ID) {
+						return NO_STATEMENT_MATCHES;
+					}
+					StatementMatchIteration matches = new StatementMatchIteration(null, cancellation);
+					matches.buffered = matches.matchInContext(subject, predicate, object, context);
+					if (cancellation != null) {
+						cancellation.checkpointPublishedStops();
+					}
+					return guardSnapshot(matches);
+				}
+				// Stream graph matches from the selected index without materializing their RDF terms.
+				RecordIterator records = statementsArbitrated(null, subject, predicate, object,
+						LmdbValue.UNKNOWN_ID, nativeSourceObservationForTest, cancellation);
+				try {
+					return guardSnapshot(new StatementMatchIteration(records, cancellation));
+				} catch (RuntimeException | Error failure) {
+					KernelRuntime.closeCursor(records, failure);
+					throw failure;
+				}
+			} catch (IOException e) {
+				throw new SailException("Unable to get statement matches", e);
+			}
+		}
+
+		private static void checkMatchCancellation(CursorCancellation cancellation) {
+			if (cancellation != null) {
+				cancellation.checkpointNow();
+			}
+		}
+
+		private CloseableIteration<? extends Boolean> guardedGraphMatches(long subject, long predicate, long object,
+				Resource[] contexts, CursorCancellation cancellation) {
+			Resource[] captured = contexts.clone();
+			Function<Value, Value> capturer = statementReplayCapturer();
+			for (int i = 0; i < captured.length; i++) {
+				if (cancellation != null) {
+					cancellation.poll();
+				}
+				Resource graph = captured[i];
+				// Triple terms cannot name a graph. Only mutable graph names need an owned identity for later lookup.
+				if (graph != null && !graph.isTripleTerm()
+						&& LmdbValue.ChildVersion.capture(graph) != LmdbValue.ChildVersion.IMMUTABLE) {
+					Resource name = (Resource) capturer.apply(graph);
+					if (name instanceof LmdbValue nativeName && !nativeName.isInitialized()
+							&& !readView.valueSnapshot().provesStatementIds(nativeName.getInternalIdentity())) {
+						// A foreign decoder may expire before the first pull. Copy the original graph's name now.
+						name = (Resource) captureMutationValue(graph);
+					}
+					captured[i] = name;
+				}
+			}
+			return guardSnapshot(new StatementMatchIteration(null, cancellation) {
+				private int nextContext;
+				/**
+				 * Graph ids already probed, as an open-addressing set. A repeated graph name is requested once, as in
+				 * the statement lookup.
+				 */
+				private final long[] probed = new long[Integer.highestOneBit(captured.length) << 2];
+				private final boolean[] occupied = new boolean[probed.length];
+
+				@Override
+				boolean advance() throws IOException {
+					while (nextContext < captured.length) {
+						pollContextLookup();
+						long context = statementContextId(LmdbSailDataset.this, captured[nextContext++]);
+						if (context != LmdbValue.UNKNOWN_ID && firstRequestFor(context)
+								&& matchInContext(subject, predicate, object, context)) {
+							return true;
+						}
+					}
+					return false;
+				}
+
+				// Compares stored ids, so an uninitialized graph name stays uninitialized.
+				private boolean firstRequestFor(long context) {
+					int mask = probed.length - 1;
+					int slot = (int) ((context * 0x9E3779B97F4A7C15L) >>> 32) & mask;
+					while (occupied[slot]) {
+						if (probed[slot] == context) {
+							return false;
+						}
+						slot = (slot + 1) & mask;
+					}
+					occupied[slot] = true;
+					probed[slot] = context;
+					return true;
+				}
+			});
+		}
+
+		private class StatementMatchIteration extends AbstractCloseableIteration<Boolean>
+				implements CooperativeCancellation, IndexReportingIterator {
+			private final RecordIterator records;
+			private final RecordIterator physicalRecords;
+			private CursorCancellation cancellation;
+			private volatile boolean cancellationRequested;
+			private volatile boolean cancellationClosed;
+			private long exactRowsMatched = -1;
+			private String pointIndex;
+			private String additionalPointIndex;
+			private boolean buffered;
+
+			StatementMatchIteration(RecordIterator records, CursorCancellation cancellation) {
+				this.records = records;
+				physicalRecords = LmdbStatementAccessArbiter.physicalSource(records);
+				this.cancellation = cancellation;
+				if (physicalRecords instanceof LmdbDirectAdjacencyIterator) {
+					exactRowsMatched = 0;
+				}
+			}
+
+			boolean advance() throws IOException {
+				if (records == null || !LmdbStatementAccessArbiter.nextBoundMatch(records)) {
+					return false;
+				}
+				if (exactRowsMatched >= 0) {
+					exactRowsMatched++;
+				}
+				return true;
+			}
+
+			final boolean matchInContext(long subject, long predicate, long object, long context) throws IOException {
+				return has(subject, predicate, object, context, nativeSourceObservationForTest, cancellation, this);
+			}
+
+			final boolean recordPointMatch(ExactStatementMatch match) {
+				if (pointIndex == null) {
+					pointIndex = match.indexName();
+					exactRowsMatched = 0;
+				} else if (!pointIndex.equals(match.indexName())) {
+					// Point probes use either direct adjacency or this snapshot's primary triple index.
+					additionalPointIndex = match.indexName();
+				}
+				if (match.matched()) {
+					exactRowsMatched++;
+				}
+				return match.matched();
+			}
+
+			private void checkLocalCancellation() {
+				if (cancellationRequested) {
+					NativeLmdbQuerySource.checkpointRecordCancellation(cancellation);
+				}
+			}
+
+			final void pollContextLookup() {
+				// Missing graphs consume work even though they never open a physical cursor.
+				checkLocalCancellation();
+				if (cancellation != null) {
+					cancellation.poll();
+				}
+			}
+
+			@Override
+			public boolean hasNext() {
+				if (isClosed()) {
+					return false;
+				}
+				try {
+					checkLocalCancellation();
+					if (cancellation != null) {
+						cancellation = cancellation.transferToWorker();
+					}
+					if (!buffered) {
+						buffered = advance();
+						checkLocalCancellation();
+					}
+					if (buffered) {
+						if (cancellation != null) {
+							cancellation.checkpointPublishedStops();
+						}
+					} else {
+						checkMatchCancellation(cancellation);
+						close();
+					}
+					return buffered;
+				} catch (IOException e) {
+					throw new SailException("Unable to read statement matches", e);
+				}
+			}
+
+			@Override
+			public Boolean next() {
+				if (!hasNext()) {
+					throw new NoSuchElementException();
+				}
+				buffered = false;
+				return Boolean.TRUE;
+			}
+
+			@Override
+			public void remove() {
+				throw new UnsupportedOperationException();
+			}
+
+			@Override
+			public boolean requestCancellation() {
+				if (cancellationClosed) {
+					return false;
+				}
+				cancellationRequested = true;
+				if (records != null) {
+					records.requestCancellation();
+				}
+				return true;
+			}
+
+			@Override
+			protected void handleClose() {
+				cancellationClosed = true;
+				if (records != null) {
+					records.close();
+				}
+			}
+
+			@Override
+			public String getIndexName() {
+				if (physicalRecords != null) {
+					return physicalRecords.getIndexName();
+				}
+				return additionalPointIndex == null ? Objects.toString(pointIndex, "")
+						: pointIndex + ", " + additionalPointIndex;
+			}
+
+			@Override
+			public long getSourceRowsScannedActual() {
+				return exactRowsMatched >= 0 || physicalRecords == null ? exactRowsMatched
+						: physicalRecords.getSourceRowsScannedActual();
+			}
+
+			@Override
+			public long getSourceRowsMatchedActual() {
+				return exactRowsMatched >= 0 || physicalRecords == null ? exactRowsMatched
+						: physicalRecords.getSourceRowsMatchedActual();
+			}
+
+			@Override
+			public long getSourceRowsFilteredActual() {
+				if (exactRowsMatched >= 0) {
+					return 0;
+				}
+				return physicalRecords == null ? -1 : physicalRecords.getSourceRowsFilteredActual();
+			}
 		}
 
 		@Override

@@ -120,6 +120,12 @@ final class RetainedSailDataset extends StatementPreservingSailDataset
 	}
 
 	@Override
+	public CloseableIteration<? extends Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		return lifetime.open(() -> super.tryGetStatementMatches(subj, pred, obj, contexts));
+	}
+
+	@Override
 	public long getStatementCount(Resource subj, IRI pred, Value obj, Resource... contexts) throws SailException {
 		return lifetime.call(() -> super.getStatementCount(subj, pred, obj, contexts));
 	}

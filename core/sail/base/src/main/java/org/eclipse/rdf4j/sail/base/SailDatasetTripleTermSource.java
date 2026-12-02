@@ -74,6 +74,8 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 		}
 	};
 
+	private static final EmptyIteration<Boolean> EMPTY_MATCHES = new EmptyIteration<>();
+
 	private final ValueFactory vf;
 
 	private final SailDataset dataset;
@@ -365,6 +367,28 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 			return new TripleSourceIterationWrapper<>(statements);
 		} catch (Throwable failure) {
 			ExternalValuePreparation.closeWithSuppressed(statements, failure);
+			if (failure instanceof SailException) {
+				throw new QueryEvaluationException(failure);
+			}
+			throw failure;
+		}
+	}
+
+	@Override
+	public CloseableIteration<Boolean> tryGetStatementMatches(Resource subj, IRI pred, Value obj,
+			Resource... contexts) {
+		if (!exactType) {
+			return null;
+		}
+		CloseableIteration<? extends Boolean> matches = null;
+		try {
+			matches = dataset.tryGetStatementMatches(subj, pred, obj, contexts);
+			if (matches == null || matches instanceof EmptyIteration<?>) {
+				return matches == null ? null : EMPTY_MATCHES;
+			}
+			return new TripleSourceIterationWrapper<>(matches);
+		} catch (RuntimeException | Error failure) {
+			ExternalValuePreparation.closeWithSuppressed(matches, failure);
 			if (failure instanceof SailException) {
 				throw new QueryEvaluationException(failure);
 			}
