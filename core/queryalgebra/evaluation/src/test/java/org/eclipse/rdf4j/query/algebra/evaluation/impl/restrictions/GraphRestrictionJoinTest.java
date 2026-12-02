@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
@@ -1352,6 +1354,136 @@ class GraphRestrictionJoinTest {
 		String body = "VALUES ?g { :missing } GRAPH ?g { VALUES ?x { 1 } }";
 		assertThat(evaluate(source, parse("?g", body), null, row(Map.of("g", iri("missing"))),
 				GraphJoinOptimization.REQUIRE_RESTRICTED)).isEmpty();
+	}
+
+	@Test
+	void witnessOptionalPreservesOrderForAggregatesAndSlices() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+				+ "VALUES (?x ?v) { (UNDEF 1e16) (1 -1e16) (UNDEF 1e0) } } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			var input = EmptyBindingSet.getInstance();
+			var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode);
+			assertThat(sum).as("SUM in %s", mode).containsExactly(row(Map.of("sum", VF.createLiteral(0.0))));
+			var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode);
+			assertThat(slice).as("slice in %s", mode)
+					.containsExactly(row(Map.of("v", VF.createLiteral("1e0", XSD.DOUBLE))));
+		}
+	}
+
+	@Test
+	void witnessOptionalPreservesGraphBindingCallbacks() {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of());
+		var calls = new ArrayList<Value>();
+		var context = new QueryEvaluationContext.Minimal((Dataset) null) {
+			@Override
+			public BiConsumer<Value, MutableBindingSet> addBinding(String name) {
+				var add = super.addBinding(name);
+				if (!name.equals("g")) {
+					return add;
+				}
+				return (value, bindings) -> {
+					calls.add(value);
+					add.accept(value, bindings);
+					bindings.addBinding("ordinal", VF.createLiteral(calls.size()));
+				};
+			}
+		};
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			calls.clear();
+			var strategy = new DefaultEvaluationStrategy(source, null);
+			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+			var expr = parse("?g ?ordinal", "VALUES ?g { :H } OPTIONAL { GRAPH ?g { VALUES ?x { 1 } } }");
+			try (var rows = strategy.precompile(expr, context).evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(QueryResults.asList(rows)).as("callback result in %s", mode)
+						.containsExactly(row(Map.of("g", other, "ordinal", VF.createLiteral(2))));
+			}
+			assertThat(calls).as("callback order in %s", mode).containsExactly(GRAPH, other);
+		}
+	}
+
+	@Test
+	void witnessOptionalKeepsReplaceErrorsLocalToTheirRows() {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("bad"), PREDICATE, VF.createLiteral("["), GRAPH),
+				VF.createStatement(iri("good"), PREDICATE, VF.createLiteral("a"), other)));
+		String optional = " OPTIONAL { GRAPH ?g { ?s :p ?pat BIND(REPLACE(\"a\", ?pat, \"b\") AS ?z) } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			for (var graph : List.of(GRAPH, other)) {
+				var expr = QueryEvaluationUtility
+						.pinFunctions(parse("?g ?z", "VALUES ?g { <" + graph + "> }" + optional));
+				assertThat(evaluate(source, expr, null, EmptyBindingSet.getInstance(), mode))
+						.as("REPLACE for %s in %s", graph, mode)
+						.containsExactly(graph.equals(GRAPH) ? row(Map.of("g", GRAPH))
+								: row(Map.of("g", other, "z", VF.createLiteral("b"))));
+			}
+		}
+	}
+
+	@Test
+	void witnessOptionalCannotSkipADecoderFailureInAScalar() {
+		var failure = new QueryEvaluationException("decimal value unavailable");
+		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
+			@Override
+			public BigDecimal decimalValue() {
+				throw failure;
+			}
+		};
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("first"), PREDICATE, unreadable, GRAPH),
+				VF.createStatement(iri("second"), PREDICATE, VF.createLiteral(BigDecimal.TWO), other)));
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			for (String rhs : List.of("GRAPH ?g { ?s :p ?v BIND(ABS(?v) AS ?z) }",
+					"{ SELECT ?g ?z WHERE { GRAPH ?g { ?s :p ?v } BIND(ABS(?v) AS ?z) } }",
+					"GRAPH ?g { ?s :p ?v BIND(?v + 1 AS ?z) }",
+					"{ SELECT ?g ?z WHERE { GRAPH ?g { ?s :p ?v } BIND(?v + 1 AS ?z) } }")) {
+				String body = "VALUES ?g { :H } OPTIONAL { " + rhs + " }";
+				var expr = QueryEvaluationUtility.pinFunctions(parse("?g ?z", body));
+				assertThatThrownBy(() -> evaluate(source, expr, null, EmptyBindingSet.getInstance(), mode))
+						.as("scalar in %s for %s", mode, rhs)
+						.isSameAs(failure);
+			}
+		}
+	}
+
+	@Test
+	void witnessOptionalCannotSkipAnOpaqueScalarOnAnUnselectedGraph() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			var values = new BindingSetAssignment();
+			values.setBindingSets(List.of(row(Map.of("g", iri("missing")))));
+			var right = new Graph(Var.of("g"),
+					new Extension(new SingletonSet(), new ExtensionElem(new OpaqueScalar(), "x")));
+			var optional = new LeftJoin(values, right);
+			assertThatThrownBy(() -> evaluate(source, optional, null, EmptyBindingSet.getInstance(), mode))
+					.as("opaque GRAPH scalar in %s", mode)
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("Unsupported value expr type");
+		}
+	}
+
+	@Test
+	void witnessMinusReusesPositiveAndNegativeDecisionsForDuplicateFrames() {
+		var source = witnessedSource(List.of(GRAPH, iri("H")), List.of(
+				VF.createStatement(iri("subject"), PREDICATE, iri("present"), GRAPH),
+				VF.createStatement(iri("other"), PREDICATE, iri("present"), iri("H"))));
+		String body = "VALUES (?g ?o) { " + "(:G :missing) (:G :present) ".repeat(128)
+				+ " } MINUS { GRAPH ?g { ?s :p ?o } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, mode)).hasSize(128)
+					.allMatch(result -> iri("missing").equals(result.getValue("o")));
+			assertThat(source.accesses).as("graph scans in %s", mode).hasSizeLessThanOrEqualTo(2);
+		}
 	}
 
 	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {

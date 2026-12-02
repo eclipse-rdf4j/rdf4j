@@ -38,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.values.Sc
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBindJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.BadlyDesignedLeftJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.HashJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator;
@@ -128,6 +129,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		QueryEvaluationStep standard = supplyStandard(strategy, leftJoin, context, left, right, rightRaw,
 				graphInputs, independent, replay, checkReplaySnapshot, captureReplayValue);
 		if (!RestrictionCompiler.enabled(strategy, context)
+				|| independent && !RestrictionModifierRules.canProbeIndependentOptional(leftJoin)
 				|| !QueryEvaluationUtility.canDiscardWithoutEvaluation(leftJoin)
 				|| leftJoin.hasCondition() && !RestrictionCompiler.movable(leftJoin.getCondition())
 				|| GraphFrameMapping.forSubqueries(leftJoin.getRightArg(), leftJoin.getLeftArg()).length > 0) {

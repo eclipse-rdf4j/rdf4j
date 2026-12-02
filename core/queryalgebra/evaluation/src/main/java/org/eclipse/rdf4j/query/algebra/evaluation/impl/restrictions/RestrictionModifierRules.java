@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import java.util.Collection;
 
+import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -62,12 +63,20 @@ public final class RestrictionModifierRules {
 						.allMatch(element -> (element.getOperator().getClass() == Count.class
 								|| orderedMembers && element.getOperator().getClass() == Sum.class)
 								&& RestrictionCompiler.movable(element.getOperator())
-								&& (!orderedMembers || RestrictionCompiler.localScalar(element.getOperator()))
+								&& (!orderedMembers
+										|| element.getOperator() instanceof AbstractAggregateOperator aggregate
+												&& (aggregate.getArg() == null
+														|| RestrictionCompiler.canSkipScalar(aggregate.getArg())))
 								&& !group.getGroupBindingNames().contains(element.getName()));
 	}
 
 	public static boolean hasBagConsumers(QueryModelNode first) {
 		return hasBagConsumers(first, false);
+	}
+
+	/** A scoped OPTIONAL visits compatible hash buckets. Probing its right side only preserves the joined bag. */
+	public static boolean canProbeIndependentOptional(LeftJoin optional) {
+		return hasBagConsumers(optional, true);
 	}
 
 	private static boolean hasBagConsumers(QueryModelNode first, boolean checkExpressions) {
@@ -84,21 +93,17 @@ public final class RestrictionModifierRules {
 					|| node instanceof Filter || node instanceof Extension)) {
 				return false;
 			}
-			if (checkExpressions && (node instanceof Filter f && !unobservable(f.getCondition())
+			if (checkExpressions && (node instanceof Filter f && !RestrictionCompiler.canSkipScalar(f.getCondition())
 					|| node instanceof LeftJoin optional && optional.hasCondition()
-							&& !unobservable(optional.getCondition())
+							&& !RestrictionCompiler.canSkipScalar(optional.getCondition())
 					|| node instanceof Extension extend && extend.getElements()
 							.stream()
 							.filter(TupleExprs::isEvaluatedExtensionElement)
-							.anyMatch(e -> !unobservable(e.getExpr())))) {
+							.anyMatch(e -> !RestrictionCompiler.canSkipScalar(e.getExpr())))) {
 				return false;
 			}
 		}
 		return true;
-	}
-
-	private static boolean unobservable(QueryModelNode scalar) {
-		return RestrictionCompiler.movable(scalar) && RestrictionCompiler.localScalar(scalar);
 	}
 
 	public static boolean sortedBag(Order order) {

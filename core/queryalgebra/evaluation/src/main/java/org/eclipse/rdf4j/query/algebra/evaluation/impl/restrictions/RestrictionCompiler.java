@@ -38,12 +38,12 @@ import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
-import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -56,6 +56,8 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -70,7 +72,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterato
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.TupleFunctionMagicPropertyOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
-import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -170,29 +171,15 @@ public final class RestrictionCompiler {
 		return proof.isRepeatable(node) && !proof.mayRaiseQueryFatalError(node);
 	}
 
-	/** Row-local expressions for which skipping unselected groups cannot suppress a user callback. */
-	static boolean localScalar(QueryModelNode expr) {
-		class Scalar extends AbstractQueryModelVisitor<RuntimeException> {
-			boolean local = true;
-
-			@Override
-			public void meet(FunctionCall call) {
-				local &= QueryEvaluationUtility.isPinnedDeterministicBuiltin(call);
-				super.meet(call);
-			}
-
-			@Override
-			protected void meetNode(QueryModelNode node) {
-				if (node instanceof TupleExpr) {
-					local = false;
-				} else if (local) {
-					node.visitChildren(this);
-				}
-			}
+	/** These expressions only forward a term or check its presence in a standard binding context. */
+	public static boolean canSkipScalar(ValueExpr expr) {
+		if (expr instanceof Bound) {
+			return true;
 		}
-		var scalar = new Scalar();
-		expr.visit(scalar);
-		return scalar.local;
+		// FILTER and OPTIONAL convert a returned term to its effective boolean value. Even a variable
+		// in that position can demand a store's literal decoder and abort the original invocation.
+		return (expr instanceof Var || expr instanceof ValueConstant)
+				&& !(expr.getParentNode() instanceof Filter || expr.getParentNode() instanceof LeftJoin);
 	}
 
 	public static PreparedRestrictionPlan replay(String certificate, TupleExpr node, QueryEvaluationContext context,
@@ -285,9 +272,9 @@ public final class RestrictionCompiler {
 				}
 			};
 		}).withOrderedVariant(childPlan.orderedVariant() != null && (node instanceof Projection
-				|| node instanceof Filter filter && localScalar(filter.getCondition())
+				|| node instanceof Filter filter && canSkipScalar(filter.getCondition())
 				|| node instanceof Extension extension
-						&& extension.getElements().stream().allMatch(e -> localScalar(e.getExpr())))
+						&& extension.getElements().stream().allMatch(e -> canSkipScalar(e.getExpr())))
 								? unaryPlan(certificate, node, context, childPlan.orderedVariant(), sourceSlot,
 										childInput, operation)
 								: null);
@@ -358,7 +345,7 @@ public final class RestrictionCompiler {
 				ordered.open(input, mode == RestrictionBindJoinIteration.Mode.MINUS ? InvocationOwner.forMinus(context)
 						: InvocationOwner.forExecution(context)),
 				ordered.layout().unrestricted(), context,
-				capturer, mode, condition, shared, true, false);
+				capturer, mode, condition, shared, true, false, cost.cacheResults());
 	}
 
 	public static PreparedRestrictionPlan join(TupleExpr node, QueryEvaluationContext context,
@@ -377,7 +364,7 @@ public final class RestrictionCompiler {
 				node.setStringMetricActual("graphRestrictionResidual", "original-witness");
 			}
 			return new RestrictionBindJoinIteration(() -> l.probe(leftFrame), r, rightFrame, context, capturer, mode,
-					condition, minusNames, false, false);
+					condition, minusNames, false, false, false);
 		});
 	}
 

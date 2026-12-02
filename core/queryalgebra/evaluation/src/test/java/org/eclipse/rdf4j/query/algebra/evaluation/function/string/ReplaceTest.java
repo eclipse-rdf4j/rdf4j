@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import org.eclipse.rdf4j.model.Literal;
@@ -42,6 +43,17 @@ public class ReplaceTest {
 	 */
 	@AfterEach
 	public void tearDown() {
+	}
+
+	@Test
+	public void invalidPatternAndReplacementRaiseValueExpressionErrors() {
+		Literal text = f.createLiteral("abc");
+		assertThrows(ValueExprEvaluationException.class,
+				() -> replaceFunc.evaluate(f, text, f.createLiteral("["), f.createLiteral("x")));
+		assertThrows(ValueExprEvaluationException.class,
+				() -> replaceFunc.evaluate(f, text, f.createLiteral("(a)"), f.createLiteral("$")));
+		assertThrows(ValueExprEvaluationException.class,
+				() -> replaceFunc.evaluate(f, text, f.createLiteral("(a)"), f.createLiteral("$2")));
 	}
 
 	@Test

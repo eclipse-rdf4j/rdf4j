@@ -48,13 +48,13 @@ import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
-import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
@@ -325,7 +325,8 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		boolean bodyMayOpenCatalog = namedGraphs == null && hasNestedGraph(graph.getArg());
 		PreparedRestrictionPlan plan = selectorPlan(layout, sourcePlan, seekNames, bodyMayOpenCatalog, null);
 		Var selector = graph.getGraphName();
-		if (!standardBody || !trustedFactory || selector.hasValue() || selector.isConstant()) {
+		if (!standardBody || !trustedFactory || !context.allowsGraphBodySpeculation()
+				|| selector.hasValue() || selector.isConstant()) {
 			return plan;
 		}
 		// Pruning the original catalog needs a pure body. Only bypassing membership requires a statement witness.
@@ -352,9 +353,12 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			}
 
 			@Override
-			public void meet(FunctionCall call) {
-				observable |= !QueryEvaluationUtility.isPinnedDeterministicBuiltin(call);
-				super.meet(call);
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof ValueExpr scalar) {
+					observable |= !RestrictionCompiler.canSkipScalar(scalar);
+				} else if (!observable) {
+					super.meetNode(node);
+				}
 			}
 		}
 		var guard = new Guard();

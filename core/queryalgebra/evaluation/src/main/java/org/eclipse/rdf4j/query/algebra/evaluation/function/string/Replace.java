@@ -101,8 +101,14 @@ public class Replace implements Function {
 				}
 			}
 
-			Pattern p = Pattern.compile(patternString, f);
-			String result = p.matcher(argString).replaceAll(replacementString);
+			String result;
+			try {
+				Pattern p = Pattern.compile(patternString, f);
+				result = p.matcher(argString).replaceAll(replacementString);
+			} catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+				// Invalid patterns, replacement syntax and capture references are SPARQL expression errors.
+				throw new ValueExprEvaluationException(e.getMessage(), e);
+			}
 
 			return QueryEvaluationUtility.createStringLiteralOfSameKind(result, arg, valueFactory);
 		} catch (ClassCastException e) {
