@@ -18408,6 +18408,9 @@ class LmdbSailStore implements SailStore {
 					}
 					StatementMatchIteration matches = new StatementMatchIteration(null, cancellation);
 					matches.buffered = matches.matchInContext(subject, predicate, object, context);
+					if (cancellation != null) {
+						cancellation.checkpointPublishedStops();
+					}
 					return guardSnapshot(matches);
 				}
 				// Stream graph matches from the selected index without materializing their RDF terms.
@@ -18438,7 +18441,7 @@ class LmdbSailStore implements SailStore {
 				@Override
 				boolean advance() throws IOException {
 					while (nextContext < contexts.length) {
-						checkCancellation();
+						pollContextLookup();
 						long context = statementContextId(LmdbSailDataset.this, contexts[nextContext++]);
 						if (context != LmdbValue.UNKNOWN_ID
 								&& matchInContext(subject, predicate, object, context)) {
@@ -18454,7 +18457,7 @@ class LmdbSailStore implements SailStore {
 				implements CooperativeCancellation, IndexReportingIterator {
 			private final RecordIterator records;
 			private final RecordIterator physicalRecords;
-			private final CursorCancellation cancellation;
+			private CursorCancellation cancellation;
 			private volatile boolean cancellationRequested;
 			private volatile boolean cancellationClosed;
 			private long exactRowsMatched = -1;
@@ -18482,11 +18485,7 @@ class LmdbSailStore implements SailStore {
 			}
 
 			final boolean matchInContext(long subject, long predicate, long object, long context) throws IOException {
-				checkCancellation();
-				boolean matched = has(subject, predicate, object, context, nativeSourceObservationForTest, cancellation,
-						this);
-				checkCancellation();
-				return matched;
+				return has(subject, predicate, object, context, nativeSourceObservationForTest, cancellation, this);
 			}
 
 			final boolean recordPointMatch(ExactStatementMatch match) {
@@ -18503,11 +18502,18 @@ class LmdbSailStore implements SailStore {
 				return match.matched();
 			}
 
-			final void checkCancellation() {
+			private void checkLocalCancellation() {
 				if (cancellationRequested) {
 					NativeLmdbQuerySource.checkpointRecordCancellation(cancellation);
 				}
-				checkMatchCancellation(cancellation);
+			}
+
+			final void pollContextLookup() {
+				// Missing graphs consume work even though they never open a physical cursor.
+				checkLocalCancellation();
+				if (cancellation != null) {
+					cancellation.poll();
+				}
 			}
 
 			@Override
@@ -18516,13 +18522,21 @@ class LmdbSailStore implements SailStore {
 					return false;
 				}
 				try {
-					checkCancellation();
+					checkLocalCancellation();
+					if (cancellation != null) {
+						cancellation = cancellation.transferToWorker();
+					}
 					if (!buffered) {
 						buffered = advance();
-						checkCancellation();
-						if (!buffered) {
-							close();
+						checkLocalCancellation();
+					}
+					if (buffered) {
+						if (cancellation != null) {
+							cancellation.checkpointPublishedStops();
 						}
+					} else {
+						checkMatchCancellation(cancellation);
+						close();
 					}
 					return buffered;
 				} catch (IOException e) {

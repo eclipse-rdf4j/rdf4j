@@ -295,6 +295,9 @@ final class LmdbDirectAdjacencyIterator implements RecordIterator {
 		}
 		enterCancellation();
 		if (pos < end) {
+			if (cancellation != null) {
+				cancellation.poll();
+			}
 			pos++;
 			return true;
 		}

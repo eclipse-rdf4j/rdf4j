@@ -27,11 +27,21 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_maxdbs;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
@@ -51,6 +61,9 @@ import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -287,6 +300,64 @@ class LmdbStatementMatchesTest {
 				});
 			} finally {
 				mdb_env_close(env);
+			}
+		}
+	}
+
+	@Test
+	void bufferedMatchDoesNotRepeatFullCancellationChecks(@TempDir File directory) throws IOException {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH, SECOND_GRAPH);
+			try (var dataset = fixture.dataset();
+					var source = mockStatic(NativeLmdbQuerySource.class, CALLS_REAL_METHODS)) {
+				var cancellation = mock(CursorCancellation.class, RETURNS_SELF);
+				source.when(NativeLmdbQuerySource::captureCursorCancellation).thenReturn(cancellation);
+				try (var rows = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT)) {
+					assertTrue(rows.hasNext());
+					clearInvocations(cancellation);
+					assertTrue(rows.hasNext());
+					assertSame(Boolean.TRUE, rows.next());
+					verify(cancellation, never()).checkpointNow();
+				}
+			}
+		}
+	}
+
+	@Test
+	void missingGraphsUseBudgetedPollingUntilExhaustion(@TempDir File directory) throws IOException {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH);
+			Resource[] missing = new Resource[32];
+			Arrays.fill(missing, MISSING);
+			try (var dataset = fixture.dataset();
+					var source = mockStatic(NativeLmdbQuerySource.class, CALLS_REAL_METHODS)) {
+				var cancellation = mock(CursorCancellation.class, RETURNS_SELF);
+				source.when(NativeLmdbQuerySource::captureCursorCancellation).thenReturn(cancellation);
+				try (var rows = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, missing)) {
+					clearInvocations(cancellation);
+					assertFalse(rows.hasNext());
+					verify(cancellation, atLeast(missing.length)).poll();
+					verify(cancellation).checkpointNow();
+				}
+			}
+		}
+	}
+
+	@Test
+	void publishedDeadlineRejectsABufferedMatch(@TempDir File directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH);
+			try (var dataset = fixture.dataset()) {
+				var trip = new AtomicReference<Runnable>();
+				NativeCancellationTestAccess.withTrippableProbeDeadline(trip::set, () -> {
+					try (var rows = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, FIRST_GRAPH)) {
+						assertTrue(rows.hasNext());
+						trip.get().run();
+						assertSame(NativeCancellationTestAccess.probeDeadlineSignal(),
+								assertThrows(RuntimeException.class, rows::next));
+						return null;
+					}
+				});
 			}
 		}
 	}
