@@ -1481,7 +1481,9 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		protected void handleClose() {
 			try (source) {
 				// A match cursor can choose a physical index only when a selected graph is probed.
-				if (matchesOnly && indexReporter != null && reportsLookupTelemetry()) {
+				if (matchesOnly && indexReporter != null && (reportsLookupTelemetry()
+						|| statementPatternForMetrics.isExecutionSummaryEnabled()
+						|| statementPattern.isExecutionSummaryEnabled())) {
 					String indexName = indexReporter.getIndexName();
 					if (indexName != null && !indexName.isEmpty()) {
 						setIndexName(indexName);

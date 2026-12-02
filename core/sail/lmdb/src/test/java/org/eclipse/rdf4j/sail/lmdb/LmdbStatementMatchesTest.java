@@ -43,6 +43,9 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Values;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
@@ -51,6 +54,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBVal;
@@ -64,6 +68,64 @@ class LmdbStatementMatchesTest {
 	private static final IRI MISSING = Values.iri("urn:statement-match:missing");
 	private static final Value OBJECT = Values.literal(42);
 	private static final Value OTHER_OBJECT = Values.literal(43);
+
+	@ParameterizedTest
+	@ValueSource(ints = { 0, 1, 2 })
+	void highDegreeMatchesUseTheSelectiveTripleIndex(int graphCount, @TempDir File directory) throws IOException {
+		try (Fixture fixture = new Fixture(directory, true)) {
+			Value last = Values.literal(1023);
+			try (var connection = fixture.repository.getConnection()) {
+				connection.begin(IsolationLevels.NONE);
+				for (int i = 0; i < 1024; i++) {
+					connection.add(SUBJECT, PREDICATE, Values.literal(i), FIRST_GRAPH);
+				}
+				connection.add(SUBJECT, PREDICATE, last, SECOND_GRAPH);
+				connection.commit();
+			}
+			fixture.buildAdjacency();
+			Resource[] contexts = switch (graphCount) {
+			case 0 -> new Resource[0];
+			case 1 -> new Resource[] { FIRST_GRAPH };
+			default -> new Resource[] { FIRST_GRAPH, SECOND_GRAPH };
+			};
+			fixture.materializations.set(0);
+			try (SailDataset dataset = fixture.dataset();
+					var rows = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, last, contexts)) {
+				assertNotNull(rows);
+				assertSame(Boolean.TRUE, rows.next());
+				var reporting = (IndexReportingIterator) rows;
+				assertEquals("spoc", reporting.getIndexName());
+				if (graphCount != 1) {
+					assertSame(Boolean.TRUE, rows.next());
+				}
+				assertFalse(rows.hasNext());
+				assertEquals("spoc", reporting.getIndexName());
+				assertEquals(graphCount == 1 ? 1 : 2, reporting.getSourceRowsMatchedActual());
+				assertEquals(0, fixture.materializations.get());
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = Explanation.Level.class, names = { "Executed", "Timed", "Telemetry" })
+	void executionPlansIdentifyTheIndexUsedForMultipleDefaultGraphs(Explanation.Level level,
+			@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, false)) {
+			fixture.add(FIRST_GRAPH, SECOND_GRAPH);
+			try (var connection = fixture.repository.getConnection()) {
+				var query = connection.prepareTupleQuery("""
+						SELECT * FROM <%s> FROM <%s> WHERE {
+						  VALUES ?n { 1 2 }
+						  BIND(IRI(IF(?n = 1, "%s", "%s")) AS ?s)
+						  ?s <%s> "42"^^<http://www.w3.org/2001/XMLSchema#int>
+						}
+						""".formatted(FIRST_GRAPH, SECOND_GRAPH, SUBJECT, MISSING, PREDICATE));
+				var patterns = StatementPatternCollector.process((TupleExpr) query.explain(level).tupleExpr());
+				assertEquals(1, patterns.size());
+				assertEquals("spoc", patterns.getFirst().getIndexName());
+			}
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
@@ -127,9 +189,14 @@ class LmdbStatementMatchesTest {
 			try (SailDataset original = fixture.dataset()) {
 				try (var point = original.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT)) {
 					assertNotNull(point);
-					assertEquals("direct", ((IndexReportingIterator) point).getIndexName());
+					var reporting = (IndexReportingIterator) point;
+					assertEquals("direct", reporting.getIndexName());
 					assertSame(Boolean.TRUE, point.next());
 					assertFalse(point.hasNext());
+					assertEquals("direct", reporting.getIndexName());
+					assertEquals(1, reporting.getSourceRowsScannedActual());
+					assertEquals(1, reporting.getSourceRowsMatchedActual());
+					assertEquals(0, reporting.getSourceRowsFilteredActual());
 				}
 				fixture.add(FIRST_GRAPH, SECOND_GRAPH);
 				assertMatches(original, OBJECT, 1);
