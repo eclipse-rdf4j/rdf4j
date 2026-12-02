@@ -1,6 +1,6 @@
 > Historical implementation roadmap. Descriptions of retired synopsis, query-index, materialization, and migration paths below are historical evidence, not supported configuration or current behavior. See [the current LMDB estimation guide](../../core/sail/lmdb/README.md) for the surviving V2, quad, and cold-filter systems.
 
-> Active implementation (updated 2026-11-07): [unify Cascades, native strategies, and LMDB/adjacency physical costing](#2026-11-06-unified-physical-costing-implementation-plan). Upstream main is merged at `2007a9fdbb83eed79047d4cec0696c49ec1c20f8`; the user's uncommitted implementation and this plan are restored. Native-local selector improvements are reusable inputs to the roadmap, not completion of its shared planning/execution contracts. Earlier measurements remain historical evidence, not validation of the merged implementation.
+> The [unified physical costing implementation](#2026-11-06-unified-physical-costing-implementation-plan) now runs on merge `9eab15f250fb19bfa6915c37aef3e119dd025b70`, whose second parent is upstream main `d645d1d8413768329be1c21ad035377574ae3648`. The [November 28 qualification](#november-28-qualification-of-the-assembled-planner) identifies the source and workload for each comparison. Planner integration changes are in the working tree.
 
 # Build the complete Frontier and Cascades query optimizer
 
@@ -48,6 +48,19 @@ rewrite.
 
 ## Progress
 
+- [x] (2026-11-27 through 2026-11-28) Connect selected LMDB physical access to execution, cache replay,
+  native consumers and the reader that opens each cursor. The dated implementation sequence at the end
+  records the reproduced cases and the revisions to the design.
+- [x] Connect the remaining native strategies identified in the November 28 review. The term-domain GROUP,
+  metadata context count, constant-key ORDER, keyed subquery and overlapping CSR row producers now
+  contribute guarded forecasts. The executor reports the actual winning alternative.
+- [x] Finish the local planner qualification campaign. Compare the costs, plans and results
+  with the frozen original across 14 themes and 13 queries per theme, including the five
+  experimental themes. The dated qualification records the 19 full-size noncompletions,
+  the smaller semantic controls, the timing comparisons and the module survey.
+- [ ] **[in_progress] Qualify remaining deployment-scale workload limits.** The local evidence
+  covers the completed cells and sampled workloads. The broader roadmap still needs the
+  19 unresolved full-size results, held-out accuracy and physical 100M–1B scale measurements.
 - [x] (2026-11-06) Inspect current physical costing boundaries and design the unified implementation phases.
   The dated section below is the active plan for this scope; historical unchecked milestones remain obligations
   where applicable, rather than instructions to restore retired systems.
@@ -463,7 +476,7 @@ rewrite.
 - [x] (2026-11-06 13:40Z) Observe the smallest physical-quantity regression before production changes. `PackedDeclaredQuantityReplayTest#composingAChildDoesNotInventAnUnknownSeekCount` ran one test with one expected failure because an unknown seek count became known during composition. Offline Maven first lacked the Surefire JUnit provider; an online retry reached the test. Retained report and exact commands are in `initial-evidence.unified-costing-20261106.txt`, with full logs under `/private/tmp/rdf4j-unified-costing-regression-20261106T133509Z/`.
 - [x] (2026-11-06 13:49Z) Observe the independent dependent-subquery pricing regression. `PackedPhysicalCostContractTest#dependentSubqueryObjectiveIsNotRepricedAsSourceRows` ran one test with one expected failure: objective 1110 instead of 210 when a tenfold source price was applied again to an already-priced subquery. Evidence is appended to `initial-evidence.unified-costing-20261106.txt`, with retained reports and logs under `/private/tmp/rdf4j-unified-objective-red-20261106T134457Z/`.
 - [x] (2026-11-06) Observe a selected-prefix access counterexample after updating its mocked read-selection fixture to model the current session contract. `LmdbPackedRepeatedVariableAccessCostTest#selectiveConstantOutsideThePrefixDoesNotShrinkTheScannedPopulation` ran one test with one failure and no errors: the prefix population is 97 while the complete-pattern logical result is 1. Later source inspection showed `LmdbRecordIterator` can skip residual-mismatch runs, so the test's original expectation that exactly 97 entries are visited is not established; it must be corrected against real traversal and seek evidence. The original fixture setup error and diagnostic red are preserved under `/private/tmp/rdf4j-lmdb-access-regression-20261106T135557Z/` and `/private/tmp/rdf4j-unified-costing-final-regressions-20261106T141102Z/01-access/` respectively. The candidate LMDB correction is provisional until it represents that distinction honestly.
-- [ ] **[in_progress] Unified phase 1:** add real structural region-coverage/work-once, typed-outcome, shared-budget
+- [ ] **Unified phase 1 qualification history:** add real structural region-coverage/work-once, typed-outcome, shared-budget
   reservation/cleanup and zero-optional executable-fallback contract tests, then a behavior-preserving adapter. Keep
   existing scalar models and selection behavior compatible; review each substantive slice before expanding it.
   Current review follow-up: qualify the scoped invocation and VALUES corrections against the affected selections.
@@ -7280,3 +7293,1149 @@ the state of cache-validity step 2 (phase A built and reviewed in a private copy
 design open, phase B not specified in detail yet), and three decisions. Unified phase 1 stays the only item in
 progress; the original phase-1 exit slices (recognition purity, budget-charging gaps, dimension mapping and algebra
 laws, inactive LMDB provider conformance, nested-context design) are still not started.
+
+## Implementation sequence for the November 27 working tree
+
+
+Start from the normal query entry at `LmdbQueryOptimizerPipeline.computePlan`. The packed planner estimates a
+logical expression and picks its implementation. Materialization turns the winning packed tree into RDF4J query
+algebra. The native compiler uses that tree to prepare cursor and operator openers. A user must be able to run
+the same query twice and inspect which index or algorithm won, which actually opened on each reader, and what
+happened when availability changed. Existing aggregate, row and path binders have different requirements and
+can depend on bindings that first become available during execution.
+
+First run `LmdbUnifiedPhysicalPlanningTest` and `LmdbPhysicalRecipeBindingTest` using the repository mvnf runner.
+Use the existing configured index descriptions and snapshot-qualified Frontier estimates to compare physical
+access work in the LMDB cost session. Carry the winning index as typed execution intent through packed metadata,
+materialization, and cloning. Validate it on the execution reader before opening it. Report the actual source
+from the cursor. Cover nesting, missing evidence, context restrictions, binding changes and replay. Preserve the
+existing access path for a query with no executable selection. Use the two repository tests to check a complete
+bag and the actual cursor separately.
+
+Next audit each physical region family against its existing native proposals. Lift recognition and price evidence
+that is available before execution into the packed decision. Retain a guarded decision for a capability that
+depends on runtime bindings or resources. Reuse its binder and fallback order. Include adjacency and ordinary
+indexes in a common comparison when both can serve the same reader, graph and result order. Verify complete
+query results across native, generic and mixed nesting. Run the matched planning and full-query measurements
+specified in phase 8 above before drawing performance conclusions.
+
+Mayer and colleagues derive join-size bounds from correlation statistics. The LMDB planner records
+which join columns and data population a bound covers, and carries the expected physical cost separately.
+[CorrBound, SIGMOD 2026](https://doi.org/10.1145/3786633).
+
+Jiang, Wang and Koch describe a compact representation of possible join trees for acyclic queries.
+In RDF4J, packed alternatives let providers compare the physical structure they can consume within a
+work budget. Extending the paper's algorithm to nullable SPARQL operators would also require a proof
+that each proposed reordering preserves unbound variables and multiplicity.
+[Succinct Structure Representations for Efficient Query Optimization, SIGMOD 2026](https://arxiv.org/abs/2603.15465).
+
+The first live test ran one method with one failure and six failed assertions. The result bag matched but the
+planner did not report competing candidates, quotes, or the selected and executed index. See
+`initial-evidence.planner-red-20261127.txt`. A comparison of the current paths also found that adjacency
+arbitration uses the actual parameter values and a reader-local capability check. The implementation sequence now
+includes two access contracts. A B-tree-only reader can bind a selected permutation directly. When adjacency is
+available, a conditional plan can name the winning B-tree permutation for its relational arm and test the
+adjacency alternative on the actual reader. Both contracts must validate the priced binding mask and preserve
+range, filter, and encounter-order requirements. A changed binding mask should trigger attributed fallback.
+The same physical recipe can be replayed without retaining a cursor or a transaction.
+
+The isolated price-reversal test reproduced a second failure on the frozen baseline. With two indexes sharing
+the predicate prefix, the reader returned two rows for either price schedule; the chosen index stayed `pocs`
+when the second schedule favored `posc`. Cached replay independently failed with no selected recipe. Reader
+review showed that both fixed and adaptive cases can use one execution meaning: name the chosen B-tree permutation
+for the LMDB arm; let the actual reader admit snapshot-qualified adjacency. This avoids storing another
+mode on every statement.
+
+For the first nonleaf implementation use a scalar COUNT over a statement pattern. Check keyless grouping, assured
+aggregate arguments, occurrence scope and exact reader capability before quoting the whole covered region.
+The ordinary alternative includes the cost of consuming the input. A reader-supported metadata count can replace
+that input work altogether. A low/high range for an LMDB page count describes a different operation from one
+metadata lookup. Store the selected implementation and variant on the group and validate the reader when opening
+it. Native row, census, and compiled group alternatives can also be eligible; preserve their competition when the
+available evidence does not establish a fixed choice. Check a losing case, grouped or DISTINCT rejection,
+cache replay and the positive cold repository query. Extend to other families after the end-to-end receipts agree.
+
+The first integrated source passed the quick install and 160 focused packed recipe, cost and replay tests.
+In the LMDB selection, 51 of 54 tests passed. The cold statement query and the index price reversal now pass.
+The remaining failures exposed three distinct boundaries: cached selection after a commit, source arbitration
+when adjacency competes, and a group-level implementation for predicate COUNT. The first snapshot and its
+reports are retained in `post-evidence.planner-green-lmdb-first-20261127.txt`. Add plane-specific storage prices,
+optional-work refusal and generation-scoped catalog reuse controls before the performance comparison.
+
+The second round of tests isolated a refresh defect. The served plan had version 2, lookup outcome
+`USE_AND_REFRESH`, a descriptive index and no executable index. A detached planner had been built with a
+generic evaluation strategy. Recreate the initiating engine policy on the refresh reader and include its
+capabilities in cache identity. Exercise a forced query against a populated automatic family. The isolated
+LMDB controls also caught incorrect explicit-plane pricing, optional index enumeration consuming mandatory
+planner work, and overwriting actual access history on correlated executions. The first-candidate reports are
+in `post-evidence.planner-green-followups-first-candidate-20261127.txt`.
+
+The native engine already ranks proposals at five dispatch sites. Generalize the input to that ranking so a
+detached offer uses the same candidate identity, cost units, bounds and selection rules as its live counterpart.
+Keep resource acquisition with the reader that binds the selected occurrence. The next query is a grouped count
+with a variable predicate, where a predicate directory or prefix-run access can avoid reading each statement.
+A forced, resource-dependent or incompletely priced decision needs its existing execution guard. A hard winner
+requires a comparison against all substitutable eligible alternatives under the same consumer requirements.
+The existing row, order, grouping, interior join and path implementations still require individual qualification
+through the normal query entry. Preserve generation, read-plane and predicate proof identity for every new offer.
+
+One ROW registry entry previously retained only the first eligible batched join. Merge admission therefore hid
+hash from the selector on a common many-to-many query. Expose both proposals with stable variant names, preserve
+the shared batch family and its consumer costs, and prove that each opener reproduces the same 2,000-row result
+bag. Also compare the adjacency aggregate against the predicate index for scalar COUNT. For both families,
+compare costs using the source operations and native startup price each implementation actually incurs.
+
+Groß, ten Wolde and Boncz show how factorized aggregation and multiway joins can make an adaptive decision
+using measurements collected while building a hash table. For RDF4J a similar adaptive choice requires a
+common preparatory operation and a binding-safe handoff to either executor. Planning must price that preparatory
+operation once and record the arm that runs. [CIDR 2025 paper](https://duckdb.org/library/factorization/).
+
+On November 28 the second integrated quick install passed across 125 modules. Its first cache-audit regression
+showed an identical structural signature for streaming and materializing GROUP implementations. Compare the
+detached provider, strategy and variant on each occurrence and the required binding mask on each selected index.
+Keep evidence counters out of plan identity. The grouped predicate census also reproduced a missing physical
+choice. For the native join ladder, validate the interior batch consumer separately from the root row consumer.
+When merge and hash are both legal, the same physical proposals should reach the ranker with each consumer's
+own materialization requirement. A count of joined output tuples is necessary to price the batch writer. Verify
+the planned counts against actual input reads and emitted rows, and compare ordered sliced queries in encounter
+order. The measured accesses to date establish correctness cases; comparison of matched performance runs remains open.
+
+The current guarantee provider supplies monitored RDF term domains for predicate objects. Frontier subject
+population and fan-out observations can price an access or a join. They justify eliminating a solution only
+when an exhaustive source for the same snapshot proves that exclusion. Existing mutation and UNION tests
+exercise this distinction. Grouped wildcard execution adds another unit of work to the comparison: a weighted
+reducer can process one node-predicate pair representing several statements. Use a proven pair population for
+that producer; reserve the statement population for implementations that have to read each statement.
+
+Both bounded-heap sorting and full sorting are legal for a safe ordered slice. The current native fallback picks
+one from capacity alone. Rank the two physical offers alongside the existing order specialists. For a fused
+unary region, the backend identifies the covered operations and the source relation at its lower boundary.
+Compose the local price with the actual chosen boundary winner in the memo. Use that same edge for cache
+revalidation. This avoids pricing the old full sort again or freezing a descendant's cold price in a cached plan.
+Check result order, retained memory, both forced implementations and a price change on the input boundary.
+
+The frozen-build reprice test failed in five cases with the same scalar cost: changing the selected index,
+gaining or losing an executable index, changing its required bindings, or changing the sort variant.
+Validate each retained recipe's executable selection against its repriced cost event. A change in the number
+of competing offers is harmless when the same implementation remains selected. The separate direct and paired
+reader tests for predicate domains will distinguish the stored fact from its availability to a prepared query.
+General row planning requires pure offers: an estimate must not compile a kernel, reserve memory, or open an
+execution cursor. Bind a detached choice on the executing reader and record any runtime eligibility change.
+
+Pang et al. model inverse traversal, closure and joins in a common algebra and compare equivalent plans.
+For an RDF4J reachability test with both endpoints supplied, forward and reverse expansion return the same
+truth value. Their first frontiers can have very different sizes. Price both from the same predicate plane
+and graph domain, preserve the checked implementation of inverse and alternative edges, and measure the
+executed direction. The positive-length same-endpoint case still requires a cycle. When bidirectional
+adjacency is available, its exact reader qualification and early-termination behavior remain part of
+the physical decision. [VLDB 2026 paper](https://www.vldb.org/pvldb/vol19/p2686-pang.pdf).
+
+Frozen comparisons attributed nine predicate proof failures and two bushy hash cases to the baseline.
+Indexed COUNT, two grouped OPTIONAL cases and one filtered merge case passed on that baseline and failed
+in the integrated snapshot. The domain table becomes authoritative when deferred post-ready publication
+finishes. Tests that require that authority now wait on its actual completion. An ordered consumer must
+validate the full varying-key sequence of a selected B-tree, including ties. Measure filtered merge and
+hash on the same bag before interpreting an automatic route change. Retained probe tests reproduced
+zero repositions for three correlated opens.
+
+The first general ROW implementation carries qualified Frontier counts and a guarded execution program.
+An inclusive price at the memo parent needs the selected physical child order and join implementation.
+Supply them from the winning child for each candidate. Record that input in the cost event so repricing
+cannot silently revert to the written logical order. Refresh the detachable arm prices on certification
+and compare their exact execution guards independently of price or candidate counts.
+
+The next candidate compiled 685 packed-evaluation production sources and 890 LMDB production sources.
+For the following candidate the cost provider now requests a compact physical child only for a covered
+unary region. The cost event carries its actual preorder, source occurrences, join implementations,
+selected index names and lookup masks. A replay sees the same coordinates; a wider or exhausted search
+can decline this optional input. Test the ROW binder and the parent objective against these coordinates.
+At the weighted join interior the consumer's demand for scalar slots determines whether grouped payloads
+can retain multiplicities or must be expanded. Charge expansion where it occurs and test the same bag.
+
+Path planning also needs to distinguish a configured bidirectional feature from available forward and
+reverse adjacency views on the reader. The implementation checks a direct forward edge before expanding
+the smaller frontier. Include that work and the cost of obtaining the views in the comparison. A pinned
+B-tree-only reader can choose between forward and backward traversal without attempting to acquire them.
+
+Bläsius and Wilhelm analyze the instance properties under which two-sided breadth-first search gains
+from expansion on both sides. For this engine the price depends on the starting degree, subsequent frontier
+growth and which adjacency views the reader can obtain. Use these as cost observations. The path operator
+continues to establish reachability by following the actual edges. [JCSS 2026 paper](https://publikationen.bibliothek.kit.edu/1000190944).
+
+The frozen candidate passed 191 packed-planner tests. Its first 312 LMDB tests had 19 failures and one error.
+Six complete unified-planning queries and all 15 monitored-range cases passed. Recheck the remaining
+failures against the same pre-change production classes. The ORDER BY tests expose two distinct obligations.
+A priced heap or sort must be attached to the slice seen by the native compiler. A factorized sort must also
+deliver the ordering required of rows that tie on the explicit keys. A sealed projection orders those ties
+by the visible bindings, which can vary during expansion of a factorized branch.
+
+The selected input frame is optional work. Charge array growth while both old and new buffers are live, and
+hash the actual nodes during capture so replay can compare shapes without traversing spare capacity.
+For named partitions, the reader must qualify the split boundaries against the generation and permutation
+that will consume them. A cheaper index would give incorrect range cuts if the split coordinates came from
+another permutation. For a bound property path in a fixed graph, only the adjacency arms incur work reading
+and discarding off-graph neighbors. A B-tree lookup can use its own graph constraint.
+
+Forced merge and hash delivered the same 29 rows on the placeable-filter fixture. Merge read 1,261 cursor
+records and made 647 positioned seeks; hash read 781 and made 254 seeks. The observed medians were
+11.39 and 11.26 milliseconds. Retain forced coverage of the filtered merge implementation while allowing
+the automatic plan to choose a cheaper eligible rival. Comparing the complete pre-change explanation suite
+attributed four of five failures to the original checkout. The new failure omitted the selected index from
+the native pattern description despite its presence on the physical statement.
+
+A telemetry query read 512 input rows and emitted three after sorting, offset and limit. Its packed root
+still predicted 512 output rows. A separate core test reproduced the defect for six nested windows, all
+priced at the 23 rows supplied to their innermost input. Apply a window to its selected child's cardinality
+for a single invocation, retaining the separate input demand of its sort. A combined outer population cannot
+generally determine how many rows survive OFFSET per correlated execution. For ordered joins, retain a
+guarded sort program carrying the selected child's row forecast into the live comparison with factorized
+and compiled producers. Compare full bags and sorted sequences independently.
+
+The native selector compares calibrated times, but some of its winning offers entered the memo as an
+unweighted sum of operations. Exercise an inclusive count and a local sort through the normal entry point.
+Price each complete native offer in the packed model's documented additive row-work unit, using the
+existing interpreted-row coefficient as the reference. Keep visits, seeks, peak memory and output rows
+independent of this conversion. An unresolved bind-time arm retains its ordinary fallback price. Repricing
+must preserve both the selected child's contribution and the uncertainty of the native quote. A scalar
+provider also needs to be able to ask its session adapter for an authenticated selected input.
+
+The 801-test LMDB run preserved all 344 indexed-count cases. It exposed a certified one-edge path priced
+at two breadth levels and an adjacency UNION whose projected bag lost its producer contract. Separate tests
+observed a native COUNT quote of 46.67 interpreted-row units entering the memo at four units and a local
+sort quote of 959.28 entering at 2,222.44. Compose the selected sort's producer as a separate child, retain
+the precise program in the physical feedback key, and price an ordinary blocking sort using the ROW producer
+that would actually run. Avoid constructing intermediate BindingSets that the executor only produces after
+sorting. Check the compact price and the operations again with frozen builds and matched benchmarks.
+
+The projected UNION also exposed a boundary in the physical catalog. The packed callback can currently
+price emitting the complete bag while an ordinary cursor and a factorized producer still compete downstream.
+Extract the pure quote and guard declaration from the existing native offer registrations. Both planning
+and binding should refer to the same executable arm names and the same formulas. Construct the quote from
+the selected physical child, scope, bindings and demand within the query's search budget. The execution
+reader owns cursors, reserved workers and live page views. A missing fact keeps the arm conditional and
+explicitly unpriced until bind. Begin with the projected UNION and verify that turning off factorization
+removes that arm from both comparisons. Use that contract to migrate the remaining registrations.
+
+The first complete packed evaluation run exercised 1,920 cases. Six failures involved tuple-function
+output assurance. Four reproduced against the original snapshot, including an incorrect correlated
+MINUS rewrite that raised `variable already bound: shared`. Model a nullable output as possible on every
+plan and assured only for an accepted row with a fixed result constraint. Check algebra, transfer masks,
+API-folded values and the ordinary and selected result bags against the existing regressions.
+
+For keyed aggregation, compare the native table and the ordered reducer against a single reader and
+record each local price separately. A monitored subject or object population may supply the group
+forecast for the corresponding input. Cursor order, reducer encounter requirements and distinct
+membership still determine whether streaming is executable. Preserve the selected access cost when
+composing a local reducer. If an alternative changes the cursor, qualify the alternate source cost
+before using it as the incumbent.
+
+An ordered factorized producer can replace both the layout of its input and the sort. Compare its inclusive
+cost to the exact selected producer plus the ordinary sort. The cost callback needs the total objective of
+the selected physical occurrence, including during detached revalidation. Exercise a nested ORDER and scan
+whose independent costs change on replay. The fused slice must compare the current scan price while its
+ordinary competitor observes the complete current ORDER cost. Missing occurrence or event evidence makes
+the price unavailable. Carry the same scoped contract into aggregation of repeated UNION branches and
+check cold estimates, live registration, result bags and factorization-disabled behavior.
+
+The keyed COUNT test passed after comparing the storage-qualified table and stream reducers. Its eight
+groups match the observed vendor population over 36 statements. The repeated UNION test reproduced a
+separate omission. Both modes delivered three groups of ten, but the cold plan had no producer prices.
+Share the verified ordered list of UNION scan occurrences between ROW and GROUP, preserving repetitions.
+Price each eligible producer with its row processing, scans, opens and table reductions. During binding
+verify the actual group keys and COUNT channels as well as all underlying reader and slot guards. Keep
+the narrower keyed reducer and the decomposable UNION quotes as different source contracts.
+
+The current verification step is the fresh integrated build and paired performance measurements.
+Exercise the occurrence objective with changing costs during cache replay, the two GROUP fixtures, and
+ORDER with complete tie and output checks. Run broad core and LMDB suites on the same compiled snapshot.
+Report measured planner and end-to-end costs together with result counts and preserved baseline failures.
+
+Comparing two group reducers also requires pricing a change of permutation. On the keyed COUNT fixture,
+both directions returned the complete eight groups, but the plan lacked a total for the table and its
+selected input. Compare the alternate permutation only after checking that both readers cover the
+same lookup, including graph, range and equality constraints. Exchange the measured traversal component
+and retain the other contributions to the selected child's objective. An incomplete source price leaves
+a reducer-local comparison.
+
+One shared ranker now needs to handle a reducer-local quote and a separately priced child against an
+inclusive alternative. A test with a cheap reducer and an expensive input picked the reducer when it
+ignored the input. A child's forecast can change the expected cost without proving a timing ceiling,
+including when its expected cost is zero. In the ORDER case retain the concrete priced sort arm as well
+as the adaptive execution choice. See the three frozen failures under
+`.mvnf/workspaces/planner-engineering-reds-20261128/artifacts/engineering-reds-3focus-20261128/`.
+
+Review of the storage boundary also identified cases where the selected B-tree and direct adjacency
+are both available. Bring the shared source comparison into the parent plan wherever the reader's
+snapshot-qualified facts can price both. Keep data-dependent sampling and cursor acquisition with
+the bound reader. Qualify aggregate-tail demand and source comparisons with complete bag controls.
+
+The statement-source comparison needs to coexist with the selected B-tree permutation. On a frozen
+build attaching the chooser erased the independently guarded index (expected `posc`, observed null).
+The declaration now holds both. A materialized scan, clone and detached recipe retain the named mask
+and source program. Parent regions see the selected program on the specific physical input occurrence.
+Replay can refresh its prices and search counts, while a changed executable guard invalidates the
+certificate. Verify source receipts independently of the planned B-tree alternative, particularly for
+an IR producer that opens adjacency directly.
+
+A matched preliminary run on LIBRARY query 5 used the original frozen production classes and the
+fifth integrated build with identical JMH benchmark bytecode. The cold planning p50/p95 moved from
+111.935/118.673 ms to 119.407/130.154 ms. Allocation moved from 115,935,507 to 116,250,433 B/op.
+The repeated end-to-end query checked the same result and count binding. P50/p95 moved from
+0.941/1.898 ms to 0.793/1.815 ms, with allocation at 2,331,689 and 2,328,815 B/op respectively.
+Most measured end-to-end invocations used the pipeline cache. These are one-fork, five-second
+measurement windows on an intermediate build. Repeat and vary query shape before attributing timing
+changes to the additional physical planning work.
+
+Research on hybrid binary and worst-case-optimal join execution compares hash and sorted
+implementations of both families. CompactLTJ evaluates different RDF access structures for the
+variable-at-a-time intersection itself. For this engine, an intersection candidate needs the
+actual availability and work of its ordered adjacency runs, the driver population, duplicate
+multiplicity, and the consumer's output demand. Comparing only the final cardinality would hide
+the cost of a binary plan's intermediate rows and the cost of building or opening the intersection
+indexes. [Unified binary and WCOJ architecture, 2025](https://arxiv.org/abs/2505.19918).
+[CompactLTJ, VLDB Journal](https://link.springer.com/article/10.1007/s00778-025-00945-5).
+
+The packed parallel producer already knows how to count partitions from metadata on a selected
+input. A nested UNION adds its arms, including repeated branches. JOIN and OPTIONAL partition their
+left input. The count of output bindings alone cannot establish the number of root morsels. Reuse
+that structural calculation for planning. Separate the configured maximum, the worker count offered
+by the pool, and the worker group the opener actually acquires. Compare the serial fallback with the
+parallel producer at the quoted worker count, using the same startup, stream, and consumer costs
+as binding. On a change of worker availability, use the price for the granted count or decline the
+parallel arm. Check the complete multiset and receipts for enabled, disabled and constrained capacity.
+
+The LMDB B-tree root producer first scans its predicate, builds a table of distinct root IDs and sorts
+the keys. Its workers then probe the dependent endpoint. A quote for one flat pass through each
+UNION branch cannot price this implementation. Reuse the factor-tree's per-edge work and model
+the root preparation before applying worker speed-up. The raw table and serial flat projection
+must actually open their qualified flat cursors when they advertise that access. A group with
+worker-local partial tables also has to merge those tables after the workers drain their input.
+
+The first physical regressions verified the complete repeated-branch bags, then failed because
+the ROW and GROUP registries had no worker price. A separate test measured an omitted 9,000 hash
+input operations and 34,652.24 units of distinct-key sorting before the first row. The shared
+factor-tree quote now distinguishes setup of the whole input from work that can be divided among
+workers. Review identified two more tests. Multiple aggregates sharing a projection share input
+traversal but have separate accumulator state. A worker readiness failure in one UNION branch can
+also substitute an ordinary job for the priced partition. Verify the actual partial-table merge
+and recheck each accepted branch before starting its workers.
+
+The November 28 integrated reactor compiled all 125 modules, including 1,844 LMDB test sources.
+Its parallel COUNT test produced the correct per-vendor counts for the repeated UNION branches.
+Adding an assured COUNT channel to COUNT(*) left the quote unchanged at 3,553,684.148776939 ns.
+Another reproduction admitted a retained worker proposal after one of its branches lost its root.
+The two faults concern different stages. Use the executor's projection requests and update channels
+to price shared traversals and worker-local accumulation. At open time, validate the actual split
+before borrowing sibling readers and submitting work. For a cyclic GROUP, qualify the ordinary
+table, factorized tail and weighted leapfrog proposals in one comparison wherever each can serve
+the selected input. A doubled graph edge must contribute its full multiplicity even when one
+frontier tuple represents both observations. The three initial failures are under
+`.mvnf/workspaces/planner-parallel-pricing-reds-20261128/artifacts/parallel-pricing-reds-20261128/`.
+
+Detached refresh diagnostics on the same compiled snapshot found the failed publication guard.
+The worker reported `detached refresh predicate-range evidence changed during packed planning`.
+Check any assumptions already embedded in the incumbent on entry, capture the worker's paired
+read identity, and compare that identity again before publishing a challenger. The wildcard
+fixture now reaches the physical assertion on its ready store and returns the expected bag.
+Qualification still requires its prefix and payload mode to agree with the guarded live opener.
+
+The subsequent CSR integration test exposed a memo-level dependency. Its projection selected a
+seven-node child containing a five-key predicate-domain VALUES anchor. Tracing provider calls
+showed that the alternative three-pattern triangle never reached the parent's physical refinement.
+The anchored child can be cheaper in isolation while the original child enables a cheaper parent
+implementation. Preserve parent-observable legal child alternatives for a provider that requests
+their physical shape. Account exploration and retained continuations under the existing request
+budget and report incomplete search when the alternatives cannot be compared. A provider whose
+cost depends only on published child properties can retain the cheaper path under those properties.
+User-authored VALUES remains a real input with its multiplicity, partial bindings and restrictions.
+
+Li et al. study the corresponding problem for join and sort order. A more expensive merge join
+can deliver an order that saves work at its parent. Their optimality result relies on explicit
+conditions on operators and costs. In LMDB, a parent's eligibility for leapfrog or a factored
+producer can likewise change with the child's shape. An exact comparison therefore needs either
+that observable property in the memo key or separate candidates until the parent has priced them.
+[Li et al., VLDB Journal, 2025](https://doi.org/10.1007/s00778-025-00906-y).
+
+The full query-evaluation suite on the November 28 02:46 UTC build ran 7,856 tests. Original-snapshot
+comparison reproduced 112 failures and 53 errors. Nine additional failures in three classes passed on
+the original snapshot. For correlated execution, distinguish a composed right-hand subtree price
+from evidence for the access that actually consumes a left binding. For the deadline case, at the
+tenth work unit the projection's join region already retained a complete winner with a finite cost
+of 15,291,837,761. Its DP arena still had no full-set state. The deadline probe must also recognize the
+published region winner. Verify the original budget and first-priced-plan behavior without altering
+the test clock. Candidate and original reports are under
+`.mvnf/workspaces/planner-final-core-full-20261128/artifacts/final-core-evaluation-suite-20261128/`
+and `.mvnf/workspaces/planner-original-core-extra-20261128/artifacts/core-original-extra-attribute-20261128/`.
+
+The revised deadline and the seven written-access regressions pass their focused comparison.
+The parent-observation controls distinguish three cases. A consumer may favor a locally dearer
+join order. A correlated consumer may prefer opposite drivers in different inherited binding
+scopes. When the provider's work allowance cannot supply a required input, the result must carry
+an incomplete comparison. All six focused cases passed in the private November 28 observer build.
+On the forced native leapfrog path, a folded VALUES access hid two edges of a triangle. Recover
+the stored edge together with the exact membership check and preserve each real VALUES row's
+multiplicity and partial bindings. The native differential controls include duplicate values,
+UNDEF, streaming, parallel execution and repeated edges.
+
+The whole LMDB unit run on the earlier reactor completed 5,894 tests with 86 failures, 20 errors
+and 14 skips. Attribute each failed case with the candidate test bytecode and original production
+classes. For a two-pattern BGP inside a batch consumer, a single read plane with a configured
+predicate/subject permutation can supply both inputs in join-key order. The native batch opener
+already compares that merge with an independent hash. Extend packed planning to compare them
+using the actual two ordered scans, keys, input and output work, and the receiving batch demand.
+Ordered-run limits and their execution fallback still belong to the reader. A regression must
+verify the complete nested result bag, each finite price, and the programs the batch opener sees.
+
+Two original-versus-candidate reproductions identified a semantic boundary for predicate proofs.
+On a seven-edge chain ending at s7, the generic planner retained just s6 for the transitive
+predecessor query. The original planner and native executor returned all seven predecessors.
+The reader correctly reported that s6 was the sole direct predecessor of s7. The path iterator,
+however, reuses its edge expression with a new frontier endpoint on every step. Exclude each
+enclosing path's replaceable endpoints from stored proof destinations and conditions while
+encoding its step. Keep the occurrence distinct from an ordinary scan that can use the s7 fact.
+Regression coverage includes inverse traversal, zero-length matches, repeated sequences, nested
+paths and a UNION that uses the same statement for an ordinary lookup. The pre-change reports
+are in `.mvnf/workspaces/planner-root-property-candidate-20261128/` and
+`.mvnf/workspaces/planner-root-repeated-candidate-20261128/`. Matching original runs passed.
+
+In the index-price compatibility fixture, the observed cursor still visits two sequential rows,
+opens once and seeks once. Derive its expected price from the configured explicit POSC index
+profile, including the random-seek work, and check both work and objective. For forced adjacency
+engagement tests, use one provably absent statement and one populated statement. The absent
+case should open no cursor, and the populated case should execute the advertised physical path.
+
+The path review also found an independent cardinality error when a traversal's starting IRI
+equals its predicate or graph. The pre-change executor included a decoy node. Use the same
+role-aware endpoint substitution in generic execution, packed proof seeding and native path
+admission. Preserve a fixed predicate and active graph as the frontier advances, and forward
+the rebound endpoint through a nested projection. SPARQL defines each step using the same
+path expression in the active graph. [W3C SPARQL property path evaluation](https://www.w3.org/TR/sparql11-query/#propertypathevaluation).
+The public forward and inverse closed-walk checks passed. A separate directly constructed
+algebra tree using distinct endpoint variables with the same value reproduced a false
+negative on the integrated build. Preserve those distinct variable identities when releasing
+the terminal endpoint. The 125-module November 28 quick install is logged at
+`.mvnf/workspaces/planner-final-assembled-20261128/logs/20261128T043708.165708Z-44274-f00e8b8d/maven.log`.
+
+When an adjacency index became ready, an original cache integration test reached a second
+failure. The detached search independently selected and repriced the identical serving
+incumbent at 627.3718 work units. An additional nested-loop implementation joined 100 outer
+rows to a four-key VALUES membership and a stored pattern. Pricing the four isolated keys
+does not price that already-bound execution. The search finished, but its comparison remained
+unavailable. Repeated requests returned USE_AND_REFRESH indefinitely. When that same finite
+incumbent is confirmed on stable current evidence, release the obsolete ranked family so the
+request can rebuild with its own exact key and appropriately limited authority. Preserve
+concurrent replacements, decline an unranked challenger, and check stable replay, zero new
+refresh work on subsequent identical requests, and all original snapshot and scope guards.
+The failing report is in the `planner-final-path-fix-20261128` workspace for
+`LmdbAdjacencyPlannerEvidenceTest#adjacencyBecomingReadyRefreshesCachedPlanWithoutDataChanges`.
+
+The repaired cache test now verifies all 100 subject, object and value bindings, exact-key
+replay authority, and a second reuse under the same evidence. A concurrent foreground
+revalidation can replace the evidence while preserving the numbered family version. The first
+implementation evicted that newly validated version. The regression failed with `no resident
+variant of urn:left` in `planner-cache-restamp-red-20261128`. Match the immutable submitting
+family, claim the unchanged resident state atomically before eviction, and release its
+aliases and ownership charges through the existing eviction path. The entire three relevant
+test classes passed on the November 28 05:42 build, with 35 decision-cache, 54 revalidation
+and six adjacency-evidence cases. Both reader-price compatibility cases passed as well.
+
+The normal repository query sweep attempted all 182 current Theme cases on each build.
+Both used independent copies of the same complete fixture, a 6 GiB heap per JVM and a
+60-second limit per cell. The 161 jointly completed cases matched their full solution-bag
+fingerprints, row counts and applicable aggregate results. All 12 verifiable total orders
+matched. Nineteen cells timed out on both builds and Exploration Q12 exhausted both heaps.
+Electrical Grid Q3 returned 59,629 on the candidate while the original timed out. These
+21 pairs are outside the bag comparison. The candidate used the November 28 path-fix
+build, which preceded the cache re-entry correction. Original and candidate manifests,
+all per-cell outcomes and their comparison are at `/private/tmp/rdf4j-catalog-sweep-20261128/`.
+
+The remaining 21 queries also ran on a smaller fixture using the same catalog queries and
+the same graph assignments for all twelve physical themes. This fixture contained 7,633
+distinct statements. The original planner, the November 28 cache-race build and MemoryStore
+all finished every query. Both LMDB arms returned the same full bag in all 21 cases.
+MemoryStore returned the same bag in 20. Exploration Q10 includes SAMPLE over subjects. All
+three arms returned the same 146 groups and exact distinct-subject counts, and every sampled
+representative belonged to its group. MemoryStore chose a different valid representative in
+92 groups. The smaller fixture verifies these queries' answers at that scale. The original
+full-size timeouts and heap failures remain in the catalog results. Data, all three result
+manifests and the independent eligible-subject lists are under
+`/private/tmp/planner-bounded-catalog-cacvpy_3/`.
+
+In matched two-fork JMH runs, the Analytics out-degree histogram (catalog index 6) returned
+the same 28 ordered rows on both builds. The original GROUP executed irAggregateInterpreted
+and the cache-race build executed runCountHistogram. End-to-end p50 and p95 were
+13,967.03 and 14,411.63 ms on the original, and 14.25 and 17.79 ms on the candidate.
+Allocation fell from 19.11 GB to 20.14 MB per operation. All measured invocations reported
+COMPLETE. The GROUP execution receipts and JMH results are under
+`/private/tmp/rdf4j-planner-qualified-jmh-20261128/`.
+
+Library Q5 exposed an unnecessary search cost. COUNT(DISTINCT) above mandatory NOT EXISTS
+cannot consume a whole stored-input aggregate, but the provider observed every physical
+order below that group. The original completed search; the integrated build exhausted all
+512 work units. Track stored input shapes reachable through the logical equivalence groups.
+Only a reachable whole-input consumer requests competing physical trees. Preserve ordinary
+selected-child costing and the current limits, and qualify newly compiled code on the original
+fresh, repeated and end-to-end benchmark entries.
+
+The November 28 Q5 build completed all 125 modules. The two consumer admission cases, both
+cyclic ROW cases and nested stored UNION passed. The strict fresh benchmark recorded 119
+FRESH/COMPLETE samples across two forks. Fresh p50/p95 were 106.82/116.39 ms, compared with
+113.77/128.49 ms on the original. Repeated planning measured 0.407/0.627 ms, compared with
+0.400/0.612 ms, and repeated end-to-end execution measured 0.662/1.237 ms, compared with
+0.687/1.272 ms. All 26,561 repeated planning and 15,852 repeated execution samples on the
+Q5 build reported PIPELINE_CACHE/COMPLETE. Fresh, repeated planning and repeated execution
+allocation were 134.64, 1.739 and 2.044 MB/op, compared with 136.21, 1.722 and 2.033
+MB/op on the original. Measurements, cohort manifest and matching budget-class hashes are
+under `/private/tmp/rdf4j-planner-qualified-jmh-20261128/repaired-planner-final-q5-20261128/`.
+
+Two aggregate registrations still had usable cold storage evidence only at execution. The
+November 28 Q5 build produced the right namespace counts over 601 quads and three predicates,
+but its GROUP reported no predicate-directory quote. For a nested degree histogram it also
+omitted a qualified root-header quote. The executing histogram then counted a subquery key
+that its projection hid. The frozen tests are `LmdbPredicateNamespacePlanningTest` and
+`LmdbHistogramPlanningTest` in the `planner-final-q5-20261128` workspace. Share the logical
+recognizers between planning and binding, carry their authenticated physical input and
+compare their own startup, reduction and output work against consuming the chosen child.
+Keep dataset, expression, visible projection and actual reader requirements with the
+offer. Verify the independent negative cases before using these prices in the memo.
+
+The cyclic GROUP fixture also exposed a persistent index-build failure. Explicitly requesting
+the CSR build after startup yielded `row pairs must be strictly unsigned (neighbor,context)
+ascending` for an edge in the default and a named graph. Preserve both quads and the weighted
+bag, and trace the producer of the invalid ordering before qualifying the CSR case.
+
+The adjacency scanner chose an index from the leading row fields alone. The `pocs` and
+`spco` permutations can place a different neighbor between two contexts of the same
+neighbor. Select a complete compatible field order on the build reader and carry it into
+the scan and range split. When only endpoint-leading indexes qualify, use one filtered
+scan per plane. The predicate catalog alone needs sorting on a reader without a
+predicate-leading index. Verify named/default duplicates and the mirrored incoming case.
+
+The shared GROUP catalog now recognizes degree histograms across visible projections,
+whole-plane namespace counts and DATATYPE groups over literal objects. The structural
+comparison prices either the selected child plus its table reducer or the complete
+storage-level source. A private integration run passed 23 cases. One regression returned
+eight datatype keys for a query grouping by 14 subjects. The subject query now matches its
+ordinary result. The actual datatype query returned eight groups with either a quote for
+210 incoming root headers or one for the nine retained synopsis entries. The quote reads
+metadata and leaves synopsis construction with the executor. The narrow evidence is at
+`/private/tmp/rdf4j-structural-group-20261128/pass-datatype12/tests.log`.
+
+The recordedOn fixture then isolated a request-bound preparation dependency. The original
+and a freshly prepared alpha-renamed query used the learned date-filter sample. A cached
+candidate retained a heuristic after the sample revision advanced from zero to one. Three
+subsequent reads of the refreshed family still returned the heuristic. Its preparation
+read log identified the changed sample on the fourth of seven reads. Validate logical
+preparation assumptions before serving or publishing a repriced physical tree. A change
+to an input used to prepare the logical tree needs foreground preparation. Preserve
+ordinary reuse when the recorded inputs are unchanged. Evidence and a fresh-query control
+are at `/private/tmp/planner-medical-scope-_wrqnebi/`.
+
+Function implementations are also inputs to physical eligibility. In the namespace fixture
+an application replacement for REPLACE returns one constant label. The GROUP shortcut
+declined, but the normal native value compiler still evaluated the built-in and produced
+three groups instead of one. The source test is
+`LmdbPredicatePlaneGroupingTest#namespaceGroupingUsesTheRegisteredReplaceFunction`.
+Bring the already implemented registry-aware native library from RDF4J commit
+`61493c79ef` into the current physical consumers. Use the resolved or pinned implementation
+for scalar evaluation, effect and result-domain proofs, filter transformations and ORDER
+hints. Preserve this branch's GROUP recognition and migrated filter simplifier. Check
+removal, replacement, restoration and a prepared query pinned to its original function.
+
+The second 182-cell run used the November 28 Q5 cohort. It independently reproduced all
+161 jointly completed bags and 12 comparable total orders. Twenty cells timed out on both
+builds, including Electrical Grid Q3. Exploration Q12 exhausted both heaps. In an isolated
+repeat Q5 completed Electrical Grid Q3 in 58.065 seconds with the expected count of 59,629
+and the same bag fingerprint. The faster preceding cohort finished it in under two seconds.
+Both use the same outer GROUP and join order. Inside the correlated negative existence test,
+the Q5 search completed with an explicit 19-value join (integers 181 through 199), where the preceding search hit its
+limit and retained a filter over the stored statement. Compare actual correlated accesses
+and preserve both legal plans. The catalog comparison is at
+`/private/tmp/planner-catalog-final-t4d47qfd/summary.json`. The isolated plans and the
+completed count live under `/private/tmp/rdf4j-planner-qualified-jmh-20261128/`.
+
+A profiled Q5 repeat returned the same count in 58.957 seconds. Of 12,372 execution samples
+containing RDF4J frames, 11,218 included ExistsFilter.accept and 11,213 included
+JoinCursor.next. The compiled worker put the finite value scan before the pattern whose
+meter was already bound. The optimized plan and the execution profile are in
+`/private/tmp/planner-grid-exists-debug-0s3dvxai/` and
+`/private/tmp/planner-grid-q5-jfr-k2u966r9/`.
+
+Rusanov's November 25 comparison of contiguous hash joins in DuckDB and DataFusion also
+finds that the number of probes and the cost of moving build rows affect whether the
+layout pays for itself. For RDF4J the relevant question here is how many stored rows a
+given outer binding makes the inner driver visit. The actual Electrical Grid probes and
+their physical order provide the local test. [Study and reproducible experiments](https://github.com/rusanoph/unchained-hash-join-research).
+
+The packed hot-state test caught two object collections introduced for observation of
+physical alternatives. Intern the immutable program, its required properties, incoming
+context and evidence in the memo's packed object side pool. Probe with borrowed scratch
+before reserving and copying a new entry. Keep the separate observed-winner bit in the
+existing continuation-membership byte. The original Surefire failure is preserved in
+`initial-evidence.planner-packed-observers-20261128.txt`. The codec, memo, cost, strategy,
+object-pool, Frontier and join suites passed 181 tests in an isolated integrated run at
+`/private/tmp/planner-observer-primitive-green-q78znuxk/test-retry.log`.
+
+The correlated finite-domain regression reproduced the slow physical choice with a
+deterministic measure. On frozen Q5 both orders produce the same rows. Scanning from the
+finite range reads 2,001 records, while starting at each bound key reads 101. Compare both
+complete work estimates using the entry bindings visible to the existence test. Preserve
+filter placement and verify the complementary workload where the finite entry is cheaper.
+The original test run is in `/private/tmp/planner-q5-electrical-grid-exists-bound-20261128.log`.
+
+Verification also reran the identical test bytecode for the failing methods in the last
+184 LMDB suites against the original working tree's production classes. Across the resulting
+58 parameterized cases, 47 failed on both builds, eight errored on both and one was skipped
+on both. Two cases passed on the original and failed on Q5, both in
+`LmdbPinnedFilterProbeSnapshotTest`. Check them in isolation on both builds before assigning
+the cause. The exact comparison is in
+`/private/tmp/planner-pre-task-tail-attribution-20261128/comparison.txt`.
+
+The first witness change passed the small workload but the same Electrical Grid query still
+took 51.162 seconds. The execution reader estimated 186,312 units of work for the global
+finite driver and more for the connected alternative because it priced a later key as
+possibly unbound. The preceding stored pattern guarantees that key. Use the actual index
+prefix quote for a guaranteed key and retain the nullable price where a producer can leave
+it unbound. A private build returned the identical single count of 59,629 and the identical
+RDF result fingerprint in 1.831 seconds. The two results are in
+`/private/tmp/planner-grid-correlated-b7u10v_2/` and
+`/private/tmp/planner-grid-correlated-h2xcn900/`. Recheck both the nullable inputs and
+the fully assembled build.
+
+Review of the remaining guarded aggregate programs found two prices that can be available
+before execution. The type matrix can estimate its edge scan and the one or two type
+populations it reads even before it has a page or a worker. For an existence intersection,
+an adjacency generation can already hold the required node synopsis or membership table.
+Use those retained sizes when their owning generation serves the query. Reading a price must
+not build a missing synopsis. Preserve the runtime decisions for worker grants, data pages
+and an intersection whose inputs still need to be combined.
+
+### November 28 integration with upstream main
+
+The branch incorporated upstream main `d645d1d841` in the two-parent merge `9eab15f250`.
+The upstream generic index scans, ordered DISTINCT and cancellation paths add physical
+consumers to qualify. Cached planning and detached refresh now run the same final optimizer
+stages as foreground planning. Generic prefix DISTINCT and COUNT preserve the binding
+origin required by their consumer. Test fixtures exercise both the fallback and the indexed
+path. The upstream and branch tests also differ on when a correlated endpoint can witness
+a zero-length step. An absent endpoint is insufficient for the first repeated operand.
+All 17 graph-restriction cases pass on both the resolved commit and the working planner.
+The two-parent comparison and isolated reports are under
+`/private/tmp/rdf4j-main-merge-3l0n1qdi/`.
+
+For Electrical Grid query 3, the compiled correlated access with guaranteed downstream
+keys returned 59,629 and the same bag in 2.207 seconds in the assembled pre-merge run.
+Matched repeats of Real Estate 0 and Exploration 0 and 4 did not reproduce the earlier
+single-run slowdowns. On identical pre-merge evaluation test bytecode, 7,827 cases ran
+on both builds. Eleven inherited failures passed on the candidate and no new case failed.
+Repeat the result corpus and cost measurements after integrating the new upstream paths.
+Keep the ordinary candidate in each comparison for type matrices and retained node domains.
+Price retained membership from the admitted reader without creating an adjacency summary.
+
+A three-pattern GROUP under ORDER exposed repeated work during search. Walking a linked
+Pareto frontier from its head for each successive ordinal made one admission quadratic in
+the number of retained entries. Compare candidates in list order in one pass. Also check
+whether the physical ORDER recognizer can consume the child alternatives before requesting
+them. In the failing shape ORDER over computed groups could not consume those different
+physical subtrees. The exact search must continue to report a retained-state stop if its
+budget expires. The May 2026 work by Jiang, Wang and Koch shows how structural sharing can
+make plan search cheaper for acyclic joins. Here the relevant equivalence additionally
+requires the same child plan identity, physical properties and costing context.
+[Succinct Structure Representations for Efficient Query Optimization](https://qichen-wang.github.io/publication/SIGMOD2026)
+
+Two semantic checks changed how the type-matrix candidate is admitted. A filter may
+read an edge predicate only where the edge binds it. Separately, an object occurrence
+can carry a raw stored-ID kind restriction after its SPARQL filter has been lowered.
+On mixed IRI and literal edges the unrestricted bulk scan produced five groups where
+the restricted query required just one. The same error affected both endpoint type
+roles. Check these restrictions in discovery, slot lowering and execution, including
+forced programs and the clone used by public query explanations. The result check uses
+the complete rows and counts for each role.
+
+The first merged LMDB verification ran 716 tests. The same 71 pipeline tests on the
+first parent reproduced eight failures with identical outcomes. A ninth assertion
+accidentally checked for the absence of Cascades itself. Restore its check for the
+retired sketch optimizer and keep the positive Cascades assertion. The corrected case
+passed in isolation. Both value-resolution scope failures reproduced on the first
+parent. The four cursor cancellation failures did require a change to the merged
+source. Carry the session cancellation through the selected storage access and
+preserve delegate ownership when an iteration starts in the stopped state. The
+same 30-case selection passed afterwards. The parent and merged reports are under
+`/private/tmp/rdf4j-main-merge-3l0n1qdi/`.
+
+For a unary parent, remember the completed prefix of the append-only child
+continuation list. Reconsider that prefix when the mandatory child or the parent
+winner changes. A refused or interrupted comparison cannot advance the prefix.
+Comparison state is scoped to the costing session and charged against the existing
+retained-memory budget. On the three-pattern GROUP underneath ORDER, the measured
+work fell from 65,500 to 23,700 units and the retained candidates from 65,500 to
+20,900. Both runs returned the same five ordered rows. The scalar incumbent fell from
+135 to 120. The final run reported `RETAINED_STATE` and `UNAVAILABLE_COST`.
+
+An occurrence restriction also needs to reach any quad pattern constructed when
+lowering GRAPH. A mixed named graph returned an extra IRI for a literal-only triple
+pattern with both evaluation engines enabled separately. Pass the store's semantic
+copier through logical lowering, native fusion and the named-graph point lookup.
+Preserve the ordered column by position when two terms use the same variable name.
+The focused 48 tests passed, including nested JOIN and UNION, incoming graph bindings,
+explicit datasets, ordered prefixes and physical explanations. All three failures
+in the wider 82-case run reproduced on the frozen comparison tree.
+
+The triangle GROUP exposed a distinction between an unpriced input and an unpriced
+complete implementation. A weighted leapfrog can price its own scans, join and
+reducer on the selected input even when the generic child has no scalar work estimate.
+Under memory pressure a later comparison that fails to capture its required physical
+input must preserve that qualified incumbent. The regression covers B-tree and CSR,
+global and keyed COUNTs, both optimization and execution explanations, and the
+disabled-leapfrog case. The two planners also need to agree on a matrix filter
+relocated by join enumeration. The original GROUP expression qualifies the filter
+and the selected physical subtree must contain the corresponding edge occurrence.
+The full TypeMatrix suite and the triangle test passed all 40 cases.
+
+An invocation-matched plan cache can release the candidate history while retaining
+the selected operator's work vector and whether its cost includes its children.
+Charge these quantities to the recipe's memory budget. Repricing replaces them with
+the updated winner's values. The cache regression checks both the reported reads
+and the changed scalar objective, and verifies that discarded alternative events
+are absent. The first assembled final workspace is `planner-final-qualified-20261128`.
+
+### November 28 qualification of the assembled planner
+
+The first assembled production pin compiled in the 125-module reactor. With a 60-second query
+limit, the original completed 161 of 182 catalog queries and the candidate completed
+163. The complete bags matched on all 161 jointly completed queries. All 12 comparable
+total orders matched. Medical Records 9 returned 16,352 and Electrical Grid 3 returned
+59,629, both under a second in the candidate sweep. In separate full-size reruns with
+a 180-second limit, the original returned the identical bags and scalars in 49.54
+and 67.66 seconds. This gives full-size baseline comparisons for all 163 candidate
+completions. The supplemental results are in `/private/tmp/planner-catalog-asymmetric-ov_w0vu3/`.
+Both runs timed out on the same 18 queries, and both exhausted the 6 GiB heap on Exploration 12.
+The 21 queries without bilateral answers in the initial sweep were also evaluated on
+7,633 quads. All 20 deterministic bags
+matched the independent MemoryStore reference. The remaining query chose a valid
+SAMPLE member and returned the correct count in each of its 146 groups. The individual
+outcomes and bounded controls are under `/private/tmp/planner-catalog-merged-final-_xdes13k/`.
+
+The original and candidate produced the same ordered 28-row Analytics 6 histogram.
+The selected native implementation changed from `irAggregateInterpreted` to
+`runCountHistogram`. In two-fork JMH, median end-to-end time fell from 13,883.15 ms
+to 14.50 ms. For Library 5 the scalar remained 217. Fresh planning p50/p95 changed
+from 111.80/129.11 ms to 109.51/122.95 ms, while mean allocation increased from
+127.74 to 134.50 MB/op. Repeated planning p50/p95 changed from 0.408/0.637 ms to
+0.353/0.528 ms. Repeated end-to-end p95 increased from 1.446 ms to 1.552 ms. Fork
+variation and background filesystem work limit the interpretation of small differences.
+Every timed invocation reported COMPLETE. The full distributions, exclusions, executed
+strategies and hashes are in `/private/tmp/rdf4j-planner-qualified-jmh-20261128/merged-qualified-final/`.
+
+Integration tests against the first and second parents exposed a distinction between a
+scope that hides a sibling row and a predicate that filters the bindings already present
+in its input. Expanded OPTIONAL tests cover both cases across packed search, cache
+replay and direct evaluation. A scoped UNION of positive patterns can use the existing
+bounded hash implementation when binding injection is equivalent and no nullable graph
+slot needs independent evaluation. On exceeding the configured build limit it reopens
+the right side for each left solution. An independent LATERAL result that binds a
+shared variable joins only when the left and right values agree.
+
+The generic join estimator also consulted joint selectivity for a path that shared only
+an internal variable with the prefix. Its genuinely disconnected input now receives a
+Cartesian estimate. For an ordinary statement whose position is fixed by an adjacent BIND,
+the visitor records the access cost using the bindings available at that position.
+All 297 cases across the six query-optimizer, condition-scope and OPTIONAL test classes
+passed together. The focused failures and log are in
+`initial-evidence.planner-merge-optional-red-20261128.txt`,
+`initial-evidence.planner-merge-ordered-cost-red-20261128.txt` and
+`.mvnf/workspaces/planner-final-qualified-verify-20261128/logs/20261128T151619.920578Z-90593-543acaf0/maven.log`.
+
+A one-shot source exposed a second rule for bounded OPTIONAL. Opening the left
+cursor again after the right build overflowed lost the first prefetched row.
+The adaptive iterator now keeps ownership of the original left cursor and passes it
+to the correlated fallback. The hash build can release its own right-side resources
+independently. The regression checks both rows, a single left open and close, and the
+actual number of right opens. The 315-case selection including the cancellation and
+close races passed. See `initial-evidence.one-shot-left-overflow-20261128.txt` and
+`.mvnf/workspaces/planner-merge-optional-20261128/logs/20261128T152528.825953Z-92327-dc529a79/maven.log`.
+
+The upstream reflexive path pass could remove a statement scan after native planning
+had selected and priced its index. The native pipeline now performs that normalization
+before physical selection. The packed zero-length path records whether an occupied
+null endpoint is rejected, which distinguishes otherwise identical paths in the memo
+and cache. Generic DISTINCT witness finalization now receives the proper empty input
+during a detached refresh. Cold, cached and detached controls exercised the generic
+witness and the native selection of the `posc` and `spoc` indexes. Public path controls
+compared 60 executions against both the previous build and the first parent. The control
+logs and the seven pipeline cases that also fail on the first parent are in
+`/private/tmp/planner-nil-qualifier-20261128/`.
+
+On a public query with one fixed triple in 500 graphs, unrestricted lookup returned
+and estimated 500 rows. The same lookup with one or two selected graphs returned one
+or two rows but previously retained the unrestricted estimate. A current, owned reader
+now caps the estimate by the number of selected physical contexts. A missing graph
+retains the cost of a possible lookup, and an alias or overlapping plane can reduce
+the actual result below the ceiling. The six-class read ownership and graph population
+selection passed all 84 tests. Matched public execution receipts and the final log are
+in `/private/tmp/planner-nil-qualifier-20261128/`.
+
+An upstream comparison exposed 18 cases where the merged evaluator returned the
+wrong bindings or multiplicities. Preserve right-side binding contributions when
+considering OPTIONAL removal, check BOUND against the actual graph row, and retain
+the authority of projected variables at LATERAL and subselect boundaries. All 21
+targeted DISTINCT and OPTIONAL cases passed, including duplicate and unbound rows.
+The six-class gate passed 138 of 140 tests. Both remaining failures also reproduced
+on the first parent.
+
+The two internal generic LMDB strategy factories now share pipeline selection.
+An LMDB storage cardinality source qualifies for Cascades even before Frontier
+sketches are ready. A caller supplying generic statistics can still use the
+standard evaluator's index-order and partitioned DISTINCT support. In the
+early-close test, two identical UNION arms had been folded to one under DISTINCT.
+The revised fixture has overlapping, distinguishable arms and checks that the
+ordered union actually opens. A REDUCED test observes consecutive elimination
+and the reappearance of a nonconsecutive duplicate through the provenance
+wrapper. All 74 stable-order, forced-admission, and native ordered DISTINCT
+cases passed. The original failures are in
+`initial-evidence.planner-merge-stable-order-red-20261128.txt`. The four-class
+result is in
+`.mvnf/workspaces/planner-merge-optional-20261128/logs/20261128T161243.579917Z-244-95790edf/maven.log`.
+
+Two controls changed the remaining qualification work. With complete Frontier
+statistics, a generic projected DISTINCT joined 200 rows against 100 matching
+rows for one shared key. Its 20,000 intermediate pairs supplied no additional
+projected values. The executable first-match alternative can reuse one witness
+for that key. Compare it at the projected DISTINCT boundary, where eliminating
+hidden multiplicity preserves the result. Keep the independent selective case,
+in which scanning 100 rows and joining directly wins. On the path side, qualify
+the restored original-endpoint certificate against both a changed lowering and
+a parameterized warm cache hit. Finish these checks before timing the final pin.
+
+The packed path cache now restores the current invocation's predicate and
+endpoints from a real family hit. Swapping endpoint roles or changing only
+the path operator produces a separate family. Distributing the join inside
+`?s ((<urn:p>|<urn:q>)/<urn:r>)* ?o` invalidates its parser certificate,
+including after packed planning. The five-class selection passed 153 of 153
+tests, including all 16 graph path restriction cases. See
+`initial-evidence.packed-path-certificate-warm-20261128.txt` and
+`/private/tmp/rdf4j-lmdb-inventory-delta-20261128/certlive/classes-PackedQueryCodecTest.log`.
+
+On the shared-key fixture the winning EXISTS implementation built its membership
+table from the 100 hidden rows once and returned the 200 visible rows. The
+distinct-key point estimate was one, with an upper bound of 200. The selected
+plan therefore differed from a memoized single probe while avoiding all 20,000
+join pairs. On the selective fixture the ordinary join still performed 100
+probes. A separate input-only variable control caught a wrong-result case in
+the first rewrite: a hidden variable can read a sibling binding without
+exporting that name. Rewriting now requires the corresponding term-role proof.
+
+Native compilation of an explicit EXISTS exposed an independent result error.
+With `?s :t ?x FILTER EXISTS { ?s ?k ?k }` the original direct probe accepted
+a predicate and object with different values. It could also accept a witness
+of the wrong stored RDF term kind. The native compiler now uses its checked
+statement cursor when a term restriction or repeated local variable requires it.
+SELECT, DISTINCT, COUNT and the typed control run through the ordinary entry
+points. Eight LMDB test classes passed all 111 cases. See
+`initial-evidence.native-exists-scan-obligations-20261128.txt` and
+`/private/tmp/rdf4j-lmdb-inventory-delta-20261128/witness-review/public-green2.log`.
+
+The generic hash, streaming and memoized EXISTS costs apply to the evaluator
+that can bind those implementations. The native batch filter uses a different
+executor. The frozen candidate preserves its priced native statement recipes.
+Compare native execution on the same fixture before deciding whether adding a
+native witness program improves the feasible plans.
+
+The isolated native comparison demonstrated a missing candidate at the sealed
+projection boundary. Its full join delivered 20,100 quads from 101 opens for
+the concentrated fixture. A native witness prototype delivered 400 from 201
+opens, returning the same 200 projected subjects. Selective input held at 200
+quads, 101 opens and 100 subjects on both versions. These counters measure
+rows delivered by cursors. Before adopting this prototype, require a complete
+SPOC variable-use proof across the observer, price the outer DISTINCT tracker,
+and verify the recorded strategy against the actual dispatch winner. Public
+wrong-bag and detached costing controls belong in the integration gate.
+
+First-match scan cost also depends on the selected permutation. In a real
+`posc`-only store, the subject of a predicate-and-subject probe follows an
+unbound object. An accepted quad can occur anywhere in the predicate range.
+The first version predicted one visited entry where the reader priced the
+range at 512. Use the reader's full residual visit estimate and keep the
+one-returned-record saving separate. A `psoc` cursor can seek to both fields.
+The focused pre-fix reports for the ordinary and direct EXISTS filters are
+in `initial-evidence.native-first-match-residual-20261128.txt`.
+
+The native program was adopted after the scan measurements and an independent
+review. When the outer DISTINCT owns the membership set, the witness producer
+emits every matching spine row. Four equal spine rows reach that tracker and
+produce one result. Bind the retained quote to the actual winning strategy.
+An available compiled variant can win with its own receipt. An independently
+opened detached reader reused the qualified program and returned all 200
+subjects. An ordinary cache entry with unpriced root competitors correctly
+retains replay-only authority. Overlay-backed key directories and scan-only
+readers also exercised the open-time capability check. The adopted source
+manifest is `/private/tmp/rdf4j-native-projected-witness-20261128/shared-adopted.sha256`.
+
+The assembled evaluation suite ran 8,316 cases. Of its 159 failures and errors,
+155 reproduced on the exact first parent. Two path assertions assumed that
+every named dataset exposes a non-null graph binding, including the NIL alias.
+Two manually encoded OPTIONAL cases omitted the right input's write contract.
+The corrected fixtures cover the positive and refusal cases and pass all 24
+tests in their classes. The original-to-assembled comparison and individual
+outcomes are in `/private/tmp/planner-final-evaluation-attribution-20261128/summary.txt`.
+
+The LMDB full-suite fork exhausted its 4 GiB Java heap during the test that
+initializes 200 repositories, then stalled in shutdown. The same test also
+exhausted the 4 GiB heap in isolation on first parent `9c67e95a58`. Its
+single-pattern GROUP does not admit the new projected join witness. The first
+6,100 completed test outcomes were saved before retiring the fork. Keep the
+uncompleted method distinct from reported test failures. The worker records
+the continuation and final totals in the qualification evidence.
+
+### Final witness build and catalog
+
+The 125-module reactor built the formatted witness implementation in workspace
+`planner-final-witness-20261128`. The 182-query catalog completed 162 cells inside
+the primary 60-second cutoff. Their full bags matched the frozen original,
+using its extended-limit answers for Medical Records 9 and Electrical Grid 3.
+All 12 comparable total orders matched. Sparse 6 crossed the cutoff once.
+The same final binary returned its original count of 152,000 in 38.384 seconds
+cold and 32.539 seconds warm, and in 32.666 seconds after the original query
+sequence. The original, previous assembly and final build had the identical
+physical plan and parallel aggregate on that query. The timeout's cause remains
+undetermined. The supplemental answer brings the total to 163 independently
+matched full-size bags. The 20 primary noncompletions also ran on a 7,633-quad
+fixture. All 19 deterministic bags matched MemoryStore. Exploration 10 returned
+a valid SAMPLE member and the correct count for each of 146 groups across
+1,979 eligible members. See `/private/tmp/planner-catalog-final-witness-20261128/`
+and `/private/tmp/planner-sparse6-witness-comparison-20261128/result.json`.
+
+Against the frozen original JMH cohort, fresh Library 5 planning changed
+from 111.804/129.106 to 115.606/130.377 ms at p50/p95. Mean allocation
+changed from 127.74 to 135.49 MB/op. Final fork means were 142.76 and
+128.22 MB/op, compared with 127.40 and 128.08 MB/op in the original pair.
+An earlier completed original pair averaged 136.20 MB/op. Cached planning
+changed from 0.408/0.637 to 0.350/0.526 ms and Library 5 end-to-end from
+0.773/1.446 to 0.596/1.176 ms. Analytics 6 changed from
+13,883.15/14,092.86 to 14.21/17.85 ms, with the matching ordered 28-row
+histogram. The original Analytics 6 cohort had 12 samples. Per-cohort
+measurements and counts are in
+`/private/tmp/rdf4j-planner-qualified-jmh-20261128/final-witness/paired-timing.tsv`.
+
+A separate interleaved original/final/final/original repeat measured the same
+fresh Library 5 lane. Across four forks per build it observed 234 original and
+240 final samples. Original p50/p95 and mean allocation were 107.217/123.077 ms
+and 131.794 MB/op, versus 104.858/115.212 ms and 126.582 MB/op on final.
+The direction of the small cold-planning difference changed across runs.
+Preserve both cohorts. The repeat commands and raw fork data are under
+`/private/tmp/rdf4j-planner-qualified-jmh-20261128/alternating-q5/`.
+
+### Native strategy coverage review after the catalog run
+
+The catalog established bag parity on its completed queries. Reviewing the native registrations
+then exposed physical choices that could still be made only during lowering. The following
+changes postdate the catalog and JMH source manifest.
+
+For a GROUP over a scalar BIND, qualify the dependency tuple and reducer merge laws against the
+chosen physical input. On 256 rows with two distinct input labels the ordinary and term-domain
+reducers compete. Cascades and the executor select the term-domain reducer and return 512.
+On a small duplicate VALUES input the ordinary reducer wins. Opaque or volatile expressions
+retain their evaluation semantics. The original failure is in
+`initial-evidence.planner-term-domain-20261128.txt`. The term-domain, execution and type-matrix
+classes passed all 51 cases in the named workspace.
+
+The native ORDER kernel can stream an ORDER whose physical key tuple is empty. The detached
+planner now uses the same lowering and checks both interpreter and compiler tiers, including
+the wildcard source. An emitted sort key requires a real comparator. Parsed queries tested
+both cases, as well as offsets, multiplicity and the selected reader. The 21-case qualification
+and exact adopted source delta are in `/private/tmp/planner-order-arms-20261128/`.
+
+The remaining reproductions at this checkpoint cover a graph count available through context
+metadata, competing CSR cyclic and ordinary row producers on the same input, and a keyed
+subquery whose native lookup can replace an independently evaluated GROUP. A forecast that
+replaces a subquery must exclude the work of the displaced child. Require the actual
+winning proposal's source and binding checks before attributing a planned recipe to it.
+
+On the canonical CSR triangle the merged comparison admits the serial join, both row-kernel
+tiers, WCOJ and the serial packed factor tree. It opens WCOJ with the normal settings and the
+packed tree when WCOJ is disabled. On an acyclic join it can price the independently counted
+tails of the native factorized producer. Reduced planning budgets preserve the existing
+incumbent. The combined GROUP, ROW and graph regression selection passed 68/68. The two
+focused ROW classes then passed 9/9. The original missed alternatives are recorded in
+`initial-evidence.planner-cyclic-families-20261128.txt`.
+
+The independent keyed-subquery tests exercise SELECT *, aliases, both written join orders,
+duplicate probes, constrained memory and missing estimates. The physical child's cardinality
+is part of its detached cost input. Replaying a certificate refreshes that cardinality along
+with the child objective. The 26-case joint check, 48-case packed budget/replay check, and
+the pre-change failure are retained in `/private/tmp/planner-order-arms-20261128/`.
+
+For the named graph count, the frozen test read one authoritative context metadata record
+without traversing a quad page. Its optimized GROUP had no census quote. In the scalar
+session the missing Frontier generation had left the ordinary child's cost unknown.
+An independently priced source that replaces this child can still be an incumbent.
+Leave the ordinary candidate unpriced, retain it for execution and expose the distinct
+candidate and quote counts. With an explicit dataset, qualify the context against the
+owned reader and keep store-wide aggregate summaries out of this comparison. The final
+graph class passed 26/26, including the original failure and an explicit FROM NAMED.
+The compact report is `initial-evidence.planner-context-metadata-count-final-20261128.txt`.
+
+The new 125-module source build passed in workspace `planner-final-realworkload-20261128`.
+Its full-size catalog and timing qualification uses the source manifest from that build.
+
+After freezing that build, review found a keyed-adjacency cost that treated every root as
+a header-only count. A committed update can require directory preparation and an actual
+neighbor decode. The corrected forecast uses bounded reads of the retained overlay size,
+directional root population and mean fan-out. The reader reprices the provider at bind.
+When no usable estimate exists the ordinary and indexed alternatives keep their prices.
+A prepared query returned the same two-row bag after an update introduced a duplicate
+neighbor in another graph. Execution recorded one metadata count before the update and
+one decode afterwards. A genuine older serialized receipt also passed the fallback check.
+All 13 paths matched the reviewed patch both before and after adoption. The final focused
+suite passed 13/13. See `/private/tmp/planner-keyed-overlay-final-evidence.txt` and
+`/private/tmp/planner-keyed-overlay-degree-manifest.json`. The older 125-module build
+and catalog therefore require a separate applicability check for this specific change.
+
+The full catalog completed 163/182 cells on the frozen real-workload build. There were
+12 query timeouts, 6 watchdog timeouts and 1 worker crash. Every comparable full-size bag
+matched each reference (161/161 original primary, 162/162 previous primary). No reference
+completion became unavailable; all 12 comparable total orders matched. The two original
+supplemental bags described above account for the remaining completed cells. The final
+overlay source built all 125 modules in `planner-final-keyed-overlay-20261128`.
+On that build the three completed subselect cells matched the frozen result hashes and
+row counts. None opened the keyed provider on the static catalog stores. Of the 20 small
+oracle cases, the 19 deterministic cases matched MemoryStore exactly. Results and source
+manifests are under `/private/tmp/planner-final-realworkload-20261128/`.
+
+A short same-host Q5 comparison between the previous witness and the real-workload build
+gave cold-plan p50/p95 of 122.03/148.24 versus 120.98/145.49 ms, and cached-plan p50/p95
+of 0.400/0.764 versus 0.399/0.757 ms. This used one fork per build and four seconds of
+measurement per benchmark. Preserve its limited precision. The full per-fork measurements
+are in the `q5-paired/` directory of the same evidence bundle.
+
+The remaining small-oracle query uses SPARQL SAMPLE. On the adopted source all 146 returned
+groups had the reference counts and a sample from that group's eligible subjects. The
+membership check covers 1,979 possible subjects. See
+`final-overlay/small-oracle/sample-membership-final.json` in the real-workload evidence.
+
+The evaluation suite recorded 8,316 invocations, 107 failures and 52 errors on its frozen
+build. Of those 159 cases, 155 also failed on the actual first parent. The four newly
+failing cases assumed either a named context under every dataset or a known overwrite-free
+OPTIONAL input without supplying that contract. Revised cases exercise both graph outcomes
+and both overwrite contracts. The focused evaluation selection passed 357/357. The full
+comparison is in `/private/tmp/planner-final-evaluation-attribution-20261128/summary.txt`.
+
+Two LMDB factorized-tail tests now verify the cost of the competing executable producers
+and the complete result bag. The focused selection passed 52/52. The synthetic mapped
+whole-operator fixture now provides an owned read and represents distinct predicate
+constants separately. All 56 mapped cases passed with that fixture on each frozen
+planner. The expanded selection passed 112/112. After upstream removed three bound-statement
+join iterators, the BGP origin tests now check the surviving routes, per-name provenance,
+query re-entry and which external parameters can be materialized. All 76 cases passed.
+Controls comparing UNION and query-root feedback on both revisions reproduced the same
+28 and 15 failing expectations, respectively. Per-case results and compatibility details
+are in `/private/tmp/planner-mapped-attribution-20261129/ownership-comparison.json`.
+
+Qualification reopened the public-parameter and sealed projection cases. With a parameter
+that conflicts with an inline VALUES row, the original public API test passes and the
+current optimized evaluator returns that row. Three projected BIND, GROUP and OPTIONAL
+cases also differ in binding provenance across the two builds. Trace the parameter contract
+from query entry and the projected origin from its actual producer. Verify the exact bag,
+which names can re-enter evaluation as external parameters, and ordinary/native parity.
+
+The wrong public API row depended on physical join order. When VALUES produced the
+slot first, the native statement step treated an API-bound variable as a fixed model
+variable and preserved the conflicting slot. A parameter substitution now requires RDF
+term equality wherever the statement writes that slot. The fixed model-variable contract
+remains independently tested. An unselected NIL alias requires a physical default-context
+probe and a logical graph IRI; the ordinary evaluator handles a raw statement that needs
+both. The 182-case gate passed, including all four statement fields, both join orders,
+repeated names, duplicates and the two NIL aliases. See
+`/private/tmp/planner-api-values-20261129/`.
+
+The exact-fact revalidation controls now distinguish two real queries. The age statement
+obtains an exact physical cardinality of 400 without reading the learned statement fact.
+Publishing that fact leaves this plan valid. The correlated EXISTS query reads a learned
+fact that changes after execution. Its cached replay detects that changed read. Hot and
+fresh plans returned identical 400-row and 106-row bags, respectively. Both complete
+cache/read-log classes passed 32/32. See
+`/private/tmp/planner-cache-attribution-20261129/neighbors.log`.
+
+Two nested OPTIONAL cases lost right-hand-side binding origins on repeated keys, and a
+partitioned DISTINCT missed the declared-output event on an unmatched OPTIONAL. Replay
+now transfers the right operand's proven local assignments to the current caller. An
+independent, flattened result requires bounded verification of the caller's request names,
+local names and exact hidden parameter representatives. A result whose transfer cannot be
+proved goes through ordinary evaluation. The declared-output event is shared by the
+ordinary and partitioned DISTINCT implementations. Negative tests include an RDF-equal
+replacement parameter with different authority and a custom producer that drops metadata.
+The final focused comparison passed 25/25. The flattened-origin control changes from two
+opens to one and preserves each caller's own bindings.
+
+On the 21,600-row nested procurement workload the corrected memo served 241,808 hits over
+eight executions. A preliminary pointer-only check stopped reusing entries when a learned
+plan began emitting flattened metadata. The final proof restores reuse in that plan.
+The original and final two-fork generic LMDB measurements were 115/117 and 234/193 ms/op
+respectively on the immediate before/after source. The former omits required origin
+tracking. The supported ordinary evaluator without memoization measured 495 ms/op. The
+normal native route measured about 78 ms/op before and 81 ms/op on the final candidate
+in single-fork controls. These are separate execution modes, and the residual generic
+cost is material. On the final candidate eight full-size catalog queries exercising
+composition retained their reference result counts, bag fingerprints and comparable
+orders. See `/private/tmp/planner-sealed-origin-20261129/catalog-immutable/comparison.json`
+and the `flattened-authority-*` JMH results in the parent directory.
+
+Generated query 9591 threw an unrelated-attempt exception in default and kernel-preferred
+dispatch on the integrated build. A lexical subquery owned the outer filter lease and the
+executing row batch had already borrowed its children under a different inner lease.
+The nested wildcard join now gets its parent from its own per-attempt execution copy.
+Shared compiled plans retain no evaluation lease. Workers, alias joins and flattened joins
+carry the appropriate attempt across cloning. A cloned ordered alias also checks the
+replacement against the original proven driving shape before retaining its order.
+Both dispatches returned the independent bag. The review selection passed 65/65, including
+overlapping executions, early close, accepted and discarded filter attempts, and incompatible
+ordered replacements. Analytics Q6 on the formatted production fix retained all 28 ordered
+rows against its three full-store references. See
+`/private/tmp/planner-semantic-audit-20261129/catalog-lease/comparison.json`.
+
+On the final production source the full native sealed-shape matrix passed 183/183.
+The FROM NAMED provenance fixture now passes its parsed dataset to evaluation and checks
+the six expected named-graph rows. For MINUS inside OPTIONAL, the direct MINUS operation
+can seal. A warmed plan can instead choose a correlated anti-join whose right-arm filter
+does not transport the independent MINUS proof. Both original and final builds require
+the guarded fallback on that specific physical plan. The comparison checks the result
+bag and the origin of each binding in both modes. The formal report is
+`initial-evidence.planner-final-locked-20261129-sealed-matrix.txt`. The separate packed,
+cache, graph-restriction and OPTIONAL replay selection passed 209/209 in the same workspace.
+
+The merged source retains upstream's explicit serialVersionUID for detached
+NativeProjectedBindingSet rows, -7813114252830058655. An earlier unmerged branch revision
+had a different computed UID, -5726858793461980591. The branch-only compatibility test
+continues to expose this incompatibility. The query planner does not change that class.
+
+### Combined build and module survey, November 29
+
+The final production quick clean install succeeded across 125 modules in workspace
+`planner-final-locked-20261129`. Later edits changed only test fixtures and their
+resources. The LMDB survey produced a complete class report for 1,655 of 1,656 eligible
+default classes. The 200-repository test exceeded the 4 GiB heap on both builds. The
+other classes ran across multiple source snapshots. Selecting one report per class and
+replacing superseded fixture versions gives 22,522 invocations, 662 failures, 39 errors
+and 59 skips. This is a class-deduplicated survey, not a single all-green final run.
+The source inventory and batch records are in
+`/private/tmp/planner-final-default-unit-continuation-20261128/`.
+
+The 335-case high-risk group on the final production build included 45 failures. The
+same 28 UNION-ownership checks, 15 query-root feedback checks, and 2 explicit-plus-inferred
+population bag checks failed on the frozen original. The latter return one of the two
+expected bindings and remain a real deficiency of that audit adapter. A separate
+138-case physical-planning group had one scalar-work metric failure, also reproduced
+before the term-domain change. The constant-root parallel regression obtained the same
+four-row bag on both builds and used the same origin-frame fallback before parallel
+dispatch. Selected-to-executed and bag checks for changes in this delivery supplement
+the survey; they do not establish the cause of every failing invocation.
+
+The 571-case generated-query, API, lease and worker selection had 14 failures on the
+locked production build. For the 516-row OPTIONAL with an independent UNION branch,
+forcing each of the compiled and interpreted kernels produced the reference bag on both
+builds. The original's 32 kernel opens served the VALUES leaf; the new execution visits
+that leaf once with an untracked input and takes the ordinary VALUES route. The final
+forced BIND control still opened its generated kernel. Two deep corpus queries interrupted
+during the larger sweep completed independently on each pin with matching bags of 0 and
+32 rows. These controls do not certify every generated operator's eligibility or remove
+the remaining route assertions. See `/private/tmp/planner-generated-last-20261129/`.

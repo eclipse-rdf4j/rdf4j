@@ -1,6 +1,6 @@
 # LMDB query optimization and statistics
 
-LMDB planning combines a source-cardinality estimate, the packed Frontier planner, filter-pass estimates, and physical index-access costs. These are advisory planning inputs: missing, unready, or stale data reduces the planner's confidence and leads to conservative fallback; it does not make query evaluation depend on a statistics answer. The branch delta catalogued as Q8–Q9 covers LMDB planning rewrites and estimate consumers; the underlying statement/value statistics and generic optimizer contracts are included as dependencies, not attributed wholesale to this branch.
+LMDB uses Frontier cardinality estimates, monitored predicate domains and ranges, and physical access costs when planning a query. Counts, degree distributions, and observed selectivities help compare candidates. A rewrite that removes solutions requires evidence valid for the query's snapshot and graph population.
 
 The optional V8 quad synopsis has been retired. LMDB accepts older repository
 configurations that mention it and uses Frontier and the storage evidence available on
@@ -9,20 +9,22 @@ independent estimates.
 
 ## Which optimizer pipeline is active
 
-[`LmdbNativeEvaluationStrategyFactory`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategyFactory.java) selects an automatic optimizer pipeline from the `EvaluationStatistics` supplied for that evaluation:
+The generic and native LMDB strategy factories select the automatic pipeline from the evaluation's statistics. [Generic strategy factory](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbDefaultEvaluationStrategyFactory.java) and [native strategy factory](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEvaluationStrategyFactory.java)
 
-- When `supportsJoinEstimation()` is true, it uses [`LmdbQueryOptimizerPipeline`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryOptimizerPipeline.java). This assembles constant and expression rewrites, constraint splitting, same-term and union-scope normalization, projection/filter/iterative optimizations, LMDB filter simplification, the sketch join optimizer, VALUES filter optimization, order/limit rewriting, and LMDB ORDER BY optimization.
-- Otherwise it uses [`LmdbStandardQueryOptimizerPipeline`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStandardQueryOptimizerPipeline.java), which delegates to RDF4J's standard pipeline through an order-blind triple source and inserts a small LMDB physical join-order pass only when the standard join estimator is not ready. The fallback pass preserves any plan containing a finite `BindingSetAssignment` anchor, and reorders only a leading contiguous prefix of ordinary statement patterns within a safe inner-join region.
-- If an application supplies its own `QueryOptimizerPipeline`, the factory uses it rather than the automatic choice.
+- When `supportsJoinEstimation()` is true, the pipeline applies logical rewrites and calls Cascades with the LMDB cost model. LMDB's own statistics support join estimation whenever the runtime has a storage cardinality source. Frontier readiness determines which evidence the model can use. [LMDB query pipeline](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryOptimizerPipeline.java) and [storage access](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbEstimatorStorageAccess.java)
+- Statistics that report no join-estimation support take the standard fallback. This includes a caller that supplies RDF4J's generic `EvaluationStatistics`. The generic evaluator can use a leading index order for partitioned DISTINCT. With experimental optimizations enabled, the fallback can also consider that order while choosing the leading join input. [Standard LMDB pipeline](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStandardQueryOptimizerPipeline.java)
+- An application can supply its own `QueryOptimizerPipeline`. An automatic serializable connection installs the LMDB pipeline with serializable observation-order requirements. [LMDB store connection](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStoreConnection.java)
 
-Pipeline selection occurs when the evaluation strategy is created. The estimation-readiness check is nonblocking; no query waits for a background sketch rebuild just to choose join order. Inspect the evaluation's query explanation and optimizer decision trace when determining which planner path actually ran.
+The query explanation and optimizer decision trace identify the pipeline and the evidence available to its reader.
 
 ## Statistics available to query planning
 
 | Input | What it estimates | Availability and consumer |
 |---|---|---|
 | Statement-pattern cardinality source | Candidate rows for a specific subject/predicate/object/context pattern, from LMDB page/index statistics where possible. | `LmdbEvaluationStatistics` uses storage cardinality when the reader has no qualifying Frontier evidence. The on-disk page-estimate lifecycle is covered by the storage guides. |
-| Sketch join estimator | Join and filter cardinality, pattern relationships, and access-path shapes used by join enumeration and factor costs. | Store-owned, built/refreshed asynchronously. `supportsJoinEstimation` is true only when it exists and `isReadyNonBlocking()` is true. Its persisted snapshots, staleness and rebuild control belong to storage; see [storage overview](storage-overview.md). |
+| Frontier statistics and sketches | Statement and join populations, degree and correlation evidence, and filter selectivity where available. | The cost session checks whether the evidence covers the reader, graph and requested pattern. Storage owns its publication and refresh. [Storage overview](storage-overview.md) |
+| Monitored predicate object range | Possible RDF term kinds, datatypes, language-tag presence, canonical forms, integer bounds and, when complete, a finite set of terms. | The packed planner can use a proof to simplify a filter or expose indexable values within its graph and read scope. [Predicate range provider](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPackedPredicateRangeProvider.java) |
+| Predicate subject domain | Possible subject kinds or a complete finite set of subjects, optionally conditioned on the object. A certified zero upper bound can exclude a fixed subject. | Planning combines the participating adjacency planes on the pinned reader. Decoding a finite set must fit the proof budget. Frontier can independently prove emptiness for the bound lookup. [Subject-domain proof](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPredicateSubjectProof.java) and [Frontier reader](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbFrontierReadSelection.java) |
 | Predicate fan-out stats | Per-predicate statement count, estimated distinct subjects/objects, conditional mean fan-out, and estimated distinct probe keys. | A bounded store-lifetime advisory summary. Each tracked predicate uses two 64-register HLL sketches; admission uses a four-row, width-8,192 frequency sketch and a tracked-predicate cap of 4,096. Add/remove mutations update it; an aborted write clears advisory state. |
 | Filter selectivity sidecar | Persisted observations and bounded samples for filter-on-pattern and filter-template pass ratios. | `LmdbFilterSelectivityStats` qualifies observations against the store's snapshot and mutation receipt. Its sample reservoir has 256 entries. The storage guides describe sidecar persistence and sampling. |
 | Learned filter selectivity | Volatile pass/reject counts keyed by exact filter, template, then unqualified pattern. | `LmdbLearnedFilterSelectivity` is per store, not per query. It caps each tier at 4,096 entries and requires 16 rows of evidence for one tier; evidence is reported with counts so the optimizer's Wilson interval can widen appropriately. It is not persisted. |
@@ -34,11 +36,18 @@ The predicate fan-out estimate divides the tracked predicate's triple count by t
 
 ## Join order and cost planning
 
-`LmdbEvaluationStatistics` implements the LMDB-facing `JoinOrderPlanner` and `JoinFactorCostModel`. When ready, it asks the sketch estimator to plan a safe region using either dynamic programming or its bounded greedy/beam alternative, then enriches each plan step with LMDB access-path details. A step cost distinguishes planned output rows from index-access work rows before filters. Metrics record the selected index path, lookup components, access rows, candidate count, and row estimates where available. A direct lookup's repeated nested-invocation work is priced using the smaller of outer rows and distinct lookup bindings; it is not assumed to issue one independent full scan per outer row.
+Cascades enumerates legal physical implementations of the packed algebra. Its LMDB cost session
+uses the current binding context, selected child implementation, available index prefixes, Frontier
+cardinality evidence and any snapshot-qualified predicate proofs. An estimate describes both output
+and the work needed to produce it. Two plans returning the same rows can require different numbers
+of range scans, point probes or hash-table insertions. [LMDB packed cost model](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPackedCostModel.java)
 
-For at least seven join/filter actions when the caller requests dynamic programming, `LmdbEvaluationStatistics` first tries GREEDY. It accepts that bounded attempt only when either estimated work is at most 10,000 rows and final output at most 1,024 rows within the uncertainty cap, or it is a finite direct-lookup plan with at least two direct lookups, at most 50,000 work rows, at most 4,096 final/prefix rows, and bounded uncertainty. Otherwise it runs the requested dynamic-programming attempt. The selected and rejected path/estimates are recorded in optimizer decision telemetry. These thresholds bound planning work and selectivity risk; they do not claim an evaluation runtime.
-
-The fallback cost model combines current bound variables, access-prefix length from available index access paths, estimated rows before/after a local filter, repeated invocation count, and available filter-cost constraints. For a join with multiple flattenable factors and a ready estimator, it can call the join-order planner; otherwise it uses per-factor output and physical access cost. Missing access-shape information keeps the output estimate and charges it as work. A cost-model result changes order only within the compiler's legal reorder region; it does not authorize crossing `OPTIONAL`, `MINUS`, scope-changing subqueries, effectful expressions, or hidden dependencies.
+A parent can favor a child that costs more on its own. For example, an ordered index scan can
+enable a streaming reducer, and a particular join order can expose a cyclic leapfrog program.
+A provider that observes the child's physical shape requests those alternatives from the memo.
+Provider visits, retained alternatives and their memory count against the planning budget.
+Exhausting the budget preserves an executable incumbent and limits what the planner can
+certify about the comparison. [Packed join enumerator](../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedJoinEnumerator.java)
 
 ### Semantic rewrites before/around enumeration
 
@@ -50,15 +59,229 @@ The LMDB optimizer includes guarded rewrites for null-rejecting filters over OPT
 
 The optimizer checks filter evidence in order of specificity: exact filter key, constant-abstracted filter template, then pattern-level evidence (only for unqualified local-bound shape). `LmdbLearnedFilterSelectivity` returns a tier after 16 observations; downstream `FilterPassEstimate` derives a Wilson 95% interval rather than treating a small sample as a precise probability. When no tier is usable, normal heuristic/statistics fallback applies.
 
-When a sketch estimator is present, `LmdbEvaluationStatistics` delegates filter pass estimation to it. In the sketch-free path it reads the in-memory learned filter summary and falls back to inherited evaluation statistics if no estimate exists. When an executed recording filter closes, pass/reject counts are reported to the statistics owner. The learned sketch-free summaries are updated only while `rdf4j.lmdb.learnedFilterSelectivity.enabled` remains enabled; see the config reference for default, parser, and sampling controls.
+The filter service reads heuristics, persisted observations and eligible learned outcomes under
+the current provider view. It checks the graph, read identity and estimation mode before using
+adaptive evidence. Training uses the evidence authority attached to the filter that actually ran.
+[Filter estimate selection and training](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbEvaluationFilterServices.java)
 
 `LmdbFilterSelectivityStats` also owns bounded persisted observations and sampling. Sampling may scan candidate pattern rows, uses a reservoir (256 rows), and stops at configured row/time budgets; it schedules background raw-sample work through a bounded set of requests. A zero-hit sampled filter is not treated as evidence of impossibility before its minimum evidence threshold. Mutations invalidate or clear relevant filter summaries. This sampling can do work during optimizer planning, so its row/time configuration and background behavior should be considered when diagnosing planning latency; no latency measurements are made in this guide.
 
-## Physical consumer: source shape, not just cardinality
+## Physical source selection
 
-The query planner and executor consume store-backed data through `NativeLmdbQuerySource`. A normal planner may use a pattern cardinality; native physical dispatch may separately choose a prefix run, type matrix, node-domain route, adjacency candidate, or ordinary source/index cursor. A plan estimate therefore describes its planning model, not a guarantee that a particular physical operator opened. [`LmdbStatementAccessArbiter`](../../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementAccessArbiter.java) and query source adapters arbitrate the available path at operator open. Storage describes the data-generation and asynchronous publication contract; see [adjacency lifecycle](storage-adjacency-lifecycle.md) and [overview](storage-overview.md).
+The query planner and executor obtain physical access information through `NativeLmdbQuerySource`.
+When an index or adjacency producer can be priced on the planning reader, the selected plan carries
+its requirements to execution. A binding supplied by an outer row, a changed index generation or
+the availability of a worker can resolve a choice at open time. The execution trace identifies the
+source that actually served the query. [LMDB statement access arbitration](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStatementAccessArbiter.java)
+and the [adjacency lifecycle](storage-adjacency-lifecycle.md) describe the reader checks.
 
-This code does not currently expose a query-side `FrontierStatistics` class or a distinct Frontier planner subsystem. If a guide, issue, or telemetry note uses that older term, trace it to the present `LmdbEvaluationStatistics`, fan-out, node-domain, and sketch-estimator consumers rather than assuming an active Frontier API.
+### Physical choices in a Cascades plan
+
+Cascades requests costs for the actual physical child under consideration. The LMDB provider can compare
+named B-tree permutations, an adjacency or predicate-directory producer, native row pipelines, sorting,
+grouping, DISTINCT, and the direction of a property-path traversal. A reduction or sort can replace its
+entire input or add work to a selected child. Those scopes determine whether the child contributes to the
+total. For example, grouping three UNION branches must include a repeated statement scan twice. An ordered
+GROUP can stream only when the chosen cursor delivers every required group key and the reducer supports it.
+
+The provider requests alternative input trees when an implementation can use their physical
+differences. For example, a stored aggregate over a join may exploit a factorized input,
+while an ordinary reducer above a mandatory `NOT EXISTS` consumes the rows that pass that
+filter. The planner checks the equivalent expressions for the child before deciding which
+orders to retain. This leaves more of the query's search budget available for decisions that
+can change execution. [Stored input shapes](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbStoredInputShapes.java)
+
+A selected program carries the physical guards required by execution. These can include the configured
+permutation, bound fields, read planes, graph scope and consumer order. The native engine checks the guard
+on the reader that opens the cursor. Runtime bindings, current adjacency availability, generated kernel
+admission and worker reservations can change which alternatives can actually run. A cache validation
+reprices the stored physical occurrences using current evidence.
+
+Several native algorithms can serve the same join on an adjacency-backed store. For a cyclic
+basic graph pattern these include ordinary row production, compiled or interpreted row kernels,
+a leapfrog join and, where the factorization can be priced within budget, a packed factor tree.
+Each quote describes the physical input it will read. At open, the native selector can use a
+retained quote only after the source and slot checks for that particular producer succeed.
+[Stored join alternatives](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbStoredJoinSerialProgram.java)
+
+For a join to an independent subquery that returns at most one row per key, the alternatives
+include replaying the subquery, building a keyed index once for this evaluation, or looking up
+the count directly in the adjacency index. The expected number of probe keys affects the choice.
+When the adjacency lookup supplies the aggregate, its quote replaces the work of evaluating
+the subquery. An unchanged adjacency run can supply its distinct count from a header. A
+committed update can require the reader to rebuild the changed-key directory and decode
+neighbors. Its estimate uses the retained directory size and the mean degree for the
+requested direction. The reader checks the estimate again at open. Planning the choice
+opens neither the index builder nor the adjacency cursor.
+[Keyed subquery planning](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbKeyedSubqueryProgram.java)
+
+For the generic evaluator, a projected DISTINCT can make a hidden join factor an existence
+test. For example, in `SELECT DISTINCT ?s WHERE { ?s :p ?x . ?x :q ?y }`, one matching
+`?y` is sufficient for a given `?x`. Cascades compares the ordinary join with streaming,
+memoized and hash-based existence tests when the variable roles establish equivalence.
+The outer row count and the number of distinct probe keys affect this decision. The
+native evaluator's batch filter has its own binding and cost requirements, so the generic
+existence-test prices apply only when the generic evaluator will execute them.
+
+For a native DISTINCT over a projection of statement joins, the `projectedDistinctJoin`
+program can also compare the full join with a native first-match producer. It records the
+projected slots, physical statement sources, index and directory capabilities, and who
+owns duplicate elimination. A separate outer DISTINCT consumes each row from the producer
+and owns its membership set. At execution the reader rechecks the quoted inputs, and the
+trace identifies the winning strategy even if a newly available compiled kernel wins.
+A residual equality can require traversing many B-tree entries before the first matching
+quad. The cost uses the reader's prefix coverage to distinguish those visits from the
+number of records delivered. [Native projected join witness](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbProjectedJoinWitness.java)
+
+For a fully bound subject, predicate and object, a qualified finite graph selection
+also bounds the lookup's result size. Across two selected graphs there can be at most
+two matching quads. Aliases can designate the same graph and an absent graph can still
+require a lookup. This upper bound can price a scan without proving that a match exists.
+
+Predicate proofs also depend on how a statement is used. In `?x :parent+ :alice`, an exact
+list of Alice's direct predecessors describes the first lookup. Later steps look up the
+predecessors of each node reached. The planner keeps that endpoint-specific fact on an
+ordinary `?x :parent :alice` scan and excludes it from the reusable traversal step.
+Nested paths apply the same rule to the endpoints of each enclosing expansion.
+
+| Decision | Evidence the planner can use | What execution checks |
+|---|---|---|
+| Statement or path | Configured index prefix, Frontier population and degree, maintained adjacency direction, and reachable endpoint | Read planes, graph, bound fields, named cursor, and the serving index generation |
+| Basic graph pattern | Independent binary join inputs, ordered frontiers for a cyclic leapfrog join, duplicate multiplicity, and the selected consumer | Actual driver order, available sorted frontiers, lowering, and memory or worker capacity |
+| UNION | Every selected branch occurrence, including repeated scans. A worker quote includes preparation of distinct root IDs, each partition's chunk opens, and the number of feasible workers | The actual split on every branch, its root producer, the granted worker count and the configured morsel size |
+| GROUP | Predicate count or census, ordered versus table reduction, factorized-tail and cyclic weighted producers, and each aggregate's projected inputs. Counts that read the same projection still own separate accumulators | Matching keys, nullable inputs, DISTINCT membership, weighted multiplicity, and partial-table ownership and merge |
+| ORDER and DISTINCT | Input ordering, qualifying factorized tails, delivered rows, key width, comparison work and consumer demand | Comparator semantics, ties, stable order where required, duplicate handling, generated code, and spill capacity |
+
+The planner and native executor share recognition rules for specialized GROUP implementations. For a
+nested degree histogram, the planner can price a scan of the relevant direction's CSR root
+headers. It resolves each outer COUNT through the subquery projection, including aliases and
+unbound keys. For predicate namespaces, it can price a scan of the predicate directory plus
+the cost of decoding each predicate and updating the requested COUNTs. For datatypes, it can
+price a scan of incoming roots, or a scan of the datatype summary when the reader has already
+materialized one. Planning reads the retained entry count in constant time. A query grouping
+by subject still requires subject groups, even when its input filters out nonliteral objects.
+[GROUP program](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbStructuralGroupProgram.java)
+
+A GROUP that counts edges by predicate and endpoint type can also use a type matrix.
+Its scan cost comes from the edge population and the type rows its implementation reads.
+An unfiltered subject-ordered B-tree scan can get the subject type from the same rows.
+For a COUNT(DISTINCT) over two unrestricted subject or object domains joined by EXISTS,
+a reader with both domains already retained can price their intersection. Planning
+leaves the adjacency data untouched. The reader checks the domains again when binding the
+chosen plan. With missing evidence or a transaction overlay, the ordinary GROUP remains
+available. [Type matrix](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbTypeMatrixGroupArm.java) · [Node-domain intersection](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNodeDomainGroupArm.java)
+
+A scalar BIND can have many fewer distinct input tuples than rows. A qualifying GROUP can
+evaluate the expression per distinct tuple and carry its multiplicity into the reducer.
+The decision depends on the scalar implementation, the reducer's merge rules, the chosen input
+and its estimated number of distinct dependency tuples. A small input can make ordinary
+evaluation cheaper. [Term-domain GROUP](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbTermDomainGroupArm.java)
+
+For `COUNT(*)` in a constant named graph, the reader may have an authoritative context count
+even when Frontier has no published generation. Such a count can price the complete GROUP
+independently of the ordinary scan. In that case an explanation can show two candidates
+and one quote. The graph, selected dataset and read planes determine whether the metadata
+can serve this invocation. [Context census](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCensusAggregate.java)
+
+The ORDER kernel can stream when its sort keys are constant throughout an invocation.
+For example, ordering by a variable absent from every result produces one tie group.
+The native interpreter and compiler may qualify on that input. A variable that takes
+different values requires an ordering implementation that actually compares them.
+
+A restriction on the stored ID of a statement field follows that occurrence through planning,
+query cloning and execution. For example, counting distinct object IDs under a literal-only
+restriction requires checking each candidate object's kind before counting it. A bulk count
+or prefix cursor can serve that query when it enforces the same restriction. An ordered scan
+can preserve both the restriction and the requested order. A type-matrix scan also checks
+where a filter reads the edge predicate, because a filter on a sibling input may see that
+variable unbound. [Stored ID restrictions](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbValueIdFilter.java)
+
+Building an adjacency row requires neighbors in unsigned ID order and their contexts in
+unsigned ID order within each neighbor. For outgoing rows the storage scanner can use
+`psoc` or `spoc`. For incoming rows it can use `posc` or `opsc`. A predicate-leading
+index can seek directly to selected predicates. A compatible endpoint-leading index can
+stream the plane once and filter on the selected predicate IDs. Boundaries for parallel
+ranges use the encoding of the actual index. [Adjacency storage scanner](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbAdjacencyTripleStoreScanner.java)
+
+The planner records the work of a specific admissible implementation. Where a price depends on a
+correlated binding, the contents of a morsel, or an unavailable statistic, the native catalog can
+retain the alternative for a later comparison on the bound reader. A certified cardinality applies
+to the snapshot and population it describes. The time or memory forecast of a physical algorithm
+can remain uncertain even when the input count is exact.
+
+Newly available indexes can add feasible plans to an existing comparison. If a completed
+background refresh selects and reprices the same incumbent but lacks a price for another
+alternative, the next foreground request rebuilds the cache entry under its exact invocation
+key. A subsequent identical request can report `optimizer.planCacheAuthority=REPLAY_ONLY`.
+That entry is valid for the matching request and evidence. A change of either requires a new
+decision. [Detached refresh](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbDetachedPlanRefresh.java)
+and [decision cache](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbPlanDecisionCache.java)
+
+A detached refresh starts from the logically prepared query. A learned filter value used
+while preparing that query is therefore a dependency of refresh as well as the initial
+choice. The cache records those reads separately and checks their values before retaining
+the prepared plan across an evidence change. When the recorded selectivity changes, the
+request prepares the query again and incorporates the new value. Unrelated learning can
+leave the prepared plan eligible. [Pipeline preparation](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryOptimizerPipeline.java)
+
+A function URI names a registry slot. Native scalar kernels, source-level GROUPs and
+filter rewrites check the implementation resolved for the query before using a built-in
+contract. For example, replacing REPLACE with an application function that returns a
+constant makes a namespace query produce a single group. A replacement for CONTAINS
+that can raise an error also changes whether a filter can move across MINUS. A prepared
+function call carries its implementation through materialization. [Native function library](../../core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFunctionLibrary.java)
+
+On an explanation with telemetry, compare `optimizer.selectedPhysicalRecipe` and
+`optimizer.selectedPhysicalVariant` with `optimizer.executedPhysicalRecipe` and
+`optimizer.executedPhysicalVariant` on the same operator. `optimizer.physicalCandidateCount` counts
+considered alternatives and `optimizer.physicalQuoteCount` counts those priced. For repeated
+invocations a node can report multiple executed variants. `optimizer.physicalFallbackReason` describes
+why some or all invocations used the fallback.
+
+To evaluate a planning decision, read the following root metrics together.
+`optimizer.cascadesCompleteness` and `optimizer.cascadesLimitCauses` describe how far the
+search ran under the configured work, time and resource limits. The deterministic work
+counter is `optimizer.cascadesWorkUnits`. `optimizer.cascadesCostComparisonCompleteness`
+reports whether there were prices for the alternatives in the comparison. A search can
+finish exploring its space while some alternatives still lack prices. Even when both
+checks are complete, the winning cost is a prediction for the recorded evidence and
+consumer. Use the execution receipt and measured query time to test that prediction.
+[Plan decision summary](../../core/queryalgebra/evaluation/src/main/java/org/eclipse/rdf4j/query/algebra/evaluation/optimizer/cascades/packed/PackedPlanDecisionSummary.java)
+
+### How much time AUTO spends planning
+
+Once a complete executable plan has a physical price, LMDB converts its objective into expected
+execution nanoseconds using the native cost model. For an estimated 100 ms execution, the default
+foreground search allowance is 10 ms, including time already spent planning. An open legal
+alternative such as using an assured `VALUES` binding for an indexed lookup can receive one
+additional allowance per search, limited by the execution time the query could still save
+above its cheap-execution floor. An unknown execution price leaves the maximum and work
+ceiling in force. Limits apply when the search admits work, including cooperative provider
+calls. Materializing the chosen plan and completing a call already in progress take additional time.
+
+The JVM property prefix for the following settings is `rdf4j.optimizer.lmdb.cascades.auto.`
+
+| Property suffix | Default | Meaning |
+| --- | ---: | --- |
+| `minPlanningMillis` | 2 | Minimum allowance before the economic rule stops optional search |
+| `maxPlanningMillis` | 2,000 | Maximum elapsed allowance for AUTO search |
+| `planningFraction` | 0.1 | Fraction of predicted execution time available for foreground search |
+| `cheapExecutionMillis` | 1 | Predicted execution time below which the minimum allowance applies |
+| `opportunityMillis` | 5 | Shared extension for promising pending moves, within the maximum |
+| `maxWorkUnits` | 65,536 | Independent search-work ceiling for a store-backed invocation |
+
+`optimizer.cascadesBudgetedWorkUnits` counts admissions against the work ceiling.
+`optimizer.cascadesWorkUnits` also records mandatory work to produce an executable result.
+
+Exact search can still be requested explicitly. An economic cutoff is reported as incomplete.
+On the original planning invocation, `optimizer.cascadesAutoStop` records `cheap-execution`,
+`execution-ratio` or `maximum`. The elapsed time, allowance and available execution estimate
+are reported in nanoseconds. A stable cached plan with a ranked comparison and detached search
+state can be served immediately while a repeat requests a deeper search.
+
+If only the selected plan has a usable price, an identical query under identical evidence
+can reuse it with `optimizer.planCacheAuthority=EXACT_INPUT_INCUMBENT`. This authority
+preserves the incomplete comparison and requires fresh planning when evidence changes.
 
 ## Illustrative optimizer walkthrough (source-only)
 
@@ -74,10 +297,19 @@ WHERE {
 }
 ```
 
-The planner can compare initial pattern access and whether the email filter is ready at each legal join step. Page/index cardinality and ready sketch/access information can distinguish a broad scan from a bound direct lookup; observed filter pass ratios can refine post-filter rows. A filter or join-order rewrite must still preserve which bindings exist when evaluating its expression. If estimator state is not ready, optimizer selection uses the standard pipeline/fallback instead of blocking. This source-only walkthrough illustrates estimate inputs and semantic constraints; it is not a captured plan.
+The planner can start with a team lookup or an active-person lookup. It can evaluate the
+email filter once `?email` is bound. Index populations and Frontier evidence help price the
+probes for each order. Observed pass ratios can refine the estimate of surviving rows.
+An unavailable Frontier estimate leaves the planner with the storage and scalar evidence
+its current reader can supply.
 
 ## Extension and source test map
 
 New estimates should define whether they are exact or sampled, their update/invalidation boundary, memory bound, unknown sentinel, and consumer scope. New optimizer transforms need positive and negative semantic guards around OPTIONAL/MINUS/EXISTS/LATERAL/VALUES, prebound inputs, nested groups, and effectful/erroring expressions. Add source tests for both a selected rewrite and a declined-near-miss, then test its interaction with the relevant pipeline and execution explanation.
 
-Representative current contracts: [`LmdbOptimizerPipelineTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java), [`LmdbSketchJoinOptimizerTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSketchJoinOptimizerTest.java), [`LmdbSketchJoinOptimizerAnchorTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSketchJoinOptimizerAnchorTest.java), [`LmdbSketchJoinOptimizerOptionalRewriteTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSketchJoinOptimizerOptionalRewriteTest.java), [`LmdbSketchJoinOptimizerOptionalOverlapRewriteTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbSketchJoinOptimizerOptionalOverlapRewriteTest.java), [`LmdbEvaluationStatisticsMemoizationTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbEvaluationStatisticsMemoizationTest.java), [`LmdbLearnedFilterSelectivityTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbLearnedFilterSelectivityTest.java), [`LmdbFanOutStatsTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbFanOutStatsTest.java), [`LmdbNodeDomainSynopsisTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNodeDomainSynopsisTest.java), and [`LmdbNativeFanOutEstimateTest`](../../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFanOutEstimateTest.java). These links identify source contracts, not current pass evidence.
+The public LMDB integration tests compare query results, selected physical programs and the
+cursors that ran. The differential suite checks property paths and mixed algebra against another
+execution path. The pipeline suite covers rewrites and their scope.
+[Unified physical planning tests](../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbUnifiedPhysicalPlanningTest.java),
+[differential tests](../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeDifferentialFuzzTest.java),
+and [optimizer pipeline tests](../../core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbOptimizerPipelineTest.java).

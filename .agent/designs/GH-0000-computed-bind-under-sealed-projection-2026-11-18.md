@@ -175,3 +175,19 @@ Evidence: `.agent/research/GH-0000-phase1-continuation-2026-11-09/triage-familie
   the admitted shapes); the cost of the measured query was not re-measured on the merged tree (prototype
   81–91 ms). The remaining gap to the boundary-disabled figure is the per-row projection and the boundary's
   top-K stage, the subject of a possible order push-down slice (owner decision open).
+
+## COALESCE increment (2026-11-18 evening; working tree, uncommitted)
+
+- Change: a computed BIND may carry `Coalesce` (`COMPUTED_CLASSES` = the condition classes + `Coalesce`); a sealed
+  OPTIONAL condition keeps `CONDITION_CLASSES` unchanged. `IF` and function calls stay refused.
+- Test first: four COALESCE families (constant fallback, OPTIONAL variable, failed computed target, every argument
+  can fail) x six variants in `NativeSealedComputedBindProjectionTest`, plus a refused "COALESCE in an OPTIONAL
+  condition". Before: 235 cases, 24 red (the sealed-route assertions); bag, origin facts and key order already equal.
+  After: 235 of 235.
+- Mutation (private copy, `Coalesce` in the shared whitelist): exactly the refused condition case fails.
+- Existing reds turned green: `LmdbNativePackedMorselsTest#rowBagsMatchGeneric[4],[8]` (forced `packedFtree`).
+- Regression check against the post-merge run of `83d302ae77`: the seven sealed classes + PackedMorsels,
+  PackedAlgebra, AliasJoinEncounterOrder (505 cases) and the 41 other classes whose source mentions COALESCE or
+  that the first slice used (849 cases): no green->red. Whole-module comparison not run.
+- Evidence: `.agent/research/GH-0000-phase1-continuation-2026-11-09/postmerge-2026-11-17/` (`*-coalesce-pre-fix-red.txt`,
+  `res_K1_*`, `res_K2_*`, `res_MUT_*`, `forced-declines.md`).
