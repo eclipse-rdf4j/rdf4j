@@ -12,19 +12,36 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
+
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 
 /**
  * @author jeen
  */
+@Isolated("Temporarily replaces REPLACE in the shared function registry")
 public class ReplaceTest {
 
 	private Replace replaceFunc;
@@ -42,6 +59,81 @@ public class ReplaceTest {
 	 */
 	@AfterEach
 	public void tearDown() {
+	}
+
+	@Test
+	void constantRegexIsCompiledDuringPreparation() {
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		String regex = "(precompiled)-([a-z]+)";
+		var call = new FunctionCall(replaceFunc.getURI(), Var.of("text"), new ValueConstant(f.createLiteral(regex)),
+				Var.of("replacement"), new ValueConstant(f.createLiteral("i")));
+		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+			var step = strategy.precompile(call, new QueryEvaluationContext.Minimal(null));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			var row = new MapBindingSet();
+			row.addBinding("text", f.createLiteral("PRECOMPILED-one", "en", Literal.BaseDirection.RTL));
+			row.addBinding("replacement", f.createLiteral("$2"));
+			assertEquals(f.createLiteral("one", "en", Literal.BaseDirection.RTL), step.evaluate(row));
+			row.setBinding("replacement", f.createLiteral("$1"));
+			assertEquals(f.createLiteral("PRECOMPILED", "en", Literal.BaseDirection.RTL), step.evaluate(row));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+		}
+	}
+
+	@Test
+	void recurringDynamicRegexUsesItsEffectiveFlags() {
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		var call = new FunctionCall(replaceFunc.getURI(), Var.of("text"), Var.of("regex"),
+				new ValueConstant(f.createLiteral("-")), Var.of("flags"));
+		var step = strategy.precompile(call, new QueryEvaluationContext.Minimal(null));
+		String regex = "dynamicé";
+		var row = new MapBindingSet();
+		row.addBinding("text", f.createLiteral("DYNAMICÉ"));
+		row.addBinding("regex", f.createLiteral(regex));
+		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+			for (String flags : new String[] { "iu", "i", "ui" }) {
+				row.setBinding("flags", f.createLiteral(flags));
+				assertEquals(f.createLiteral(flags.equals("i") ? "DYNAMICÉ" : "-"), step.evaluate(row));
+			}
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+		}
+	}
+
+	@Test
+	void invalidConstantRegexStillFailsWhenTheRowIsEvaluated() {
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		var call = new FunctionCall(replaceFunc.getURI(), Var.of("text"), new ValueConstant(f.createLiteral("[")),
+				new ValueConstant(f.createLiteral("-")));
+		var step = strategy.precompile(call, new QueryEvaluationContext.Minimal(null));
+		var row = new MapBindingSet();
+		row.addBinding("text", f.createLiteral("text"));
+		assertThrows(PatternSyntaxException.class, () -> step.evaluate(row));
+		assertThrows(ValueExprEvaluationException.class, () -> replaceFunc.evaluate(f, f.createLiteral("x"),
+				f.createLiteral("."), f.createLiteral("y"), f.createLiteral("q")));
+	}
+
+	@Test
+	void registeredReplaceOverrideHandlesConstantPatterns() {
+		var registry = FunctionRegistry.getInstance();
+		var original = registry.get(replaceFunc.getURI()).orElseThrow();
+		registry.add(new Replace() {
+			@Override
+			public Literal evaluate(ValueFactory factory, Value... args) {
+				return factory.createLiteral("override");
+			}
+		});
+		try {
+			var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+			var call = new FunctionCall(replaceFunc.getURI(), Var.of("text"), new ValueConstant(f.createLiteral("x")),
+					new ValueConstant(f.createLiteral("y")));
+			var row = new MapBindingSet();
+			row.addBinding("text", f.createLiteral("x"));
+			assertEquals(f.createLiteral("override"),
+					strategy.precompile(call, new QueryEvaluationContext.Minimal(null)).evaluate(row));
+		} finally {
+			registry.add(original);
+		}
 	}
 
 	@Test

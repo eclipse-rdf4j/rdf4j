@@ -13,12 +13,15 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -68,6 +71,23 @@ import org.junit.jupiter.api.parallel.Isolated;
 
 @Isolated("Temporarily replaces a built-in function in the shared registry")
 class LmdbNativeScalarPlanTest {
+
+	@Test
+	void nativeReplacePrecompilesTheBoundRegexAndFlags() {
+		var codec = mock(LmdbNativeValueCodec.class);
+		when(codec.decode(42L, ValuePosition.NONE)).thenReturn(stringValue("NATIVE-one"));
+		var worker = new NativeScalarPlan.WorkerContext(mock(NativeLmdbQuerySource.class), codec, null);
+		String regex = "native-([a-z]+)";
+		var expression = new FunctionCall(FN.REPLACE.stringValue(), Var.of("value"),
+				new ValueConstant(literal(regex)), new ValueConstant(literal("$1")), Var.of("flags", literal("i")));
+		var plan = NativeScalarPlan.value(expression, name -> 0, false, 0L, false, false);
+		try (var compiler = mockStatic(Pattern.class, CALLS_REAL_METHODS)) {
+			var step = plan.bindValue(worker);
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+			assertThat(LmdbNativeValueCodec.toValue(step.evaluator.eval(reader(42L)))).isEqualTo(literal("one"));
+			compiler.verify(() -> Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
+		}
+	}
 
 	@Test
 	void preparedRecipesRetainTheirResolvedFunctionAcrossRegistryChanges() {

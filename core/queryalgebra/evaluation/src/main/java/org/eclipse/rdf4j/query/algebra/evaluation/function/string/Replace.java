@@ -12,13 +12,16 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.string;
 
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.support.RegexCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 /**
@@ -49,65 +52,81 @@ public class Replace implements Function {
 				flags = (Literal) args[3];
 			}
 
-			if (!QueryEvaluationUtility.isStringLiteral(arg)) {
-				throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + arg);
-			}
-
-			if (!QueryEvaluationUtility.isSimpleLiteral(pattern)) {
-				throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + pattern);
-			}
-
-			if (!QueryEvaluationUtility.isSimpleLiteral(replacement)) {
-				throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + replacement);
-			}
-
-			String flagString = null;
-			if (flags != null) {
-				if (!QueryEvaluationUtility.isSimpleLiteral(flags)) {
-					throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + flags);
-				}
-				flagString = flags.getLabel();
-			}
-
-			String argString = arg.getLabel();
-			String patternString = pattern.getLabel();
-			String replacementString = replacement.getLabel();
-
-			int f = 0;
-			if (flagString != null) {
-				for (char c : flagString.toCharArray()) {
-					switch (c) {
-					case 's':
-						f |= Pattern.DOTALL;
-						break;
-					case 'm':
-						f |= Pattern.MULTILINE;
-						break;
-					case 'i':
-						f |= Pattern.CASE_INSENSITIVE;
-						break;
-					case 'x':
-						f |= Pattern.COMMENTS;
-						break;
-					case 'd':
-						f |= Pattern.UNIX_LINES;
-						break;
-					case 'u':
-						f |= Pattern.UNICODE_CASE;
-						break;
-					default:
-						throw new ValueExprEvaluationException(flagString);
-					}
-				}
-			}
-
-			Pattern p = Pattern.compile(patternString, f);
-			String result = p.matcher(argString).replaceAll(replacementString);
-
-			return QueryEvaluationUtility.createStringLiteralOfSameKind(result, arg, valueFactory);
+			checkText(arg);
+			checkSimpleLiteral(pattern);
+			checkSimpleLiteral(replacement);
+			Pattern compiled = RegexCache.compile(pattern.getLabel(), replaceFlags(flags));
+			return replace(valueFactory, arg, compiled, replacement);
 		} catch (ClassCastException e) {
 			throw new ValueExprEvaluationException("literal operands expected", e);
 		}
+	}
 
+	/** Prepare a fixed pattern. Invalid constants follow the ordinary row-time error and operand-validation path. */
+	@InternalUseOnly
+	public static Prepared prepare(Value pattern, Value flags) {
+		if (!(pattern instanceof Literal regex) || !QueryEvaluationUtility.isSimpleLiteral(regex)
+				|| flags != null && !(flags instanceof Literal)) {
+			return null;
+		}
+		try {
+			return new Prepared(RegexCache.compile(regex.getLabel(), replaceFlags((Literal) flags)));
+		} catch (ValueExprEvaluationException | PatternSyntaxException invalid) {
+			return null;
+		}
+	}
+
+	/** An immutable REPLACE evaluator whose pattern and flags are constant. */
+	@InternalUseOnly
+	public record Prepared(Pattern pattern) {
+		public Literal evaluate(ValueFactory factory, Value text, Value replacement) {
+			try {
+				Literal arg = (Literal) text;
+				Literal substitute = (Literal) replacement;
+				checkText(arg);
+				checkSimpleLiteral(substitute);
+				return replace(factory, arg, pattern, substitute);
+			} catch (ClassCastException e) {
+				throw new ValueExprEvaluationException("literal operands expected", e);
+			}
+		}
+	}
+
+	private static Literal replace(ValueFactory factory, Literal text, Pattern pattern, Literal replacement) {
+		String result = pattern.matcher(text.getLabel()).replaceAll(replacement.getLabel());
+		return QueryEvaluationUtility.createStringLiteralOfSameKind(result, text, factory);
+	}
+
+	private static void checkText(Literal text) {
+		if (!QueryEvaluationUtility.isStringLiteral(text)) {
+			throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + text);
+		}
+	}
+
+	private static void checkSimpleLiteral(Literal literal) {
+		if (!QueryEvaluationUtility.isSimpleLiteral(literal)) {
+			throw new ValueExprEvaluationException("incompatible operand for REPLACE: " + literal);
+		}
+	}
+
+	private static int replaceFlags(Literal flags) {
+		if (flags == null) {
+			return 0;
+		}
+		checkSimpleLiteral(flags);
+		String label = flags.getLabel();
+		int bits = 0;
+		for (int i = 0; i < label.length(); i++) {
+			bits |= switch (label.charAt(i)) {
+			case 's' -> Pattern.DOTALL;
+			case 'm' -> Pattern.MULTILINE;
+			case 'i' -> Pattern.CASE_INSENSITIVE;
+			case 'x' -> Pattern.COMMENTS;
+			case 'd' -> Pattern.UNIX_LINES;
+			case 'u' -> Pattern.UNICODE_CASE;
+			default -> throw new ValueExprEvaluationException(label);
+			};
+		}
+		return bits;
 	}
 }
