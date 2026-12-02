@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.base;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,7 +27,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
@@ -214,83 +214,159 @@ class SailModelCleanupTest {
 	}
 
 	@Test
-	void optimisticReadValidatesOnlyWhileTheLockStaysFree() {
+	void conditionsSupportWaitQueueInspection() {
 		SailModelCleanup.Lock lock = new SailModelCleanup.Lock();
+		Condition condition = lock.newCondition();
+		lock.lock();
+		try {
+			assertFalse(lock.hasWaiters(condition));
+			assertEquals(0, lock.getWaitQueueLength(condition));
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	@Test
+	void optimisticReadValidatesOutsideGuardedWork() throws InterruptedException {
+		SailModelCleanup.RootLock lock = new SailModelCleanup.RootLock();
 		long stamp = lock.tryOptimisticRead();
-		assertTrue(stamp >= 0L, "a free lock admits an optimistic read");
+		assertNotEquals(0L, stamp, "a free lock admits an optimistic read");
 		assertTrue(lock.validate(stamp));
 
 		lock.lock();
 		try {
-			assertFalse(lock.validate(stamp), "nothing validates while the lock is held");
-			assertTrue(lock.tryOptimisticRead() < 0L, "a held lock admits no optimistic read");
-			lock.lock();
+			assertFalse(lock.validate(stamp), "the root hold invalidates the earlier stamp");
+			assertEquals(0L, lock.tryOptimisticRead(), "a held lock admits no optimistic read");
+			assertTrue(lock.tryLock());
 			lock.unlock();
-			assertTrue(lock.tryOptimisticRead() < 0L, "an inner unlock does not release the lock");
+			assertTrue(lock.tryLock(0, TimeUnit.NANOSECONDS));
+			lock.unlock();
+			lock.lockInterruptibly();
+			lock.unlock();
+			assertEquals(0L, lock.tryOptimisticRead(), "an inner unlock does not release the lock");
+			assertTrue(SailModelCleanup.holdsOrdinaryGuard());
 		} finally {
 			lock.unlock();
 		}
 		assertFalse(lock.validate(stamp), "a hold that came and went invalidates the earlier stamp");
-		assertFalse(lock.validate(-1L));
-		long later = lock.tryOptimisticRead();
-		assertTrue(lock.validate(later));
+		assertFalse(lock.validate(0L));
+		assertTrue(lock.validate(lock.tryOptimisticRead()));
 		assertFalse(lock.isLocked());
+		assertFalse(SailModelCleanup.holdsOrdinaryGuard());
 	}
 
-	/**
-	 * A holder that waits on a condition releases the lock without unlocking it, and holds it again when it wakes. A
-	 * reader must not take the lock's being free before and after such a round for nobody having held it in between.
-	 */
 	@Test
-	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void aConditionWaitInvalidatesOptimisticReadsLikeAnUnlock() throws Exception {
-		SailModelCleanup.Lock lock = new SailModelCleanup.Lock();
-		Condition waited = lock.newCondition();
+	@Timeout(value = 15, unit = TimeUnit.SECONDS)
+	void unsuccessfulLockOperationsLeaveTheRootHoldIntact() throws Exception {
+		SailModelCleanup.RootLock lock = new SailModelCleanup.RootLock();
+		ExecutorService worker = Executors.newSingleThreadExecutor();
+		lock.lock();
+		try {
+			Future<?> contender = worker.submit(() -> {
+				assertFalse(lock.tryLock());
+				assertFalse(lock.tryLock(0, TimeUnit.NANOSECONDS));
+				assertThrows(IllegalMonitorStateException.class, lock::unlock);
+				assertFalse(SailModelCleanup.holdsOrdinaryGuard());
+				return null;
+			});
+			contender.get(5, TimeUnit.SECONDS);
+			assertEquals(0L, lock.tryOptimisticRead());
+		} finally {
+			lock.unlock();
+			worker.shutdownNow();
+		}
+		assertTrue(lock.validate(lock.tryOptimisticRead()));
+	}
+
+	@Test
+	@Timeout(value = 15, unit = TimeUnit.SECONDS)
+	void aConditionWaitKeepsOptimisticReadsDisabledUntilAllHoldsEnd() throws Exception {
+		SailModelCleanup.RootLock lock = new SailModelCleanup.RootLock();
+		Condition condition = lock.newCondition();
 		CountDownLatch waiting = new CountDownLatch(1);
-		AtomicInteger rounds = new AtomicInteger();
-		AtomicBoolean stop = new AtomicBoolean();
-		AtomicReference<Throwable> failure = new AtomicReference<>();
-		Thread waiter = new Thread(() -> {
-			lock.lock();
-			try {
-				while (!stop.get()) {
+		boolean[] resume = { false };
+		long beforeWait = lock.tryOptimisticRead();
+		ExecutorService worker = Executors.newSingleThreadExecutor();
+		try {
+			Future<?> waiter = worker.submit(() -> {
+				lock.lock();
+				lock.lock();
+				try {
 					waiting.countDown();
-					waited.awaitNanos(TimeUnit.MILLISECONDS.toNanos(5));
-					// The waiter holds the lock again here: guarded state would change at this point.
-					rounds.incrementAndGet();
+					while (!resume[0]) {
+						condition.await();
+					}
+					assertEquals(2, lock.getHoldCount());
+					assertTrue(SailModelCleanup.holdsOrdinaryGuard());
+					assertEquals(0L, lock.tryOptimisticRead());
+				} finally {
+					lock.unlock();
+					lock.unlock();
 				}
-			} catch (InterruptedException interrupted) {
-				failure.set(interrupted);
+				assertFalse(SailModelCleanup.holdsOrdinaryGuard());
+				return null;
+			});
+			assertTrue(waiting.await(5, TimeUnit.SECONDS));
+			assertTrue(lock.tryLock(5, TimeUnit.SECONDS), "waiting releases the physical lock");
+			try {
+				assertTrue(lock.hasWaiters(condition));
+				assertEquals(1, lock.getWaitQueueLength(condition));
 			} finally {
 				lock.unlock();
 			}
-		});
-		waiter.start();
-		try {
-			assertTrue(waiting.await(10, TimeUnit.SECONDS));
-			long stamp;
-			int roundsAtStamp;
-			do {
-				roundsAtStamp = rounds.get();
-				stamp = lock.tryOptimisticRead();
-			} while (stamp < 0L || rounds.get() != roundsAtStamp);
+			assertEquals(0L, lock.tryOptimisticRead(), "a waiter can resume with its earlier holds");
+			assertFalse(lock.validate(beforeWait));
 
-			while (rounds.get() < roundsAtStamp + 2) {
-				Thread.onSpinWait();
+			lock.lock();
+			try {
+				resume[0] = true;
+				condition.signal();
+			} finally {
+				lock.unlock();
 			}
-			boolean validated = false;
-			long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
-			while (!validated && System.nanoTime() < deadline) {
-				validated = lock.validate(stamp);
-			}
-			assertFalse(validated, "a stamp taken before the waiter held the lock again must not validate");
+			waiter.get(5, TimeUnit.SECONDS);
+			assertFalse(lock.validate(beforeWait));
+			assertTrue(lock.validate(lock.tryOptimisticRead()));
 		} finally {
-			stop.set(true);
-			waiter.join(TimeUnit.SECONDS.toMillis(10));
+			worker.shutdownNow();
 		}
-		assertFalse(waiter.isAlive());
-		assertSame(null, failure.get());
-		assertFalse(lock.isLocked());
+	}
+
+	@Test
+	@Timeout(value = 15, unit = TimeUnit.SECONDS)
+	void optimisticReadsSeeWritesToOrdinaryFields() throws Exception {
+		SailModelCleanup.RootLock lock = new SailModelCleanup.RootLock();
+		int[] guarded = new int[2];
+		long initial = lock.tryOptimisticRead();
+		ExecutorService worker = Executors.newSingleThreadExecutor();
+		try {
+			Future<?> writer = worker.submit(() -> {
+				lock.lock();
+				try {
+					guarded[0] = 41;
+					guarded[1] = 42;
+				} finally {
+					lock.unlock();
+				}
+			});
+
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+			long stamp;
+			do {
+				Thread.onSpinWait();
+				stamp = lock.tryOptimisticRead();
+			} while ((stamp == 0L || stamp == initial) && System.nanoTime() - deadline < 0L);
+			assertNotEquals(0L, stamp);
+			assertNotEquals(initial, stamp);
+			int first = guarded[0];
+			int second = guarded[1];
+			assertTrue(lock.validate(stamp));
+			assertEquals(41, first);
+			assertEquals(42, second);
+			writer.get(5, TimeUnit.SECONDS);
+		} finally {
+			worker.shutdownNow();
+		}
 	}
 
 	private static Thread releaserThread(ExecutorService executor) throws Exception {

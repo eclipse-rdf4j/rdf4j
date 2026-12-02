@@ -41,7 +41,7 @@ public class SnapshotSailStore implements SailStore {
 	 * {@link SailSource} of {@link SailStore#getInferredSailSource()} .
 	 */
 	private final SailSourceBranch inferredAutoFlush;
-	private final SailModelCleanup.Lock snapshotAcquisition = new SailModelCleanup.Lock();
+	private final SailModelCleanup.RootLock snapshotAcquisition = new SailModelCleanup.RootLock();
 	private final SailSource explicitBacking;
 	private final SailSource inferredBacking;
 
@@ -142,63 +142,82 @@ public class SnapshotSailStore implements SailStore {
 		}
 		prepareDataset(level);
 		long stamp = snapshotAcquisition.tryOptimisticRead();
-		if (stamp < 0L || explicit && !explicitAutoFlush.addsNothingToBacking()
+		if (stamp == 0L || explicit && !explicitAutoFlush.addsNothingToBacking()
 				|| inferred && !inferredAutoFlush.addsNothingToBacking()
 				|| !snapshotAcquisition.validate(stamp)) {
 			return null;
 		}
 		SailDataset explicitDataset = null;
 		SailDataset inferredDataset = null;
-		Throwable failure = null;
 		SailSource first = explicit ? explicitBacking : inferredBacking;
 		SailClosable admission = first.beginDatasetAcquisition(level);
+		boolean outermost = false;
+		SailClosable nestedAdmission = null;
 		try {
+			outermost = SailSource.isOutermostDatasetAcquisition(admission);
 			if (explicit) {
 				explicitDataset = explicitBacking.dataset(level);
 			}
-			if (inferred && explicit) {
-				try (SailClosable nested = inferredBacking.beginDatasetAcquisition(level)) {
-					inferredDataset = inferredBacking.dataset(level);
+			if (inferred) {
+				if (explicit) {
+					nestedAdmission = inferredBacking.beginDatasetAcquisition(level);
 				}
-			} else if (inferred) {
 				inferredDataset = inferredBacking.dataset(level);
 			}
 		} catch (RuntimeException | Error acquisitionFailure) {
-			failure = acquisitionFailure;
+			boolean cleanupSucceeded = SourceClosingSailDataset.closeAfterFailure(acquisitionFailure, nestedAdmission,
+					admission, explicitDataset, inferredDataset);
+			if (acquisitionFailure instanceof SailSource.RetryableDatasetAcquisitionException
+					&& acquisitionFailure.getSuppressed().length == 0) {
+				if (!cleanupSucceeded) {
+					throw cleanupFailure(acquisitionFailure);
+				}
+				if (outermost) {
+					SailSourceBranch.awaitDatasetAcquisitionRetry(0, acquisitionFailure);
+					return null;
+				}
+			}
+			throw acquisitionFailure;
 		}
-		try {
-			admission.close();
-		} catch (RuntimeException | Error closeFailure) {
-			failure = addFailure(failure, closeFailure);
+		Throwable closeFailure = closeResource(null, nestedAdmission);
+		closeFailure = closeResource(closeFailure, admission);
+		if (closeFailure != null) {
+			SourceClosingSailDataset.closeAfterFailure(closeFailure, explicitDataset, inferredDataset);
+			throw cleanupFailure(closeFailure);
 		}
 		// Nothing was committed to the branches while the backing datasets were taken either.
-		if (failure == null && snapshotAcquisition.validate(stamp)) {
+		if (snapshotAcquisition.validate(stamp)) {
 			return new SailDataset[] { explicitDataset == null ? null : new RetainedSailDataset(explicitDataset),
 					inferredDataset == null ? null : new RetainedSailDataset(inferredDataset) };
 		}
-		Throwable outcome = failure == null ? null
-				: failure instanceof SailSource.RetryableDatasetAcquisitionException ? null : failure;
-		try {
-			if (explicitDataset != null) {
-				explicitDataset.close();
-			}
-		} catch (RuntimeException | Error closeFailure) {
-			outcome = addFailure(outcome, closeFailure);
-		}
-		try {
-			if (inferredDataset != null) {
-				inferredDataset.close();
-			}
-		} catch (RuntimeException | Error closeFailure) {
-			outcome = addFailure(outcome, closeFailure);
-		}
-		if (outcome instanceof RuntimeException runtime) {
-			throw runtime;
-		}
-		if (outcome != null) {
-			throw (Error) outcome;
+		closeFailure = closeResource(null, explicitDataset);
+		closeFailure = closeResource(closeFailure, inferredDataset);
+		if (closeFailure != null) {
+			throw cleanupFailure(closeFailure);
 		}
 		return null;
+	}
+
+	private static Throwable closeResource(Throwable failure, SailClosable resource) {
+		if (resource != null) {
+			try {
+				resource.close();
+			} catch (RuntimeException | Error closeFailure) {
+				return addFailure(failure, closeFailure);
+			}
+		}
+		return failure;
+	}
+
+	private static RuntimeException cleanupFailure(Throwable failure) {
+		// An enclosing owner may only replay an acquisition that was cleaned up successfully.
+		if (failure instanceof SailSource.RetryableDatasetAcquisitionException && failure.getSuppressed().length == 0) {
+			return new SailException("Provisional dataset acquisition cleanup failed", failure);
+		}
+		if (failure instanceof RuntimeException runtime) {
+			return runtime;
+		}
+		throw (Error) failure;
 	}
 
 	private static Throwable addFailure(Throwable failure, Throwable later) {
