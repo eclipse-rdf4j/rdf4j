@@ -18445,7 +18445,13 @@ class LmdbSailStore implements SailStore {
 				// Triple terms cannot name a graph. Only mutable graph names need an owned identity for later lookup.
 				if (graph != null && !graph.isTripleTerm()
 						&& LmdbValue.ChildVersion.capture(graph) != LmdbValue.ChildVersion.IMMUTABLE) {
-					captured[i] = (Resource) capturer.apply(graph);
+					Resource name = (Resource) capturer.apply(graph);
+					if (name instanceof LmdbValue nativeName && !nativeName.isInitialized()
+							&& !readView.valueSnapshot().provesStatementIds(nativeName.getInternalIdentity())) {
+						// A foreign decoder may expire before the first pull. Copy the original graph's name now.
+						name = (Resource) captureMutationValue(graph);
+					}
+					captured[i] = name;
 				}
 			}
 			return guardSnapshot(new StatementMatchIteration(null, cancellation) {

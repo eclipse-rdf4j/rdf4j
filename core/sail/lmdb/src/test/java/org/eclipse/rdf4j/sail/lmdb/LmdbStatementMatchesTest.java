@@ -223,6 +223,36 @@ class LmdbStatementMatchesTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void multiGraphMatchesOutliveForeignGraphSnapshot(boolean blankNode, @TempDir File sourceDirectory,
+			@TempDir File targetDirectory) throws IOException {
+		Resource graph = blankNode ? Values.bnode("ledger") : FIRST_GRAPH;
+		try (Fixture source = new Fixture(sourceDirectory, false);
+				Fixture target = new Fixture(targetDirectory, false)) {
+			source.add(graph, MISSING);
+			target.add(SECOND_GRAPH, graph);
+			ValueStore dictionary = (ValueStore) source.store.getValueFactory();
+			try (SailDataset dataset = target.dataset();
+					var reservation = dictionary.reserveReadSnapshot();
+					var snapshot = reservation.start()) {
+				var foreignGraph = dictionary.getLazyValue(snapshot, dictionary.getId(graph));
+				var missingGraph = dictionary.getLazyValue(snapshot, dictionary.getId(MISSING));
+				assertFalse(foreignGraph.isInitialized());
+				assertFalse(missingGraph.isInitialized());
+				try (var matches = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT,
+						(Resource) foreignGraph, (Resource) missingGraph, (Resource) foreignGraph);
+						var statements = dataset.getStatements(SUBJECT, PREDICATE, OBJECT, graph, MISSING, graph)) {
+					snapshot.close();
+					assertEquals(2, statements.stream().count());
+					assertSame(Boolean.TRUE, matches.next());
+					assertSame(Boolean.TRUE, matches.next());
+					assertFalse(matches.hasNext());
+				}
+			}
+		}
+	}
+
 	@Test
 	void genericRepositoryQueryKeepsNamedGraphAndValuesMultiplicity(@TempDir File directory) {
 		try (Fixture fixture = new Fixture(directory, false)) {
