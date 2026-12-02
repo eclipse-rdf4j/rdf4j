@@ -242,13 +242,17 @@ public class LmdbLiteral extends AbstractLiteral implements LmdbValue {
 	}
 
 	@InternalUseOnly
-	public record InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype) {
+	public record InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype,
+			CoreDatatype coreDatatype) {
+		public InitializedPayload(String label, String language, BaseDirection baseDirection, IRI datatype) {
+			this(label, language, baseDirection, datatype, null);
+		}
 	}
 
 	/** Copies the loaded fields without calling payload getters or resolving a deferred datatype. */
 	@InternalUseOnly
 	public InitializedPayload copyInitializedPayload() {
-		return initialized ? new InitializedPayload(label, language, baseDirection, datatype) : null;
+		return initialized ? new InitializedPayload(label, language, baseDirection, datatype, coreDatatype) : null;
 	}
 
 	private void payloadChanged() {

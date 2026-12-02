@@ -11498,10 +11498,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private Value completeCapture(ReadSnapshot current, CaptureFrame frame) throws IOException {
 			Value payload = frame.payload;
 			if (frame.children != null) {
-				payload = frame.type == Value.Type.TripleTerm
-						? createTripleTerm((Resource) frame.capturedChildren[0], (IRI) frame.capturedChildren[1],
-								frame.capturedChildren[2])
-						: createLiteral(frame.label, (IRI) frame.capturedChildren[0]);
+				if (frame.type == Value.Type.TripleTerm) {
+					payload = createTripleTerm((Resource) frame.capturedChildren[0], (IRI) frame.capturedChildren[1],
+							frame.capturedChildren[2]);
+				} else {
+					IRI datatype = (IRI) frame.capturedChildren[0];
+					payload = frame.coreDatatype == null ? createLiteral(frame.label, datatype)
+							: createLiteral(frame.label, datatype, frame.coreDatatype);
+				}
 			}
 			PreparedLmdbValue.Prepared prepared = PreparedLmdbValue.create(new PreparedLmdbValue.State(
 					current.preparationOwner, frame.type, frame.identity, payload));
@@ -11546,6 +11550,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private Value[] children;
 			private Value[] capturedChildren;
 			private String label;
+			private CoreDatatype coreDatatype;
 			private int nextChild;
 
 			private CaptureFrame(ReadSnapshot current, Value value) throws IOException {
@@ -11582,9 +11587,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					source = value;
 				}
 				identity = capturedIdentity;
+				if (source != null && source.getClass() == LmdbLiteral.class) {
+					literalPayload = ((LmdbLiteral) source).copyInitializedPayload();
+				}
 				if (literalPayload != null) {
 					captureLiteral(literalPayload.label(), literalPayload.language(), literalPayload.baseDirection(),
-							literalPayload.datatype());
+							literalPayload.datatype(), literalPayload.coreDatatype());
 				} else if (source instanceof IRI iri) {
 					payload = createIRI(iri.stringValue());
 				} else if (source instanceof BNode bnode) {
@@ -11592,8 +11600,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				} else if (source instanceof Literal literal) {
 					String literalLabel = literal.getLabel();
 					String language = literal.getLanguage().orElse(null);
+					IRI datatype = language == null ? literal.getDatatype() : null;
+					// Reading the core datatype of a literal with a deferred datatype can force a dictionary read.
+					CoreDatatype known = language == null
+							&& !(datatype instanceof LmdbValue child && !child.isInitialized())
+									? literal.getCoreDatatype()
+									: null;
 					captureLiteral(literalLabel, language, language != null ? literal.getBaseDirection() : null,
-							language == null ? literal.getDatatype() : null);
+							datatype, known);
 				} else if (source instanceof TripleTerm triple) {
 					children = new Value[] { triple.getSubject(), triple.getPredicate(), triple.getObject() };
 				}
@@ -11602,15 +11616,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 
-			private void captureLiteral(String label, String language, Literal.BaseDirection direction, IRI datatype) {
+			private void captureLiteral(String label, String language, Literal.BaseDirection direction, IRI datatype,
+					CoreDatatype known) {
 				this.label = label;
 				if (language != null) {
 					payload = createLiteral(label, language, direction);
+					return;
+				}
+				if (known == null && datatype instanceof InternedIRI) {
+					known = CoreDatatype.from(datatype);
+				}
+				if (known != null && known != CoreDatatype.NONE
+						&& (datatype == null || datatype == known.getIri() || known.getIri().equals(datatype))) {
+					payload = createLiteral(label, known);
 				} else if (datatype == null) {
 					payload = createLiteral(label, CoreDatatype.XSD.STRING);
-				} else if (isCanonicalCoreDatatype(datatype)) {
-					payload = createLiteral(label, datatype);
 				} else {
+					// A foreign literal can cache NONE before its mutable datatype IRI changes.
+					if (known == CoreDatatype.NONE
+							&& LmdbValue.ChildVersion.capture(datatype) == LmdbValue.ChildVersion.IMMUTABLE) {
+						coreDatatype = known;
+					}
 					children = new Value[] { datatype };
 				}
 			}
