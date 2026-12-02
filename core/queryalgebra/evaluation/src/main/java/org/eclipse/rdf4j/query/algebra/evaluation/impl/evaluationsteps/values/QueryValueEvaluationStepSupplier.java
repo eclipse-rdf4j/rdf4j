@@ -202,6 +202,9 @@ public class QueryValueEvaluationStepSupplier {
 		Value argValue = arg.evaluate(bindings);
 
 		if (argValue instanceof Literal literal) {
+			// LANG exposes the literal's spelling as an xsd:string. RDF 1.2 language tags compare case-insensitively.
+			// https://www.w3.org/TR/rdf12-concepts/#section-Graph-Literal
+			// https://github.com/w3c/rdf-tests/pull/379#issuecomment-5794898789
 			return valueFactory.createLiteral(literal.getLanguage().orElse(""));
 		}
 

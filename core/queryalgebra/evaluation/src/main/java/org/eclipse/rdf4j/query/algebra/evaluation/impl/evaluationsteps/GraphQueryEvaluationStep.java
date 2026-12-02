@@ -317,7 +317,9 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	}
 
 	private PreparedRestrictionPlan prepareRestrictionPlan(boolean standardBody, boolean trustedFactory) {
-		if (strategy == null || !RestrictionCompiler.enabled(strategy, context)) {
+		if (strategy == null || !RestrictionCompiler.enabled(strategy)
+				|| !AdaptiveFilterEvaluationStep.includesGraphRestrictionRegion(
+						AdaptiveFilterEvaluationStep.planningContext(graph, context, source))) {
 			return null;
 		}
 		if (!QueryEvaluationUtility.canDiscardWithoutEvaluation(graph.getArg())) {

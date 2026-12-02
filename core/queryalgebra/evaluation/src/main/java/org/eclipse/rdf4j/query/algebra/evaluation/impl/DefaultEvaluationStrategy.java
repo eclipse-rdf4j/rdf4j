@@ -879,7 +879,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (capturer != null) {
 				context = new ValueCapturingQueryEvaluationContext(context, capturer);
 			}
-			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context);
+			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context, tripleSource);
 			return AdaptiveFilterEvaluationStep.scope(precompilePlanned(expr, planning, generic), planning);
 		}
 		return precompilePlanned(expr, context, generic);
@@ -2302,6 +2302,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
+		// RDF4J currently rejects an unregistered function during preparation. SPARQL 1.2 defines failed
+		// invocations as expression errors. Section 17.6 leaves the treatment of unregistered IRIs unspecified.
+		// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
+		// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#extensionFunctions
+		// The discussion defining SPARQL expression errors is at https://github.com/w3c/sparql-query/pull/265.
+		// An early draft explicitly required rejection, and the working group discussed removing that wording.
+		// https://www.w3.org/TR/2005/WD-rdf-sparql-query-20050419/#extensionFunctions
+		// https://lists.w3.org/Archives/Public/public-rdf-dawg/2004OctDec/0575.html
 		org.eclipse.rdf4j.query.algebra.evaluation.function.Function function = QueryEvaluationUtility
 				.resolveFunction(node)
 				.orElseThrow(() -> new QueryEvaluationException("Unknown function '" + node.getURI() + "'"));

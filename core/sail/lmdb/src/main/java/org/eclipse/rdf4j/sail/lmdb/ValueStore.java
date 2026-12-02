@@ -143,6 +143,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -11193,7 +11194,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** One dictionary view's preparation service; models retain only its metadata-only owner and generation. */
-	private final class ValuePreparer implements Function<Value, Value> {
+	private final class ValuePreparer implements StatementInputLookup {
 		private volatile ReadSnapshot snapshot;
 		private final OwnedValueCapturer capturer = new OwnedValueCapturer() {
 			@Override

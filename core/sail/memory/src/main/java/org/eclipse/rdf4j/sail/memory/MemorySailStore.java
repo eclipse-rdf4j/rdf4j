@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -111,7 +112,7 @@ class MemorySailStore implements SailStore {
 	private final MemValueFactory valueFactory = new MemValueFactory();
 
 	// Share the same read-only preparer across explicit and inferred datasets, including their union.
-	private final Function<Value, Value> readValuePreparer = value -> {
+	private final StatementInputLookup readValuePreparer = value -> {
 		MemValue existing = valueFactory.getMemValue(value);
 		return existing == null ? value : RemoteBNode.preserveProvenance(value, existing);
 	};
