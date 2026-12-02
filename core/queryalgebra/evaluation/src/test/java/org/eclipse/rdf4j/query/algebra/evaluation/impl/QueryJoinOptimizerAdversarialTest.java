@@ -1051,11 +1051,20 @@ class QueryJoinOptimizerAdversarialTest {
 
 	@Test
 	void statementRunUsesTheCostOfTheWholeBoundPrefixInsteadOfAnOldPair() throws Exception {
+		assertBoundPrefixWork(6);
+	}
+
+	@Test
+	void statementRunUsesPerInputCostWhenNeitherProbeFitsTheDirectLookupCache() throws Exception {
+		assertBoundPrefixWork(12);
+	}
+
+	private void assertBoundPrefixWork(int matchesPerCurrentProbe) throws Exception {
 		String query = "SELECT * WHERE { "
 				+ "?root <urn:first> ?a . ?root <urn:second> ?b . "
 				+ "?a <urn:old-cheap> <urn:old-object> . "
 				+ "?b <urn:current-cheap> <urn:current-object> . }";
-		List<Statement> statements = prefixFixtureStatements();
+		List<Statement> statements = prefixFixtureStatements(matchesPerCurrentProbe);
 		CountingListTripleSource optimizedSource = new CountingListTripleSource(statements);
 		QueryRoot optimized = new QueryRoot(QueryParserUtil.parseTupleQuery(QueryLanguage.SPARQL, query, null)
 				.getTupleExpr());
@@ -1151,7 +1160,7 @@ class QueryJoinOptimizerAdversarialTest {
 		return statements;
 	}
 
-	private static List<Statement> prefixFixtureStatements() {
+	private static List<Statement> prefixFixtureStatements(int matchesPerCurrentProbe) {
 		List<Statement> statements = new ArrayList<>();
 		IRI root = VF.createIRI("urn:prefix-root");
 		for (int i = 1; i <= 2; i++) {
@@ -1167,7 +1176,7 @@ class QueryJoinOptimizerAdversarialTest {
 			}
 		}
 		for (int b = 1; b <= 50; b++) {
-			for (int i = 1; i <= 6; i++) {
+			for (int i = 1; i <= matchesPerCurrentProbe; i++) {
 				statements.add(VF.createStatement(VF.createIRI("urn:b" + b), VF.createIRI("urn:current-cheap"),
 						VF.createIRI("urn:current-object")));
 			}
