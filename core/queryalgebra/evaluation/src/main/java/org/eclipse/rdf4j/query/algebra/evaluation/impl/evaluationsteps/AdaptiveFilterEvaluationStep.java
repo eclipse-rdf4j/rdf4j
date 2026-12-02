@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -1269,16 +1270,21 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 			return source;
 		}
 		return new TripleSource() {
-			private CloseableIteration<? extends Statement> record(
-					Supplier<CloseableIteration<? extends Statement>> open) {
+			private RegionIteration currentWorkRegion() {
 				Execution execution = CURRENT.get()[0];
 				RegionIteration region = execution == null ? null : execution.region;
-				if (region == null || !region.cohortOpen || !region.telemetry) {
+				return region != null && region.cohortOpen && region.telemetry ? region : null;
+			}
+
+			private CloseableIteration<? extends Statement> record(
+					Supplier<CloseableIteration<? extends Statement>> open) {
+				RegionIteration region = currentWorkRegion();
+				if (region == null) {
 					return open.get();
 				}
 				region.sourceOpens++;
 				CloseableIteration<? extends Statement> statements = open.get();
-				return new SourceWorkIteration(statements, region);
+				return new SourceWorkIteration<>(statements, region);
 			}
 
 			@Override
@@ -1294,6 +1300,19 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 				// The demand is the wrapped source's capability; dropping it here would make every statement of a
 				// filtered query create all of its values again.
 				return record(() -> source.getStatementsForEvaluation(demand, subject, predicate, object, contexts));
+			}
+
+			@Override
+			public CloseableIteration<Boolean> tryGetStatementMatches(Resource subject, IRI predicate, Value object,
+					Resource... contexts) {
+				RegionIteration region = currentWorkRegion();
+				CloseableIteration<Boolean> matches = source.tryGetStatementMatches(subject, predicate, object,
+						contexts);
+				if (region == null || matches == null) {
+					return matches;
+				}
+				region.sourceOpens++;
+				return matches instanceof EmptyIteration ? matches : new SourceWorkIteration<>(matches, region);
 			}
 
 			@Override
@@ -1341,12 +1360,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		};
 	}
 
-	private static final class SourceWorkIteration extends AbstractCloseableIteration<Statement>
-			implements IndexReportingIterator {
-		private final CloseableIteration<? extends Statement> source;
+	private static final class SourceWorkIteration<T> extends AbstractCloseableIteration<T>
+			implements IndexReportingIterator, CooperativeCancellation {
+		private final CloseableIteration<? extends T> source;
 		private final RegionIteration region;
 
-		SourceWorkIteration(CloseableIteration<? extends Statement> source, RegionIteration region) {
+		SourceWorkIteration(CloseableIteration<? extends T> source, RegionIteration region) {
 			this.source = source;
 			this.region = region;
 		}
@@ -1357,8 +1376,8 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
-		public Statement next() {
-			Statement row = source.next();
+		public T next() {
+			T row = source.next();
 			region.sourceRows++;
 			return row;
 		}
@@ -1366,6 +1385,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		@Override
 		protected void handleClose() {
 			source.close();
+		}
+
+		@Override
+		public boolean requestCancellation() {
+			return !isClosed() && CooperativeCancellation.forward(source);
 		}
 
 		@Override

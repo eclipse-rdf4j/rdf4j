@@ -1775,11 +1775,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private long bulkStoredTripleTermCount() throws IOException {
-		return readTransaction(env, (stack, txn) -> {
-			MDBStat stat = MDBStat.malloc(stack);
-			E(mdb_stat(txn, tripleTermSpocIndex.getDB(true), stat));
-			return stat.ms_entries();
-		});
+		return readTransaction(env, this::storedTripleTermCount);
+	}
+
+	private long storedTripleTermCount(MemoryStack stack, long txn) throws IOException {
+		MDBStat stat = MDBStat.malloc(stack);
+		E(mdb_stat(txn, tripleTermSpocIndex.getDB(true), stat));
+		return stat.ms_entries();
 	}
 
 	/** Called only by the native owner after the canonical loader has verified all generated streams. */
@@ -10415,6 +10417,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return proof.identity().id();
 				}
 			}
+			if (value instanceof TripleTerm && snapshot.hasNoTripleTerms()) {
+				return LmdbValue.UNKNOWN_ID;
+			}
 			// The preparer validates and admits the snapshot once while resolving the prepared identity.
 			return snapshot.valuePreparer.resolve(prepared, true);
 		}
@@ -10424,6 +10429,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			if (id != LmdbValue.UNKNOWN_ID) {
 				return id;
 			}
+		}
+		if (value instanceof TripleTerm && snapshot.hasNoTripleTerms()) {
+			return LmdbValue.UNKNOWN_ID;
 		}
 		return getId(snapshot, value);
 	}
@@ -11498,10 +11506,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private Value completeCapture(ReadSnapshot current, CaptureFrame frame) throws IOException {
 			Value payload = frame.payload;
 			if (frame.children != null) {
-				payload = frame.type == Value.Type.TripleTerm
-						? createTripleTerm((Resource) frame.capturedChildren[0], (IRI) frame.capturedChildren[1],
-								frame.capturedChildren[2])
-						: createLiteral(frame.label, (IRI) frame.capturedChildren[0]);
+				if (frame.type == Value.Type.TripleTerm) {
+					payload = createTripleTerm((Resource) frame.capturedChildren[0], (IRI) frame.capturedChildren[1],
+							frame.capturedChildren[2]);
+				} else {
+					IRI datatype = (IRI) frame.capturedChildren[0];
+					payload = frame.coreDatatype == null ? createLiteral(frame.label, datatype)
+							: createLiteral(frame.label, datatype, frame.coreDatatype);
+				}
 			}
 			PreparedLmdbValue.Prepared prepared = PreparedLmdbValue.create(new PreparedLmdbValue.State(
 					current.preparationOwner, frame.type, frame.identity, payload));
@@ -11546,6 +11558,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			private Value[] children;
 			private Value[] capturedChildren;
 			private String label;
+			private CoreDatatype coreDatatype;
 			private int nextChild;
 
 			private CaptureFrame(ReadSnapshot current, Value value) throws IOException {
@@ -11582,9 +11595,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					source = value;
 				}
 				identity = capturedIdentity;
+				if (source != null && source.getClass() == LmdbLiteral.class) {
+					literalPayload = ((LmdbLiteral) source).copyInitializedPayload();
+				}
 				if (literalPayload != null) {
 					captureLiteral(literalPayload.label(), literalPayload.language(), literalPayload.baseDirection(),
-							literalPayload.datatype());
+							literalPayload.datatype(), literalPayload.coreDatatype());
 				} else if (source instanceof IRI iri) {
 					payload = createIRI(iri.stringValue());
 				} else if (source instanceof BNode bnode) {
@@ -11592,8 +11608,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				} else if (source instanceof Literal literal) {
 					String literalLabel = literal.getLabel();
 					String language = literal.getLanguage().orElse(null);
+					IRI datatype = language == null ? literal.getDatatype() : null;
+					// Reading the core datatype of a literal with a deferred datatype can force a dictionary read.
+					CoreDatatype known = language == null
+							&& !(datatype instanceof LmdbValue child && !child.isInitialized())
+									? literal.getCoreDatatype()
+									: null;
 					captureLiteral(literalLabel, language, language != null ? literal.getBaseDirection() : null,
-							language == null ? literal.getDatatype() : null);
+							datatype, known);
 				} else if (source instanceof TripleTerm triple) {
 					children = new Value[] { triple.getSubject(), triple.getPredicate(), triple.getObject() };
 				}
@@ -11602,15 +11624,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 
-			private void captureLiteral(String label, String language, Literal.BaseDirection direction, IRI datatype) {
+			private void captureLiteral(String label, String language, Literal.BaseDirection direction, IRI datatype,
+					CoreDatatype known) {
 				this.label = label;
 				if (language != null) {
 					payload = createLiteral(label, language, direction);
+					return;
+				}
+				if (known == null && datatype instanceof InternedIRI) {
+					known = CoreDatatype.from(datatype);
+				}
+				if (known != null && known != CoreDatatype.NONE
+						&& (datatype == null || datatype == known.getIri() || known.getIri().equals(datatype))) {
+					payload = createLiteral(label, known);
 				} else if (datatype == null) {
 					payload = createLiteral(label, CoreDatatype.XSD.STRING);
-				} else if (isCanonicalCoreDatatype(datatype)) {
-					payload = createLiteral(label, datatype);
 				} else {
+					// A foreign literal can cache NONE before its mutable datatype IRI changes.
+					if (known == CoreDatatype.NONE
+							&& LmdbValue.ChildVersion.capture(datatype) == LmdbValue.ChildVersion.IMMUTABLE) {
+						coreDatatype = known;
+					}
 					children = new Value[] { datatype };
 				}
 			}
@@ -11734,6 +11768,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Accessed under the snapshot's Txn monitor. Each wrapper retains only the captured epoch.
 		private ValueStoreRevision[] stablePositionedRevisions;
 		private volatile boolean dictionaryDetached;
+		private volatile Boolean emptyTripleTermIndex;
 		private volatile boolean termSnapshotUsed;
 		private volatile LmdbSailStore.MapGrowthToken dictionaryGrowthToken;
 		private volatile SnapshotLookupCache lookupCache;
@@ -11895,6 +11930,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			return dictionaryGrowthToken;
 		}
 
+		/** Checks term membership only on demand, using the mandatory SPOC index of this dictionary reader. */
+		boolean hasNoTripleTerms() throws IOException {
+			ensureValid();
+			Boolean empty = emptyTripleTermIndex;
+			if (empty != null) {
+				return empty;
+			}
+			long stamp = txnManager.acquireReadBarrier();
+			try {
+				synchronized (txn) {
+					ensureValid();
+					if (emptyTripleTermIndex == null) {
+						try (MemoryStack stack = stackPush()) {
+							emptyTripleTermIndex = storedTripleTermCount(stack, txn.get()) == 0;
+						}
+					}
+					return emptyTripleTermIndex;
+				}
+			} finally {
+				txnManager.lockManager().unlockRead(stamp);
+			}
+		}
+
 		boolean dictionaryDetached() {
 			return dictionaryDetached;
 		}
@@ -11933,6 +11991,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					preparationGeneration.live = false;
 					preparationGeneration = new PreparedLmdbValue.Generation(preparationOwner);
 					dictionaryGrowthToken = token;
+					// Detached lookups can see newly appended IDs through a fresh dictionary reader.
+					emptyTripleTermIndex = Boolean.FALSE;
 					dictionaryDetached = true;
 					txn.invalidateAndReset(LmdbSailStore.MapResizeKind.VALUE_STORE);
 					txn.close();
