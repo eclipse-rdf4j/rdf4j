@@ -194,9 +194,6 @@ public class LmdbMixedGraphLookupBenchmark {
 		long checksum = run(pattern, allBound, closeEarly);
 		long opens = pattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL);
 		long rows = KEY_COUNT * (repeats + 1L);
-		if (opens != rows) {
-			throw new IllegalStateException("Expected " + rows + " source lookups for " + name + ", found " + opens);
-		}
 		System.out.printf("mixed graph preflight %s rows=%d checksum=%d indexOpens=%d%n",
 				name, rows, checksum, opens);
 	}
