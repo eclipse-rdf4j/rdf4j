@@ -2279,7 +2279,6 @@ public class SyntaxTreeBuilder
 		ASTBasicGraphPattern jjtn000 = new ASTBasicGraphPattern(JJTBASICGRAPHPATTERN);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
-		Token opening = getToken(1);
 		try {
 			switch ((jj_ntk == -1) ? jj_ntk_f() : jj_ntk) {
 			case LPAREN:
@@ -2423,7 +2422,6 @@ public class SyntaxTreeBuilder
 				jj_consume_token(-1);
 				throw new ParseException();
 			}
-			jjtn000.setSourceStartOffset(rawOffset(opening.beginLine, opening.beginColumn));
 		} catch (Throwable jjte000) {
 			jjtree.clearNodeScope(jjtn000);
 			jjtc000 = false;
@@ -2609,10 +2607,8 @@ public class SyntaxTreeBuilder
 		ASTBasicGraphPattern jjtn000 = new ASTBasicGraphPattern(JJTBASICGRAPHPATTERN);
 		boolean jjtc000 = true;
 		jjtree.openNodeScope(jjtn000);
-		Token opening = getToken(1);
 		try {
 			TriplesTemplate();
-			jjtn000.setSourceStartOffset(rawOffset(opening.beginLine, opening.beginColumn));
 		} catch (Throwable jjte000) {
 			jjtree.clearNodeScope(jjtn000);
 			jjtc000 = false;
@@ -4493,9 +4489,6 @@ public class SyntaxTreeBuilder
 			jjtree.closeNodeScope(jjtn000, true);
 			jjtc000 = false;
 			jjtn000.setName(t.image.substring(1));
-			if (rawLineStarts != null) {
-				jjtn000.setSourceOffsets(rawOffset(t.beginLine, t.beginColumn), rawOffset(t.endLine, t.endColumn) + 1);
-			}
 		} finally {
 			if (jjtc000) {
 				jjtree.closeNodeScope(jjtn000, true);
@@ -9971,13 +9964,8 @@ public class SyntaxTreeBuilder
 		jjtree.openNodeScope(jjtn000);
 		try {
 			jj_consume_token(DELETE);
-			Token where = jj_consume_token(WHERE);
-			Token opening = getToken(1);
+			jj_consume_token(WHERE);
 			QuadData();
-			Token closing = getToken(0);
-			jjtn000.setSourceOffsets(rawOffset(where.beginLine, where.beginColumn),
-					rawOffset(opening.beginLine, opening.beginColumn),
-					rawOffset(closing.beginLine, closing.beginColumn));
 		} catch (Throwable jjte000) {
 			jjtree.clearNodeScope(jjtn000);
 			jjtc000 = false;
@@ -10136,9 +10124,7 @@ public class SyntaxTreeBuilder
 		jjtree.openNodeScope(jjtn000);
 		try {
 			jj_consume_token(WHERE);
-			jjtn000.setGroupStartOffset(rawOffset(getToken(1).beginLine, getToken(1).beginColumn));
-			Token closing = GroupGraphPattern();
-			jjtn000.setGroupEndOffset(rawOffset(closing.beginLine, closing.beginColumn));
+			GroupGraphPattern();
 		} catch (Throwable jjte000) {
 			jjtree.clearNodeScope(jjtn000);
 			jjtc000 = false;

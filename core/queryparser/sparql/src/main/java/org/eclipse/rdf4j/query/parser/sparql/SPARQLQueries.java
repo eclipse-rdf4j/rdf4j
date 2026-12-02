@@ -145,34 +145,17 @@ public class SPARQLQueries {
 	}
 
 	/**
-	 * Serializes named query inputs into SPARQL text. Within GRAPH and subqueries, a read of an operation input can use
-	 * the supplied RDF term directly. Patterns that expose the variable in their solutions retain its name and a
-	 * constraint at the producing pattern. Local assignments and projection boundaries determine which values reach
-	 * later reads and results. Callers transporting blank nodes must verify their identity in the receiving scope.
+	 * Serializes query bindings, inlining unprojected ordinary triple-pattern terms only when every occurrence of the
+	 * variable is safe to replace. Other bindings use scoped VALUES mappings. Variables needed by projections,
+	 * expressions or independent scopes are never removed by the inline rewrite. Unsupported binding scopes and
+	 * conflicting locally owned VALUES bindings fail explicitly. Callers transporting blank nodes must first verify
+	 * ownership and translate their IDs into the receiving repository's canonical namespace.
 	 *
 	 * @throws UnsupportedOperationException if the binding semantics cannot safely be serialized
 	 * @throws MalformedQueryException       if the input is not a SPARQL query
 	 */
 	public static String withQueryBindings(String query, BindingSet bindings) {
 		return QueryBindingRewriter.rewrite(query, bindings);
-	}
-
-	/** Serializes query bindings with the external base used to resolve relative IRIs. */
-	@InternalUseOnly
-	public static String withQueryBindings(String query, BindingSet bindings, String baseURI) {
-		return QueryBindingRewriter.rewrite(query, bindings, baseURI, false);
-	}
-
-	/** Serializes fixed operation inputs in the original lexical request of a receiving SERVICE. */
-	@InternalUseOnly
-	public static String withServiceOperationBindings(String query, BindingSet bindings, String baseURI) {
-		return QueryBindingRewriter.rewrite(query, bindings, baseURI, false, true);
-	}
-
-	/** Serializes API bindings in the WHERE and template of each SPARQL Update operation. */
-	@InternalUseOnly
-	public static String withUpdateBindings(String update, BindingSet bindings, String baseURI) {
-		return UpdateBindingRewriter.rewrite(update, bindings, baseURI);
 	}
 
 	/**
@@ -219,15 +202,6 @@ public class SPARQLQueries {
 				assured.addAll(assuredBindings(root.getBindingsClause(), assurance));
 				collectGraphBindingEdits(root, bindings, names, assurance, edits, queryApi, resolvedReads);
 				checkBindingScope(root, root, names, assured, assurance, 0, false, queryApi, resolvedReads);
-				if (queryApi && root instanceof ASTSelectQuery select && select.getSelect().isWildcard()) {
-					// A leading VALUES changes the order in which SELECT * discovers the original columns.
-					Set<String> visible = WildcardProjectionProcessor.visibleVariables(select, true);
-					int wildcard = new ServiceQuerySource(query).wildcard();
-					if (wildcard < 0 || !visible.containsAll(names)) {
-						throw unsupportedBindings("SELECT * would expose an additional input binding");
-					}
-					edits.add(new SourceEdit(wildcard, wildcard + 1, "?" + String.join(" ?", visible)));
-				}
 				ASTWhereClause where = root.getWhereClause();
 				if (where == null || where.getGroupStartOffset() < 0) {
 					throw unsupportedBindings("query without an outer WHERE group");

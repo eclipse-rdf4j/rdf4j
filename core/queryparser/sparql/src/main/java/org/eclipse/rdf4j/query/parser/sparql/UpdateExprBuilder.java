@@ -78,12 +78,6 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 
 	TupleExpr where;
 	private final Map<String, BNodeGenerator> bNodeGenerators = new HashMap<>();
-	private List<ExtensionElem> templateAssignments;
-
-	List<ExtensionElem> recordTemplateAssignments() {
-		templateAssignments = new ArrayList<>();
-		return templateAssignments;
-	}
 
 	/**
 	 * @param valueFactory
@@ -343,9 +337,6 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 				for (Var tripleBNode : tripleBNodes) {
 					createBNodeExtensionElem(tripleBNode, elems);
 				}
-				if (templateAssignments != null) {
-					templateAssignments.addAll(0, elems);
-				}
 				Extension ext = prependExtensions(where, elems);
 
 				if (ext == null) {
@@ -428,8 +419,10 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 			return super.buildReifiedTripleVar(reifier, subjVar, predVar, objVar);
 		}
 		AnnotationTripleRef rtr = buildReifiedTripleRef(subjVar, predVar, objVar, reifier);
-		addTemplateAssignment(castToValueExpr(rtr), rtr.getExprVar().getName());
+		Extension ext = new Extension(where);
+		ext.addElement(new ExtensionElem(castToValueExpr(rtr), rtr.getExprVar().getName()));
 		graphPattern.addRequiredSP(rtr.getReifVar().clone(), constantVar(RDF.REIFIES), rtr.getExprVar().clone());
+		where = ext;
 		return rtr.getReifVar();
 	}
 
@@ -439,7 +432,11 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 			return super.visit(node, data);
 		}
 		TripleRef ret = constructTripleRefFromAST(node);
-		addTemplateAssignment(castToValueExpr(ret), ret.getExprVar().getName());
+
+		Extension ext = new Extension(where);
+		ext.addElement(new ExtensionElem(castToValueExpr(ret), ret.getExprVar().getName()));
+		where = ext;
+
 		return ret;
 	}
 
@@ -487,21 +484,14 @@ public class UpdateExprBuilder extends TupleExprBuilder {
 		}
 		ret.setReifVar(reifier);
 
-		addTemplateAssignment(castToValueExpr(ret), ret.getExprVar().getName());
+		Extension ext = new Extension(where);
+		ext.addElement(new ExtensionElem(castToValueExpr(ret), ret.getExprVar().getName()));
 
 		// Add the reification statement: reifier rdf:reifies <triple-expression>
 		graphPattern.addRequiredSP(ret.getReifVar().clone(), constantVar(RDF.REIFIES), ret.getExprVar().clone());
-		return ret;
-	}
+		where = ext;
 
-	private void addTemplateAssignment(ValueExpr expression, String name) {
-		ExtensionElem assignment = new ExtensionElem(expression, name);
-		Extension extension = new Extension(where);
-		extension.addElement(assignment);
-		where = extension;
-		if (templateAssignments != null) {
-			templateAssignments.add(assignment);
-		}
+		return ret;
 	}
 
 	/**

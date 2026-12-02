@@ -24,7 +24,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
-import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
@@ -126,13 +125,6 @@ public final class QueryAlgebraBindingAnalysis {
 	private final ReadOnlyContext rootContext;
 	private final boolean bindingAssignment;
 	private final Predicate<StatementPattern> datasetCanScanDefaultContext;
-	private FoldedOperandDomain foldedDomain;
-
-	private record FoldedOperandDomain(Function<ValueExpr, FoldedOperand> expressions,
-			Function<Value, FoldedOperand> literals,
-			Function<ValueExpr, Map<String, FoldedOperand>> filters) {
-	}
-
 	// Most optimizer invocations never ask for contextual facts. Reserve identity tables only on first use.
 	private Map<QueryModelNode, ReadOnlyContext> contextCache;
 	private Map<TupleExpr, Boolean> nullableContextSubtrees;
@@ -254,55 +246,8 @@ public final class QueryAlgebraBindingAnalysis {
 		return new QueryAlgebraBindingAnalysis(root, EmptyBindingSet.getInstance(), names, Set.of());
 	}
 
-	/**
-	 * A constant-folding operand whose eventual value or absence is represented by a caller's scalar expression.
-	 * Ordinary evaluation analysis continues to track concrete RDF terms.
-	 */
-	@InternalUseOnly
-	public interface FoldedOperand {
-		FoldedOperand requireSameTerm(FoldedOperand other);
-
-		FoldedOperand joinFixedTerm(FoldedOperand other);
-	}
-
-	/** Binding scopes for a fold that is planned before its closed expressions are evaluated. */
-	@InternalUseOnly
-	public static QueryAlgebraBindingAnalysis forConstantFolding(TupleExpr root, BindingSet bindings,
-			Function<ValueExpr, FoldedOperand> expressions, Function<Value, FoldedOperand> literals,
-			Function<ValueExpr, Map<String, FoldedOperand>> filters) {
-		QueryAlgebraBindingAnalysis analysis = withBindingValues(root, bindings);
-		analysis.foldedDomain = new FoldedOperandDomain(Objects.requireNonNull(expressions),
-				Objects.requireNonNull(literals), Objects.requireNonNull(filters));
-		return analysis;
-	}
-
-	/** Returns the closed operand that represents a possibly folded contextual binding. */
-	@InternalUseOnly
-	public FoldedOperand foldedOperandAt(Var variable) {
-		String name = variable.getName();
-		return name == null ? null : contextAt(variable).foldedOperands.get(name);
-	}
-
 	public ReadOnlyContext rootContext() {
 		return rootContext;
-	}
-
-	/**
-	 * Returns the operation input that can be assigned to this unvalued occurrence, or null if its value depends on a
-	 * local solution. Inspect all occurrences before replacing any of them in the algebra.
-	 */
-	public Value fixedApiInputAt(Var var) {
-		String name = var.getName();
-		if (var.hasValue() || name == null || !rootContext.externalValues.containsKey(name)) {
-			return null;
-		}
-		ReadOnlyContext context = contextAt(var);
-		Value value = context.externalValues.get(name);
-		if (value != null && context.bindingDomainKnown && context.guaranteedNames.contains(name)
-				&& value.equals(context.fixedValues.get(name))) {
-			return value;
-		}
-		return null;
 	}
 
 	/** Returns a read-only frame at the node's actual evaluator position. */
@@ -933,9 +878,7 @@ public final class QueryAlgebraBindingAnalysis {
 		retained.removeAll(possible);
 		retained.removeAll(overwritten);
 		return OutputFacts.known(possible, guaranteed, joinFixedValues(left, right, guaranteed),
-				joinKinds(left, right, guaranteed), input, true, retained)
-				.withOverwrittenInputs(overwritten)
-				.withFoldedOperands(mergeOperands(left, right, guaranteed, false));
+				joinKinds(left, right, guaranteed), input, true, retained).withOverwrittenInputs(overwritten);
 	}
 
 	/**
@@ -1003,8 +946,7 @@ public final class QueryAlgebraBindingAnalysis {
 					rightInput.possible(name);
 				}
 			} else if (left.guaranteedOutputs.contains(name)) {
-				rightInput.bind(name, left.fixedValues.get(name), leftKinds == null ? Set.of() : leftKinds,
-						left.foldedOperands.get(name));
+				rightInput.bind(name, left.fixedValues.get(name), leftKinds == null ? Set.of() : leftKinds);
 			} else {
 				rightInput.possible(name);
 			}
@@ -1249,27 +1191,18 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> guaranteed = new HashSet<>(child.guaranteedOutputs);
 			Map<String, Value> fixed = new HashMap<>(child.fixedValues);
 			Map<String, Set<ValueKind>> kinds = new HashMap<>(child.valueKinds);
-			Map<String, FoldedOperand> folded = child.foldedOperands;
 			Var name = graph.getGraphName();
 			if (!name.isConstant()) {
 				possible.add(name.getName());
 				guaranteed.add(name.getName());
 				Value value = name.hasValue() ? name.getValue() : input.fixedValues.get(name.getName());
-				FoldedOperand graphOperand = name.hasValue() ? null : input.foldedOperands.get(name.getName());
 				if (value != null) {
 					fixed.put(name.getName(), value);
-				}
-				if (graphOperand != null) {
-					folded = new HashMap<>(folded);
-					folded.put(name.getName(), graphOperand);
-				} else if (value != null && folded.containsKey(name.getName())) {
-					folded = withoutOperands(folded, Set.of(name.getName()));
 				}
 				kinds.put(name.getName(), Set.of(ValueKind.IRI, ValueKind.BNODE));
 			}
 			return OutputFacts.known(possible, guaranteed, fixed, kinds, input, child.canProduceRows)
-					.withOverwrittenInputs(child.overwrittenInputNames)
-					.withFoldedOperands(folded);
+					.withOverwrittenInputs(child.overwrittenInputNames);
 		}
 		if (expression instanceof EmptySet) {
 			return OutputFacts.knownEmpty(input);
@@ -1286,8 +1219,7 @@ public final class QueryAlgebraBindingAnalysis {
 				guaranteed = new HashSet<>(names);
 				guaranteed.remove(nullableContext);
 			}
-			OutputFacts facts = OutputFacts.known(names, guaranteed, fixed, kindsFromValues(fixed), input, true)
-					.withFoldedOperands(foldedFromVars(statement.getVarList(), input, guaranteed));
+			OutputFacts facts = OutputFacts.known(names, guaranteed, fixed, kindsFromValues(fixed), input, true);
 			if (fixed.isEmpty()) {
 				return facts;
 			}
@@ -1333,8 +1265,7 @@ public final class QueryAlgebraBindingAnalysis {
 		if (expression instanceof TripleRef tripleRef) {
 			Set<String> names = variableNames(tripleRef.getVarList());
 			Map<String, Value> fixed = fixedFromVars(tripleRef.getVarList(), input);
-			return OutputFacts.known(names, names, fixed, kindsFromValues(fixed), input, true)
-					.withFoldedOperands(foldedFromVars(tripleRef.getVarList(), input, names));
+			return OutputFacts.known(names, names, fixed, kindsFromValues(fixed), input, true);
 		}
 		if (expression instanceof BindingSetAssignment assignment) {
 			return assignmentFacts(assignment, input);
@@ -1376,8 +1307,7 @@ public final class QueryAlgebraBindingAnalysis {
 			return OutputFacts
 					.known(union(left.possibleOutputs, right.possibleOutputs), guaranteed, fixed, kinds, input,
 							left.canProduceRows)
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(leftJoinOperands(left, right, guaranteed));
+					.withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Union union) {
 			OutputFacts left = outputFacts(union.getLeftArg(), childInput(union, union.getLeftArg(), input));
@@ -1389,7 +1319,6 @@ public final class QueryAlgebraBindingAnalysis {
 								.known(live.possibleOutputs, live.guaranteedOutputs, live.fixedValues, live.valueKinds,
 										input, live.canProduceRows, live.retainedInputNames)
 								.withOverwrittenInputs(live.overwrittenInputNames)
-								.withFoldedOperands(live.foldedOperands)
 						: OutputFacts.unknown(input);
 			}
 			if (!left.possibleOutputsKnown || !right.possibleOutputsKnown) {
@@ -1400,9 +1329,7 @@ public final class QueryAlgebraBindingAnalysis {
 			return OutputFacts.known(union(left.possibleOutputs, right.possibleOutputs), guaranteed,
 					unionFixedValues(left, right, guaranteed), unionKinds(left, right, guaranteed), input,
 					left.canProduceRows || right.canProduceRows,
-					intersection(left.retainedInputNames, right.retainedInputNames))
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(mergeOperands(left, right, guaranteed, true));
+					intersection(left.retainedInputNames, right.retainedInputNames)).withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Intersection intersection) {
 			OutputFacts left = outputFacts(intersection.getLeftArg(),
@@ -1417,9 +1344,7 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> overwritten = union(left.overwrittenInputNames, right.overwrittenInputNames);
 			return OutputFacts.known(possible, guaranteed, joinFixedValues(left, right, guaranteed),
 					joinKinds(left, right, guaranteed), input, left.canProduceRows && right.canProduceRows,
-					left.retainedInputNames)
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(mergeOperands(left, right, guaranteed, false));
+					left.retainedInputNames).withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Difference difference) {
 			return outputFacts(difference.getLeftArg(), childInput(difference, difference.getLeftArg(), input));
@@ -1438,8 +1363,7 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> overwritten = unionOf(left.overwrittenInputNames, right.overwrittenInputNames);
 			return OutputFacts.known(possible, guaranteed, joinFixedValues(left, right, guaranteed),
 					joinKinds(left, right, guaranteed), input, true, left.retainedInputNames)
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(mergeOperands(left, right, guaranteed, false));
+					.withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Lateral lateral) {
 			OutputFacts left = outputFacts(lateral.getLeftArg(), childInput(lateral, lateral.getLeftArg(), input));
@@ -1452,9 +1376,7 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> overwritten = union(left.overwrittenInputNames, right.overwrittenInputNames);
 			return OutputFacts.known(union(left.possibleOutputs, right.possibleOutputs), guaranteed,
 					joinFixedValues(left, right, guaranteed), joinKinds(left, right, guaranteed), input,
-					left.canProduceRows && right.canProduceRows)
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(mergeOperands(left, right, guaranteed, false));
+					left.canProduceRows && right.canProduceRows).withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof Group group) {
 			ReadOnlyContext rowInput = childInput(group, group.getArg(), input);
@@ -1481,9 +1403,7 @@ public final class QueryAlgebraBindingAnalysis {
 			}
 			boolean canProduceRows = group.getGroupBindingNames().isEmpty() || child.canProduceRows;
 			return OutputFacts.known(possible, guaranteed, fixed, kinds, input, canProduceRows)
-					.withOverwrittenInputs(overwritten)
-					.withFoldedOperands(foldedDomain == null ? Map.of()
-							: retainOperands(withOutput(rowInput, child).foldedOperands, guaranteed));
+					.withOverwrittenInputs(overwritten);
 		}
 		if (expression instanceof TupleFunctionCall call) {
 			return OutputFacts.known(variableNames(call.getResultVars()), Set.of(), Map.of(), Map.of(), input, true);
@@ -1582,7 +1502,6 @@ public final class QueryAlgebraBindingAnalysis {
 		Set<String> possible = new HashSet<>(base.possibleOutputs);
 		Set<String> guaranteed = new HashSet<>(base.guaranteedOutputs);
 		Map<String, Value> fixed = new HashMap<>(base.fixedValues);
-		Map<String, FoldedOperand> folded = foldedDomain == null ? null : new HashMap<>(base.foldedOperands);
 		Map<String, Set<ValueKind>> kinds = new HashMap<>(base.valueKinds);
 		for (ExtensionElem element : extension.getElements()) {
 			String name = element.getName();
@@ -1593,12 +1512,6 @@ public final class QueryAlgebraBindingAnalysis {
 			possible.add(name);
 			guaranteed.remove(name);
 			fixed.remove(name);
-			if (folded != null) {
-				folded.remove(name);
-				if (expressionFacts.foldedOperand != null) {
-					folded.put(name, expressionFacts.foldedOperand);
-				}
-			}
 			kinds.remove(name);
 			scope.remove(name);
 			if (expressionFacts.guaranteed) {
@@ -1609,15 +1522,14 @@ public final class QueryAlgebraBindingAnalysis {
 				if (!expressionFacts.kinds.isEmpty()) {
 					kinds.put(name, expressionFacts.kinds);
 				}
-				scope.bind(name, expressionFacts.fixedValue, expressionFacts.kinds, expressionFacts.foldedOperand);
+				scope.bind(name, expressionFacts.fixedValue, expressionFacts.kinds);
 			} else {
 				scope.possible(name);
 			}
 		}
-		OutputFacts result = OutputFacts
+		return OutputFacts
 				.known(possible, guaranteed, fixed, kinds, input, base.canProduceRows, base.retainedInputNames)
 				.withOverwrittenInputs(overwritten);
-		return folded == null ? result : result.withFoldedOperands(folded);
 	}
 
 	private void addExtensionElement(MutableScope scope, ExtensionElem element) {
@@ -1628,41 +1540,25 @@ public final class QueryAlgebraBindingAnalysis {
 		ValueExprFacts facts = expressionFacts(element.getExpr(), scope.snapshot());
 		scope.remove(name);
 		if (facts.guaranteed) {
-			scope.bind(name, facts.fixedValue, facts.kinds, facts.foldedOperand);
+			scope.bind(name, facts.fixedValue, facts.kinds);
 		} else {
 			scope.possible(name);
 		}
 	}
 
 	private OutputFacts filterFacts(OutputFacts child, ValueExpr condition, ReadOnlyContext input) {
-		Map<String, FoldedOperand> derived = foldedDomain == null ? Map.of() : foldedDomain.filters().apply(condition);
-		if (!mayAddFilterFacts(condition) && derived.isEmpty()) {
+		if (!mayAddFilterFacts(condition)) {
 			// The condition leaves the argument's facts as they are; its immutable collections are passed on.
 			return OutputFacts.known(child.possibleOutputs, child.guaranteedOutputs, child.fixedValues,
 					child.valueKinds, input, true, child.retainedInputNames)
-					.withOverwrittenInputs(child.overwrittenInputNames)
-					.withFoldedOperands(child.foldedOperands);
+					.withOverwrittenInputs(child.overwrittenInputNames);
 		}
 		Set<String> guaranteed = new HashSet<>(child.guaranteedOutputs);
 		Map<String, Value> fixed = new HashMap<>(child.fixedValues);
 		Map<String, Set<ValueKind>> kinds = new HashMap<>(child.valueKinds);
 		applyFilterFacts(condition, child.possibleOutputs, guaranteed, fixed, kinds, input);
-		Map<String, FoldedOperand> operands = child.foldedOperands;
-		if (!operands.isEmpty() || !derived.isEmpty()) {
-			operands = new HashMap<>(operands);
-			operands.keySet().removeIf(name -> !Objects.equals(child.fixedValues.get(name), fixed.get(name)));
-			for (var equality : derived.entrySet()) {
-				String name = equality.getKey();
-				if (canRefineSameTerm(name, child.possibleOutputs, guaranteed, input)) {
-					guaranteed.add(name);
-					operands.put(name, equality.getValue());
-				}
-			}
-		}
 		return OutputFacts.known(child.possibleOutputs, guaranteed, fixed, kinds, input, true,
-				child.retainedInputNames)
-				.withOverwrittenInputs(child.overwrittenInputNames)
-				.withFoldedOperands(operands);
+				child.retainedInputNames).withOverwrittenInputs(child.overwrittenInputNames);
 	}
 
 	/**
@@ -1718,11 +1614,15 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> guaranteed, Map<String, Value> fixed, Map<String, Set<ValueKind>> kinds,
 			ReadOnlyContext input) {
 		if (!(operand instanceof Var variable) || variable.hasValue() || variable.isConstant()
-				|| !canRefineSameTerm(variable.getName(), possible, guaranteed, input)) {
+				|| !possible.contains(variable.getName())) {
 			return;
 		}
 		// A successful sameTerm must have evaluated both operands to RDF terms.
 		String name = variable.getName();
+		if (!guaranteed.contains(name) && (!input.bindingDomainKnown() || input.maybeBoundNames().contains(name))) {
+			// A scoped FILTER can read an invocation parameter without exporting it on the original row.
+			return;
+		}
 		guaranteed.add(name);
 		Value term = other instanceof ValueConstant literal ? literal.getValue()
 				: other instanceof Var v && v.isConstant() ? v.getValue() : null;
@@ -1735,23 +1635,7 @@ public final class QueryAlgebraBindingAnalysis {
 		}
 	}
 
-	private static boolean canRefineSameTerm(String name, Set<String> possible, Set<String> guaranteed,
-			ReadOnlyContext input) {
-		// A scoped FILTER can read an invocation parameter without exporting it on the original row.
-		return name != null && possible.contains(name)
-				&& (guaranteed.contains(name) || input.bindingDomainKnown() && !input.maybeBoundNames().contains(name));
-	}
-
 	private ValueExprFacts expressionFacts(ValueExpr expression, ReadOnlyContext input) {
-		if (foldedDomain != null) {
-			FoldedOperand closed = foldedDomain.expressions().apply(expression);
-			if (closed == null && expression instanceof Var var && !var.hasValue() && var.getName() != null) {
-				closed = input.foldedOperands.get(var.getName());
-			}
-			if (closed != null) {
-				return new ValueExprFacts(true, null, Set.of(), closed);
-			}
-		}
 		if (expression instanceof ValueConstant constant) {
 			return new ValueExprFacts(true, constant.getValue(), Set.of(valueKind(constant.getValue())));
 		}
@@ -1834,9 +1718,6 @@ public final class QueryAlgebraBindingAnalysis {
 		retainedGuaranteed.retainAll(child.inheritedInput.guaranteedNames);
 		childGuaranteed.addAll(retainedGuaranteed);
 		Map<String, Value> childFixed = new HashMap<>(child.fixedValues);
-		Map<String, FoldedOperand> folded = child.foldedOperands.isEmpty()
-				&& child.inheritedInput.foldedOperands.isEmpty()
-				&& input.foldedOperands.isEmpty() ? null : new HashMap<>();
 		Map<String, Set<ValueKind>> childKinds = new HashMap<>(child.valueKinds);
 		for (String name : child.retainedInputNames) {
 			Value value = child.inheritedInput.fixedValues.get(name);
@@ -1871,22 +1752,6 @@ public final class QueryAlgebraBindingAnalysis {
 
 			Value childValue = childFixed.get(source);
 			Value inputValue = input.fixedValues.get(source);
-			if (folded != null) {
-				FoldedOperand childOperand = foldedAfter(child, source);
-				FoldedOperand inputOperand = input.foldedOperands.get(source);
-				FoldedOperand operand = null;
-				if (childAlwaysBinds) {
-					operand = childOperand;
-				} else if (!childMayBind && inputAlwaysBinds) {
-					operand = inputOperand;
-				} else if (inputAlwaysBinds && (childOperand != null || inputOperand != null)) {
-					operand = agreeOperands(effectiveOperand(childOperand, childValue),
-							effectiveOperand(inputOperand, inputValue));
-				}
-				if (operand != null) {
-					folded.put(target, operand);
-				}
-			}
 			if (childAlwaysBinds && childValue != null) {
 				fixed.put(target, childValue);
 			} else if (!childMayBind && inputAlwaysBinds && inputValue != null) {
@@ -1911,9 +1776,6 @@ public final class QueryAlgebraBindingAnalysis {
 		Set<String> retained = includeParentBindings ? new HashSet<>(input.maybeBoundNames) : Set.of();
 		OutputFacts projected = OutputFacts.known(possible, guaranteed, fixed, kinds, input, child.canProduceRows,
 				retained);
-		if (folded != null) {
-			projected = projected.withFoldedOperands(folded);
-		}
 		if (!bindingAssignment) {
 			return projected;
 		}
@@ -2147,87 +2009,6 @@ public final class QueryAlgebraBindingAnalysis {
 		return result;
 	}
 
-	private static Map<String, FoldedOperand> foldedFromVars(Iterable<Var> variables, ReadOnlyContext input,
-			Set<String> guaranteed) {
-		if (input.foldedOperands.isEmpty()) {
-			return Map.of();
-		}
-		Map<String, FoldedOperand> result = new HashMap<>();
-		for (Var var : variables) {
-			if (!var.hasValue() && !var.isConstant() && var.getName() != null && guaranteed.contains(var.getName())) {
-				FoldedOperand operand = input.foldedOperands.get(var.getName());
-				if (operand != null) {
-					result.put(var.getName(), operand);
-				}
-			}
-		}
-		return result;
-	}
-
-	private Map<String, FoldedOperand> leftJoinOperands(OutputFacts left, OutputFacts right, Set<String> guaranteed) {
-		if (left.foldedOperands.isEmpty() && left.inheritedInput.foldedOperands.isEmpty()
-				&& right.foldedOperands.isEmpty() && right.inheritedInput.foldedOperands.isEmpty()) {
-			return Map.of();
-		}
-		Map<String, FoldedOperand> result = new HashMap<>();
-		Map<String, Value> leftValues = fixedValuesAfter(left);
-		Map<String, Value> rightValues = fixedValuesAfter(right);
-		for (String name : guaranteed) {
-			FoldedOperand first = foldedAfter(left, name);
-			FoldedOperand second = foldedAfter(right, name);
-			if (first == null && second == null) {
-				continue;
-			}
-			if (right.overwrittenInputNames.contains(name) && right.canProduceRows
-					&& right.possibleOutputs.contains(name)) {
-				first = right.guaranteedOutputs.contains(name)
-						? agreeOperands(effectiveOperand(first, leftValues.get(name)),
-								effectiveOperand(second, rightValues.get(name)))
-						: null;
-			}
-			if (first != null) {
-				result.put(name, first);
-			}
-		}
-		return result;
-	}
-
-	private static FoldedOperand foldedAfter(OutputFacts facts, String name) {
-		return facts.retainedInputNames.contains(name) ? facts.inheritedInput.foldedOperands.get(name)
-				: facts.foldedOperands.get(name);
-	}
-
-	private Map<String, FoldedOperand> mergeOperands(OutputFacts left, OutputFacts right, Set<String> guaranteed,
-			boolean requireBoth) {
-		if (left.foldedOperands.isEmpty() && right.foldedOperands.isEmpty()) {
-			return Map.of();
-		}
-		Map<String, FoldedOperand> merged = new HashMap<>();
-		for (String name : guaranteed) {
-			FoldedOperand first = left.foldedOperands.get(name);
-			FoldedOperand second = right.foldedOperands.get(name);
-			if (first == null && second == null) {
-				continue;
-			}
-			first = effectiveOperand(first, left.fixedValues.get(name));
-			second = effectiveOperand(second, right.fixedValues.get(name));
-			FoldedOperand term = requireBoth ? agreeOperands(first, second)
-					: first == null ? second : second == null ? first : first.joinFixedTerm(second);
-			if (term != null) {
-				merged.put(name, term);
-			}
-		}
-		return merged;
-	}
-
-	private FoldedOperand effectiveOperand(FoldedOperand operand, Value value) {
-		return operand != null || value == null ? operand : foldedDomain.literals().apply(value);
-	}
-
-	private static FoldedOperand agreeOperands(FoldedOperand first, FoldedOperand second) {
-		return first == null || second == null ? null : first.requireSameTerm(second);
-	}
-
 	private Map<String, Value> unionFixedValues(OutputFacts left, OutputFacts right, Set<String> guaranteed) {
 		Map<String, Value> result = new HashMap<>();
 		for (String name : guaranteed) {
@@ -2351,24 +2132,6 @@ public final class QueryAlgebraBindingAnalysis {
 		return ValueKind.UNKNOWN;
 	}
 
-	private static Map<String, FoldedOperand> retainOperands(Map<String, FoldedOperand> source, Set<String> names) {
-		if (source.isEmpty()) {
-			return source;
-		}
-		Map<String, FoldedOperand> result = new HashMap<>(source);
-		result.keySet().retainAll(names);
-		return result;
-	}
-
-	private static Map<String, FoldedOperand> withoutOperands(Map<String, FoldedOperand> source, Set<String> names) {
-		if (source.isEmpty()) {
-			return source;
-		}
-		Map<String, FoldedOperand> result = new HashMap<>(source);
-		result.keySet().removeAll(names);
-		return result;
-	}
-
 	private static final String[] NO_NAMES = new String[0];
 
 	/** Same set as {@code Set.copyOf}, without its intermediate copy for the hash sets this analysis builds. */
@@ -2431,12 +2194,7 @@ public final class QueryAlgebraBindingAnalysis {
 		}
 	}
 
-	private record ValueExprFacts(boolean guaranteed, Value fixedValue, Set<ValueKind> kinds,
-			FoldedOperand foldedOperand) {
-		private ValueExprFacts(boolean guaranteed, Value fixedValue, Set<ValueKind> kinds) {
-			this(guaranteed, fixedValue, kinds, null);
-		}
-
+	private record ValueExprFacts(boolean guaranteed, Value fixedValue, Set<ValueKind> kinds) {
 		private ValueExprFacts {
 			kinds = Set.copyOf(kinds);
 		}
@@ -2481,21 +2239,11 @@ public final class QueryAlgebraBindingAnalysis {
 		private final Set<String> retainedInputNames;
 		private final Set<String> overwrittenInputNames;
 		private final boolean canProduceRows;
-		private final Map<String, FoldedOperand> foldedOperands;
 
 		private OutputFacts(boolean possibleOutputsKnown, boolean guaranteedOutputsKnown, Set<String> possibleOutputs,
 				Set<String> guaranteedOutputs, Map<String, Value> fixedValues,
 				Map<String, Set<ValueKind>> valueKinds, ReadOnlyContext inheritedInput,
 				Set<String> retainedInputNames, Set<String> overwrittenInputNames, boolean canProduceRows) {
-			this(possibleOutputsKnown, guaranteedOutputsKnown, possibleOutputs, guaranteedOutputs, fixedValues,
-					valueKinds, inheritedInput, retainedInputNames, overwrittenInputNames, canProduceRows, Map.of());
-		}
-
-		private OutputFacts(boolean possibleOutputsKnown, boolean guaranteedOutputsKnown, Set<String> possibleOutputs,
-				Set<String> guaranteedOutputs, Map<String, Value> fixedValues,
-				Map<String, Set<ValueKind>> valueKinds, ReadOnlyContext inheritedInput, Set<String> retainedInputNames,
-				Set<String> overwrittenInputNames, boolean canProduceRows, Map<String, FoldedOperand> foldedOperands) {
-			this.foldedOperands = Map.copyOf(foldedOperands);
 			this.possibleOutputsKnown = possibleOutputsKnown;
 			this.guaranteedOutputsKnown = guaranteedOutputsKnown;
 			this.possibleOutputs = immutableNames(possibleOutputs);
@@ -2543,21 +2291,13 @@ public final class QueryAlgebraBindingAnalysis {
 					canProduceRows);
 		}
 
-		private OutputFacts withFoldedOperands(Map<String, FoldedOperand> operands) {
-			return operands.isEmpty() && foldedOperands.isEmpty() ? this
-					: new OutputFacts(possibleOutputsKnown, guaranteedOutputsKnown, possibleOutputs, guaranteedOutputs,
-							fixedValues, valueKinds, inheritedInput, retainedInputNames, overwrittenInputNames,
-							canProduceRows, operands);
-		}
-
 		OutputFacts withRetainedInputs(Set<String> names) {
 			Set<String> retained = new HashSet<>(names);
 			retained.retainAll(inheritedInput.maybeBoundNames);
 			retained.removeAll(possibleOutputs);
 			retained.removeAll(overwrittenInputNames);
 			return new OutputFacts(possibleOutputsKnown, guaranteedOutputsKnown, possibleOutputs, guaranteedOutputs,
-					fixedValues, valueKinds, inheritedInput, retained, overwrittenInputNames, canProduceRows,
-					foldedOperands);
+					fixedValues, valueKinds, inheritedInput, retained, overwrittenInputNames, canProduceRows);
 		}
 
 		OutputFacts withOverwrittenInputs(Set<String> names) {
@@ -2570,7 +2310,7 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> retained = new HashSet<>(retainedInputNames);
 			retained.removeAll(names);
 			return new OutputFacts(possibleOutputsKnown, guaranteedOutputsKnown, possibleOutputs, guaranteedOutputs,
-					fixedValues, valueKinds, inheritedInput, retained, overwritten, canProduceRows, foldedOperands);
+					fixedValues, valueKinds, inheritedInput, retained, overwritten, canProduceRows);
 		}
 
 		public boolean isKnownEmpty() {
@@ -2623,8 +2363,7 @@ public final class QueryAlgebraBindingAnalysis {
 			Set<String> retained = new HashSet<>(retainedInputNames);
 			retained.retainAll(names);
 			return new OutputFacts(possibleOutputsKnown, guaranteedOutputsKnown, possible, guaranteed, fixed, kinds,
-					inheritedInput, retained, overwrittenInputNames, canProduceRows,
-					retainOperands(foldedOperands, names));
+					inheritedInput, retained, overwrittenInputNames, canProduceRows);
 		}
 
 		public boolean possibleOutputsKnown() {
@@ -2688,7 +2427,6 @@ public final class QueryAlgebraBindingAnalysis {
 		private final long scopeIdentity;
 		private final boolean bindingDomainKnown;
 		private final LateralInputFrame lateralInputs;
-		private final Map<String, FoldedOperand> foldedOperands;
 
 		private ReadOnlyContext(Set<String> visibleNames, Set<String> maybeBoundNames, Set<String> guaranteedNames,
 				Map<String, Value> fixedValues, Map<String, Set<ValueKind>> valueKinds,
@@ -2702,16 +2440,6 @@ public final class QueryAlgebraBindingAnalysis {
 				Map<String, Value> fixedValues, Map<String, Set<ValueKind>> valueKinds,
 				Map<String, Value> externalValues, Set<String> externalGuaranteedNames, long scopeIdentity,
 				boolean bindingDomainKnown, LateralInputFrame lateralInputs) {
-			this(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds, externalValues,
-					externalGuaranteedNames, scopeIdentity, bindingDomainKnown, lateralInputs, Map.of());
-		}
-
-		private ReadOnlyContext(Set<String> visibleNames, Set<String> maybeBoundNames, Set<String> guaranteedNames,
-				Map<String, Value> fixedValues, Map<String, Set<ValueKind>> valueKinds,
-				Map<String, Value> externalValues, Set<String> externalGuaranteedNames, long scopeIdentity,
-				boolean bindingDomainKnown, LateralInputFrame lateralInputs,
-				Map<String, FoldedOperand> foldedOperands) {
-			this.foldedOperands = Map.copyOf(foldedOperands);
 			this.visibleNames = immutableNames(visibleNames);
 			// The visible and the possibly bound names are the same set in most frames; one copy then serves both.
 			this.maybeBoundNames = maybeBoundNames == visibleNames ? this.visibleNames
@@ -2754,7 +2482,7 @@ public final class QueryAlgebraBindingAnalysis {
 			visible.addAll(names);
 			maybe.addAll(names);
 			return new ReadOnlyContext(visible, maybe, guaranteedNames, fixedValues, valueKinds, externalValues,
-					externalGuaranteedNames, scopeIdentity, bindingDomainKnown, lateralInputs, foldedOperands);
+					externalGuaranteedNames, scopeIdentity, bindingDomainKnown, lateralInputs);
 		}
 
 		private ReadOnlyContext withLateralInputs(Lateral lateral, ReadOnlyContext original) {
@@ -2775,8 +2503,7 @@ public final class QueryAlgebraBindingAnalysis {
 			}
 			return new ReadOnlyContext(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
 					externalValues, externalGuaranteedNames, scopeIdentity, bindingDomainKnown,
-					new LateralInputFrame(original, Set.copyOf(candidates), conditional, lateralInputs),
-					foldedOperands);
+					new LateralInputFrame(original, Set.copyOf(candidates), conditional, lateralInputs));
 		}
 
 		private ReadOnlyContext selectLateralProjectionInput(List<ProjectionElemList> projections) {
@@ -2829,7 +2556,7 @@ public final class QueryAlgebraBindingAnalysis {
 		private static ReadOnlyContext computeWithOutput(OutputFacts facts) {
 			// With no retained inputs or term facts, only the new binding names survive.
 			if (facts.possibleOutputsKnown && facts.canProduceRows && facts.retainedInputNames.isEmpty()
-					&& facts.fixedValues.isEmpty() && facts.valueKinds.isEmpty() && facts.foldedOperands.isEmpty()) {
+					&& facts.fixedValues.isEmpty() && facts.valueKinds.isEmpty()) {
 				return new ReadOnlyContext(facts.possibleOutputs, facts.possibleOutputs, facts.guaranteedOutputs,
 						Map.of(), Map.of(), Map.of(), Set.of(), facts.inheritedInput.scopeIdentity,
 						facts.inheritedInput.bindingDomainKnown, facts.inheritedInput.lateralInputs);
@@ -2883,15 +2610,10 @@ public final class QueryAlgebraBindingAnalysis {
 					kinds.remove(name);
 				}
 			}
-			Map<String, FoldedOperand> folded = Map.of();
-			if (!inherited.foldedOperands.isEmpty() || !facts.foldedOperands.isEmpty()) {
-				folded = retainedEntries(inherited.foldedOperands, retained);
-				folded.putAll(facts.foldedOperands);
-			}
 			return new ReadOnlyContext(visible, maybe, guaranteed, values, kinds, external, externalNames,
 					facts.inheritedInput.scopeIdentity,
 					facts.possibleOutputsKnown && facts.inheritedInput.bindingDomainKnown,
-					facts.inheritedInput.lateralInputs, folded);
+					facts.inheritedInput.lateralInputs);
 		}
 
 		private static Set<String> retainedNames(Set<String> names, Set<String> retained) {
@@ -2937,7 +2659,7 @@ public final class QueryAlgebraBindingAnalysis {
 			external.keySet().removeAll(names);
 			externalNames.removeAll(names);
 			return new ReadOnlyContext(visible, maybe, guaranteed, values, kinds, external, externalNames,
-					scopeIdentity, bindingDomainKnown, lateralInputs, withoutOperands(foldedOperands, names));
+					scopeIdentity, bindingDomainKnown, lateralInputs);
 		}
 
 		ReadOnlyContext enterUnknownScope(long newIdentity) {
@@ -2949,13 +2671,12 @@ public final class QueryAlgebraBindingAnalysis {
 		/** Changes lexical identity without changing the input mapping already selected by the caller. */
 		ReadOnlyContext withScopeIdentity(long newIdentity) {
 			return new ReadOnlyContext(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
-					externalValues, externalGuaranteedNames, newIdentity, bindingDomainKnown, lateralInputs,
-					foldedOperands);
+					externalValues, externalGuaranteedNames, newIdentity, bindingDomainKnown, lateralInputs);
 		}
 
 		ReadOnlyContext withUnknownDomain() {
 			return new ReadOnlyContext(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
-					externalValues, externalGuaranteedNames, scopeIdentity, false, lateralInputs, foldedOperands);
+					externalValues, externalGuaranteedNames, scopeIdentity, false, lateralInputs);
 		}
 
 		private static ValueKind valueKindOf(Value value) {
@@ -3021,8 +2742,7 @@ public final class QueryAlgebraBindingAnalysis {
 					&& visibleNames.equals(context.visibleNames) && maybeBoundNames.equals(context.maybeBoundNames)
 					&& guaranteedNames.equals(context.guaranteedNames) && fixedValues.equals(context.fixedValues)
 					&& valueKinds.equals(context.valueKinds) && externalValues.equals(context.externalValues)
-					&& externalGuaranteedNames.equals(context.externalGuaranteedNames)
-					&& (foldedOperands == context.foldedOperands || foldedOperands.equals(context.foldedOperands));
+					&& externalGuaranteedNames.equals(context.externalGuaranteedNames);
 		}
 
 		/** Cached hash of this immutable frame; 0 means not yet computed. Frames key every memoized fact lookup. */
@@ -3035,9 +2755,6 @@ public final class QueryAlgebraBindingAnalysis {
 				h = Objects.hash(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
 						externalValues, externalGuaranteedNames, scopeIdentity, bindingDomainKnown,
 						System.identityHashCode(lateralInputs));
-				if (!foldedOperands.isEmpty()) {
-					h = 31 * h + foldedOperands.hashCode();
-				}
 				if (h == 0) {
 					h = 1;
 				}
@@ -3058,7 +2775,6 @@ public final class QueryAlgebraBindingAnalysis {
 		private final Set<String> externalGuaranteedNames;
 		private final long scopeIdentity;
 		private final boolean bindingDomainKnown;
-		private Map<String, FoldedOperand> foldedOperands;
 
 		private MutableScope(ReadOnlyContext initial) {
 			this.lateralInputs = initial.lateralInputs;
@@ -3066,7 +2782,6 @@ public final class QueryAlgebraBindingAnalysis {
 			this.maybeBoundNames = new HashSet<>(initial.maybeBoundNames);
 			this.guaranteedNames = new HashSet<>(initial.guaranteedNames);
 			this.fixedValues = new HashMap<>(initial.fixedValues);
-			this.foldedOperands = initial.foldedOperands.isEmpty() ? Map.of() : new HashMap<>(initial.foldedOperands);
 			this.valueKinds = new HashMap<>(initial.valueKinds);
 			this.externalValues = new HashMap<>(initial.externalValues);
 			this.externalGuaranteedNames = new HashSet<>(initial.externalGuaranteedNames);
@@ -3080,18 +2795,6 @@ public final class QueryAlgebraBindingAnalysis {
 		}
 
 		void bind(String name, Value value, Set<ValueKind> kinds) {
-			bind(name, value, kinds, null);
-		}
-
-		private void bind(String name, Value value, Set<ValueKind> kinds, FoldedOperand folded) {
-			if (folded != null) {
-				if (foldedOperands.isEmpty()) {
-					foldedOperands = new HashMap<>();
-				}
-				foldedOperands.put(name, folded);
-			} else if (!foldedOperands.isEmpty()) {
-				foldedOperands.remove(name);
-			}
 			possible(name);
 			guaranteedNames.add(name);
 			if (value != null) {
@@ -3111,9 +2814,6 @@ public final class QueryAlgebraBindingAnalysis {
 			maybeBoundNames.remove(name);
 			guaranteedNames.remove(name);
 			fixedValues.remove(name);
-			if (!foldedOperands.isEmpty()) {
-				foldedOperands.remove(name);
-			}
 			valueKinds.remove(name);
 			externalValues.remove(name);
 			externalGuaranteedNames.remove(name);
@@ -3121,8 +2821,7 @@ public final class QueryAlgebraBindingAnalysis {
 
 		ReadOnlyContext snapshot() {
 			return new ReadOnlyContext(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
-					externalValues, externalGuaranteedNames, scopeIdentity, bindingDomainKnown, lateralInputs,
-					foldedOperands);
+					externalValues, externalGuaranteedNames, scopeIdentity, bindingDomainKnown, lateralInputs);
 		}
 	}
 
