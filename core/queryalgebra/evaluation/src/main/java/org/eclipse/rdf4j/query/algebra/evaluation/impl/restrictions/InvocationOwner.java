@@ -19,19 +19,30 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 public final class InvocationOwner {
 	private final Object executionIdentity;
 	private final boolean joinedOutput;
+	private final boolean witnessExistence;
 
-	private InvocationOwner(Object executionIdentity, boolean joinedOutput) {
+	private InvocationOwner(Object executionIdentity, boolean joinedOutput, boolean witnessExistence) {
 		this.executionIdentity = Objects.requireNonNull(executionIdentity);
 		this.joinedOutput = joinedOutput;
+		this.witnessExistence = witnessExistence;
 	}
 
 	public static InvocationOwner forExecution(QueryEvaluationContext context) {
-		return new InvocationOwner(context.getExecutionIdentity(), false);
+		return new InvocationOwner(context.getExecutionIdentity(), false, false);
 	}
 
 	/** Only the direct operand of this retained inner join may publish keys supplied by its driver. */
 	public static InvocationOwner forInnerJoin(QueryEvaluationContext context) {
-		return new InvocationOwner(context.getExecutionIdentity(), true);
+		return new InvocationOwner(context.getExecutionIdentity(), true, false);
+	}
+
+	/** MINUS needs only the existence of an original right-domain witness. */
+	public static InvocationOwner forMinus(QueryEvaluationContext context) {
+		return new InvocationOwner(context.getExecutionIdentity(), false, true);
+	}
+
+	public boolean observesWitnessExistence() {
+		return witnessExistence;
 	}
 
 	public boolean hasJoinedOutput() {
@@ -39,7 +50,7 @@ public final class InvocationOwner {
 	}
 
 	public InvocationOwner child() {
-		return new InvocationOwner(executionIdentity, false);
+		return new InvocationOwner(executionIdentity, false, witnessExistence);
 	}
 
 	boolean belongsTo(Object executionIdentity) {

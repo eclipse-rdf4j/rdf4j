@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
@@ -196,7 +197,7 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 				}
 			}
 		}
-		return merged;
+		return mode == Mode.OPTIONAL ? GraphFrameBindings.preserveClearedSiblingInputs(right, merged) : merged;
 	}
 
 	private void closeProbe() {

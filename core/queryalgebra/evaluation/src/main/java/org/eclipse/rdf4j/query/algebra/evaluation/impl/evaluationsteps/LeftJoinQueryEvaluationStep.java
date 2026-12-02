@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.values.ScopedQueryValueEvaluationStep;
@@ -91,6 +92,14 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
 			QueryEvaluationContext context, Function<Value, Value> restrictionCapturer, Runnable checkReplaySnapshot,
 			Function<Value, Value> captureReplayValue) {
+		return supply(strategy, leftJoin, context, restrictionCapturer, checkReplaySnapshot, captureReplayValue,
+				new EvaluationStatistics());
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
+			QueryEvaluationContext context, Function<Value, Value> restrictionCapturer, Runnable checkReplaySnapshot,
+			Function<Value, Value> captureReplayValue, EvaluationStatistics statistics) {
 		boolean tracking = strategy.isTrackResultSize() || strategy.isTrackTime();
 		QueryEvaluationStep leftRaw = strategy.precompile(leftJoin.getLeftArg(), context);
 		QueryEvaluationStep rightRaw = strategy.precompile(leftJoin.getRightArg(), context);
@@ -152,7 +161,15 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 						: independentPlan.open(input, owner));
 			}
 		}
-		return RestrictionCompiler.attach(standard, plan);
+		QueryEvaluationStep selected = independent
+				? RestrictionCompiler.witnessEvaluation(leftJoin, context, standard, left,
+						RestrictionCompiler.decorate(rightRaw,
+								step -> JoinMetricsTracking.wrapRightInput(step, leftJoin,
+										rightArg, tracking)),
+						statistics, strategy.getQueryExecutionPolicy().graphJoinOptimization(),
+						restrictionCapturer, condition)
+				: standard;
+		return RestrictionCompiler.attach(selected, plan);
 	}
 
 	private static QueryEvaluationStep supplyStandard(EvaluationStrategy strategy, LeftJoin leftJoin,

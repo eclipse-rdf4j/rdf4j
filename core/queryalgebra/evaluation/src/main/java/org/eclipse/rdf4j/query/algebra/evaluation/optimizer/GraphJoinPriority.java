@@ -41,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.GraphBodyMembership;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -136,7 +137,7 @@ final class GraphJoinPriority {
 	}
 
 	Set<TupleExpr> ordinaryGraphs(Join join, List<TupleExpr> operands, QueryAlgebraBindingAnalysis bindings) {
-		if (operands.stream().noneMatch(this::hasCandidate) || !hasBagConsumers(join)) {
+		if (operands.stream().noneMatch(this::hasCandidate) || !RestrictionModifierRules.hasBagConsumers(join)) {
 			return Set.of();
 		}
 
@@ -189,21 +190,4 @@ final class GraphJoinPriority {
 				&& candidate.pass() == pass;
 	}
 
-	private static boolean hasBagConsumers(Join join) {
-		for (QueryModelNode node = join; node != null; node = node.getParentNode()) {
-			if (!(node instanceof TupleExpr tuple) || OrderedEvaluation.isRequired(tuple)
-					|| node instanceof Join inner && inner.isMergeJoin()) {
-				return false;
-			}
-			// Only these consumers have the bag-congruence contract. In particular, rank, ordered slices and
-			// order-sensitive aggregates need a stronger proof than preservation of their input multiset.
-			if (!(node instanceof QueryRoot || node instanceof Projection || node instanceof Distinct
-					|| node instanceof Join || node instanceof Graph || node instanceof LeftJoin
-					|| node instanceof Union || node instanceof Difference || node instanceof Intersection
-					|| node instanceof Filter || node instanceof Extension)) {
-				return false;
-			}
-		}
-		return true;
-	}
 }

@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -65,11 +66,15 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.UnionQueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.TupleFunctionMagicPropertyOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /** Compiles explicit rules at the known prepared steps, with residuals at their original output boundaries. */
 public final class RestrictionCompiler {
@@ -148,7 +153,7 @@ public final class RestrictionCompiler {
 			public void close() {
 				delegate.close();
 			}
-		});
+		}).withOrderedVariant(decoratePlan(plan.orderedVariant(), decorator));
 	}
 
 	private record PreparedStep(QueryEvaluationStep standard, PreparedRestrictionPlan restrictionPlan)
@@ -163,6 +168,31 @@ public final class RestrictionCompiler {
 	public static boolean movable(QueryModelNode node) {
 		var proof = QueryEvaluationUtility.querySafetySnapshot(node, QueryExecutionPolicy.EXPERIMENTAL);
 		return proof.isRepeatable(node) && !proof.mayRaiseQueryFatalError(node);
+	}
+
+	/** Row-local expressions for which skipping unselected groups cannot suppress a user callback. */
+	static boolean localScalar(QueryModelNode expr) {
+		class Scalar extends AbstractQueryModelVisitor<RuntimeException> {
+			boolean local = true;
+
+			@Override
+			public void meet(FunctionCall call) {
+				local &= QueryEvaluationUtility.isPinnedDeterministicBuiltin(call);
+				super.meet(call);
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof TupleExpr) {
+					local = false;
+				} else if (local) {
+					node.visitChildren(this);
+				}
+			}
+		}
+		var scalar = new Scalar();
+		expr.visit(scalar);
+		return scalar.local;
 	}
 
 	public static PreparedRestrictionPlan replay(String certificate, TupleExpr node, QueryEvaluationContext context,
@@ -200,6 +230,13 @@ public final class RestrictionCompiler {
 			QueryEvaluationStep child, Function<String, String> sourceSlot, Function<BindingSet, BindingSet> childInput,
 			BiFunction<BindingSet, CloseableIteration<BindingSet>, CloseableIteration<BindingSet>> operation) {
 		PreparedRestrictionPlan childPlan = RestrictionPlanProvider.find(child);
+		return unaryPlan(certificate, node, context, childPlan, sourceSlot, childInput, operation);
+	}
+
+	public static PreparedRestrictionPlan unaryPlan(String certificate, TupleExpr node, QueryEvaluationContext context,
+			PreparedRestrictionPlan childPlan, Function<String, String> sourceSlot,
+			Function<BindingSet, BindingSet> childInput,
+			BiFunction<BindingSet, CloseableIteration<BindingSet>, CloseableIteration<BindingSet>> operation) {
 		if (childPlan == null) {
 			return null;
 		}
@@ -247,7 +284,13 @@ public final class RestrictionCompiler {
 					originalChild.close();
 				}
 			};
-		});
+		}).withOrderedVariant(childPlan.orderedVariant() != null && (node instanceof Projection
+				|| node instanceof Filter filter && localScalar(filter.getCondition())
+				|| node instanceof Extension extension
+						&& extension.getElements().stream().allMatch(e -> localScalar(e.getExpr())))
+								? unaryPlan(certificate, node, context, childPlan.orderedVariant(), sourceSlot,
+										childInput, operation)
+								: null);
 	}
 
 	public static Map<String, String> projectionSources(Projection node) {
@@ -287,6 +330,37 @@ public final class RestrictionCompiler {
 										.evaluate(input));
 	}
 
+	/** Choose the right-side probe for a standalone OPTIONAL or MINUS, keeping its invocation input independent. */
+	public static QueryEvaluationStep witnessEvaluation(BinaryTupleOperator node, QueryEvaluationContext context,
+			QueryEvaluationStep standard, QueryEvaluationStep left, QueryEvaluationStep right,
+			EvaluationStatistics statistics,
+			GraphJoinOptimization policy, Function<Value, Value> capturer, QueryValueEvaluationStep condition) {
+		PreparedRestrictionPlan plan = RestrictionPlanProvider.find(right);
+		PreparedRestrictionPlan ordered = plan == null ? null : plan.orderedVariant();
+		if (ordered == null || !hasPotentialSeekFrom(ordered.seekNames(), node.getLeftArg())
+				|| GraphFrameMapping.forSubqueries(node.getRightArg(), node.getLeftArg()).length != 0) {
+			return standard;
+		}
+		RestrictionJoinCost cost = RestrictionJoinCost.estimate(node.getLeftArg(), node.getRightArg(), ordered,
+				statistics, QueryAlgebraBindingAnalysis.withBindingValues(node, EmptyBindingSet.getInstance()));
+		cost.explain(node);
+		if (!cost.preferProbes() && policy != GraphJoinOptimization.REQUIRE_RESTRICTED) {
+			return standard;
+		}
+		var mode = node instanceof Difference ? RestrictionBindJoinIteration.Mode.MINUS
+				: RestrictionBindJoinIteration.Mode.OPTIONAL;
+		Set<String> shared = mode == RestrictionBindJoinIteration.Mode.MINUS
+				? MinusQueryEvaluationStep.comparisonBindingNames(node.getLeftArg(), node.getRightArg())
+				: Set.of();
+		node.setAlgorithm(RestrictionBindJoinIteration.class.getSimpleName());
+		node.setStringMetricPlanned("graphRestrictionCertificate", ordered.blueprint().certificate());
+		return input -> new RestrictionBindJoinIteration(() -> left.evaluate(input),
+				ordered.open(input, mode == RestrictionBindJoinIteration.Mode.MINUS ? InvocationOwner.forMinus(context)
+						: InvocationOwner.forExecution(context)),
+				ordered.layout().unrestricted(), context,
+				capturer, mode, condition, shared, true, false);
+	}
+
 	public static PreparedRestrictionPlan join(TupleExpr node, QueryEvaluationContext context,
 			QueryEvaluationStep left, QueryEvaluationStep right, Supplier<CollectionFactory> collections,
 			Function<Value, Value> capturer, RestrictionBindJoinIteration.Mode mode, QueryValueEvaluationStep condition,
@@ -315,10 +389,22 @@ public final class RestrictionCompiler {
 		}
 		PreparedRestrictionPlan left = childPlan(original.getLeftArg(), context, leftStep, collections, capturer);
 		PreparedRestrictionPlan right = childPlan(original.getRightArg(), context, rightStep, collections, capturer);
+		PreparedRestrictionPlan plan = binaryPlan(rule, original, context, left, right, probe);
+		if (plan == null || !(original instanceof Union)) {
+			return plan;
+		}
+		// Ordinary UNION consumes its arms in sequence. Two ordered subsequences preserve that sequence.
+		return plan.withOrderedVariant(
+				binaryPlan(rule, original, context, left.orderedVariant(), right.orderedVariant(), probe));
+	}
+
+	private static PreparedRestrictionPlan binaryPlan(String rule, BinaryTupleOperator original,
+			QueryEvaluationContext context, PreparedRestrictionPlan left, PreparedRestrictionPlan right,
+			BinaryProbe probe) {
 		if (left == null || right == null || left.seekNames().isEmpty() && right.seekNames().isEmpty()) {
 			return null;
 		}
-		RestrictionLayout layout = new RestrictionLayout(node.getBindingNames(), context);
+		RestrictionLayout layout = new RestrictionLayout(original.getBindingNames(), context);
 		int[] leftSlots = transfer(layout, left.layout(), Function.identity());
 		int[] rightSlots = rightSlotTransfers(original, layout, right.layout());
 		Set<String> leftSeeks = mappedSeeks(layout, left, leftSlots);
@@ -519,7 +605,8 @@ public final class RestrictionCompiler {
 		if (node instanceof Slice slice && RestrictionModifierRules.noOpSlice(slice)) {
 			return potentialSeeks(slice.getArg(), consumed);
 		}
-		if (node instanceof Group group && RestrictionModifierRules.wholeGroups(group)) {
+		if (node instanceof Group group
+				&& RestrictionModifierRules.wholeGroups(group, RestrictionModifierRules.containsSum(group))) {
 			Set<String> names = new HashSet<>(potentialSeeks(group.getArg(), consumed));
 			names.retainAll(group.getGroupBindingNames());
 			return names;

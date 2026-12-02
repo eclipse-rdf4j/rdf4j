@@ -1089,11 +1089,15 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		QueryEvaluationStep left = precompile(node.getLeftArg(), context);
 		QueryEvaluationStep right = precompile(node.getRightArg(), context);
 		QueryEvaluationStep standard = new MinusQueryEvaluationStep(left, right, node.getLeftArg(), node.getRightArg());
-		return RestrictionCompiler.enabled(this, context)
-				? RestrictionCompiler.attach(standard,
-						RestrictionCompiler.join(node, context, left, right, getCollectionFactory(), valueCapturer(),
-								RestrictionBindJoinIteration.Mode.MINUS, null, node.getLeftArg(), node.getRightArg()))
-				: standard;
+		if (!RestrictionCompiler.enabled(this, context)) {
+			return standard;
+		}
+		var capture = valueCapturer();
+		QueryEvaluationStep selected = RestrictionCompiler.witnessEvaluation(node, context, standard, left, right,
+				evaluationStatistics, getQueryExecutionPolicy().graphJoinOptimization(), capture, null);
+		return RestrictionCompiler.attach(selected, RestrictionCompiler.join(node, context, left, right,
+				getCollectionFactory(), capture, RestrictionBindJoinIteration.Mode.MINUS, null,
+				node.getLeftArg(), node.getRightArg()));
 	}
 
 	protected QueryEvaluationStep prepare(Group node, QueryEvaluationContext context) throws QueryEvaluationException {
@@ -1102,12 +1106,26 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		Map<ValueExpr, Function<BindingSet, Value>> aggregateArguments = reusableAggregateArguments(node);
 		QueryEvaluationStep standard = bindings -> new GroupIterator(this, node, bindings, context, arguments,
 				aggregateArguments);
-		if (!RestrictionCompiler.enabled(this, context) || !RestrictionModifierRules.wholeGroups(node)) {
+		if (!RestrictionCompiler.enabled(this, context)) {
 			return standard;
 		}
+		PreparedRestrictionPlan membersPlan = RestrictionPlanProvider.find(arguments);
+		boolean orderedMembers = RestrictionModifierRules.containsSum(node);
+		if (membersPlan == null || !RestrictionModifierRules.wholeGroups(node, orderedMembers)) {
+			return standard;
+		}
+		if (orderedMembers) {
+			membersPlan = membersPlan.orderedVariant();
+			if (membersPlan == null || tripleSource == null
+					|| !QueryEvaluationUtility
+							.supportsPureValueFactoryTermConstruction(tripleSource.getValueFactory())) {
+				return standard;
+			}
+		}
 		Set<String> keys = node.getGroupBindingNames();
-		return RestrictionCompiler.attach(standard, RestrictionCompiler.unary("group/whole-members", node, context,
-				arguments, name -> keys.contains(name) ? name : null,
+		return RestrictionCompiler.attach(standard, RestrictionCompiler.unaryPlan(
+				orderedMembers ? "group/ordered-whole-members" : "group/whole-members", node, context,
+				membersPlan, name -> keys.contains(name) ? name : null, Function.identity(),
 				(input, members) -> GroupIterator.withMembers(this, node, input, context, members,
 						aggregateArguments)));
 	}
@@ -1179,7 +1197,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			Runnable checkReplaySnapshot, Function<Value, Value> captureReplayValue) {
 		return LeftJoinQueryEvaluationStep.supply(this, node, context,
 				RestrictionCompiler.enabled(this, context) ? valueCapturer() : null, checkReplaySnapshot,
-				captureReplayValue);
+				captureReplayValue, evaluationStatistics);
 	}
 
 	protected QueryEvaluationStep prepare(MultiProjection node, QueryEvaluationContext context)

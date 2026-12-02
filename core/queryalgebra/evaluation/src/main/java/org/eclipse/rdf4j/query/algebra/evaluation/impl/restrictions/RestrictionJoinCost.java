@@ -18,6 +18,7 @@ import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
@@ -250,6 +251,10 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 	}
 
 	public void explain(Join join) {
+		explain((BinaryTupleOperator) join);
+	}
+
+	public void explain(BinaryTupleOperator join) {
 		join.setDoubleMetricPlanned("graphRestrictionEstimatedOpens", opens);
 		join.setDoubleMetricPlanned("graphRestrictionEstimatedFullWork", fullProbeWork);
 		join.setDoubleMetricPlanned("graphIndependentEstimatedFullWork", independentWork);
