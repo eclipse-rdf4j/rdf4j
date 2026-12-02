@@ -39,6 +39,7 @@ import static org.mockito.Mockito.verify;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -231,7 +232,10 @@ class LmdbStatementMatchesTest {
 		try (Fixture source = new Fixture(sourceDirectory, false);
 				Fixture target = new Fixture(targetDirectory, false)) {
 			source.add(graph, MISSING);
-			target.add(SECOND_GRAPH, graph);
+			try (var connection = target.repository.getConnection()) {
+				connection.add(SUBJECT, PREDICATE, OTHER_OBJECT, SECOND_GRAPH);
+				connection.add(SUBJECT, PREDICATE, OBJECT, graph);
+			}
 			ValueStore dictionary = (ValueStore) source.store.getValueFactory();
 			try (SailDataset dataset = target.dataset();
 					var reservation = dictionary.reserveReadSnapshot();
@@ -244,7 +248,7 @@ class LmdbStatementMatchesTest {
 						(Resource) foreignGraph, (Resource) missingGraph, (Resource) foreignGraph);
 						var statements = dataset.getStatements(SUBJECT, PREDICATE, OBJECT, graph, MISSING, graph)) {
 					snapshot.close();
-					assertEquals(2, statements.stream().count());
+					assertEquals(List.of(graph, graph), statements.stream().map(Statement::getContext).toList());
 					assertSame(Boolean.TRUE, matches.next());
 					assertSame(Boolean.TRUE, matches.next());
 					assertFalse(matches.hasNext());
