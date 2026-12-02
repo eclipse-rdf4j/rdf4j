@@ -13765,7 +13765,7 @@ class LmdbSailStore implements SailStore {
 	/**
 	 * A sibling read-only view for intra-query parallelism: it owns one untracked read transaction pinned to the same
 	 * snapshot as its source and is confined to the worker thread that uses it. The shared value store is safe to read
-	 * concurrently; per-thread LMDB cursor pooling comes from {@code TripleStore.CursorPool}.
+	 * concurrently. Each worker's read transaction owns its record cursors.
 	 */
 	/**
 	 * Exact-first fan-out mean for the optimizer: the direct adjacency index (when the supplied read view serves the
