@@ -67,9 +67,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.MaterializedReplayJoi
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration.PreparedPathStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.ParameterizedArm;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.HashJoinBindingContract;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
-import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.ParameterizedArm;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -596,8 +596,10 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		}
 		QueryAlgebraBindingAnalysis bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(join,
 				EmptyBindingSet.getInstance());
-		return !(isHashJoinHint(join) || TupleExprs.requiresIndependentProjectionInput(rightArg, join.getLeftArg().getBindingNames(),
-				TupleExprs.hasEnclosingProjection(join, false)) || isOutOfScopeForLeftArgBindings(rightArg, bindingAnalysis)
+		return !(isHashJoinHint(join)
+				|| TupleExprs.requiresIndependentProjectionInput(rightArg, join.getLeftArg().getBindingNames(),
+						TupleExprs.hasEnclosingProjection(join, false))
+				|| isOutOfScopeForLeftArgBindings(rightArg, bindingAnalysis)
 				|| subqueryObservesInjectedBindings(rightArg, join.getLeftArg().getBindingNames())
 				|| nullableGraphJoinInputs(join, pattern -> TupleExprs.canScanDefaultContext(pattern, dataset),
 						null) != null);

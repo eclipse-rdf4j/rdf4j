@@ -63,8 +63,8 @@ import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
-import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -723,6 +723,7 @@ public class PathIterationTest {
 			assertNull(zlp.getNextElement());
 		}
 	}
+
 	@TestFactory
 	public Stream<DynamicTest> closingDuringLazyPreparationOrOpenCannotPublishAnIteration() {
 		return Stream.of(false, true).map(preparing -> DynamicTest.dynamicTest("preparing=" + preparing, () -> {
@@ -1062,7 +1063,6 @@ public class PathIterationTest {
 			assertNull(path.getNextElement());
 		}
 	}
-
 
 	private static final class CloneCountingStatementPattern extends StatementPattern {
 		private static final long serialVersionUID = 1L;

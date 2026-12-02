@@ -8182,7 +8182,8 @@ class LmdbSailStore implements SailStore {
 			loaded.setSamplingViewSupplier(() -> beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
 			LmdbOperatorFeedbackStats loadedFeedback = new LmdbOperatorFeedbackStats(operator.directory(),
 					identitySupplier, () -> adaptiveEvidenceAllowed, this::statementMutationStamp,
-					operator.alternate() ? estimatorPersistenceLocation : null, !legacyPlanningEvidenceRequiresFreshOwner);
+					operator.alternate() ? estimatorPersistenceLocation : null,
+					!legacyPlanningEvidenceRequiresFreshOwner);
 			loadedFeedback.setPlanExecutionPublisher(frontierPlannerSettings.pipelinePlanCache()::observeExecution);
 			beforeLearnedProviderPublicationForTest();
 			boolean discarded = false;

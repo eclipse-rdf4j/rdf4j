@@ -142,8 +142,8 @@ final class MultiValuePatternPlan implements SlotPlan {
 
 	/**
 	 * Enumeration opens a separately positioned statement for each distinct value. Membership reads the original
-	 * statement once and tests each visited solution. Price both using this invocation's actual or assured input
-	 * shape. Unknown statistics and order-sensitive callers keep their existing delivery.
+	 * statement once and tests each visited solution. Price both using this invocation's actual or assured input shape.
+	 * Unknown statistics and order-sensitive callers keep their existing delivery.
 	 */
 	boolean useMembership(RowState row, long boundMask, boolean defaultMembership) {
 		if (!membershipEquivalent || constrainedSlot < 0) {
@@ -180,7 +180,8 @@ final class MultiValuePatternPlan implements SlotPlan {
 		double membership = LmdbNativeWork.assuredPatternWork(fallback, row, boundMask) + candidateRows;
 		double probes = 0D;
 		for (PatternPlan alternative : alternatives) {
-			if (alternative.accessProfile == null || !alternative.hasDirectEstimateForBoundMask(boundMask, row.source)) {
+			if (alternative.accessProfile == null
+					|| !alternative.hasDirectEstimateForBoundMask(boundMask, row.source)) {
 				return UNPRICED;
 			}
 			probes += LmdbNativeWork.assuredPatternWork(alternative, row, boundMask);
@@ -205,13 +206,15 @@ final class MultiValuePatternPlan implements SlotPlan {
 		LmdbNativeWork scan = LmdbNativeWork.ZERO;
 		if (membershipEquivalent && (!fixedShape || membership)) {
 			var candidates = LmdbNativeWork.rowBounds(fallback, row, boundMask);
-			scan = fallback.estimateWork(row, boundMask).plus(LmdbNativeWork.between(candidates.low(), candidates.high()));
+			scan = fallback.estimateWork(row, boundMask)
+					.plus(LmdbNativeWork.between(candidates.low(), candidates.high()));
 			if (fixedShape) {
 				return scan;
 			}
 		}
 		long concrete = row != null && constrainedSlot >= 0 && (boundMask & 1L << constrainedSlot) != 0L
-				? row.slots[constrainedSlot] : UNKNOWN;
+				? row.slots[constrainedSlot]
+				: UNKNOWN;
 		LmdbNativeWork probes = LmdbNativeWork.ZERO;
 		for (int i = 0; i < alternatives.length; i++) {
 			if (concrete == UNKNOWN || constants[i] == concrete) {

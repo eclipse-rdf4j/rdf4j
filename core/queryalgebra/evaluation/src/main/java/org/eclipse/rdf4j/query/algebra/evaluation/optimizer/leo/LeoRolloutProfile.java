@@ -24,8 +24,8 @@ import org.slf4j.LoggerFactory;
  * Operational profile for learned-optimizer rollout.
  * <p>
  * The active profiles add observation, explain, cardinality correction and plan-lifecycle enforcement in that order.
- * The legacy names {@link #SAFE_RULE_STEERING}, {@link #SAFE_PLAN_RERANKING} and {@link #EXPERIMENTAL_FULL} enable
- * the same features as {@link #SAFE_PLAN_LIFECYCLE}.
+ * The legacy names {@link #SAFE_RULE_STEERING}, {@link #SAFE_PLAN_RERANKING} and {@link #EXPERIMENTAL_FULL} enable the
+ * same features as {@link #SAFE_PLAN_LIFECYCLE}.
  * <p>
  * Parsing fails closed: a value that is not a known profile name resolves to {@link #OFF} (never to the caller's
  * fallback), so a misspelled or negatively phrased configuration value cannot enable learned corrections.

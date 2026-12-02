@@ -490,7 +490,8 @@ final class FactorCostCacheKey {
 
 	/** Fields omitted by algebra equality that affect execution or planning. */
 	private record PhysicalInputContract(int position, Set<String> names, boolean independentInputScope,
-			boolean inheritedContextOrigin, long rawKinds, Filter.ConditionBindingScope conditionScope, String iriBase) {
+			boolean inheritedContextOrigin, long rawKinds, Filter.ConditionBindingScope conditionScope,
+			String iriBase) {
 	}
 
 	private static class PhysicalInputVisitor extends AbstractQueryModelVisitor<RuntimeException> {

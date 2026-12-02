@@ -40,8 +40,10 @@ public final class PackedCostEstimate {
 	static final String PEAK_BYTES_UPPER = "plannedCostPeakMemoryBytesUpper";
 	private static final Set<String> PEAK_BYTE_METRICS = Set.of(PEAK_BYTES_LOWER, PEAK_BYTES, PEAK_BYTES_UPPER);
 
-	/** Declares the planned physical peak in bytes in this event's execution scope. A positive infinite upper
-	 * endpoint records an unbounded contribution; only finite complete endpoints can prove a resource ceiling. */
+	/**
+	 * Declares the planned physical peak in bytes in this event's execution scope. A positive infinite upper endpoint
+	 * records an unbounded contribution; only finite complete endpoints can prove a resource ceiling.
+	 */
 	public void setPeakMemoryBytes(double lower, double point, double upper) {
 		if (!PackedCostVectorArena.validInterval(PackedCostDimensionRegistry.PEAK_MEMORY_BYTES, lower, point, upper)) {
 			throw new IllegalArgumentException("peak bytes require a nonnegative ordered interval and finite point");

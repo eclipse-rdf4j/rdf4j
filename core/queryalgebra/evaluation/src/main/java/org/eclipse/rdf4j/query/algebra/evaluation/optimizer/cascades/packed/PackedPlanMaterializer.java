@@ -186,7 +186,8 @@ final class PackedPlanMaterializer {
 		int arity = switch (query.relOperator(relation)) {
 		case PackedRelOp.STATEMENT_PATTERN, PackedRelOp.BINDING_SET_ASSIGNMENT -> 0;
 		case PackedRelOp.FILTER, PackedRelOp.SEMI_JOIN, PackedRelOp.ANTI_JOIN, PackedRelOp.EXTENSION,
-				PackedRelOp.GROUP -> 1;
+				PackedRelOp.GROUP ->
+			1;
 		case PackedRelOp.JOIN -> 2;
 		default -> throw new IllegalArgumentException("unsupported selected-input operator");
 		};
@@ -524,12 +525,14 @@ final class PackedPlanMaterializer {
 		return element;
 	}
 
-	private static Filter filter(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId, TupleExpr selectedLeft) {
+	private static Filter filter(PackedQuery query, PackedPlanRecipe recipe, int nodeId, int payloadId,
+			TupleExpr selectedLeft) {
 		Filter filter = new Filter(child(query, recipe, nodeId, 0, selectedLeft),
 				scalar(query, recipe, nodeId, query.filterConditionFromPayload(payloadId)));
 		// A selected recipe may have changed the argument's structural position. Its original visible frame stays
 		// fixed.
-		int scope = query.payloadSecondary(recipe == null && selectedLeft == null ? payloadId : query.relocatedFilterPayload(payloadId));
+		int scope = query.payloadSecondary(
+				recipe == null && selectedLeft == null ? payloadId : query.relocatedFilterPayload(payloadId));
 		setConditionScope(filter, query, scope);
 		return filter;
 	}

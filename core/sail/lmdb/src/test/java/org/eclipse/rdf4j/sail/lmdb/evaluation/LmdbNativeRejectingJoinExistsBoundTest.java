@@ -122,9 +122,10 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 			row.recomputeBoundMask();
 			var lowered = LmdbNativeKernelLowering.lowerRows(finite, row, null, false);
 			assertThat(lowered).isNotNull();
-			assertThat(lowered.kernel.pipeline.stream().anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance))
-					.as("generated membership should win only when the bound endpoint is cheap to read")
-					.isEqualTo(!enumerate);
+			assertThat(
+					lowered.kernel.pipeline.stream().anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance))
+							.as("generated membership should win only when the bound endpoint is cheap to read")
+							.isEqualTo(!enumerate);
 			assertThat(finite.shouldUseFallback(row)).as("the cursor and generated kernel agree").isEqualTo(!enumerate);
 			// The prefix will bind the subject, although the sample row is still empty while compiling the join.
 			row.slots[0] = LmdbNativeAggregateCompiler.UNKNOWN;
@@ -135,8 +136,11 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 			var witnessInput = new FilterPlan(prefix, new ExistsFilter(finite), 1L);
 			var loweredWitness = LmdbNativeKernelLowering.lowerRows(witnessInput, row, null, false);
 			assertThat(loweredWitness).isNotNull();
-			var witness = loweredWitness.kernel.pipeline.stream().filter(LmdbNativeKernelIr.Exists.class::isInstance)
-					.map(LmdbNativeKernelIr.Exists.class::cast).findFirst().orElseThrow();
+			var witness = loweredWitness.kernel.pipeline.stream()
+					.filter(LmdbNativeKernelIr.Exists.class::isInstance)
+					.map(LmdbNativeKernelIr.Exists.class::cast)
+					.findFirst()
+					.orElseThrow();
 			assertThat(witness.pipeline.stream().anyMatch(LmdbNativeKernelIr.FilterInConstants.class::isInstance))
 					.as("an EXISTS witness uses the entry shape supplied by its enclosing producer")
 					.isEqualTo(!enumerate);
@@ -188,8 +192,10 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 		try {
 			var finite = flagDomain(source, pattern(source, 1, FLAG, 2, source.flagRows), new long[] { VALUE, OTHER });
 			assertThat(finite.useMembership(row, 1L << 1, false))
-					.as("a known bound endpoint is the common fallback even when mean degree is unavailable").isTrue();
-			assertThat(finite.useMembership(row, 0L, false)).as("an unbound entry retains domain enumeration").isFalse();
+					.as("a known bound endpoint is the common fallback even when mean degree is unavailable")
+					.isTrue();
+			assertThat(finite.useMembership(row, 0L, false)).as("an unbound entry retains domain enumeration")
+					.isFalse();
 		} finally {
 			row.memoryScope.close();
 		}
@@ -219,7 +225,8 @@ class LmdbNativeRejectingJoinExistsBoundTest {
 			assertThat(lowered).isNotNull();
 			var first = Arrays.stream(lowered.bindings.adjacencies)
 					.filter(request -> request.predicate == EDGE || request.predicate == FLAG)
-					.findFirst().orElseThrow();
+					.findFirst()
+					.orElseThrow();
 			assertThat(first.predicate).as("the same finite domain can have one posting or a thousand")
 					.isEqualTo(edgeFirst ? EDGE : FLAG);
 		} finally {

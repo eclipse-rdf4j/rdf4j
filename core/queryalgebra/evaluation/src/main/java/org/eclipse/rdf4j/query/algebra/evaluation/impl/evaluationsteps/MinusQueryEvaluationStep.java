@@ -143,7 +143,8 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 	 */
 	private static Set<String> rightInputBindingNames(TupleExpr leftArg, TupleExpr rightArg) {
 		QueryModelNode difference = rightArg.getParentNode();
-		if (difference != null && difference.getQueryModelMetadata(RightInputScope.class) instanceof RightInputScope scope) {
+		if (difference != null
+				&& difference.getQueryModelMetadata(RightInputScope.class) instanceof RightInputScope scope) {
 			return scope.names();
 		}
 		if (difference == null || !BindingScopeAnalysis.receivesCorrelatedInput(difference)) {

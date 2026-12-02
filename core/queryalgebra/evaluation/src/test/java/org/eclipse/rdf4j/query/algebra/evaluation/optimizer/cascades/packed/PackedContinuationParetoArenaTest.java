@@ -117,14 +117,16 @@ class PackedContinuationParetoArenaTest {
 				}
 
 				@Override
-				public void estimate(PackedQueryView query, int relation, PackedCostContext context, PackedCostEstimate output) {
+				public void estimate(PackedQueryView query, int relation, PackedCostContext context,
+						PackedCostEstimate output) {
 					output.setRows(100, 100);
 					output.setLocalPhysicalCost(100, 0, 0, 0, 0, 0, 0, 0, 0);
 					output.setPeakMemoryBytes(0, 0, 0);
 				}
 
 				@Override
-				public void refineOperator(PackedQueryView query, int relation, PackedCostContext context, PackedCostEstimate output) {
+				public void refineOperator(PackedQueryView query, int relation, PackedCostContext context,
+						PackedCostEstimate output) {
 					if (query.isAntiJoin(relation)) {
 						boolean witness = query.semiAntiAlgorithm(relation) == PackedQueryView.SEMI_ANTI_STREAMING;
 						output.setInclusivePhysicalCost(witness ? 4 : 1000, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -140,12 +142,20 @@ class PackedContinuationParetoArenaTest {
 			var result = PackedCascadesPlanner.auditPlanQuality(new Difference(pattern("left"), pattern("right")),
 					OptimizationGoal.root(), costs, null, 8);
 			for (String owner : new String[] { "build", "witness" }) {
-				var alternative = result.alternatives().stream().filter(candidate -> candidate.paretoSurvivor()
-						&& owner.equals(candidate.plan().getStringMetricPlanned("testOwner"))).findFirst().orElseThrow();
-				assertEquals(owner.equals("build") ? 2048 : 0, alternative.plan().getDoubleMetricPlanned(PackedCostEstimate.PEAK_BYTES));
+				var alternative = result.alternatives()
+						.stream()
+						.filter(candidate -> candidate.paretoSurvivor()
+								&& owner.equals(candidate.plan().getStringMetricPlanned("testOwner")))
+						.findFirst()
+						.orElseThrow();
+				assertEquals(owner.equals("build") ? 2048 : 0,
+						alternative.plan().getDoubleMetricPlanned(PackedCostEstimate.PEAK_BYTES));
 			}
-			var selected = result.alternatives().stream().filter(PackedPlanQualityAlternative::selectedByPolicy)
-					.findFirst().orElseThrow();
+			var selected = result.alternatives()
+					.stream()
+					.filter(PackedPlanQualityAlternative::selectedByPolicy)
+					.findFirst()
+					.orElseThrow();
 			assertEquals(spilling ? "witness" : "build", selected.plan().getStringMetricPlanned("testOwner"));
 		}
 	}

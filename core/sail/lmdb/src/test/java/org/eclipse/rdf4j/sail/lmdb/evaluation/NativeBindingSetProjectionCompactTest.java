@@ -55,7 +55,8 @@ class NativeBindingSetProjectionCompactTest {
 				assertThat(BindingSetOrigin.unwrap(compact)).isInstanceOfSatisfying(MapBindingSet.class,
 						mapping -> assertThat(mapping.compactSnapshot()).isNotNull());
 				assertThat(compact).isEqualTo(expected);
-				assertThat(NativeRowProvenance.sameAuthority(compact, expected, () -> {})).isTrue();
+				assertThat(NativeRowProvenance.sameAuthority(compact, expected, () -> {
+				})).isTrue();
 				List<String> orderedNames = Arrays.stream(TARGETS).filter(expected::hasBinding).toList();
 				assertThat(names(compact)).containsExactlyElementsOf(orderedNames);
 				assertThat(compact.getBindingNames()).containsExactlyElementsOf(orderedNames);
@@ -94,7 +95,8 @@ class NativeBindingSetProjectionCompactTest {
 
 		assertThat(compact.getBindingNames()).containsExactly("x");
 		assertThat(compact.getValue("x")).isSameAs(RDF.ALT);
-		assertThat(NativeRowProvenance.sameAuthority(compact, expected, () -> {})).isTrue();
+		assertThat(NativeRowProvenance.sameAuthority(compact, expected, () -> {
+		})).isTrue();
 	}
 
 	@Test

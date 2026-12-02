@@ -5714,8 +5714,8 @@ final class LmdbNativeKernelLowering {
 
 		/**
 		 * Prices finite-domain joins with the assured witness entry bindings, then lowers the first remaining child
-		 * whose inputs are available. A VALUES producer can start independently; a connected pattern can use a
-		 * binding from the outer query or an earlier witness child.
+		 * whose inputs are available. A VALUES producer can start independently; a connected pattern can use a binding
+		 * from the outer query or an earlier witness child.
 		 */
 		private boolean lowerWitnessJoin(MultiJoinPlan subJoin, WitnessColumns witnessCols,
 				List<Node> pipeline) {

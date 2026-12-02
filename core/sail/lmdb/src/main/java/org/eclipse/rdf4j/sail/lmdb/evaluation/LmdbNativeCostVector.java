@@ -56,8 +56,8 @@ final class LmdbNativeCostVector implements java.io.Serializable {
 
 	/**
 	 * Takes ownership of arrays whose counts already satisfy the bounds invariant. Sums and non-negative multiples
-	 * preserve it because the operations are monotone and saturate lower and expected counts alike. A builder
-	 * detaches the arrays before any subsequent mutation.
+	 * preserve it because the operations are monotone and saturate lower and expected counts alike. A builder detaches
+	 * the arrays before any subsequent mutation.
 	 */
 	private LmdbNativeCostVector(double[] low, double[] expected, double[] high) {
 		this.low = low;

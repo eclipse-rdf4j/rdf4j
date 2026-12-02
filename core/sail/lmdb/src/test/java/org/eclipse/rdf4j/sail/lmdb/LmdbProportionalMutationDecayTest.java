@@ -36,10 +36,10 @@ import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Mutation decay of learned evidence must be proportional to how much of the store a commit changed (regression-safe
- * learning). Previously every mutating commit halved the whole frontier model and aged all learned confidence by
- * half a half-life, so a trickle of one-statement commits erased the learned evidence within a handful of commits
- * (review finding 3.7.5 (a)). A commit that rewrites a large share of the store must still
- * decay by the configured floor, and an unknown extent falls back to that flat decay.
+ * learning). Previously every mutating commit halved the whole frontier model and aged all learned confidence by half a
+ * half-life, so a trickle of one-statement commits erased the learned evidence within a handful of commits (review
+ * finding 3.7.5 (a)). A commit that rewrites a large share of the store must still decay by the configured floor, and
+ * an unknown extent falls back to that flat decay.
  */
 class LmdbProportionalMutationDecayTest {
 

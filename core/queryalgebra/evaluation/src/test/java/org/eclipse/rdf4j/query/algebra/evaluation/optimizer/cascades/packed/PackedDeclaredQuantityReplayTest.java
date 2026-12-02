@@ -472,7 +472,8 @@ class PackedDeclaredQuantityReplayTest {
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "typed,typed,true", "peak-open,peak-open,true", "peak-open,peak-bounded,false", "typed,scalar,false", "typed,unknown,false", "typed,seven,false",
+	@CsvSource({ "typed,typed,true", "peak-open,peak-open,true", "peak-open,peak-bounded,false", "typed,scalar,false",
+			"typed,unknown,false", "typed,seven,false",
 			"typed,memory-unknown,false", "typed,unknown-local,false", "typed,population,false",
 			"typed,inclusive,false",
 			"typed,component,false", "typed,profile,false", "typed,frame,false", "typed-profile,typed-profile,true",
@@ -781,7 +782,8 @@ class PackedDeclaredQuantityReplayTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "layout", "correlation", "scope", "assured", "rows", "unrelated", "describes",
 			"left", "right", "left-state", "right-state", "lookup", "compatibility", "prefix", "phase",
-			"provider-quantity", "provider-scope", "provider-population", "provider-profile", "provider-peak", "output-peak" })
+			"provider-quantity", "provider-scope", "provider-population", "provider-profile", "provider-peak",
+			"output-peak" })
 	void completeTranscriptChecksEveryStoredFrameAndRawProviderDeclaration(String change) {
 		PackedCostContext original = context();
 		PackedCostContext revised = context();

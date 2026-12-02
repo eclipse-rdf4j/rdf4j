@@ -168,8 +168,8 @@ public final class FrontierStateArena implements AutoCloseable {
 	 *
 	 * <p>
 	 * Operator states whose logical factor set is determined by physical exploration use this path. The key is interned
-	 * without materializing a summary, so preparation and memory are proportional to states that are
-	 * actually explored rather than to the powerset of possible operator inputs.
+	 * without materializing a summary, so preparation and memory are proportional to states that are actually explored
+	 * rather than to the powerset of possible operator inputs.
 	 */
 	public void declareCanonicalState(FrontierStateKey key) {
 		ensureOpen();

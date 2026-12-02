@@ -114,7 +114,8 @@ class LmdbAlternateSlotSafetyTest {
 		}
 		try (AutoCloseable preserve = () -> assertAll(
 				() -> LmdbLegacyV4TestFixture.assertUnchanged(directory),
-				() -> assertArrayEquals(foreign, Files.readAllBytes(protectedFile), "unknown operator slot remains intact"),
+				() -> assertArrayEquals(foreign, Files.readAllBytes(protectedFile),
+						"unknown operator slot remains intact"),
 				() -> {
 					if (timing.equals("symlink"))
 						assertTrue(Files.isSymbolicLink(slot));

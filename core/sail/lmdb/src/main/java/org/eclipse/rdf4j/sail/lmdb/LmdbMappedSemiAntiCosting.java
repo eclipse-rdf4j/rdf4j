@@ -93,7 +93,8 @@ final class LmdbMappedSemiAntiCosting {
 		if (costModel.mayPlanNativeMembership() && context.correlationMaskId() == 0
 				&& (context.prefixRelationCount() == 0 || context.prefixRelationCount() == 1
 						&& context.prefixRelationId(0) == query.childRelationId(relationId, 0))) {
-			String[] keys = materializedKeyNames.computeIfAbsent(relationId, ignored -> materializedKeyNames(difference));
+			String[] keys = materializedKeyNames.computeIfAbsent(relationId,
+					ignored -> materializedKeyNames(difference));
 			if (keys.length > 0 && finiteNonNegative(context.rightInputRows())) {
 				int rhs = query.childRelationId(relationId, 1);
 				var distinct = cachedExpressionDistinct(rhs, difference.getRightArg(), keys, rightRows);
@@ -115,10 +116,12 @@ final class LmdbMappedSemiAntiCosting {
 					spillLookups = saturatedAdd(projectedKeys, upper, outerRows);
 				}
 				if (footprint == null) {
-					output.putPlannedStringMetric("plannedSemiAntiMemoryScope", "compatibility-workspace-refused-unsized");
+					output.putPlannedStringMetric("plannedSemiAntiMemoryScope",
+							"compatibility-workspace-refused-unsized");
 				}
 				output.putPlannedStringMetric("plannedSemiAntiRhsReservationDistinctSource", distinct.hasPoint()
-						? distinct.provenance() : "one-key-per-estimated-right-row");
+						? distinct.provenance()
+						: "one-key-per-estimated-right-row");
 			}
 		}
 		double objective = addKnownWork(accessWork, saturatedAdd(rightRows, outerRows, spillLookups));

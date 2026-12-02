@@ -342,7 +342,8 @@ record LmdbNativeWork(double low, double high) {
 			return SEEK + pattern.workRowsForBoundMask(boundMask, row.source);
 		}
 		return LmdbNativeAccessFacts.forPattern(pattern, row.source, row.encounterOrderRequired)
-				.quote(pattern.physicalMask(boundMask)).expected();
+				.quote(pattern.physicalMask(boundMask))
+				.expected();
 	}
 
 	private static ExpectedEstimate expectedPatternEstimate(PatternPlan pattern, RowState row, long boundMask,

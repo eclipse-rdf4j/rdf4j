@@ -725,7 +725,8 @@ final class LmdbNativePlanExecutionProfile {
 			long inputs = multi.finiteWitnessInputs();
 			if (inputs != 0L && row != null) {
 				long entry = inputs & assuredMask;
-				var selected = entry != 0L && !row.encounterOrderRequired ? multi.priceFiniteWitness(row, entry) : multi;
+				var selected = entry != 0L && !row.encounterOrderRequired ? multi.priceFiniteWitness(row, entry)
+						: multi;
 				// A global posting list can be exhausted for each unsuccessful witness. Preserve that
 				// entire-chain cost whenever the invocation's bindings do not reach the leading producer.
 				SlotPlan[] order = selected.derivedPlan(entry).order;

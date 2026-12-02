@@ -38,9 +38,9 @@ public record NativeMembershipFootprint(long peakBytes, long ceilingBytes, long 
 	}
 
 	/**
-	 * Projects the ledger's peak, including both arrays while rehashing. The configured per-store limit excludes
-	 * the enclosing tuple buffer; the query ledger includes it. Returns null when there is insufficient space to
-	 * open the native workspace. Earlier spill due to competing reservations is possible.
+	 * Projects the ledger's peak, including both arrays while rehashing. The configured per-store limit excludes the
+	 * enclosing tuple buffer; the query ledger includes it. Returns null when there is insufficient space to open the
+	 * native workspace. Earlier spill due to competing reservations is possible.
 	 */
 	public static NativeMembershipFootprint estimate(int width, double distinctKeys, long maxResidentKeys,
 			long maxStoreBytes, long maxQueryBytes) {
@@ -50,7 +50,8 @@ public record NativeMembershipFootprint(long peakBytes, long ceilingBytes, long 
 		}
 		long buffer = keyBufferBytes(width);
 		long ceiling = Math.min(maxQueryBytes, maxStoreBytes > Long.MAX_VALUE - buffer
-				? Long.MAX_VALUE : maxStoreBytes + buffer);
+				? Long.MAX_VALUE
+				: maxStoreBytes + buffer);
 		long base = buffer + WORKSPACE_BYTES;
 		if (ceiling < base) {
 			// Both reservations precede either input; refusal delegates the complete invocation to compatibility.

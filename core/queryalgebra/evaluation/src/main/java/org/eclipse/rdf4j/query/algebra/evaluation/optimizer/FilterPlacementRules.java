@@ -161,7 +161,8 @@ final class FilterPlacementRules {
 	/** One condition serves the visibility frame and the rules; resolving its binding scope walks the argument. */
 	private FilterPlacementRules(Condition condition, Filter filter, QueryAlgebraBindingAnalysis analysis) {
 		this(condition, filter.getArg(), conditionVisibility(condition, filter.getArg(), analysis.contextAt(filter),
-				analysis, analysis.declaredOutputBindingNames()).frame(), analysis, analysis.declaredOutputBindingNames());
+				analysis, analysis.declaredOutputBindingNames()).frame(), analysis,
+				analysis.declaredOutputBindingNames());
 	}
 
 	/**

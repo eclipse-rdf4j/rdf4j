@@ -609,7 +609,8 @@ final class PackedCostingTrace {
 		int start = providerInputTypedValueStarts[event] - 1;
 		if (start >= 0 && Double.isFinite(typedValues[start + PackedCostingTraceArena.PEAK_BYTES])) {
 			estimate.setPeakMemoryBytes(typedValues[start + PackedCostingTraceArena.PEAK_BYTES_LOWER],
-					typedValues[start + PackedCostingTraceArena.PEAK_BYTES], typedValues[start + PackedCostingTraceArena.PEAK_BYTES_UPPER]);
+					typedValues[start + PackedCostingTraceArena.PEAK_BYTES],
+					typedValues[start + PackedCostingTraceArena.PEAK_BYTES_UPPER]);
 		}
 		if ((flags & 1 << 5) != 0) {
 			estimate.restoreCostingTraceDependentComponents(typedValues[start], typedValues[start + 1],

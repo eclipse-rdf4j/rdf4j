@@ -68,7 +68,8 @@ class LmdbLegacyFeedbackFailureRecoveryTest {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			try (SailDataset dataset = store.getBackingStore().getExplicitSailSource()
+			try (SailDataset dataset = store.getBackingStore()
+					.getExplicitSailSource()
 					.dataset(IsolationLevels.SNAPSHOT_READ)) {
 				var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
 				LmdbEvaluationStrategy.bindExecutionSnapshot(statistics, source, null);

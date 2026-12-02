@@ -54,20 +54,20 @@ class LmdbDistinctRootWitnessPlanningTest {
 			}
 			""".formatted(EXCLUDED_NAMES);
 	private static final String MEDICAL_Q9 = """
-				PREFIX med: <http://example.com/theme/medical/>
-				SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
-				    VALUES ?code { "DX-200" "DX-201" }
-				    ?enc a med:Encounter ; med:hasCondition ?cond .
-				    ?cond med:code ?condCode .
-				    FILTER (?condCode IN ("DX-200", "DX-201", "DX-202"))
-				    OPTIONAL { ?enc med:handledBy ?practitioner . }
-				    MINUS {
-				        ?enc med:hasObservation ?obs .
-				        ?obs med:value ?value .
-				        FILTER (?value < 60)
-				    }
-				}
-				""";
+			PREFIX med: <http://example.com/theme/medical/>
+			SELECT (COUNT(DISTINCT ?enc) AS ?count) WHERE {
+			    VALUES ?code { "DX-200" "DX-201" }
+			    ?enc a med:Encounter ; med:hasCondition ?cond .
+			    ?cond med:code ?condCode .
+			    FILTER (?condCode IN ("DX-200", "DX-201", "DX-202"))
+			    OPTIONAL { ?enc med:handledBy ?practitioner . }
+			    MINUS {
+			        ?enc med:hasObservation ?obs .
+			        ?obs med:value ?value .
+			        FILTER (?value < 60)
+			    }
+			}
+			""";
 
 	@Test
 	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
@@ -75,7 +75,8 @@ class LmdbDistinctRootWitnessPlanningTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void pricesAndBindsFirstWitnessUnderDistinctCount(@TempDir Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc,psoc").setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true).setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
 		config.setExperimentalQueryOptimizations(true);
 		var store = new LmdbStore(directory.toFile(), config);
@@ -124,7 +125,8 @@ class LmdbDistinctRootWitnessPlanningTest {
 			assertThat(count(selective)).isOne();
 			var selectiveTelemetry = selective.explain(Explanation.Level.Telemetry);
 			var selectiveGroup = group(selectiveTelemetry);
-			assertThat(selectiveTelemetry.toString()).containsPattern("MultiJoin\\(order=\\[ExactDomainDrive\\(slot=\\?n#[0-9]+, arity=1, access=per-value-index");
+			assertThat(selectiveTelemetry.toString()).containsPattern(
+					"MultiJoin\\(order=\\[ExactDomainDrive\\(slot=\\?n#[0-9]+, arity=1, access=per-value-index");
 			assertThat(selectiveGroup.getStringMetricActual("nativeDecisionOutcome")).startsWith("winner=nestedLoop;");
 			assertThat(selectiveGroup.getLongMetricActual("nativeRowTermDomainInputRowsActual")).isOne();
 
@@ -175,7 +177,8 @@ class LmdbDistinctRootWitnessPlanningTest {
 	@SetSystemProperty(key = "rdf4j.lmdb.janinoCodegen.synchronous", value = "true")
 	void q9RetainsMaterializedMinusAfterDistinctWitnessAdmission(@TempDir Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc,ospc,psoc").setNativeEvaluationEnabled(true)
-				.setDirectAdjacencyEnabled(true).setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
+				.setDirectAdjacencyEnabled(true)
+				.setDirectAdjacencyMode(DirectAdjacencyMode.PREFER)
 				.setFrontierEstimatorMode(FrontierEstimatorMode.AUTHORITATIVE);
 		config.setExperimentalQueryOptimizations(true);
 		var store = new LmdbStore(directory.toFile(), config);

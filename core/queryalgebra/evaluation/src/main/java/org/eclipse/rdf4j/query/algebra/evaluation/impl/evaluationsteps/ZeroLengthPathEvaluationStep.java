@@ -59,7 +59,8 @@ public final class ZeroLengthPathEvaluationStep implements QueryEvaluationStep {
 			QueryValueEvaluationStep subPrep, QueryValueEvaluationStep objPrep, EvaluationStrategy strategy,
 			QueryEvaluationContext context) {
 		this(node, subjectVar, objVar, contextVar, subPrep, objPrep, strategy, context,
-				node == null ? contextVar == null ? Scope.DEFAULT_CONTEXTS : Scope.NAMED_CONTEXTS : node.getScope(), false, false);
+				node == null ? contextVar == null ? Scope.DEFAULT_CONTEXTS : Scope.NAMED_CONTEXTS : node.getScope(),
+				false, false);
 	}
 
 	public ZeroLengthPathEvaluationStep(Var subjectVar, Var objVar, Var contextVar, QueryValueEvaluationStep subPrep,

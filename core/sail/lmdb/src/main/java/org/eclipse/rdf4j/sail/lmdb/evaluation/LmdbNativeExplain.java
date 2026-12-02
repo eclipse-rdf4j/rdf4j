@@ -315,7 +315,8 @@ final class LmdbNativeExplain {
 			String spills = TelemetryMetricNames.NATIVE_MINUS_SPILL_COUNT;
 			String builds = TelemetryMetricNames.NATIVE_MINUS_INDEPENDENT_BUILD_COUNT;
 			String inputs = TelemetryMetricNames.NATIVE_MINUS_HASH_INPUT_ROWS;
-			expr.setLongMetricActual(peak, Math.max(expr.getLongMetricActual(peak), membership.canonicalMembershipPeakBytes()));
+			expr.setLongMetricActual(peak,
+					Math.max(expr.getLongMetricActual(peak), membership.canonicalMembershipPeakBytes()));
 			expr.setLongMetricActual(spills,
 					Math.max(0L, expr.getLongMetricActual(spills)) + (membership.membershipSpilled() ? 1L : 0L));
 			expr.setLongMetricActual(builds, Math.max(0L, expr.getLongMetricActual(builds)) + (built ? 1L : 0L));

@@ -74,7 +74,6 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Day;
@@ -134,6 +133,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedByteCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedIntCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
@@ -917,7 +917,8 @@ public class QueryEvaluationUtility {
 			requiresIndependentMinusReplay |= !repeatable && !mappingParameterized && node instanceof Difference
 					&& materializedMinusInScope;
 			return new NodeSafetySummary(repeatable, fatal, mappingParameterized, containsLateral,
-					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, requiresIndependentMinusReplay,
+					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions,
+					requiresIndependentMinusReplay,
 					materializedMinusInScope,
 					isBindingInjectionShape(node, capturedChildren),
 					captureNameInputs(node, capturedChildren));
@@ -1523,7 +1524,8 @@ public class QueryEvaluationUtility {
 
 		private NodeSafetySummary(boolean repeatable, boolean mayRaiseQueryFatalError,
 				boolean mappingParameterized, boolean containsLateral, boolean containsExtension,
-				boolean hasUnpinnedFunctions, boolean hasScopedExtensionFunctions, boolean requiresIndependentMinusReplay,
+				boolean hasUnpinnedFunctions, boolean hasScopedExtensionFunctions,
+				boolean requiresIndependentMinusReplay,
 				boolean materializedMinusInScope, boolean injectionShapeSafe, NameFactInputs nameInputs) {
 			this.repeatable = repeatable;
 			this.mayRaiseQueryFatalError = mayRaiseQueryFatalError;
@@ -1562,7 +1564,8 @@ public class QueryEvaluationUtility {
 		@Override
 		public int hashCode() {
 			return Objects.hash(repeatable, mayRaiseQueryFatalError, mappingParameterized, containsLateral,
-					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions, requiresIndependentMinusReplay,
+					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions,
+					requiresIndependentMinusReplay,
 					materializedMinusInScope, injectionShapeSafe,
 					nameInputs.inputHashCode());
 		}

@@ -65,8 +65,9 @@ final class OriginQueryEvaluationContext implements QueryEvaluationContext {
 	@Override
 	public QueryValueEvaluationStep prepareValueAccessor(String name, ValueFactory factory) {
 		QueryValueEvaluationStep accessor = delegate.prepareValueAccessor(name, factory);
-		return accessor == null ? null : QueryValueEvaluationStep.withBlankNodeEffects(
-				row -> accessor.evaluate(BindingSetOrigin.unwrap(row)), accessor.blankNodeEffects());
+		return accessor == null ? null
+				: QueryValueEvaluationStep.withBlankNodeEffects(
+						row -> accessor.evaluate(BindingSetOrigin.unwrap(row)), accessor.blankNodeEffects());
 	}
 
 	@Override

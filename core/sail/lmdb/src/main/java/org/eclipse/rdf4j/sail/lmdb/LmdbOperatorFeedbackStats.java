@@ -3816,8 +3816,8 @@ final class LmdbOperatorFeedbackStats {
 	/**
 	 * Ticks the clock for an accepted typed publication. The tick is not planning evidence by itself: whatever the
 	 * publication changes advances the planning revision through its own counter. Learned operator and multiplier
-	 * confidences decay with the clock. Retained plan-candidate outcomes and pending rule-steering cooldowns also
-	 * count every clock tick toward the planning revision.
+	 * confidences decay with the clock. Retained plan-candidate outcomes and pending rule-steering cooldowns also count
+	 * every clock tick toward the planning revision.
 	 */
 	private long advanceObservationClock() {
 		if (!learnedByOperator.isEmpty() || !learnedMultipliers.isEmpty() || !planCandidates.isEmpty()

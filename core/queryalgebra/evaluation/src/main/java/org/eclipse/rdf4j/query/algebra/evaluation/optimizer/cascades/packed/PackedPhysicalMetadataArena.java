@@ -533,8 +533,8 @@ final class PackedPhysicalMetadataArena {
 				hashProbeRows(metadataId), pathExpansions(metadataId), resultRows(metadataId), remoteCalls(metadataId),
 				peakMemoryRows(metadataId), costScope(metadataId), hasExplicitPhysicalCost(metadataId));
 		if ((physicalCostFlags[metadataId] & HAS_PEAK_BYTES) != 0) {
-			for (int index = plannedDoubleMetricStarts[metadataId], end = index + plannedDoubleMetricCounts[metadataId];
-					index < end; index++) {
+			for (int index = plannedDoubleMetricStarts[metadataId],
+					end = index + plannedDoubleMetricCounts[metadataId]; index < end; index++) {
 				String name = (String) objects.value(plannedDoubleMetricNameIds[index]);
 				if (PackedCostEstimate.PEAK_BYTES.equals(name) || PackedCostEstimate.PEAK_BYTES_LOWER.equals(name)
 						|| PackedCostEstimate.PEAK_BYTES_UPPER.equals(name)) {

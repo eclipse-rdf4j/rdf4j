@@ -254,7 +254,8 @@ final class PackedCostCompletionArena {
 		int axis = PackedCostDimensionRegistry.PEAK_MEMORY_BYTES;
 		// An exactly empty child adds no size information about an otherwise unpriced operator.
 		return child != 0 && vectors.isKnown(child, axis) && vectors.upper(child, axis) > 0.0d
-				? Math.max(point, vectors.point(child, axis)) : point;
+				? Math.max(point, vectors.point(child, axis))
+				: point;
 	}
 
 	/** An unproved invocation can skip its inputs; participants may also have unpriced or overlapping state. */

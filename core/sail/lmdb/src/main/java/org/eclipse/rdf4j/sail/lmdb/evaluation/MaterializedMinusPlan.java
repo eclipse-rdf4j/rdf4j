@@ -83,7 +83,8 @@ final class MaterializedMinusPlan implements SlotPlan {
 			return new Cursor(row, rightRow, terms, membership, left.open(row));
 		} catch (IOException | RuntimeException | Error failure) {
 			try (membership) {
-				LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership, false, 0L);
+				LmdbNativeExplain.recordMaterializedMinusBuild(compatibility.materializedDifference, membership, false,
+						0L);
 				if (rightRow != null) {
 					rightRow.closeDecodedInputs();
 				}
@@ -104,7 +105,8 @@ final class MaterializedMinusPlan implements SlotPlan {
 		private boolean built;
 		private boolean closed;
 
-		Cursor(RowState row, RowState rightRow, AggContext terms, NativeBoundedDistinct membership, RowCursor leftRows) {
+		Cursor(RowState row, RowState rightRow, AggContext terms, NativeBoundedDistinct membership,
+				RowCursor leftRows) {
 			this.row = row;
 			this.rightRow = rightRow;
 			this.terms = terms;

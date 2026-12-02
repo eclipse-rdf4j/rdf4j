@@ -96,7 +96,8 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		var context = call.standaloneContext(100, 30, 0, 0);
 		var model = spy(nativeMappedModel());
 		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(30, 30, 30, "exact-keys"))
-				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+				.when(model)
+				.mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
 						anyDouble(), anyDouble());
 		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
 		PackedCostEstimate streaming = fixture.cost(PackedQueryView.SEMI_ANTI_STREAMING);
@@ -152,7 +153,8 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		var call = PackedCostTestSupport.difference(defaultGraph(), left, right);
 		var model = spy(nativeMappedModel());
 		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(10, 10, 10, "exact-keys"))
-				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+				.when(model)
+				.mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
 						anyDouble(), anyDouble());
 		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
 		var output = new PackedCostEstimate();
@@ -172,7 +174,8 @@ class LmdbPackedSemiAntiPhysicalCostTest {
 		var call = PackedCostTestSupport.difference(defaultGraph(), Fixture.pattern("left"), Fixture.pattern("right"));
 		var model = spy(nativeMappedModel());
 		doReturn(new LmdbPackedCostModel.MappedDistinctProfile(2, 2, 2, "exact-keys"))
-				.when(model).mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
+				.when(model)
+				.mappedProjectedDistinctProfile(any(TupleExpr.class), any(String[].class), anyDouble(),
 						anyDouble(), anyDouble());
 		var costing = new LmdbMappedSemiAntiCosting(model, call.query());
 		var output = new PackedCostEstimate();

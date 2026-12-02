@@ -89,9 +89,9 @@ final class PackedCostAlgebra {
 	}
 
 	/**
-	 * Unspecified lifetimes admit overlap. The largest priced contribution is a lower envelope for the working
-	 * set; a finite ceiling requires every participant. Neither an unsized child nor an open upper endpoint
-	 * can justify a dominance proof against another partially priced program.
+	 * Unspecified lifetimes admit overlap. The largest priced contribution is a lower envelope for the working set; a
+	 * finite ceiling requires every participant. Neither an unsized child nor an open upper endpoint can justify a
+	 * dominance proof against another partially priced program.
 	 */
 	private void composeProgramPeak(int local, int[] children, int offset, int count, int axis) {
 		boolean any = false;

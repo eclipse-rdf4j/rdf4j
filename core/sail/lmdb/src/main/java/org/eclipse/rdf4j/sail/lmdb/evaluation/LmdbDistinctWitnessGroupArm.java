@@ -101,10 +101,12 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 		}
 	}
 
-	private static Execution bindInput(Group owner, SlotPlan arg, RowState row, int[] groups, AggregateSpec[] aggregates,
+	private static Execution bindInput(Group owner, SlotPlan arg, RowState row, int[] groups,
+			AggregateSpec[] aggregates,
 			boolean strict) {
 		NativeLmdbQuerySource physical = row.source instanceof SyntheticValueSource synthetic
-				? synthetic.delegate : row.source;
+				? synthetic.delegate
+				: row.source;
 		if (groups.length != 0 || row.boundMask() != 0 || !row.base.isEmpty() || row.encounterOrderRequired
 				|| row.baseBindingMask != 0 || row.lexicalInputMask != 0 || row.lexicalScopeDepth != 0
 				|| BindingSetOrigin.of(row.base).hasRetainedMetadata()
@@ -137,8 +139,12 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 		if (roots < 0) {
 			return null;
 		}
-		var identity = new StringBuilder(lowered.kernel.shapeKey()).append('/').append(domain.predicate)
-				.append('/').append(domain.key).append('/').append(domain.bySubject);
+		var identity = new StringBuilder(lowered.kernel.shapeKey()).append('/')
+				.append(domain.predicate)
+				.append('/')
+				.append(domain.key)
+				.append('/')
+				.append(domain.bySubject);
 		for (var access : binding.adjacencies) {
 			identity.append('/').append(access.predicate).append('/').append(access.bySubject);
 		}
@@ -152,7 +158,8 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 				protected void meetNode(QueryModelNode node) {
 					if (node instanceof FunctionCall call) {
 						LmdbStoredUnion.encode(identity, call.getURI());
-						LmdbStoredUnion.encode(identity, QueryEvaluationUtility.functionBinding(call).learningIdentity());
+						LmdbStoredUnion.encode(identity,
+								QueryEvaluationUtility.functionBinding(call).learningIdentity());
 					} else if (node instanceof ValueExpr && !(node instanceof Var)) {
 						LmdbStoredUnion.encode(identity, node.getSignature());
 					}
@@ -160,16 +167,21 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 				}
 			});
 		}
-		var witness = witness(exists.pipeline, row.source, binding, keyPopulations(lowered.kernel.columnCount, root.col, roots));
+		var witness = witness(exists.pipeline, row.source, binding,
+				keyPopulations(lowered.kernel.columnCount, root.col, roots));
 		if (witness == null) {
 			return null;
 		}
-		var work = LmdbNativeCostVector.builder().add(Feature.OPEN, 1).add(Feature.SCANNED_ROW, roots)
-				.add(Feature.GROUP_UPDATE, 0, roots, roots).build()
+		var work = LmdbNativeCostVector.builder()
+				.add(Feature.OPEN, 1)
+				.add(Feature.SCANNED_ROW, roots)
+				.add(Feature.GROUP_UPDATE, 0, roots, roots)
+				.build()
 				.plus(witness.work.scale(roots));
 		return new Execution(input, new LmdbDistinctWitnessGroupArm(identity.toString(),
 				new LmdbNativeCostQuote(work, LmdbNativeCostVector.point(Feature.OUTPUT_MATERIALIZATION, 1),
-						1, true, true), roots));
+						1, true, true),
+				roots));
 	}
 
 	private record Witness(LmdbNativeCostVector work, double hit) {
@@ -182,7 +194,9 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 		return populations;
 	}
 
-	/** Unknown filter selectivity charges exhaustion. Each witnessed probe can stop after its first successful suffix. */
+	/**
+	 * Unknown filter selectivity charges exhaustion. Each witnessed probe can stop after its first successful suffix.
+	 */
 	private static Witness witness(List<Node> nodes, NativeLmdbQuerySource source, LmdbNativeKernelBindings binding,
 			double[] entryPopulations) {
 		double[] populations = entryPopulations.clone();
@@ -201,9 +215,11 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 			if (node instanceof Probe probe && !probe.ctxActive()) {
 				var access = binding.adjacencies[probe.adjacency];
 				double degree = source.meanFanOut(access.predicate, access.bySubject).orElse(Double.NaN);
-				double keys = probe.key.kind == LmdbNativeKernelIr.Operand.COL ? populations[probe.key.index] : Double.NaN;
-				double coverage = keys == 0 ? 0 : source.matchProbability(access.predicate, access.bySubject, keys)
-						.orElse(Double.NaN);
+				double keys = probe.key.kind == LmdbNativeKernelIr.Operand.COL ? populations[probe.key.index]
+						: Double.NaN;
+				double coverage = keys == 0 ? 0
+						: source.matchProbability(access.predicate, access.bySubject, keys)
+								.orElse(Double.NaN);
 				if (!Double.isFinite(degree) || degree < 0 || !Double.isFinite(coverage)) {
 					return null;
 				}
@@ -222,7 +238,8 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 				if (child == null) {
 					return null;
 				}
-				double acceptance = Double.isFinite(child.hit) ? nested.negated ? 1 - child.hit : child.hit : Double.NaN;
+				double acceptance = Double.isFinite(child.hit) ? nested.negated ? 1 - child.hit : child.hit
+						: Double.NaN;
 				work = child.work.plus(work.scale(Double.isFinite(acceptance) ? acceptance : 1));
 				hit *= acceptance;
 			} else if (node instanceof BindAlias || LmdbNativeKernelIr.isFilter(node) && !node.reorderingBarrier()) {
@@ -253,7 +270,8 @@ public record LmdbDistinctWitnessGroupArm(String identity, LmdbNativeCostQuote q
 		if (owner.consumerInput != null || owner.havingCondition != null) {
 			return null;
 		}
-		var bound = bindInput(owner.physicalGroup, owner.arg, row, owner.groupSlots, owner.aggregates, owner.strictCompare);
+		var bound = bindInput(owner.physicalGroup, owner.arg, row, owner.groupSlots, owner.aggregates,
+				owner.strictCompare);
 		if (bound == null || !identity.equals(bound.arm.identity)) {
 			return null;
 		}

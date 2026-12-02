@@ -76,7 +76,8 @@ class RepositoryValueIterationTest {
 		var source = new CloseableIteratorIteration<>(List.of(row).iterator());
 		try (ObservedValues store = new ObservedValues(directory);
 				var result = new RepositoryValueIteration<>(source, SailResultValueExtractor.BINDING_SETS, store,
-						null, ignored -> {})) {
+						null, ignored -> {
+						})) {
 			MapBindingSet snapshot = assertInstanceOf(MapBindingSet.class, result.next());
 			assertNotNull(snapshot.compactSnapshot());
 			assertSame(value, snapshot.getValue("value"));

@@ -244,7 +244,6 @@ public class JoinIteratorTest {
 				"The left ?c must join-filter the independently produced BIND value, not be overwritten on the RHS");
 	}
 
-
 	@Test
 	public void closingProjectionOutputsStayIndependentThroughAliasesAndWrappers() {
 		for (boolean alias : List.of(false, true)) {
@@ -275,7 +274,6 @@ public class JoinIteratorTest {
 		}
 	}
 
-
 	@Test
 	public void testBoundStatementPatternJoinUsesDirectStatementLookup() {
 		CountingTripleSource tripleSource = new CountingTripleSource();
@@ -295,7 +293,6 @@ public class JoinIteratorTest {
 		assertEquals(0, tripleSource.countLookupCount);
 		assertEquals(1, tripleSource.statementLookupCount);
 	}
-
 
 	@Test
 	public void testBoundStatementPatternJoinSkipsGuardWhenLeftEstimateUnknown() {
@@ -317,7 +314,6 @@ public class JoinIteratorTest {
 		assertEquals(0, tripleSource.countLookupCount);
 		assertEquals(1, tripleSource.statementLookupCount);
 	}
-
 
 	@Test
 	public void testBoundStatementPatternJoinSkipsGuardWhenPlannedRowsOverBudget() {
@@ -341,7 +337,6 @@ public class JoinIteratorTest {
 		assertEquals(0, tripleSource.countLookupCount);
 		assertEquals(1, tripleSource.statementLookupCount);
 	}
-
 
 	@Test
 	public void testBoundLeftStatementPatternJoinUsesDirectStatementLookup() {
@@ -371,7 +366,6 @@ public class JoinIteratorTest {
 		assertEquals(0, tripleSource.countLookupCount);
 		assertEquals(1, tripleSource.statementLookupCount);
 	}
-
 
 	@Test
 	public void testBoundStatementPatternChainUsesDirectStatementLookups() {
@@ -406,7 +400,6 @@ public class JoinIteratorTest {
 		assertEquals(2, tripleSource.statementLookupCount);
 	}
 
-
 	@Test
 	public void testFilteredBoundStatementPatternChainUsesDirectStatementLookups() {
 		CountingTripleSource tripleSource = new CountingTripleSource();
@@ -438,7 +431,6 @@ public class JoinIteratorTest {
 		assertEquals(0, tripleSource.countLookupCount);
 		assertEquals(2, tripleSource.statementLookupCount);
 	}
-
 
 	@Test
 	public void testConstantPredicateBoundStatementPatternChainUsesDirectStatementLookups() {

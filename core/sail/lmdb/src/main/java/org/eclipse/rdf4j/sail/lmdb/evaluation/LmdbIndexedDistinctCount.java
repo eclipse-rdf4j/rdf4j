@@ -101,7 +101,8 @@ public final class LmdbIndexedDistinctCount {
 				LmdbPrefixRunCursor cursor = scan.open();
 				return cursor == null ? ordinary.evaluate(bindings)
 						: BindingSetOrigin.produced(
-								new GroupCountIteration(cursor, scan, group, groupField, context, groupSetter, countSetters),
+								new GroupCountIteration(cursor, scan, group, groupField, context, groupSetter,
+										countSetters),
 								producedNames, bindings);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
