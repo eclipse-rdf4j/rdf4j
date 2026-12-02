@@ -21,9 +21,14 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.AggregateReservation;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
+
+import it.unimi.dsi.fastutil.longs.LongArrays;
 
 /**
  * Worst-case-optimal join (leapfrog triejoin) over a cyclic sub-bag of a {@code MultiJoinPlan}. Instead of joining
@@ -83,6 +88,8 @@ final class LmdbNativeLeapfrogJoin {
 	static final AtomicLong FRONTIERS_ENUMERATED = new AtomicLong();
 	/** Frontiers intersected in place on an adjacency run, with no materialized value array. Test hook. */
 	static final AtomicLong FRONTIERS_STREAMED = new AtomicLong();
+	/** A level switched to exact, unbuffered probes after memory admission failed. */
+	static final AtomicLong FRONTIER_MEMORY_REFUSALS = new AtomicLong();
 
 	private LmdbNativeLeapfrogJoin() {
 	}
@@ -110,6 +117,7 @@ final class LmdbNativeLeapfrogJoin {
 		FRONTIERS_SCANNED.set(0);
 		FRONTIERS_ENUMERATED.set(0);
 		FRONTIERS_STREAMED.set(0);
+		FRONTIER_MEMORY_REFUSALS.set(0);
 	}
 
 	/**
@@ -236,12 +244,43 @@ final class LmdbNativeLeapfrogJoin {
 		}
 		PLANNED.incrementAndGet();
 		LeapfrogPlan leapfrog = new LeapfrogPlan(shape.core(), shape.existential(), shape.pushed(),
-				shape.consumedFilters());
+				shape.consumedFilters(), true);
 		ArrayList<SlotPlan> stages = new ArrayList<>(shape.before().length + 1 + shape.after().length);
 		stages.addAll(Arrays.asList(shape.before()));
 		stages.add(leapfrog);
 		stages.addAll(Arrays.asList(shape.after()));
-		return openChain(stages, shape.chained(), row.boundMask(), row);
+		try {
+			return new OwnedLeapfrogCursor(openChain(stages, shape.chained(), row.boundMask(), row), leapfrog);
+		} catch (IOException | RuntimeException | Error failure) {
+			try (leapfrog) {
+				throw failure;
+			}
+		}
+	}
+
+	/** The stage chain may reopen the core many times. Its owner outlives all cursors and workers. */
+	private record OwnedLeapfrogCursor(RowCursor input, LeapfrogPlan plan) implements FactorizedRowCursor {
+		@Override
+		public boolean next() throws IOException {
+			return input.next();
+		}
+
+		@Override
+		public long multiplicity() {
+			return input instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L;
+		}
+
+		@Override
+		public NativeExpressionDomainPolicy.Input expressionInput() {
+			return input.expressionInput();
+		}
+
+		@Override
+		public void close() {
+			try (plan) {
+				input.close();
+			}
+		}
 	}
 
 	/**
@@ -602,7 +641,7 @@ final class LmdbNativeLeapfrogJoin {
 	 * computation instead of rescanning per prefix.
 	 */
 	@Experimental
-	static final class LeapfrogPlan implements SlotPlan {
+	static final class LeapfrogPlan implements SlotPlan, AutoCloseable {
 		/** Total cached values across all frontiers before caching stops (memory bound; entries are never evicted). */
 		private static final long MAX_CACHED_VALUES = 8L << 20;
 
@@ -617,22 +656,25 @@ final class LmdbNativeLeapfrogJoin {
 		/** Concurrent: parallel workers share this cache (frontiers are immutable; duplicate computes are benign). */
 		private final java.util.concurrent.ConcurrentHashMap<FrontierKey, Frontier> frontierCache = new java.util.concurrent.ConcurrentHashMap<>();
 		private final AtomicLong cachedValues = new AtomicLong();
-		private final AtomicBoolean consumedFiltersClosed = new AtomicBoolean();
+		private final AtomicBoolean closed = new AtomicBoolean();
+		private final boolean ownedByChain;
+		private AggregateReservation memory;
 
 		LeapfrogPlan(PatternPlan[] patterns) {
 			this(patterns, new MaskedFilter[0]);
 		}
 
 		LeapfrogPlan(PatternPlan[] patterns, MaskedFilter[] filters) {
-			this(patterns, new boolean[patterns.length], filters, WcojInput.NO_CONSUMED_FILTERS);
+			this(patterns, new boolean[patterns.length], filters, WcojInput.NO_CONSUMED_FILTERS, false);
 		}
 
 		LeapfrogPlan(PatternPlan[] patterns, boolean[] existential, MaskedFilter[] filters,
-				NativeBooleanFilter[] consumedFilters) {
+				NativeBooleanFilter[] consumedFilters, boolean ownedByChain) {
 			this.patterns = patterns;
 			this.existential = existential;
 			this.filters = filters;
 			this.consumedFilters = consumedFilters;
+			this.ownedByChain = ownedByChain;
 			long mask = 0L;
 			for (int i = 0; i < patterns.length; i++) {
 				if (!existential[i]) {
@@ -646,9 +688,15 @@ final class LmdbNativeLeapfrogJoin {
 			return existential[patternIndex];
 		}
 
-		void closeConsumedFilters() {
-			if (!consumedFiltersClosed.compareAndSet(false, true)) {
+		@Override
+		public void close() {
+			if (!closed.compareAndSet(false, true)) {
 				return;
+			}
+			frontierCache.values().forEach(Frontier::close);
+			frontierCache.clear();
+			if (memory != null) {
+				memory.close();
 			}
 			Throwable failure = null;
 			for (NativeBooleanFilter filter : consumedFilters) {
@@ -684,13 +732,18 @@ final class LmdbNativeLeapfrogJoin {
 					pattern.quadPositionOfSlot(slot), needCounts);
 			Frontier cached = frontierCache.get(key);
 			if (cached != null) {
-				return cached;
+				return cached.retain();
 			}
 			// Materialized on purpose: this cache is shared by every parallel worker and budgeted by value count.
 			Frontier frontier = scanFrontier(pattern, patternIndex, slot, row, needCounts, cursor, false);
 			if (cachedValues.get() + frontier.sizeBound() <= MAX_CACHED_VALUES) {
-				if (frontierCache.putIfAbsent(key, frontier) == null) {
+				Frontier existing = frontierCache.putIfAbsent(key, frontier);
+				if (existing == null) {
+					frontier.retain();
 					cachedValues.addAndGet(frontier.sizeBound());
+				} else {
+					frontier.close();
+					return existing.retain();
 				}
 			}
 			return frontier;
@@ -704,7 +757,11 @@ final class LmdbNativeLeapfrogJoin {
 		@Override
 		public RowCursor open(RowState row) {
 			OPENED.incrementAndGet();
-			return new LeapfrogCursor(this, row);
+			if (memory == null) {
+				memory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()).openAggregateReservation();
+			}
+			LeapfrogCursor cursor = new LeapfrogCursor(this, row);
+			return ownedByChain ? cursor : new OwnedLeapfrogCursor(cursor, this);
 		}
 
 		@Override
@@ -808,26 +865,23 @@ final class LmdbNativeLeapfrogJoin {
 		private ParallelLeapfrog parallel;
 		private int depth = -1;
 		private long pendingMultiplicity;
+		private long entryMultiplicity = 1L;
 		private boolean initialized;
 		private boolean exhausted;
 
-		/** Set on parallel-worker cursors: a worker's leapfrog must never spawn nested parallel runs. */
-		private final boolean allowParallel;
+		/** A worker inherits a checked entry and never starts another parallel run. */
+		private final boolean parallelWorker;
 		/** The core filters this cursor evaluates (worker cursors receive worker-confined forks). */
 		private final MaskedFilter[] filters;
 
 		LeapfrogCursor(LeapfrogPlan plan, RowState row) {
-			this(plan, row, true, plan.filters);
+			this(plan, row, false, plan.filters);
 		}
 
-		LeapfrogCursor(LeapfrogPlan plan, RowState row, boolean allowParallel) {
-			this(plan, row, allowParallel, plan.filters);
-		}
-
-		LeapfrogCursor(LeapfrogPlan plan, RowState row, boolean allowParallel, MaskedFilter[] filters) {
+		private LeapfrogCursor(LeapfrogPlan plan, RowState row, boolean parallelWorker, MaskedFilter[] filters) {
 			this.plan = plan;
 			this.row = row;
-			this.allowParallel = allowParallel;
+			this.parallelWorker = parallelWorker;
 			this.filters = filters;
 			this.probes = new NativeLmdbQuerySource.NativeProbe[plan.patterns.length];
 			this.adjacencies = new NativeLmdbQuerySource.NativeAdjacency[plan.patterns.length];
@@ -898,12 +952,12 @@ final class LmdbNativeLeapfrogJoin {
 			if (!initialized) {
 				initialized = true;
 				if (!initLevels()) {
-					// every core slot already bound: the core degenerates to a filter + existence check
+					// Every core slot is already bound. Only filters and edge multiplicities remain.
 					exhausted = true;
 					if (!acceptAll(filters, row)) {
 						return false;
 					}
-					long multiplicity = fullyBoundMultiplicity();
+					long multiplicity = boundEdgeMultiplicity(row.boundMask());
 					if (multiplicity > 0) {
 						pendingMultiplicity = multiplicity - 1;
 						return true;
@@ -914,13 +968,22 @@ final class LmdbNativeLeapfrogJoin {
 					exhausted = true;
 					return false;
 				}
+				// A parallel worker's entry and first-level edges were already counted by its parent.
+				// Every other cursor must enforce the edges whose variables are all bound by its input.
+				if (!parallelWorker && (row.boundMask() & plan.producedMask) != 0L) {
+					entryMultiplicity = boundEdgeMultiplicity(row.boundMask());
+					if (entryMultiplicity == 0L) {
+						exhausted = true;
+						return false;
+					}
+				}
 				depth = 0;
 				if (!enterLevel(0)) {
 					exhausted = true;
 					return false;
 				}
-				if (allowParallel && levels.length >= 2) {
-					parallel = ParallelLeapfrog.tryStart(plan, row, levels, filters);
+				if (!parallelWorker && levels.length >= 2) {
+					parallel = ParallelLeapfrog.tryStart(plan, row, levels, filters, entryMultiplicity);
 				}
 			}
 			if (parallel != null) {
@@ -928,12 +991,12 @@ final class LmdbNativeLeapfrogJoin {
 			}
 			while (depth >= 0) {
 				Level level = levels[depth];
-				if (!level.advance(row)) {
+				if (!level.advance(this, row)) {
 					depth--;
 					continue;
 				}
 				if (depth == levels.length - 1) {
-					long multiplicity = 1;
+					long multiplicity = entryMultiplicity;
 					for (int d = 0; d < levels.length; d++) {
 						multiplicity *= levels[d].currentMultiplicity();
 					}
@@ -1086,11 +1149,14 @@ final class LmdbNativeLeapfrogJoin {
 			return order;
 		}
 
-		/** Multiplicity of the fully-bound core (all slots pre-bound by the entry row): product of match counts. */
-		private long fullyBoundMultiplicity() throws IOException {
+		/** Product of match counts for the core edges already fixed by the input. */
+		private long boundEdgeMultiplicity(long boundMask) throws IOException {
 			long multiplicity = 1;
 			for (int i = 0; i < plan.patterns.length; i++) {
 				PatternPlan pattern = plan.patterns[i];
+				if ((pattern.producedMask() & ~boundMask) != 0L) {
+					continue;
+				}
 				long count = 0;
 				try (PatternCursor cursor = pattern.openRaw(row)) {
 					while (cursor.next() != null) {
@@ -1127,7 +1193,7 @@ final class LmdbNativeLeapfrogJoin {
 			}
 			if (levels != null) {
 				for (Level level : levels) {
-					level.release(row);
+					level.close(row);
 				}
 			}
 			for (int i = 0; i < adjacencies.length; i++) {
@@ -1160,9 +1226,6 @@ final class LmdbNativeLeapfrogJoin {
 					probes[i] = null;
 				}
 			}
-			if (filters == plan.filters) {
-				plan.closeConsumedFilters();
-			}
 			exhausted = true;
 			if (failure instanceof Error) {
 				throw (Error) failure;
@@ -1180,8 +1243,11 @@ final class LmdbNativeLeapfrogJoin {
 		private final int[] members;
 		/** Whether this level binds the member's last free slot — only then do duplicate counts mean multiplicity. */
 		private final boolean[] finalLevel;
-		private long[] values;
-		private long[] multiplicities;
+		private ArrayFrontier intersection;
+		private boolean unbuffered;
+		private boolean visitedValue;
+		private long unbufferedValue;
+		private long unbufferedMultiplicity;
 		private NativeBooleanFilter[] filters;
 		private int position;
 		private int mark = -1;
@@ -1229,7 +1295,12 @@ final class LmdbNativeLeapfrogJoin {
 			int keyBase = m * 4;
 			if (memoValid[m] && memoKeys[keyBase] == s && memoKeys[keyBase + 1] == p && memoKeys[keyBase + 2] == o
 					&& memoKeys[keyBase + 3] == c) {
-				return memoFrontier[m];
+				return memoFrontier[m].retain();
+			}
+			if (memoValid[m]) {
+				memoFrontier[m].close();
+				memoFrontier[m] = null;
+				memoValid[m] = false;
 			}
 			Frontier frontier = scanFrontier(member, members[m], slot, row, needCounts, cursor, allowView);
 			memoFrontier[m] = frontier;
@@ -1238,7 +1309,7 @@ final class LmdbNativeLeapfrogJoin {
 			memoKeys[keyBase + 2] = o;
 			memoKeys[keyBase + 3] = c;
 			memoValid[m] = true;
-			return frontier;
+			return frontier.retain();
 		}
 
 		/**
@@ -1249,80 +1320,90 @@ final class LmdbNativeLeapfrogJoin {
 		 */
 		boolean enter(LeapfrogCursor cursor, RowState row) throws IOException {
 			release(row);
-			long[] intersection = null;
-			long[] mult = null;
-			int[] order = memberOrder(cursor);
-			for (int k = 0; k < order.length; k++) {
-				int m = order[k];
-				PatternPlan member = cursor.plan.patterns[members[m]];
-				boolean needCounts = !cursor.plan.isExistential(members[m]) && finalLevel[m]
-						&& mayMatchMultipleQuads(member);
-				// The first member visited becomes the intersection accumulator and must therefore be materialized;
-				// every later (larger) member is only ever read through a cursor, so it may stay in its run.
-				Frontier frontier = memberFrontier(cursor, row, m, member, needCounts, k > 0);
-				if (frontier.isEmpty()) {
-					values = Frontier.EMPTY_VALUES;
-					multiplicities = null;
-					position = -1;
-					return false;
-				}
-				if (intersection == null) {
-					intersection = frontier.values();
-					mult = frontier.counts();
-				} else {
-					long[] otherValues = frontier.values();
-					long[] merged = new long[Math.min(intersection.length, frontier.sizeBound())];
-					long[] mergedMult = new long[merged.length];
-					int out = 0;
-					int i = 0;
-					if (otherValues != null) {
-						long[] otherCounts = frontier.counts();
-						int j = 0;
-						while (i < intersection.length && j < otherValues.length) {
-							int cmp = Long.compareUnsigned(intersection[i], otherValues[j]);
-							if (cmp == 0) {
-								merged[out] = intersection[i];
-								long left = mult == null ? 1 : mult[i];
-								long right = otherCounts == null ? 1 : otherCounts[j];
-								mergedMult[out] = left * right;
-								out++;
-								i++;
-								j++;
-							} else if (cmp < 0) {
-								i = gallopTo(intersection, i + 1, otherValues[j]);
-							} else {
-								j = gallopTo(otherValues, j + 1, intersection[i]);
-							}
+			releaseIntersection();
+			unbuffered = false;
+			position = -1;
+			try {
+				for (int m : memberOrder(cursor)) {
+					PatternPlan member = cursor.plan.patterns[members[m]];
+					// Only later members may stay in an index run because the first seeds the intersection.
+					try (Frontier frontier = memberFrontier(cursor, row, m, member, needCounts(cursor, m),
+							intersection != null)) {
+						if (frontier.isEmpty()) {
+							releaseIntersection();
+							return false;
 						}
-					} else {
-						FrontierCursor other = frontier.open();
-						while (i < intersection.length && !other.atEnd()) {
-							int cmp = Long.compareUnsigned(intersection[i], other.value());
-							if (cmp == 0) {
-								merged[out] = intersection[i];
-								long left = mult == null ? 1 : mult[i];
-								mergedMult[out] = left * other.count();
-								out++;
-								i++;
-								other.next();
-							} else if (cmp < 0) {
-								i = gallopTo(intersection, i + 1, other.value());
-							} else {
-								other.seek(intersection[i]);
-							}
+						if (intersection == null) {
+							intersection = ((ArrayFrontier) frontier).retain();
+						} else {
+							ArrayFrontier merged = merge(intersection, frontier, cursor.plan.memory);
+							releaseIntersection();
+							intersection = merged;
+						}
+						if (intersection.isEmpty()) {
+							releaseIntersection();
+							return false;
 						}
 					}
-					intersection = Arrays.copyOf(merged, out);
-					mult = Arrays.copyOf(mergedMult, out);
 				}
-				if (intersection.length == 0) {
-					break;
+				return true;
+			} catch (FrontierMemoryUnavailable refused) {
+				FRONTIER_MEMORY_REFUSALS.incrementAndGet();
+				releaseIntersection();
+				releaseMemo();
+				unbuffered = true;
+				visitedValue = false;
+				return true;
+			}
+		}
+
+		private boolean needCounts(LeapfrogCursor cursor, int member) {
+			int pattern = members[member];
+			return !cursor.plan.isExistential(pattern) && finalLevel[member]
+					&& mayMatchMultipleQuads(cursor.plan.patterns[pattern]);
+		}
+
+		private static ArrayFrontier merge(ArrayFrontier first, Frontier second, AggregateReservation memory) {
+			int capacity = Math.min(first.size, second.sizeBound());
+			try (var result = new ArrayFrontier(memory, capacity)) {
+				result.counts = result.allocate(capacity);
+				if (second instanceof ArrayFrontier array) {
+					mergeArrays(first, array, result);
+				} else {
+					mergeRun(first, second.open(), result);
+				}
+				return result.retain();
+			}
+		}
+
+		private static void mergeArrays(ArrayFrontier left, ArrayFrontier right, ArrayFrontier output) {
+			int i = 0;
+			int j = 0;
+			while (i < left.size && j < right.size) {
+				int cmp = Long.compareUnsigned(left.values[i], right.values[j]);
+				if (cmp == 0) {
+					output.recordMatch(left.values[i], left.countAt(i++) * right.countAt(j++));
+				} else if (cmp < 0) {
+					i = gallopTo(left.values, i + 1, left.size, right.values[j]);
+				} else {
+					j = gallopTo(right.values, j + 1, right.size, left.values[i]);
 				}
 			}
-			values = intersection;
-			multiplicities = mult;
-			position = -1;
-			return values.length > 0;
+		}
+
+		private static void mergeRun(ArrayFrontier left, FrontierCursor right, ArrayFrontier output) {
+			int i = 0;
+			while (i < left.size && !right.atEnd()) {
+				int cmp = Long.compareUnsigned(left.values[i], right.value());
+				if (cmp == 0) {
+					output.recordMatch(left.values[i], left.countAt(i++) * right.count());
+					right.next();
+				} else if (cmp < 0) {
+					i = gallopTo(left.values, i + 1, left.size, right.value());
+				} else {
+					right.seek(left.values[i]);
+				}
+			}
 		}
 
 		/**
@@ -1355,16 +1436,15 @@ final class LmdbNativeLeapfrogJoin {
 		}
 
 		/** First index at or after {@code from} whose value is unsigned-≥ {@code target} (galloping search). */
-		private static int gallopTo(long[] values, int from, long target) {
+		private static int gallopTo(long[] values, int from, int end, long target) {
 			int bound = 1;
 			int lo = from;
 			int hi = from;
-			while (hi < values.length && Long.compareUnsigned(values[hi], target) < 0) {
+			while (hi < end && Long.compareUnsigned(values[hi], target) < 0) {
 				lo = hi + 1;
-				hi = from + bound;
-				bound <<= 1;
+				hi = (int) Math.min(end, (long) from + bound);
+				bound = (int) Math.min(end, 2L * bound);
 			}
-			hi = Math.min(hi, values.length);
 			while (lo < hi) {
 				int mid = (lo + hi) >>> 1;
 				if (Long.compareUnsigned(values[mid], target) < 0) {
@@ -1376,23 +1456,93 @@ final class LmdbNativeLeapfrogJoin {
 			return lo;
 		}
 
-		boolean advance(RowState row) {
+		boolean advance(LeapfrogCursor cursor, RowState row) throws IOException {
 			release(row);
-			if (values == null) {
+			if (unbuffered) {
+				return advanceUnbuffered(cursor, row);
+			}
+			if (intersection == null) {
 				return false;
 			}
 			while (true) {
 				position++;
-				if (position >= values.length) {
+				if (position >= intersection.size) {
+					releaseIntersection();
 					return false;
 				}
 				mark = row.mark();
-				if (row.bind(slot, values[position]) && passesFilters(row)) {
+				if (row.bind(slot, intersection.values[position]) && passesFilters(row)) {
 					return true;
 				}
 				row.rollback(mark);
 				mark = -1;
 			}
+		}
+
+		/**
+		 * Constant-space fallback for this prefix. Re-scanning the smallest member produces its next unsigned distinct
+		 * value. Other members are checked with that slot bound, before evaluating any level filters.
+		 */
+		private boolean advanceUnbuffered(LeapfrogCursor cursor, RowState row) throws IOException {
+			int[] order = memberOrder(cursor);
+			int driver = order[0];
+			int driverPattern = members[driver];
+			PatternPlan pattern = cursor.plan.patterns[driverPattern];
+			int position = pattern.quadPositionOfSlot(slot);
+			boolean countDriver = needCounts(cursor, driver);
+			while (true) {
+				row.cancellation.check();
+				long next = 0L;
+				long matches = 0L;
+				try (PatternCursor scan = pattern.openRaw(row, cursor.probe(driverPattern))) {
+					long[] quad;
+					while ((quad = scan.next()) != null) {
+						long value = quad[position];
+						if (visitedValue && Long.compareUnsigned(value, unbufferedValue) <= 0) {
+							continue;
+						}
+						if (matches == 0L || Long.compareUnsigned(value, next) < 0) {
+							next = value;
+							matches = 1L;
+						} else if (countDriver && value == next) {
+							matches++;
+						}
+					}
+				}
+				if (matches == 0L) {
+					return false;
+				}
+				unbufferedValue = next;
+				visitedValue = true;
+				mark = row.mark();
+				if (row.bind(slot, next)) {
+					unbufferedMultiplicity = matches;
+					if (verifyOtherMembers(cursor, row, order) && passesFilters(row)) {
+						return true;
+					}
+				}
+				release(row);
+			}
+		}
+
+		private boolean verifyOtherMembers(LeapfrogCursor cursor, RowState row, int[] order) throws IOException {
+			for (int i = 1; i < order.length; i++) {
+				int m = order[i];
+				int pattern = members[m];
+				try (PatternCursor probe = cursor.plan.patterns[pattern].openRaw(row, cursor.probe(pattern))) {
+					if (probe.next() == null) {
+						return false;
+					}
+					if (needCounts(cursor, m)) {
+						long count = 1L;
+						while (probe.next() != null) {
+							count++;
+						}
+						unbufferedMultiplicity *= count;
+					}
+				}
+			}
+			return true;
 		}
 
 		private boolean passesFilters(RowState row) {
@@ -1408,7 +1558,32 @@ final class LmdbNativeLeapfrogJoin {
 		}
 
 		long currentMultiplicity() {
-			return multiplicities == null ? 1 : multiplicities[position];
+			return unbuffered ? unbufferedMultiplicity : intersection.countAt(position);
+		}
+
+		private void releaseIntersection() {
+			if (intersection != null) {
+				intersection.close();
+				intersection = null;
+			}
+		}
+
+		private void releaseMemo() {
+			if (memoFrontier != null) {
+				for (int i = 0; i < memoFrontier.length; i++) {
+					if (memoValid[i]) {
+						memoFrontier[i].close();
+						memoFrontier[i] = null;
+						memoValid[i] = false;
+					}
+				}
+			}
+		}
+
+		void close(RowState row) {
+			release(row);
+			releaseIntersection();
+			releaseMemo();
 		}
 
 		void release(RowState row) {
@@ -1423,23 +1598,19 @@ final class LmdbNativeLeapfrogJoin {
 	 * Sorted distinct candidate values (and optional duplicate counts) of one pattern position under a prefix, either
 	 * materialized into arrays ({@link ArrayFrontier}) or left in the adjacency run it came from ({@link RunFrontier}).
 	 */
-	private abstract static class Frontier {
-		static final long[] EMPTY_VALUES = new long[0];
+	private abstract static class Frontier implements AutoCloseable {
+		Frontier retain() {
+			return this;
+		}
+
+		@Override
+		public void close() {
+		}
 
 		abstract boolean isEmpty();
 
 		/** Upper bound on the number of distinct values; exact for a materialized frontier. */
 		abstract int sizeBound();
-
-		/** The materialized distinct values, or {@code null} when this frontier is a run view. */
-		long[] values() {
-			return null;
-		}
-
-		/** The materialized duplicate counts, or {@code null} when none were collected. */
-		long[] counts() {
-			return null;
-		}
 
 		/** A forward-only cursor over the distinct values, in unsigned ascending order. */
 		abstract FrontierCursor open();
@@ -1447,37 +1618,128 @@ final class LmdbNativeLeapfrogJoin {
 
 	/** A frontier whose distinct values (and optional counts) live in arrays. */
 	private static final class ArrayFrontier extends Frontier {
-		private final long[] values;
-		private final long[] counts;
+		private static final ArrayFrontier EMPTY = new ArrayFrontier(null, 0);
+		private final AggregateReservation memory;
+		private final AtomicInteger references = new AtomicInteger(1);
+		private long[] values;
+		private long[] counts;
+		/** The initialized prefix of the arrays. Capacity remains charged through compaction. */
+		private int size;
 
-		ArrayFrontier(long[] values, long[] counts) {
-			this.values = values;
-			this.counts = counts;
+		ArrayFrontier(AggregateReservation memory, int capacity) {
+			this.memory = memory;
+			values = capacity == 0 ? new long[0] : allocate(capacity);
+		}
+
+		private static long bytes(long[] array) {
+			return array == null || array.length == 0 ? 0L : bytes(array.length);
+		}
+
+		private static long bytes(int capacity) {
+			return 16L + (long) capacity * Long.BYTES;
+		}
+
+		private long[] allocate(int capacity) {
+			long bytes = bytes(capacity);
+			if (!memory.tryReserve(bytes)) {
+				throw new FrontierMemoryUnavailable();
+			}
+			try {
+				return new long[capacity];
+			} catch (RuntimeException | Error failure) {
+				memory.release(bytes);
+				throw failure;
+			}
+		}
+
+		void add(long value) {
+			if (size == values.length) {
+				int capacity = (int) Math.min(Integer.MAX_VALUE - 8L, 2L * values.length);
+				if (capacity <= size) {
+					throw new FrontierMemoryUnavailable();
+				}
+				long[] replacement = allocate(capacity);
+				System.arraycopy(values, 0, replacement, 0, size);
+				long previousBytes = bytes(values);
+				values = replacement;
+				memory.release(previousBytes);
+			}
+			values[size++] = value;
+		}
+
+		void deduplicate(boolean needsSort, boolean needCounts) {
+			if (size == 0) {
+				return;
+			}
+			if (needsSort) {
+				unsignedSort(values, size);
+			}
+			if (needCounts) {
+				counts = allocate(size);
+			}
+			int distinct = 0;
+			for (int i = 0; i < size; i++) {
+				if (distinct > 0 && values[distinct - 1] == values[i]) {
+					if (counts != null) {
+						counts[distinct - 1]++;
+					}
+					continue;
+				}
+				values[distinct] = values[i];
+				if (counts != null) {
+					counts[distinct] = 1L;
+				}
+				distinct++;
+			}
+			size = distinct;
+		}
+
+		private long countAt(int index) {
+			return counts == null ? 1L : counts[index];
+		}
+
+		private void recordMatch(long value, long multiplicity) {
+			values[size] = value;
+			counts[size++] = multiplicity;
+		}
+
+		@Override
+		ArrayFrontier retain() {
+			if (memory != null) {
+				references.incrementAndGet();
+			}
+			return this;
+		}
+
+		@Override
+		public void close() {
+			if (memory != null && references.decrementAndGet() == 0) {
+				long reserved = bytes(values) + bytes(counts);
+				values = null;
+				counts = null;
+				memory.release(reserved);
+			}
 		}
 
 		@Override
 		boolean isEmpty() {
-			return values.length == 0;
+			return size == 0;
 		}
 
 		@Override
 		int sizeBound() {
-			return values.length;
-		}
-
-		@Override
-		long[] values() {
-			return values;
-		}
-
-		@Override
-		long[] counts() {
-			return counts;
+			return size;
 		}
 
 		@Override
 		FrontierCursor open() {
 			throw new UnsupportedOperationException("materialized frontiers are intersected through their arrays");
+		}
+	}
+
+	private static final class FrontierMemoryUnavailable extends RuntimeException {
+		FrontierMemoryUnavailable() {
+			super(null, null, false, false);
 		}
 	}
 
@@ -1735,14 +1997,14 @@ final class LmdbNativeLeapfrogJoin {
 		}
 		long run = adjacency.find(key);
 		if (run == NativeLmdbQuerySource.NativeAdjacency.NOT_FOUND) {
-			return new ArrayFrontier(Frontier.EMPTY_VALUES, null);
+			return ArrayFrontier.EMPTY;
 		}
 		if (run <= 0L) {
 			return null;
 		}
 		long size = adjacency.size(run);
 		if (size <= 0L) {
-			return new ArrayFrontier(Frontier.EMPTY_VALUES, null);
+			return ArrayFrontier.EMPTY;
 		}
 		if (size > Integer.MAX_VALUE - 8) {
 			return null;
@@ -1752,33 +2014,19 @@ final class LmdbNativeLeapfrogJoin {
 			return new RunFrontier(adjacency, run, size, needCounts);
 		}
 		int total = (int) size;
-		long[] neighbors = new long[total];
-		int copied = 0;
-		while (copied < total) {
-			int step = adjacency.copyNeighbors(run, copied, total - copied, neighbors, copied);
-			if (step <= 0) {
-				return null;
-			}
-			copied += step;
-		}
-		int distinct = 0;
-		long[] counts = needCounts ? new long[total] : null;
-		for (int i = 0; i < total; i++) {
-			if (distinct > 0 && neighbors[distinct - 1] == neighbors[i]) {
-				if (counts != null) {
-					counts[distinct - 1]++;
+		try (var frontier = new ArrayFrontier(leapfrog.plan.memory, total)) {
+			int copied = 0;
+			while (copied < total) {
+				int step = adjacency.copyNeighbors(run, copied, total - copied, frontier.values, copied);
+				if (step <= 0) {
+					return null;
 				}
-				continue;
+				copied += step;
 			}
-			neighbors[distinct] = neighbors[i];
-			if (counts != null) {
-				counts[distinct] = 1;
-			}
-			distinct++;
+			frontier.size = total;
+			frontier.deduplicate(false, needCounts);
+			return frontier.retain();
 		}
-		long[] values = distinct == total ? neighbors : Arrays.copyOf(neighbors, distinct);
-		long[] resultCounts = counts == null ? null : Arrays.copyOf(counts, distinct);
-		return new ArrayFrontier(values, resultCounts);
 	}
 
 	/**
@@ -1797,27 +2045,28 @@ final class LmdbNativeLeapfrogJoin {
 			return null;
 		}
 		if (count == 0) {
-			return new ArrayFrontier(Frontier.EMPTY_VALUES, null);
+			return ArrayFrontier.EMPTY;
 		}
-		long[] keys = new long[(int) count];
-		int size = 0;
-		try (NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor cursor = adjacency.openKeyRunCursor()) {
-			if (cursor == null) {
-				return null;
-			}
-			while (cursor.advance()) {
-				if (size == keys.length) {
-					throw new IllegalStateException("adjacency key cursor exceeded its declared cardinality " + count);
+		try (var frontier = new ArrayFrontier(leapfrog.plan.memory, (int) count)) {
+			try (NativeLmdbQuerySource.NativeAdjacency.KeyRunCursor cursor = adjacency.openKeyRunCursor()) {
+				if (cursor == null) {
+					return null;
 				}
-				keys[size++] = cursor.key();
+				while (cursor.advance()) {
+					if (frontier.size == count) {
+						throw new IllegalStateException(
+								"adjacency key cursor exceeded its declared cardinality " + count);
+					}
+					frontier.values[frontier.size++] = cursor.key();
+				}
 			}
+			if (frontier.size != count) {
+				throw new IllegalStateException(
+						"adjacency key cursor produced " + frontier.size + " of " + count + " declared keys");
+			}
+			FRONTIERS_ENUMERATED.incrementAndGet();
+			return frontier.retain();
 		}
-		if (size != keys.length) {
-			throw new IllegalStateException(
-					"adjacency key cursor produced " + size + " of " + keys.length + " declared keys");
-		}
-		FRONTIERS_ENUMERATED.incrementAndGet();
-		return new ArrayFrontier(keys, null);
 	}
 
 	/**
@@ -1833,53 +2082,26 @@ final class LmdbNativeLeapfrogJoin {
 				return direct;
 			}
 		}
-		FRONTIERS_SCANNED.incrementAndGet();
 		int quadPosition = pattern.quadPositionOfSlot(slot);
-		long[] collected = new long[16];
-		int size = 0;
-		try (PatternCursor cursor = pattern.openRaw(row, leapfrog.probe(patternIndex))) {
-			long[] quad;
-			while ((quad = cursor.next()) != null) {
-				if (size == collected.length) {
-					collected = Arrays.copyOf(collected, size << 1);
+		try (var frontier = new ArrayFrontier(leapfrog.plan.memory, 16)) {
+			FRONTIERS_SCANNED.incrementAndGet();
+			try (PatternCursor cursor = pattern.openRaw(row, leapfrog.probe(patternIndex))) {
+				long[] quad;
+				while ((quad = cursor.next()) != null) {
+					frontier.add(quad[quadPosition]);
 				}
-				collected[size++] = quad[quadPosition];
 			}
-		}
-		if (size == 0) {
-			return new ArrayFrontier(Frontier.EMPTY_VALUES, null);
-		}
-		long[] values = Arrays.copyOf(collected, size);
-		unsignedSort(values);
-		int distinct = 0;
-		long[] counts = needCounts ? new long[size] : null;
-		for (int i = 0; i < size; i++) {
-			if (distinct > 0 && values[distinct - 1] == values[i]) {
-				if (counts != null) {
-					counts[distinct - 1]++;
-				}
-				continue;
+			if (frontier.isEmpty()) {
+				return ArrayFrontier.EMPTY;
 			}
-			values[distinct] = values[i];
-			if (counts != null) {
-				counts[distinct] = 1;
-			}
-			distinct++;
+			frontier.deduplicate(true, needCounts);
+			return frontier.retain();
 		}
-		long[] resultValues = distinct == size ? values : Arrays.copyOf(values, distinct);
-		long[] resultCounts = counts == null ? null : Arrays.copyOf(counts, distinct);
-		return new ArrayFrontier(resultValues, resultCounts);
 	}
 
 	/** In-place unsigned ascending sort (matches LMDB key order for ids). */
-	private static void unsignedSort(long[] values) {
-		for (int i = 0; i < values.length; i++) {
-			values[i] ^= Long.MIN_VALUE;
-		}
-		Arrays.sort(values);
-		for (int i = 0; i < values.length; i++) {
-			values[i] ^= Long.MIN_VALUE;
-		}
+	private static void unsignedSort(long[] values, int size) {
+		LongArrays.quickSort(values, 0, size, Long::compareUnsigned);
 	}
 
 	/**
@@ -1903,6 +2125,7 @@ final class LmdbNativeLeapfrogJoin {
 		private final java.util.concurrent.atomic.AtomicBoolean cancelled = new java.util.concurrent.atomic.AtomicBoolean();
 		private final NativeExecutionContext.WorkerTasks tasks;
 		private final LmdbNativeParallelPipelines.TaskReservation reservation;
+		private final Reservation exchangeMemory;
 		private final NativeLmdbQuerySource.ParallelSource[] sources;
 		private final int workers;
 		private long[] activePage;
@@ -1916,10 +2139,15 @@ final class LmdbNativeLeapfrogJoin {
 			return new long[1 + width * PAGE_ROWS];
 		}
 
-		static ParallelLeapfrog tryStart(LeapfrogPlan plan, RowState row, Level[] levels, MaskedFilter[] filters)
+		static ParallelLeapfrog tryStart(LeapfrogPlan plan, RowState row, Level[] levels, MaskedFilter[] filters,
+				long entryMultiplicity)
 				throws IOException {
 			boolean debug = DEBUG;
-			int candidates = levels[0].values.length;
+			ArrayFrontier root = levels[0].intersection;
+			if (root == null) {
+				return null;
+			}
+			int candidates = root.size;
 			int minCandidates = Integer.getInteger(PARALLEL_MIN_CANDIDATES_PROPERTY, DEFAULT_PARALLEL_MIN_CANDIDATES);
 			if (candidates < Math.max(1, minCandidates)) {
 				if (debug) {
@@ -1947,6 +2175,31 @@ final class LmdbNativeLeapfrogJoin {
 				return null;
 			}
 			int workers = reservation.grantedWorkers();
+			// At most two queued pages and two live replacement pages per worker, plus the consumer page.
+			long exchangeBytes = (4L * workers + 1L) * ArrayFrontier.bytes(1 + levels.length * PAGE_ROWS);
+			Reservation exchangeMemory = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())
+					.reserve(exchangeBytes, null);
+			if (exchangeMemory == null) {
+				reservation.close();
+				return null;
+			}
+			ParallelLeapfrog running = null;
+			try {
+				running = startWorkers(plan, row, levels, filters, entryMultiplicity, candidates, reservation,
+						exchangeMemory);
+				return running;
+			} finally {
+				if (running == null) {
+					exchangeMemory.close();
+				}
+			}
+		}
+
+		private static ParallelLeapfrog startWorkers(LeapfrogPlan plan, RowState row, Level[] levels,
+				MaskedFilter[] filters, long entryMultiplicity, int candidates,
+				LmdbNativeParallelPipelines.TaskReservation reservation, Reservation exchangeMemory)
+				throws IOException {
+			int workers = reservation.grantedWorkers();
 			// worker-confined filter forks; any unforkable filter keeps the whole run serial
 			MaskedFilter[][] workerFilters = new MaskedFilter[workers][];
 			boolean forkDeclined = false;
@@ -1956,7 +2209,7 @@ final class LmdbNativeLeapfrogJoin {
 					for (int f = 0; f < filters.length; f++) {
 						NativeBooleanFilter fork = filters[f].filter.forkForParallelWorker();
 						if (fork == null) {
-							if (debug) {
+							if (DEBUG) {
 								NativeBooleanFilter unforkable = filters[f].filter;
 								String detail = unforkable instanceof RecordingNativeBooleanFilter recording
 										? recording.delegate.getClass().getName()
@@ -1989,7 +2242,7 @@ final class LmdbNativeLeapfrogJoin {
 				throw problem;
 			}
 			if (sources == null || sources.length < workers) {
-				if (debug) {
+				if (DEBUG) {
 					System.err.println("[wcoj] parallel declined: sources="
 							+ (sources == null ? "null" : sources.length) + " workers=" + workers);
 				}
@@ -2000,10 +2253,11 @@ final class LmdbNativeLeapfrogJoin {
 				return null;
 			}
 			PARALLEL_RUNS.incrementAndGet();
-			if (debug) {
+			if (DEBUG) {
 				System.err.println("[wcoj] parallel engaged: candidates=" + candidates + " workers=" + workers);
 			}
-			return new ParallelLeapfrog(plan, row, levels, reservation, sources, workers, workerFilters);
+			return new ParallelLeapfrog(plan, row, levels, reservation, sources, workers, workerFilters,
+					entryMultiplicity, exchangeMemory);
 		}
 
 		private static Throwable closeWorkerFilters(MaskedFilter[][] workerFilters, Throwable primary) {
@@ -2065,9 +2319,11 @@ final class LmdbNativeLeapfrogJoin {
 
 		private ParallelLeapfrog(LeapfrogPlan plan, RowState row, Level[] levels,
 				LmdbNativeParallelPipelines.TaskReservation reservation,
-				NativeLmdbQuerySource.ParallelSource[] sources, int workers, MaskedFilter[][] workerFilters) {
+				NativeLmdbQuerySource.ParallelSource[] sources, int workers, MaskedFilter[][] workerFilters,
+				long entryMultiplicity, Reservation exchangeMemory) {
 			this.consumerRow = row;
 			this.reservation = reservation;
+			this.exchangeMemory = exchangeMemory;
 			this.sources = sources;
 			this.workers = workers;
 			this.freeSlots = new int[levels.length];
@@ -2081,16 +2337,17 @@ final class LmdbNativeLeapfrogJoin {
 				filterScope.executionContext().registerFilterWorkers(tasks);
 			}
 
-			long[] candidates = levels[0].values;
-			long[] candidateMults = levels[0].multiplicities;
+			ArrayFrontier root = levels[0].intersection;
+			long[] candidates = root.values;
+			long[] candidateMults = root.counts;
 			int firstSlot = levels[0].slot;
 			long[] entrySlots = Arrays.copyOf(row.slots, row.slots.length);
 
-			int rangeCount = Math.min(candidates.length, workers * RANGES_PER_WORKER);
+			int rangeCount = Math.min(root.size, workers * RANGES_PER_WORKER);
 			java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges = new java.util.concurrent.ConcurrentLinkedQueue<>();
 			for (int r = 0; r < rangeCount; r++) {
-				int from = (int) ((long) candidates.length * r / rangeCount);
-				int to = (int) ((long) candidates.length * (r + 1) / rangeCount);
+				int from = (int) ((long) root.size * r / rangeCount);
+				int to = (int) ((long) root.size * (r + 1) / rangeCount);
 				if (from < to) {
 					ranges.add(new int[] { from, to });
 				}
@@ -2104,12 +2361,11 @@ final class LmdbNativeLeapfrogJoin {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					java.util.concurrent.Future<?> ignored = LmdbNativeParallelPipelines.pool()
 							.submit(() -> runWorker(plan, workerSource, ownFilters, entrySlots, firstSlot, candidates,
-									candidateMults, ranges, replayContext));
+									candidateMults, entryMultiplicity, ranges, replayContext));
 					submitted++;
 				}
 			} catch (RuntimeException | Error problem) {
 				startupFailure = problem;
-				throw problem;
 			} finally {
 				for (int w = submitted; w < workers; w++) {
 					Throwable cleanup = closeWorkerFilters(new MaskedFilter[][] { workerFilters[w] }, startupFailure);
@@ -2131,11 +2387,21 @@ final class LmdbNativeLeapfrogJoin {
 					cancelled.set(true);
 				}
 			}
+			if (startupFailure != null) {
+				try {
+					close();
+				} catch (RuntimeException | Error cleanup) {
+					if (cleanup != startupFailure) {
+						startupFailure.addSuppressed(cleanup);
+					}
+				}
+				NativeContextClosingIteration.throwFailure(startupFailure);
+			}
 		}
 
 		private void runWorker(LeapfrogPlan sharedPlan, NativeLmdbQuerySource.ParallelSource workerSource,
 				MaskedFilter[] ownFilters, long[] entrySlots, int firstSlot, long[] candidates, long[] candidateMults,
-				java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges,
+				long entryMultiplicity, java.util.concurrent.ConcurrentLinkedQueue<int[]> ranges,
 				NativeExecutionContext.WorkerContext replayContext) {
 			try (var worker = tasks.enter(() -> {
 				Throwable cleanup = closeWorkerFilters(new MaskedFilter[][] { ownFilters }, null);
@@ -2182,13 +2448,14 @@ final class LmdbNativeLeapfrogJoin {
 					while ((range = ranges.poll()) != null && !cancelled.get()) {
 						for (int i = range[0]; i < range[1] && !cancelled.get(); i++) {
 							long candidate = candidates[i];
-							long candidateMultiplicity = candidateMults == null ? 1 : candidateMults[i];
+							long candidateMultiplicity = entryMultiplicity
+									* (candidateMults == null ? 1L : candidateMults[i]);
 							int mark = workerRow.mark();
 							if (!workerRow.bind(firstSlot, candidate)) {
 								workerRow.rollback(mark);
 								continue;
 							}
-							try (LeapfrogCursor cursor = new LeapfrogCursor(workerPlan, workerRow, false, ownFilters)) {
+							try (LeapfrogCursor cursor = new LeapfrogCursor(workerPlan, workerRow, true, ownFilters)) {
 								while (cursor.next()) {
 									for (long m = 0; m < candidateMultiplicity; m++) {
 										int base = 1 + rows * width;
@@ -2323,6 +2590,7 @@ final class LmdbNativeLeapfrogJoin {
 		public void close() {
 			releaseRow();
 			cancelled.set(true);
+			activePage = null;
 			output.clear();
 			boolean interrupted = false;
 			while (tasks.getCount() > 0) {
@@ -2336,6 +2604,8 @@ final class LmdbNativeLeapfrogJoin {
 			if (interrupted) {
 				Thread.currentThread().interrupt();
 			}
+			output.clear();
+			exchangeMemory.close();
 			if (!failureReported && tasks.cleanupFailure() != null) {
 				if (!tasks.isCleanupOwnerThread()) {
 					failureReported = true;

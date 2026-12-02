@@ -15,7 +15,7 @@ import java.util.Objects;
 
 import org.eclipse.rdf4j.query.algebra.feedback.RuntimeFeedbackDescriptor.RetainedMemoryAccount;
 
-/** Immutable detached state from which a private packed search may continue. */
+/** Immutable incumbent and identity used to seed a new private packed search. */
 final class PackedSearchCheckpoint {
 
 	enum Phase {

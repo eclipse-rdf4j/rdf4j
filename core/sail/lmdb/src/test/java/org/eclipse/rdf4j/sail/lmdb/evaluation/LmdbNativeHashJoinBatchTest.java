@@ -485,12 +485,20 @@ class LmdbNativeHashJoinBatchTest {
 
 	@Test
 	void byteAdmissionLateRefusalAfterDeliberateUnderestimate() throws IOException {
-		// Use the direct cursor fixture to keep this lifecycle contract independent of the estimator. The build has
-		// forty rows but is deliberately admitted with a one-row estimate, so the first physical table growth takes
-		// the late-refusal path and the untouched fallback must still return the exact forty-row join.
+		assertBuildGrowthDeclines(40, LmdbNativeHashJoin.estimateBuildBytes(1, 1, 1) + 100);
+	}
+
+	@Test
+	void byteAdmissionCoversOldAndReplacementArraysDuringGrowth() throws IOException {
+		// The 25th key grows the buckets from 32 to 64. The final arrays fit, but both bucket sets coexist.
+		assertBuildGrowthDeclines(25, LmdbNativeHashJoin.estimateBuildBytes(25, 1, 1));
+	}
+
+	private static void assertBuildGrowthDeclines(int buildRows, long budget) throws IOException {
+		// The one-row estimate admits the build. The fallback still has to return the full join bag.
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("key", 0, "left", 1, "right", 2), null);
 		layout.freeze(List.of("key", "left", "right"));
-		CountingJoinSource source = new CountingJoinSource(40);
+		CountingJoinSource source = new CountingJoinSource(buildRows);
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
 		assertThat(LmdbNativeAggregateCompiler.initializeRow(row, EmptyBindingSet.getInstance(), source, layout))
 				.isTrue();
@@ -500,13 +508,13 @@ class LmdbNativeHashJoinBatchTest {
 				ContextConstraint.UNRESTRICTED, false, 1);
 		MultiJoinPlan plan = new MultiJoinPlan(new SlotPlan[] { probe, build }, new MaskedFilter[0]);
 		resetCounters();
-		long preflightBytes = LmdbNativeHashJoin.estimateBuildBytes(1, 1, 1);
 		LmdbNativeHashJoin.queryMemoryOverride = org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager
-				.createForTesting(preflightBytes + 100, preflightBytes + 100);
+				.createForTesting(budget, budget);
 		System.setProperty(LmdbNativeHashJoin.BYTE_ADMISSION_PROPERTY, "true");
 		try {
 			try (BatchCursor cursor = new HashJoinBatchCursor(plan, probe, build, row, new int[] { 0 }, 2, 32, 1D)) {
-				assertThat(directRows(cursor, row.slots.length)).containsExactlyInAnyOrderElementsOf(expectedRows(40));
+				assertThat(directRows(cursor, row.slots.length))
+						.containsExactlyInAnyOrderElementsOf(expectedRows(buildRows));
 			}
 			assertThat(LmdbNativeHashJoin.PREFLIGHT_REFUSALS.get()).as("preflight admitted").isZero();
 			assertThat(LmdbNativeHashJoin.LATE_REFUSALS.get()).as("growth refused mid-build").isOne();

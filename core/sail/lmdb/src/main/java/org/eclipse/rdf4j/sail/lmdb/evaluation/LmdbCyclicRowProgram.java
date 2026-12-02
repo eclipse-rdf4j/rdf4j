@@ -71,7 +71,8 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 		double rows = request.outputRows();
 		var materialization = LmdbNativeCostVectors.boundedRows(Feature.OUTPUT_MATERIALIZATION, rows,
 				LmdbNativeWork.RowBounds.UNKNOWN);
-		var leapfrog = LmdbNativeCostQuote.streaming(input.frontiers.vector().plus(materialization), rows);
+		var leapfrog = new LmdbNativeCostQuote(input.frontiers.startup(),
+				input.frontiers.streaming().plus(materialization), rows, false, false);
 		var ordinary = LmdbNativeCostQuote.streaming(LmdbNativePlanExecutionProfile.profile(join, row, 0L,
 				LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL).plus(materialization), rows);
 		return new Prepared(

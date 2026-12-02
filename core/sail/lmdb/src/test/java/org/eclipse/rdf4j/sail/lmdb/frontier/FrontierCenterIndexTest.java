@@ -26,6 +26,25 @@ import org.junit.jupiter.api.io.TempDir;
 class FrontierCenterIndexTest {
 
 	@Test
+	void scansAnInferredDriverCenterWithOtherExplicitPredicates(@TempDir Path directory) throws Exception {
+		var explicit = writeCenterShard(directory, 500, 0, new long[] { 1, 1, 2 },
+				new long[] { 8, 9, 7 }, new long[] { 11, 12, 13 }, new long[] { 7, 8, 9 }, new int[] { 2, 0, 1 });
+		var inferred = writeCenterShard(directory, 501, 1, new long[] { 1 },
+				new long[] { 7 }, new long[] { 14 }, new long[] { 7 }, new int[] { 0 });
+		var manifest = new FrontierStatisticsManifest(1L, -1L, 1L, 1L, 0L, 1L, 30L, List.of(explicit, inferred));
+		int planes = FrontierLeafProbe.EXPLICIT | FrontierLeafProbe.INFERRED;
+		var left = new FrontierLeafProbe(planes, FrontierLeafProbe.PREDICATE, 0L, 7L, 0L, 0L);
+		var right = new FrontierLeafProbe(planes, FrontierLeafProbe.PREDICATE, 0L, 9L, 0L, 0L);
+		var probe = new FrontierJoinProbe(left, 0, right, 0);
+		try (var explicitShard = FrontierStatisticsShard.open(directory.resolve(explicit.fileName()));
+				var inferredShard = FrontierStatisticsShard.open(directory.resolve(inferred.fileName()))) {
+			var index = new FrontierCenterIndex(manifest, Map.of(500, explicitShard, 501, inferredShard), 1);
+			assertEquals(1.0d, index.estimateJoin(probe, 2.0d).pointRows());
+			assertEquals(0.5d, index.estimateConditionalJoin(probe, 1.0d).pointRows());
+		}
+	}
+
+	@Test
 	void estimatesConditionalRowsFromTheSameCoordinatedCenters(@TempDir Path directory) throws Exception {
 		try (CenterFixture fixture = centerFixture(directory,
 				new long[] { 1L, 1L, 2L, 2L },
@@ -67,8 +86,17 @@ class FrontierCenterIndexTest {
 
 	private static CenterFixture centerFixture(Path directory, long[] subjects, long[] predicates, long[] objects,
 			long[] postingPredicates, int[] postingOrdinals) throws Exception {
-		int shardId = 500;
-		Path path = directory.resolve("generation-1-shard-00500.fs2s");
+		var descriptor = writeCenterShard(directory, 500, 0, subjects, predicates, objects, postingPredicates,
+				postingOrdinals);
+		var manifest = new FrontierStatisticsManifest(1L, -1L, 1L, 1L, 0L, 1L, 30L, List.of(descriptor));
+		var shard = FrontierStatisticsShard.open(directory.resolve(descriptor.fileName()));
+		return new CenterFixture(shard, new FrontierCenterIndex(manifest, Map.of(500, shard), 1));
+	}
+
+	private static FrontierStatisticsShardDescriptor writeCenterShard(Path directory, int shardId, int plane,
+			long[] subjects, long[] predicates, long[] objects, long[] postingPredicates, int[] postingOrdinals)
+			throws IOException {
+		Path path = directory.resolve("generation-1-shard-%05d.fs2s".formatted(shardId));
 		int rowCount = subjects.length;
 		try (FrontierStatisticsShardWriter writer = new FrontierStatisticsShardWriter(
 				path, 1L, shardId, 1L, 40L, rowCount)) {
@@ -80,14 +108,9 @@ class FrontierCenterIndexTest {
 			writer.addUnsignedIntColumn(5, postingOrdinals, rowCount);
 			writer.finish();
 		}
-		FrontierStatisticsShardDescriptor descriptor = new FrontierStatisticsShardDescriptor(
-				shardId, FrontierStatisticsTier.JOIN_SAMPLES, true, path.getFileName().toString(),
-				Files.size(path), rowCount, FrontierStatisticsShardKind.CENTER_SAMPLES,
-				0L, 0, Long.MAX_VALUE, Long.MAX_VALUE);
-		FrontierStatisticsManifest manifest = new FrontierStatisticsManifest(
-				1L, -1L, 1L, 1L, 0L, 1L, 30L, List.of(descriptor));
-		FrontierStatisticsShard shard = FrontierStatisticsShard.open(path);
-		return new CenterFixture(shard, new FrontierCenterIndex(manifest, Map.of(shardId, shard), 1));
+		return new FrontierStatisticsShardDescriptor(shardId, FrontierStatisticsTier.JOIN_SAMPLES, true,
+				path.getFileName().toString(), Files.size(path), rowCount, FrontierStatisticsShardKind.CENTER_SAMPLES,
+				(long) plane << 32, 0, Long.MAX_VALUE, Long.MAX_VALUE);
 	}
 
 	private static FrontierJoinProbe subjectJoin() {

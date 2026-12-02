@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.benchmark.common.plan.SolutionBagFingerprint;
 import org.eclipse.rdf4j.benchmark.common.plan.SolutionBagFingerprint.Fingerprint;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PlanningMetrics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanQualityAlternative;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanQualityAuditResult;
@@ -256,7 +257,8 @@ public final class ThemePlanQualityAuditCli {
 
 		private LmdbBenchmarkPlanQualityAudit prepareAudit(int timeoutSeconds, int dominatedSamplesPerStratum,
 				long maxRetainedBytes) {
-			return LmdbBenchmarkPlanQualityAudit.prepare(store, connection, query, timeoutSeconds,
+			return LmdbBenchmarkPlanQualityAudit.prepare(store,
+					connection.prepareTupleQuery(QueryLanguage.SPARQL, query, null), timeoutSeconds,
 					dominatedSamplesPerStratum, maxRetainedBytes);
 		}
 	}

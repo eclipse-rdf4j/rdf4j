@@ -61,7 +61,7 @@ public final class CascadesPlanner {
 		TupleExpr source = Objects.requireNonNull(root, "Cascades root");
 		OptimizationGoal request = goal == null ? OptimizationGoal.root(source, PhysicalProperties.ANY) : goal;
 		return plan(request, PackedCascadesPlanner.optimize(source, request, costModel, rangeProvider,
-				semanticsCodec(costModel)));
+				semanticsCodec(costModel)), true);
 	}
 
 	public CascadesPlan optimize(TupleExpr root, OptimizationGoal goal, PackedPlanCache cache,
@@ -73,7 +73,7 @@ public final class CascadesPlanner {
 				Objects.requireNonNull(cache, "packed plan cache"),
 				Objects.requireNonNull(cacheContext, "packed plan cache context"), costModel, rangeProvider,
 				semanticsCodec(costModel));
-		return plan(request, result);
+		return plan(request, result, true);
 	}
 
 	/** Adapts an already completed packed planning operation to the public Cascades result boundary. */
@@ -82,10 +82,10 @@ public final class CascadesPlanner {
 		OptimizationGoal request = goal == null
 				? OptimizationGoal.root(packed.selectedPlan(), PhysicalProperties.ANY)
 				: goal;
-		return plan(request, packed);
+		return plan(request, packed, false);
 	}
 
-	private static CascadesPlan plan(OptimizationGoal goal, PackedPlanningResult result) {
+	private static CascadesPlan plan(OptimizationGoal goal, PackedPlanningResult result, boolean requestApplied) {
 		CostVector cost = result.totalPrice().isPresent()
 				? new CostVector(result.outputRows(), result.totalCost(), 0.0d, 0.0d, 0.0d,
 						1.0d, 1.0d, 1.0d, 1.0d, 0.0d, 1.0d, 0.0d)
@@ -99,13 +99,37 @@ public final class CascadesPlanner {
 		case INCOMPLETE_RESOURCE_LIMIT -> "packed search retained-state limit reached";
 		case UNSUPPORTED_SEMANTICS -> "packed search unsupported semantics";
 		};
+		// The requested properties describe the caller's contract. Read physical delivery from the selected algebra.
+		PhysicalProperties delivered = OptimizationGoal.root(result.selectedPlan(), PhysicalProperties.ANY)
+				.requiredProperties();
+		if (requestApplied
+				&& goal.requiredProperties().observationOrder() == PhysicalProperties.ObservationOrder.EXACT_SEQUENCE) {
+			delivered = delivered.mergedWith(PhysicalProperties.builder()
+					.observationOrder(PhysicalProperties.ObservationOrder.EXACT_SEQUENCE)
+					.build());
+		}
+		boolean unsupportedCostControls = goal.costPolicy() != OptimizationGoal.CostPolicy.EXACT
+				|| !CostVector.INFINITE.equals(goal.costBound()) || !goal.excludedProperties().isEmpty();
+		if (!delivered.satisfies(goal.requiredProperties()) || unsupportedCostControls) {
+			if (!delivered.satisfies(goal.requiredProperties())) {
+				reason = "selected plan lacks required properties "
+						+ delivered.missingRequirements(goal.requiredProperties());
+			} else {
+				reason = "packed search does not enforce requested cost policy, bound, or exclusions";
+			}
+			if (!status.approximate()) {
+				status = new OptimizationSearchStatus(OptimizationCompleteness.UNSUPPORTED_SEMANTICS,
+						EnumSet.of(OptimizationLimitCause.UNSUPPORTED_REPRESENTATION), status.counters(),
+						status.retention());
+			}
+		}
 		boolean incompleteComparison = result.decisionSummary() != null
 				&& result.decisionSummary()
 						.comparisonCompleteness() != PackedPlanDecisionSummary.ComparisonCompleteness.COMPLETE;
 		PlanProvenance provenance = new PlanProvenance(0, 0,
 				result.selectedPlan().getClass().getSimpleName(), "packed-selected-plan", RuleKind.IMPLEMENTATION,
 				List.of(), cost == null ? EstimateSnapshot.unpriced(result.outputRows()) : null,
-				cost, goal.requiredProperties(), goal.requiredProperties(), List.of(),
+				cost, goal.requiredProperties(), delivered, List.of(),
 				PackedRuleProofs.materialize(result.ruleProofMask()),
 				status.approximate() || incompleteComparison,
 				incompleteComparison && !status.approximate() ? reason + "; cost comparison unavailable" : reason);

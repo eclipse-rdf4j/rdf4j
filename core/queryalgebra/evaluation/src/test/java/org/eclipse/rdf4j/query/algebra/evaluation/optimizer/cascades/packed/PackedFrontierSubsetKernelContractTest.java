@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -40,6 +41,7 @@ import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.EvidenceGuarantee;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FrontierStateDisposition;
 import org.junit.jupiter.api.Test;
@@ -481,6 +483,50 @@ class PackedFrontierSubsetKernelContractTest {
 
 		assertEquals(8.0d, session.maximumBushyHashExecutionPartitions, 0.0d,
 				"a retained independent hash recipe executes once per row of the dependent outer domain");
+	}
+
+	@Test
+	void denseExactSearchIncludesRightDeepThreeFactorPlans() {
+		PackedPlanningResult result = PackedCascadesPlanner.optimize(chain(3), OptimizationGoal.root(),
+				new BushyDependentContinuationCostModel(false));
+
+		assertTrue(result.exactComplete());
+		assertEquals(1.0d, result.totalCost(), 0.0d);
+	}
+
+	@Test
+	void cacheDoesNotReplayAReorderedPlanForExactSequence() {
+		var source = chain(3);
+		var cache = new PackedPlanCache(8, 1);
+		var context = new PackedPlanCache.Context(0L, 0L, 0L, 0L, 0L, 0L, 0L);
+		var model = new BushyDependentContinuationCostModel(false);
+		var reorderable = PackedCascadesPlanner.optimize(source.clone(), OptimizationGoal.root(), cache, context,
+				model);
+		var fixed = OptimizationGoal.exact(PhysicalProperties.builder()
+				.observationOrder(PhysicalProperties.ObservationOrder.EXACT_SEQUENCE)
+				.build());
+		var originalSequence = PackedCascadesPlanner.optimize(source.clone(), fixed, model);
+		assertNotEquals(originalSequence.selectedPlan(), reorderable.selectedPlan());
+
+		var result = PackedCascadesPlanner.optimize(source.clone(), fixed, cache, context, model);
+
+		assertEquals(originalSequence.selectedPlan(), result.selectedPlan());
+	}
+
+	@Test
+	void boundedDenseSearchCompletesOrientationsAfterTheFirstBushyTrial() {
+		OptimizationGoal root = OptimizationGoal.root();
+		for (OptimizationGoal.SearchMode mode : List.of(OptimizationGoal.SearchMode.AUTO,
+				OptimizationGoal.SearchMode.BUDGETED)) {
+			OptimizationGoal goal = new OptimizationGoal(root.requiredProperties(), root.semanticScope(),
+					root.costPolicy(), root.costBound(), root.excludedProperties(), mode, Long.MAX_VALUE, 65_536,
+					root.rowGoal(), root.estimationTier(), root.inputBindingContext());
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(chain(5), goal,
+					new BushyDependentContinuationCostModel(false));
+
+			assertTrue(result.exactComplete(), mode::name);
+			assertEquals(1.0d, result.totalCost(), 0.0d, mode::name);
+		}
 	}
 
 	@Test
@@ -1478,7 +1524,11 @@ class PackedFrontierSubsetKernelContractTest {
 					}
 					boolean hash = "independent-hash".equals(implementation);
 					boolean retainedHashLineage = context.leftInputEvidenceStateId() == HASH_PREFIX_STATE;
-					double dependentWork = context.prefixRelationCount() >= 2 && !retainedHashLineage
+					int rightState = context.rightInputEvidenceStateId();
+					// A right-deep recipe has a composite right child instead of a long left prefix.
+					boolean joinsCompositeChild = context.prefixRelationCount() >= 2
+							|| rightState >= DEPENDENT_PREFIX_STATE;
+					double dependentWork = joinsCompositeChild && !retainedHashLineage
 							? EXPENSIVE_SUFFIX_WORK
 							: 1.0d;
 					double localWork = hash

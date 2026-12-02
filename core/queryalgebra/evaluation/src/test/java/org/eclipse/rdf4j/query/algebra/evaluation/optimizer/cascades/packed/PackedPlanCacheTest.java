@@ -465,6 +465,8 @@ class PackedPlanCacheTest {
 		assertTrue(resumed.exactComplete());
 		assertEquals(uninterrupted.selectedPlan(), resumed.selectedPlan());
 		assertTrue(resumed.selectedPlan().getDoubleMetricPlanned("optimizer.planCacheResumedWorkUnits") > 0.0d);
+		assertEquals("incumbent-seed",
+				resumed.selectedPlan().getStringMetricPlanned("optimizer.planCacheSearchRestore"));
 		assertTrue(resumed.metrics().workUnits() < uninterrupted.metrics().workUnits(),
 				() -> "resuming detached search state must avoid repeating completed deterministic work: resumed="
 						+ resumed.metrics().workUnits() + ", uninterrupted=" + uninterrupted.metrics().workUnits()
@@ -782,6 +784,8 @@ class PackedPlanCacheTest {
 				corruptEvidence, countingFrontierCostModel(corruptProviderCalls), null).refreshedPlan();
 		assertEquals(uninterrupted.selectedPlan(), corruptFallback.selectedPlan(),
 				"a corrupt checkpoint must fall back to an ordinary fresh memo");
+		assertEquals("fresh-search",
+				corruptFallback.selectedPlan().getStringMetricPlanned("optimizer.planCacheSearchRestore"));
 		assertEquals(uninterrupted.metrics().workUnits(), corruptFallback.metrics().workUnits(),
 				"checkpoint rejection must not leak partially restored memo state into fresh planning");
 		assertEquals(uninterruptedProviderCalls.get(), corruptProviderCalls.get(),

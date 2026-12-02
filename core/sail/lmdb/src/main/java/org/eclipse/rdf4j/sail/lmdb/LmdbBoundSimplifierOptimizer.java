@@ -15,7 +15,6 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
@@ -30,7 +29,9 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.BindingScopeAnalysis;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -154,7 +155,7 @@ final class LmdbBoundSimplifierOptimizer implements QueryOptimizer {
 
 		ValueExpr rightArg = simplify(and.getRightArg(), assuredBindingNames, possibleBindingNames);
 		Boolean rightValue = booleanConstant(rightArg);
-		if (Boolean.FALSE.equals(rightValue)) {
+		if (Boolean.FALSE.equals(rightValue) && canDiscard(leftArg)) {
 			return booleanValue(false);
 		}
 		if (Boolean.TRUE.equals(leftValue)) {
@@ -178,7 +179,7 @@ final class LmdbBoundSimplifierOptimizer implements QueryOptimizer {
 
 		ValueExpr rightArg = simplify(or.getRightArg(), assuredBindingNames, possibleBindingNames);
 		Boolean rightValue = booleanConstant(rightArg);
-		if (Boolean.TRUE.equals(rightValue)) {
+		if (Boolean.TRUE.equals(rightValue) && canDiscard(leftArg)) {
 			return booleanValue(true);
 		}
 		if (Boolean.FALSE.equals(leftValue)) {
@@ -194,10 +195,19 @@ final class LmdbBoundSimplifierOptimizer implements QueryOptimizer {
 	}
 
 	private static Boolean booleanConstant(ValueExpr expr) {
-		if (expr instanceof ValueConstant valueConstant && valueConstant.getValue() instanceof Literal literal) {
-			return literal.booleanValue();
+		if (!(expr instanceof ValueConstant constant)) {
+			return null;
 		}
-		return null;
+		return switch (QueryEvaluationUtility.getEffectiveBooleanValue(constant.getValue())) {
+		case _true -> Boolean.TRUE;
+		case _false -> Boolean.FALSE;
+		case incompatibleValueExpression, illegalArgument -> null;
+		};
+	}
+
+	private static boolean canDiscard(ValueExpr expression) {
+		return ScalarEvaluationEffects.reorderingIsSafe(expression)
+				&& QueryEvaluationUtility.canDiscardWithoutEvaluation(expression);
 	}
 
 	private static ValueConstant booleanValue(boolean value) {

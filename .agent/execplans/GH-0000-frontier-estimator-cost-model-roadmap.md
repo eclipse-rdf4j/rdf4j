@@ -58,7 +58,7 @@ rewrite.
   with the frozen original across 14 themes and 13 queries per theme, including the five
   experimental themes. The dated qualification records the 19 full-size noncompletions,
   the smaller semantic controls, the timing comparisons and the module survey.
-- [ ] **[in_progress] Qualify remaining deployment-scale workload limits.** The local evidence
+- [ ] **Qualify remaining deployment-scale workload limits.** The local evidence
   covers the completed cells and sampled workloads. The broader roadmap still needs the
   19 unresolved full-size results, held-out accuracy and physical 100M–1B scale measurements.
 - [x] (2026-11-06) Inspect current physical costing boundaries and design the unified implementation phases.
@@ -8439,3 +8439,217 @@ forced BIND control still opened its generated kernel. Two deep corpus queries i
 during the larger sweep completed independently on each pin with matching bags of 0 and
 32 rows. These controls do not certify every generated operator's eligibility or remove
 the remaining route assertions. See `/private/tmp/planner-generated-last-20261129/`.
+
+## December 2 implementation from the research review
+
+This increment implements the repairs identified in the December 2 review at
+`.agent/reviews/GH-0000-frontier-planner-research-review-2026-12-02.md`. Follow
+`.agent/PLANS.md` for implementation and evidence. Work at the root of this repository.
+
+### Progress
+
+- [x] Reproduce three result-changing optimizer defects.
+- [x] Repair boolean folds, ASK authorization, and bound leapfrog edges.
+- [x] Repair dense orientation search and report actual delivered properties.
+- [x] Correct center enumeration and Omni sample inclusion.
+- [x] Label mapped join intervals as heuristics and expose detached incumbent restoration.
+- [x] Suppress feedback from refused hash proposals and reserve hash growth bytes before allocation.
+- [x] Price initial leapfrog frontier construction before the first result.
+- [x] Verify planner and LMDB repairs together.
+- [x] Verify benchmark-matched plan-quality populations.
+- [x] Reproduce unaccounted leapfrog frontier allocations.
+- [x] Meter frontier buffers and preserve prefix progress.
+- [x] Reproduce missing required root ordering.
+- [x] Cost and execute required output ordering.
+- [x] Verify ordering through packed reuse paths.
+- [x] Repair contextual quote scope in dense search.
+- [x] Isolate native sort handoff regression.
+- [ ] **[in_progress] Align native order costing with lowering.**
+- [ ] Evaluate wider alternatives on held-out workloads.
+
+### Surprises & Discoveries
+
+The public repository probes found independent wrong-result cases in the default LMDB optimizer,
+the tuple algebra API, and the optional native leapfrog executor. The report preserves the exact
+fixtures and observations. A frozen prior qualification ran 182 full-size cells and 19 did not
+complete. Broader research comparisons require measurements with matching query results.
+
+The wider ordering verification exposed two prior regressions in `PackedSearchTest`.
+Both passed on `031469c6b1` and failed against the pre-ordering planner installed before
+this increment. Keeping the complete orientation sweep and removing the new quote-sharing
+path also made both assertions pass. The seed test still requires sharing genuinely reusable
+quotes so it does not charge or call the provider again for the same complete prefix.
+
+### Decision Log
+
+Start with user-observable query results. Run the Java checks through the named Maven workspace
+`frontier-review-fixes`, which keeps build outputs and reports separate from earlier work.
+
+Distinguish caller requirements from physical delivery. Report unsupported requirements for
+controls that the packed search cannot enforce. Keep the bounded early bushy trial and then
+run the exhaustive orientation pass subject to the real planner budget. For fresh Omni leaf
+estimates, choose a complete cell first or choose one candidate deterministically by population
+before examining sample outcomes. Retain the signed-mutation sampling path.
+
+A detached restart can seed the incumbent and reconstruct its memo entries. The outstanding work
+is still enumerated afresh. Telemetry should expose the kind of state that was actually restored.
+
+Cache identity now includes whether a caller allows encounter-order changes. A request preserving
+the original sequence cannot use an ordinary reorderable entry or its detached search state.
+Share an atomic factor quote between the dense append and bushy-continuation paths only when
+the memo proves the same input context and factor recipe. The full orientation pass then avoids
+provider work already performed for the seeded plan. Keep the original isolated factor evidence
+as the physical right input. A cached estimate of the appended result already incorporates
+the left prefix.
+
+Mapped join estimates retain an advisory quality score for ranking. The evidence summary carries
+a heuristic interval with zero statistical confidence. Restoring candidate evidence must
+preserve the score so a weaker estimate cannot displace a better retained estimate.
+
+The plan-quality CLI prepares the ordinary tuple query and uses its dataset, initial bindings
+and inference setting. All alternatives share one acquired read snapshot. The programmatic
+explicit-only entry point remains available for its existing callers.
+
+Reserve the backing bytes of every materialized leapfrog frontier from the existing shared
+query memory ledger. Keep the claim while an intersection, a last-key memo or the plan cache
+retains the array. Growth must cover both arrays during the copy. On refusal a level walks
+the same prefix using constant-space exact index probes. This changes how it enumerates its
+current input and preserves progress at ancestor levels. The focused regression is
+`LmdbNativeLeapfrogJoinTest#frontierBuffersObeyQueryMemoryAndKeepTheResultBag`. It exercises
+the normal forced strategy against an independent ordinary evaluation and inspects ledger
+use at a roomy budget and at one byte.
+
+The scan sort uses the existing in-place unsigned primitive quicksort. Buffered
+intersections and prefix caches share retained array claims, and the fully opened stage
+chain owns the cache through worker shutdown. Reserve the worst live exchange-page count
+before starting workers. If the exchange cannot fit, retain the serial core and its
+already built first level.
+
+Enforce a caller's required order on the output of the supplied algebra. For named output
+variables and a request that allows changes in encounter order, insert a normal tuple
+algebra sort before packed encoding. Keep the sort above any existing slice so it cannot
+change which rows the slice selects. Preserve an explicit output `ORDER BY` and its key
+precedence. An incompatible requirement stays unsatisfied at the public planner boundary.
+Use the existing statement semantics codec to preserve scan restrictions when cloning the
+input. Foreground planning, cache lookup, plan-quality audits and detached refresh all
+apply the same transformation before search. The packed identity includes the actual
+sort keys and directions, so different goals can safely share the same caller cache context.
+
+Store a quote from a dense append for use by a dependent continuation only when the
+provider supplies a finite price and output rows for the entire prefix. The append's
+local row composition can use an isolated or connected-component estimate, but that
+composition does not grant authority to publish a provider quote for the full prefix.
+Keep the orientation sweep and its bounded seed behavior.
+
+### Outcomes & Retrospective
+
+The starting commit `031469c6b1` independently reproduced the two BOUND shape assertions,
+the two native hash routing assertions and the composite Omni bridge fixture failure. The
+dense seed replay regression and finite-domain estimate ranking regression passed on the
+starting commit. Both pass again after sharing the factor quote and retaining heuristic
+estimator quality across candidate restoration.
+
+The integrated Maven selection passed 129 planner and 148 LMDB regression cases against the
+installed planner. The additional population contract exposed two failures on the same audit
+shape, one per execution engine. Its old harness counted only explicit statements where the
+benchmark query includes inferred statements. The focused follow-up passed all eight
+population tests. Both execution engines returned the correct bags for the benchmark's
+default population, explicit-only reads and a query with an initial binding. The corpus
+path documented for the earlier held-out campaign is absent in this checkout.
+
+General physical-property search, enforcement of cost policies and bounds, statistically
+calibrated multiway intervals, durable worklist continuation and held-out plan-quality
+experiments remain open.
+
+The root ordering regression ran through the evaluator. Surefire reported one test and one
+failure before the fix. The original sequence was `[1, 3, 1]` and the required descending
+sequence was `[3, 1, 1]`. After the fix all 16 public boundary tests passed. The sort has the
+same objective as the equivalent explicit algebra, and cache hits and detached refresh
+retain a two-key order with independent directions.
+
+The final query-algebra selection passed all 258 tests, including all 99 cases in
+`PackedSearchTest`, all 17 public boundary cases, and the test proving that an expired
+deadline still returns executable ordered algebra. The final LMDB selection passed 51 of 53
+cases. `LmdbBoundedOrderPlanningTest#completeSortRetainsTheOrderedFactorProducer` and
+`#boundedSortRetainsTheOrderedFactorProducer` pass on `031469c6b1` and error on the working
+tree because the planned native order catalog never binds. In both cases the complete
+orientation sweep can select an independent hash input. Planning still prices factorized
+native ORDER from that input's leaf facts and execution falls back at the native projection
+boundary. A scratch overlay restoring only the former sweep boundaries reattached the
+native programs for both cases. Keep the complete orientation search while aligning native
+sort pricing and binding with the selected child recipe.
+
+The first memory regression returned a correct triangle bag while recording zero peak
+bytes for its materialized frontiers. The separate exchange regression started a parallel
+run under a cap smaller than the exchange's page ceiling. Applying pressure from a second
+query after the first result now exercises late frontier refusal and checks that every
+remaining occurrence is delivered once. The result contract is a bag, since the query
+does not supply an ordering. The unbuffered path can re-scan a member of the current prefix
+for each next distinct candidate, so its runtime under sustained pressure still needs
+workload measurement.
+
+The final Maven selection covered the leapfrog join, cost quote, cyclic planner, advisory
+learner, parallel filter cleanup and query memory manager. All 60 tests passed. In one
+earlier rerun the four-cycle fixture matched the reference bag but did not start parallel
+workers. The isolated rerun and the final selection both started workers and passed.
+The isolated starting revision also passed the worker-route fixture, so the intermittent
+refusal's cause remains unconfirmed.
+
+### Context and Orientation
+
+In `core/sail/lmdb`, the logical pipeline simplifies predicates and detects duplicate-insensitive
+consumers before packed optimization. The native leapfrog executor runs graph cycles one variable
+at a time, starting with the variables set by preceding inputs. The packed join planner in
+`core/queryalgebra/evaluation` enumerates possible join orientations and prices legal alternatives.
+Frontier estimates are supplied by the mapped LMDB statistics service. A source estimate may guide
+a decision, while a correctness-changing rewrite requires its own snapshot-valid proof.
+
+### Plan of Work
+
+Test `LmdbBoundSimplifierOptimizer` through a volatile logical expression containing a constant
+whose effective boolean value is true. Test `LmdbSetSemanticsOptimizer` through an ASK and a tuple
+query sharing the same slice and OPTIONAL algebra. Require positive ASK authorization across
+cached plans. Test `LmdbNativeLeapfrogJoin` with a leading two-column VALUES table that fixes a
+whole edge while leaving a third vertex free. Resume with oriented join search once these checks
+pass, then use exact tiny statistics populations to verify the estimator repairs.
+
+### Concrete Steps
+
+Use the named workspace with Java-only packaging. The initial focused selection is
+`LmdbBoundSimplifierOptimizerTest#compoundConstantsUseSparqlBooleanValue,LmdbSetSemanticsBoundaryTest#tupleSliceKeepsOptionalBindings,LmdbNativeLeapfrogJoinTest#partiallyBoundTriangleChecksEveryEdge`.
+Pass the selection as `-Dtest` after the `mvnf.py` argument separator and pass `-DskipITs`.
+
+### Validation and Acceptance
+
+The filter keeps the correct solution or rejects it under the SPARQL effective boolean value.
+The tuple query returns its optional binding regardless of prior ASK use. Forced leapfrog opens
+and returns zero for the missing closing edge, then returns the correct bag when it is present.
+Search, estimation and feedback milestones will retain their own red and green checks.
+
+### Idempotence and Recovery
+
+Re-run isolated test selections with the same workspace identifier. Keep raw benchmark data,
+reports and preexisting local changes in place. Save the first failing evidence before a rerun.
+
+### Artifacts and Notes
+
+The review report records the original scratch experiments. Retain the first Surefire evidence
+in `initial-evidence.frontier-review-fixes.txt`.
+
+For the frontier memory increment, the original failed selections are in
+`/tmp/rdf4j-frontier-memory-red.log` and `/tmp/rdf4j-frontier-memory-exchange-red.log`.
+The final verification is in `/tmp/rdf4j-frontier-memory-rerun.log`.
+
+For the root ordering increment, the initial failure is captured in
+`initial-evidence.upstream-main-merge-optimizer-20261202.txt` and
+`/tmp/rdf4j-frontier-order-red-rerun.log`. The final planner selection is in
+`/tmp/rdf4j-frontier-order-planner-final.log`. The LMDB run and its clean starting-commit
+comparison are in `/tmp/rdf4j-frontier-order-lmdb-final.log` and
+`/tmp/rdf4j-frontier-order-lmdb-head.log`. The selected hash shape and overlay comparison
+are in `/tmp/rdf4j-pre-order-tests.8owcwa/lmdb-telemetry-final.log` and
+`/tmp/rdf4j-pre-order-tests.8owcwa/lmdb-telemetry-pre-sweep.log`.
+
+### Interfaces and Dependencies
+
+Use existing RDF4J query context, evaluation, cache, and test contracts. No new external library
+is needed for the initial correctness work.

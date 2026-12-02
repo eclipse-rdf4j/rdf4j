@@ -148,7 +148,7 @@ class LmdbSetSemanticsOptimizerTest {
 	void removesTopLevelOptionalUnderAskSlice() {
 		StatementPattern person = statementPattern("person", "type", "type");
 		StatementPattern name = statementPattern("person", "name", "name");
-		QueryRoot root = optimizeSetSemantics(new Slice(new LeftJoin(person, name), 0, 1));
+		QueryRoot root = optimizeSetSemantics(new Slice(new LeftJoin(person, name), 0, 1), true);
 
 		Slice slice = assertInstanceOf(Slice.class, root.getArg(), () -> root.toString());
 		StatementPattern replacement = assertInstanceOf(StatementPattern.class, slice.getArg(), () -> root.toString());
@@ -158,7 +158,7 @@ class LmdbSetSemanticsOptimizerTest {
 	@Test
 	void collapsesDuplicateUnionUnderAskSlice() {
 		StatementPattern pattern = statementPattern("person", "type", "type");
-		QueryRoot root = optimizeBeforeSketch(new Slice(new Union(pattern, pattern.clone()), 0, 1));
+		QueryRoot root = optimizeSetSemantics(new Slice(new Union(pattern, pattern.clone()), 0, 1), true);
 
 		Slice slice = assertInstanceOf(Slice.class, root.getArg(), () -> root.toString());
 		assertInstanceOf(StatementPattern.class, slice.getArg(), () -> root.toString());
@@ -280,8 +280,12 @@ class LmdbSetSemanticsOptimizerTest {
 	}
 
 	private static QueryRoot optimizeSetSemantics(TupleExpr tupleExpr) {
+		return optimizeSetSemantics(tupleExpr, false);
+	}
+
+	private static QueryRoot optimizeSetSemantics(TupleExpr tupleExpr, boolean booleanResult) {
 		QueryRoot root = new QueryRoot(tupleExpr);
-		new LmdbSetSemanticsOptimizer().optimize(root, null, null);
+		new LmdbSetSemanticsOptimizer(booleanResult).optimize(root, null, null);
 		return root;
 	}
 

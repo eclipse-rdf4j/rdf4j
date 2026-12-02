@@ -44,6 +44,8 @@ import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsView;
 
 /** Bounded packed adapter whose lifetime owns one generation-consistent mapped statistics view. */
 final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
+	static final String ESTIMATE_QUALITY_METRIC = "plannedFrontierEstimateQuality";
+
 	private static final int MAXIMUM_MAPPED_EVIDENCE_STATES = 8_192;
 	private static final long MAPPED_EVIDENCE_ARENA_BYTES = 4L * 1024L * 1024L;
 	private static final int MAPPED_EVIDENCE_SEED_VERSION = 2;
@@ -647,7 +649,8 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		states[stateId] = new MappedEvidenceState(relations.length == 0 ? EMPTY_RELATIONS : relations.clone(),
 				evidenceSummary(output),
 				output.estimateSource(), output.estimateFusion(), semanticProof,
-				bindingSource, originatingLeft, appendedFactor, rowExtent(output));
+				bindingSource, originatingLeft, appendedFactor, rowExtent(output),
+				output.plannedDoubleMetric(ESTIMATE_QUALITY_METRIC, Double.NaN));
 		attachExistingState(output, stateId);
 	}
 
@@ -785,7 +788,7 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		if (guarantee == EvidenceGuarantee.SCALAR_FALLBACK || guarantee == null) {
 			return new EvidenceStateSummary(pointRows, lowerRows, upperRows, 0.0d,
 					EvidenceIntervalKind.HEURISTIC, Double.POSITIVE_INFINITY, 0.0d, 0.0d, 0.0d,
-					pointRows == 0.0d ? 0.0d : 1.0d, upperRows, EvidenceGuarantee.SCALAR_FALLBACK,
+					pointRows == 0.0d ? 0.0d : 1.0d, Double.POSITIVE_INFINITY, EvidenceGuarantee.SCALAR_FALLBACK,
 					pointRows == 0.0d ? EvidenceZeroStatus.UNRESOLVED : EvidenceZeroStatus.POSITIVE,
 					"mapped_statistics_scalar_fallback");
 		}
@@ -809,6 +812,9 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 		output.putPlannedDoubleMetric("plannedFrontierLowerRows", summary.lowerRows());
 		output.putPlannedDoubleMetric("plannedFrontierUpperRows", summary.upperRows());
 		output.putPlannedDoubleMetric("plannedFrontierConfidence", summary.confidence());
+		if (Double.isFinite(state.estimateQuality())) {
+			output.putPlannedDoubleMetric(ESTIMATE_QUALITY_METRIC, state.estimateQuality());
+		}
 	}
 
 	private static byte rowExtent(PackedCostEstimate output) {
@@ -841,7 +847,7 @@ final class LmdbFrontierStatisticsCostSession implements PackedCostSession {
 
 	private record MappedEvidenceState(int[] relations, EvidenceStateSummary summary, String estimateSource,
 			String estimateFusion, int semanticProof, int bindingSource, int originatingLeft, int appendedFactor,
-			byte rowExtent) {
+			byte rowExtent, double estimateQuality) {
 		boolean bindingOnly() {
 			return semanticProof == 0 && bindingSource != 0;
 		}

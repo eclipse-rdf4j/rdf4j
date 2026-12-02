@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategyFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlannerLimits;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.base.SailClosable;
@@ -95,13 +96,24 @@ class LmdbPlanQualityPopulationContractTest {
 	void benchmarkMatchingBothAdapterRequiresBothBag(boolean nativeEvaluation, @TempDir Path root) {
 		try (Fixture fixture = new Fixture(root, nativeEvaluation)) {
 			fixture.assertInitialOrdinaryBags();
-			try (SailRepositoryConnection connection = fixture.repository.getConnection();
-					LmdbBenchmarkPlanQualityAudit intendedBoth = BenchmarkPopulationAdapter.prepare(fixture.store,
-							connection, QUERY, true)) {
-				// The proposed adapter contract is BOTH. The unchanged helper intentionally returns only A.
-				// This is a missing test-harness capability, not a production query correctness allegation.
-				assertAllAlternatives(intendedBoth, Map.of(A, 1L, B, 1L),
-						"proposed benchmark-matching BOTH adapter; legacy EXPLICIT delegate is the baseline");
+			try (SailRepositoryConnection connection = fixture.repository.getConnection()) {
+				var benchmarkQuery = connection.prepareTupleQuery(QueryLanguage.SPARQL, QUERY, null);
+				assertTrue(benchmarkQuery.getIncludeInferred());
+				try (var audit = LmdbBenchmarkPlanQualityAudit.prepare(fixture.store, benchmarkQuery, TIMEOUT_SECONDS,
+						0, PackedPlannerLimits.DEFAULT_MAX_RETAINED_BYTES)) {
+					assertAllAlternatives(audit, Map.of(A, 1L, B, 1L), "benchmark BOTH audit");
+				}
+				benchmarkQuery.setIncludeInferred(false);
+				try (var audit = LmdbBenchmarkPlanQualityAudit.prepare(fixture.store, benchmarkQuery, TIMEOUT_SECONDS,
+						0, PackedPlannerLimits.DEFAULT_MAX_RETAINED_BYTES)) {
+					assertAllAlternatives(audit, Map.of(A, 1L), "benchmark EXPLICIT audit");
+				}
+				benchmarkQuery.setIncludeInferred(true);
+				benchmarkQuery.setBinding("s", B);
+				try (var audit = LmdbBenchmarkPlanQualityAudit.prepare(fixture.store, benchmarkQuery, TIMEOUT_SECONDS,
+						0, PackedPlannerLimits.DEFAULT_MAX_RETAINED_BYTES)) {
+					assertAllAlternatives(audit, Map.of(B, 1L), "benchmark BOTH audit with initial binding");
+				}
 			}
 		}
 	}
@@ -276,16 +288,6 @@ class LmdbPlanQualityPopulationContractTest {
 
 	private static void receipt(String label, String fields) {
 		System.out.println("AUDIT_POPULATION_RECEIPT " + label + ";" + fields);
-	}
-
-	/** Proposed capability adapter; the baseline intentionally has only the current EXPLICIT delegate. */
-	static final class BenchmarkPopulationAdapter {
-		static LmdbBenchmarkPlanQualityAudit prepare(LmdbStore store, SailRepositoryConnection connection,
-				String query, boolean includeInferred) {
-			receipt("adapter-request", "includeInferred=" + includeInferred
-					+ ";baselineDelegate=legacy-explicit;actualOwnerNotExposedByLegacyHelper=true");
-			return LmdbBenchmarkPlanQualityAudit.prepare(store, connection, query, TIMEOUT_SECONDS, 0);
-		}
 	}
 
 	static final class Fixture implements AutoCloseable {

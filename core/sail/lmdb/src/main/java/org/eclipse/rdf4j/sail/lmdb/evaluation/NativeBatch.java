@@ -113,6 +113,11 @@ final class NativeBatch {
 interface BatchCursor extends AutoCloseable {
 	int fill(NativeBatch batch) throws IOException;
 
+	/** A lazy proposal can execute a different implementation after it opens. */
+	default boolean usedFallback() {
+		return false;
+	}
+
 	@Override
 	void close();
 }
@@ -394,6 +399,11 @@ final class FilterBatchCursor implements WeightedBatchCursor {
 			arg = new FilterBatchCursor(arg, filter.filter, row, filter.mask);
 		}
 		return arg;
+	}
+
+	@Override
+	public boolean usedFallback() {
+		return arg.usedFallback();
 	}
 
 	@Override

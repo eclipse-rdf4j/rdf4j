@@ -793,11 +793,8 @@ final class LmdbPackedCostModel
 		}
 		if (mappedJoin != null && transitionRows) {
 			output.setEstimateProvenance(mappedJoin.source(), "frontier_v2_mapped_join");
-			output.setEvidenceGuarantee(EvidenceGuarantee.MEASURE_UNBIASED);
-			annotateMappedStatistics(output);
-			output.putPlannedDoubleMetric("plannedFrontierLowerRows", mappedJoin.lowerRows());
-			output.putPlannedDoubleMetric("plannedFrontierUpperRows", mappedJoin.upperRows());
-			output.putPlannedDoubleMetric("plannedFrontierConfidence", mappedJoin.confidence());
+			// Mapped join intervals express estimator uncertainty. The result carries no sampling-design proof.
+			annotateMappedJoinEvidence(output, mappedJoin.lowerRows(), mappedJoin.upperRows(), mappedJoin.confidence());
 		}
 		if (mappedTransition.finiteDomainSelected()
 				&& mappedFiniteDomain.distinctLookupBindings() >= 0.0d) {
@@ -2215,11 +2212,8 @@ final class LmdbPackedCostModel
 					: finiteDomain.pointRows();
 			output.setContextualRows(finiteDomain.pointRows(), workRows);
 			output.setEstimateProvenance(finiteDomain.source(), "frontier_v2_mapped_finite_domain_join");
-			output.setEvidenceGuarantee(EvidenceGuarantee.MEASURE_UNBIASED);
-			annotateMappedStatistics(output);
-			output.putPlannedDoubleMetric("plannedFrontierLowerRows", finiteDomain.lowerRows());
-			output.putPlannedDoubleMetric("plannedFrontierUpperRows", finiteDomain.upperRows());
-			output.putPlannedDoubleMetric("plannedFrontierConfidence", finiteDomain.confidence());
+			annotateMappedJoinEvidence(output, finiteDomain.lowerRows(), finiteDomain.upperRows(),
+					finiteDomain.confidence());
 			return true;
 		}
 		if (output.evidenceGuarantee() == EvidenceGuarantee.DATABASE_EXACT) {
@@ -2270,7 +2264,8 @@ final class LmdbPackedCostModel
 	private static MappedRowsEstimate mappedEstimate(PackedCostEstimate output) {
 		double lowerRows = output.plannedDoubleMetric("plannedFrontierLowerRows", Double.NaN);
 		double upperRows = output.plannedDoubleMetric("plannedFrontierUpperRows", Double.NaN);
-		double confidence = output.plannedDoubleMetric("plannedFrontierConfidence", Double.NaN);
+		double confidence = output.plannedDoubleMetric(LmdbFrontierStatisticsCostSession.ESTIMATE_QUALITY_METRIC,
+				output.plannedDoubleMetric("plannedFrontierConfidence", Double.NaN));
 		return output.estimateSource() != null
 				&& finiteNonNegative(output.outputRows())
 				&& finiteNonNegative(lowerRows)
@@ -2281,6 +2276,16 @@ final class LmdbPackedCostModel
 						? new MappedRowsEstimate(output.outputRows(), Math.min(output.outputRows(), lowerRows),
 								upperRows, confidence, output.estimateSource())
 						: null;
+	}
+
+	private void annotateMappedJoinEvidence(PackedCostEstimate output, double lowerRows, double upperRows,
+			double estimateQuality) {
+		output.setEvidenceGuarantee(EvidenceGuarantee.SCALAR_FALLBACK);
+		annotateMappedStatistics(output);
+		output.putPlannedDoubleMetric("plannedFrontierLowerRows", lowerRows);
+		output.putPlannedDoubleMetric("plannedFrontierUpperRows", upperRows);
+		output.putPlannedDoubleMetric("plannedFrontierConfidence", 0.0d);
+		output.putPlannedDoubleMetric(LmdbFrontierStatisticsCostSession.ESTIMATE_QUALITY_METRIC, estimateQuality);
 	}
 
 	private List<TupleExpr> mappedStatementFactors(PackedQueryView query, int[] relationIds) {
@@ -3573,9 +3578,9 @@ final class LmdbPackedCostModel
 	}
 
 	/**
-	 * Rebuild only the input operators on which the native witness may run. The packed frame is in physical
-	 * preorder. Its logical source supplies every FILTER expression, alias and finite-domain row. A plain MINUS
-	 * deliberately stays opaque: it can own a materialized compatibility table in the selected physical recipe.
+	 * Rebuild only the input operators on which the native witness may run. The packed frame is in physical preorder.
+	 * Its logical source supplies every FILTER expression, alias and finite-domain row. A plain MINUS deliberately
+	 * stays opaque: it can own a materialized compatibility table in the selected physical recipe.
 	 */
 	private LmdbDistinctWitnessGroupArm distinctWitnessGroupArm(PackedQueryView query, int relationId, Group group,
 			PackedPhysicalInput input) {
@@ -3592,7 +3597,8 @@ final class LmdbPackedCostModel
 					&& (id == 0 || query.isInnerJoin(id) && query.graphDomain(id).allowsNativeEvidence())) {
 				continue;
 			}
-			if (id <= 0 || input.operatorTag(i) != query.operatorTag(id) || !query.graphDomain(id).allowsNativeEvidence()) {
+			if (id <= 0 || input.operatorTag(i) != query.operatorTag(id)
+					|| !query.graphDomain(id).allowsNativeEvidence()) {
 				return null;
 			}
 			if (query.isBindingSetAssignment(id)) {
@@ -3651,10 +3657,12 @@ final class LmdbPackedCostModel
 		var termDomain = datasetUsesStoreDefaults ? termDomainGroupArm(query, relationId, group, frame,
 				output.outputRows()) : null;
 		var witness = distinctWitnessGroupArm(query, relationId, group, frame);
-		boolean structuralInput = contextCount || termDomain != null || witness != null || (selectedStoredSpine(query, relationId, frame)
-				|| selectedTypeMatrixInput(query, relationId, frame, group))
-				&& statementIndexes.reserveOptional(2L * frame.size())
-				&& statementIndexes.reserveRowRequest(8192L) && LmdbStructuralGroupProgram.isRegisteredShape(group);
+		boolean structuralInput = contextCount || termDomain != null || witness != null
+				|| (selectedStoredSpine(query, relationId, frame)
+						|| selectedTypeMatrixInput(query, relationId, frame, group))
+						&& statementIndexes.reserveOptional(2L * frame.size())
+						&& statementIndexes.reserveRowRequest(8192L)
+						&& LmdbStructuralGroupProgram.isRegisteredShape(group);
 		var program = structuralInput
 				? LmdbGroupDecisionProgram.prepareSelectedStructural(group, context.leftInputRows(),
 						output.outputRows(),
@@ -3667,7 +3675,8 @@ final class LmdbPackedCostModel
 		if (structuralInput && evaluationStrategy instanceof LmdbNativeEvaluationStrategy nativeStrategy) {
 			var structural = nativeStrategy.structuralGroupDecision(group, program, frontierStatementSource,
 					frame.objective(0),
-					statementIndexes::reserveRankedComparison, termDomain, witness, contextCount, datasetUsesStoreDefaults);
+					statementIndexes::reserveRankedComparison, termDomain, witness, contextCount,
+					datasetUsesStoreDefaults);
 			if (structural != null) {
 				var operations = structural.operations(program.groupRows());
 				if (structural.consumesChild()) {

@@ -651,7 +651,8 @@ final class FrontierCenterIndex {
 					row = afterCenter(centers, row, shard.rowCount(), center);
 				}
 				if (FrontierStatisticsHash.centerPriority(lane, center) > threshold
-						|| priorLeft != null && containsCenter(priorLeft, probe.leftComponent(), center)) {
+						|| priorLeft != null
+								&& containsDriverCenter(priorLeft, probe.left(), probe.leftComponent(), center)) {
 					continue;
 				}
 				estimateContribution(probe, lane, center, leftDegree, rightDegree, contribution);
@@ -771,12 +772,22 @@ final class FrontierCenterIndex {
 		return overlap;
 	}
 
-	private boolean containsCenter(FrontierStatisticsShardDescriptor descriptor, int component, long center)
-			throws IOException {
+	private boolean containsDriverCenter(FrontierStatisticsShardDescriptor descriptor, FrontierLeafProbe driver,
+			int component, long center) throws IOException {
 		FrontierStatisticsShard shard = shards.get(descriptor.shardId());
 		FrontierStatisticsShard.ColumnReader centers = shard.column(component);
 		long row = lowerBound(centers, shard.rowCount(), center);
-		return row < shard.rowCount() && centers.value(row) == center;
+		if (shard.columnCount() != 6 || (driver.boundMask() & FrontierLeafProbe.PREDICATE) == 0) {
+			return row < shard.rowCount() && centers.value(row) == center;
+		}
+		// The prior plane only visited centers present in the driver's predicate posting.
+		var predicates = shard.column(1);
+		while (row < shard.rowCount() && centers.value(row) == center) {
+			if (predicates.value(row++) == driver.predicateId()) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean matches(FrontierStatisticsShard shard, long row, FrontierLeafProbe probe)

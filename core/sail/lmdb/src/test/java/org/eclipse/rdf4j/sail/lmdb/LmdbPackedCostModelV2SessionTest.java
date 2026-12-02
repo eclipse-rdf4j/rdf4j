@@ -676,6 +676,9 @@ class LmdbPackedCostModelV2SessionTest {
 			assertEquals(guarantee, detached.guarantee(stateOrdinal));
 			assertEquals(Math.min(rows, 10.0d), detached.summary(stateOrdinal).lowerRows(), 0.0d);
 			assertEquals(40.0d, detached.summary(stateOrdinal).upperRows(), 0.0d);
+			if (guarantee == EvidenceGuarantee.SCALAR_FALLBACK) {
+				assertEquals(Double.POSITIVE_INFINITY, detached.summary(stateOrdinal).certifiedUpperBound());
+			}
 		}
 	}
 
@@ -1402,6 +1405,11 @@ class LmdbPackedCostModelV2SessionTest {
 
 		assertEquals(20.0d, estimate.outputRows(), 0.0d);
 		assertEquals("frontier-v2-omni-star", estimate.estimateSource());
+		assertEquals(EvidenceGuarantee.SCALAR_FALLBACK, estimate.evidenceGuarantee(),
+				"the star estimate does not certify an unbiased sampling design");
+		assertEquals(0.0d, estimate.plannedDoubleMetric("plannedFrontierConfidence", Double.NaN));
+		assertEquals(0.90d, estimate.plannedDoubleMetric(
+				LmdbFrontierStatisticsCostSession.ESTIMATE_QUALITY_METRIC, Double.NaN));
 		ArgumentCaptor<FrontierJoinProgram> program = ArgumentCaptor.forClass(FrontierJoinProgram.class);
 		verify(statistics).estimateSubgraph(eq(SNAPSHOT_EPOCH), program.capture());
 		int centerClass = program.getValue().variableClass(0, 0);

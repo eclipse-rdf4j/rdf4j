@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -110,6 +111,160 @@ public class LmdbNativeLeapfrogJoinTest {
 	public void tearDown() {
 		if (repository != null) {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	void frontierBuffersObeyQueryMemoryAndKeepTheResultBag() {
+		openRepositoryWithDuplicateEdges();
+		List<String> expected = rowsWithNativeEngine(TRIANGLE, false);
+		assertThat(expected).isNotEmpty();
+		String direct = System.getProperty(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		try {
+			System.setProperty(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY, "false");
+			var ample = LmdbQueryMemoryManager.createForTesting(64_000, 64_000);
+			LmdbNativeHashJoin.queryMemoryOverride = ample;
+			assertThat(rowsWithNativeEngine(TRIANGLE, true, WCOJ_STRATEGY))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(ample.peakUsedBytes()).as("charged frontier arrays").isPositive();
+			assertThat(ample.usedBytes()).as("frontier bytes after close").isZero();
+
+			var tight = LmdbQueryMemoryManager.createForTesting(1, 1);
+			LmdbNativeHashJoin.queryMemoryOverride = tight;
+			long opens = LmdbNativeLeapfrogJoin.OPENED.get();
+			long scans = LmdbNativeLeapfrogJoin.FRONTIERS_SCANNED.get();
+			assertThat(rowsWithNativeEngine(TRIANGLE, true, WCOJ_STRATEGY))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeLeapfrogJoin.OPENED.get()).isGreaterThan(opens);
+			assertThat(LmdbNativeLeapfrogJoin.FRONTIERS_SCANNED.get())
+					.as("materialized scans require a reservation")
+					.isEqualTo(scans);
+			assertThat(tight.usedBytes()).as("frontier bytes after a refusal").isZero();
+		} finally {
+			restore(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY, direct);
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+		}
+	}
+
+	@Test
+	void memoryRefusalAfterFirstResultPreservesPrefixProgress() {
+		openRepository();
+		var memory = LmdbQueryMemoryManager.createForTesting(64_000, 64_000);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		String nativeEnabled = System.getProperty(NATIVE_FLAG);
+		String threads = System.getProperty(PARALLEL_THREADS_PROPERTY);
+		String direct = System.getProperty(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY);
+		try {
+			LmdbNativeHashJoin.queryMemoryOverride = memory;
+			System.setProperty(NATIVE_FLAG, "true");
+			System.setProperty(PARALLEL_THREADS_PROPERTY, "1");
+			System.setProperty(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY, "false");
+			List<String> expected = rowsWithNativeEngine(TRIANGLE, true, WCOJ_STRATEGY);
+			assertThat(expected).hasSizeGreaterThan(1);
+			List<String> actual = new ArrayList<>();
+			try (var connection = repository.getConnection()) {
+				var query = (SailTupleQuery) connection.prepareTupleQuery(TRIANGLE);
+				query.setForcedLmdbExecutionStrategy(WCOJ_STRATEGY);
+				try (var results = query.evaluate(); var competingQuery = memory.openQuery()) {
+					actual.add(rowText(results.next()));
+					assertThat(memory.usedBytes()).as("first row retains its live buffered prefix").isPositive();
+					long refusals = LmdbNativeLeapfrogJoin.FRONTIER_MEMORY_REFUSALS.get();
+					try (var occupied = competingQuery.reserve(memory.maxBytes() - memory.usedBytes(), null)) {
+						assertThat(occupied).isNotNull();
+						while (results.hasNext()) {
+							actual.add(rowText(results.next()));
+						}
+						assertThat(LmdbNativeLeapfrogJoin.FRONTIER_MEMORY_REFUSALS.get()).isGreaterThan(refusals);
+					}
+				}
+			}
+			assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(NATIVE_FLAG, nativeEnabled);
+			restore(PARALLEL_THREADS_PROPERTY, threads);
+			restore(LmdbNativeLeapfrogJoin.DIRECT_FRONTIERS_PROPERTY, direct);
+		}
+	}
+
+	@Test
+	void parallelExchangeDeclinesWhenItsPagesDoNotFit() {
+		openRepository();
+		List<String> expected = rowsWithNativeEngine(TRIANGLE, false);
+		var prior = LmdbNativeHashJoin.queryMemoryOverride;
+		String threads = System.getProperty(PARALLEL_THREADS_PROPERTY);
+		String minimum = System.getProperty(LmdbNativeLeapfrogJoin.PARALLEL_MIN_CANDIDATES_PROPERTY);
+		try {
+			System.setProperty(PARALLEL_THREADS_PROPERTY, "4");
+			System.setProperty(LmdbNativeLeapfrogJoin.PARALLEL_MIN_CANDIDATES_PROPERTY, "1");
+			var ample = LmdbQueryMemoryManager.createForTesting(1 << 20, 1 << 20);
+			LmdbNativeHashJoin.queryMemoryOverride = ample;
+			long parallelRuns = LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get();
+			assertThat(rowsWithNativeEngine(TRIANGLE, true, WCOJ_STRATEGY))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get()).isGreaterThan(parallelRuns);
+			assertThat(ample.usedBytes()).isZero();
+
+			var tight = LmdbQueryMemoryManager.createForTesting(16_384, 16_384);
+			LmdbNativeHashJoin.queryMemoryOverride = tight;
+			parallelRuns = LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get();
+			long refusals = LmdbNativeLeapfrogJoin.FRONTIER_MEMORY_REFUSALS.get();
+			assertThat(rowsWithNativeEngine(TRIANGLE, true, WCOJ_STRATEGY))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(LmdbNativeLeapfrogJoin.PARALLEL_RUNS.get()).isEqualTo(parallelRuns);
+			assertThat(LmdbNativeLeapfrogJoin.FRONTIER_MEMORY_REFUSALS.get()).isEqualTo(refusals);
+			assertThat(tight.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = prior;
+			restore(PARALLEL_THREADS_PROPERTY, threads);
+			restore(LmdbNativeLeapfrogJoin.PARALLEL_MIN_CANDIDATES_PROPERTY, minimum);
+		}
+	}
+
+	@Test
+	void partiallyBoundTriangleChecksEveryEdge() {
+		repository = new SailRepository(new LmdbStore(dataDir,
+				new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)));
+		try (var connection = repository.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI a = vf.createIRI("urn:a");
+			IRI b = vf.createIRI("urn:b");
+			IRI d = vf.createIRI("urn:d");
+			IRI n = vf.createIRI("urn:n:0");
+			IRI z = vf.createIRI("urn:z");
+			IRI p = vf.createIRI("urn:p");
+			IRI q = vf.createIRI("urn:q");
+			IRI r = vf.createIRI("urn:r");
+			connection.begin();
+			connection.add(b, q, z);
+			connection.add(z, r, a);
+			connection.add(a, p, d);
+			connection.add(d, p, b);
+			connection.add(n, p, n);
+			connection.add(n, q, n);
+			connection.add(n, r, n);
+			connection.commit();
+			String query = """
+					SELECT ?a ?b ?c WHERE {
+					  VALUES (?a ?b) { (<urn:a> <urn:b>) (<urn:b> <urn:a>) }
+					  ?a <urn:p> ?b . ?b <urn:q> ?c . ?c <urn:r> ?a .
+					}
+					""";
+			assertThat(rowsWithNativeEngine(query, false)).isEmpty();
+			long opens = LmdbNativeLeapfrogJoin.OPENED.get();
+			assertThat(rowsWithNativeEngine(query, true, WCOJ_STRATEGY)).isEmpty();
+			assertThat(LmdbNativeLeapfrogJoin.OPENED.get()).isGreaterThan(opens);
+
+			connection.add(a, p, b, vf.createIRI("urn:graph1"));
+			connection.add(a, p, b, vf.createIRI("urn:graph2"));
+			String duplicatePrefix = query.replace("(<urn:b> <urn:a>)", "(<urn:b> <urn:a>) (<urn:a> <urn:b>)");
+			List<String> expected = rowsWithNativeEngine(duplicatePrefix, false);
+			assertThat(expected).containsExactly("a=urn:a|b=urn:b|c=urn:z", "a=urn:a|b=urn:b|c=urn:z",
+					"a=urn:a|b=urn:b|c=urn:z", "a=urn:a|b=urn:b|c=urn:z");
+			assertThat(rowsWithNativeEngine(duplicatePrefix, true, WCOJ_STRATEGY))
+					.containsExactlyElementsOf(expected);
 		}
 	}
 
@@ -520,11 +675,7 @@ public class LmdbNativeLeapfrogJoinTest {
 				}
 				List<String> rows = new ArrayList<>();
 				for (BindingSet bs : QueryResults.asList(preparedQuery.evaluate())) {
-					rows.add(bs.getBindingNames()
-							.stream()
-							.sorted()
-							.map(name -> name + "=" + bs.getValue(name))
-							.collect(Collectors.joining("|")));
+					rows.add(rowText(bs));
 				}
 				return rows;
 			}
@@ -535,6 +686,14 @@ public class LmdbNativeLeapfrogJoinTest {
 				System.setProperty(NATIVE_FLAG, previous);
 			}
 		}
+	}
+
+	private static String rowText(BindingSet row) {
+		return row.getBindingNames()
+				.stream()
+				.sorted()
+				.map(name -> name + "=" + row.getValue(name))
+				.collect(Collectors.joining("|"));
 	}
 
 	private static void restore(String key, String previous) {

@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.InputBindingContext;
@@ -29,10 +30,12 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.Optimizatio
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanQualityAuditResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlannerLimits;
-import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
+import org.eclipse.rdf4j.sail.base.SailDatasetSnapshot;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
@@ -40,21 +43,23 @@ import org.eclipse.rdf4j.sail.base.SailStore;
 /** Executes one packed plan-quality alternative set against one immutable LMDB read snapshot. */
 public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 
-	private final SailSource branch;
+	private final List<SailSource> branches;
 	private final SailDataset dataset;
 	private final PackedPlanQualityAuditResult auditResult;
 	private final List<QueryEvaluationStep> evaluationSteps;
 	private final List<List<String>> bindingNames;
+	private final BindingSet bindings;
 	private final int maxExecutionTimeSeconds;
 
-	private LmdbBenchmarkPlanQualityAudit(SailSource branch, SailDataset dataset,
+	private LmdbBenchmarkPlanQualityAudit(List<SailSource> branches, SailDataset dataset,
 			PackedPlanQualityAuditResult auditResult, List<QueryEvaluationStep> evaluationSteps,
-			List<List<String>> bindingNames, int maxExecutionTimeSeconds) {
-		this.branch = branch;
+			List<List<String>> bindingNames, BindingSet bindings, int maxExecutionTimeSeconds) {
+		this.branches = List.copyOf(branches);
 		this.dataset = dataset;
 		this.auditResult = auditResult;
 		this.evaluationSteps = List.copyOf(evaluationSteps);
 		this.bindingNames = List.copyOf(bindingNames);
+		this.bindings = new QueryBindingSet(bindings);
 		this.maxExecutionTimeSeconds = maxExecutionTimeSeconds;
 	}
 
@@ -68,18 +73,37 @@ public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 			String query, int maxExecutionTimeSeconds, int dominatedSamplesPerStratum, long maxRetainedBytes) {
 		SailTupleQuery tupleQuery = connection.prepareTupleQuery(QueryLanguage.SPARQL, query, null);
 		tupleQuery.setIncludeInferred(false);
-		tupleQuery.setMaxExecutionTime(maxExecutionTimeSeconds);
+		return prepare(store, tupleQuery, maxExecutionTimeSeconds, dominatedSamplesPerStratum, maxRetainedBytes);
+	}
+
+	/** Uses the same dataset selection and statement population as the prepared benchmark query. */
+	public static LmdbBenchmarkPlanQualityAudit prepare(LmdbStore store, SailTupleQuery tupleQuery,
+			int maxExecutionTimeSeconds, int dominatedSamplesPerStratum, long maxRetainedBytes) {
 		TupleExpr tupleExpr = tupleQuery.getParsedQuery().getTupleExpr().clone();
 		if (!(tupleExpr instanceof QueryRoot)) {
 			tupleExpr = new QueryRoot(tupleExpr);
 		}
 
 		SailStore sailStore = store.getSailStore();
-		SailSource branch = null;
+		List<SailSource> branches = new ArrayList<>(2);
+		List<SailDataset> datasets = new ArrayList<>(2);
 		SailDataset dataset = null;
 		try {
-			branch = sailStore.getExplicitSailSource().fork();
-			dataset = branch.dataset(store.getDefaultIsolationLevel());
+			var level = store.getDefaultIsolationLevel();
+			SailSource explicitRoot = sailStore.getExplicitSailSource();
+			try (var admission = explicitRoot.beginDatasetAcquisition(level);
+					var snapshot = SailDatasetSnapshot.open()) {
+				if (tupleQuery.getIncludeInferred()) {
+					SailSource inferred = sailStore.getInferredSailSource().fork();
+					branches.add(inferred);
+					datasets.add(inferred.dataset(level));
+				}
+				SailSource explicit = explicitRoot.fork();
+				branches.add(explicit);
+				datasets.add(explicit.dataset(level));
+				dataset = datasets.size() == 2 ? SailDatasetReadComposition.union(datasets.get(0), datasets.get(1))
+						: datasets.get(0);
+			}
 			SailDatasetTripleTermSource tripleSource = new SailDatasetTripleTermSource(sailStore.getValueFactory(),
 					dataset);
 			EvaluationStatistics statistics = sailStore.getEvaluationStatistics();
@@ -96,11 +120,19 @@ public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 				evaluationSteps.add(strategy.precompile(alternative.plan()));
 				bindingNames.add(List.copyOf(alternative.plan().getBindingNames()));
 			});
-			return new LmdbBenchmarkPlanQualityAudit(branch, dataset, auditResult, evaluationSteps, bindingNames,
-					maxExecutionTimeSeconds);
+			return new LmdbBenchmarkPlanQualityAudit(branches, dataset, auditResult, evaluationSteps, bindingNames,
+					tupleQuery.getBindings(), maxExecutionTimeSeconds);
 		} catch (RuntimeException | Error failure) {
-			closeQuietly(dataset);
-			closeQuietly(branch);
+			if (dataset != null) {
+				closeResource(failure, dataset);
+			} else {
+				for (SailDataset acquired : datasets.reversed()) {
+					closeResource(failure, acquired);
+				}
+			}
+			for (SailSource branch : branches.reversed()) {
+				closeResource(failure, branch);
+			}
 			throw failure;
 		}
 	}
@@ -119,7 +151,7 @@ public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 
 	public CloseableIteration<BindingSet> evaluate(int alternativeIndex) {
 		CloseableIteration<BindingSet> result = evaluationSteps.get(alternativeIndex)
-				.evaluate(EmptyBindingSet.getInstance());
+				.evaluate(bindings);
 		if (maxExecutionTimeSeconds > 0) {
 			return new QueryInterruptIteration(result, 1_000L * maxExecutionTimeSeconds);
 		}
@@ -128,23 +160,15 @@ public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 
 	@Override
 	public void close() {
-		RuntimeException failure = null;
-		try {
-			dataset.close();
-		} catch (RuntimeException e) {
-			failure = e;
+		Throwable failure = closeResource(null, dataset);
+		for (SailSource branch : branches.reversed()) {
+			failure = closeResource(failure, branch);
 		}
-		try {
-			branch.close();
-		} catch (RuntimeException e) {
-			if (failure == null) {
-				failure = e;
-			} else {
-				failure.addSuppressed(e);
-			}
+		if (failure instanceof Error error) {
+			throw error;
 		}
-		if (failure != null) {
-			throw failure;
+		if (failure instanceof RuntimeException exception) {
+			throw exception;
 		}
 	}
 
@@ -166,14 +190,18 @@ public final class LmdbBenchmarkPlanQualityAudit implements AutoCloseable {
 						});
 	}
 
-	private static void closeQuietly(AutoCloseable closeable) {
-		if (closeable == null) {
-			return;
-		}
+	private static Throwable closeResource(Throwable failure, SailClosable closeable) {
 		try {
 			closeable.close();
-		} catch (Exception ignored) {
+		} catch (RuntimeException | Error cleanup) {
+			if (failure == null) {
+				return cleanup;
+			}
+			if (failure != cleanup) {
+				failure.addSuppressed(cleanup);
+			}
 		}
+		return failure;
 	}
 
 	private static final class QueryInterruptIteration extends TimeLimitIteration<BindingSet> {

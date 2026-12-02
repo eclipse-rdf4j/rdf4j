@@ -1053,6 +1053,39 @@ class FrontierStatisticsBuilderTest {
 	}
 
 	@Test
+	void progressiveOmniWeightsTheCandidateCellItScans(@TempDir Path directory) throws Exception {
+		ArrayList<long[]> rows = new ArrayList<>();
+		for (int i = 0; i < 1_376; i++) {
+			rows.add(new long[] { 10_000L + i, i < 32 || i >= 128 ? 1 : 2, i < 128 ? 50_000 : 50_001, 0 });
+		}
+		long mib = 1L << 20;
+		FrontierStatisticsBuildConfig config = new FrontierStatisticsBuildConfig(64 * mib, 8 * mib,
+				16 * mib, 16 * mib, 16 * mib, 8 * mib, mib, 4, 2, 256, 3, 128, 128, 0.0d, 4, 1024, 16, 8);
+		FrontierStatisticsHeapGovernor governor = new FrontierStatisticsHeapGovernor(
+				256 * mib, 32 * mib, 64 * mib, 32 * mib);
+		var manifest = FrontierStatisticsBuilder.build(directory, 1L, -1L,
+				new SyntheticSnapshot(1L, rows, List.of()), governor, config);
+		Map<Integer, FrontierStatisticsShard> shards = new HashMap<>();
+		try {
+			for (var descriptor : manifest.shards()) {
+				shards.put(descriptor.shardId(),
+						FrontierStatisticsShard.open(directory.resolve(descriptor.fileName())));
+			}
+			var index = new FrontierOmniIndex(manifest, shards);
+			var probe = new FrontierLeafProbe(FrontierLeafProbe.EXPLICIT,
+					FrontierLeafProbe.PREDICATE | FrontierLeafProbe.OBJECT, 0L, 1L, 50_000L, 0L);
+			var estimate = index.estimateLeaf(probe, new FrontierOmniIndex.Scratch());
+			assertEquals(FrontierFallbackReason.NONE, estimate.fallbackReason());
+			assertTrue(estimate.pointRows() >= 16.0d && estimate.pointRows() <= 64.0d, estimate::toString);
+			assertTrue(estimate.lowerRows() <= 32.0d && estimate.upperRows() >= 32.0d, estimate::toString);
+		} finally {
+			for (FrontierStatisticsShard shard : shards.values()) {
+				shard.close();
+			}
+		}
+	}
+
+	@Test
 	void mappedOmniStopsAtTheFirstStrongPriorityTier(@TempDir Path directory) throws Exception {
 		SyntheticSnapshot snapshot = correlatedSnapshot();
 		FrontierStatisticsBuildConfig config = FrontierStatisticsBuildConfig.testing(
@@ -1615,6 +1648,33 @@ class FrontierStatisticsBuilderTest {
 			service.publish(signedOnly);
 			assertEquals(3.0d, service.estimateProjectedDistinct(11L, oneFreeSubject, 0), 0.0d,
 					"one free term identifies one statement per key even when sampling overlays are unavailable");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void projectedDistinctKeepsCensusTermsAtUnitWeightAcrossPlanes(boolean overlap, @TempDir Path directory)
+			throws Exception {
+		ArrayList<long[]> explicit = new ArrayList<>();
+		ArrayList<long[]> inferred = new ArrayList<>();
+		for (int i = 0; i < 100; i++) {
+			explicit.add(new long[] { 10_000L + i, 1L, 50_000L, 0L });
+		}
+		for (int i = 0; i < 1_000; i++) {
+			inferred.add(new long[] { overlap ? 10_000L : 20_000L, 100L + i, 50_000L, 0L });
+		}
+		long mib = 1L << 20;
+		FrontierStatisticsBuildConfig config = new FrontierStatisticsBuildConfig(64 * mib, 8 * mib,
+				16 * mib, 16 * mib, 16 * mib, 8 * mib, mib, 4, 2, 256, 3, 100, 100, 0.0d, 4, 1024, 16, 8);
+		FrontierStatisticsHeapGovernor governor = new FrontierStatisticsHeapGovernor(
+				256 * mib, 32 * mib, 64 * mib, 32 * mib);
+		SyntheticSnapshot snapshot = new SyntheticSnapshot(1L, explicit, inferred);
+		FrontierStatisticsManifest manifest = FrontierStatisticsBuilder.build(
+				directory, 1L, -1L, snapshot, governor, config);
+		try (LmdbStatisticsService service = openPublished(directory, governor, 1024 * mib, 60_000L, manifest)) {
+			FrontierLeafProbe probe = new FrontierLeafProbe(
+					FrontierLeafProbe.BOTH_PLANES, FrontierLeafProbe.OBJECT, 0L, 0L, 50_000L, 0L);
+			assertEquals(overlap ? 100.0d : 101.0d, service.estimateProjectedDistinct(1L, probe, 0), 0.001d);
 		}
 	}
 

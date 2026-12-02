@@ -28,8 +28,19 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.Distinct;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Reduced;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PlanningMetrics;
@@ -122,7 +133,8 @@ public final class PackedCascadesPlanner {
 						limits.providerWorkLimit(), refinement, PackedPlannerLimits.SearchTier.DETACHED_AUTO);
 			}
 		}
-		PackedPlanningResult refreshed = optimizeWithCache(source, limits,
+		PackedPlanningResult refreshed = optimizeWithCache(
+				withRequiredOutputOrder(source, request.optimizationGoal(), request.semanticsCodec()), limits,
 				exploreReorderings(request.optimizationGoal()), Objects.requireNonNull(cache, "cache"),
 				Objects.requireNonNull(context, "context"), costModel, rangeProvider, true, request.semanticsCodec());
 		PackedPlanDecisionSummary summary = Objects.requireNonNull(refreshed.decisionSummary(),
@@ -158,7 +170,8 @@ public final class PackedCascadesPlanner {
 			PackedCostModel costModel, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec) {
 		OptimizationGoal request = goal == null ? OptimizationGoal.root(tupleExpr, null) : goal;
-		return optimize(tupleExpr, foregroundLimits(request, costModel),
+		return optimize(withRequiredOutputOrder(tupleExpr, request, semanticsCodec),
+				foregroundLimits(request, costModel),
 				exploreReorderings(request), costModel, rangeProvider, semanticsCodec);
 	}
 
@@ -176,8 +189,10 @@ public final class PackedCascadesPlanner {
 			PackedCostModel costModel) {
 		OptimizationGoal request = goal == null ? OptimizationGoal.root(tupleExpr, null) : goal;
 		Objects.requireNonNull(limits, "limits");
-		return optimize(tupleExpr, request.searchMode() == OptimizationGoal.SearchMode.AUTO ? limits.forAuto() : limits,
-				exploreReorderings(request), costModel, null);
+		PackedStatementPatternSemanticsCodec codec = semanticsCodec(costModel);
+		return optimize(withRequiredOutputOrder(tupleExpr, request, codec),
+				request.searchMode() == OptimizationGoal.SearchMode.AUTO ? limits.forAuto() : limits,
+				exploreReorderings(request), costModel, null, codec);
 	}
 
 	/**
@@ -217,6 +232,7 @@ public final class PackedCascadesPlanner {
 				? limits.forAuto()
 				: limits);
 		PackedSearchBudget.checkCancellation();
+		tupleExpr = withRequiredOutputOrder(tupleExpr, request, semanticsCodec);
 		if (useMandatoryFallback(budget)) {
 			return Objects.requireNonNull(fallbackComputation(tupleExpr, budget, semanticsCodec,
 					dominatedSamplesPerStratum).planQualityAudit(), "plan-quality audit result");
@@ -254,8 +270,60 @@ public final class PackedCascadesPlanner {
 			PackedPlanCache.Context context, PackedCostModel costModel, PackedPredicateRangeProvider rangeProvider,
 			PackedStatementPatternSemanticsCodec semanticsCodec) {
 		OptimizationGoal request = goal == null ? OptimizationGoal.root(tupleExpr, null) : goal;
-		return optimizeWithCache(tupleExpr, foregroundLimits(request, costModel),
+		return optimizeWithCache(withRequiredOutputOrder(tupleExpr, request, semanticsCodec),
+				foregroundLimits(request, costModel),
 				exploreReorderings(request), cache, context, costModel, rangeProvider, false, semanticsCodec);
+	}
+
+	/**
+	 * Make a requested root order part of the executable algebra before encoding or cache lookup. The sort consumes the
+	 * original output, including any slice, and leaves an existing query-level ORDER BY in charge of its sequence.
+	 */
+	private static TupleExpr withRequiredOutputOrder(TupleExpr source, OptimizationGoal goal,
+			PackedStatementPatternSemanticsCodec semanticsCodec) {
+		List<String> keys = goal.requiredProperties().ordering();
+		if (source == null || keys.isEmpty() || !exploreReorderings(goal) || hasExplicitOutputOrder(source)) {
+			return source;
+		}
+		PackedSearchBudget.checkCancellation();
+		Set<String> visible = source.getBindingNames();
+		List<OrderElem> elements = new ArrayList<>(keys.size());
+		for (String key : keys) {
+			int separator = key.lastIndexOf(':');
+			if (separator <= 0) {
+				return source;
+			}
+			String name = key.substring(0, separator);
+			String direction = key.substring(separator + 1);
+			if (!visible.contains(name) || name.startsWith("_const_")
+					|| !("asc".equals(direction) || "desc".equals(direction))) {
+				return source;
+			}
+			elements.add(new OrderElem(Var.of(name), "asc".equals(direction)));
+		}
+		TupleExpr owned = semanticsCodec.cloneWithSemantics(source);
+		TupleExpr output = owned;
+		QueryRoot innermostRoot = null;
+		while (output instanceof QueryRoot root) {
+			innermostRoot = root;
+			output = root.getArg();
+		}
+		Order sort = new Order(output, elements);
+		if (innermostRoot == null) {
+			return sort;
+		}
+		innermostRoot.setArg(sort);
+		return owned;
+	}
+
+	private static boolean hasExplicitOutputOrder(TupleExpr source) {
+		TupleExpr output = source;
+		while (output instanceof QueryRoot || output instanceof Projection || output instanceof Slice
+				|| output instanceof Distinct || output instanceof Reduced || output instanceof Filter
+				|| output instanceof Extension) {
+			output = ((UnaryTupleOperator) output).getArg();
+		}
+		return output instanceof Order;
 	}
 
 	public static PackedPlanningResult optimize(TupleExpr tupleExpr, PackedPlannerLimits limits,
@@ -284,7 +352,8 @@ public final class PackedCascadesPlanner {
 		if (cache == null || context == null) {
 			return optimize(tupleExpr, limits, exploreReorderings, costModel, rangeProvider, semanticsCodec);
 		}
-		context = context.withProjectedDistinctWitness(supportsProjectedWitness(costModel));
+		context = context.withProjectedDistinctWitness(supportsProjectedWitness(costModel))
+				.withPreservedEncounterOrder(!exploreReorderings);
 		PackedSearchBudget budget = new PackedSearchBudget(limits);
 		PackedSearchBudget.checkCancellation();
 		if (!budget.sampleDeadline()) {
@@ -442,7 +511,7 @@ public final class PackedCascadesPlanner {
 				}
 			}
 			Computation computation = null;
-			PackedSearchCheckpoint checkpoint = staleReplayRefused || !compatibleStructuralOwner
+			PackedSearchCheckpoint checkpoint = !exploreReorderings || staleReplayRefused || !compatibleStructuralOwner
 					|| detachedRefresh && !structural.context().equals(context)
 							? null
 							: structural.optimizationDecision().searchCheckpoint();
@@ -1379,6 +1448,10 @@ public final class PackedCascadesPlanner {
 					search.correlatedLatticeReuses());
 			selectedPlan.setDoubleMetricPlanned("optimizer.cascadesCorrelatedSeedResumes",
 					search.correlatedSeedResumes());
+			if (checkpoint != null) {
+				selectedPlan.setStringMetricPlanned("optimizer.planCacheSearchRestore",
+						restored == null ? "fresh-search" : "incumbent-seed");
+			}
 			if (checkpointReplayWorkUnits > 0L) {
 				selectedPlan.setDoubleMetricPlanned("optimizer.planCacheRecostWorkUnits", checkpointReplayWorkUnits);
 			}

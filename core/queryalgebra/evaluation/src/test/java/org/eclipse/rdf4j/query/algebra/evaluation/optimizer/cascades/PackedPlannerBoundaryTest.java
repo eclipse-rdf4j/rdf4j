@@ -20,17 +20,180 @@ import java.util.List;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Order;
+import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.ProjectionElem;
+import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedCascadesPlanner;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanDecisionSummary;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlannerLimits;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanningResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedSearchCompletionStatus;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedStatementPatternSemanticsCodec;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 class PackedPlannerBoundaryTest {
+
+	@Test
+	void enforcesRequiredOrderOnTheRowsProducedByTheInput() {
+		var values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("s"));
+		var factory = SimpleValueFactory.getInstance();
+		values.setBindingSets(List.of(99, 1, 3, 1, 42).stream().<BindingSet>map(number -> {
+			var row = new MapBindingSet();
+			row.addBinding("s", factory.createLiteral(number));
+			return row;
+		}).toList());
+		var slice = new Slice(values, 1, 3);
+		var source = new QueryRoot(slice);
+		var required = PhysicalProperties.builder().ordering(List.of("s:desc")).build();
+
+		var planned = new CascadesPlanner().optimize(source, OptimizationGoal.root(source, required));
+
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		try (var rows = strategy.evaluate(planned.tupleExpr(), EmptyBindingSet.getInstance())) {
+			assertThat(rows.stream().map(row -> row.getValue("s")).toList())
+					.containsExactly(factory.createLiteral(3), factory.createLiteral(1), factory.createLiteral(1));
+		}
+		assertThat(planned.provenance().deliveredProperties().ordering()).containsExactly("s:desc");
+		assertThat(planned.searchStatus().completeness()).isEqualTo(OptimizationCompleteness.COMPLETE);
+		var explicitlyOrdered = new QueryRoot(new Order(slice.clone(), new OrderElem(Var.of("s"), false)));
+		var explicitPlan = new CascadesPlanner().optimize(explicitlyOrdered, OptimizationGoal.root());
+		assertThat(planned.price()).isNotEmpty().isEqualTo(explicitPlan.price());
+		assertThat(source.getArg()).isSameAs(slice);
+		assertThat(slice.getParentNode()).isSameAs(source);
+	}
+
+	@Test
+	void deliveredOrderingComesFromSelectedAlgebra() {
+		var scan = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var goal = OptimizationGoal.exact(PhysicalProperties.builder().ordering(List.of("s:asc")).build());
+		var planner = new CascadesPlanner();
+
+		var unordered = CascadesPlanner.fromPackedResult(goal,
+				PackedCascadesPlanner.optimize(scan, OptimizationGoal.root()));
+		assertThat(unordered.provenance().deliveredProperties().ordering()).isEmpty();
+		assertThat(unordered.searchStatus().completeness()).isEqualTo(OptimizationCompleteness.UNSUPPORTED_SEMANTICS);
+
+		var ordered = planner.optimize(new Order(scan.clone(), new OrderElem(Var.of("s"))), goal);
+		assertThat(ordered.provenance().deliveredProperties().ordering()).containsExactly("s:asc");
+		assertThat(ordered.searchStatus().completeness()).isEqualTo(OptimizationCompleteness.COMPLETE);
+	}
+
+	@Test
+	void incompatibleOrderingCannotReplaceAnExplicitQueryOrderOrExactSequence() {
+		var scan = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var projection = new Projection(new Order(scan.clone(), new OrderElem(Var.of("s"))),
+				new ProjectionElemList(new ProjectionElem("o")));
+		var source = new QueryRoot(new Slice(projection, 1, 3));
+		var ordering = List.of("o:desc");
+		var planner = new CascadesPlanner();
+
+		var explicitlyOrdered = planner.optimize(source,
+				OptimizationGoal.exact(PhysicalProperties.builder().ordering(ordering).build()));
+		assertThat(explicitlyOrdered.tupleExpr()).isEqualTo(source);
+		assertThat(explicitlyOrdered.searchStatus().completeness())
+				.isEqualTo(OptimizationCompleteness.UNSUPPORTED_SEMANTICS);
+
+		var exactSequence = planner.optimize(scan, OptimizationGoal.exact(PhysicalProperties.builder()
+				.ordering(ordering)
+				.observationOrder(PhysicalProperties.ObservationOrder.EXACT_SEQUENCE)
+				.build()));
+		assertThat(exactSequence.tupleExpr()).isEqualTo(scan);
+		assertThat(exactSequence.searchStatus().completeness())
+				.isEqualTo(OptimizationCompleteness.UNSUPPORTED_SEMANTICS);
+
+		for (String invalid : List.of("missing:asc", "o", "o:unknown")) {
+			var plan = planner.optimize(scan,
+					OptimizationGoal.exact(PhysicalProperties.builder().ordering(List.of(invalid)).build()));
+			assertThat(plan.tupleExpr()).isEqualTo(scan);
+			assertThat(plan.searchStatus().completeness()).isEqualTo(OptimizationCompleteness.UNSUPPORTED_SEMANTICS);
+		}
+	}
+
+	@Test
+	void cacheAndDetachedRefreshKeepRequiredOrderKeysAndDirections() {
+		var source = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var ascending = OptimizationGoal
+				.exact(PhysicalProperties.builder().ordering(List.of("s:asc", "o:desc")).build());
+		var descending = OptimizationGoal
+				.exact(PhysicalProperties.builder().ordering(List.of("s:desc", "o:desc")).build());
+		var cache = new PackedPlanCache(8, 1);
+		var context = new PackedPlanCache.Context(1L, 2L, 3L, 4L, 5L, 6L, 7L);
+		var unordered = PackedCascadesPlanner.optimize(source, OptimizationGoal.root(), cache, context);
+		var asc = PackedCascadesPlanner.optimize(source, ascending, cache, context);
+		var desc = PackedCascadesPlanner.optimize(source, descending, cache, context);
+		var cached = PackedCascadesPlanner.optimize(source, ascending, cache, context);
+
+		assertThat(unordered.selectedPlan()).isInstanceOf(StatementPattern.class);
+		assertThat(((Order) asc.selectedPlan()).getElements()).extracting(OrderElem::isAscending)
+				.containsExactly(true, false);
+		assertThat(((Order) desc.selectedPlan()).getElements()).extracting(OrderElem::isAscending)
+				.containsExactly(false, false);
+		assertThat(cached.metrics().planCacheHit()).isTrue();
+		assertThat(cached.selectedPlan()).isEqualTo(asc.selectedPlan());
+
+		var work = PackedCascadesPlanner.detachedRefreshWork(source, ascending, asc.decisionSummary()).orElseThrow();
+		var refreshed = PackedCascadesPlanner.refresh(work, cache, context, null, null);
+		assertThat(refreshed.refreshedPlan().selectedPlan()).isEqualTo(asc.selectedPlan());
+		assertThat(refreshed.recalibratedIncumbent()).isPresent();
+	}
+
+	@Test
+	void planQualityAuditAndDeadlineFallbackKeepTheRequiredOrder() {
+		var source = new Join(new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o")),
+				new StatementPattern(Var.of("o"), Var.of("q"), Var.of("v")));
+		var goal = OptimizationGoal.exact(PhysicalProperties.builder().ordering(List.of("v:asc")).build());
+		var audit = PackedCascadesPlanner.auditPlanQuality(source, goal, (query, relation) -> 10.0, null, 1);
+		var expired = PackedCascadesPlanner.auditPlanQuality(source, goal, (query, relation) -> 10.0, null, 1,
+				new PackedPlannerLimits(Long.MAX_VALUE, System.nanoTime()));
+
+		assertThat(audit.selectedPlanningResult().completionStatus())
+				.isEqualTo(PackedSearchCompletionStatus.EXACT_COMPLETE);
+		assertThat(audit.alternatives()).allSatisfy(alternative -> assertThat(alternative.plan())
+				.isInstanceOfSatisfying(Order.class, sort -> assertThat(sort.getElements())
+						.containsExactly(new OrderElem(Var.of("v")))));
+		assertThat(expired.selectedPlanningResult().completionStatus())
+				.isEqualTo(PackedSearchCompletionStatus.INCOMPLETE_DEADLINE);
+		assertThat(expired.selectedPlanningResult().selectedPlan())
+				.isEqualTo(new Order(source.clone(), new OrderElem(Var.of("v"))));
+	}
+
+	@Test
+	void unsupportedCostControlsCannotCertifyACompleteDecision() {
+		var scan = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
+		var root = OptimizationGoal.root();
+		var planner = new CascadesPlanner();
+		for (var requested : List.of(
+				new OptimizationGoal(root.requiredProperties(), root.semanticScope(), root.costPolicy(),
+						CostVector.ZERO, Set.of(), root.searchMode(), root.deadlineNanos(), root.taskBudget(),
+						root.rowGoal(), root.estimationTier()),
+				new OptimizationGoal(root.requiredProperties(), root.semanticScope(),
+						OptimizationGoal.CostPolicy.ROBUST,
+						root.costBound(), Set.of(), root.searchMode(), root.deadlineNanos(), root.taskBudget(),
+						root.rowGoal(), root.estimationTier()))) {
+			assertThat(planner.optimize(scan.clone(), requested).searchStatus().completeness())
+					.isEqualTo(OptimizationCompleteness.UNSUPPORTED_SEMANTICS);
+		}
+	}
 
 	@Test
 	void publicResultContainsOnlyDetachedSelectedPlanAndDecisionSummaryState() throws ReflectiveOperationException {

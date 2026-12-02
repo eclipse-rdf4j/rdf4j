@@ -316,7 +316,17 @@ public final class PackedPlanCache {
 	public record Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
 			long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
 			long predicateRangeVersion, long leoRevision, long frontierRevision,
-			PackedProviderCacheIdentity providerCacheIdentity, boolean projectedDistinctWitness) {
+			PackedProviderCacheIdentity providerCacheIdentity, boolean projectedDistinctWitness,
+			boolean preserveEncounterOrder) {
+
+		public Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
+				long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
+				long predicateRangeVersion, long leoRevision, long frontierRevision,
+				PackedProviderCacheIdentity providerCacheIdentity, boolean projectedDistinctWitness) {
+			this(datasetFingerprint, bindingShapeFingerprint, parameterVariant, goalFingerprint, catalogVersion,
+					providerVersion, dataRevision, predicateRangeVersion, leoRevision, frontierRevision,
+					providerCacheIdentity, projectedDistinctWitness, false);
+		}
 
 		public Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
 				long goalFingerprint, long catalogVersion, long providerVersion, long dataRevision,
@@ -332,7 +342,15 @@ public final class PackedPlanCache {
 					: new Context(datasetFingerprint, bindingShapeFingerprint,
 							parameterVariant, goalFingerprint, catalogVersion, providerVersion, dataRevision,
 							predicateRangeVersion,
-							leoRevision, frontierRevision, providerCacheIdentity, supported);
+							leoRevision, frontierRevision, providerCacheIdentity, supported, preserveEncounterOrder);
+		}
+
+		Context withPreservedEncounterOrder(boolean required) {
+			return preserveEncounterOrder == required ? this
+					: new Context(datasetFingerprint, bindingShapeFingerprint,
+							parameterVariant, goalFingerprint, catalogVersion, providerVersion, dataRevision,
+							predicateRangeVersion, leoRevision, frontierRevision, providerCacheIdentity,
+							projectedDistinctWitness, required);
 		}
 
 		public Context(long datasetFingerprint, long bindingShapeFingerprint, long parameterVariant,
@@ -366,14 +384,15 @@ public final class PackedPlanCache {
 			return providerCacheIdentity == null ? this
 					: new Context(datasetFingerprint, bindingShapeFingerprint,
 							parameterVariant, goalFingerprint, catalogVersion, providerVersion, dataRevision,
-							predicateRangeVersion, leoRevision, frontierRevision, null, projectedDistinctWitness);
+							predicateRangeVersion, leoRevision, frontierRevision, null, projectedDistinctWitness,
+							preserveEncounterOrder);
 		}
 
 		long planHash() {
 			long hash = mix64(projectedDistinctWitness ? ~datasetFingerprint : datasetFingerprint);
 			hash = mix64(hash ^ bindingShapeFingerprint);
 			hash = mix64(hash ^ parameterVariant);
-			hash = mix64(hash ^ goalFingerprint);
+			hash = mix64(hash ^ (preserveEncounterOrder ? ~goalFingerprint : goalFingerprint));
 			hash = mix64(hash ^ catalogVersion);
 			hash = mix64(hash ^ providerVersion);
 			hash = mix64(hash ^ dataRevision);
@@ -408,6 +427,7 @@ public final class PackedPlanCache {
 					&& parameterVariant == other.parameterVariant
 					&& goalFingerprint == other.goalFingerprint
 					&& projectedDistinctWitness == other.projectedDistinctWitness
+					&& preserveEncounterOrder == other.preserveEncounterOrder
 					&& catalogVersion == other.catalogVersion
 					&& providerVersion == other.providerVersion
 					&& predicateRangeVersion == other.predicateRangeVersion
@@ -655,8 +675,8 @@ public final class PackedPlanCache {
 		private boolean structurallyMatches(Fingerprint candidateFingerprint, Context candidateContext,
 				TupleExpr source, PackedQueryCacheIdentity candidateIdentity) {
 			boolean staleValidationCandidate = supportsStaleValidation();
-			boolean resumableSearch = optimizationDecision.searchCheckpoint() != null;
-			return (staleValidationCandidate || resumableSearch)
+			boolean retainedSearchSeed = optimizationDecision.searchCheckpoint() != null;
+			return (staleValidationCandidate || retainedSearchSeed)
 					&& fingerprint.equals(candidateFingerprint)
 					&& context.structurallyMatches(candidateContext)
 					&& sameSource(sourceSnapshot, sourceIdentity, source, candidateIdentity, candidateContext);

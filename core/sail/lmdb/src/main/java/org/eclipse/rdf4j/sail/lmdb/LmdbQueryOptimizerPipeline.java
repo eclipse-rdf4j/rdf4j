@@ -29,6 +29,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
@@ -62,6 +63,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 
 @Experimental
 @InternalUseOnly
@@ -603,6 +605,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		StringBuilder signature = new StringBuilder(names.size() * 48);
 		signature.append("frontier.population.schema=4;read.planes=")
 				.append(readPlanes)
+				.append(";booleanResult=")
+				.append(isBooleanRequest())
 				.append(';');
 		signature.append("query.policy.experimental=")
 				.append(strategy.getQueryExecutionPolicy().experimentalQueryOptimizations())
@@ -692,6 +696,11 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		return withParentChecks(requestBoundOptimizerList());
 	}
 
+	private static boolean isBooleanRequest() {
+		var context = SlowQueryContextHolder.get();
+		return context != null && context.getQueryType() == Query.QueryType.BOOLEAN;
+	}
+
 	private List<QueryOptimizer> requestBoundOptimizerList() {
 		List<QueryOptimizer> optimizers = new ArrayList<>();
 		optimizers.add(BINDING_ASSIGNER);
@@ -718,7 +727,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		}
 		optimizers.add(new LmdbBoundSimplifierOptimizer());
 		if (!preserveSerializableObservationOrder) {
-			optimizers.add(new LmdbSetSemanticsOptimizer());
+			optimizers.add(new LmdbSetSemanticsOptimizer(isBooleanRequest()));
 		}
 		optimizers.add(new LmdbFilterSimplifierOptimizer(invocationStatistics, executionSnapshotEpoch.isPresent()));
 		optimizers.add(new LmdbFilterHoistOptimizer());

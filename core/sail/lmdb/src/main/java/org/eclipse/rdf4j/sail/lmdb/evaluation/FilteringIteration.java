@@ -2516,7 +2516,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			// set-at-a-time form stays the ceiling when a frontier size is unknown
 			LmdbNativeLeapfrogQuote.Quote quote = LmdbNativeLeapfrogQuote.quote(leapfrog, row, row.boundMask());
 			LmdbNativeCostQuote costQuote = quote != null
-					? LmdbNativeCostQuote.streaming(quote.vector(), estimatedRows(row))
+					? new LmdbNativeCostQuote(quote.startup(), quote.streaming(), estimatedRows(row), false, false)
 					: LmdbNativeCostQuote.streaming(LmdbNativeCostVectors.setAtATime(arg, row, row.boundMask(),
 							LmdbNativeCostVector.Feature.INTERPRETED_ROW), estimatedRows(row));
 			return inputProposal(
@@ -4406,6 +4406,7 @@ final class NativeUnorderedInput implements AutoCloseable {
 			return;
 		}
 		closed = true;
+		boolean usedFallback = observation != null && batchCursor != null && batchCursor.usedFallback();
 		Throwable failure = KernelRuntime.closeResource(batchCursor, null);
 		batchCursor = null;
 		failure = KernelRuntime.closeResource(cursor, failure);
@@ -4451,7 +4452,8 @@ final class NativeUnorderedInput implements AutoCloseable {
 		} else if (selectedInputAccepted && scalarFilterAttempt != null) {
 			scalarFilterAttempt.accept();
 		}
-		if (failure == null && filterFailure == null && completed && selectedInputAccepted && observation != null) {
+		if (failure == null && filterFailure == null && completed && selectedInputAccepted && observation != null
+				&& !usedFallback) {
 			observation.completed();
 		}
 		if (scalarFilterAttempt != null && row.scalarFilterAttempt == scalarFilterAttempt) {

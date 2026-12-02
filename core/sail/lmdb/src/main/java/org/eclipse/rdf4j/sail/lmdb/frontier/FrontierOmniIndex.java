@@ -1123,31 +1123,31 @@ final class FrontierOmniIndex {
 	private double estimateProjectedDistinctLane(FrontierLeafProbe probe, int component, int lane, Scratch scratch)
 			throws IOException {
 		LongHashSet observed = new LongHashSet(MAXIMUM_DISTINCT_KEYS);
-		SamplingAccumulator reference = scratch.distinctSampling();
-		boolean scanned = false;
-		for (int plane = 0; plane < FrontierOmniLayout.PLANE_COUNT; plane++) {
+		LaneEstimate[] planes = new LaneEstimate[FrontierOmniLayout.PLANE_COUNT];
+		LongHashSet[] observedOnPlane = new LongHashSet[planes.length];
+		boolean allComplete = true;
+		for (int plane = 0; plane < planes.length; plane++) {
 			if ((probe.planeMask() & 1 << plane) == 0) {
 				continue;
 			}
-			LaneEstimate estimate = scanLane(plane, lane, probe,
-					(priority, subject, predicate, object, context) -> observed.add(
-							componentValue(component, subject, predicate, object, context)),
-					scratch);
+			LongHashSet planeTerms = new LongHashSet(MAXIMUM_DISTINCT_KEYS);
+			LaneEstimate estimate = scanLane(plane, lane, probe, (priority, subject, predicate, object, context) -> {
+				long value = componentValue(component, subject, predicate, object, context);
+				planeTerms.add(value);
+				observed.add(value);
+			}, scratch);
 			if (!estimate.available) {
 				return Double.NaN;
 			}
-			reference.restrict(estimate);
-			scanned = true;
+			planes[plane] = estimate;
+			observedOnPlane[plane] = planeTerms;
+			allComplete &= estimate.exact;
 		}
-		if (!scanned || observed.overflowed()) {
+		if (observed.overflowed()) {
 			return Double.NaN;
 		}
-		if (observed.size() == 0) {
-			// A sampled lane with no witnesses is a valid zero-valued estimator. Dropping it would condition
-			// the lane ensemble on positive support and systematically overestimate sparse projections.
-			return 0.0d;
-		}
-		if (reference.isComplete()) {
+		// A lane with no witnesses contributes zero to the design mean, including for a sampled population.
+		if (allComplete || observed.size() == 0) {
 			return observed.size();
 		}
 
@@ -1155,21 +1155,49 @@ final class FrontierOmniIndex {
 		double estimate = 0.0d;
 		for (long value : observed.table()) {
 			if (value != 0L) {
-				estimate = saturatedAdd(estimate,
-						distinctWeight(probe, component, value, crossLane, reference, scratch));
+				double weight = distinctWeight(probe, component, value, crossLane, planes, observedOnPlane, scratch);
+				if (!Double.isFinite(weight)) {
+					return Double.NaN;
+				}
+				estimate = saturatedAdd(estimate, weight);
 			}
 		}
 		if (observed.containsZero()) {
-			estimate = saturatedAdd(estimate,
-					distinctWeight(probe, component, 0L, crossLane, reference, scratch));
+			double weight = distinctWeight(probe, component, 0L, crossLane, planes, observedOnPlane, scratch);
+			if (!Double.isFinite(weight)) {
+				return Double.NaN;
+			}
+			estimate = saturatedAdd(estimate, weight);
 		}
 		return Math.max(observed.size(), estimate);
 	}
 
 	private double distinctWeight(FrontierLeafProbe probe, int component, long value, int crossLane,
-			SamplingAccumulator reference, Scratch scratch) throws IOException {
-		double frequency = estimateSingleLane(bind(probe, component, value), crossLane, scratch);
-		double probability = reference.valueInclusionProbability(Math.max(1.0d, frequency));
+			LaneEstimate[] planes, LongHashSet[] observedOnPlane, Scratch scratch) throws IOException {
+		for (int plane = 0; plane < planes.length; plane++) {
+			if (planes[plane] != null && planes[plane].exact && observedOnPlane[plane].contains(value)) {
+				return 1.0d;
+			}
+		}
+		FrontierLeafProbe bound = bind(probe, component, value);
+		double probability = 0.0d;
+		for (int plane = 0; plane < planes.length; plane++) {
+			LaneEstimate design = planes[plane];
+			if (design == null || design.exact) {
+				continue;
+			}
+			boolean observed = observedOnPlane[plane].contains(value);
+			LaneEstimate count = scanLane(plane, crossLane, bound, null, scratch);
+			if (!count.available) {
+				return Double.NaN;
+			}
+			double frequency = Math.max(observed ? 1.0d : 0.0d, count.point);
+			double planeProbability = design.samplingMode == SamplingMode.BOTTOM_K
+					? bottomKInclusionProbability(design.samplingPopulation, design.samplingSize, frequency)
+					: inclusionProbability(design.rowInclusionProbability(), frequency);
+			// Combine the per-plane chances of observing this term at least once.
+			probability += (1.0d - probability) * planeProbability;
+		}
 		return 1.0d / Math.max(Double.MIN_NORMAL, probability);
 	}
 
@@ -1243,9 +1271,9 @@ final class FrontierOmniIndex {
 		int selected = 0;
 		long minimumPopulation = Long.MAX_VALUE;
 		SamplingAccumulator reference = scratch.laneSampling();
-		boolean complete = true;
+		boolean fresh = deltaIndex.isEmpty();
 		int candidate = -1;
-		int candidateRows = Integer.MAX_VALUE;
+		long candidatePopulation = Long.MAX_VALUE;
 		int completeCandidate = -1;
 		int completeCandidateRows = Integer.MAX_VALUE;
 		for (int component = 0; component < FrontierOmniLayout.COMPONENT_COUNT; component++) {
@@ -1263,11 +1291,13 @@ final class FrontierOmniIndex {
 				}
 				slices[selected] = slice;
 				minimumPopulation = Math.min(minimumPopulation, slice.population);
-				slice.restrictSampling(reference);
-				complete &= slice.complete();
-				if (slice.count < candidateRows) {
+				if (!fresh) {
+					slice.restrictSampling(reference);
+				}
+				// Cell population is known via the directory independently of the realized sample.
+				if (candidate < 0 || slice.population < candidatePopulation) {
 					candidate = selected;
-					candidateRows = slice.count;
+					candidatePopulation = slice.population;
 				}
 				if (slice.complete() && slice.count < completeCandidateRows) {
 					completeCandidate = selected;
@@ -1284,17 +1314,22 @@ final class FrontierOmniIndex {
 			candidate = completeCandidate;
 		}
 		CellSlice candidateSlice = slices[candidate];
-		boolean progressive = deltaIndex.isEmpty() && maximumCandidateRows < candidateSlice.count;
+		boolean progressive = fresh && maximumCandidateRows < candidateSlice.count;
 		int scannedCandidateRows = progressive ? maximumCandidateRows : candidateSlice.count;
 		if (progressive) {
 			candidateSlice.restrictPrefixSampling(reference, scannedCandidateRows);
+		} else if (fresh) {
+			candidateSlice.restrictSampling(reference);
 		}
 		if (!scratch.spendCandidateRows(scannedCandidateRows)) {
 			return LaneEstimate.UNAVAILABLE;
 		}
-		long matched = candidateSlice.countMatches(
-				probe, slices, selected, candidate, consumer, progressive ? scannedCandidateRows : Integer.MAX_VALUE);
-		if (!progressive && (candidateSlice.complete() || complete)) {
+		// A single cell already contains full tuples and can check every bound or repeated component. Its
+		// marginal sample probability applies to its own witnesses. Mutation overlays retain fixed thresholds.
+		boolean intersect = !fresh && !candidateSlice.complete();
+		long matched = candidateSlice.countMatches(probe, slices, intersect ? selected : 0, candidate, consumer,
+				progressive ? scannedCandidateRows : Integer.MAX_VALUE);
+		if (!progressive && candidateSlice.complete()) {
 			return LaneEstimate.exact(matched);
 		}
 		double inclusion = reference.rowInclusionProbability();
@@ -1644,7 +1679,6 @@ final class FrontierOmniIndex {
 		private boolean[] knownClasses = new boolean[0];
 		private LongCountMap counts;
 		private final SamplingAccumulator laneSampling = new SamplingAccumulator();
-		private final SamplingAccumulator distinctSampling = new SamplingAccumulator();
 		private long candidateRowsVisited;
 		private long remainingWork = MAXIMUM_ESTIMATE_WORK;
 		private int estimateDepth;
@@ -1772,11 +1806,6 @@ final class FrontierOmniIndex {
 		private SamplingAccumulator laneSampling() {
 			laneSampling.reset();
 			return laneSampling;
-		}
-
-		private SamplingAccumulator distinctSampling() {
-			distinctSampling.reset();
-			return distinctSampling;
 		}
 	}
 
@@ -2374,11 +2403,6 @@ final class FrontierOmniIndex {
 			cutoffPriority = -1L;
 		}
 
-		private void restrict(LaneEstimate estimate) {
-			restrict(estimate.samplingMode, estimate.samplingPopulation, estimate.samplingSize,
-					estimate.samplingRowInclusionProbability, estimate.samplingCutoffPriority);
-		}
-
 		private void restrictThreshold(long population, int numerator) {
 			double probability = population == 0L ? 0.0d : (double) numerator / population;
 			restrict(SamplingMode.THRESHOLD, population, numerator, probability, 0L);
@@ -2406,10 +2430,6 @@ final class FrontierOmniIndex {
 			this.cutoffPriority = cutoffPriority;
 		}
 
-		private boolean isComplete() {
-			return mode == SamplingMode.COMPLETE;
-		}
-
 		private double cutoffFraction() {
 			return cutoffFraction(mode, rowInclusionProbability, cutoffPriority);
 		}
@@ -2431,14 +2451,6 @@ final class FrontierOmniIndex {
 			return rowInclusionProbability;
 		}
 
-		private double valueInclusionProbability(double frequency) {
-			return switch (mode) {
-			case COMPLETE -> 1.0d;
-			case BOTTOM_K -> bottomKInclusionProbability(population, sampleSize, frequency);
-			case THRESHOLD -> inclusionProbability(rowInclusionProbability, frequency);
-			case UNAVAILABLE -> 0.0d;
-			};
-		}
 	}
 
 	private record PlaneEstimate(boolean available, double point, double lower, double upper, double confidence,
@@ -2707,6 +2719,21 @@ final class FrontierOmniIndex {
 			}
 			table[index] = value;
 			size++;
+		}
+
+		private boolean contains(long value) {
+			if (value == 0L) {
+				return zero;
+			}
+			int mask = table.length - 1;
+			int index = (int) FrontierStatisticsHash.mix64(value) & mask;
+			while (table[index] != 0L) {
+				if (table[index] == value) {
+					return true;
+				}
+				index = index + 1 & mask;
+			}
+			return false;
 		}
 
 		private int size() {

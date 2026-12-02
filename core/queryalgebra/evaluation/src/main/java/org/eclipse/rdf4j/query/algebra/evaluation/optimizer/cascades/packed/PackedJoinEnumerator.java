@@ -5765,12 +5765,12 @@ final class PackedJoinEnumerator {
 				budget.finishOpportunity();
 				pendingLookup = false;
 			}
-			boolean boundedBushyTurnTaken = false;
+			boolean boundedBushyTrialTaken = false;
 			if (budget.isBounded() && costSession != null && factorCount >= 4
 					&& states.bestStateIds[states.fullSet] != 0 && !budget.resourceLimitReached()) {
 				int bushyWorkUnits = costDenseBushyPartitions(rootRelationId, factors, states, requiredFirstBit, 1L);
 				workUnits += bushyWorkUnits;
-				boundedBushyTurnTaken = bushyWorkUnits != 0;
+				boundedBushyTrialTaken = bushyWorkUnits != 0;
 			}
 			if (factorCount == 2) {
 				int firstOrdinal = fixedFirstOrdinal < 0 ? 0 : fixedFirstOrdinal;
@@ -5806,23 +5806,6 @@ final class PackedJoinEnumerator {
 							&& states.costs[stateId] > states.costs[bestTerminalStateId]) {
 						break;
 					}
-					if (subset == states.fullSet && stateId == bestTerminalStateId && !boundedBushyTurnTaken
-							&& budget.isBounded() && costSession != null && factorCount >= 4) {
-						/*
-						 * Costs are monotone along every retained continuation, so the first current terminal removed
-						 * from the cost queue is the settled left-deep incumbent. Spend the bounded bushy turn only
-						 * here: starting it when an arbitrary terminal is merely generated can exhaust the remaining
-						 * budget before a cheaper queued continuation reaches the root.
-						 */
-						int bushyWorkUnits = costDenseBushyPartitions(rootRelationId, factors, states,
-								requiredFirstBit);
-						workUnits += bushyWorkUnits;
-						boundedBushyTurnTaken = bushyWorkUnits != 0;
-						if (budget.exhausted()) {
-							break;
-						}
-						bestTerminalStateId = states.bestStateIds[states.fullSet];
-					}
 					if (!observesPhysicalOrder && subset == states.fullSet && bestTerminalStateId != 0
 							&& pendingStates.minimumCost() > states.costs[bestTerminalStateId]) {
 						break;
@@ -5852,14 +5835,14 @@ final class PackedJoinEnumerator {
 								}
 							}
 						}
-						if (!boundedBushyTurnTaken && budget.isBounded() && costSession != null
+						if (!boundedBushyTrialTaken && budget.isBounded() && costSession != null
 								&& factorCount >= 4 && states.bestStateIds[states.fullSet] != 0
 								&& !budget.resourceLimitReached()) {
 							int firstBushyStateId = states.size + 1;
 							int bushyWorkUnits = costDenseBushyPartitions(rootRelationId, factors, states,
 									requiredFirstBit, 1L);
 							workUnits += bushyWorkUnits;
-							boundedBushyTurnTaken = bushyWorkUnits != 0;
+							boundedBushyTrialTaken = bushyWorkUnits != 0;
 							for (int retainedStateId = firstBushyStateId; retainedStateId <= states.size; retainedStateId++) {
 								if (states.paretoActive(retainedStateId)) {
 									pendingStates.offer(retainedStateId, 1, states.costs[retainedStateId]);
@@ -5872,7 +5855,8 @@ final class PackedJoinEnumerator {
 					}
 				}
 			}
-			if (costSession != null && factorCount >= 4 && !boundedBushyTurnTaken && !budget.resourceLimitReached()) {
+			// The bounded trial discovers an incumbent. Only the full sweep covers all orientations.
+			if (costSession != null && factorCount >= 3 && !budget.resourceLimitReached()) {
 				workUnits += costDenseBushyPartitions(rootRelationId, factors, states, requiredFirstBit);
 			}
 		} catch (PackedProviderWork.Exhausted refused) {
@@ -7742,24 +7726,38 @@ final class PackedJoinEnumerator {
 		int prefixCount = 0;
 		int physicalImplementation = JOIN_IMPLEMENTATION;
 		if (costSession != null) {
+			int factorRelationId = factors[factorOrdinal];
+			int semanticScope = query.relSemanticScope(rootRelationId);
 			costEstimate.clear();
 			prefixCount = populateDenseCandidatePrefix(factors, stateId, states, prefixRelations,
 					prefixContributionRows);
 			resetFactorEstimate(states.rows[factorStateId], factorWork);
-			costContext.reset(prefixRelations, 0, prefixCount, states.rows[stateId], states.evidenceStateIds[stateId]);
-			setUnrelatedPrefixRows(prefixRelations, prefixContributionRows, prefixCount, factors[factorOrdinal]);
-			costSession.estimate(factors[factorOrdinal], costContext, costEstimate);
+			resetInheritedCostContext(prefixRelations, prefixCount, states.rows[stateId],
+					states.evidenceStateIds[stateId], 0, 0, semanticScope);
+			setUnrelatedPrefixRows(prefixRelations, prefixContributionRows, prefixCount, factorRelationId);
+			boolean atomic = contextualAtomicFactor(factorRelationId, defaultFactorWinnerId);
+			int inputContextId = atomic
+					? memo.internEvidenceContext(prefixRelations, prefixContributionRows, 0, prefixCount,
+							states.rows[stateId], states.evidenceStateIds[stateId], 0, 0, semanticScope,
+							states.costEventIds[stateId])
+					: 0;
+			int pricedFactor = inputContextId == 0 ? 0
+					: memo.findMaterializedPhysicalWinner(memo.logicalGroupId(factorRelationId), memo.anyPropertyId(),
+							0, inputContextId, 0, memo.winnerPhysicalExpressionId(defaultFactorWinnerId),
+							defaultFactorWinnerId);
+			if (pricedFactor == 0) {
+				costSession.estimate(factorRelationId, costContext, costEstimate);
+			} else {
+				restoreWinnerEstimate(pricedFactor, costEstimate);
+			}
 			activeFactorInputFrame = captureFactorPhysicalCost(costEstimate, costContext,
-					states.costCompletionIds[stateId],
-					0,
-					contextualAtomicFactor(factors[factorOrdinal],
-							memo.findWinner(memo.logicalGroupId(factors[factorOrdinal]),
-									memo.anyPropertyId(), 0, 0, 0)));
+					states.costCompletionIds[stateId], inputContextId, atomic);
 			activeFactorSourceCompletion = memo.plannerCostCompletionId(costEstimate);
 			candidateRows = rowComposition.effectiveRows(costEstimate, prefixRelations, prefixContributionRows,
 					prefixCount, factors[factorOrdinal], candidateRows);
 			factorContributionRows = rowComposition.factorContributionRows();
-			if (costEstimate.hasExplicitPhysicalCost() || finiteNonNegative(costEstimate.workRows())) {
+			boolean quotedFactor = costEstimate.hasExplicitPhysicalCost() || finiteNonNegative(costEstimate.workRows());
+			if (quotedFactor) {
 				factorWork = objectiveWork(costEstimate);
 			}
 			factorWinnerId = contextualizeDependentFactor(factors[factorOrdinal], defaultFactorWinnerId,
@@ -7777,6 +7775,23 @@ final class PackedJoinEnumerator {
 						prefixContributionRows, prefixCount, factors[factorOrdinal], candidateRows);
 				factorContributionRows = rowComposition.factorContributionRows();
 				factorWork = memo.winnerTotalCost(factorWinnerId);
+			} else if (inputContextId != 0 && quotedFactor && !unavailableFactorWork(costEstimate, factorWork)
+					&& costEstimate.hasContextualOutputRows() && !costEstimate.hasComponentOutputRows()
+					&& finiteNonNegative(costEstimate.outputRows())) {
+				// Only a quote for the full prefix can serve as a priced dependent continuation. A composed
+				// fallback from isolated or component estimates cannot substitute for that provider quote.
+				if (pricedFactor == 0) {
+					int metadataId = addComposedPhysicalMetadata(costEstimate, candidateRows, factorWork);
+					if (metadataId == 0 && budget.resourceLimitReached()) {
+						return contextualWorkUnits + 1;
+					}
+					pricedFactor = materializeContextualFactorWinner(factorRelationId, defaultFactorWinnerId,
+							inputContextId, metadataId, candidateRows, factorWork);
+					if (pricedFactor == 0) {
+						return contextualWorkUnits + 1;
+					}
+				}
+				// This cached quote includes the prefix. Keep the isolated factor as the join's right input.
 			}
 			iteratorProbeWork = iteratorProbeWork(costEstimate);
 			double candidateCost = saturatedAdd(states.costs[stateId], factorWork, candidateRows);

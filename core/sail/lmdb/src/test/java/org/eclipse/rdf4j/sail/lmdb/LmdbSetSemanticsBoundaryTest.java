@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -29,6 +31,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -38,8 +41,11 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
@@ -49,8 +55,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.parser.ParsedBooleanQuery;
+import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
+import org.eclipse.rdf4j.repository.sail.SailBooleanQuery;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
+import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -70,6 +82,34 @@ class LmdbSetSemanticsBoundaryTest {
 			return SimpleValueFactory.getInstance();
 		}
 	};
+
+	@Test
+	void tupleSliceKeepsOptionalBindings(@TempDir File dataDir) {
+		SailRepository repository = new SailRepository(new LmdbStore(dataDir));
+		try (var connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI subject = values.createIRI("urn:subject");
+			IRI required = values.createIRI("urn:required");
+			IRI optional = values.createIRI("urn:optional");
+			IRI extra = values.createIRI("urn:extra");
+			connection.add(subject, required, subject);
+			connection.add(subject, optional, extra);
+			var left = new StatementPattern(Var.of("s"), Var.of("p1", required, true), Var.of("o"));
+			var right = new StatementPattern(Var.of("s"), Var.of("p2", optional, true), Var.of("extra"));
+			var expression = new QueryRoot(new Slice(new LeftJoin(left, right), 0, 1));
+			var ask = new SailBooleanQuery(new ParsedBooleanQuery(expression.clone()), connection) {
+			};
+			assertTrue(ask.evaluate());
+			var tuple = new SailTupleQuery(new ParsedTupleQuery(expression), connection);
+			for (int attempt = 0; attempt < 2; attempt++) {
+				List<BindingSet> rows = QueryResults.asList(tuple.evaluate());
+				assertEquals(1, rows.size());
+				assertEquals(extra, rows.getFirst().getValue("extra"));
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
 
 	@Test
 	void preservesDuplicateRowsBeforeOffset() {

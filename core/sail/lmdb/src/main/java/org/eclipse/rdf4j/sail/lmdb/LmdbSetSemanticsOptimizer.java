@@ -58,10 +58,20 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
  */
 final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 
+	private final boolean booleanResult;
+
+	LmdbSetSemanticsOptimizer() {
+		this(false);
+	}
+
+	LmdbSetSemanticsOptimizer(boolean booleanResult) {
+		this.booleanResult = booleanResult;
+	}
+
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		Objects.requireNonNull(tupleExpr, "tupleExpr must not be null");
-		tupleExpr.visit(new SetSemanticsVisitor(tupleExpr));
+		tupleExpr.visit(new SetSemanticsVisitor(tupleExpr, booleanResult));
 	}
 
 	private static final class SetSemanticsVisitor extends AbstractQueryModelVisitor<RuntimeException> {
@@ -74,7 +84,10 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 
 		private final Set<QueryModelNode> nonRepeatableSubtrees = Collections.newSetFromMap(new IdentityHashMap<>());
 
-		private SetSemanticsVisitor(TupleExpr root) {
+		private final TupleExpr existenceRoot;
+
+		private SetSemanticsVisitor(TupleExpr root, boolean booleanResult) {
+			existenceRoot = booleanResult ? root : null;
 			// A volatile expression on either join branch can observe duplicates in the other
 			// branch. Prove repeatability for the whole set context before removing any rows.
 			root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -98,7 +111,8 @@ final class LmdbSetSemanticsOptimizer implements QueryOptimizer {
 			boolean previousSetContext = setContext;
 			Slice previousAskRootSlice = askRootSlice;
 			String previousSetContextName = setContextName;
-			if (isAskRootSlice(queryRoot.getArg()) && !nonRepeatableSubtrees.contains(queryRoot.getArg())) {
+			if (queryRoot == existenceRoot && isAskRootSlice(queryRoot.getArg())
+					&& !nonRepeatableSubtrees.contains(queryRoot.getArg())) {
 				setContext = true;
 				askRootSlice = (Slice) queryRoot.getArg();
 				setContextName = "ask-slice";

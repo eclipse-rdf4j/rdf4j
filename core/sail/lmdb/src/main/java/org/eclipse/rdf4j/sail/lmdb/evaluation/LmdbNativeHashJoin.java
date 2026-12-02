@@ -671,6 +671,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 	boolean initialized;
 	boolean closed;
 	boolean buildCancelled;
+	private boolean usedFallback;
 	java.util.function.BiConsumer<String, String> executionReceipt;
 	private String refusal;
 	private int buildTick;
@@ -694,6 +695,11 @@ final class HashJoinBatchCursor implements BatchCursor {
 	}
 
 	@Override
+	public boolean usedFallback() {
+		return usedFallback;
+	}
+
+	@Override
 	public int fill(NativeBatch output) throws IOException {
 		output.clear();
 		if (closed) {
@@ -707,6 +713,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 					return 0;
 				}
 				// The specific refusal counter (row cap, preflight, late, sweep abort) was recorded inside build().
+				usedFallback = true;
 				fallback = new RowBatchCursor(fallbackPlan.open(row), row);
 				recordBuildOutcome(false);
 			}
@@ -976,8 +983,7 @@ final class HashJoinBatchCursor implements BatchCursor {
 			refusal = "hash build exceeded its row limit";
 			return false;
 		}
-		table.add(slots, keySlots, payloadSlots);
-		if (reservation != null && !coverTableBytes()) {
+		if (!table.tryAdd(slots, keySlots, payloadSlots, reservation)) {
 			table = null;
 			releaseLedger();
 			LmdbNativeHashJoin.LATE_REFUSALS.incrementAndGet();
@@ -1000,13 +1006,6 @@ final class HashJoinBatchCursor implements BatchCursor {
 				.ledger(LmdbNativeHashJoin.queryMemory());
 		reservation = ledger.reserve(bytes, null);
 		return reservation != null;
-	}
-
-	/** Grows the reservation to the table's actual physical footprint; false when the ledger refuses. */
-	private boolean coverTableBytes() {
-		long actual = table.byteSize();
-		long reserved = reservation.bytes();
-		return actual <= reserved || reservation.tryGrow(actual - reserved);
 	}
 
 	private void releaseLedger() {
