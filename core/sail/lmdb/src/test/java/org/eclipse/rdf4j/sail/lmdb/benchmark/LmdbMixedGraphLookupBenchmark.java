@@ -55,8 +55,8 @@ import org.openjdk.jmh.annotations.Warmup;
 
 /**
  * Correlated supplier-award lookups against one named procurement ledger. For each key the first outer binding
- * names the ledger, and later bindings can leave it to the graph pattern to supply. A fresh evaluation step keeps
- * the cache local to one batch. The score covers one key with its initial lookup and all follow-up lookups.
+ * names the ledger, and later bindings can leave it to the graph pattern to supply. Each batch uses a fresh
+ * evaluation step. The score covers one key with its initial lookup and all follow-up lookups.
  */
 @State(Scope.Thread)
 @Warmup(iterations = 5, time = 1)
@@ -193,11 +193,12 @@ public class LmdbMixedGraphLookupBenchmark {
 		pattern.setRuntimeTelemetryEnabled(true);
 		long checksum = run(pattern, allBound, closeEarly);
 		long opens = pattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL);
-		if (allBound && opens != KEY_COUNT) {
-			throw new IllegalStateException("Expected one source lookup per fully bound key, found " + opens);
+		long rows = KEY_COUNT * (repeats + 1L);
+		if (opens != rows) {
+			throw new IllegalStateException("Expected " + rows + " source lookups for " + name + ", found " + opens);
 		}
 		System.out.printf("mixed graph preflight %s rows=%d checksum=%d indexOpens=%d%n",
-				name, KEY_COUNT * (repeats + 1L), checksum, opens);
+				name, rows, checksum, opens);
 	}
 
 	@Benchmark

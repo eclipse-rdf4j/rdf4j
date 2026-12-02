@@ -44,7 +44,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
+class StatementPatternQueryEvaluationStepDirectLookupTest {
 
 	@Test
 	void reusableFullyBoundLookupConsumesMatchesWithoutRetrievingStatements() {
@@ -107,7 +107,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void drainedSmallFullyBoundLookupReusesCachedRows(boolean matchesOnly) {
+	void drainedFullyBoundLookupReopensAndReturnsAllRows(boolean matchesOnly) {
 		NamedGraphLookup lookup = new NamedGraphLookup(3);
 		lookup.tripleSource.useStatementMatches = matchesOnly;
 
@@ -116,7 +116,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		lookup.assertFullResult();
 
 		assertThat(lookup.tripleSource.statementCountCalls).isZero();
-		assertThat(lookup.tripleSource.lookups()).isOne();
+		assertThat(lookup.tripleSource.lookups()).isEqualTo(2);
 	}
 
 	@ParameterizedTest
@@ -202,7 +202,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 		}
 		assertThat(lookup.tripleSource.matchLookups).isOne();
 		assertThat(evaluationStep.hasStatement(lookup.bindings)).isTrue();
-		assertThat(lookup.tripleSource.statementLookups).isZero();
+		assertThat(lookup.tripleSource.statementLookups).isOne();
 
 		for (int i = 0; i < 2; i++) {
 			try (CloseableIteration<BindingSet> iteration = evaluationStep.evaluate(lookup.bindings)) {
@@ -210,7 +210,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 				assertThat(iteration.hasNext()).isFalse();
 			}
 		}
-		assertThat(lookup.tripleSource.statementLookups).isOne();
+		assertThat(lookup.tripleSource.statementLookups).isEqualTo(3);
 		assertThat(lookup.tripleSource.matchLookups).isOne();
 	}
 
@@ -246,7 +246,7 @@ class StatementPatternQueryEvaluationStepDirectLookupCacheTest {
 	}
 
 	@Test
-	void cachedFullyBoundEvaluateClosesDrainedSourceIteration() {
+	void fullyBoundEvaluateClosesDrainedSourceIteration() {
 		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null);
 		TrackingFullyBoundTripleSource tripleSource = new TrackingFullyBoundTripleSource();
 		StatementPattern statementPattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
