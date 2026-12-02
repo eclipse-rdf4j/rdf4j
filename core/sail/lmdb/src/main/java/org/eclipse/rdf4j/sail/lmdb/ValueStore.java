@@ -918,6 +918,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private final StoreProperties properties;
 	private final LmdbStoreFormat format;
 	private final boolean deferPersistedUnusedRecovery;
+	private final boolean deferNamespaceResidency;
 
 	@FunctionalInterface
 	interface ValueIdLivenessChecker {
@@ -983,6 +984,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 */
 	private final LmdbCache<Long, String> namespaceCache;
 	private volatile NamespaceCatalogue namespaceCatalogue;
+	private volatile Runnable afterNamespaceWarmupBatchForTest;
 	private final ThreadLocal<NamespaceCatalogue.Edit> standaloneNamespaceEdit = new ThreadLocal<>();
 	/**
 	 * Best-effort namespace-to-ID memo, invalidated when dictionary IDs can change.
@@ -1380,6 +1382,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			Runnable duringValueOverlayWarmupScanForTest, LmdbStoreFormat format,
 			boolean deferPersistedUnusedRecovery, Supplier<? extends CollectionFactory> legacyCollections)
 			throws IOException {
+		this(dir, properties, config, deferAuxiliaryDatabases, duringValueOverlayWarmupScanForTest, format,
+				deferPersistedUnusedRecovery, legacyCollections, false);
+	}
+
+	ValueStore(File dir, StoreProperties properties, LmdbStoreConfig config, boolean deferAuxiliaryDatabases,
+			Runnable duringValueOverlayWarmupScanForTest, LmdbStoreFormat format,
+			boolean deferPersistedUnusedRecovery, Supplier<? extends CollectionFactory> legacyCollections,
+			boolean deferNamespaceResidency) throws IOException {
 		this.legacyCollections = legacyCollections;
 		this.duringValueOverlayWarmupScanForTest = duringValueOverlayWarmupScanForTest;
 		this.dir = dir;
@@ -1387,6 +1397,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		this.format = Objects.requireNonNull(format);
 		this.refCountRepairEnabled = !format.isLegacy() || config.getLegacyReferenceCountRepairEnabled();
 		this.deferPersistedUnusedRecovery = deferPersistedUnusedRecovery;
+		this.deferNamespaceResidency = deferNamespaceResidency;
 		this.storeConfig = config;
 		this.forceSync = config.getForceSync();
 		this.noReadahead = config.getNoReadahead();
@@ -1528,6 +1539,72 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		valueStoreInitializationComplete = true;
 	}
 
+	/** Builds the optional format-8 heap index after the owning store has become ready. */
+	void warmResidentNamespaces(BooleanSupplier cancelled) {
+		NamespaceCatalogue catalogue = namespaceCatalogue;
+		if (catalogue == null) {
+			return;
+		}
+		BooleanSupplier stopped = () -> cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()
+				|| namespaceCatalogue != catalogue;
+		try {
+			while (!stopped.getAsBoolean()) {
+				NamespaceCatalogue.View base = catalogue.current();
+				if (base == null || !base.warmupPending()) {
+					return;
+				}
+				NamespaceCatalogue.Scan scan = catalogue.startWarmup(base);
+				long scannedTransaction = -1L;
+				while (!scan.complete() && !stopped.getAsBoolean()) {
+					scannedTransaction = txnManager.doWith((stack, txn) -> !stopped.getAsBoolean()
+							&& catalogue.warmBatch(txn, scan) ? mdb_txn_id(txn) : -1L);
+					if (scannedTransaction < 0) {
+						break;
+					}
+					Runnable observer = afterNamespaceWarmupBatchForTest;
+					if (observer != null) {
+						observer.run();
+					}
+				}
+				ResidentNamespaces names = scan.complete() ? scan.finish() : null;
+				// The native reader is closed before waiting for writers. An in-flight writer may still
+				// publish an edit based on the cold view, so install the heap index between writers.
+				synchronized (writerAdmission) {
+					while (!shuttingDown && !stopped.getAsBoolean()
+							&& (writerPublication != null || writeTxn != 0 || writerStartsInFlight != 0
+									|| standaloneWritersInFlight != 0 || termMaintenanceWriterActive
+									|| nativeMapGrowthOwner != null)) {
+						writerAdmission.wait();
+					}
+					NamespaceCatalogue.View current = catalogue.current();
+					if (shuttingDown || stopped.getAsBoolean() || current == null || !current.warmupPending()
+							|| current.transaction() != lastTrustedNativeTransactionId) {
+						return;
+					}
+					if (!current.certificate().equals(base.certificate())) {
+						continue;
+					}
+					if (names == null || scannedTransaction > current.transaction()) {
+						throw new IOException("Cannot verify the committed format-8 namespace catalogue");
+					}
+					if (catalogue.publishWarmup(current, names)) {
+						return;
+					}
+				}
+			}
+		} catch (InterruptedException interrupted) {
+			Thread.currentThread().interrupt();
+		} catch (IOException | RuntimeException failure) {
+			if (!stopped.getAsBoolean()) {
+				logger.warn("Cannot warm the resident namespace index; using LMDB lookups", failure);
+			}
+		}
+	}
+
+	void setAfterNamespaceWarmupBatchForTest(Runnable observer) {
+		afterNamespaceWarmupBatchForTest = observer;
+	}
+
 	/** The SailStore owner calls this after both unused-value and durable-retirement recovery have committed. */
 	void startValueOverlayWarmupAfterStoreInitialization() {
 		if (!valueStoreInitializationComplete) {
@@ -1650,7 +1727,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private NamespaceCatalogue.Edit openNamespaceCatalogue(MemoryStack stack, long txn, boolean trustedWriter)
 			throws IOException {
-		NamespaceCatalogue.Edit edit = namespaceCatalogue.open(txn);
+		NamespaceCatalogue.Edit edit = namespaceCatalogue.open(txn, trustedWriter);
 		if (edit != null) {
 			if (trustedWriter || edit.recordedTransaction() == mdb_txn_id(txn) - 1) {
 				return edit;
@@ -3207,7 +3284,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private void open(boolean deferAuxiliaryDatabases, boolean replacingNativeGeneration) throws IOException {
 		namespaceCatalogue = format.usesTypedNamespaceIds()
-				? new NamespaceCatalogue(storeConfig.getResidentNamespaceMaxBlocks())
+				? new NamespaceCatalogue(storeConfig.getResidentNamespaceMaxBlocks(), deferNamespaceResidency)
 				: null;
 		valueStoreInitializationComplete = false;
 		refCountIntegrityEstablished = false;
@@ -3363,7 +3440,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			RetiredValueIdStore.authorFormatFenceWithTransaction(txn, format);
 			if (namespaceCatalogue != null) {
-				initialized[0] = namespaceCatalogue.open(txn);
+				initialized[0] = namespaceCatalogue.open(txn, false);
 				if (initialized[0] == null) {
 					initialized[0] = namespaceCatalogue.rebuild(txn);
 				}

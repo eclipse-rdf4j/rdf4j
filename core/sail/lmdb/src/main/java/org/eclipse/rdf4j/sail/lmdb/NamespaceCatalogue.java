@@ -18,6 +18,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_FIRST;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NEXT;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTFOUND;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RESERVE;
+import static org.lwjgl.util.lmdb.LMDB.MDB_SET_RANGE;
 import static org.lwjgl.util.lmdb.LMDB.MDB_SUCCESS;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_cursor_get;
@@ -26,6 +27,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_del;
 import static org.lwjgl.util.lmdb.LMDB.mdb_drop;
 import static org.lwjgl.util.lmdb.LMDB.mdb_get;
 import static org.lwjgl.util.lmdb.LMDB.mdb_put;
+import static org.lwjgl.util.lmdb.LMDB.mdb_stat;
 import static org.lwjgl.util.lmdb.LMDB.mdb_txn_id;
 
 import java.io.IOException;
@@ -36,6 +38,7 @@ import java.util.zip.CRC32C;
 
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.util.lmdb.MDBStat;
 import org.lwjgl.util.lmdb.MDBVal;
 
 /** Format-8 catalogue. Its native rows and completeness certificate belong to the dictionary transaction. */
@@ -44,21 +47,29 @@ final class NamespaceCatalogue {
 	private static final int HEADER = -1;
 	static final int HEADER_BYTES = Integer.BYTES + 2 * Long.BYTES;
 	private static final ByteBuffer EMPTY_NAME = ByteBuffer.allocate(0);
+	private static final int WARMUP_BATCH_SIZE = 1024;
 	private final ResidentNamespaces empty;
+	private final boolean residencyEnabled;
+	private final boolean deferResidency;
 	private int dbi;
 	private volatile View current;
 
-	NamespaceCatalogue(int maxBlocks) {
+	NamespaceCatalogue(int maxBlocks, boolean deferResidency) {
 		empty = ResidentNamespaces.empty(maxBlocks);
+		residencyEnabled = maxBlocks != 0;
+		this.deferResidency = deferResidency;
 	}
 
-	record View(long transaction, ResidentNamespaces names, int count, long fingerprint) {
+	record Certificate(long transaction, int count, long fingerprint) {
+	}
+
+	record View(long transaction, ResidentNamespaces names, Certificate certificate, boolean warmupPending) {
 		boolean complete() {
-			return names.size() == count;
+			return names.size() == certificate.count;
 		}
 	}
 
-	void close() {
+	synchronized void close() {
 		current = null;
 	}
 
@@ -74,7 +85,7 @@ final class NamespaceCatalogue {
 	synchronized void advanceAfterMaintenance(long previousId, long committedId) {
 		View view = current;
 		if (view != null && view.transaction == previousId) {
-			current = new View(committedId, view.names, view.count, view.fingerprint);
+			current = new View(committedId, view.names, view.certificate, view.warmupPending);
 		}
 	}
 
@@ -91,10 +102,22 @@ final class NamespaceCatalogue {
 		}
 	}
 
-	/** Initialize from the catalogue itself only when all persisted rows match the committed certificate. */
-	Edit open(long txn) throws IOException {
+	/** Open against a checked native generation, or verify the catalogue rows before accepting the certificate. */
+	Edit open(long txn, boolean trusted) throws IOException {
 		dbi = openDatabaseWithTxn(txn, DATABASE_NAME, MDB_CREATE);
-		return load(txn);
+		boolean buildResident = residencyEnabled && !deferResidency;
+		boolean warmupPending = residencyEnabled && deferResidency;
+		if (buildResident || !trusted) {
+			return load(txn, buildResident, warmupPending);
+		}
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			Certificate certificate = readCertificate(stack, txn);
+			MDBStat stats = MDBStat.malloc(stack);
+			E(mdb_stat(txn, dbi, stats));
+			return certificate != null && stats.ms_entries() == (long) certificate.count + 1
+					? new Edit(new View(certificate.transaction, empty, certificate, warmupPending))
+					: null;
+		}
 	}
 
 	Edit edit(long txn) throws IOException {
@@ -103,7 +126,8 @@ final class NamespaceCatalogue {
 			return new Edit(view);
 		}
 		// A different native writer may have committed while its Java publication is still pending.
-		Edit result = load(txn);
+		boolean warmupPending = view == null ? residencyEnabled && deferResidency : view.warmupPending;
+		Edit result = load(txn, residencyEnabled && !warmupPending, warmupPending);
 		if (result == null) {
 			throw new IOException("Incomplete format 8 namespace catalogue");
 		}
@@ -112,61 +136,134 @@ final class NamespaceCatalogue {
 
 	Edit rebuild(long txn) throws IOException {
 		E(mdb_drop(txn, dbi, false));
-		return new Edit(new View(0, empty, 0, 0L));
+		return new Edit(new View(0, empty, new Certificate(0, 0, 0L), residencyEnabled && deferResidency));
 	}
 
-	private Edit load(long txn) throws IOException {
+	private Edit load(long txn, boolean buildResident, boolean warmupPending) throws IOException {
+		Certificate certificate;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
+			certificate = readCertificate(stack, txn);
+		}
+		if (certificate == null) {
+			return null;
+		}
+		Scan scan = new Scan(certificate, buildResident ? empty.edit() : null);
+		while (!scan.complete) {
+			if (!scanBatch(txn, scan, Integer.MAX_VALUE)) {
+				return null;
+			}
+		}
+		return new Edit(new View(certificate.transaction, buildResident ? scan.finish() : empty, certificate,
+				warmupPending));
+	}
+
+	private Certificate readCertificate(MemoryStack stack, long txn) throws IOException {
+		MDBVal data = MDBVal.malloc(stack);
+		if (E(mdb_get(txn, dbi, rankKey(stack, HEADER), data)) != MDB_SUCCESS || data.mv_size() != HEADER_BYTES) {
+			return null;
+		}
+		ByteBuffer header = data.mv_data().order(ByteOrder.BIG_ENDIAN);
+		int count = header.getInt();
+		long transaction = header.getLong();
+		if (count < 0 || transaction <= 0 || transaction > mdb_txn_id(txn)) {
+			return null;
+		}
+		return new Certificate(transaction, count, certificate(transaction, header.getLong()));
+	}
+
+	Scan startWarmup(View view) {
+		return new Scan(view.certificate, empty.edit());
+	}
+
+	boolean warmBatch(long txn, Scan scan) throws IOException {
+		return scanBatch(txn, scan, WARMUP_BATCH_SIZE);
+	}
+
+	synchronized boolean publishWarmup(View expected, ResidentNamespaces names) {
+		if (current != expected) {
+			return false;
+		}
+		current = new View(expected.transaction, names, expected.certificate, false);
+		return true;
+	}
+
+	static final class Scan {
+		private final Certificate certificate;
+		private final ResidentNamespaces.Builder builder;
+		private int count;
+		private long fingerprint;
+		private int lastRank = -1;
+		private boolean complete;
+
+		private Scan(Certificate certificate, ResidentNamespaces.Builder builder) {
+			this.certificate = certificate;
+			this.builder = builder;
+		}
+
+		boolean complete() {
+			return complete;
+		}
+
+		ResidentNamespaces finish() {
+			assert complete;
+			return builder.build();
+		}
+	}
+
+	private boolean scanBatch(long txn, Scan scan, int batchSize) throws IOException {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			if (!scan.certificate.equals(readCertificate(stack, txn))) {
+				return false;
+			}
 			PointerBuffer handle = stack.mallocPointer(1);
 			E(mdb_cursor_open(txn, dbi, handle));
 			long cursor = handle.get(0);
 			try {
-				MDBVal key = MDBVal.malloc(stack);
+				MDBVal key = scan.lastRank < 0 ? MDBVal.malloc(stack) : rankKey(stack, scan.lastRank);
 				MDBVal data = MDBVal.malloc(stack);
-				ResidentNamespaces.Builder builder = empty.edit();
-				int count = 0;
-				long fingerprint = 0L;
-				View result = null;
-				int rc = mdb_cursor_get(cursor, key, data, MDB_FIRST);
-				while (rc == MDB_SUCCESS) {
-					if (key.mv_size() != Integer.BYTES) {
-						return null;
-					}
-					int rank = key.mv_data().order(ByteOrder.BIG_ENDIAN).getInt();
-					if (rank == HEADER) {
-						if (data.mv_size() != HEADER_BYTES) {
-							return null;
-						}
-						ByteBuffer value = data.mv_data().order(ByteOrder.BIG_ENDIAN);
-						if (value.getInt() != count) {
-							return null;
-						}
-						long transaction = value.getLong();
-						long savedFingerprint = value.getLong();
-						if (transaction <= 0 || transaction > mdb_txn_id(txn)
-								|| savedFingerprint != certificate(transaction, fingerprint)) {
-							return null;
-						}
-						result = new View(transaction, builder.build(), count, fingerprint);
-					} else {
-						if (rank < 0 || rank >= Integer.MAX_VALUE) {
-							return null;
-						}
-						ByteBuffer bytes = nameBytes(data);
-						try {
-							builder.put(rank, bytes);
-						} catch (IllegalArgumentException invalid) {
-							return null;
-						}
-						fingerprint ^= entryHash(rank, bytes);
-						count++;
+				int rc;
+				if (scan.lastRank < 0) {
+					rc = mdb_cursor_get(cursor, key, data, MDB_FIRST);
+				} else {
+					rc = E(mdb_cursor_get(cursor, key, data, MDB_SET_RANGE));
+					if (rc != MDB_SUCCESS || key.mv_size() != Integer.BYTES
+							|| key.mv_data().order(ByteOrder.BIG_ENDIAN).getInt() != scan.lastRank) {
+						return false;
 					}
 					rc = mdb_cursor_get(cursor, key, data, MDB_NEXT);
 				}
-				if (rc != MDB_NOTFOUND) {
-					E(rc);
+				while (rc == MDB_SUCCESS) {
+					if (key.mv_size() != Integer.BYTES) {
+						return false;
+					}
+					int rank = key.mv_data().order(ByteOrder.BIG_ENDIAN).getInt();
+					if (rank == HEADER) {
+						scan.complete = scan.count == scan.certificate.count
+								&& scan.fingerprint == scan.certificate.fingerprint
+								&& E(mdb_cursor_get(cursor, key, data, MDB_NEXT)) == MDB_NOTFOUND;
+						return scan.complete;
+					}
+					if (rank < 0 || rank == Integer.MAX_VALUE || scan.count >= scan.certificate.count) {
+						return false;
+					}
+					ByteBuffer bytes = nameBytes(data);
+					if (scan.builder != null) {
+						try {
+							scan.builder.put(rank, bytes);
+						} catch (IllegalArgumentException invalid) {
+							return false;
+						}
+					}
+					scan.fingerprint ^= entryHash(rank, bytes);
+					scan.count++;
+					scan.lastRank = rank;
+					if (--batchSize == 0) {
+						return true;
+					}
+					rc = mdb_cursor_get(cursor, key, data, MDB_NEXT);
 				}
-				return result == null ? null : new Edit(result);
+				E(rc);
+				return false;
 			} finally {
 				mdb_cursor_close(cursor);
 			}
@@ -191,13 +288,15 @@ final class NamespaceCatalogue {
 		private ResidentNamespaces.Builder updates;
 		private int count;
 		private long fingerprint;
+		private long sealTransaction;
 		private boolean dirty;
 		private ResidentNamespaces prepared;
 
 		Edit(View base) {
 			this.base = base;
-			count = base.count;
-			fingerprint = base.fingerprint;
+			count = base.certificate.count;
+			fingerprint = base.certificate.fingerprint;
+			sealTransaction = base.certificate.transaction;
 		}
 
 		private ResidentNamespaces.Builder updates() {
@@ -224,7 +323,7 @@ final class NamespaceCatalogue {
 		}
 
 		long recordedTransaction() {
-			return base.transaction;
+			return sealTransaction;
 		}
 
 		boolean matches(long txn, long id, byte[] record) throws IOException {
@@ -245,7 +344,9 @@ final class NamespaceCatalogue {
 				}
 				long previousHash = old == null ? 0L : entryHash(rank, old);
 				long newHash = entryHash(rank, bytes);
-				updates().put(rank, bytes);
+				if (residencyEnabled && !base.warmupPending) {
+					updates().put(rank, bytes);
+				}
 				MDBVal data = MDBVal.calloc(stack).mv_size(bytes.remaining());
 				E(mdb_put(txn, dbi, key, data, MDB_RESERVE));
 				if (bytes.hasRemaining()) {
@@ -296,13 +397,15 @@ final class NamespaceCatalogue {
 							.putLong(certificate(transaction, fingerprint))
 							.flip();
 					E(mdb_put(txn, dbi, rankKey(stack, HEADER), MDBVal.calloc(stack).mv_data(header), 0));
+					sealTransaction = transaction;
 				}
 			}
 			prepared = updates == null ? base.names : updates.build();
 		}
 
 		private View view(long committedId) {
-			return new View(committedId, prepared == null ? base.names : prepared, count, fingerprint);
+			return new View(committedId, prepared == null ? base.names : prepared,
+					new Certificate(sealTransaction, count, fingerprint), base.warmupPending && count != 0);
 		}
 	}
 

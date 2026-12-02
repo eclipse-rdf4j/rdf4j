@@ -12,18 +12,27 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.util.Values;
@@ -32,6 +41,7 @@ import org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -43,8 +53,227 @@ class ValueStoreNamespaceCatalogueLifecycleTest {
 	private static final IRI SECOND = Values.iri("https://example.org/records/é😀/item");
 	private static final IRI LONG = Values.iri("https://example.org/" + "namespace".repeat(80) + "/item");
 
+	private static final IRI DICTIONARY_ONLY = Values.iri("urn:dictionary-only:item");
+
 	@TempDir
 	Path directory;
+
+	@ParameterizedTest
+	@ValueSource(strings = { "clean", "missing-header", "bad-checksum" })
+	@Timeout(30)
+	void repositoryReopensBeforeBuildingResidentNamespaces(String catalogueState) throws Exception {
+		LmdbStoreConfig config = config().setValueOverlayEnabled(false);
+		seedRepository(config, 0);
+		byte[] headerKey = key(-1);
+		byte[] beforeOpen = LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME, headerKey);
+		if (catalogueState.equals("missing-header")) {
+			beforeOpen = null;
+		} else if (catalogueState.equals("bad-checksum")) {
+			beforeOpen[beforeOpen.length - 1] ^= 1;
+		}
+		if (!catalogueState.equals("clean")) {
+			LmdbCompatibilityFixtures.nativePut(directory, NamespaceCatalogue.DATABASE_NAME, headerKey, beforeOpen);
+		}
+		CountDownLatch scanned = new CountDownLatch(1);
+		CountDownLatch publish = new CountDownLatch(1);
+		AtomicInteger batches = new AtomicInteger();
+		AtomicLong startupReads = new AtomicLong();
+		LmdbStore reopened = reopenRepository(config, values -> {
+			try {
+				startupReads.set(dictionaryReadsForNamespaceLookup(values, FIRST));
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+			pauseAfterFirstBatch(values, scanned, publish, batches);
+		});
+		reopened.init();
+		try {
+			assertThat(startupReads.get()).as("namespace and IRI are read from LMDB before post-ready maintenance")
+					.isEqualTo(2);
+			assertThat(scanned.await(10, TimeUnit.SECONDS)).isTrue();
+			assertThat(reopened.getStartupStatus().auxiliaryMaintenance()).isEqualTo("RUNNING");
+			ValueStore values = reopened.getBackingStore().valueStore();
+			assertThat(dictionaryReadsForNamespaceLookup(values, FIRST)).isEqualTo(2);
+			try (var connection = reopened.getConnection()) {
+				connection.begin();
+				connection.addStatement(Values.iri(FIRST.getNamespace(), "extra"), SECOND, FIRST);
+				connection.commit();
+			}
+			publish.countDown();
+			awaitResidentNamespace(values, FIRST);
+			LmdbGcTestMaintenance.awaitPostReady(reopened);
+			assertThat(batches.get()).as("a commit with the same namespace certificate preserves the scan")
+					.isEqualTo(1);
+		} finally {
+			publish.countDown();
+			reopened.shutDown();
+		}
+		if (!catalogueState.equals("clean")) {
+			assertThat(LmdbCompatibilityFixtures.nativeGet(directory, NamespaceCatalogue.DATABASE_NAME, headerKey))
+					.hasSize(NamespaceCatalogue.HEADER_BYTES)
+					.isNotEqualTo(beforeOpen);
+		}
+	}
+
+	@Test
+	@Timeout(30)
+	void warmupRetriesAcrossNamespaceChangesAndKeepsOverflowOnDisk() throws Exception {
+		LmdbStoreConfig config = config().setValueOverlayEnabled(false)
+				.setAsyncValueCleanup(false)
+				.setValueEvictionInterval(60_000L);
+		int extraNamespaces = 1025;
+		seedRepository(config, extraNamespaces);
+		config.setResidentNamespaceMaxBlocks(1);
+		CountDownLatch scanned = new CountDownLatch(1);
+		CountDownLatch publish = new CountDownLatch(1);
+		AtomicInteger batches = new AtomicInteger();
+		LmdbStore reopened = reopenRepository(config,
+				values -> pauseAfterFirstBatch(values, scanned, publish, batches));
+		reopened.init();
+		try {
+			assertThat(scanned.await(10, TimeUnit.SECONDS)).isTrue();
+			ValueStore values = reopened.getBackingStore().valueStore();
+			long retired = values.getId(DICTIONARY_ONLY, false);
+			assertThat(retired).isPositive();
+			var dependencies = new HashSet<Long>();
+			values.gcIds(List.of(retired), dependencies);
+			assertThat(dependencies).containsExactly(values.getRecordView(retired).namespaceId());
+			values.gcIds(dependencies, new HashSet<>());
+			try (var connection = reopened.getConnection()) {
+				connection.begin();
+				connection.addStatement(LONG, SECOND, FIRST);
+				connection.commit();
+			}
+			IRI rolledBack = Values.iri("urn:namespace-rollback:item");
+			values.startTransaction(false);
+			try {
+				assertThat(values.storeValue(rolledBack)).isPositive();
+			} finally {
+				values.rollback();
+			}
+			publish.countDown();
+			awaitResidentNamespace(values, FIRST);
+			assertThat(batches.get()).as("the changed namespace certificate requires a new scan").isGreaterThan(2);
+			assertThat(dictionaryReadsForNamespaceLookup(values, seedIri(extraNamespaces - 1))).isEqualTo(2);
+			assertThat(values.getId(DICTIONARY_ONLY, false)).isEqualTo(LmdbValue.UNKNOWN_ID);
+			assertThat(values.getId(rolledBack, false)).isEqualTo(LmdbValue.UNKNOWN_ID);
+			assertThat(dictionaryReadsForNamespaceLookup(values, LONG)).isPositive();
+		} finally {
+			publish.countDown();
+			reopened.shutDown();
+		}
+	}
+
+	@Test
+	@Timeout(30)
+	void shutdownCancelsPausedWarmupAndZeroBlocksSkipItOnReopen() throws Exception {
+		LmdbStoreConfig config = config().setValueOverlayEnabled(false);
+		seedRepository(config, 0);
+		CountDownLatch scanned = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		LmdbStore reopened = reopenRepository(config, values -> values.setAfterNamespaceWarmupBatchForTest(() -> {
+			scanned.countDown();
+			try {
+				release.await(12, TimeUnit.SECONDS);
+			} catch (InterruptedException shutdown) {
+				Thread.currentThread().interrupt();
+				interrupted.countDown();
+			}
+		}));
+
+		reopened.init();
+		try {
+			assertThat(scanned.await(10, TimeUnit.SECONDS)).isTrue();
+		} finally {
+			try {
+				reopened.shutDown();
+			} finally {
+				release.countDown();
+			}
+		}
+		assertThat(interrupted.getCount()).isZero();
+
+		AtomicBoolean warmed = new AtomicBoolean();
+		LmdbStore disabled = reopenRepository(config.setResidentNamespaceMaxBlocks(0),
+				values -> values.setAfterNamespaceWarmupBatchForTest(() -> warmed.set(true)));
+		disabled.init();
+		try {
+			LmdbGcTestMaintenance.awaitPostReady(disabled);
+			assertThat(dictionaryReadsForNamespaceLookup(disabled.getBackingStore().valueStore(), FIRST)).isEqualTo(2);
+		} finally {
+			disabled.shutDown();
+		}
+		assertThat(warmed).isFalse();
+	}
+
+	private void seedRepository(LmdbStoreConfig config, int extraNamespaces) throws IOException {
+		LmdbStore seed = new LmdbStore(directory.toFile(), config);
+		seed.init();
+		try {
+			try (var connection = seed.getConnection()) {
+				connection.begin();
+				connection.addStatement(FIRST, SECOND, FIRST);
+				for (int i = 0; i < extraNamespaces; i++) {
+					connection.addStatement(seedIri(i), SECOND, FIRST);
+				}
+				connection.commit();
+			}
+			seed.getBackingStore().valueStore().storeValue(DICTIONARY_ONLY);
+		} finally {
+			seed.shutDown();
+		}
+	}
+
+	private static IRI seedIri(int number) {
+		return Values.iri("urn:namespace-warmup:" + number + ":", "item");
+	}
+
+	private LmdbStore reopenRepository(LmdbStoreConfig config, Consumer<ValueStore> afterOpen) {
+		return new LmdbStore(directory.toFile(), config) {
+			@Override
+			LmdbSailStore createBackingStore(File dataDir, StoreProperties properties, LmdbStoreConfig settings,
+					boolean useSketches) throws IOException {
+				return new LmdbSailStore(dataDir, properties, settings, useSketches,
+						LmdbStoreFormat.resolve(dataDir, properties, settings), settings.getQueryExecutionPolicy(),
+						null,
+						afterOpen);
+			}
+		};
+	}
+
+	private static void pauseAfterFirstBatch(ValueStore values, CountDownLatch scanned, CountDownLatch publish,
+			AtomicInteger batches) {
+		values.setAfterNamespaceWarmupBatchForTest(() -> {
+			if (batches.incrementAndGet() == 1) {
+				scanned.countDown();
+				try {
+					assertThat(publish.await(15, TimeUnit.SECONDS)).isTrue();
+				} catch (InterruptedException shutdown) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		});
+	}
+
+	private static void awaitResidentNamespace(ValueStore values, IRI iri) {
+		assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+			while (dictionaryReadsForNamespaceLookup(values, iri) != 1) {
+				Thread.yield();
+			}
+		});
+	}
+
+	private static long dictionaryReadsForNamespaceLookup(ValueStore store, IRI iri) throws IOException {
+		try (var reservation = store.reserveReadSnapshot(); var snapshot = reservation.start()) {
+			long before = store.snapshotIdLookups().dictionaryReads();
+			long id = store.getId(snapshot, iri);
+			assertThat(id).isPositive();
+			long reads = store.snapshotIdLookups().dictionaryReads() - before;
+			assertThat(store.getValue(snapshot, id).stringValue()).isEqualTo(iri.stringValue());
+			return reads;
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
