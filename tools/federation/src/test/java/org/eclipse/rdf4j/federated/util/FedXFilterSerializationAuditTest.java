@@ -15,10 +15,12 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.HashSet;
+import java.util.List;
 
 import org.eclipse.rdf4j.federated.algebra.FilterExpr;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.Var;
@@ -27,6 +29,8 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.helpers.NTriplesUtil;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class FedXFilterSerializationAuditTest {
 
@@ -48,13 +52,22 @@ class FedXFilterSerializationAuditTest {
 		}
 	}
 
-	@Test
-	void filterAndStatementRenderingPreserveAllStringEscapesAndDirection() throws Exception {
+	static List<Literal> literalsForRoundTrip() {
 		var vf = SimpleValueFactory.getInstance();
-		var literal = vf.createLiteral("a'\"\\\n\r\t\b\f😀", "he", Literal.BaseDirection.RTL);
+		return List.of(
+				vf.createLiteral("a'\"\\\n\r\t\b\f😀", "he", Literal.BaseDirection.RTL),
+				vf.createLiteral("ends in '''"),
+				vf.createLiteral("01", XSD.INTEGER),
+				vf.createLiteral("l'été", "fr"));
+	}
+
+	@ParameterizedTest
+	@MethodSource("literalsForRoundTrip")
+	void filterAndStatementRenderingPreserveLiteral(Literal literal) throws Exception {
 		String filter = FilterUtils.toSparqlString(new FilterExpr(
 				new Compare(Var.of("label"), new ValueConstant(literal), Compare.CompareOp.EQ), new HashSet<>()));
 		String rendered = QueryStringUtil.appendValue(new StringBuilder(), literal).toString();
+		assertEquals("( ?label = " + rendered + " )", filter);
 		var repository = new SailRepository(new MemoryStore());
 		repository.init();
 		try (var connection = repository.getConnection();

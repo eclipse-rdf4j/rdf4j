@@ -172,6 +172,6 @@ public class FilterUtils {
 	}
 
 	protected static StringBuilder appendLiteral(StringBuilder sb, Literal lit) {
-		return QueryStringUtil.appendLiteral(sb, lit, "'");
+		return QueryStringUtil.appendLiteral(sb, lit);
 	}
 }

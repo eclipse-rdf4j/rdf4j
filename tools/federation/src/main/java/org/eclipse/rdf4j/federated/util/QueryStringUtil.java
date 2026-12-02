@@ -1192,11 +1192,7 @@ public class QueryStringUtil {
 	 * @return the string builder
 	 */
 	protected static StringBuilder appendLiteral(StringBuilder sb, Literal lit) {
-		return appendLiteral(sb, lit, "'''");
-	}
-
-	static StringBuilder appendLiteral(StringBuilder sb, Literal lit, String delimiter) {
-		sb.append(delimiter).append(SPARQLQueries.escape(lit.getLabel())).append(delimiter);
+		sb.append("'''").append(SPARQLQueries.escape(lit.getLabel())).append("'''");
 
 		if (lit.getLanguage().isPresent()) {
 			sb.append('@');
