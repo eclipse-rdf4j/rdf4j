@@ -21,7 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.withSettings;
 
 import java.io.File;
@@ -47,6 +50,7 @@ import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.base.AbstractIRI;
 import org.eclipse.rdf4j.model.base.AbstractTripleTerm;
+import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -135,6 +139,56 @@ class SnapshotPositiveLookupLifecycleTest {
 			assertSame(RDF.JSON, capturedJson.getDatatype());
 			assertEquals(string, capturedString);
 			assertEquals(json, capturedJson);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureCarriesKnownCoreDatatypeWithoutLookingUpItsIri(boolean nativeLiteral, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3)) {
+			Literal external = VF.createLiteral("7", CoreDatatype.XSD.INT);
+			long id = fixture.store(external);
+			try (DirectView view = new DirectView(fixture.values)) {
+				Literal input = nativeLiteral
+						? new LmdbLiteral(view.snapshot.completedRevision(), "7", CoreDatatype.XSD.INT, id)
+						: external;
+				try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+					Literal captured = (Literal) fixture.values.valueReplayCapturer(view.snapshot).apply(input);
+					assertNotSame(input, captured);
+					assertSame(CoreDatatype.XSD.INT, captured.getCoreDatatype());
+					assertSame(XSD.INT, captured.getDatatype());
+					lookup.verify(() -> CoreDatatype.from(XSD.INT), never());
+				}
+			}
+		}
+	}
+
+	@Test
+	void captureRetainsAnExplicitNonCoreDatatype(@TempDir Path directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			Literal input = VF.createLiteral("payload", OBJECT, CoreDatatype.NONE);
+			try (var lookup = mockStatic(CoreDatatype.class, CALLS_REAL_METHODS)) {
+				Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+				assertSame(CoreDatatype.NONE, captured.getCoreDatatype());
+				assertEquals(OBJECT.stringValue(), captured.getDatatype().stringValue());
+				lookup.verifyNoInteractions();
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void captureUsesTheCurrentTypeOfAMutableDatatypeIri(boolean initiallyCore, @TempDir Path directory)
+			throws Exception {
+		try (Fixture fixture = new Fixture(directory, 3); DirectView view = new DirectView(fixture.values)) {
+			var datatype = new MutableCaptureIRI(XSD.NAMESPACE, initiallyCore ? "int" : "custom");
+			Literal input = VF.createLiteral("7", datatype);
+			assertSame(initiallyCore ? CoreDatatype.XSD.INT : CoreDatatype.NONE, input.getCoreDatatype());
+			datatype.changeLocalName(initiallyCore ? "custom" : "int");
+			Literal captured = (Literal) fixture.values.valueCapturer(view.snapshot).apply(input);
+			assertEquals(datatype.stringValue(), captured.getDatatype().stringValue());
+			assertSame(initiallyCore ? CoreDatatype.NONE : CoreDatatype.XSD.INT, captured.getCoreDatatype());
 		}
 	}
 
@@ -790,15 +844,21 @@ class SnapshotPositiveLookupLifecycleTest {
 	}
 
 	private static final class MutableCaptureIRI extends AbstractIRI {
+		private final String namespace;
 		private volatile String localName;
 
 		private MutableCaptureIRI(String localName) {
+			this("urn:mutable-capture:", localName);
+		}
+
+		private MutableCaptureIRI(String namespace, String localName) {
+			this.namespace = namespace;
 			this.localName = localName;
 		}
 
 		@Override
 		public String getNamespace() {
-			return "urn:mutable-capture:";
+			return namespace;
 		}
 
 		@Override
