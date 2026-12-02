@@ -59,7 +59,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTUnionGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTVar;
 import org.eclipse.rdf4j.query.parser.sparql.ast.Node;
 
-/** Plans source edits for API bindings read by SPARQL SERVICE patterns. */
+/** Plans source edits for SERVICE bindings and private scalar inputs to GRAPH. */
 final class ServiceBindingRewriter {
 
 	private final ASTQueryContainer container;
@@ -90,10 +90,16 @@ final class ServiceBindingRewriter {
 	}
 
 	static Set<String> plan(String source, ASTQueryContainer container, BindingSet bindings, Set<String> names,
-			Map<Node, Set<String>> assurance, List<SourceEdit> edits, Set<ASTVar> resolvedReads) {
+			Map<Node, Set<String>> assurance, List<SourceEdit> edits, Set<ASTVar> resolvedReads,
+			boolean planServices, boolean planGraphScalars) {
 		var planner = new ServiceBindingRewriter(source, container, bindings, names, assurance, edits, resolvedReads);
 		ASTQuery root = container.getQuery();
-		planner.visit(root);
+		if (planGraphScalars) {
+			planner.planGraphScalarReads(root);
+		}
+		if (planServices) {
+			planner.visit(root);
+		}
 		if (planner.serviceNames.isEmpty()) {
 			return names;
 		}
@@ -109,6 +115,66 @@ final class ServiceBindingRewriter {
 		}
 		planner.preserveWildcard(root, outside);
 		return outside;
+	}
+
+	private void planGraphScalarReads(ASTQuery root) {
+		Set<String> privateInputs = new LinkedHashSet<>(names);
+		privateInputs.removeIf(
+				name -> !(bindings.getValue(name) instanceof IRI || bindings.getValue(name) instanceof Literal));
+		Map<Node, Set<String>> reads = new LinkedHashMap<>();
+		collectGraphScalarReads(root, privateInputs, reads);
+		for (var read : reads.entrySet()) {
+			Map<String, String> terms = new LinkedHashMap<>();
+			for (String name : read.getValue()) {
+				if (privateInputs.contains(name)) {
+					terms.put(name, bindingTerm(name));
+				}
+			}
+			if (!terms.isEmpty()) {
+				Node expression = read.getKey();
+				serviceSource().specializeExpression(offsetOf(expression), expression instanceof ASTBind, terms,
+						Set.of(), edits);
+			}
+		}
+		// Every use was a scalar read. Removing the API binding preserves the original solution domain and wildcard.
+		names.removeAll(privateInputs);
+	}
+
+	private void collectGraphScalarReads(Node node, Set<String> privateInputs, Map<Node, Set<String>> reads) {
+		if (node instanceof ASTVar variable && privateInputs.contains(variable.getName())) {
+			Node expression = graphScalarExpression(variable);
+			if (expression == null) {
+				privateInputs.remove(variable.getName());
+			} else {
+				reads.computeIfAbsent(expression, ignored -> new LinkedHashSet<>()).add(variable.getName());
+			}
+		}
+		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
+			collectGraphScalarReads(node.jjtGetChild(i), privateInputs, reads);
+		}
+	}
+
+	private Node graphScalarExpression(ASTVar variable) {
+		Node expression = null;
+		boolean graphBody = false;
+		Node child = variable;
+		for (Node parent = child.jjtGetParent(); parent != null; child = parent, parent = parent.jjtGetParent()) {
+			if (parent instanceof ASTServiceGraphPattern || parent instanceof ASTLateralGraphPattern
+					|| parent instanceof ASTQuery && parent != container.getQuery()) {
+				return null;
+			}
+			if (expression == null) {
+				if (parent instanceof ASTBind && parent.jjtGetChild(0) == child || isFilter(parent)) {
+					expression = parent;
+				} else if (parent instanceof ASTBasicGraphPattern || parent instanceof ASTGraphPatternGroup
+						|| parent instanceof ASTLabeledTripleTerm || parent instanceof ASTTripleTerm) {
+					return null;
+				}
+			} else if (parent instanceof ASTGraphGraphPattern && parent.jjtGetChild(1) == child) {
+				graphBody = true;
+			}
+		}
+		return graphBody ? expression : null;
 	}
 
 	private void preserveWildcard(ASTQuery root, Set<String> outside) {

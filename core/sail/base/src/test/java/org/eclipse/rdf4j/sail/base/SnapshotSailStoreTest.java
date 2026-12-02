@@ -1692,11 +1692,11 @@ public class SnapshotSailStoreTest {
 		return createSail(sailStore, IsolationLevels.READ_COMMITTED);
 	}
 
-	private Sail createSail(SailStore sailStore, IsolationLevels defaultLevel) {
+	static Sail createSail(SailStore sailStore, IsolationLevels defaultLevel) {
 		return createSail(sailStore, defaultLevel, null);
 	}
 
-	private Sail createSail(SailStore sailStore, IsolationLevels defaultLevel, EvaluationStrategy strategy) {
+	private static Sail createSail(SailStore sailStore, IsolationLevels defaultLevel, EvaluationStrategy strategy) {
 		return new AbstractNotifyingSail() {
 			{
 				setSupportedIsolationLevels(IsolationLevels.values());

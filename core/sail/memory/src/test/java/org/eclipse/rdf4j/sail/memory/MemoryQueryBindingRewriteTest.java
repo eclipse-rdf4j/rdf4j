@@ -73,6 +73,52 @@ class MemoryQueryBindingRewriteTest {
 		assertParity(query, binding("type", FOAF.PERSON));
 	}
 
+	@ParameterizedTest
+	@MethodSource("privateGraphScalarQueries")
+	void preservesPrivateGraphScalarInputs(String query) {
+		assertParity(query, binding("type", FOAF.PERSON));
+	}
+
+	static Stream<String> privateGraphScalarQueries() {
+		return Stream.of(
+				"SELECT * WHERE { GRAPH ?g { ?instance a ?actual BIND(STR($type) AS ?seen) FILTER(?actual = ?type) } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual FILTER sameTerm(?actual, ?type) } }",
+				"SELECT * WHERE { GRAPH ?g { BIND(BOUND(?type) AS ?seen) FILTER(BOUND($type)) } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual OPTIONAL { "
+						+ "BIND(?type AS ?seen) FILTER(?actual != ?type) } } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual "
+						+ "{ BIND(?type AS ?seen) } UNION { FILTER(!BOUND(?type)) } } }",
+				"SELECT * WHERE { GRAPH ?g { GRAPH <urn:graph> { ?instance a ?actual FILTER(?actual = ?type) } } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual FILTER EXISTS { FILTER(?actual = ?type) } } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual FILTER NOT EXISTS { FILTER(?actual != ?type) } } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual BIND(EXISTS { "
+						+ "FILTER(?actual = ?type) } && BOUND($type) AS ?seen) } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual "
+						+ "MINUS { ?instance a ?other FILTER(BOUND(?type)) } } }");
+	}
+
+	@Test
+	void preservesPrivateGraphTermsAndVisibleGraphSelector() {
+		String query = "SELECT * WHERE { GRAPH ?graph { ?instance a ?actual BIND(?type AS ?seen) } }";
+		for (Value value : List.of(VF.createLiteral("escaped \"quote\"\n\\u0041 $type"),
+				VF.createIRI("http:opaque"), VF.createIRI("http://example.org/a/../b"))) {
+			MapBindingSet bindings = binding("type", value);
+			bindings.addBinding("graph", VF.createIRI("urn:graph"));
+			assertParity(query, bindings);
+		}
+	}
+
+	@Test
+	void graphScalarRewriteLeavesUnprovenBindingsForScopeValidation() {
+		for (String query : List.of(
+				"SELECT ?type ?instance ?seen WHERE { GRAPH <urn:graph> { ?instance a ?actual BIND(BOUND(?type) AS ?seen) } }",
+				"SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual BIND(<urn:local> AS ?type) FILTER(BOUND(?type)) } }",
+				"SELECT * WHERE { { SELECT * WHERE { GRAPH <urn:graph> { ?instance a ?actual FILTER(BOUND(?type)) } } } }")) {
+			assertThrows(UnsupportedOperationException.class,
+					() -> SPARQLQueries.withQueryBindings(query, binding("type", FOAF.PERSON)));
+		}
+	}
+
 	static Stream<String> selectQueries() {
 		return Stream.of(
 				"SELECT ?instance WHERE { ?instance a ?type }",
