@@ -258,12 +258,16 @@ final class SailModelCleanup {
 	/** Physical hold accounting also follows the explicit all-hold continuation unlock/relock protocol. */
 	static sealed class Lock extends ReentrantLock permits RootLock {
 		private static final long serialVersionUID = 1L;
+		/** Skip spinning when only one processor is available. */
+		private static final int SPINS = Runtime.getRuntime().availableProcessors() > 1 ? 2048 : 0;
 
 		@Override
 		public void lock() {
 			beginLock();
 			try {
-				super.lock();
+				if (!acquireBySpinning(false)) {
+					super.lock();
+				}
 			} catch (RuntimeException | Error failure) {
 				endLock();
 				throw failure;
@@ -274,11 +278,31 @@ final class SailModelCleanup {
 		public void lockInterruptibly() throws InterruptedException {
 			beginLock();
 			try {
-				super.lockInterruptibly();
+				// An interrupt already pending at entry is reported by the blocking acquisition, as before.
+				if (Thread.currentThread().isInterrupted() || !acquireBySpinning(true)) {
+					super.lockInterruptibly();
+				}
 			} catch (InterruptedException | RuntimeException | Error failure) {
 				endLock();
 				throw failure;
 			}
+		}
+
+		/** Barges like the blocking acquisition of this non-fair lock without queueing while it spins. */
+		private boolean acquireBySpinning(boolean interruptible) {
+			if (super.tryLock()) {
+				return true;
+			}
+			for (int spin = 0; spin < SPINS; spin++) {
+				Thread.onSpinWait();
+				if (interruptible && Thread.currentThread().isInterrupted()) {
+					return false;
+				}
+				if (super.tryLock()) {
+					return true;
+				}
+			}
+			return false;
 		}
 
 		@Override
