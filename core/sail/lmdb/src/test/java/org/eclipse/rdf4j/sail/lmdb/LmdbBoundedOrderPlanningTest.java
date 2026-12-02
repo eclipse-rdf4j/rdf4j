@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.query.TupleQuery;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Slice;
@@ -216,8 +217,20 @@ class LmdbBoundedOrderPlanningTest {
 								+ "; offered " + priced);
 				assertEquals(bounded, priced.contains("orderedTopK"), priced);
 				if (level == Explanation.Level.Telemetry) {
-					assertTrue(owner.getStringMetricActual("nativeBoundOrderOffers").contains(factor));
+					String bound = owner.getStringMetricActual("nativeBoundOrderOffers");
+					assertTrue(bound != null && bound.contains(factor),
+							() -> "execution must bind the producers the plan priced; bound " + bound);
 				}
+				// The selected producer runs its own join order, so no independent hash frame may be installed
+				// below it: the native compiler would refuse the ORDER and execution would leave the priced plan.
+				owner.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+					@Override
+					public void meet(Join join) {
+						assertEquals(null, join.getStringMetricPlanned("optimizer.joinAlgorithmHint"),
+								"a join replaced by the ORDER producer keeps no independent hash frame");
+						super.meet(join);
+					}
+				});
 			}
 			var frequencies = new java.util.TreeMap<Integer, Integer>();
 			try (var result = query.evaluate()) {

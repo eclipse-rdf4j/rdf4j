@@ -73,6 +73,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeSortPlanning;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -288,6 +289,7 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		annotateObjectGuarantees(installedRoot);
 		annotateCartesianFallback(installedRoot);
 		annotateCertifiedExactZero(installedRoot, plan);
+		LmdbNativeSortPlanning.installReplacedLayouts(installedRoot);
 		verifyInstalledCostingContexts(installedRoot);
 		return installedRoot;
 	}

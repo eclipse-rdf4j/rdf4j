@@ -8464,8 +8464,11 @@ This increment implements the repairs identified in the December 2 review at
 - [x] Verify ordering through packed reuse paths.
 - [x] Repair contextual quote scope in dense search.
 - [x] Isolate native sort handoff regression.
-- [ ] **[in_progress] Align native order costing with lowering.**
+- [x] Align native order costing with lowering.
 - [ ] Evaluate wider alternatives on held-out workloads.
+
+The follow-on work list of December 2 (ten items, tracked below under "December 2 follow-on work list")
+continues from here.
 
 ### Surprises & Discoveries
 
@@ -8653,3 +8656,60 @@ are in `/tmp/rdf4j-pre-order-tests.8owcwa/lmdb-telemetry-final.log` and
 
 Use existing RDF4J query context, evaluation, cache, and test contracts. No new external library
 is needed for the initial correctness work.
+
+## December 2 follow-on work list
+
+Ten items continue the December 2 review. Each one is implemented test-first in the named Maven
+workspace `ten`, compared per test case against a baseline worktree, and committed separately.
+
+### Progress
+
+- [x] Merge `origin/main` `fcef900358` (commit `47e1860558`).
+- [x] 1. Align native ORDER costing with lowering.
+- [ ] 2. Independent exact-search oracle for oriented join trees.
+- [ ] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
+- [ ] 4. Known-answer suite for the Omni and center estimators.
+- [ ] 5. Honest labels for multiway estimates.
+- [ ] 6. Price alternative leapfrog variable orders.
+- [ ] 7. Bounded Cartesian-prefix bridge candidates.
+- [ ] 8. Delivered-order physical property versus explicit sort.
+- [ ] 9. Plan-regret harness on held-out workloads.
+- [ ] 10. Zero-red verification of the touched modules.
+
+### Surprises & Discoveries
+
+The merge of `fcef900358` brought a statement-match cursor that yields one marker per requested graph
+name, repeated names included. This branch requests a repeated graph name once
+(`LmdbContextRequests.distinct`). The two routes then disagreed on multiplicity for the same request.
+The match cursor now skips a graph id it has already probed, and `LmdbStatementMatchesTest` pins the
+branch contract.
+
+Main replaced the thread-local cursor pool with one pool per read transaction. A planner view has no
+native handle of its own. It reads through its target's handle under the target's monitor, so it shares
+the target's pool.
+
+For the two `LmdbBoundedOrderPlanningTest` errors the ORDER owner had selected the ordered factorized
+producer at 615 work rows against 754 for the selected hash join plus a sort. The memo's independent
+hash frame still reached the installed plan. The native compiler flattens lexical joins only, so it
+refused the ORDER (`nativeSealedProjectionRefusal=NODE_CLASS:Order`) and the ordinary evaluator ran the
+754 plan. The planned and the executed plan differed without any signal in the result.
+
+### Decision Log
+
+A selected ORDER program whose incumbent builds its own producer over the scans of the region replaces
+the layout of its input. `LmdbNativeSortPlanning.Program#replacesInputLayout` records that, and
+`LmdbNativeSortPlanning.installReplacedLayouts` removes the independent hash frame from the plain joins
+of that region when the plan is installed. The join keeps a planned marker
+`optimizer.joinLayoutReplacedBy`. The step runs for fresh plans, cache hits and detached refreshes
+because all three install through `LmdbCascadesOptimizer.installSelectedPlan`. The packed recipe
+identity is computed before installation and is unchanged.
+
+A region that contains a merge join is left as selected. The producer is still priced from its scans in
+that case and cannot bind. Item 8 covers this together with delivered order.
+
+### Outcomes & Retrospective
+
+Item 1: the ORDER selection of 461 LMDB tests had 21 red cases on `47e1860558` and has 19 with the
+change. The two fixed cases are the ordered-factor tests; no case turned red. The 19 remaining cases
+are the same on both sides and belong to item 10. Evidence is in `initial-evidence.ten.txt`.
+

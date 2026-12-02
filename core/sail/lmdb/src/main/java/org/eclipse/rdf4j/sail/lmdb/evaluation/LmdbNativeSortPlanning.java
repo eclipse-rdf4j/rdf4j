@@ -22,11 +22,13 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPhysicalStrategy;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 
 /** Shared physical quotes for the native packed sort and bounded heap over the same input. */
@@ -58,14 +60,17 @@ public final class LmdbNativeSortPlanning {
 		private final LmdbNativeOrderedFactorPlanning factor;
 		private final LmdbOrderedKernelPlanning kernels;
 		private final String identity;
+		private final boolean replacesInputLayout;
 
 		public Program(int width, long capacity, long offset, long limit, double rows) {
 			this(new RegionDemand(width, capacity, offset, limit, ""), rows,
-					List.of(LmdbNativeOrderArm.HEAP, LmdbNativeOrderArm.FULL), List.of(), null, null, ADAPTIVE);
+					List.of(LmdbNativeOrderArm.HEAP, LmdbNativeOrderArm.FULL), List.of(), null, null, ADAPTIVE, false);
 		}
 
 		Program(RegionDemand demand, double rows, List<LmdbNativeOrderArm> priced, List<LmdbNativeOrderArm> deferred,
-				LmdbNativeOrderedFactorPlanning factor, LmdbOrderedKernelPlanning kernels, String incumbent) {
+				LmdbNativeOrderedFactorPlanning factor, LmdbOrderedKernelPlanning kernels, String incumbent,
+				boolean replacesInputLayout) {
+			this.replacesInputLayout = replacesInputLayout;
 			this.demand = demand;
 			this.rows = rows;
 			this.priced = List.copyOf(priced);
@@ -95,6 +100,14 @@ public final class LmdbNativeSortPlanning {
 
 		public double rows() {
 			return rows;
+		}
+
+		/**
+		 * Whether the incumbent builds its own producer over the scans of the sorted input instead of consuming the
+		 * producer the memo selected for that input. The incumbent is part of {@link #executableProgramIdentity()}.
+		 */
+		public boolean replacesInputLayout() {
+			return replacesInputLayout;
 		}
 
 		boolean matches(NativeSlotLayout layout, int[] outputs, int[] keys, boolean[] directions) {
@@ -173,6 +186,65 @@ public final class LmdbNativeSortPlanning {
 			return new RegionDemand(region.width, region.capacity, region.offset, region.limit, binding.toString());
 		}
 	}
+
+	/** Planned on a join whose selected independent hash frame was replaced by the ORDER owner's own producer. */
+	public static final String REPLACED_JOIN_LAYOUT = "optimizer.joinLayoutReplacedBy";
+
+	/**
+	 * Makes the executable plan agree with a selected ORDER program that {@link Program#replacesInputLayout() replaces
+	 * the layout of its input}. Such a producer runs its own join order over the scans of the region, and the native
+	 * compiler admits it only over lexical joins. The memo may still have selected an independent hash frame for the
+	 * replaced input. That frame was never part of the selected price, so it is not installed.
+	 */
+	public static void installReplacedLayouts(TupleExpr root) {
+		root.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof Slice || node instanceof Projection || node instanceof Order) {
+					installReplacedLayout((TupleExpr) node);
+				}
+				super.meetNode(node);
+			}
+		});
+	}
+
+	private static void installReplacedLayout(TupleExpr owner) {
+		var choice = PackedPhysicalStrategy.selected(owner);
+		if (choice == null || !"lmdb".equals(choice.provider())
+				|| !(choice.payload() instanceof Program program) || !program.replacesInputLayout()) {
+			return;
+		}
+		Region region = region(owner, ignored -> true);
+		if (region == null) {
+			return;
+		}
+		var joins = new ArrayList<Join>();
+		var pending = new ArrayDeque<TupleExpr>();
+		pending.push(region.input());
+		while (!pending.isEmpty()) {
+			TupleExpr node = pending.pop();
+			if (node.getClass() == Join.class) {
+				Join join = (Join) node;
+				if (join.isMergeJoin()) {
+					return;
+				}
+				joins.add(join);
+				pending.push(join.getRightArg());
+				pending.push(join.getLeftArg());
+			} else if (node.getClass() != StatementPattern.class) {
+				// The producer was priced from the scans of a plain join tree only.
+				return;
+			}
+		}
+		for (Join join : joins) {
+			if ("hash".equals(join.getStringMetricPlanned(JOIN_ALGORITHM_HINT))) {
+				join.removeStringMetricsPlannedIf(JOIN_ALGORITHM_HINT::equals);
+				join.setStringMetricPlanned(REPLACED_JOIN_LAYOUT, choice.strategy());
+			}
+		}
+	}
+
+	private static final String JOIN_ALGORITHM_HINT = "optimizer.joinAlgorithmHint";
 
 	/** Recognizes sorts whose order keys and projected lanes can be produced by the native row compiler. */
 	public static Region region(Slice slice) {
@@ -472,7 +544,8 @@ public final class LmdbNativeSortPlanning {
 		var winner = ranking == null || ranking.winner() <= 0 ? null : competition.get(ranking.winner());
 		boolean usesFactor = winner != null && winner == factorOffer;
 		String incumbent = winner == null ? general.strategy() : winner.id();
-		var program = new Program(RegionDemand.of(region), rows, priced, deferred, factor, kernels, incumbent);
+		var program = new Program(RegionDemand.of(region), rows, priced, deferred, factor, kernels, incumbent,
+				winner != null);
 		return new Choice(general, program, usesFactor ? factor : null,
 				winner == null || usesFactor ? null : winner.quote(),
 				winner == null ? general.modeledNanos : ranking.expectedNanos()[ranking.winner()]);
