@@ -97,6 +97,11 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return delegate.getSubstitutionBindingNames();
 	}

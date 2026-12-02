@@ -27,7 +27,9 @@ import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.BNode;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -41,6 +43,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
@@ -61,6 +64,21 @@ public interface QueryEvaluationContext {
 
 	/** Returns null when no GRAPH operator overrides the active default graph. */
 	default ActiveGraph getActiveGraph() {
+		return null;
+	}
+
+	/** An invocation-owned catalog for nested GRAPH readers of the same certified source view. */
+	@InternalUseOnly
+	interface GraphCatalog {
+		TripleSource source();
+
+		CloseableIteration<Resource> openReader();
+
+		boolean contains(IRI name);
+	}
+
+	@InternalUseOnly
+	default GraphCatalog getGraphCatalog() {
 		return null;
 	}
 

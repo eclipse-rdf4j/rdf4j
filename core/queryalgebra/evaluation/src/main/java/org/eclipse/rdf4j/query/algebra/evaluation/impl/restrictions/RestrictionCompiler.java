@@ -15,6 +15,7 @@ import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.Restr
 import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint.Realization.REPLAY;
 import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint.Realization.STABLE;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -23,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -72,6 +74,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterato
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.TupleFunctionMagicPropertyOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -180,6 +183,36 @@ public final class RestrictionCompiler {
 		// in that position can demand a store's literal decoder and abort the original invocation.
 		return (expr instanceof Var || expr instanceof ValueConstant)
 				&& !(expr.getParentNode() instanceof Filter || expr.getParentNode() instanceof LeftJoin);
+	}
+
+	/** Checks for observable scalar evaluation and rechecks mutable VALUES assignments at invocation time. */
+	public static BooleanSupplier repeatableOperandGuard(TupleExpr body) {
+		class Guard extends AbstractQueryModelVisitor<RuntimeException> {
+			final List<BindingSetAssignment> assignments = new ArrayList<>();
+			boolean observable;
+
+			@Override
+			public void meet(BindingSetAssignment values) {
+				assignments.add(values);
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (node instanceof ValueExpr scalar) {
+					observable |= !RestrictionCompiler.canSkipScalar(scalar);
+				} else if (!observable) {
+					super.meetNode(node);
+				}
+			}
+		}
+		var guard = new Guard();
+		body.visit(guard);
+		if (guard.observable) {
+			return null;
+		}
+		BooleanSupplier repeatable = () -> guard.assignments.stream()
+				.allMatch(BindingSetAssignment::hasRepeatableBindingSets);
+		return repeatable.getAsBoolean() ? repeatable : null;
 	}
 
 	public static PreparedRestrictionPlan replay(String certificate, TupleExpr node, QueryEvaluationContext context,

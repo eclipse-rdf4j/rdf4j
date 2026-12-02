@@ -68,6 +68,11 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return pathSubstitutions == null ? delegate.getSubstitutionBindingNames() : pathSubstitutions;
 	}

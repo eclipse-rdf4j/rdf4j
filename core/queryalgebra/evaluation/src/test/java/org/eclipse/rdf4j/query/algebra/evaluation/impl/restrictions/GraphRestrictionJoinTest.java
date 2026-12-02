@@ -13,6 +13,9 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -80,6 +83,8 @@ import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -1024,9 +1029,10 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
-	void restrictedOuterSelectorReleasesCatalogBeforeEvaluatingNestedGraph() {
+	void restrictedOuterAndNestedGraphShareOneLazyCatalog() {
 		IRI other = iri("other");
-		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, other, iri("inner")), List.of(),
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, other, iri("inner"), iri("unread")),
+				List.of(),
 				false) {
 			@Override
 			public boolean statementContextsWitnessGraphMembership() {
@@ -1039,7 +1045,7 @@ class GraphRestrictionJoinTest {
 			assertThat(evaluate(source, parse("?g ?x", body))).as(selector)
 					.containsExactlyElementsOf(selector.equals(":G") ? List.of(row(Map.of("g", GRAPH, "x", iri("x"))))
 							: List.of());
-			assertThat(source.catalogOpens).as(selector).isEqualTo(selector.equals(":G") ? 2 : 1);
+			assertThat(source.catalogOpens).as(selector).isOne();
 			assertThat(source.catalogCloses).as(selector).isEqualTo(source.catalogOpens);
 		}
 
@@ -1058,10 +1064,22 @@ class GraphRestrictionJoinTest {
 		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
 			assertThat(rows.next()).isEqualTo(first);
 		}
-		assertThat(source.catalogOpens).isEqualTo(2);
-		assertThat(source.catalogCloses).isEqualTo(2);
-		// Visit the outer match and the three inner lookup entries without consuming the rest of the outer scan.
-		assertThat(source.catalogEntries).isEqualTo(4);
+		assertThat(source.catalogOpens).isOne();
+		assertThat(source.catalogCloses).isOne();
+		// The inner lookup reuses the outer match and early close leaves the fourth name unread.
+		assertThat(source.catalogEntries).isEqualTo(3);
+
+		source.resetObservations();
+		String nested = "VALUES ?g { :G :other } GRAPH ?g { GRAPH ?inner { VALUES ?x { :x } } }";
+		var names = List.of(GRAPH, other, iri("inner"), iri("unread"));
+		assertThat(evaluate(source, parse("?g ?inner", nested))).containsExactlyInAnyOrderElementsOf(
+				List.of(GRAPH, other)
+						.stream()
+						.flatMap(g -> names.stream().map(inner -> row(Map.of("g", g, "inner", inner))))
+						.toList());
+		assertThat(source.catalogOpens).isOne();
+		assertThat(source.catalogEntries).isEqualTo(names.size());
+		assertThat(source.catalogCloses).isOne();
 	}
 
 	@Test
@@ -1354,6 +1372,97 @@ class GraphRestrictionJoinTest {
 		String body = "VALUES ?g { :missing } GRAPH ?g { VALUES ?x { 1 } }";
 		assertThat(evaluate(source, parse("?g", body), null, row(Map.of("g", iri("missing"))),
 				GraphJoinOptimization.REQUIRE_RESTRICTED)).isEmpty();
+	}
+
+	@Test
+	void missingGraphDoesNotEvaluateFallibleAggregates() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : GraphJoinOptimization.values()) {
+			for (String aggregate : List.of("SUM", "AVG")) {
+				String body = "GRAPH ?g { { SELECT (" + aggregate + "(?v) AS ?z) WHERE { "
+						+ "VALUES ?v { \"bad\"^^<" + XSD.DECIMAL + "> } } } }";
+				assertThat(evaluate(source, parse("?g ?z", body), null, row(Map.of("g", iri("missing"))), mode))
+						.as("%s in %s", aggregate, mode)
+						.isEmpty();
+				assertThatThrownBy(() -> evaluate(source, parse("?g ?z", body), null, row(Map.of("g", GRAPH)), mode))
+						.isInstanceOf(ValueExprEvaluationException.class);
+			}
+		}
+	}
+
+	@Test
+	void groupedSumPreservesUnselectedGroupFailures() {
+		var failure = new QueryEvaluationException("unreadable decimal");
+		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
+			@Override
+			public BigDecimal decimalValue() {
+				throw failure;
+			}
+		};
+		for (var operand : List.of(VF.createLiteral("bad", XSD.DECIMAL), unreadable)) {
+			var source = witnessedSource(List.of(GRAPH, iri("H")), List.of(
+					VF.createStatement(iri("bad"), PREDICATE, operand, GRAPH),
+					VF.createStatement(iri("good"), PREDICATE, VF.createLiteral(2), iri("H"))));
+			for (var mode : GraphJoinOptimization.values()) {
+				String body = "VALUES ?g { :H } { SELECT ?g (SUM(?v) AS ?sum) WHERE { GRAPH ?g { ?s :p ?v } } GROUP BY ?g }";
+				var error = assertThatThrownBy(() -> optimizeAndEvaluate(source, body, mode)).as("SUM in %s", mode);
+				if (operand == unreadable) {
+					error.isSameAs(failure);
+				} else {
+					error.isInstanceOf(ValueExprEvaluationException.class)
+							.hasCauseInstanceOf(NumberFormatException.class);
+				}
+			}
+		}
+	}
+
+	@Test
+	void optionalSuppliesServiceInOriginalOrder() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : GraphJoinOptimization.values()) {
+			var calls = new ArrayList<Value>();
+			var service = mock(FederatedService.class);
+			when(service.select(any(), any(), any(), any())).thenAnswer(call -> {
+				BindingSet input = call.getArgument(2);
+				calls.add(input.getValue("e"));
+				var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
+				return new SingletonIteration<>(result);
+			});
+			var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
+			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+			String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+					+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
+			var input = EmptyBindingSet.getInstance();
+			var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
+			assertThat(evaluate(strategy, query, input)).as("SERVICE in %s", mode)
+					.containsExactly(
+							row(Map.of("e", iri("A"), "ordinal", VF.createLiteral(1))),
+							row(Map.of("e", iri("C"), "ordinal", VF.createLiteral(2))),
+							row(Map.of("e", iri("B"), "ordinal", VF.createLiteral(3))));
+			assertThat(calls).containsExactly(iri("A"), iri("C"), iri("B"));
+		}
+	}
+
+	@Test
+	void nestedSelectorsReadTheCatalogOnce() {
+		var names = IntStream.rangeClosed(0, 64).<Resource>mapToObj(i -> iri("G" + i)).toList();
+		RecordingTripleSource source = new RecordingTripleSource(names, List.of(), false) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+		};
+		String selectors = IntStream.rangeClosed(1, 64).mapToObj(i -> ":G" + i).collect(Collectors.joining(" "));
+		String body = "VALUES ?g { " + selectors + " } OPTIONAL { GRAPH ?g { GRAPH :G0 { "
+				+ "VALUES ?v { 1 } ?a ?b ?c . ?c ?d ?k } } }";
+		for (var mode : List.of(GraphJoinOptimization.AUTO, GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, mode)).extracting(row -> row.getValue("g"))
+					.containsExactlyInAnyOrderElementsOf(names.subList(1, names.size()));
+			assertThat(source.catalogOpens).as("catalog opens in %s", mode).isOne();
+			assertThat(source.catalogEntries).as("catalog entries in %s", mode).isEqualTo(names.size());
+			assertThat(source.catalogCloses).isEqualTo(source.catalogOpens);
+		}
 	}
 
 	@Test

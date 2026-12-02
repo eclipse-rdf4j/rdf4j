@@ -170,6 +170,11 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return context.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return context.getSubstitutionBindingNames();
 	}

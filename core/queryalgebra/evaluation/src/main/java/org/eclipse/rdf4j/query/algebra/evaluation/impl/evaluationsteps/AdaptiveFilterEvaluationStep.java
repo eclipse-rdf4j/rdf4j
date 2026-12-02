@@ -1545,6 +1545,11 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
+		public GraphCatalog getGraphCatalog() {
+			return delegate.getGraphCatalog();
+		}
+
+		@Override
 		public Set<String> getSubstitutionBindingNames() {
 			return delegate.getSubstitutionBindingNames();
 		}

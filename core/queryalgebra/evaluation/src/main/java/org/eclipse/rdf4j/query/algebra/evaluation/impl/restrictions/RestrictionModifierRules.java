@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import java.util.Collection;
 
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -57,30 +58,31 @@ public final class RestrictionModifierRules {
 		// COUNT is insensitive to member encounter order. SAMPLE, concatenation, floating point sums,
 		// comparator ties and arbitrary custom aggregates need a coherent original choice or replay.
 		return !group.getGroupBindingNames().isEmpty()
-				&& (!orderedMembers || hasBagConsumers(group.getParentNode(), true))
+				&& (!orderedMembers || hasBagConsumers(group.getParentNode(), group, true))
 				&& group.getGroupElements()
 						.stream()
 						.allMatch(element -> (element.getOperator().getClass() == Count.class
 								|| orderedMembers && element.getOperator().getClass() == Sum.class)
 								&& RestrictionCompiler.movable(element.getOperator())
 								&& (!orderedMembers
-										|| element.getOperator() instanceof AbstractAggregateOperator aggregate
+										|| QueryEvaluationUtility.canSkipAggregateUpdate(element.getOperator())
+												&& element.getOperator() instanceof AbstractAggregateOperator aggregate
 												&& (aggregate.getArg() == null
 														|| RestrictionCompiler.canSkipScalar(aggregate.getArg())))
 								&& !group.getGroupBindingNames().contains(element.getName()));
 	}
 
 	public static boolean hasBagConsumers(QueryModelNode first) {
-		return hasBagConsumers(first, false);
+		return hasBagConsumers(first, null, false);
 	}
 
 	/** A scoped OPTIONAL visits compatible hash buckets. Probing its right side only preserves the joined bag. */
 	public static boolean canProbeIndependentOptional(LeftJoin optional) {
-		return hasBagConsumers(optional, true);
+		return hasBagConsumers(optional, null, true);
 	}
 
-	private static boolean hasBagConsumers(QueryModelNode first, boolean checkExpressions) {
-		for (QueryModelNode node = first; node != null; node = node.getParentNode()) {
+	private static boolean hasBagConsumers(QueryModelNode first, QueryModelNode child, boolean checkExpressions) {
+		for (QueryModelNode node = first; node != null; child = node, node = node.getParentNode()) {
 			if (!(node instanceof TupleExpr tuple) || OrderedEvaluation.isRequired(tuple)
 					|| node instanceof Join inner && inner.isMergeJoin()) {
 				return false;
@@ -101,6 +103,14 @@ public final class RestrictionModifierRules {
 							.filter(TupleExprs::isEvaluatedExtensionElement)
 							.anyMatch(e -> !RestrictionCompiler.canSkipScalar(e.getExpr())))) {
 				return false;
+			}
+			if (checkExpressions && child != null && (node instanceof Join || node instanceof LeftJoin)) {
+				BinaryTupleOperator join = (BinaryTupleOperator) node;
+				TupleExpr sibling = child == join.getLeftArg() ? join.getRightArg() : join.getLeftArg();
+				if (!RestrictionCompiler.movable(sibling)
+						|| RestrictionCompiler.repeatableOperandGuard(sibling) == null) {
+					return false;
+				}
 			}
 		}
 		return true;

@@ -43,6 +43,7 @@ class LmdbGraphWitnessAndSumTest {
 	private static final String GRAPH = "GRAPH ?g { ?s <urn:p> ?v }";
 	private static final String VALUES = "VALUES ?g { <urn:g1> <urn:missing> }";
 	private static final String SUM = "{ SELECT ?g (SUM(?v) AS ?total) WHERE { " + GRAPH + " } GROUP BY ?g }";
+	private static final String CONSTANT_SUM = SUM.replace("SUM(?v)", "SUM(2)");
 	private static final QueryParseOptions OPTIONS = QueryParseOptions.DEFAULT
 			.withGraphAlgebraMode(QueryParseOptions.GraphAlgebraMode.GRAPH);
 
@@ -55,7 +56,7 @@ class LmdbGraphWitnessAndSumTest {
 	@ParameterizedTest
 	@ValueSource(strings = { "OPTIONAL", "MINUS", "SUM" })
 	void twoSelectorsRestrictGraphWork(String operator) {
-		String body = VALUES + (operator.equals("SUM") ? SUM : " " + operator + " { " + GRAPH + " }");
+		String body = VALUES + (operator.equals("SUM") ? CONSTANT_SUM : " " + operator + " { " + GRAPH + " }");
 		String query = "SELECT * WHERE { " + body + " }";
 		Run reference = run(query, GraphJoinOptimization.FORCE_INDEPENDENT, false, false);
 		Run actual = run(query, GraphJoinOptimization.AUTO, false, false);
@@ -104,26 +105,31 @@ class LmdbGraphWitnessAndSumTest {
 		var reference = run(query, GraphJoinOptimization.FORCE_INDEPENDENT, false, true);
 		var actual = run(query, GraphJoinOptimization.AUTO, false, true);
 		assertThat(actual.rows).hasSize(2).containsExactlyInAnyOrderElementsOf(reference.rows);
-		assertThat(actual.opens).isLessThan(reference.opens);
+		assertThat(actual.opens).as("every stored operand must be decoded").isEqualTo(reference.opens);
 	}
 
-	@Test
-	void groupedUnionRetainsOccurrencesFromBothGraphArmsInOrder() {
+	@ParameterizedTest
+	@ValueSource(strings = { "?v", "2" })
+	void groupedUnionRetainsOccurrencesFromBothGraphArmsInOrder(String operand) {
 		String arms = "{ " + GRAPH + " } UNION { " + GRAPH + " }";
-		String query = "SELECT * { " + VALUES + " { SELECT ?g (SUM(?v) AS ?sum) WHERE { "
+		String query = "SELECT * { " + VALUES + " { SELECT ?g (SUM(" + operand + ") AS ?sum) WHERE { "
 				+ arms + " } GROUP BY ?g } }";
 		Run reference = run(query, GraphJoinOptimization.FORCE_INDEPENDENT, false, true);
 		Run actual = run(query, GraphJoinOptimization.AUTO, false, true);
 		assertThat(actual.rows).singleElement();
 		assertThat(actual.rows).containsExactlyElementsOf(reference.rows);
-		assertThat(actual.opens).isLessThan(reference.opens);
+		if (operand.equals("?v")) {
+			assertThat(actual.opens).isEqualTo(reference.opens);
+		} else {
+			assertThat(actual.opens).isLessThan(reference.opens);
+		}
 	}
 
 	@ParameterizedTest
 	@ValueSource(strings = { "OPTIONAL", "MINUS", "SUM" })
 	void nestedGraphChecksTheOuterNameBeforeOpeningTheInnerGraph(String operator) {
 		String nested = "GRAPH ?g { GRAPH <urn:g0> { ?s <urn:p> ?v } }";
-		String body = operator.equals("SUM") ? SUM.replace(GRAPH, nested) : operator + " { " + nested + " }";
+		String body = operator.equals("SUM") ? CONSTANT_SUM.replace(GRAPH, nested) : operator + " { " + nested + " }";
 		String query = "SELECT * { " + VALUES + body + " }";
 		Run reference = run(query, GraphJoinOptimization.FORCE_INDEPENDENT, false, false);
 		Run actual = run(query, GraphJoinOptimization.AUTO, false, false);

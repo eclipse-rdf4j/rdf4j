@@ -169,6 +169,11 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return structural.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return structural.getSubstitutionBindingNames();
 	}

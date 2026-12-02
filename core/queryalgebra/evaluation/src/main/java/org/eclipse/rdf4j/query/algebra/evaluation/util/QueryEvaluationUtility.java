@@ -40,10 +40,13 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.datatypes.XMLDatatypeUtil;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
+import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
@@ -52,6 +55,7 @@ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
+import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.DescribeOperator;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -72,6 +76,7 @@ import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.LocalName;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
+import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.Namespace;
 import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -84,16 +89,19 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.StatementPattern.Scope;
 import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.StrLangDir;
+import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TripleComponent;
 import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
@@ -660,6 +668,33 @@ public class QueryEvaluationUtility {
 	@Experimental
 	public static boolean mayRaiseQueryFatalError(QueryModelNode subtree) {
 		return snapshotFor(subtree).mayRaiseQueryFatalError(subtree);
+	}
+
+	/** Whether consuming the operand, after expression evaluation, can be skipped without hiding a failure. */
+	@InternalUseOnly
+	public static boolean canSkipAggregateUpdate(AggregateOperator operator) {
+		if (operator.getClass() == Count.class) {
+			return !operator.isDistinct();
+		}
+		if (operator.getClass() != Sum.class || !(((Sum) operator).getArg() instanceof ValueConstant constant)
+				|| !(constant.getValue() instanceof SimpleLiteral literal)
+				|| literal.getClass() != SimpleLiteral.class) {
+			return false;
+		}
+		// A stored or application-provided term can fail in its decoder even when reading the variable succeeded.
+		// For a fixed ordinary literal, check the same numeric conversion the SUM collector will perform.
+		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
+		if (datatype == null || !datatype.isNumericDatatype()
+				|| !XMLDatatypeUtil.isValidValue(literal.getLabel(), datatype)) {
+			return false;
+		}
+		try {
+			var factory = SimpleValueFactory.getInstance();
+			MathUtil.compute(factory.createLiteral(0), literal, MathOp.PLUS, factory);
+			return true;
+		} catch (ValueExprEvaluationException invalidOperand) {
+			return false;
+		}
 	}
 
 	/**
@@ -1232,7 +1267,10 @@ public class QueryEvaluationUtility {
 							&& (zeroPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
 					|| node instanceof ArbitraryLengthPath arbitraryPath
 							&& (arbitraryPath.getScope() != Scope.DEFAULT_CONTEXTS || !sourceValueFactoryIsTrusted)
-					|| node instanceof Group && !sourceValueFactoryIsTrusted) {
+					|| node instanceof Group group && (!sourceValueFactoryIsTrusted
+							|| group.getGroupElements()
+									.stream()
+									.anyMatch(e -> !canSkipAggregateUpdate(e.getOperator())))) {
 				required |= MEMBERSHIP_BEFORE_RUNTIME;
 			}
 			Class<?> type = node.getClass();

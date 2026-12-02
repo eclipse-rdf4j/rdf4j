@@ -92,6 +92,11 @@ final class SlotAwareQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Object getExecutionIdentity() {
 		return delegate.getExecutionIdentity();
 	}
