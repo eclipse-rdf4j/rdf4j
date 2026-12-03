@@ -24,6 +24,14 @@ function sharedCards(shared, pendants) {
   return neighbors;
 }
 
+/** The explored catalogue of the fixture: its links, and cards as wide as the real ones. */
+async function catalogue() {
+  const {labelLengths, links} = await import('./fixtures/layout-shared-pendants.mjs');
+  return {revision: 1,
+    nodes: labelLengths.map((length, i) => ({id: 'n' + i, label: ('Card ' + i).padEnd(length, 'x'), kind: 'iri'})),
+    edges: links.map(([source, target], i) => ({id: 'e' + i, source: 'n' + source, target: 'n' + target, predicate: 'p', label: 'p'}))};
+}
+
 /** The nearest two cards of a drawing, in units of a card. */
 function closest(drawing) {
   const placed = [...drawing];
@@ -50,14 +58,11 @@ test('a card of a shared card never lands on the next shared card of the axis', 
 });
 
 test('organizing a graph whose shared cards all have a card of their own completes at a readable size', async () => {
-  const {cardCount, links} = await import('./fixtures/layout-shared-pendants.mjs');
   const {computeGraphLayout} = await import('../../../main/frontend/graph-explorer/graph-layout-engine.ts');
   const {graphNodeSize} = await import('../../../main/frontend/graph-explorer/graph-geometry.ts');
-  const graph = {revision: 1,
-    nodes: Array.from({length: cardCount}, (_, i) => ({id: 'n' + i, label: 'Card ' + i, kind: 'iri'})),
-    edges: links.map(([source, target], i) => ({id: 'e' + i, source: 'n' + source, target: 'n' + target, predicate: 'p', label: 'p'}))};
+  const graph = await catalogue();
   const {positions} = await computeGraphLayout(graph, {mode: 'network', aspectRatio: 1.6});
-  assert.equal(positions.size, cardCount);
+  assert.equal(positions.size, graph.nodes.length);
   const boxes = graph.nodes.map(node => ({...positions.get(node.id), ...graphNodeSize(node)}));
   for (const box of boxes) assert.ok(Number.isFinite(box.x) && Number.isFinite(box.y));
   const span = key => Math.max(...boxes.map(box => box[key])) - Math.min(...boxes.map(box => box[key]));
@@ -66,4 +71,29 @@ test('organizing a graph whose shared cards all have a card of their own complet
     assert.ok(Math.abs(boxes[i].x - boxes[j].x) >= (boxes[i].width + boxes[j].width) / 2 ||
       Math.abs(boxes[i].y - boxes[j].y) >= (boxes[i].height + boxes[j].height) / 2, `cards ${i} and ${j} overlap`);
   }
+});
+
+test('organizing a tangled graph draws each neighbourhood apart from the others', async () => {
+  const {computeGraphLayout} = await import('../../../main/frontend/graph-explorer/graph-layout-engine.ts');
+  const {inferOrganizeBranches} = await import('../../../main/frontend/graph-explorer/graph-layout-ownership.ts');
+  const graph = await catalogue();
+  const neighbourhoods = inferOrganizeBranches(graph).branches.map(branch => branch.cards).filter(cards => cards.length > 1);
+  assert.ok(neighbourhoods.length >= 20, `the graph has ${neighbourhoods.length} neighbourhoods of several cards`);
+  const {positions} = await computeGraphLayout(graph, {mode: 'network', aspectRatio: 1.6});
+  const at = graph.nodes.map(node => positions.get(node.id));
+  const distance = (a, b) => Math.hypot(at[a].x - at[b].x, at[a].y - at[b].y);
+  // Silhouette: 1 when every card is far nearer its own neighbourhood than any other, 0 or less when they interleave.
+  let separation = 0, cards = 0;
+  neighbourhoods.forEach((own, index) => {
+    for (const card of own) {
+      const inside = own.reduce((sum, other) => sum + distance(card, other), 0) / (own.length - 1);
+      let nearest = Infinity;
+      neighbourhoods.forEach((other, otherIndex) => {
+        if (otherIndex !== index) nearest = Math.min(nearest, other.reduce((sum, c) => sum + distance(card, c), 0) / other.length);
+      });
+      separation += (nearest - inside) / Math.max(inside, nearest);
+      cards++;
+    }
+  });
+  assert.ok(separation / cards > 0.3, `mean neighbourhood separation is ${(separation / cards).toFixed(3)}`);
 });
