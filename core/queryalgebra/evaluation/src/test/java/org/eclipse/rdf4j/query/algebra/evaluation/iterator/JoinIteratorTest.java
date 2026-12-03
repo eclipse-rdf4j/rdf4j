@@ -291,7 +291,8 @@ public class JoinIteratorTest {
 		assertEquals("JoinIterator", join.getAlgorithmName());
 		assertEquals(6, Iterations.asList(result).size());
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(1, tripleSource.statementLookupCount);
+		// The direct statement step no longer caches fully bound reads: each left row opens one lookup.
+		assertEquals(3, tripleSource.statementLookupCount);
 	}
 
 	@Test
@@ -310,9 +311,9 @@ public class JoinIteratorTest {
 		List<BindingSet> actual = Iterations.asList(result);
 		assertEquals(6, actual.size());
 		assertEquals(Collections.nCopies(6, boundRows(tripleSource, 1).get(0)), actual);
-		// The direct statement step caches its fully bound read for repeated left bindings.
+		// The direct statement step does not cache fully bound reads: each of the 3 left rows opens one lookup.
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(1, tripleSource.statementLookupCount);
+		assertEquals(3, tripleSource.statementLookupCount);
 	}
 
 	@Test
@@ -333,9 +334,9 @@ public class JoinIteratorTest {
 		List<BindingSet> actual = Iterations.asList(result);
 		assertEquals(6, actual.size());
 		assertEquals(Collections.nCopies(6, boundRows(tripleSource, 1).get(0)), actual);
-		// The direct statement step caches its fully bound read for repeated left bindings.
+		// The direct statement step does not cache fully bound reads: each of the 3 left rows opens one lookup.
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(1, tripleSource.statementLookupCount);
+		assertEquals(3, tripleSource.statementLookupCount);
 	}
 
 	@Test
@@ -397,7 +398,10 @@ public class JoinIteratorTest {
 		assertEquals("JoinIterator", join.getAlgorithmName());
 		assertEquals(12, Iterations.asList(result).size());
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(2, tripleSource.statementLookupCount);
+		// Per left row (3 rows): one lookup for (s p o), which matches in two graphs, then one lookup of (s p2 o2) for
+		// each of
+		// those two matches.
+		assertEquals(9, tripleSource.statementLookupCount);
 	}
 
 	@Test
@@ -429,7 +433,9 @@ public class JoinIteratorTest {
 		assertEquals("JoinIterator", join.getAlgorithmName());
 		assertEquals(4, Iterations.asList(result).size());
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(2, tripleSource.statementLookupCount);
+		// Per left row: one lookup for (s p o), which matches in two graphs, then one lookup of (s p2 o2) for each of
+		// those two matches.
+		assertEquals(3, tripleSource.statementLookupCount);
 	}
 
 	@Test
@@ -461,7 +467,9 @@ public class JoinIteratorTest {
 		assertEquals("JoinIterator", join.getAlgorithmName());
 		assertEquals(4, Iterations.asList(result).size());
 		assertEquals(0, tripleSource.countLookupCount);
-		assertEquals(2, tripleSource.statementLookupCount);
+		// Per left row: one lookup for (s p o), which matches in two graphs, then one lookup of (s p2 o2) for each of
+		// those two matches.
+		assertEquals(3, tripleSource.statementLookupCount);
 	}
 
 	@Test

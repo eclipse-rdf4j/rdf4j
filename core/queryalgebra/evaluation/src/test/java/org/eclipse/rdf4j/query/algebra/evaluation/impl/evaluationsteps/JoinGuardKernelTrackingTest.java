@@ -43,7 +43,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.junit.jupiter.api.Test;
 
-/** Verifies that telemetry retains the streaming statement lookups, cached rows, and full join multiplicity. */
+/** Verifies that telemetry retains the streaming statement lookups and full join multiplicity. */
 class JoinGuardKernelTrackingTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
@@ -72,7 +72,7 @@ class JoinGuardKernelTrackingTest {
 		assertEquals(LEFT_ROWS * 2, untracked.rows.values().stream().mapToInt(Integer::intValue).sum(),
 				"every left row joins the two stored copies of (s p o)");
 		for (Execution run : List.of(untracked, costFeedback, resultSize)) {
-			assertStreamingReads(run, 1);
+			assertStreamingReads(run, LEFT_ROWS);
 			assertEquals(untracked.rows, run.rows);
 		}
 		assertEquals(LEFT_ROWS * 2L, resultSize.rightResultSizeActual,
@@ -104,8 +104,9 @@ class JoinGuardKernelTrackingTest {
 		Execution untracked = execute(join.get(), false, false, EmptyBindingSet.getInstance());
 		Execution costFeedback = execute(join.get(), true, false, EmptyBindingSet.getInstance());
 
-		assertStreamingReads(untracked, 2);
-		assertStreamingReads(costFeedback, 2);
+		// Per left row: one lookup for (s p o), which has two stored copies, then one lookup of (s p2 o2) per copy.
+		assertStreamingReads(untracked, LEFT_ROWS * 3);
+		assertStreamingReads(costFeedback, LEFT_ROWS * 3);
 		assertEquals(LEFT_ROWS * 2, untracked.rows.values().stream().mapToInt(Integer::intValue).sum(),
 				"each left row: two copies of (s p o) times one (s p2 o2)");
 		assertEquals(untracked.rows, costFeedback.rows);
@@ -113,7 +114,7 @@ class JoinGuardKernelTrackingTest {
 
 	private static void assertStreamingReads(Execution execution, int lookups) {
 		assertEquals("JoinIterator", execution.algorithm);
-		assertEquals(lookups, execution.statementLookups, "each distinct bound lookup opens one statement cursor");
+		assertEquals(lookups, execution.statementLookups, "every bound lookup opens its own statement cursor");
 		assertEquals(0, execution.statementCounts);
 	}
 

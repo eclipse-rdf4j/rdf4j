@@ -348,11 +348,35 @@ public final class BindingSetOrigin implements Serializable {
 	}
 
 	public boolean isRequest(String name) {
-		return parent == null ? requests.contains(name) : !produced.contains(name) && parent.isRequest(name);
+		// A loop, because a long pipeline adds one layer per producer and a recursion overflows the stack.
+		BindingSetOrigin layer = this;
+		while (layer.parent != null) {
+			if (layer.produced.contains(name)) {
+				return false;
+			}
+			layer = layer.parent;
+		}
+		return layer.requests.contains(name);
 	}
 
 	public boolean isLocal(String name) {
-		return parent == null ? locals.contains(name) : produced.contains(name) || parent.isLocal(name);
+		BindingSetOrigin layer = this;
+		while (layer.parent != null) {
+			if (layer.produced.contains(name)) {
+				return true;
+			}
+			layer = layer.parent;
+		}
+		return layer.locals.contains(name);
+	}
+
+	/**
+	 * Serializes one layer with the names of the whole chain. Default serialization follows the parent references
+	 * recursively and overflows the stack on a deep chain; the layers themselves are only compared by identity within
+	 * one evaluation, which a restored row has left.
+	 */
+	private Object writeReplace() {
+		return parent == null ? this : new BindingSetOrigin(requestNames(), localNames(), parameters);
 	}
 
 	public Set<String> requestNames() {
