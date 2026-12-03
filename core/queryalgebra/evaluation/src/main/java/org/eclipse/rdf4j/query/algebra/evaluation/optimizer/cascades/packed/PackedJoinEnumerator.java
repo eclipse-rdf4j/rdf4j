@@ -1534,6 +1534,19 @@ final class PackedJoinEnumerator {
 	private static final int CONTEXTUAL_OPERATOR_IMPLEMENTATION = 7;
 	static final int MEMOIZED_LEFT_JOIN_IMPLEMENTATION = 8;
 	private static final double HASH_JOIN_MINIMUM_INPUT_ROWS = 256.0d;
+	/**
+	 * The largest product, in rows, of two factors without a shared binding that the search may join before the factor
+	 * that reads both. See {@link #boundedProductEdges(long[], double[], double, int)}.
+	 */
+	static final double BOUNDED_PRODUCT_ROW_LIMIT = 64.0d;
+	/**
+	 * A product is useful only before a factor that is larger than the product: a factor with no more rows is read
+	 * whole for less.
+	 */
+	static final double BOUNDED_PRODUCT_MINIMUM_GAIN = 4.0d;
+	/** The most bounded products one join region adds to its enumeration graph. */
+	static final int BOUNDED_PRODUCT_EDGE_LIMIT = 8;
+	private static final long[] NO_PRODUCT_EDGES = new long[0];
 	private static final double UNKNOWN_ITERATOR_PROBE_WORK = 0.0d;
 	private static final double ITERATOR_SETUP_AND_SEEK_WORK_PER_INVOCATION = 2.0d;
 	private static final int UNFLATTENABLE_FACTOR_SET = -1;
@@ -11905,6 +11918,7 @@ final class PackedJoinEnumerator {
 		PackedCostEstimate selectedEstimate = bestGreedyEstimate();
 		selectedEstimate.clear();
 		sortRemainingByBaseRows(factors, factorBits, ordinal);
+		long[] productPairs = boundedProductRelationPairs(factors);
 		boolean connectedOnly = false;
 		for (int candidateOrdinal = ordinal; candidateOrdinal < factors.length; candidateOrdinal++) {
 			if (connectedToPrefix(retainedPrefixRelations, retainedPrefixCount, factors[candidateOrdinal])) {
@@ -11935,7 +11949,8 @@ final class PackedJoinEnumerator {
 			}
 			boolean connected = connectedToPrefix(retainedPrefixRelations, retainedPrefixCount,
 					candidateRelationId);
-			if (connectedOnly && !connected) {
+			if (connectedOnly && !connected && !boundedProductWithPrefix(productPairs, retainedPrefixRelations,
+					retainedPrefixCount, candidateRelationId)) {
 				continue;
 			}
 			/*
@@ -12699,6 +12714,8 @@ final class PackedJoinEnumerator {
 
 		long requiredWork = factors.length - 1L;
 		long workUnits = 0L;
+		long[] productPairs = boundedProductRelationPairs(factors);
+		boolean productSeedPending = productPairs.length != 0;
 		for (int startOrdinal : startOrdinals) {
 			long remainingSeedWork = seedWorkLimit - workUnits;
 			if (remainingSeedWork < requiredWork || budget.remainingWorkUnits() < requiredWork) {
@@ -12714,6 +12731,25 @@ final class PackedJoinEnumerator {
 			}
 			int emitted = emitSelectedOrder(rootRelationId, order);
 			workUnits += emitted;
+			if (!emittedCompleteOrder) {
+				break;
+			}
+			if (!productSeedPending) {
+				continue;
+			}
+			/*
+			 * The seeds above follow shared bindings alone. One further seed, from the best start that has one, reads a
+			 * bounded product before the factor that joins its two inputs.
+			 */
+			int[] productOrder = greedyOrder(factors, startOrdinal, productPairs);
+			if (productOrder == null || Arrays.equals(productOrder, order)) {
+				continue;
+			}
+			productSeedPending = false;
+			if (seedWorkLimit - workUnits < requiredWork || budget.remainingWorkUnits() < requiredWork) {
+				break;
+			}
+			workUnits += emitSelectedOrder(rootRelationId, productOrder);
 			if (!emittedCompleteOrder) {
 				break;
 			}
@@ -12773,6 +12809,14 @@ final class PackedJoinEnumerator {
 	}
 
 	private int[] greedyOrder(int[] factors, int startOrdinal) {
+		return greedyOrder(factors, startOrdinal, NO_PRODUCT_EDGES);
+	}
+
+	/**
+	 * Orders the factors from {@code startOrdinal} by taking the smallest joinable factor next. A factor that forms one
+	 * of {@code productPairs} with a selected factor counts as joinable.
+	 */
+	private int[] greedyOrder(int[] factors, int startOrdinal, long[] productPairs) {
 		long[] selected = new long[(factors.length + Long.SIZE - 1) >>> 6];
 		if (!factorMayFollowSelection(factors, selected, startOrdinal)) {
 			return null;
@@ -12781,7 +12825,7 @@ final class PackedJoinEnumerator {
 		select(selected, startOrdinal);
 		orderedFactors[0] = factors[startOrdinal];
 		for (int count = 1; count < factors.length; count++) {
-			int next = cheapestFactor(factors, selected, true);
+			int next = cheapestFactor(factors, selected, true, productPairs);
 			if (next < 0) {
 				return null;
 			}
@@ -12792,6 +12836,10 @@ final class PackedJoinEnumerator {
 	}
 
 	private int cheapestFactor(int[] factors, long[] selected, boolean preferConnected) {
+		return cheapestFactor(factors, selected, preferConnected, NO_PRODUCT_EDGES);
+	}
+
+	private int cheapestFactor(int[] factors, long[] selected, boolean preferConnected, long[] productPairs) {
 		int cheapest = -1;
 		double cheapestRows = Double.POSITIVE_INFINITY;
 		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
@@ -12801,7 +12849,8 @@ final class PackedJoinEnumerator {
 			if (!factorMayFollowSelection(factors, selected, ordinal)) {
 				continue;
 			}
-			if (preferConnected && !connectedToSelection(factors, selected, ordinal)) {
+			if (preferConnected && !connectedToSelection(factors, selected, ordinal)
+					&& !boundedProductWithSelection(productPairs, factors, selected, ordinal)) {
 				continue;
 			}
 			double rows = selectedRowsByGroup[memo.logicalGroupId(factors[ordinal])];
@@ -12817,6 +12866,25 @@ final class PackedJoinEnumerator {
 			return cheapestFactor(factors, selected, false);
 		}
 		return cheapest;
+	}
+
+	private static boolean boundedProductWithSelection(long[] pairs, int[] factors, long[] selected,
+			int candidateOrdinal) {
+		int candidateRelationId = factors[candidateOrdinal];
+		for (long pair : pairs) {
+			int lower = (int) (pair >>> Integer.SIZE);
+			int higher = (int) pair;
+			if (lower != candidateRelationId && higher != candidateRelationId) {
+				continue;
+			}
+			int partner = lower == candidateRelationId ? higher : lower;
+			for (int ordinal = 0; ordinal < factors.length; ordinal++) {
+				if (factors[ordinal] == partner && isSelected(selected, ordinal)) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private boolean factorMayFollowSelection(int[] factors, long[] selected, int candidate) {
@@ -12991,6 +13059,7 @@ final class PackedJoinEnumerator {
 		addInputRequirements(graph, factors);
 		long accessEnablingMask = accessEnablingFactorMask(factors);
 		int[] componentParents = new int[factors.length];
+		long[] joined = new long[factors.length];
 		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
 			componentParents[ordinal] = ordinal;
 		}
@@ -13002,6 +13071,8 @@ final class PackedJoinEnumerator {
 						&& (accessEnablingMask & 1L << right) != 0L;
 				if (sharedBindings || accessEnablingBridge) {
 					graph.addEdge(1L << left, 1L << right);
+					joined[left] |= 1L << right;
+					joined[right] |= 1L << left;
 				}
 				if (sharedBindings) {
 					/*
@@ -13012,6 +13083,14 @@ final class PackedJoinEnumerator {
 					unionComponents(componentParents, left, right);
 				}
 			}
+		}
+		/*
+		 * Like the access-enabling edges above, a bounded product makes a useful prefix connected for enumeration
+		 * without changing the query's semantic join components.
+		 */
+		for (long edge : boundedProductEdges(joined, factorRows(factors), factors, BOUNDED_PRODUCT_ROW_LIMIT,
+				BOUNDED_PRODUCT_EDGE_LIMIT)) {
+			graph.addEdge(1L << (int) (edge >>> Integer.SIZE), 1L << (int) edge);
 		}
 		for (int ordinal = 0; ordinal < componentParents.length; ordinal++) {
 			componentParents[ordinal] = findComponent(componentParents, ordinal);
@@ -13029,6 +13108,150 @@ final class PackedJoinEnumerator {
 			}
 		}
 		return graph;
+	}
+
+	/** The rows of each factor read alone, or NaN for a factor that has no selected plan yet. */
+	private double[] factorRows(int[] factors) {
+		double[] rows = new double[factors.length];
+		int anyPropertyId = memo.anyPropertyId();
+		for (int ordinal = 0; ordinal < factors.length; ordinal++) {
+			int groupId = memo.logicalGroupId(factors[ordinal]);
+			rows[ordinal] = groupId != 0 && memo.findWinner(groupId, anyPropertyId, 0, 0, 0) != 0
+					? selectedRowsByGroup[groupId]
+					: Double.NaN;
+		}
+		return rows;
+	}
+
+	/**
+	 * The bounded products of one join region as pairs of relation ids, each as {@code lowerId << 32 | higherId}. The
+	 * greedy seeds read the same pairs as the enumeration graph, so a seed can be a plan the search would also find.
+	 */
+	private long[] boundedProductRelationPairs(int[] factors) {
+		if (factors.length < 3 || factors.length > LONG_FACTOR_LIMIT) {
+			return NO_PRODUCT_EDGES;
+		}
+		double[] rows = factorRows(factors);
+		boolean small = false;
+		for (double factorRows : rows) {
+			small |= factorRows <= BOUNDED_PRODUCT_ROW_LIMIT;
+		}
+		if (!small) {
+			return NO_PRODUCT_EDGES;
+		}
+		long accessEnablingMask = accessEnablingFactorMask(factors);
+		long[] joined = new long[factors.length];
+		for (int left = 0; left < factors.length; left++) {
+			for (int right = left + 1; right < factors.length; right++) {
+				if (query.masksIntersect(query.relOutputMaskId(factors[left]), query.relOutputMaskId(factors[right]))
+						|| (accessEnablingMask & 1L << left) != 0L && (accessEnablingMask & 1L << right) != 0L) {
+					joined[left] |= 1L << right;
+					joined[right] |= 1L << left;
+				}
+			}
+		}
+		long[] edges = boundedProductEdges(joined, rows, factors, BOUNDED_PRODUCT_ROW_LIMIT,
+				BOUNDED_PRODUCT_EDGE_LIMIT);
+		long[] pairs = edges.length == 0 ? NO_PRODUCT_EDGES : new long[edges.length];
+		for (int edge = 0; edge < edges.length; edge++) {
+			int left = factors[(int) (edges[edge] >>> Integer.SIZE)];
+			int right = factors[(int) edges[edge]];
+			pairs[edge] = (long) Math.min(left, right) << Integer.SIZE | Math.max(left, right);
+		}
+		return pairs;
+	}
+
+	/** Whether {@code candidateRelationId} forms a bounded product with a member of the prefix. */
+	private static boolean boundedProductWithPrefix(long[] pairs, int[] prefixRelations, int prefixCount,
+			int candidateRelationId) {
+		for (long pair : pairs) {
+			int lower = (int) (pair >>> Integer.SIZE);
+			int higher = (int) pair;
+			if (lower != candidateRelationId && higher != candidateRelationId) {
+				continue;
+			}
+			int partner = lower == candidateRelationId ? higher : lower;
+			for (int ordinal = 0; ordinal < prefixCount; ordinal++) {
+				if (prefixRelations[ordinal] == partner) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Selects the pairs of factors that the search may join first although they share no binding.
+	 *
+	 * <p>
+	 * Two small inputs that each bind a different column of one other factor turn a scan of that factor into point
+	 * lookups when their product is read first. The query graph has no edge between such inputs, so a search that
+	 * follows its edges alone reaches that plan only by accident. An edge for every unjoined pair would make every
+	 * factor subset connected, so the pairs are bounded: both factors join one other factor, that factor has at least
+	 * {@link #BOUNDED_PRODUCT_MINIMUM_GAIN} times the rows of the product, the product has at most {@code rowLimit}
+	 * rows, and at most {@code edgeLimit} pairs are admitted, smallest product first. A region of uniformly small
+	 * factors therefore gains no edge. Whether a product is worth its price stays with the cost model.
+	 *
+	 * @param joined   for each factor ordinal, the mask of the factors it already has an edge to
+	 * @param rows     for each factor ordinal, the rows it yields when read alone; NaN when unknown
+	 * @param ids      for each factor ordinal, an identity that orders equal products the same way however the factors
+	 *                 are arranged
+	 * @param rowLimit the largest admitted product of two row counts, inclusive
+	 * @return the admitted pairs, each as {@code lowerOrdinal << 32 | higherOrdinal}
+	 */
+	static long[] boundedProductEdges(long[] joined, double[] rows, int[] ids, double rowLimit, int edgeLimit) {
+		int factorCount = joined.length;
+		long[] candidates = null;
+		double[] products = null;
+		int count = 0;
+		for (int left = 0; left < factorCount; left++) {
+			if (!(rows[left] <= rowLimit)) {
+				continue;
+			}
+			for (int right = left + 1; right < factorCount; right++) {
+				double product = rows[left] * rows[right];
+				if ((joined[left] & 1L << right) != 0L || !(product <= rowLimit)
+						|| !joinsLargerFactor(joined[left] & joined[right], rows, product)) {
+					continue;
+				}
+				if (candidates == null) {
+					candidates = new long[4];
+					products = new double[4];
+				} else if (count == candidates.length) {
+					candidates = Arrays.copyOf(candidates, count << 1);
+					products = Arrays.copyOf(products, count << 1);
+				}
+				long identity = productIdentity(ids, left, right);
+				int position = count++;
+				while (position > 0 && (products[position - 1] > product || products[position - 1] == product
+						&& productIdentity(ids, (int) (candidates[position - 1] >>> Integer.SIZE),
+								(int) candidates[position - 1]) > identity)) {
+					candidates[position] = candidates[position - 1];
+					products[position] = products[position - 1];
+					position--;
+				}
+				candidates[position] = (long) left << Integer.SIZE | right;
+				products[position] = product;
+			}
+		}
+		if (count == 0) {
+			return NO_PRODUCT_EDGES;
+		}
+		return Arrays.copyOf(candidates, Math.min(count, edgeLimit));
+	}
+
+	/** Whether one of {@code bridges} has enough rows for a product of {@code product} rows to save reading it. */
+	private static boolean joinsLargerFactor(long bridges, double[] rows, double product) {
+		for (long remaining = bridges; remaining != 0L; remaining &= remaining - 1L) {
+			if (rows[Long.numberOfTrailingZeros(remaining)] >= BOUNDED_PRODUCT_MINIMUM_GAIN * product) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static long productIdentity(int[] ids, int left, int right) {
+		return (long) Math.min(ids[left], ids[right]) << Integer.SIZE | Math.max(ids[left], ids[right]);
 	}
 
 	private void addInputRequirements(PackedJoinHypergraph graph, int[] factors) {

@@ -8671,7 +8671,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 4. Known-answer suite for the Omni and center estimators.
 - [x] 5. Honest labels for multiway estimates.
 - [x] 6. Price alternative leapfrog variable orders.
-- [ ] 7. Bounded Cartesian-prefix bridge candidates.
+- [x] 7. Bounded Cartesian-prefix bridge candidates.
 - [ ] 8. Delivered-order physical property versus explicit sort.
 - [ ] 9. Plan-regret harness on held-out workloads.
 - [ ] 10. Zero-red verification of the touched modules.
@@ -8820,6 +8820,40 @@ better and none was worse. At a twenty-fifth of that size 29 of 56 runs were bet
 at most 29 percent. Every run returned the MemoryStore's rows. `LmdbNativeLeapfrogOrderSearchTest`
 keeps both checks. The comparison of several binary and multiway boundaries for one core, which the
 review also lists, is not part of this change.
+
+Item 7: the join search follows the edges of the query graph, so two patterns without a shared
+variable were joined only after a pattern that connects them. One plan outside that space matters: two
+small inputs that each bind a different column of one large pattern, read as a product first, turn a
+scan of the large pattern into point lookups. Before this item the search reached such a plan only
+through a bushy step whose right input happened to keep the right inner order: with a price for every
+product, 142 of 300 oracle cases returned a costlier plan than the oracle.
+
+`PackedJoinEnumerator.boundedProductEdges` now adds an enumeration edge between two factors that share
+no binding when one other factor joins both and has at least four times the rows of their product
+(`BOUNDED_PRODUCT_MINIMUM_GAIN`), the product is at most 64 rows (`BOUNDED_PRODUCT_ROW_LIMIT`) and the
+pair is among the eight smallest such products of the region (`BOUNDED_PRODUCT_EDGE_LIMIT`). The first
+version lacked the size condition: in a chain of 17 factors of one row each every second neighbour
+qualified, the sparse lattice grew past its limits and three `PackedFrontierSubsetKernelContractTest`
+cases went red (one by timeout). A factor that is no larger than the product is read whole for less,
+so a region of uniformly small factors now gains no edge. Like the access-enabling edges between finite inputs, the edge makes a
+prefix connected for enumeration and does not merge the query's join components. The contextual greedy
+seed treats a factor that forms such a pair with a member of its prefix as joinable, and the row-ranked
+seeds add one seed that reads a bounded product, so a search that stops early can still return the plan.
+Whether a product is worth its price stays with the cost model.
+
+This is the first place where row estimates decide which states the search visits; until now only
+topology and proof masks did. The hash join admission already reads rows in the same way. The limits
+bound the damage of a wrong estimate: a product admitted at 64 estimated rows that turns out ten times
+larger on each side performs 6,400 lookups.
+
+On an LmdbStore with 60 subjects that each know the same 60 objects, two tagged subjects and two
+labelled objects, the exact search now plans `tag, label, knows` at 46 work rows where it planned
+`tag, knows, label` at 742 (3,800 with 300 on a side), for the hosted and the native engine
+(`LmdbBoundedProductPlanningTest`). In the default AUTO mode the first plan of that query priced only
+the written order and returned it; AUTO stops by planning time, which this item does not change.
+
+Not done: a product of more than two inputs, a product whose inputs are joins, and a row limit that
+depends on the fan-out the product avoids.
 
 Open from item 2:
 

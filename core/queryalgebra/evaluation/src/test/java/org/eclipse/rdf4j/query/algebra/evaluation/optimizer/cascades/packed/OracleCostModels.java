@@ -58,7 +58,8 @@ final class OracleCostModels {
 	 * A probe is the provider's price for the complete pipeline prefix, so a plan costs the sum of its steps. A step
 	 * over factors that share no variable costs {@link #PROHIBITIVE}, and so does a nested loop that opens an
 	 * independently planned input again for every left row, whether that input is one factor or several. Every relation
-	 * has the same row count, which the planner reads only to admit hash joins.
+	 * has the same row count unless {@link #rows(int)} says otherwise; the planner reads the row counts only to admit
+	 * hash joins and bounded products.
 	 */
 	static class SubsetPriced implements PackedCostModel {
 
@@ -73,6 +74,11 @@ final class OracleCostModels {
 			this.seed = seed;
 			this.hashJoins = hashJoins;
 			this.rows = rows;
+		}
+
+		/** The rows of one factor read alone. */
+		double rows(int factor) {
+			return rows;
 		}
 
 		double access(int factor) {
@@ -96,7 +102,20 @@ final class OracleCostModels {
 
 		@Override
 		public double estimateRows(PackedQueryView query, int relationId) {
-			return rows;
+			return query.materializeRelation(relationId) instanceof StatementPattern ? rows(factor(query, relationId))
+					: rows;
+		}
+
+		private static int factor(PackedQueryView query, int relationId) {
+			StatementPattern[] pattern = new StatementPattern[1];
+			query.materializeRelation(relationId).visit(new AbstractQueryModelVisitor<RuntimeException>() {
+				@Override
+				public void meet(StatementPattern node) {
+					pattern[0] = node;
+				}
+			});
+			String predicate = pattern[0].getPredicateVar().getValue().stringValue();
+			return Integer.parseInt(predicate.substring(predicate.lastIndexOf(':') + 1));
 		}
 
 		@Override
@@ -124,21 +143,13 @@ final class OracleCostModels {
 				}
 
 				private int factor(int relationId) {
-					StatementPattern[] pattern = new StatementPattern[1];
-					query.materializeRelation(relationId).visit(new AbstractQueryModelVisitor<RuntimeException>() {
-						@Override
-						public void meet(StatementPattern node) {
-							pattern[0] = node;
-						}
-					});
-					String predicate = pattern[0].getPredicateVar().getValue().stringValue();
-					return Integer.parseInt(predicate.substring(predicate.lastIndexOf(':') + 1));
+					return SubsetPriced.factor(query, relationId);
 				}
 
 				@Override
 				public void estimateLeaf(int relationId, PackedCostContext context, PackedCostEstimate output) {
 					int factor = factor(relationId);
-					output.setRows(rows, access(factor));
+					output.setRows(rows(factor), access(factor));
 					output.setEvidenceStateId(state(1L << factor));
 				}
 

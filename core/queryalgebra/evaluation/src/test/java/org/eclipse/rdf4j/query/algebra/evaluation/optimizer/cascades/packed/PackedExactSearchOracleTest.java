@@ -239,7 +239,7 @@ class PackedExactSearchOracleTest {
 		return left + right + (hash ? prices.hash(leftFactors, rightFactors) : 0.0d);
 	}
 
-	private static JoinGraph chain(int size) {
+	static JoinGraph chain(int size) {
 		int[] left = new int[size], right = new int[size];
 		for (int i = 0; i < size; i++) {
 			left[i] = i;
@@ -248,7 +248,7 @@ class PackedExactSearchOracleTest {
 		return new JoinGraph(left, right);
 	}
 
-	private static JoinGraph cycle(int size) {
+	static JoinGraph cycle(int size) {
 		JoinGraph chain = chain(size);
 		chain.right()[size - 1] = 0;
 		return chain;
@@ -264,7 +264,7 @@ class PackedExactSearchOracleTest {
 	}
 
 	/** Each factor shares one variable with an earlier factor chosen by the seed. */
-	private static JoinGraph tree(int size, long seed) {
+	static JoinGraph tree(int size, long seed) {
 		int[] left = new int[size], right = new int[size];
 		right[0] = 1;
 		Random random = new Random(seed);
@@ -276,7 +276,7 @@ class PackedExactSearchOracleTest {
 		return new JoinGraph(left, right);
 	}
 
-	private static TupleExpr algebra(JoinGraph graph) {
+	static TupleExpr algebra(JoinGraph graph) {
 		return algebra(graph, -1);
 	}
 
@@ -294,7 +294,7 @@ class PackedExactSearchOracleTest {
 		return result;
 	}
 
-	private static String shape(TupleExpr expression) {
+	static String shape(TupleExpr expression) {
 		if (expression instanceof Join join) {
 			return "(" + shape(join.getLeftArg()) + " " + shape(join.getRightArg()) + ")";
 		}
