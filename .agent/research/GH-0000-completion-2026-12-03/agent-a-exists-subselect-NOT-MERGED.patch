@@ -1,0 +1,155 @@
+diff --git a/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/impl/ScopedUnionFilterOptimizerTest.java b/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/impl/ScopedUnionFilterOptimizerTest.java
+index 3c75a4cf40..c952f03060 100644
+--- a/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/impl/ScopedUnionFilterOptimizerTest.java
++++ b/core/queryalgebra/evaluation/src/test/java/org/eclipse/rdf4j/query/algebra/evaluation/impl/ScopedUnionFilterOptimizerTest.java
+@@ -659,6 +659,8 @@ class ScopedUnionFilterOptimizerTest {
+ 
+ 	@Test
+ 	void projectedExistsSubqueriesKeepCorrelatedInputsDuringOptimization() throws Exception {
++		// The VERSION 1.2 case below has a sub-select that does not project ?x: ?x is fresh inside it, the filter
++		// sees it unbound and errors, so EXISTS is false for every row of the VALUES (no rows expected).
+ 		assertSubqueryOptimizationPreservesValues("""
+ 				SELECT ?x WHERE {
+ 				  VALUES ?x { 1 1 2 }
+@@ -712,7 +714,7 @@ class ScopedUnionFilterOptimizerTest {
+ 				    }
+ 				  }
+ 				}
+-				""", List.of(SimpleValueFactory.getInstance().createLiteral("1", XSD.INTEGER)));
++				""", List.of());
+ 
+ 		assertSubqueryOptimizationPreservesValues("""
+ 				SELECT ?x WHERE {
+@@ -774,14 +776,24 @@ class ScopedUnionFilterOptimizerTest {
+ 				valueFactory.createStatement(seed1Copy, predicate, one),
+ 				valueFactory.createStatement(seed2, predicate, two),
+ 				valueFactory.createStatement(witness, queryPredicate, object)));
++		// ?x is not projected by the sub-select, so the ?x produced by the OPTIONAL is fresh (unbound) inside it, the
++		// filter errors and the sub-select is empty for every outer row: EXISTS is false, NOT EXISTS true, ok false.
++		List<BindingSet> unprojectedExistsRows = List.of();
++		List<BindingSet> unprojectedNotExistsRows = List.of(bindingSet("x", one), bindingSet("x", one),
++				bindingSet("x", two), EmptyBindingSet.getInstance());
++		List<BindingSet> unprojectedBindRows = List.of(
++				bindingSet("x", one, "ok", BooleanLiteral.FALSE),
++				bindingSet("x", one, "ok", BooleanLiteral.FALSE),
++				bindingSet("x", two, "ok", BooleanLiteral.FALSE),
++				bindingSet("ok", BooleanLiteral.FALSE));
+ 		String contextSubquery = "SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }";
+ 		String outerPattern = "?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } ";
+ 		assertQueryOptimizationPreservesResults("VERSION \"1.2\" SELECT ?x WHERE { " + outerPattern
+-				+ "FILTER EXISTS { " + contextSubquery + " } }", existsRows, source);
++				+ "FILTER EXISTS { " + contextSubquery + " } }", unprojectedExistsRows, source);
+ 		assertQueryOptimizationPreservesResults("VERSION \"1.2\" SELECT ?x WHERE { " + outerPattern
+-				+ "FILTER NOT EXISTS { " + contextSubquery + " } }", notExistsRows, source);
++				+ "FILTER NOT EXISTS { " + contextSubquery + " } }", unprojectedNotExistsRows, source);
+ 		assertQueryOptimizationPreservesResults("VERSION \"1.2\" SELECT ?x ?ok WHERE { " + outerPattern
+-				+ "BIND(EXISTS { " + contextSubquery + " } AS ?ok) }", bindRows, source);
++				+ "BIND(EXISTS { " + contextSubquery + " } AS ?ok) }", unprojectedBindRows, source);
+ 	}
+ 
+ 	private static TupleExpr parse(String query) throws Exception {
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
+index fa2b928a4b..8875c17cdb 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
+@@ -222,6 +222,8 @@ class ScopedUnionFilterStoreTest {
+ 							  }
+ 							}
+ 							""", List.of(row("x", "1"), row("x", "1")), false),
++					// ?x is not projected by the sub-select, so it is fresh inside it: FILTER(?x = 1) sees it unbound and
++					// the sub-select is empty for every outer row, hence EXISTS is false and no row survives.
+ 					new CorrelatedSubquery("""
+ 							VERSION "1.2"
+ 							SELECT ?x WHERE {
+@@ -230,7 +232,7 @@ class ScopedUnionFilterStoreTest {
+ 							    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+ 							  }
+ 							}
+-							""", List.of(row("x", "1")), false),
++							""", List.of(), false),
+ 					new CorrelatedSubquery("""
+ 							SELECT ?x WHERE {
+ 							  VALUES ?x { 1 2 UNDEF }
+@@ -353,6 +355,8 @@ class ScopedUnionFilterStoreTest {
+ 		SailRepository lmdbRepository = new SailRepository(lmdb);
+ 		String previousNativeSetting = System.getProperty(NATIVE_FLAG);
+ 		List<CorrelatedSubquery> cases = new ArrayList<>(projectedCorrelationCases());
++		// The sub-selects below do not project ?x, so the ?x produced by the OPTIONAL is fresh (unbound) inside them:
++		// FILTER(?x = 1) errors, the sub-select is empty for every outer row, EXISTS is false and NOT EXISTS true.
+ 		cases.addAll(List.of(
+ 				new CorrelatedSubquery("""
+ 						VERSION "1.2"
+@@ -360,21 +364,21 @@ class ScopedUnionFilterStoreTest {
+ 						  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 						  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+ 						}
+-						""", List.of(row("x", "1"), row("x", "1")), false),
++						""", List.of(), false),
+ 				new CorrelatedSubquery("""
+ 						VERSION "1.2"
+ 						SELECT ?x WHERE {
+ 						  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 						  FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+ 						}
+-						""", List.of(row("x", "2"), emptyRow()), false),
++						""", List.of(row("x", "1"), row("x", "1"), row("x", "2"), emptyRow()), false),
+ 				new CorrelatedSubquery("""
+ 								VERSION "1.2"
+ 								SELECT ?x ?ok WHERE {
+ 								  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 								  BIND(EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } AS ?ok)
+ 								}
+-						""", List.of(rowWithBoolean("1", true), rowWithBoolean("1", true),
++						""", List.of(rowWithBoolean("1", false), rowWithBoolean("1", false),
+ 						rowWithBoolean("2", false), rowWithBoolean(null, false)), false)));
+ 		try (var memoryCleanup = LmdbTestUtil.onClose(memoryRepository::shutDown);
+ 				var lmdbCleanup = LmdbTestUtil.onClose(lmdbRepository::shutDown)) {
+@@ -418,17 +422,20 @@ class ScopedUnionFilterStoreTest {
+ 		SailRepository memoryRepository = new SailRepository(memory);
+ 		SailRepository lmdbRepository = new SailRepository(lmdb);
+ 		String previousNativeSetting = System.getProperty(NATIVE_FLAG);
++		// No sub-select below projects ?x, so the ?x produced by the OPTIONAL is fresh (unbound) inside it, the filter
++		// errors and the sub-select is empty for every outer row (also through the nested EXISTS): EXISTS is false,
++		// NOT EXISTS is true, in both versions.
+ 		List<CorrelatedSubquery> cases = List.of(
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+-						List.of(row("x", "2"), emptyRow()), false),
++						List.of(row("x", "1"), row("x", "1"), row("x", "2"), emptyRow()), false),
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { "
+ 						+ "{ ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v "
+ 						+ "FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("{ SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+ 						List.of(), false));
+ 		SoftAssertions assertions = new SoftAssertions();
+diff --git a/core/sail/memory/src/test/java/org/eclipse/rdf4j/sail/memory/MemoryCorrelatedSubqueryTest.java b/core/sail/memory/src/test/java/org/eclipse/rdf4j/sail/memory/MemoryCorrelatedSubqueryTest.java
+index 4a1008a613..aa39ebf20f 100644
+--- a/core/sail/memory/src/test/java/org/eclipse/rdf4j/sail/memory/MemoryCorrelatedSubqueryTest.java
++++ b/core/sail/memory/src/test/java/org/eclipse/rdf4j/sail/memory/MemoryCorrelatedSubqueryTest.java
+@@ -133,12 +133,15 @@ class MemoryCorrelatedSubqueryTest {
+ 			MapBindingSet x1 = row("x", VF.createLiteral("1", XSD.INTEGER));
+ 			MapBindingSet x2 = row("x", VF.createLiteral("2", XSD.INTEGER));
+ 			MapBindingSet unboundX = new MapBindingSet();
+-			List<BindingSet> existsExpected = List.of(x1, x1);
+-			List<BindingSet> notExistsExpected = List.of(x2, unboundX);
+-			MapBindingSet x1True = row("x", VF.createLiteral("1", XSD.INTEGER), "ok", VF.createLiteral(true));
++			// ?x is not projected by the sub-select, so it is a fresh variable inside it and the ?x produced by the
++			// OPTIONAL does not reach FILTER(?x = 1): the filter sees an unbound ?x, errors, and the sub-select is
++			// empty for every outer row. EXISTS is therefore false and NOT EXISTS true for all four rows.
++			List<BindingSet> existsExpected = List.of();
++			List<BindingSet> notExistsExpected = List.of(x1, x1, x2, unboundX);
++			MapBindingSet x1False = row("x", VF.createLiteral("1", XSD.INTEGER), "ok", VF.createLiteral(false));
+ 			MapBindingSet x2False = row("x", VF.createLiteral("2", XSD.INTEGER), "ok", VF.createLiteral(false));
+ 			MapBindingSet unboundFalse = row("ok", VF.createLiteral(false));
+-			List<BindingSet> bindExpected = List.of(x1True, x1True, x2False, unboundFalse);
++			List<BindingSet> bindExpected = List.of(x1False, x1False, x2False, unboundFalse);
+ 
+ 			String outer = "?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x } ";
+ 			String subquery = "SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }";

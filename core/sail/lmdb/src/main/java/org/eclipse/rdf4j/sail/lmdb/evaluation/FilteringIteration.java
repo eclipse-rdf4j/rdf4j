@@ -1146,6 +1146,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 									&& !LmdbNativeSortPlanning.ADAPTIVE.equals(selection.strategy())
 									&& !ordered.id().equals(selection.strategy())
 											? "the selected sort could not bind to this input or execution policy"
+													+ LmdbPhysicalExecutionReceipt.offerOutcome(slice,
+															selection.strategy())
 											: null;
 							LmdbPhysicalExecutionReceipt.record(slice, ordered.id(), ordered.id(),
 									fallback);
@@ -1209,18 +1211,43 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private LmdbNativeSortPlanning.Program boundOrderProgram(RowState row, long capacity) {
+		return orderProgramRefusal(row, capacity) == null ? plannedOrderProgram() : null;
+	}
+
+	/** The sort program the plan selected for the owner of this sort, whether or not this execution can use it. */
+	private LmdbNativeSortPlanning.Program plannedOrderProgram() {
 		var owner = orderedOwner();
 		var choice = owner == null ? null : PackedPhysicalStrategy.selected(owner);
-		if (choice == null || !"lmdb".equals(choice.provider())
-				|| !(choice.payload() instanceof LmdbNativeSortPlanning.Program program)
-				|| program.width() != sortLayout.liveToPlan.length || program.capacity() != capacity
-				|| program.limit() != limit || program.offset() != Math.max(0L, offset) || distinct
-				|| !row.base.isEmpty()
-				|| (row.boundMask() & arg.producedMask()) != 0L
-				|| !program.matches(row.layout, sourceSlots, orderSlots, orderAscending)) {
-			return null;
+		return choice != null && "lmdb".equals(choice.provider())
+				&& choice.payload() instanceof LmdbNativeSortPlanning.Program program ? program : null;
+	}
+
+	/**
+	 * Why the planned sort program does not describe this execution, or null when it does. The program was priced for
+	 * one demand (width, capacity, window, keys) over an input no caller row restricts; anything else is a different
+	 * sort, and its producers are priced where they run.
+	 */
+	private String orderProgramRefusal(RowState row, long capacity) {
+		var program = plannedOrderProgram();
+		if (program == null) {
+			return "no-planned-program";
 		}
-		return program;
+		if (program.width() != sortLayout.liveToPlan.length) {
+			return "row-width";
+		}
+		if (program.capacity() != capacity || program.limit() != limit || program.offset() != Math.max(0L, offset)) {
+			return "window";
+		}
+		if (distinct) {
+			return "distinct";
+		}
+		if (!row.base.isEmpty() || (row.boundMask() & arg.producedMask()) != 0L) {
+			return "caller-bound-input";
+		}
+		if (!program.matches(row.layout, sourceSlots, orderSlots, orderAscending)) {
+			return "sort-keys";
+		}
+		return null;
 	}
 
 	private String bindSortSelection(TupleExpr owner, PackedPhysicalStrategy choice, RowState row) {
@@ -2222,8 +2249,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				streamingKernel && LmdbNativeKernelInterpreter.enabled(),
 				factorShape != null, factorWidth, null);
 		var attached = bound != null && originalExpr.isRuntimeTelemetryEnabled() ? new ArrayList<String>() : null;
+		// What became of each producer the plan priced: bound to its retained quote, priced again here because the
+		// retained quote does not describe this input, or not available for this input at all.
+		var planned = originalExpr.isRuntimeTelemetryEnabled() ? plannedOrderProgram() : null;
+		var outcomes = planned == null ? null : new java.util.TreeMap<String, String>();
+		String unbound = outcomes == null ? null : orderProgramRefusal(row, emitCap);
 		for (var arm : LmdbNativeOrderArm.REGISTERED) {
 			if (!frame.admits(arm)) {
+				if (outcomes != null && planned.priced(arm)) {
+					outcomes.put(arm.id(), "declined:" + (arm.kernel() ? "kernel-tier-or-input"
+							: arm == LmdbNativeOrderArm.HEAP ? "capacity"
+									: factorShape == null ? "input-shape" : "capacity"));
+				}
 				continue;
 			}
 			switch (arm) {
@@ -2233,6 +2270,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				if (attached != null) {
 					attached.add(arm.id());
 				}
+				if (outcomes != null && planned.priced(arm)) {
+					outcomes.put(arm.id(), unbound == null ? "bound" : "repriced:" + unbound);
+				}
 			}
 			case GENERATED, INTERPRETED, GENERATED_WILDCARD, INTERPRETED_WILDCARD -> {
 				var retained = kernels == null ? null
@@ -2240,6 +2280,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 								Math.max(0L, offset));
 				if (retained != null && attached != null) {
 					attached.add(arm.id());
+				}
+				if (outcomes != null && planned.priced(arm)) {
+					outcomes.put(arm.id(), retained != null ? "bound"
+							: "repriced:" + (unbound != null ? unbound : "kernel-identity"));
 				}
 				addOrderedKernel(strategies, row, values, retained != null ? retained.quote() : quote, arm, retained);
 			}
@@ -2259,6 +2303,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				if (retained != null && attached != null) {
 					attached.add(arm.id());
 				}
+				if (outcomes != null && planned.priced(arm)) {
+					outcomes.put(arm.id(), retained != null ? "bound"
+							: factorCost == null ? "declined:no-independent-ordered-tail"
+									: "repriced:" + (unbound != null ? unbound : "factor-identity"));
+				}
 				strategies.add(LmdbNativeStrategy.of(LmdbNativeDecisionPoint.ORDER, arm.id(), context -> {
 					if (factorCost == null) {
 						return LmdbNativeAdmission.declined("no-independent-ordered-tail");
@@ -2277,6 +2326,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			var selectedOwner = orderedOwner();
 			if (selectedOwner != null && selectedOwner.isRuntimeTelemetryEnabled()) {
 				selectedOwner.setStringMetricActual("nativeBoundOrderOffers", String.join(", ", attached));
+			}
+		}
+		if (outcomes != null && !outcomes.isEmpty()) {
+			var selectedOwner = orderedOwner();
+			if (selectedOwner != null && selectedOwner.isRuntimeTelemetryEnabled()) {
+				LmdbPhysicalExecutionReceipt.recordOfferOutcomes(selectedOwner, outcomes);
 			}
 		}
 

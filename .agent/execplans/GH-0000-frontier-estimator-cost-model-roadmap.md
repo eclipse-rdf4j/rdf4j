@@ -9335,3 +9335,98 @@ whether it should, and decide whether a bound-only prefix can regain a populatio
 has statistics of its own. The first list's value-domain bound limits what the fallback gets wrong;
 with item 8 the two forms of one order at least pay the same iterator work. The regret harness is the
 measure for each repair: 1.06 and 1.03 in the geometric mean, 1.63 and 1.37 at worst.
+
+## December 3 completion plan: zero red, an executable handoff and a comparison with stock
+
+The owner asked on December 3 (evening) for a plan that completes the work, and for the plan to be
+worked to the end. "The work" is two things that were open at that point: the remainder of the second
+list (the modules are not at zero red, three join-search points are measured or withdrawn) and the
+three pieces of work the six-hour review of the pull request ends with (ORDER admission, an attributed
+comparison, qualification of the default against stock RDF4J). The starting state is `bf3dad9a22`:
+evaluation module 5 red of 8,390, MemoryStore module 18 red, LMDB module 503 red of 22,439.
+
+The decisions the second list left to the owner are taken here, each with its reason in the Decision
+Log, because the owner asked for completion and did not reserve them. Every one is a local, revertible
+commit. Commits stay local after `bf3dad9a22`; pushing is asked for at the end.
+
+Rules as before: a red case is a real defect (fixed at its cause, failing test first) or an outdated
+test (rewritten as strictly, with the commit that changed the contract); nothing is muted, baselined
+or loosened. Workspace `ten`, 4 GB heap, Sonnet subagents on narrow clusters under review.
+
+### Progress
+
+- [ ] M1. Close the verification of the pushed tree: the 25 cases that were red only in the final
+      whole-module run are each rerun alone on both trees and classified.
+- [x] M2. ORDER admission (review, piece 1): one decline reason per cause (child shape, quote
+      identity, repriced locally), a forced compatible child that must bind and open, a forced
+      independent hash child that must end in a replacement or the ordinary sort, exact sequences
+      with a unique tie-breaker for full drain and Slice, replay with a changed access identity.
+- [ ] M3. Answers before estimates: request binding against a VALUES block of the same variable;
+      (EXISTS over a sub-select under VERSION 1.2 is excluded, see the Decision Log); merge join over a
+      comparator that disagrees with term equality; rows-only VALUES placement. Evaluation and
+      MemoryStore modules at zero red.
+- [ ] M4. The native projection boundary: a refusal census of the red cases; per refusal reason the
+      sealed proof is widened (shape matrix first) or the route assertion is rewritten.
+- [ ] M5. The remaining LMDB red families to zero: sealed refusals (ORDER below a projection, lexical
+      OPTIONAL), the guard-less graph slot, IR aggregate route counters and FILTER feedback,
+      feedback before provider publication, format-6 fixtures, golden digests, legacy predicate
+      domain, flaky cases.
+- [ ] M6. One record per physical candidate: offered, priced, retained, bound, opened, with the
+      reason at the step where it stopped, readable from the explanation.
+- [ ] M7. Attributed comparison (review, piece 2): stock RDF4J, a matched greedy search, the bounded
+      search and exact search over the same candidates; estimates, enumeration and cost varied one
+      at a time; planning, first row and full drain timed separately; rows checked independently.
+- [ ] M8. The three join-search remainders: the Frontier estimate for continued recipes (44% of
+      appends fall back today), a staged AUTO policy with a ceiling that does not follow a wrong
+      incumbent estimate, a nested right operand under a required sequence.
+- [ ] M9. Qualification of the default against stock (review, piece 3): cold and prepared, ordinary
+      LMDB first, then native B-tree and adjacency; held-out data and query families; p50, p95 and
+      the worst cases with timeouts in the denominator. Ends in a written recommendation.
+- [ ] M10. Whole-module runs of the three modules on the final tree, evidence, memory note, handoff.
+
+### Surprises & Discoveries
+
+M2. The ORDER dispatch already had three outcomes for a producer the plan priced, and reported none
+of them: the retained quote binds, the producer is priced again where it runs, or the input has no
+shape for it. `nativeOrderOfferOutcomes` on the node that owns the sort program now names one per
+priced producer (`bound`, `repriced:<cause>`, `declined:<cause>`, `unopened`), and the cause of an
+unbound program is one of `row-width`, `window`, `distinct`, `caller-bound-input`, `sort-keys`. A
+fourth case had no trace at all, and it is the one the review reproduced: the native compiler
+declines the query, the ordinary evaluator sorts, and the plan shows a selection without an
+execution. `LmdbPhysicalExecutionReceipt.auditUnopened` runs when the explanation takes its tree and
+writes `unopened` and a fallback reason on such an owner. `LmdbOrderOfferOutcomeTest` pins the three
+situations with exact sequences: the priced factor producer binds and opens (full sort and
+OFFSET/LIMIT); a hash frame planted under the owner leaves every producer `unopened` with the
+reason and the same sequence from the ordinary sort; the compiled plan run for a caller-bound
+contract reports `declined:input-shape` for the factor producer and `repriced:caller-bound-input`
+for the general sorts. With a hash frame under it the query ends at the projection boundary
+(`nativeProjectionBoundary`), not in a native sort over the hash join.
+
+(more as the milestones land)
+
+### Decision Log
+
+- EXISTS over a sub-select: first taken as "the branch contract stays, rewrite the tests", and
+  withdrawn the same evening. Two things were missed. The red cases all carry `VERSION "1.2"`, and
+  the SPARQL 1.2 draft evaluates EXISTS with a context solution that is passed through a projection
+  (`eval(D(G), Project(A, vars), μctx) = Project(eval(D(G), A, μctx), vars)`, every group starts
+  from `ContextSolution`), so there the outer value does reach a name the sub-select hides. And the
+  owner decided this on October 31 (`.agent/designs/sparql-12-context-solution-followup.md`): the
+  feature is a separately authorized cross-module change, the failing tests stay as they are and
+  their expected bags are not altered. An agent's rewrite of the nine cases is kept unmerged in
+  `.agent/research/GH-0000-completion-2026-12-03/`. The nine cases (2 evaluation, 1 MemoryStore,
+  6 LMDB) stay red and reported until the owner authorizes the feature.
+- Projection boundary: not open after all. The owner decided it on November 18
+  (`.agent/execplans/GH-0000-native-engine-exact-origin.md`): top-level rows carry exactly the
+  ordinary evaluator's origin facts, the boundary stays, and native execution is re-admitted under
+  it by the sealed proof (`NativeSealedProjection`, refusal reason in `nativeSealedProjectionRefusal`,
+  shape matrix as oracle). M4 therefore does not fall through to the row-root compile. It takes a
+  refusal census of the red cases and, per refusal reason, either widens the proof (fixture first)
+  or rewrites a test that pins a route the boundary retired.
+- AUTO: no work floor (withdrawn in the second list for a pinned reason). M8 tests the two-sided
+  case the review names (a cheap query that looks expensive, an expensive join that looks cheap)
+  and changes the policy only if that test shows a loss.
+
+### Outcomes & Retrospective
+
+(filled in at the end)

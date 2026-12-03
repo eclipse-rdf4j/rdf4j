@@ -88,6 +88,7 @@ import org.eclipse.rdf4j.sail.helpers.SlowQueryContextHolder;
 import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
 import org.eclipse.rdf4j.sail.lmdb.RepositoryValueIteration.SourcePull;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbPhysicalExecutionReceipt;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeProjectedBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
@@ -405,7 +406,11 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 	@Override
 	protected TupleExpr getTupleExprForExplanation(TupleExpr tupleExpr) {
 		ExplainTupleExprCapture capture = explainTupleExprCapture.get();
-		return capture == null || capture.tupleExpr == null ? tupleExpr : capture.tupleExpr;
+		TupleExpr explained = capture == null || capture.tupleExpr == null ? tupleExpr : capture.tupleExpr;
+		// The query has run when the explanation asks for its tree: a planned sort program nothing reported on is
+		// accounted for before the tree is rendered. Only nodes with run-time telemetry are touched.
+		LmdbPhysicalExecutionReceipt.auditUnopened(explained);
+		return explained;
 	}
 
 	@Override

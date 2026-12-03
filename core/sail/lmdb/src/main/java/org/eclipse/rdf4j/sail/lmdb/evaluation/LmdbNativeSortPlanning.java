@@ -135,6 +135,10 @@ public final class LmdbNativeSortPlanning {
 			return kernels;
 		}
 
+		boolean priced(LmdbNativeOrderArm arm) {
+			return priced.contains(arm);
+		}
+
 		public String pricedArms() {
 			return priced.stream().map(LmdbNativeOrderArm::id).collect(java.util.stream.Collectors.joining(", "));
 		}
