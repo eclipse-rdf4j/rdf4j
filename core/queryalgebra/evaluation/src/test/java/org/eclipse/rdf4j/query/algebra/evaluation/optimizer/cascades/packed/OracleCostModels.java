@@ -64,6 +64,8 @@ final class OracleCostModels {
 	static class SubsetPriced implements PackedCostModel {
 
 		static final double PROHIBITIVE = 1.0e9d;
+		/** The planner's charge for one iterator setup and seek of a probe whose provider reports its access. */
+		static final double ITERATOR_WORK_PER_INVOCATION = 2.0d;
 		private final JoinGraph graph;
 		private final long seed;
 		private final boolean hashJoins;
@@ -93,7 +95,21 @@ final class OracleCostModels {
 			return hashJoins && graph.connected(left, right) ? 1 + draw(3, (int) left, right) % 30 : PROHIBITIVE;
 		}
 
-		private long draw(int kind, int a, long b) {
+		/**
+		 * How often the probe of {@code factor} under {@code bound} opens its iterator, when the provider says so. Zero
+		 * means the provider reports no access evidence at all.
+		 */
+		double invocations(int factor, long bound) {
+			return 0.0d;
+		}
+
+		/** What appending {@code factor} to a pipeline that has bound {@code bound} costs in total. */
+		final double append(int factor, long bound) {
+			return probe(factor, bound) + ITERATOR_WORK_PER_INVOCATION * invocations(factor, bound);
+		}
+
+		final long draw(int kind, int a, long b) {
+
 			long mixed = seed * 0x9E3779B97F4A7C15L + kind * 0xBF58476D1CE4E5B9L + a * 0x94D049BB133111EBL + b;
 			mixed = (mixed ^ mixed >>> 30) * 0xBF58476D1CE4E5B9L;
 			mixed = (mixed ^ mixed >>> 27) * 0x94D049BB133111EBL;
@@ -161,6 +177,10 @@ final class OracleCostModels {
 					}
 					int factor = factor(relationId);
 					output.setContextualRows(rows, probe(factor, bound));
+					double invocations = invocations(factor, bound);
+					if (invocations > 0.0d) {
+						output.setAccess(1, 0, 1, rows, invocations, "oracle", "oracle", "lookup");
+					}
 					output.setEvidenceStateId(state(bound | 1L << factor));
 				}
 
@@ -195,6 +215,24 @@ final class OracleCostModels {
 					return estimate.evidenceStateId();
 				}
 			};
+		}
+	}
+
+	/**
+	 * {@link SubsetPriced} with access evidence: every probe reports how often it opens its iterator, as a function of
+	 * the factor and the bound set alone. The planner charges that work per append. One join order reaches the search
+	 * in more than one form, as a chain of appended factors and as a right-hand recipe continued under its left input,
+	 * and a form that charges the work differently returns a total the oracle does not have.
+	 */
+	static final class AccessPriced extends SubsetPriced {
+
+		AccessPriced(JoinGraph graph, long seed, boolean hashJoins, double rows) {
+			super(graph, seed, hashJoins, rows);
+		}
+
+		@Override
+		double invocations(int factor, long bound) {
+			return 1 + draw(4, factor, bound) % 12;
 		}
 	}
 }

@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.OptimizationGoal;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.PhysicalProperties;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.OracleCostModels.JoinGraph;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.OracleCostModels.SubsetPriced;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -53,22 +55,30 @@ class PackedExactSearchOracleTest {
 	private static final double HASH_ADMITTED_ROWS = 256.0d;
 	private static final int SEEDS = 12;
 
-	private record Case(String name, JoinGraph graph, long seed, boolean hashJoins) {
+	private record Case(String name, JoinGraph graph, long seed, boolean hashJoins, boolean access) {
+		SubsetPriced prices() {
+			return access ? new OracleCostModels.AccessPriced(graph, seed, hashJoins, HASH_ADMITTED_ROWS)
+					: new SubsetPriced(graph, seed, hashJoins, HASH_ADMITTED_ROWS);
+		}
+
 		@Override
 		public String toString() {
-			return name + "/" + graph.size() + "/seed " + seed + (hashJoins ? "/hash" : "/pipelines");
+			return name + "/" + graph.size() + "/seed " + seed + (hashJoins ? "/hash" : "/pipelines")
+					+ (access ? "/access" : "");
 		}
 	}
 
 	private static List<Case> cases() {
 		List<Case> cases = new ArrayList<>();
-		for (boolean hashJoins : new boolean[] { false, true }) {
-			for (int size = 3; size <= 7; size++) {
-				for (long seed = 0; seed < SEEDS; seed++) {
-					cases.add(new Case("chain", chain(size), seed, hashJoins));
-					cases.add(new Case("cycle", cycle(size), seed, hashJoins));
-					cases.add(new Case("clique", clique(size), seed, hashJoins));
-					cases.add(new Case("tree", tree(size, seed), seed, hashJoins));
+		for (boolean access : new boolean[] { false, true }) {
+			for (boolean hashJoins : new boolean[] { false, true }) {
+				for (int size = 3; size <= 7; size++) {
+					for (long seed = 0; seed < SEEDS; seed++) {
+						cases.add(new Case("chain", chain(size), seed, hashJoins, access));
+						cases.add(new Case("cycle", cycle(size), seed, hashJoins, access));
+						cases.add(new Case("clique", clique(size), seed, hashJoins, access));
+						cases.add(new Case("tree", tree(size, seed), seed, hashJoins, access));
+					}
 				}
 			}
 		}
@@ -79,7 +89,7 @@ class PackedExactSearchOracleTest {
 	void exactSearchFindsTheIndependentOptimum() {
 		List<String> differences = new ArrayList<>();
 		for (Case test : cases()) {
-			SubsetPriced prices = new SubsetPriced(test.graph, test.seed, test.hashJoins, HASH_ADMITTED_ROWS);
+			SubsetPriced prices = test.prices();
 			Plans oracle = plans(test.graph, prices);
 			PackedPlanningResult result = PackedCascadesPlanner.optimize(algebra(test.graph), OptimizationGoal.root(),
 					prices);
@@ -104,7 +114,7 @@ class PackedExactSearchOracleTest {
 		List<String> differences = new ArrayList<>();
 		OptimizationGoal root = OptimizationGoal.root();
 		for (Case test : cases()) {
-			SubsetPriced prices = new SubsetPriced(test.graph, test.seed, test.hashJoins, HASH_ADMITTED_ROWS);
+			SubsetPriced prices = test.prices();
 			double optimum = plans(test.graph, prices).optimum();
 			for (OptimizationGoal.SearchMode mode : List.of(OptimizationGoal.SearchMode.AUTO,
 					OptimizationGoal.SearchMode.BUDGETED)) {
@@ -127,6 +137,135 @@ class PackedExactSearchOracleTest {
 		assertThat(differences)
 				.as("a bounded search may stop early, but it prices its plan truthfully and never calls a costlier plan exact")
 				.isEmpty();
+	}
+
+	/**
+	 * A consumer that requires the exact observation sequence gets no reordering search: the plan follows the written
+	 * tree. Its price has to be the price the free search gives the same factor order, or one order has two prices
+	 * depending on who asked for it. A written chain is read in its written order.
+	 * <p>
+	 * A written tree with a join as a right operand is not asserted to keep its factor order. The planner plans such a
+	 * right operand again under its left input and may swap the factors inside it; see the roadmap, "December 3 work
+	 * list", item 8.
+	 */
+	@Test
+	void aRequiredSequenceIsPricedAsTheOrderItReads() {
+		OptimizationGoal exactSequence = OptimizationGoal.exact(PhysicalProperties.builder()
+				.observationOrder(PhysicalProperties.ObservationOrder.EXACT_SEQUENCE)
+				.build());
+		List<String> differences = new ArrayList<>();
+		int chains = 0;
+		int nested = 0;
+		for (Case test : cases()) {
+			if (test.graph.size() > 5 || test.hashJoins) {
+				continue;
+			}
+			SubsetPriced prices = test.prices();
+			Random random = new Random(test.seed * 31 + test.graph.size());
+			for (int attempt = 0; attempt < 6; attempt++) {
+				TupleExpr tree = writtenTree(test.graph, random);
+				if (tree == null) {
+					continue;
+				}
+				boolean chain = chain(tree);
+				if (chain) {
+					chains++;
+				} else {
+					nested++;
+				}
+				PackedPlanningResult result = PackedCascadesPlanner.optimize(tree, exactSequence, prices);
+				List<Integer> read = leaves(result.selectedPlan());
+				if (result.totalCost() != pipelinePrice(read, prices) || chain && !read.equals(leaves(tree))) {
+					differences.add(test + " written " + shape(tree) + " costs " + pipelinePrice(leaves(tree), prices)
+							+ ", planner " + result.totalCost() + " by " + shape(result.selectedPlan())
+							+ " which costs " + pipelinePrice(read, prices));
+				}
+			}
+		}
+		assertThat(chains).isGreaterThan(150);
+		assertThat(nested).isGreaterThan(150);
+		assertThat(differences).as("a required sequence is priced as the order it reads").isEmpty();
+	}
+
+	private static boolean chain(TupleExpr tree) {
+		return !(tree instanceof Join join) || !(join.getRightArg() instanceof Join) && chain(join.getLeftArg());
+	}
+
+	/** A random join tree over all factors of {@code graph} in which every join has a shared variable. */
+	private static TupleExpr writtenTree(JoinGraph graph, Random random) {
+		List<Integer> order = new ArrayList<>();
+		for (int i = 0; i < graph.size(); i++) {
+			order.add(i);
+		}
+		Collections.shuffle(order, random);
+		long bound = 0L;
+		for (int factor : order) {
+			if (bound != 0L && !graph.connected(1L << factor, bound)) {
+				return null;
+			}
+			bound |= 1L << factor;
+		}
+		return writtenTree(graph, order, 0, order.size(), random);
+	}
+
+	private static TupleExpr writtenTree(JoinGraph graph, List<Integer> order, int from, int to, Random random) {
+		if (to - from == 1) {
+			int factor = order.get(from);
+			return new StatementPattern(Var.of("v" + graph.left()[factor]),
+					Var.of("predicate" + factor, VALUES.createIRI("urn:frontier-factor:" + factor)),
+					Var.of("v" + graph.right()[factor]));
+		}
+		// a split whose right part does not share a variable with the left part would be a product
+		List<Integer> splits = new ArrayList<>();
+		for (int split = from + 1; split < to; split++) {
+			long left = 0L, right = 0L;
+			for (int i = from; i < split; i++) {
+				left |= 1L << order.get(i);
+			}
+			for (int i = split; i < to; i++) {
+				right |= 1L << order.get(i);
+			}
+			if (graph.connected(left, right) && connectedSequence(graph, order, split, to)) {
+				splits.add(split);
+			}
+		}
+		int split = splits.isEmpty() ? to - 1 : splits.get(random.nextInt(splits.size()));
+		return new Join(writtenTree(graph, order, from, split, random),
+				writtenTree(graph, order, split, to, random));
+	}
+
+	private static boolean connectedSequence(JoinGraph graph, List<Integer> order, int from, int to) {
+		long bound = 1L << order.get(from);
+		for (int i = from + 1; i < to; i++) {
+			if (!graph.connected(1L << order.get(i), bound)) {
+				return false;
+			}
+			bound |= 1L << order.get(i);
+		}
+		return true;
+	}
+
+	private static List<Integer> leaves(TupleExpr plan) {
+		List<Integer> leaves = new ArrayList<>();
+		plan.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(StatementPattern pattern) {
+				String iri = pattern.getPredicateVar().getValue().stringValue();
+				leaves.add(Integer.parseInt(iri.substring(iri.lastIndexOf(':') + 1)));
+			}
+		});
+		return leaves;
+	}
+
+	/** The price of reading the factors in this order with one nested loop. */
+	private static double pipelinePrice(List<Integer> order, SubsetPriced prices) {
+		double price = prices.access(order.get(0));
+		long bound = 1L << order.get(0);
+		for (int i = 1; i < order.size(); i++) {
+			price += prices.append(order.get(i), bound);
+			bound |= 1L << order.get(i);
+		}
+		return price;
 	}
 
 	/**
@@ -191,7 +330,7 @@ class PackedExactSearchOracleTest {
 			for (int factor = 0; factor < graph.size(); factor++) {
 				if ((subset >>> factor & 1) != 0) {
 					int bound = subset & ~(1 << factor);
-					double cost = best[bound] + prices.probe(factor, bound);
+					double cost = best[bound] + prices.append(factor, bound);
 					if (cost < best[subset]) {
 						best[subset] = cost;
 						recipe[subset] = "(" + recipe[bound] + " +" + factor + ")";
@@ -224,7 +363,7 @@ class PackedExactSearchOracleTest {
 			String iri = pattern.getPredicateVar().getValue().stringValue();
 			int factor = Integer.parseInt(iri.substring(iri.lastIndexOf(':') + 1));
 			factors[0] = 1L << factor;
-			return bound == 0L ? prices.access(factor) : prices.probe(factor, bound);
+			return bound == 0L ? prices.access(factor) : prices.append(factor, bound);
 		}
 		Join join = (Join) plan;
 		boolean hash = "hash".equals(join.getStringMetricPlanned("optimizer.joinAlgorithmHint"));

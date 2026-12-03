@@ -1915,6 +1915,11 @@ final class PackedJoinEnumerator {
 	private int greedyCandidateWorkUnits;
 	private int contextualFactorWorkUnits;
 	private int contextualRecipeWorkUnits;
+	/**
+	 * The iterator work of each factor of the recipe that is being continued, by its position in the recipe: what a
+	 * dependent join has to charge when that factor is the first one of its right input.
+	 */
+	private double[] continuedLeafProbeWork = new double[16];
 	private long contextualGreedyWorkRemaining;
 	private boolean emittedCompleteOrder;
 	private int[] canonicalContextualOperatorRelationIds;
@@ -7401,7 +7406,7 @@ final class PackedJoinEnumerator {
 										contextualRows,
 										states.evidenceStateIds[leftStateId],
 										winnerEvidenceStateId(contextualRightWinnerId),
-										continuedProbeWork(retainedRecipe, rightStateId, costEstimate), joinEstimate,
+										continuedProbeWork(retainedRecipe, rightStateId, costEstimate, 0), joinEstimate,
 										costEstimate)
 								: Double.POSITIVE_INFINITY;
 				incumbentStateId = states.bestStateIds[states.fullSet];
@@ -7592,7 +7597,8 @@ final class PackedJoinEnumerator {
 				: refinePhysicalJoinCandidate(PackedPhysicalJoinCosting.DEPENDENT_ITERATION, contextRelations,
 						joinPrefixCount, leftRows, leftWork, rightRows,
 						memo.winnerTotalCost(rightWinnerId), outputRows, winnerEvidenceStateId(leftWinnerId),
-						winnerEvidenceStateId(rightWinnerId), continuedProbeWork(recipe, rightStateId, costEstimate),
+						winnerEvidenceStateId(rightWinnerId), continuedProbeWork(recipe, rightStateId, costEstimate,
+								recipeOffset + leftCount),
 						joinEstimate, costEstimate);
 		physicalJoinEstimate.setContextualOutputRowsPreservingPhysicalCost(outputRows);
 		certifyCompleteContextualInvocationDomain(physicalJoinEstimate, contextRows);
@@ -7652,6 +7658,7 @@ final class PackedJoinEnumerator {
 						contextCount, factorRelationId, outputRows);
 				recipeRelations[recipeOffset] = factorRelationId;
 				recipeContributionRows[recipeOffset] = rowComposition.factorContributionRows();
+				recordContinuedLeafProbeWork(recipeOffset, contextCount);
 				return existingWinnerId;
 			}
 		}
@@ -7706,6 +7713,7 @@ final class PackedJoinEnumerator {
 		}
 		recipeRelations[recipeOffset] = factorRelationId;
 		recipeContributionRows[recipeOffset] = contributionRows;
+		recordContinuedLeafProbeWork(recipeOffset, contextCount);
 		return factorWinnerId;
 	}
 
@@ -9707,7 +9715,7 @@ final class PackedJoinEnumerator {
 						states.rows(leftStateId), states.cost(leftStateId), contextualRightRows,
 						memo.winnerTotalCost(contextualRightWinnerId), contextualRows,
 						states.evidenceStateId(leftStateId), winnerEvidenceStateId(contextualRightWinnerId),
-						continuedProbeWork(retainedRecipe, rightStateId, costEstimate), joinEstimate, costEstimate);
+						continuedProbeWork(retainedRecipe, rightStateId, costEstimate, 0), joinEstimate, costEstimate);
 				if (!PackedInputFrameScheduling.dependent(query, leftRelations, prefixCount, rightRelations, 0,
 						rightCount)) {
 					contextualCost = Double.POSITIVE_INFINITY;
@@ -10192,7 +10200,7 @@ final class PackedJoinEnumerator {
 							states.rows[leftStateId], states.costs[leftStateId], contextualRightRows,
 							memo.winnerTotalCost(contextualRightWinnerId), contextualRows,
 							states.evidenceStateIds[leftStateId], winnerEvidenceStateId(contextualRightWinnerId),
-							continuedProbeWork(retainedRecipe, rightStateId, costEstimate), joinEstimate,
+							continuedProbeWork(retainedRecipe, rightStateId, costEstimate, 0), joinEstimate,
 							costEstimate);
 					if (!PackedInputFrameScheduling.dependent(query, prefixRelations, prefixCount, rightRelations, 0,
 							rightCount)) {
@@ -11026,13 +11034,18 @@ final class PackedJoinEnumerator {
 				}
 			}
 		}
+		// The written join probes a right factor that was priced over this left prefix once per left row, exactly as
+		// the search does when it appends that factor. The same order must not be cheaper for being the written one.
+		double writtenProbeWork = rightEstimate != null && memo.winnerInputContextId(rightWinnerId) != 0
+				&& contextualAtomicFactor(rightRelationId, rightWinnerId) ? iteratorProbeWork(rightEstimate) : 0.0d;
 		double totalCost = implementation == PackedPhysicalJoinCosting.INDEPENDENT_HASH
 				? refineIndependentHashPhysicalCandidate(leftRelations, leftCount, rightRelationId,
 						leftRows, leftWork, rightRows, rightWork, outputRows,
 						leftEvidenceStateId, rightEvidenceStateId, 0.0d, logicalEstimate)
 				: refinePhysicalJoinCandidate(implementation, leftRelations, leftCount,
 						leftRows, leftWork, rightRows, rightWork, outputRows,
-						leftEvidenceStateId, rightEvidenceStateId, 0.0d, logicalEstimate, rightEstimate);
+						leftEvidenceStateId, rightEvidenceStateId, writtenProbeWork, logicalEstimate,
+						rightEstimate);
 		copyEstimate(physicalJoinEstimate, logicalEstimate);
 		return totalCost;
 	}
@@ -12460,15 +12473,28 @@ final class PackedJoinEnumerator {
 	}
 
 	/**
-	 * The iterator work of a continued right input that is one factor. Such a factor is opened for every left row
-	 * exactly as an appended factor is, and an append charges {@link #iteratorProbeWork}. Without the same charge here
-	 * one join order had two prices, and the search preferred the recipe form of it. A right input of several factors
-	 * charged the work of its own factors when it was continued.
+	 * The iterator work of the factor a dependent join probes when its right input is a continued recipe. That factor
+	 * is opened for every left row exactly as an appended factor is, and an append charges {@link #iteratorProbeWork}.
+	 * Without the same charge here one join order had two prices, and the search preferred the recipe form of it.
 	 */
-	private static double continuedProbeWork(RetainedJoinRecipe recipe, int rightStateId,
-			PackedCostEstimate rightEstimate) {
+	private double continuedProbeWork(RetainedJoinRecipe recipe, int rightStateId, PackedCostEstimate rightEstimate,
+			int rightOffset) {
 		// Inside a recipe an appended factor has no state of its own; a partition of one factor has a leaf state.
-		return rightStateId == 0 || recipe.leftStateId(rightStateId) == 0 ? iteratorProbeWork(rightEstimate) : 0.0d;
+		if (rightStateId == 0 || recipe.leftStateId(rightStateId) == 0) {
+			return iteratorProbeWork(rightEstimate);
+		}
+		// A right input of several factors is a pipeline of its own under the left rows. Its later factors were
+		// charged where the recipe joined them; its first factor is the one this join probes.
+		return continuedLeafProbeWork[rightOffset];
+	}
+
+	private void recordContinuedLeafProbeWork(int recipeOffset, int contextCount) {
+		if (recipeOffset >= continuedLeafProbeWork.length) {
+			continuedLeafProbeWork = Arrays.copyOf(continuedLeafProbeWork,
+					Math.max(recipeOffset + 1, continuedLeafProbeWork.length * 2));
+		}
+		// The first factor of an independent input is scanned once; under bound relations it is probed.
+		continuedLeafProbeWork[recipeOffset] = contextCount == 0 ? 0.0d : iteratorProbeWork(costEstimate);
 	}
 
 	private static double iteratorProbeWork(PackedCostEstimate estimate) {
