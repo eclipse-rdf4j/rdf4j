@@ -73,3 +73,16 @@ test("the inspector explains why a continuation is unavailable and keeps its act
   assert.match(html, /No new statements were returned/);
   assert.doesNotMatch(html, /no reusable repository identifier/);
 });
+
+test("the overview hint is shown for a list that has a card, not for a cell inside it", () => {
+  const nil = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
+  const cells = new Map(["urn:c0", "urn:c1"].map((id, i) => [id, {
+    id, memberId: "urn:member", nextId: i ? nil : "urn:c1", firstEdgeIds: [], restEdgeIds: [], hasStructure: true,
+  }]));
+  const info = { headId: "urn:c0", status: "complete", count: 2, loadedCount: 2, collapsible: true };
+  const analysis = { cells, heads: new Set(["urn:c0"]), collections: new Map([
+    ["urn:c0", info], ["urn:c1", { ...info, headId: "urn:c1", count: 1, loadedCount: 1 }],
+  ]) };
+  assert.match(render({ analysis, headId: "urn:c0", overview: true }), /In this overview/);
+  assert.doesNotMatch(render({ analysis, headId: "urn:c1", overview: true }), /In this overview/);
+});

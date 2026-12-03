@@ -325,6 +325,13 @@ test('reading order connects the course to the card and the books to their autho
         await expect(edge.locator('path')).toHaveAttribute('marker-end', 'url(#arrow)');
         await assertAtRow(edge, row(list, index + 1), false);
     }
+    // The course is about the list, not about one of its books: its arrow ends on the card's header.
+    const courseEnd = await relation(page, EX + 'course', EX + 'readingOrder', '<_:reading-1>').locator('path').evaluate((path) => {
+        const point = path.getPointAtLength(path.getTotalLength()).matrixTransform(path.getScreenCTM());
+        return { x: point.x, y: point.y };
+    });
+    expect(courseEnd.y).toBeLessThan((await row(list, 1).boundingBox()).y);
+    expect(courseEnd.y).toBeGreaterThan((await list.boundingBox()).y);
     await attachScreenshot(page, testInfo, 'reading-order-default');
     await row(list, 2).click();
     const details = page.locator('.node-details');
@@ -337,7 +344,7 @@ test('reading order connects the course to the card and the books to their autho
     expect(pageErrors).toEqual([]);
 });
 
-test('shared occurrences use a stable port for each real statement and keep both directions inspectable', async ({ page }) => {
+test('a linked resource shared by two lists keeps its own node, and both directions stay inspectable', async ({ page }) => {
     const review = EX + 'review', alice = EX + 'alice', project = EX + 'project';
     await openGraph(page, [...complete,
         binding(uri(review), EX + 'about', uri(alice)),
@@ -345,15 +352,18 @@ test('shared occurrences use a stable port for each real statement and keep both
         binding(blank('other-list'), RDF + 'first', uri(alice)), binding(blank('other-list'), RDF + 'rest', uri(RDF + 'nil'))]);
     const list = card(page), other = node(page, '<_:other-list>');
     const out = relation(page, alice, EX + 'worksOn', project), into = relation(page, review, EX + 'about', alice);
-    await expect(page.locator('.edge.collection-row-edge.show-label')).toHaveCount(2);
-    await assertAtRow(out, row(list, 1), false);
-    await assertAtRow(into, row(list, 1), true);
+    // Neither list owns Alice: her statements stay on her own node rather than on a row of one of the cards.
+    await expect(node(page, alice)).toHaveCount(1);
+    await expect(page.locator('.edge.collection-row-edge')).toHaveCount(0);
+    await expect(out).toBeAttached();
+    await expect(into).toBeAttached();
     await row(other, 1).focus();
     await row(other, 1).press('Enter');
     await expect(page.locator('.node-details')).toContainText(alice);
+    await expect(row(other, 1)).toHaveAttribute('aria-pressed', 'true');
     await expect(row(list, 1)).toHaveAttribute('aria-pressed', 'true');
     await expect(row(list, 3)).toHaveAttribute('aria-pressed', 'true');
-    await expect(node(page, alice)).toHaveCount(0);
+    await expect(node(page, alice)).toHaveClass(/\bis-focused\b/);
     await page.getByRole('button', { name: 'Close details', exact: true }).click();
     for (const [edge, subject, object] of [[out, 'Alice', 'Project'], [into, 'review', 'Alice']]) {
         await clickLine(page, edge);
@@ -507,4 +517,114 @@ test('selecting a collection member leaves ordinary edges on WebGL in a medium g
     expect(stroke.dash).toBe('none');
     expect(stroke.opacity).toBe('1');
     expect(pageErrors).toEqual([]);
+});
+
+const VIEW = '.graph-canvas g[transform]';
+/** The position of a card once the layout animation has stopped moving it. */
+async function settled(locator) {
+    let last = null;
+    await expect.poll(async () => {
+        const now = await locator.getAttribute('transform');
+        const same = now === last;
+        last = now;
+        return same;
+    }, { intervals: [300] }).toBe(true);
+    return last;
+}
+const places = (page) => page.locator('.graph-node').evaluateAll(
+    nodes => Object.fromEntries(nodes.map(item => [item.getAttribute('data-node-id'), item.getAttribute('transform')])));
+
+test('opening the statement of a literal value leaves Values off', async ({ page }) => {
+    const { pageErrors } = await openGraph(page, [...complete, binding(uri(`${EX}owner`), `${EX}age`, literal('42'))]);
+    const details = await inspect(page, `${EX}owner`);
+    await details.getByRole('button', { name: /^Statement: Owner age/ }).click();
+    await expect(page.locator('.statement-details-triple')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Show values and types as nodes' })).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('.graph-node.literal')).toHaveCount(0);
+    await expect(card(page)).toHaveClass(/\bcollection\b/);
+    expect(pageErrors).toEqual([]);
+});
+
+test('showing or hiding one list spine leaves the other cards and the view where they are', async ({ page }) => {
+    await openGraph(page, twoLists);
+    await expect(card(page)).toHaveClass(/\bcollection\b/);
+    const details = await inspect(page, '<_:members-1>');
+    // The card may first slide out from under the details; measure once that has settled.
+    await page.waitForTimeout(1500);
+    const before = await places(page), view = await page.locator(VIEW).first().getAttribute('transform');
+    await details.getByRole('button', { name: 'Show RDF structure', exact: true }).click();
+    await expect(node(page, '<_:members-3>')).toBeAttached();
+    await page.waitForTimeout(1500);
+    const unfolded = await places(page);
+    for (const id of [EX + 'owner', '<_:projects-1>']) expect(unfolded[id], id).toBe(before[id]);
+    expect(await page.locator(VIEW).first().getAttribute('transform')).toBe(view);
+    await details.getByRole('button', { name: 'Show collection', exact: true }).click();
+    await expect(card(page)).toHaveClass(/\bcollection\b/);
+    await page.waitForTimeout(1500);
+    expect(await page.locator(VIEW).first().getAttribute('transform')).toBe(view);
+});
+
+test("a member's link to its list cell opens the cell without unfolding the list", async ({ page }) => {
+    const { pageErrors } = await openGraph(page);
+    await row(card(page), 1).click();
+    const details = page.locator('.node-details');
+    await expect(details).toContainText(`${EX}alice`);
+    await details.locator('.node-details-link[title*="_:members-3"]').click();
+    await expect(details).toContainText('_:members-3');
+    await expect(details).toContainText('1 item');
+    await expect(card(page)).toHaveClass(/\bcollection\b/);
+    await expect(node(page, '<_:members-3>')).toHaveCount(0);
+    await expect(card(page)).toHaveClass(/\bis-related\b/);
+    expect(pageErrors).toEqual([]);
+});
+
+test("hiding a list item keeps the list folded and removes only the item's own links", async ({ page }) => {
+    const books = [['intro', 'RDF Fundamentals', 'Maya Chen'], ['queries', 'Querying Linked Data', 'Jon Bell'],
+        ['shapes', 'Validate with SHACL', 'Aisha Malik']];
+    const { pageErrors } = await openGraph(page, readingOrder(books));
+    const list = node(page, '<_:reading-1>');
+    await expect(relation(page, EX + 'queries', EX + 'writtenBy', EX + 'queries-author')).toBeAttached();
+    await row(list, 2).click({ button: 'right' });
+    await page.locator('.context-menu-body').getByRole('button', { name: 'Hide', exact: true }).click();
+    await expect(relation(page, EX + 'queries', EX + 'writtenBy', EX + 'queries-author')).toHaveCount(0);
+    await expect(list).toHaveClass(/\bcollection\b/);
+    await expect(list).toContainText('3 items');
+    await expect(row(list, 2)).toContainText('Querying Linked Data');
+    await expect(node(page, '<_:reading-2>')).toHaveCount(0);
+    await expect(page.locator('.graph-explorer')).toContainText(/stays in its list/);
+    expect(pageErrors).toEqual([]);
+});
+
+test('a collection card can be dragged by its rows, and a click on a row still selects the member', async ({ page }) => {
+    const { pageErrors } = await openGraph(page);
+    const list = card(page);
+    const before = await settled(list);
+    const box = await row(list, 2).boundingBox();
+    const x = box.x + box.width / 2, y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + 90, y + 60, { steps: 8 });
+    await page.mouse.up();
+    await expect.poll(() => list.getAttribute('transform')).not.toBe(before);
+    await expect(page.locator('.node-details')).toHaveCount(0);
+    await row(list, 1).click();
+    await expect(page.locator('.node-details')).toContainText(`${EX}alice`);
+    await expect(row(list, 1)).toHaveAttribute('aria-pressed', 'true');
+    expect(pageErrors).toEqual([]);
+});
+
+test('a long partial list keeps Load continuation in view on a short screen', async ({ page }) => {
+    const bindings = [binding(uri(`${EX}owner`), `${EX}members`, blank('long-1'))];
+    for (let i = 1; i <= 8; i++) {
+        bindings.push(binding(blank('long-' + i), `${RDF}first`, literal('item ' + i)),
+            binding(blank('long-' + i), `${RDF}rest`, blank('long-' + (i + 1))));
+    }
+    await openGraph(page, bindings);
+    await page.setViewportSize({ width: 1000, height: 680 });
+    const details = await inspect(page, '<_:long-1>');
+    await expect(details).toContainText('8 loaded');
+    await expect(details.getByRole('button', { name: 'Load continuation', exact: true })).toBeInViewport({ ratio: 1 });
+    // The members scroll in their own bordered list; the section around them has no second scroll area.
+    expect(await details.locator('.collection-details').evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
+    await expect(details.locator('.collection-details-row').first()).toBeInViewport({ ratio: 1 });
 });

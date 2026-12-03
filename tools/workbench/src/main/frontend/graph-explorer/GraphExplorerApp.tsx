@@ -17,10 +17,10 @@ import { graphNodePresentation, graphNodeSize, edgeLabelSize, nodeCornerRadius, 
 import { createNodeMetadataSelector, applyGraphPositions, layoutDimensionsChanged, viewLayoutChange } from "./graph-model.ts";
 import { labelHoverBridge } from "./graph-hover.ts";
 import { RDF_TYPE } from "./graph-canvas-scope.ts";
-import { analyzeCollections, collectionRemovalIds, projectCollections } from "./graph-collections.ts";
+import { analyzeCollections, collectionHidePlan, projectCollections } from "./graph-collections.ts";
 import { CollectionDetails } from "./collection-details.tsx";
 import { collectionContinuationQuery, COLLECTION_CONTINUATION_LIMIT } from "./collection-query.ts";
-import { collectionSelectionInView } from "./collection-selection.ts";
+import { collectionCanvasId, collectionSelectionInView } from "./collection-selection.ts";
 import type { RangeDraft, FilterFacet, PredicateOption, ContextMenu, ViewMode, LoadBatch, NamedGroup, GraphHistorySnapshot, LayoutIntent } from "./explorer-types.ts";
 import { INCREMENTAL_LAYOUT_DURATION, PROGRAMMATIC_NODE_MOTION_DURATION, DOUBLE_TAP_DELAY, DOUBLE_TAP_DISTANCE, TAP_MOVE_TOLERANCE, DOUBLE_TAP_ZOOM_SENSITIVITY, HISTORY_LIMIT, INTERACTIVE_TRANSFORM_COMMIT_DELAY, DEFAULT_QUERY, SHOW_VALUES_STORAGE_KEY, SHOW_LABELS_STORAGE_KEY, readDisplayPreferences, DETAILS_ITEM_LIMIT, LEGEND_TYPE_LIMIT, LABEL_WAIT_MS, FACET_LIST_LIMIT, MORE_BADGE_NODE_LIMIT, EDGE_HIT_PIXELS, QUEUED_QUERY_ROW_LIMIT, SHADOW_NODE_LIMIT, LARGE_GRAPH_NODES } from "./explorer-config.ts";
 import { ARROW_MARKER, UNTYPED_IRI_TYPE, TYPE_PALETTE, LITERAL_VISUAL, BLANK_VISUAL, LOADING_IRI_VISUAL, typeVisual, facetValueVisual, primaryNodeType, nodeVisual, nodeTypeIds } from "./graph-visuals.ts";
@@ -391,6 +391,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     pointerId: number;
     pointerType: string;
     nodeId: string;
+    /** The item whose row of a list card was pressed: a tap selects it, a drag moves the card. */
+    memberId?: string;
     startClient: PointerPosition;
     startGraph: PointerPosition;
     origins: Map<string, PointerPosition>;
@@ -1319,8 +1321,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const connected = new Set<string>();
     if (!activeNodeId) return connected;
     connected.add(activeNodeId);
-    const row = collectionProjection.memberRows.get(activeNodeId);
-    if (row) connected.add(row.headId);
+    // A row, an item further down the list, or a cell of it: the card of the list that holds it stays lit.
+    connected.add(collectionCanvasId(activeNodeId, collectionProjection));
     drawnGraph.edges.forEach((edge) => {
       if (edgeTouchesResource(edge, activeNodeId)) {
         connected.add(edge.source);
@@ -1328,7 +1330,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       }
     });
     return connected;
-  }, [activeNodeId, drawnGraph.edges, collectionProjection.memberRows]);
+  }, [activeNodeId, drawnGraph.edges, collectionProjection]);
   const edgeLanes = useMemo(() => largeGraph ? new Map<string, number>() : computeEdgeLanes(shownGraph.edges), [shownGraph.edges, largeGraph]);
   const edgePorts = useMemo(
     () => largeGraph ? new Map<string, PointerPosition>() : computeEdgePorts(shownGraph.nodes, shownGraph.edges),
@@ -2174,8 +2176,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const { added, repair } = viewLayoutChange(drawCollections(before, showValuesRef.current), drawCollections(after, showValuesRef.current));
     if (repair) {
       // Completing a collection can remove visible cells and enlarge its head, even without adding any raw node.
+      // The cards the same statements added are placed beside their neighbours before room is made for the card.
       skipLayoutRevisionRef.current = null;
-      localLayoutNodeIdsRef.current = null;
+      localLayoutNodeIdsRef.current = added.length ? new Set(added) : null;
       requestedLayoutRef.current = { mode: "network", repairOnly: true };
       return;
     }
@@ -3174,12 +3177,18 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     if (isNarrowGraphPanel()) setInspectorOpen(false);
   };
 
-  /** These choices affect the view only. Keep synchronous refs aligned for routes and asynchronous layouts. */
-  const changeCollectionView = (expandedHeads: ReadonlySet<string>, connectedHeads: ReadonlySet<string>) => {
+  /**
+   * These choices affect the view only. Keep synchronous refs aligned for routes and asynchronous layouts.
+   * As when values are shown or hidden, the cards already drawn stay where they are: the cells and items a list
+   * unfolds into are placed beside it, and folding only makes room for the card where it overlaps a neighbour.
+   */
+  const changeCollectionView = (expandedHeads: ReadonlySet<string>, connectedHeads: ReadonlySet<string>,
+    valuesVisible = showValuesRef.current) => {
     pushHistory();
     const current = graphRef.current;
+    const before = drawCollections(current, showValuesRef.current);
     const projection = projectCollections(current, analyzeCollections(current), {
-      showValues: showValuesRef.current, expandedHeads, connectedHeads,
+      showValues: valuesVisible, expandedHeads, connectedHeads,
     });
     setManualSelectedNodeIds(collectionSelectionInView(manualSelectedNodeIdsRef.current, projection));
     const focus = focusedNodeRef.current;
@@ -3187,33 +3196,37 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     collectionSettingsRef.current = { expandedHeads, connectedHeads };
     setExpandedCollections(expandedHeads);
     setConnectedCollections(connectedHeads);
+    if (valuesVisible !== showValuesRef.current) {
+      showValuesRef.current = valuesVisible;
+      setShowValues(valuesVisible);
+    }
+    const { added } = viewLayoutChange(before, projection.graph);
     skipLayoutRevisionRef.current = null;
-    localLayoutNodeIdsRef.current = null;
     layoutIntentRef.current = null;
+    localLayoutNodeIdsRef.current = added.length ? new Set(added) : null;
+    if (!added.length) requestedLayoutRef.current = { mode: "network", repairOnly: true };
     setPathHighlight(null);
   };
 
-  /** Reveal the spine when the requested raw path or statement goes through hidden RDF structure. */
-  const revealCollectionNodes = (ids: Iterable<string>, structure = false) => {
+  /**
+   * Reveal the spine when the requested raw path or statement goes through hidden RDF structure. A literal item of
+   * a list unfolded for it is a value: Values turns on so the statement that holds it can be drawn. Any other
+   * statement about a value opens as it does in a graph without lists, with Values as the user left it.
+   */
+  const revealCollectionNodes = (ids: Iterable<string>) => {
     const projection = collectionProjectionRef.current;
     const expanded = new Set(collectionSettingsRef.current.expandedHeads);
     let revealValues = false;
     for (const id of ids) {
-      if (structure && !showValuesRef.current && nodeById.get(id)?.kind === "literal") revealValues = true;
+      const owners = projection.hiddenMembers.get(id) ?? [];
+      if (owners.length && !showValuesRef.current && nodeById.get(id)?.kind === "literal") revealValues = true;
       const head = projection.hiddenCells.get(id);
       if (head) expanded.add(head);
-      if (structure && projection.collapsedHeads.has(id)) expanded.add(id);
-      if (structure) for (const owner of projection.hiddenMembers.get(id) ?? []) expanded.add(owner);
+      if (projection.collapsedHeads.has(id)) expanded.add(id);
+      for (const owner of owners) expanded.add(owner);
     }
-    const changed = expanded.size !== collectionSettingsRef.current.expandedHeads.size;
-    if (changed) {
-      changeCollectionView(expanded, collectionSettingsRef.current.connectedHeads);
-    }
-    if (revealValues) {
-      if (!changed) pushHistory();
-      showValuesRef.current = true;
-      setShowValues(true);
-      skipLayoutRevisionRef.current = null;
+    if (expanded.size !== collectionSettingsRef.current.expandedHeads.size || revealValues) {
+      changeCollectionView(expanded, collectionSettingsRef.current.connectedHeads, revealValues || showValuesRef.current);
     }
   };
 
@@ -3257,9 +3270,9 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
    * where the card opened over it, and the node stays where it is.
    */
   const selectNode = (nodeId: string | null, byPointer = false, containingHead?: string) => {
-    if (nodeId) revealCollectionNodes([nodeId]);
     setFocusedNodeId(nodeId);
-    const canvasId = nodeId && (drawnNodeById.has(nodeId) ? nodeId : containingHead ?? collectionProjectionRef.current.memberRows.get(nodeId)?.headId ?? nodeId);
+    // A cell or item inside a folded list opens its details and points at the list's card; the list stays folded.
+    const canvasId = nodeId && (drawnNodeById.has(nodeId) ? nodeId : containingHead ?? collectionCanvasId(nodeId, collectionProjectionRef.current));
     if (canvasId) setRovingNodeId(canvasId);
     setFocusedEdgeId(null);
     endDetailsArrival();
@@ -3333,7 +3346,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       return;
     }
     const statement = edgeId ? graph.edges.find((edge) => edge.id === edgeId) : undefined;
-    if (statement && !drawnGraph.edges.some(edge => edge.id === edgeId)) revealCollectionNodes([statement.source, statement.target], true);
+    if (statement && !drawnGraph.edges.some(edge => edge.id === edgeId)) revealCollectionNodes([statement.source, statement.target]);
     setFocusedEdgeId(edgeId);
     if (!edgeId) return;
     setFocusedNodeId(null);
@@ -3468,18 +3481,19 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       if (additive) toggleNodeInSelection(memberId);
       else selectNode(memberId, false, headId);
     },
-    click(nodeId, event) {
+    click(nodeId, event, memberId) {
       event.stopPropagation();
       if (performance.now() < suppressNodeClickUntilRef.current) {
         suppressNodeClickUntilRef.current = 0;
         return;
       }
       if (contextClick(event)) return; // the context menu opens instead
+      // A press on a row of a list card selects that item; the card itself is `nodeId`.
       if (selectionModifier(event, applePlatform)) {
-        toggleNodeInSelection(nodeId);
+        toggleNodeInSelection(memberId ?? nodeId);
         return;
       }
-      selectNode(nodeId, true);
+      selectNode(memberId ?? nodeId, true, memberId === undefined ? undefined : nodeId);
     },
     doubleClick(nodeId, event) {
       event.stopPropagation();
@@ -3505,7 +3519,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       const node = nodeOf(nodeId);
       if (node) void openContextMenu(node, event.clientX, event.clientY);
     },
-    pointerDown(nodeId, event) {
+    pointerDown(nodeId, event, memberId) {
       if (event.pointerType === "mouse" && (event.button !== 0 || contextClick(event))) return;
       event.stopPropagation();
       if (event.pointerType === "touch") event.preventDefault();
@@ -3540,6 +3554,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
         pointerId: event.pointerId,
         pointerType: event.pointerType,
         nodeId,
+        memberId,
         startClient: { x: event.clientX, y: event.clientY },
         startGraph: clientToGraph(event.clientX, event.clientY),
         origins,
@@ -3555,7 +3570,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
         suppressNodeClickUntilRef.current = performance.now() + 800;
         nodeDragRef.current = null;
         lastNodeTapRef.current = null;
-        const node = nodeOf(nodeId);
+        const node = nodeOf(memberId ?? nodeId);
         if (node) void openContextMenu(node, pressPoint.x, pressPoint.y);
         holdRef.current = null;
       }, 520);
@@ -3634,11 +3649,11 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       suppressNodeClickUntilRef.current = performance.now() + 800;
       lastNodeTapRef.current = null;
       endDetailsArrival();
-      void expandNodes([drag.nodeId], drag.nodeId);
+      void expandNodes([drag.memberId ?? drag.nodeId], drag.memberId ?? drag.nodeId);
     } else if (!cancelled && !drag.leafGroupDrag) {
       if (drag.pointerType === "touch" && !drag.groupDrag) {
         suppressNodeClickUntilRef.current = performance.now() + 800;
-        selectNode(drag.nodeId, true);
+        selectNode(drag.memberId ?? drag.nodeId, true, drag.memberId === undefined ? undefined : drag.nodeId);
       }
       // A press that did not move, on a selected node too, may be the first half of a double click.
       lastNodeTapRef.current = {
@@ -3691,7 +3706,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       return;
     }
     const drawnEdges = new Set(drawnGraph.edges.map(edge => edge.id));
-    if ([...result.edgeIds].some(id => !drawnEdges.has(id))) revealCollectionNodes(result.nodeIds, true);
+    if ([...result.edgeIds].some(id => !drawnEdges.has(id))) revealCollectionNodes(result.nodeIds);
     setPathHighlight(result);
     setFocusedNodeId(null);
     setStatus(
@@ -3706,7 +3721,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       return;
     }
     clearFacetFilters();
-    revealCollectionNodes([...selectedNodeIdList, ...common], true);
+    revealCollectionNodes([...selectedNodeIdList, ...common]);
     setManualSelectedNodeIds(common);
     setPathHighlight({
       nodeIds: new Set([...selectedNodeIdList, ...common]),
@@ -3789,7 +3804,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
    * With `onlyIfCovered`, a node in view moves only when the card covers it.
    */
   const revealNode = (nodeId: string, onlyIfCovered = false) => {
-    const canvasId = collectionProjectionRef.current.memberRows.get(nodeId)?.headId ?? nodeId;
+    const canvasId = collectionCanvasId(nodeId, collectionProjectionRef.current);
     const node = drawnGraphRef.current.nodes.find((candidate) => candidate.id === canvasId);
     // The SVG canvas, or the large graph's canvas (same view box): both show the graph through `transform`.
     const svg = (canvasRef.current ?? canvasWrapRef.current?.querySelector(".large-graph-interactive"))?.getBoundingClientRect();
@@ -3845,15 +3860,22 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     return true;
   };
 
+  /** The loaded graph without these nodes. A folded list that stays keeps its items (see collectionHidePlan). */
+  const withoutNodes = (nodeIds: ReadonlySet<string>) => {
+    const current = graphRef.current;
+    const plan = collectionHidePlan(analyzeCollections(current), collectionProjectionRef.current, nodeIds);
+    return { plan, remaining: removeGraphNodes(current, plan.removed, { ids: plan.listItems, edgeIds: plan.membershipEdgeIds }) };
+  };
+
   const hideNodes = (nodeIds: Set<string>) => {
     if (!nodeIds.size) return;
     invalidateAsyncRequests();
     localLayoutNodeIdsRef.current = null;
     pushHistory();
     // Hiding takes nodes away; everything else stays where it is.
-    const remaining = removeGraphNodes(graphRef.current, collectionRemovalIds(collectionProjectionRef.current, nodeIds));
+    const { remaining, plan } = withoutNodes(nodeIds);
     // The values and classes only the hidden nodes used go too: groups, selection and card keep only what is left.
-    const present = new Set(remaining.nodes.map((node) => node.id));
+    const present = new Set(remaining.nodes.flatMap((node) => (plan.listItems.has(node.id) ? [] : [node.id])));
     skipLayoutRevisionRef.current = remaining.revision;
     setGraph(remaining);
     applyRouting(remaining);
@@ -3868,7 +3890,13 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     }
     setPathHighlight(null);
     dismissContextMenu();
-    setStatus(`Hid ${nodeIds.size} ${nodeIds.size === 1 ? "node" : "nodes"}.`);
+    const hidden = [...nodeIds].filter((nodeId) => plan.removed.has(nodeId)).length, items = plan.listItems.size;
+    const untouched = nodeIds.size - hidden - items;
+    setStatus([
+      hidden ? `Hid ${hidden} ${hidden === 1 ? "node" : "nodes"}.` : "",
+      items ? `Hid the links of ${items} list ${items === 1 ? "item; it stays in its list" : "items; they stay in their lists"}.` : "",
+      untouched ? `${untouched === 1 ? "A list" : `${untouched} lists`} inside another list ${untouched === 1 ? "stays" : "stay"}: hide the outer list, or show its RDF structure first.` : "",
+    ].filter(Boolean).join(" "));
   };
 
   const collapseNode = (nodeId: string) => {
@@ -3882,8 +3910,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     localLayoutNodeIdsRef.current = null;
     pushHistory();
     // As Hide: the leaves go (with the values and classes only they used), everything else stays where it is.
-    const remaining = removeGraphNodes(graphRef.current, collectionRemovalIds(collectionProjectionRef.current, cluster));
-    const present = new Set(remaining.nodes.map((node) => node.id));
+    const { remaining, plan } = withoutNodes(cluster);
+    const present = new Set(remaining.nodes.flatMap((node) => (plan.listItems.has(node.id) ? [] : [node.id])));
     skipLayoutRevisionRef.current = remaining.revision;
     setGraph(remaining);
     applyRouting(remaining);

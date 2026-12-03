@@ -733,14 +733,29 @@ function rowPort(node: GraphNode, side: number, row?: CollectionRowPort) {
   return { x: (node.x ?? 0) + side * width / 2, y: (node.y ?? 0) - height / 2 + y };
 }
 
+/**
+ * Whether an edge meets this card at a fixed port. A statement about an item meets its row. A statement about the
+ * list itself, from a card beside the list, meets the header: aimed at the card's centre it would end on the side,
+ * at whichever row is in the middle, and read as a statement about that item. From above or below it ends on the
+ * top or bottom edge, where no row has a port. The dashed connections to items further down, and cards without
+ * rows, have no fixed port.
+ */
+function fixedPort(edge: GraphEdge, node: GraphNode, other: GraphNode, row?: CollectionRowPort) {
+  if (row) return true;
+  if (!node.collection?.preview.length || edge.collection || edge.source === edge.target) return false;
+  const { width, height } = graphNodeSize(node);
+  return Math.abs((other.x ?? 0) - (node.x ?? 0)) * height >= Math.abs((other.y ?? 0) - (node.y ?? 0)) * width;
+}
+
 /** Keep the router's interior detour where it leaves room for a row, and approach the row from outside the card. */
 export function drawnEdgeGeometry(edge: GraphEdge, source: GraphNode, target: GraphNode, bend: number,
   sourcePort?: PointerPosition, targetPort?: PointerPosition, route?: EdgeRoute): EdgeCurve {
-  if (!edge.sourceRow && !edge.targetRow) return edgeGeometry(source, target, bend, sourcePort, targetPort, route);
+  const fromPort = fixedPort(edge, source, target, edge.sourceRow), toPort = fixedPort(edge, target, source, edge.targetRow);
+  if (!fromPort && !toPort) return edgeGeometry(source, target, bend, sourcePort, targetPort, route);
   const side = (target.x ?? 0) < (source.x ?? 0) ? -1 : 1;
   const sameCard = source.id === target.id;
-  const start = edge.sourceRow || sameCard ? rowPort(source, side, edge.sourceRow) : undefined;
-  const end = edge.targetRow || sameCard ? rowPort(target, sameCard ? side : -side, edge.targetRow) : undefined;
+  const start = fromPort || sameCard ? rowPort(source, side, edge.sourceRow) : undefined;
+  const end = toPort || sameCard ? rowPort(target, sameCard ? side : -side, edge.targetRow) : undefined;
   const lead = 18 + Math.min(36, Math.abs(bend) / 2);
   const exit = start && { x: start.x + side * lead, y: start.y };
   const enter = end && { x: end.x + (sameCard ? side : -side) * lead, y: end.y };
@@ -1026,7 +1041,7 @@ export function computeEdgePorts(nodes: GraphNode[], edges: GraphEdge[], aims?: 
   const buckets = new Map<string, PortCandidate[]>();
   const lanes = computeEdgeLanes(edges);
 
-  const addCandidate = (edgeId: string, node: GraphNode, neighbor: GraphNode, neighborRow?: CollectionRowPort) => {
+  const addCandidate = (edgeId: string, node: GraphNode, neighbor: GraphNode, neighborPort: boolean, neighborRow?: CollectionRowPort) => {
     if (
       node.x === undefined ||
       node.y === undefined ||
@@ -1036,7 +1051,7 @@ export function computeEdgePorts(nodes: GraphNode[], edges: GraphEdge[], aims?: 
     const { width, height } = graphNodeSize(node);
     const radius = nodeCornerRadius(node);
     const toward = aims?.get(edgePortKey(edgeId, node.id)) ??
-      (neighborRow ? rowPort(neighbor, node.x < neighbor.x ? -1 : 1, neighborRow) : { x: neighbor.x, y: neighbor.y });
+      (neighborPort ? rowPort(neighbor, node.x < neighbor.x ? -1 : 1, neighborRow) : { x: neighbor.x, y: neighbor.y });
     const idealPoint = roundedRectBoundaryLocal(width, height, radius, {
       x: toward.x - node.x,
       y: toward.y - node.y,
@@ -1084,8 +1099,10 @@ export function computeEdgePorts(nodes: GraphNode[], edges: GraphEdge[], aims?: 
     const source = nodeById.get(edge.source);
     const target = nodeById.get(edge.target);
     if (!source || !target) return;
-    if (!edge.sourceRow) addCandidate(edge.id, source, target, edge.targetRow);
-    if (!edge.targetRow) addCandidate(edge.id, target, source, edge.sourceRow);
+    // An end at a row or at a list's header has its port already; the other end aims at that port.
+    const fromPort = fixedPort(edge, source, target, edge.sourceRow), toPort = fixedPort(edge, target, source, edge.targetRow);
+    if (!fromPort) addCandidate(edge.id, source, target, toPort, edge.targetRow);
+    if (!toPort) addCandidate(edge.id, target, source, fromPort, edge.sourceRow);
   });
 
   const ports = new Map<string, PointerPosition>();

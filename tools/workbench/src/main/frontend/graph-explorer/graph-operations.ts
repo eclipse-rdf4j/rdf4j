@@ -340,16 +340,23 @@ export function preserveSharedNodePositions(next: Graph, current: Graph): Graph 
 
 const RDF_TYPE_PREDICATE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-export function removeGraphNodes(graph: Graph, nodeIds: Set<string>): Graph {
-  const edges = graph.edges.filter(
-    (edge) => !nodeIds.has(edge.source) && !nodeIds.has(edge.target),
-  );
+/**
+ * `listItems` are items of folded lists that stay (see collectionHidePlan): their nodes remain in the graph with
+ * only the rdf:first statements (`edgeIds`) that make them items; every other statement of theirs goes.
+ */
+export function removeGraphNodes(
+  graph: Graph, nodeIds: Set<string>, listItems?: { ids: ReadonlySet<string>; edgeIds: ReadonlySet<string> },
+): Graph {
+  const hidden = (id: string) => nodeIds.has(id) || Boolean(listItems?.ids.has(id));
+  const edges = graph.edges.filter((edge) => listItems?.edgeIds.has(edge.id)
+    ? !nodeIds.has(edge.source) && !nodeIds.has(edge.target)
+    : !hidden(edge.source) && !hidden(edge.target));
   // A literal value belongs to the resources that state it; once none is left, it goes too. So does a class that was
   // only there as the type of removed resources: the canvas leaves a class out while rdf:type links reach it, and would
   // otherwise draw it on its own once they are gone.
   const referenced = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
   const typeOfRemoved = new Set(
-    graph.edges.flatMap((edge) => (edge.predicate === RDF_TYPE_PREDICATE && nodeIds.has(edge.source) ? [edge.target] : [])),
+    graph.edges.flatMap((edge) => (edge.predicate === RDF_TYPE_PREDICATE && hidden(edge.source) ? [edge.target] : [])),
   );
   return {
     nodes: graph.nodes.filter(
@@ -360,7 +367,7 @@ export function removeGraphNodes(graph: Graph, nodeIds: Set<string>): Graph {
     ),
     edges,
     revision: graph.revision + 1,
-    ...(graph.statementLinks ? { statementLinks: graph.statementLinks.filter((link) => !nodeIds.has(link.source)) } : {}),
+    ...(graph.statementLinks ? { statementLinks: graph.statementLinks.filter((link) => !hidden(link.source)) } : {}),
   };
 }
 

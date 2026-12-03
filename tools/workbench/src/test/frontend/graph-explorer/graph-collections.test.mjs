@@ -83,22 +83,77 @@ test("complete lists retain order and duplicate occurrences while projection pre
   assert.deepEqual(raw, before);
 });
 
-test("a shared member's statement keeps one deterministic row when independently loaded lists change order", () => {
+test("a linked resource shared by several folded lists keeps its own node, whatever order the lists load in", () => {
   const book = iri("urn:book"), author = iri("urn:author");
   const alpha = list([iri("urn:other"), book, book], "alpha"), zulu = list([book], "zulu");
   const statement = edge(book.id, "urn:writtenBy", author.id);
   for (const [first, second] of [[alpha, zulu], [zulu, alpha]]) {
-    const raw = { nodes: [...new Map([...first.nodes, author, ...second.nodes].map(node => [node.id, node])).values()],
-      edges: [...first.edges, statement, ...second.edges], revision: 1 };
+    const nodes = [...new Map([...first.nodes, author, ...second.nodes].map(node => [node.id, node])).values()];
+    const raw = { nodes, edges: [...first.edges, statement, ...second.edges], revision: 1 };
     const analysis = analyzeCollections(raw);
-    for (const [expandedHeads, headId, position] of [[new Set(), "alpha0", 2], [new Set(["alpha0"]), "zulu0", 1]]) {
-      const { graph } = projectCollections(raw, analysis, { expandedHeads });
-      const drawn = graph.edges.filter(edge => edge.id === statement.id);
-      assert.equal(drawn.length, 1);
-      assert.deepEqual(drawn[0].sourceRow, { headId, position, memberId: book.id });
-      assert.ok(!graph.nodes.some(node => node.id === book.id));
+    // No list owns a resource that two lists share: its statements stay on its own node, and both cards list it.
+    const shared = projectCollections(raw, analysis);
+    assert.ok(shared.graph.nodes.some(node => node.id === book.id));
+    assert.ok(!shared.memberRows.has(book.id));
+    assert.deepEqual(shared.graph.edges.filter(edge => edge.id === statement.id), [statement]);
+    for (const headId of ["alpha0", "zulu0"]) {
+      assert.ok(shared.graph.nodes.find(node => node.id === headId).collection.preview.some(row => row.memberId === book.id));
     }
+    // With the other list unfolded the resource is an item of one card only, and that row carries its statements.
+    const { graph } = projectCollections(raw, analysis, { expandedHeads: new Set(["alpha0"]) });
+    const drawn = graph.edges.filter(edge => edge.id === statement.id);
+    assert.equal(drawn.length, 1);
+    assert.deepEqual(drawn[0].sourceRow, { headId: "zulu0", position: 1, memberId: book.id });
+    assert.ok(!graph.nodes.some(node => node.id === book.id));
+    // A shared item with no statements of its own has nothing to anchor: it stays a row and adds no node.
+    const unlinked = { nodes, edges: [...first.edges, ...second.edges], revision: 2 };
+    const rows = projectCollections(unlinked);
+    assert.equal(rows.memberRows.get(book.id).headId, "alpha0");
+    assert.ok(!rows.graph.nodes.some(node => node.id === book.id));
   }
+});
+
+test("hiding a list item keeps the folded list intact and removes only the item's own statements", async () => {
+  const { collectionHidePlan } = await import("../../../main/frontend/graph-explorer/graph-collections.ts");
+  const { removeGraphNodes } = await import("../../../main/frontend/graph-explorer/graph-operations.ts");
+  assert.equal(typeof collectionHidePlan, "function");
+  const raw = list([iri("urn:a"), iri("urn:b"), iri("urn:c")]);
+  raw.nodes.push(iri("urn:author"));
+  raw.edges.push(edge("urn:b", "urn:writtenBy", "urn:author"));
+  const analysis = analyzeCollections(raw);
+  const projection = projectCollections(raw, analysis);
+  const plan = collectionHidePlan(analysis, projection, new Set(["urn:b"]));
+  assert.deepEqual([...plan.removed], []);
+  assert.deepEqual([...plan.listItems], ["urn:b"]);
+  const remaining = removeGraphNodes(raw, plan.removed, { ids: plan.listItems, edgeIds: plan.membershipEdgeIds });
+  assert.ok(!remaining.edges.some(item => item.predicate === "urn:writtenBy"));
+  const after = projectCollections(remaining);
+  const card = after.graph.nodes.find(node => node.id === "cell0").collection;
+  assert.equal(card.count, 3);
+  assert.deepEqual(card.preview.map(row => row.memberId), ["urn:a", "urn:b", "urn:c"]);
+  assert.ok(!after.graph.nodes.some(node => node.id === "cell1" || node.id === "urn:b"));
+
+  // An off-card item that has its own node is hidden the same way: its node goes, the list keeps its count.
+  const long = list(Array.from({ length: 6 }, (_, i) => iri(`urn:m${i}`)));
+  long.nodes.push(iri("urn:author"));
+  long.edges.push(edge("urn:m5", "urn:writtenBy", "urn:author"));
+  const longAnalysis = analyzeCollections(long);
+  const longProjection = projectCollections(long, longAnalysis);
+  assert.ok(longProjection.graph.nodes.some(node => node.id === "urn:m5"));
+  const offCard = collectionHidePlan(longAnalysis, longProjection, new Set(["urn:m5"]));
+  const withoutNode = projectCollections(removeGraphNodes(long, offCard.removed, { ids: offCard.listItems, edgeIds: offCard.membershipEdgeIds }));
+  assert.equal(withoutNode.graph.nodes.find(node => node.id === "cell0").collection.count, 6);
+  assert.ok(!withoutNode.graph.nodes.some(node => node.id === "urn:m5"));
+
+  // Hiding the list with one of its items removes both: nothing is left that would need the item.
+  const whole = collectionHidePlan(analysis, projection, new Set(["cell0", "urn:b"]));
+  assert.ok(whole.removed.has("cell0") && whole.removed.has("cell1") && whole.removed.has("urn:b"));
+  assert.equal(whole.listItems.size, 0);
+  // An unfolded list is plain RDF: hiding an item there removes it, as for any other node.
+  const unfolded = projectCollections(raw, analysis, { expandedHeads: new Set(["cell0"]) });
+  const plain = collectionHidePlan(analysis, unfolded, new Set(["urn:b"]));
+  assert.deepEqual([...plain.removed], ["urn:b"]);
+  assert.equal(plain.listItems.size, 0);
 });
 
 test("a resource that needs its own position is never drawn both independently and inside a row", () => {
@@ -118,9 +173,6 @@ test("a resource that needs its own position is never drawn both independently a
     assert.ok(graph.nodes.some(node => node.id === "urn:b"));
     assert.deepEqual(graph.edges, raw.edges);
   }
-  const raw = list();
-  const retained = projectCollections(raw, analyzeCollections(raw), { retainNodeIds: new Set(["urn:b"]) });
-  assert.equal(retained.graph.nodes.find(node => node.id === "cell0").collection, undefined);
 });
 
 test("literal rows survive Values off and optional off-card connections preserve repeated positions", () => {
@@ -244,11 +296,10 @@ test("cycles and literal tails terminate discovery, including a cycle without a 
   assert.equal(analyzeCollections(literalTail).collections.get("cell0").status, "ambiguous");
 });
 
-test("expansion and retained cells reveal the exact original structure", () => {
+test("expansion reveals the exact original structure", () => {
   const raw = list();
   for (const options of [
     { expandedHeads: new Set(["cell0"]), showValues: true },
-    { retainNodeIds: new Set(["cell1"]), showValues: true },
   ]) {
     const projection = projectCollections(raw, analyzeCollections(raw), options);
     assert.equal(projection.hiddenCells.size, 0);
