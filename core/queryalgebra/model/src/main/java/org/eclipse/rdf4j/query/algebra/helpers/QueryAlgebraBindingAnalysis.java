@@ -811,7 +811,10 @@ public final class QueryAlgebraBindingAnalysis {
 			// Projection forwards the caller's input before projecting its output. Its parent join has already
 			// selected whether this input includes a left row; a lexical SELECT boundary must not erase it.
 			ReadOnlyContext selected = input.selectLateralProjectionInput(List.of(projection.getProjectionElemList()));
-			return projection.isSubquery() ? selected.withScopeIdentity(nextScopeId(projection)) : selected;
+			return projection.isSubquery()
+					? selected.hideUnprojected(projection.getProjectionElemList())
+							.withScopeIdentity(nextScopeId(projection))
+					: selected;
 		}
 		if (parent instanceof MultiProjection projection && child == projection.getArg()) {
 			return input.selectLateralProjectionInput(projection.getProjections());
@@ -2887,6 +2890,24 @@ public final class QueryAlgebraBindingAnalysis {
 			return new ReadOnlyContext(visibleNames, maybeBoundNames, guaranteedNames, fixedValues, valueKinds,
 					externalValues, externalGuaranteedNames, scopeIdentity, bindingDomainKnown,
 					new LateralInputFrame(original, Set.copyOf(candidates), conditional, lateralInputs));
+		}
+
+		/**
+		 * A sub-SELECT exposes only the names it projects; a value another scope fixed stays unknown inside it. A
+		 * request's own binding is a query-wide constant and keeps flowing into the sub-SELECT.
+		 */
+		private ReadOnlyContext hideUnprojected(ProjectionElemList elements) {
+			MutableScope selected = null;
+			for (String name : fixedValues.keySet()) {
+				if (!externalValues.containsKey(name) && !TupleExprs.projectsSourceName(elements, name)) {
+					if (selected == null) {
+						selected = new MutableScope(this);
+					}
+					selected.remove(name);
+					selected.possible(name);
+				}
+			}
+			return selected == null ? this : selected.snapshot();
 		}
 
 		private ReadOnlyContext selectLateralProjectionInput(List<ProjectionElemList> projections) {

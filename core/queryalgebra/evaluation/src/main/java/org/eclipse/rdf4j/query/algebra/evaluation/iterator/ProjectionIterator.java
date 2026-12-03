@@ -28,11 +28,15 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
@@ -40,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -218,9 +223,54 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 			return Set.of();
 		}
 		Set<String> parameters = new HashSet<>();
+		// A UNION arm and the right side of an OPTIONAL own the names they mention, even when a row of that scope
+		// leaves
+		// them unbound (an UNDEF column, a SERVICE selector): a request value does not fill them in outside the scope.
+		Set<String> declared = new HashSet<>();
+		argument.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>(true) {
+			private int scopeDepth;
+
+			@Override
+			public void meet(Union node) {
+				scopeDepth++;
+				try {
+					super.meet(node);
+				} finally {
+					scopeDepth--;
+				}
+			}
+
+			@Override
+			public void meet(LeftJoin node) {
+				node.getLeftArg().visit(this);
+				scopeDepth++;
+				try {
+					node.getRightArg().visit(this);
+					if (node.getCondition() != null) {
+						node.getCondition().visit(this);
+					}
+				} finally {
+					scopeDepth--;
+				}
+			}
+
+			@Override
+			public void meet(Var node) {
+				if (scopeDepth > 0 && node.getName() != null) {
+					declared.add(node.getName());
+				}
+			}
+
+			@Override
+			public void meet(BindingSetAssignment node) {
+				if (scopeDepth > 0) {
+					declared.addAll(node.getDeclaredBindingNames());
+				}
+			}
+		});
 		for (ProjectionElemList projection : projections) {
 			for (ProjectionElem element : projection.getElements()) {
-				if (!facts.possibleOutputs().contains(element.getName())) {
+				if (!facts.possibleOutputs().contains(element.getName()) && !declared.contains(element.getName())) {
 					parameters.add(element.getName());
 				}
 			}
