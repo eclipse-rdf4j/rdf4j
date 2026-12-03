@@ -115,6 +115,10 @@ For a session-free deployment, set `server.feature.credentials.enabled=false` in
 An unconfigured installation generates a fresh in-memory key at startup. The packaged default connects to
 the co-located RDF4J Server through the local HTTP(S) listener’s loopback address.
 
+Set `cancellation.max-attempts` in the same properties file to limit how many times Workbench sends a query,
+explanation or Explore cancellation while the page is open. The default is 50 total attempts. A value of 1 sends
+the cancellation once. Browser connection reuse can direct multiple attempts to the same node.
+
 The Add page accepts browser uploads and files placed in Workbench's approved import directory. By default, that is the
 private `imports` directory under Workbench's application data directory (for example, below the directory selected by
 `org.eclipse.rdf4j.appdata.basedir`). Workbench creates this directory with owner-only permissions on POSIX systems.

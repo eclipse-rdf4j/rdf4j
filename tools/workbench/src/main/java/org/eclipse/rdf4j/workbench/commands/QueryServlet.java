@@ -74,6 +74,7 @@ import org.eclipse.rdf4j.workbench.util.QueryStreamCompression;
 import org.eclipse.rdf4j.workbench.util.SavedQueryIdentity;
 import org.eclipse.rdf4j.workbench.util.ServerCredentials;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
+import org.eclipse.rdf4j.workbench.util.WorkbenchCancellation;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageResultWriter;
 import org.eclipse.rdf4j.workbench.util.WorkbenchQueryProtocol;
@@ -714,9 +715,10 @@ public class QueryServlet extends TransformationServlet {
 		final AsyncExplainCoordinator.Handle handle;
 		String upstreamRequestId = WorkbenchPageProtocol.newUpstreamRequestId(req, explainRequestId);
 		try {
-			handle = asyncExplainCoordinator.register(
+			handle = WorkbenchCancellation.register(req, () -> asyncExplainCoordinator.register(
 					WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
-					explainRequestId, createRemoteCancelAction(upstreamRequestId));
+					explainRequestId, createRemoteCancelAction(upstreamRequestId)),
+					AsyncExplainCoordinator.Handle::onTerminal);
 		} catch (IllegalStateException e) {
 			writeExplainErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
 			return;
@@ -984,10 +986,15 @@ public class QueryServlet extends TransformationServlet {
 		}
 		String upstreamRequestId = null;
 		if (queryRequestId != null) {
-			upstreamRequestId = WorkbenchPageProtocol.newUpstreamRequestId(req, queryRequestId);
+			String id = queryRequestId;
+			String upstreamId = WorkbenchPageProtocol.newUpstreamRequestId(req, id);
+			upstreamRequestId = upstreamId;
 			try {
-				handle = queryCoordinator.register(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
-						queryRequestId, createRemoteQueryCancelAction(upstreamRequestId));
+				handle = WorkbenchCancellation.register(req,
+						() -> queryCoordinator.register(
+								WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
+								id, createRemoteQueryCancelAction(upstreamId)),
+						CancellableOperationCoordinator.Handle::onTerminal);
 			} catch (IllegalStateException e) {
 				resp.sendError(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
 				return;
@@ -1375,12 +1382,8 @@ public class QueryServlet extends TransformationServlet {
 				return;
 			}
 			try {
-				if (asyncExplainCoordinator.cancel(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
-						explainRequestId)) {
-					resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
-				} else {
-					resp.sendError(HttpServletResponse.SC_NOT_FOUND);
-				}
+				WorkbenchCancellation.reply(req, resp, () -> asyncExplainCoordinator.cancel(
+						WorkbenchPageProtocol.operationScope(req, getRepositoryReference()), explainRequestId));
 			} catch (CancellableOperationCoordinator.CancellationException e) {
 				resp.sendError(HttpServletResponse.SC_BAD_GATEWAY, e.getMessage());
 			}
@@ -1392,12 +1395,8 @@ public class QueryServlet extends TransformationServlet {
 				return;
 			}
 			try {
-				if (queryCoordinator.cancel(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
-						queryRequestId)) {
-					resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
-				} else {
-					resp.sendError(HttpServletResponse.SC_NOT_FOUND);
-				}
+				WorkbenchCancellation.reply(req, resp, () -> queryCoordinator.cancel(
+						WorkbenchPageProtocol.operationScope(req, getRepositoryReference()), queryRequestId));
 			} catch (CancellableOperationCoordinator.CancellationException e) {
 				resp.sendError(HttpServletResponse.SC_BAD_GATEWAY, e.getMessage());
 			}

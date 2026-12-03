@@ -172,7 +172,7 @@ namespace workbench {
                 });
             }
 
-            function cancelRequest(id: string): void {
+            function cancelRequest(id: string, leaving?: boolean): void {
                 const request = active[id];
                 if (!request) { return; }
                 delete active[id];
@@ -181,12 +181,7 @@ namespace workbench {
                     if (options.cancel) {
                         Promise.resolve(options.cancel(id)).then(null, () => {});
                     } else {
-                        const body = 'action=cancel-query&query-request-id=' + encodeURIComponent(id);
-                        const headers = Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                            typeof (workbench as any).csrfHeaders === 'function'
-                                ? (workbench as any).csrfHeaders(base.toString()) : {});
-                        Promise.resolve(fetcher(base.toString(), { method: 'POST', credentials: 'same-origin',
-                            headers, body, keepalive: true })).then(null, () => {});
+                        workbench.cancellation.post(base.toString(), 'cancel-query', id, { fetcher, leaving });
                     }
                 } catch (_error) {
                     // A browser leaving the document can refuse the request synchronously.
@@ -485,12 +480,12 @@ namespace workbench {
                 expand,
                 retry: (key: string, kind: string) => kind === 'count' ? loadCount(key)
                     : kind === 'page' ? pageTo(sections[key], sections[key].pageRetryStart) : loadRows(key),
-                dispose: () => {
+                dispose: (reason?: 'navigate' | 'pagehide') => {
                     if (disposed) { return; }
                     disposed = true;
                     rowsQueue.splice(0).forEach((job: any) => job.reject(new Error('Explore was closed.')));
                     countsQueue.splice(0).forEach((job: any) => job.reject(new Error('Explore was closed.')));
-                    Object.keys(active).forEach(cancelRequest);
+                    Object.keys(active).forEach(id => cancelRequest(id, reason === 'pagehide'));
                     Object.keys(sections).forEach((key: string) => {
                         if (sections[key].pageWindow) {
                             sections[key].pageWindow.release();
@@ -509,7 +504,7 @@ namespace workbench {
         }
 
         /** Mount independent Explore sections and release their requests and caches on navigation. */
-        export function mount(outlet: HTMLElement, route: any): () => void {
+        export function mount(outlet: HTMLElement, route: any): (reason?: 'navigate' | 'pagehide') => void {
             const paging: any = (workbench as any).paging;
             if (paging && typeof paging.setShowDataTypesCheckboxAndSetChangeEvent === 'function') {
                 paging.setShowDataTypesCheckboxAndSetChangeEvent(outlet);
@@ -538,7 +533,7 @@ namespace workbench {
             model.exploreSections = controller.sections;
             (workbench as any).views.renderExploreSections(outlet, model, context, route.runtime);
             controller.start();
-            return () => { controller.dispose(); unbindDisplay(); };
+            return reason => { controller.dispose(reason); unbindDisplay(); };
         }
 
     }

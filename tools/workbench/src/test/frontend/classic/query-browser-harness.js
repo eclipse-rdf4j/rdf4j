@@ -147,6 +147,7 @@ function createQueryBrowserHarness(options = {}) {
     const getJSONRequests = [];
     const pendingGetJSONRequests = [];
     const pendingExplainRequests = [];
+    const cancellationRequests = [];
     const createdBlobs = [];
     const getJSONResponses = Array.from(options.getJSONResponses || []);
     const harness = createScriptHarness(Object.assign({}, options, {
@@ -163,16 +164,24 @@ function createQueryBrowserHarness(options = {}) {
                 pendingExplainRequests.push(request);
                 return request.jqXHR;
             }
-            if (request.action === 'cancel-explain') {
-                request.completed = true;
-                if (typeof ajaxOptions.complete === 'function') {
-                    ajaxOptions.complete(request.jqXHR, 'success');
-                }
-            }
             return request.jqXHR;
         }
     }));
     const { $, context, document, registerElement } = harness;
+    context.AbortController = AbortController;
+    if (!harness.window.fetch) {
+        harness.window.fetch = (url, init) => {
+            const params = new URLSearchParams(init?.body);
+            const action = params.get('action');
+            if (action !== 'cancel-query' && action !== 'cancel-explain') {
+                return Promise.reject(new TypeError('Unexpected query browser harness fetch'));
+            }
+            const request = { action, params, options: { url, ...init } };
+            cancellationRequests.push(request);
+            return options.onCancellationRequest ? options.onCancellationRequest(request)
+                : Promise.resolve({ status: 204 });
+        };
+    }
     $.extend = Object.assign;
     const yasqe = createYasqeStub(registerElement, options);
     context.YASQE = yasqe.api;
@@ -612,7 +621,8 @@ function createQueryBrowserHarness(options = {}) {
         pendingExplainRequests,
         yasqeState: yasqe.state,
         requestsByAction(action) {
-            return harness.ajaxRequests.filter((request) => request.action === action);
+            return (action === 'cancel-query' || action === 'cancel-explain' ? cancellationRequests : harness.ajaxRequests)
+                .filter((request) => request.action === action);
         },
         resolveNextGetJSON(response) {
             const request = pendingGetJSONRequests.shift();

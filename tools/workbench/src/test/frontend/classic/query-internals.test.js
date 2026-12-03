@@ -148,7 +148,6 @@ test('query testing helpers cover serialization, explanation parsing, diff rende
     assert.equal(explainData.get('explain-request-id'), 'server-1');
     assert.equal(new URLSearchParams(
         testing.serializeExplainFormData('ASK {}', 'Optimized', 'text', 'server-2')).get('explain-format'), 'json');
-    assert.equal(testing.serializeCancelExplainFormData('server-1'), 'action=cancel-explain&explain-request-id=server-1');
 
     assert.equal(testing.getExplanationDownloadMimeType('dot'), 'text/vnd.graphviz');
     assert.equal(testing.getExplanationDownloadExtension('json'), 'json');

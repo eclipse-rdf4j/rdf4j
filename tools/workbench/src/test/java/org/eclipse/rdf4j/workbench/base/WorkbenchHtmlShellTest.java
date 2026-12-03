@@ -144,6 +144,23 @@ class WorkbenchHtmlShellTest {
 	}
 
 	@Test
+	void publishesTheTotalCancellationAttemptLimitOnTheWorkbenchMount() throws Exception {
+		for (String limit : List.of("", "1", "7")) {
+			Properties properties = new Properties();
+			if (!limit.isEmpty()) {
+				properties.setProperty("cancellation.max-attempts", limit);
+			}
+			MockServletContext context = new MockServletContext();
+			context.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+					WorkbenchPolicy.fromProperties(properties, Set.of()));
+			String html = captureShell(context, (request, response, config) -> WorkbenchHtmlShell.write(request,
+					response, config, "explore"));
+			assertThat(html)
+					.contains("data-workbench-cancellation-max-attempts=\"" + (limit.isEmpty() ? "50" : limit) + "\"");
+		}
+	}
+
+	@Test
 	void sharesTheValidatedDeploymentThemeAcrossEveryShellWriterBeforeStylesheets() throws Exception {
 		MockServletContext servletContext = new MockServletContext();
 		Properties properties = new Properties();

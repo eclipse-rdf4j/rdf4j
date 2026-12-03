@@ -74,6 +74,8 @@ public final class WorkbenchPolicy {
 	private static final Pattern CREATE_TEMPLATE_TYPE_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
 	private static final String QUERY_DOWNLOAD_DEFAULT_LIMIT_KEY = "query.download.default-limit";
 	public static final String SERVER_CREDENTIALS_ENABLED_KEY = "server.feature.credentials.enabled";
+	private static final String CANCELLATION_MAX_ATTEMPTS_KEY = "cancellation.max-attempts";
+	public static final int DEFAULT_CANCELLATION_MAX_ATTEMPTS = 50;
 	private static final String DEPLOYMENT_THEME_DEFAULT_KEY = "theme.deployment-default";
 	/** Namespaces that pages treat as if every repository had stored them: {@code prefix:namespace} entries. */
 	public static final String NAMESPACES_KEY = "namespaces";
@@ -381,6 +383,11 @@ public final class WorkbenchPolicy {
 		return parseBoolean(properties, SERVER_CREDENTIALS_ENABLED_KEY, true);
 	}
 
+	/** Total browser sends per cancellation, including the first request. */
+	public int getCancellationMaxAttempts() {
+		return parseInteger(properties, CANCELLATION_MAX_ATTEMPTS_KEY, DEFAULT_CANCELLATION_MAX_ATTEMPTS);
+	}
+
 	/** Returns the fixed result-download default, with zero meaning all results. */
 	public int getQueryDownloadDefaultLimit() {
 		return queryDownloadDefaultLimit;
@@ -445,6 +452,12 @@ public final class WorkbenchPolicy {
 			}
 			if (QUERY_DOWNLOAD_DEFAULT_LIMIT_KEY.equals(key)) {
 				parseInteger(values, key, 0);
+				continue;
+			}
+			if (CANCELLATION_MAX_ATTEMPTS_KEY.equals(key)) {
+				if (parseInteger(values, key, DEFAULT_CANCELLATION_MAX_ATTEMPTS) < 1) {
+					throw new IllegalArgumentException(key + " must be a positive integer");
+				}
 				continue;
 			}
 			if (SERVER_CREDENTIALS_ENABLED_KEY.equals(key)) {

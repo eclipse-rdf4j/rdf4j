@@ -9883,8 +9883,7 @@ namespace workbench {
 
         /**
          * Ask the server to cancel a query, at url: the endpoint of the repository it runs in (the page shown now
-         * may belong to another one). In the page the Query page's retrying request is used; a page that is being
-         * left (leaving) sends one keepalive fetch instead, the only request a browser lets outlive the page.
+         * may belong to another one). A page being unloaded sends a single best-effort keepalive request.
          */
         function cancelServerRequest(id: string, leaving?: boolean, url?: string) {
             if (!id) {
@@ -9895,22 +9894,8 @@ namespace workbench {
                 namespace.query.cancelServerQuery(id, url);
                 return;
             }
-            var fetcher: any = typeof window !== 'undefined' ? (window as any).fetch : null;
-            if (!fetcher) {
-                return;
-            }
-            var body = 'action=cancel-query&query-request-id=' + encodeURIComponent(id);
-            try {
-                fetcher.call(window, url || executionUrl({ getAttribute: () => 'query' }), {
-                    method: 'POST',
-                    headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                        workbench.csrfHeaders(url || executionUrl({ getAttribute: () => 'query' }))),
-                    body: body,
-                    keepalive: true
-                });
-            } catch (error) {
-                // The request may already have completed or the browser may be leaving the page.
-            }
+            workbench.cancellation.post(url || executionUrl({ getAttribute: () => 'query' }), 'cancel-query', id,
+                { leaving });
         }
 
         /**

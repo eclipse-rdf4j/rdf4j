@@ -379,10 +379,10 @@ public class QueryServletTest {
 		// The policy hides the visible Cancel controls only: the client's automatic cleanup cancels must still work.
 		HttpServletResponse queryCancel = assertFeatureRequestAllowed(disabledPolicy("query-cancel"), Map.of(),
 				"cancel-query", true, Map.of("query-request-id", "unknown-query"));
-		verify(queryCancel).sendError(HttpServletResponse.SC_NOT_FOUND);
+		verifyUnknownCancellation(queryCancel);
 		HttpServletResponse explainCancel = assertFeatureRequestAllowed(disabledPolicy("explain-cancel"), Map.of(),
 				"cancel-explain", true, Map.of("explain-request-id", "unknown-explain"));
-		verify(explainCancel).sendError(HttpServletResponse.SC_NOT_FOUND);
+		verifyUnknownCancellation(explainCancel);
 	}
 
 	@Test
@@ -1290,7 +1290,7 @@ public class QueryServletTest {
 
 		servlet.doPost(unknownRequest, unknownResponse);
 
-		verify(unknownResponse).sendError(HttpServletResponse.SC_NOT_FOUND);
+		verifyUnknownCancellation(unknownResponse);
 	}
 
 	@Test
@@ -1381,7 +1381,12 @@ public class QueryServletTest {
 
 		servlet.doPost(unknownRequest, unknownResponse);
 
-		verify(unknownResponse).sendError(HttpServletResponse.SC_NOT_FOUND);
+		verifyUnknownCancellation(unknownResponse);
+	}
+
+	private static void verifyUnknownCancellation(HttpServletResponse response) {
+		verify(response).setStatus(HttpServletResponse.SC_NOT_FOUND);
+		verify(response).setHeader("X-RDF4J-Workbench-Cancellation", "owner-unknown");
 	}
 
 	@Test

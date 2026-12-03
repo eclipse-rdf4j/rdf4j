@@ -18,6 +18,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { spawnSync } = require('node:child_process');
 const { classicCompilerOptions } = require('./workbench-scripts.js');
+const { FakeDocument } = require('./browser-fakes.js');
 const { loadApi, MemoryWorker } = require('./query-load-more-harness.js');
 const { createMemoryRowStore } = require('./explore-section-fixtures.js');
 
@@ -26,8 +27,8 @@ const source = path.resolve(__dirname, '../../../main/frontend/classic/explore.t
 const compiled = spawnSync('tsc', [...classicCompilerOptions(), '--target', 'ES2017', '--lib', 'ES2017,DOM',
     '--skipLibCheck', '--outFile', output, source], { encoding: 'utf8' });
 assert.equal(compiled.status, 0, compiled.stdout + compiled.stderr);
-const context = vm.createContext({ window: {}, workbench: {}, URL, URLSearchParams, Promise, AbortController,
-    setTimeout, clearTimeout });
+const context = vm.createContext({ window: { addEventListener() {}, removeEventListener() {} },
+    document: new FakeDocument(), workbench: {}, URL, URLSearchParams, Promise, AbortController, setTimeout, clearTimeout });
 vm.runInContext(fs.readFileSync(output, 'utf8'), context);
 const explore = context.workbench.explore;
 const stream = loadApi().api;
@@ -92,7 +93,7 @@ function harness(overrides = {}) {
         } };
     };
     const controller = explore.createSectionController({ url: 'https://example.test/workbench/repositories/r/explore?resource=%3Curn%3Ar%3E',
-        repositoryScope: 'server/r', loadModel, fetcher: async () => ({}), createIdentityIndex: indexFactory,
+        repositoryScope: 'server/r', loadModel, fetcher: async () => ({ status: 204 }), createIdentityIndex: indexFactory,
         onChange: () => changes++, ...overrides });
     return { controller, requests, stores, initial, changes: () => changes };
 }
@@ -517,7 +518,7 @@ test('route cancellation uses CSRF-protected keepalive POSTs for active section 
     const cancellations = [];
     context.workbench.csrfHeaders = () => ({ 'X-Workbench-CSRF': 'token' });
     const h = harness({ load: ({ url }) => new Promise(resolve => waiting.push({ url, resolve })),
-        fetcher: async (url, options) => { cancellations.push({ url, options }); return {}; } });
+        fetcher: async (url, options) => { cancellations.push({ url, options }); return { status: 204 }; } });
     h.controller.start();
     await until(() => waiting.length === 8);
     h.controller.dispose();
@@ -527,6 +528,53 @@ test('route cancellation uses CSRF-protected keepalive POSTs for active section 
         assert.equal(cancellation.options.keepalive, true);
         assert.equal(cancellation.options.headers['X-Workbench-CSRF'], 'token');
         assert.match(cancellation.options.body, /^action=cancel-query&query-request-id=/);
+    }
+});
+
+test('Explore retries each active section at its own endpoint after in-app navigation', async () => {
+    const waiting = [];
+    const sends = [];
+    const timers = [];
+    const document = context.document;
+    const setTimeout = context.setTimeout;
+    const clearTimeout = context.clearTimeout;
+    const csrfHeaders = context.workbench.csrfHeaders;
+    try {
+        context.document = { getElementById: () => ({ getAttribute: () => '2' }) };
+        context.workbench.csrfHeaders = () => ({ 'X-Workbench-CSRF': 'token' });
+        context.setTimeout = (callback, delay) => {
+            const task = { callback, delay, cleared: false };
+            timers.push(task);
+            return task;
+        };
+        context.clearTimeout = task => { task.cleared = true; };
+        const h = harness({ load: ({ url, signal }) => new Promise(() => waiting.push({ url, signal })),
+            async fetcher(url, options) {
+                const id = new URLSearchParams(options.body).get('query-request-id');
+                const alreadySent = sends.some(send => send.id === id);
+                sends.push({ url, id });
+                return alreadySent ? { status: 204 } : { status: 404,
+                    headers: new Headers({ 'X-RDF4J-Workbench-Cancellation': 'owner-unknown' }) };
+            } });
+        h.controller.start();
+        await until(() => waiting.length === 8);
+        h.controller.dispose();
+        assert.equal(sends.length, 8);
+        assert.ok(waiting.every(request => request.signal.aborted));
+        await new Promise(resolve => setImmediate(resolve));
+        timers.filter(task => !task.cleared && task.delay < 1000).forEach(task => task.callback());
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(sends.length, 16, 'each marked miss gets another attempt');
+        for (const request of waiting) {
+            const id = request.url.searchParams.get('query-request-id');
+            assert.deepEqual(sends.filter(send => send.id === id).map(send => send.url),
+                Array(2).fill('https://example.test/workbench/repositories/r/explore?resource=%3Curn%3Ar%3E'));
+        }
+    } finally {
+        context.document = document;
+        context.setTimeout = setTimeout;
+        context.clearTimeout = clearTimeout;
+        context.workbench.csrfHeaders = csrfHeaders;
     }
 });
 

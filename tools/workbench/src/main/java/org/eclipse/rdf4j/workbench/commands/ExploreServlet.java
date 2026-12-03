@@ -53,6 +53,7 @@ import org.eclipse.rdf4j.workbench.commands.ExploreQuery.Section;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.exceptions.OperationTimedOutException;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
+import org.eclipse.rdf4j.workbench.util.WorkbenchCancellation;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageResultWriter;
 import org.eclipse.rdf4j.workbench.util.WorkbenchRequest;
@@ -152,12 +153,13 @@ public class ExploreServlet extends TupleServlet {
 		Runnable forwardCancellation = remoteCancellation(upstreamRequestId, remoteStarted);
 		CancellableOperationCoordinator.Handle handle;
 		try {
-			handle = coordinator.register(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id, () -> {
-				operation.cancelled();
-				if (forwardCancellation != null) {
-					forwardCancellation.run();
-				}
-			});
+			handle = WorkbenchCancellation.register(req,
+					() -> coordinator.register(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id, () -> {
+						operation.cancelled();
+						if (forwardCancellation != null) {
+							forwardCancellation.run();
+						}
+					}), CancellableOperationCoordinator.Handle::onTerminal);
 		} catch (IllegalArgumentException | IllegalStateException failure) {
 			writeFailure(req, resp, null, HttpServletResponse.SC_BAD_REQUEST, failure.getMessage());
 			return;
@@ -523,13 +525,12 @@ public class ExploreServlet extends TupleServlet {
 			return;
 		}
 		try {
-			coordinator.cancel(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id);
-			// Cleanup can arrive after the section has already completed or has been cancelled.
-			resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
+			WorkbenchCancellation.reply(req, resp,
+					() -> coordinator.cancel(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id));
 		} catch (CancellableOperationCoordinator.CancellationException failure) {
 			if (failure.getCause() instanceof QueryCancellationNotFoundException) {
 				// The server may not have registered the query yet. Cleanup is accepted while the coordinator retries.
-				resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
+				WorkbenchCancellation.accepted(req, resp);
 			} else {
 				resp.sendError(HttpServletResponse.SC_BAD_GATEWAY, failure.getMessage());
 			}

@@ -373,8 +373,8 @@ test('a result stream that breaks the protocol is not blamed on the browser', as
 });
 
 // R6 (GH-5904): a cancellation can reach a replica that does not know the query yet, or overtake its registration;
-// the server then answers 404 and the client retries, at the endpoint the query ran at.
-test('Cancel retries a cancellation the server answers with 404, at the query\'s own endpoint', async ({ page }) => {
+// the server marks this 404 as an owner miss and the client retries at the endpoint the query ran at.
+test('Cancel retries a marked owner miss at the query\'s own endpoint', async ({ page }) => {
 	await openQueryPage(page, REPOSITORY_ID, { viewport: { width: 1280, height: 900 } });
 	const execution = await holdExecution(page, REPOSITORY_ID);
 	const cancels = [];
@@ -384,7 +384,8 @@ test('Cancel retries a cancellation the server answers with 404, at the query\'s
 			cancels.push(sent.url());
 			// The held execution never reached the server: answer for the replica that runs it on the third try.
 			return cancels.length <= 2
-				? route.fulfill({ status: 404, contentType: 'text/plain', body: 'Unknown query request' })
+				? route.fulfill({ status: 404, headers: { 'X-RDF4J-Workbench-Cancellation': 'owner-unknown' },
+					contentType: 'text/plain', body: 'Unknown query request' })
 				: route.fulfill({ status: 204, body: '' });
 		}
 		return route.fallback();

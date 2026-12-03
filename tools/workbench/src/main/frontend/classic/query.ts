@@ -44,7 +44,6 @@ namespace workbench {
         var resultLoadingRequested = false;
         var RESULT_LOADING_ID = 'query-results-loading';
         var RESULT_STATUS_ID = 'query-results-status';
-        var CANCEL_REQUEST_MAX_RETRIES = 20;
         /** The mounted Query page's own query endpoint, absolute: a later page may show another repository. */
         var queryEndpointUrl = '';
         /** Loaded only for DOT explanations (M11.1). */
@@ -3414,13 +3413,6 @@ namespace workbench {
             return $.param(serializedForm);
         }
 
-        function serializeCancelExplainFormData(serverRequestId: string): string {
-            return $.param([
-                { name: 'action', value: 'cancel-explain' },
-                { name: 'explain-request-id', value: serverRequestId }
-            ]);
-        }
-
         /** A URL relative to the page shown now, made absolute (it must not change meaning on another page). */
         function absolutePageUrl(relative: string): string {
             var base = document.baseURI || (document.location && document.location.href) || '';
@@ -3441,63 +3433,19 @@ namespace workbench {
             return queryEndpointUrl || 'query';
         }
 
-        /**
-         * Retries failures that may pass (the network, the server); a 404 means the server does not know the
-         * request (it ended, or this is another repository's endpoint), and asking again changes nothing.
-         */
-        function postCancellationWithRetry(data: string, remainingRetries?: number, url?: string) {
-            var retriesRemaining = remainingRetries === undefined
-                ? CANCEL_REQUEST_MAX_RETRIES : remainingRetries;
-            var endpoint = url || queryEndpoint();
-            $.ajax({
-                url: endpoint,
-                type: 'POST',
-                data: data
-            }).fail(function() {
-                // Every failure is retried, 404 included (GH-5904): behind a load balancer the cancellation may reach
-                // a replica that does not run the query, or overtake the query's own registration.
-                if (retriesRemaining > 0) {
-                    postCancellationWithRetry(data, retriesRemaining - 1, endpoint);
-                }
-            });
-        }
-
-        function postCancelExplain(serverRequestId: string) {
-            if (!serverRequestId) {
-                return;
-            }
-            postCancellationWithRetry(serializeCancelExplainFormData(serverRequestId));
-        }
-
-        /** A page being unloaded: only one keepalive request outlives it (a retrying XHR would be dropped). */
-        function postCancelExplainOnLeave(serverRequestId: string) {
-            var fetcher: any = (<any>window).fetch;
-            if (typeof fetcher !== 'function') {
-                postCancelExplain(serverRequestId);
-                return;
-            }
-            try {
-                fetcher.call(window, queryEndpoint(), {
-                    method: 'POST',
-                    headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                        workbench.csrfHeaders(queryEndpoint())),
-                    body: serializeCancelExplainFormData(serverRequestId),
-                    keepalive: true
-                });
-            } catch (error) {
-                // The browser may refuse requests while the page is going away.
-            }
+        function postCancelExplain(serverRequestId: string, leaving?: boolean) {
+            return workbench.cancellation.post(queryEndpoint(), 'cancel-explain', serverRequestId, { leaving });
         }
 
         /**
          * An explanation request that failed without an answer (status 0: the network failed, or the browser stopped
          * the requests of a page it unloads, which Firefox and Safari do before pagehide) may still run on the server:
-         * ask it to stop, with one keepalive request that outlives a page being unloaded. A request this page aborted
+         * ask it to stop, with a keepalive request if the page is being unloaded. A request this page aborted
          * itself (textStatus 'abort') was cancelled where it was aborted.
          */
         function cancelUnansweredExplanation(jqXHR: JQueryXHR, textStatus: string, signature: RequestSignature) {
             if (textStatus !== 'abort' && (!jqXHR || !jqXHR.status) && signature && signature.serverRequestId) {
-                postCancelExplainOnLeave(signature.serverRequestId);
+                postCancelExplain(signature.serverRequestId);
             }
         }
 
@@ -3513,28 +3461,14 @@ namespace workbench {
             });
             signatures.forEach(function(signature: RequestSignature) {
                 if (signature && signature.serverRequestId) {
-                    if (leaving) {
-                        postCancelExplainOnLeave(signature.serverRequestId);
-                    } else {
-                        postCancelExplain(signature.serverRequestId);
-                    }
+                    postCancelExplain(signature.serverRequestId, leaving);
                 }
             });
         }
 
-        function postCancelQuery(queryRequestId: string, url?: string) {
-            if (!queryRequestId) {
-                return;
-            }
-            postCancellationWithRetry($.param([
-                { name: 'action', value: 'cancel-query' },
-                { name: 'query-request-id', value: queryRequestId }
-            ]), undefined, url);
-        }
-
         /** Cancel a query on the server: at url, the endpoint the query ran at, or this page's own. */
-        export function cancelServerQuery(queryRequestId: string, url?: string) {
-            postCancelQuery(queryRequestId, url);
+        export function cancelServerQuery(queryRequestId: string, url?: string, leaving?: boolean) {
+            return workbench.cancellation.post(url || queryEndpoint(), 'cancel-query', queryRequestId, { leaving });
         }
 
         function setQueryCancelVisible(visible: boolean) {
@@ -5157,15 +5091,18 @@ namespace workbench {
             return kept;
         }
 
-        function dropQueryTabResult(tabId: string): void {
+        function dropQueryTabResult(tabId: string, leaving?: boolean): void {
             var kept = takeQueryTabResult(tabId);
             if (kept && typeof kept.dispose === 'function') {
+                if (leaving && typeof kept.cancelOnLeave === 'function') {
+                    kept.cancelOnLeave();
+                }
                 kept.dispose();
             }
         }
 
-        function disposeQueryTabResults(): void {
-            queryTabControllerOrder.slice().forEach(dropQueryTabResult);
+        function disposeQueryTabResults(leaving?: boolean): void {
+            queryTabControllerOrder.slice().forEach(tabId => dropQueryTabResult(tabId, leaving));
             queryTabControllers = {};
             queryTabControllerOrder = [];
             queryTabRunningInBackground = {};
@@ -6105,7 +6042,7 @@ namespace workbench {
                 disposeQueryTabs();
                 pendingSavedQueryName = '';
                 if (reason === 'pagehide') {
-                    disposeQueryTabResults();
+                    disposeQueryTabResults(true);
                     queryTabControllersKey = '';
                 }
                 activeExplainRequestId = 0;
@@ -6222,8 +6159,6 @@ namespace workbench {
             persistPrimaryQueryEditorValue: persistPrimaryQueryEditorValue,
             persistPrimaryQueryValue: persistPrimaryQueryValue,
             postCancelExplain: postCancelExplain,
-            postCancelQuery: postCancelQuery,
-            postCancellationWithRetry: postCancellationWithRetry,
             refreshVisibleQueryEditors: refreshVisibleQueryEditors,
             reduceDiffModalState: reduceDiffModalState,
             reducePaneState: reducePaneState,
@@ -6238,7 +6173,6 @@ namespace workbench {
             restorePaneStateFromPrevious: restorePaneStateFromPrevious,
             restoreExplainButtonViewportTopIfNeeded: restoreExplainButtonViewportTopIfNeeded,
             savePaneQuery: savePaneQuery,
-            serializeCancelExplainFormData: serializeCancelExplainFormData,
             serializeExplainFormData: serializeExplainFormData,
             setCompareExplainButtonsDisabled: setCompareExplainButtonsDisabled,
             setExplainButtonsDisabled: setExplainButtonsDisabled,

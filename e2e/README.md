@@ -75,9 +75,18 @@ To verify both the Spring Boot runner and the regular WAR deployment in Docker:
 ## Two-node Workbench verification
 
 To run the round-robin regression, start two independent local Server/Workbench instances with separate
-data directories, the same CSRF key, and `server.feature.credentials.enabled=false`. From `e2e/`, run
+data directories, the same CSRF key, `server.feature.credentials.enabled=false`, and at least two cancellation
+attempts (the default allows 50). From `e2e/`, run
 
     RDF4J_E2E_ROUND_ROBIN_A=http://127.0.0.1:18080 RDF4J_E2E_ROUND_ROBIN_B=http://127.0.0.1:18081 npx playwright test --project=chromium tests/workbench-round-robin.spec.js
 
 The fixture creates a temporary repository on each Server and serves the browser through a single local origin.
 It loads the editor on the first node and checks that Execute on the second returns the second repository’s data.
+The cancellation cases send the first request to the other node and check that the browser sends the same
+cancellation to the owner. The Query case keeps a local SPARQL response stream open and verifies that the owner's
+query response ends after cancellation. The Explain and Explore cases hold the completed response at the test proxy
+until the browser cancels.
+
+To include the attempt-limit case, set `cancellation.max-attempts=2` in both nodes’ Workbench configuration and
+add `RDF4J_E2E_CANCELLATION_MAX_ATTEMPTS=2` to the command above. The fixture sends every cancellation attempt
+to the other node and checks that the browser reports unconfirmed cancellation once the limit is reached.
