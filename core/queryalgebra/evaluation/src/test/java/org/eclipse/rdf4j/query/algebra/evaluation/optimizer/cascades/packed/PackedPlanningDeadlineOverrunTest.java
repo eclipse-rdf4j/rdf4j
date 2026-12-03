@@ -216,6 +216,51 @@ class PackedPlanningDeadlineOverrunTest {
 	}
 
 	@Test
+	void aWorkClockStopsTheDefaultSearchAfterTheSameWorkOnAnyMachine() {
+		// The plan is expected to run for 50 ms, so the search may take a tenth of that. The policy spends the 5 ms
+		// as planning work at 1 ms a unit; the two clocks are a machine that does a unit in a nanosecond and one
+		// that needs 10 ms for it (and so stays below the maximum on the clock for 200 units).
+		PackedCostModel model = calibratedModel(50_000_000L, true, pricedModel(),
+				PackedAutoSearchPolicy.DEFAULT.withPlanningNanosPerWorkUnit(1_000_000L));
+		List<PackedPlanningResult> results = new ArrayList<>();
+		for (long clockNanosPerUnit : new long[] { 1L, 10_000_000L }) {
+			PackedSearchBudget.CLOCK_FOR_TESTS
+					.set(budget -> (budget.workUnits() + budget.providerWorkUnits()) * clockNanosPerUnit);
+			try {
+				results.add(PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), model));
+			} finally {
+				PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+			}
+		}
+		PackedPlanningResult fast = results.get(0);
+		PackedPlanningResult slow = results.get(1);
+		assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, fast.completionStatus());
+		assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, slow.completionStatus());
+		assertEquals("execution-ratio", fast.selectedPlan().getStringMetricPlanned("optimizer.cascadesAutoStop"));
+		assertEquals("execution-ratio", slow.selectedPlan().getStringMetricPlanned("optimizer.cascadesAutoStop"));
+		assertEquals(fast.metrics().workUnits(), slow.metrics().workUnits(), "the same search work on both machines");
+		assertEquals(fast.metrics().providerWorkUnits(), slow.metrics().providerWorkUnits());
+		assertEquals(shape(fast.selectedPlan()), shape(slow.selectedPlan()), "and therefore the same plan");
+	}
+
+	@Test
+	void aWorkClockStillEndsAtTheMaximumPlanningTimeOnTheClock() {
+		// A plan expected to run for a minute allows the maximum of 2 s; at 1 ns a unit the search would never
+		// reach it as work. A machine that needs a second for one unit reaches it on the clock.
+		PackedCostModel model = calibratedModel(60_000_000_000L, true, pricedModel(),
+				PackedAutoSearchPolicy.DEFAULT.withPlanningNanosPerWorkUnit(1L));
+		PackedSearchBudget.CLOCK_FOR_TESTS
+				.set(budget -> (budget.workUnits() + budget.providerWorkUnits()) * 1_000_000_000L);
+		try {
+			PackedPlanningResult result = PackedCascadesPlanner.optimize(projectedChain(), autoGoal(), model);
+			assertEquals(PackedSearchCompletionStatus.INCOMPLETE_AUTO_EFFORT, result.completionStatus());
+			assertEquals("maximum", result.selectedPlan().getStringMetricPlanned("optimizer.cascadesAutoStop"));
+		} finally {
+			PackedSearchBudget.CLOCK_FOR_TESTS.remove();
+		}
+	}
+
+	@Test
 	void modesAndUncalibratedProvidersRetainTheirExplicitSearchContract() {
 		PackedCostModel calibrated = calibratedModel(0L, true);
 		PackedSearchBudget.CLOCK_FOR_TESTS

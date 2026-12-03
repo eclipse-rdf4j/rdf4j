@@ -256,7 +256,20 @@ final class PackedSearchBudget {
 		if (searchEnded || constructingFallback) {
 			return false;
 		}
-		long elapsed = now() - autoStartNanos;
+		// The allowances are spent as work when the policy prices a unit of work, and as time on the clock when it
+		// does not. Only the maximum is always a time on the clock: it bounds what a caller waits.
+		long clockElapsed = now() - autoStartNanos;
+		long perUnit = autoPolicy.planningNanosPerWorkUnit();
+		boolean clockMaximum = perUnit > 0L && clockElapsed >= autoPolicy.maximumPlanningNanos();
+		long elapsed = perUnit > 0L ? workElapsed(perUnit) : clockElapsed;
+		if (clockMaximum) {
+			checkCancellation();
+			autoElapsedNanos = clockElapsed;
+			estimatedExecutionNanos = executionEstimate == null ? -1L : executionEstimate.getAsLong();
+			planningAllowanceNanos = autoPolicy.allowance(estimatedExecutionNanos);
+			autoStop = "maximum";
+			return true;
+		}
 		if (elapsed < autoPolicy.minimumPlanningNanos()) {
 			return false;
 		}
@@ -281,6 +294,12 @@ final class PackedSearchBudget {
 		autoStop = elapsed >= autoPolicy.maximumPlanningNanos() ? "maximum"
 				: estimatedExecutionNanos <= autoPolicy.cheapExecutionNanos() ? "cheap-execution" : "execution-ratio";
 		return true;
+	}
+
+	/** The planning time this search has used when every unit of its work is counted at a fixed price. */
+	private long workElapsed(long nanosPerUnit) {
+		long units = workUnits + providerWorkUnits;
+		return units > Long.MAX_VALUE / nanosPerUnit ? Long.MAX_VALUE : units * nanosPerUnit;
 	}
 
 	boolean autoSearchEnabled() {

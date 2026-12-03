@@ -63,6 +63,7 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * Exercises selectivity learning on arithmetic residual filters separately from direct variable ranges.
@@ -142,8 +143,11 @@ public class LmdbLearnedFilterResidualWiringTest {
 		assertResidualFilterTeachesNextPlan(profile, query, firstSubject, false);
 	}
 
+	// The finite value anchor is an alternative the join search has to reach. The default mode stops a search by the
+	// clock, which on a cold or loaded machine is before it gets there; the plan of a completed search is asserted.
 	@ParameterizedTest(name = "{0}, trackResultSize={3}")
 	@MethodSource("originalRangeProfiles")
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	public void originalRangeQueriesKeepTheirTypedFinitePlanAndExactBag(String profile, String query,
 			int firstValue, boolean trackResultSize) throws Exception {
 		store.setTrackResultSize(trackResultSize);

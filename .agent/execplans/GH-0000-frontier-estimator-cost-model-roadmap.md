@@ -9439,6 +9439,33 @@ MemoryStore module: 18 red to 9 (`9d8fa5613d`, nine outdated tests in three clas
 VALUES block placed first with a hash join; an agent traced both to this branch's
 `QueryJoinOptimizer`. Open, with M3.
 
+M8, the default search mode. `PackedSearchBudget.autoEffortStops` compares the time on the clock
+with the allowance (2 ms for a plan expected to run under 1 ms, a tenth of the expected run above
+that, 2 s at most). On a loaded machine the same query gets less search and another plan; the two
+plan tests of M1 show it in both directions. Three measurements on the held-out workload (180
+queries of 3 to 6 patterns, exact search, each planned once, both engines;
+`.agent/research/GH-0000-completion-2026-12-03/auto-calibration-heldout.txt`):
+
+- Thread processor time equals elapsed time for the planning thread (ratio 0.99 to 1.00) even at a
+  load of 15 to 30: the numbers below are what planning costs, not what the machine was doing.
+- Exact search is expensive. Medians per query: 12 to 15 ms for three patterns, 41 to 97 ms for
+  four, 146 to 606 ms for five, 721 to 936 ms for six. The 2 ms a cheap query gets is a few dozen
+  of the search's own work units. This is the number M7 and M9 have to put next to stock RDF4J.
+- The budget's counters are no measure of time. A unit of search work comes with 20 provider units
+  on the ordinary engine and with 230 to 350 on the native one; one unit of either kind takes
+  between 0.1 and 12 microseconds depending on query and engine, and a single price misses the
+  measured time by a median of 35% (ordinary) and 77% (native), by a factor of seven at the tail.
+
+So the stop rule can be made deterministic, and was (`PackedAutoSearchPolicy.planningNanosPerWorkUnit`:
+the allowances are spent as work at a fixed price, the clock ends a search only at the maximum;
+two tests on a fast and a slow test clock), but it is not the LMDB default. With any single price a
+cheap query's planning time moves by an order of magnitude between queries, which is worse than
+what the clock does today. `rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit` turns it
+on where a reproducible plan matters more than the planning time (tests, benchmarks). What a
+default needs first is a unit of planning work that costs about the same wherever it is counted.
+`LmdbLearnedFilterResidualWiringTest` asserts a plan that only a completed search reaches and now
+says so (exact mode on that method); its six cases no longer follow the machine.
+
 (more as the milestones land)
 
 ### Decision Log

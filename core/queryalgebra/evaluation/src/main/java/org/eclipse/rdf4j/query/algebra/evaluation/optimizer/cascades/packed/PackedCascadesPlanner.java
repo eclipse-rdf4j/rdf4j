@@ -128,7 +128,7 @@ public final class PackedCascadesPlanner {
 				// receives the same absolute cap even if no comparable root has yet been recovered.
 				PackedAutoSearchPolicy refinement = new PackedAutoSearchPolicy(foreground.minimumPlanningNanos(),
 						foreground.maximumPlanningNanos(), 0L, Math.max(1d, foreground.planningFraction()),
-						foreground.opportunityNanos());
+						foreground.opportunityNanos(), foreground.planningNanosPerWorkUnit());
 				limits = new PackedPlannerLimits(limits.workLimit(), limits.deadlineNanos(), limits.maxRetainedBytes(),
 						limits.providerWorkLimit(), refinement, PackedPlannerLimits.SearchTier.DETACHED_AUTO);
 			}

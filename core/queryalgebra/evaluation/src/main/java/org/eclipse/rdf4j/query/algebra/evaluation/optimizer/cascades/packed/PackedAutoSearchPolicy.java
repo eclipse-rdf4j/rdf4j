@@ -16,7 +16,13 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 /** Foreground AUTO effort for a provider that can calibrate the execution time of a complete root plan. */
 @Experimental
 public record PackedAutoSearchPolicy(long minimumPlanningNanos, long maximumPlanningNanos, long cheapExecutionNanos,
-		double planningFraction, long opportunityNanos) {
+		double planningFraction, long opportunityNanos, long planningNanosPerWorkUnit) {
+
+	/** A policy that measures the planning time it allows on the clock. */
+	public PackedAutoSearchPolicy(long minimumPlanningNanos, long maximumPlanningNanos, long cheapExecutionNanos,
+			double planningFraction, long opportunityNanos) {
+		this(minimumPlanningNanos, maximumPlanningNanos, cheapExecutionNanos, planningFraction, opportunityNanos, 0L);
+	}
 
 	/**
 	 * Allow 10% of execution, bounded between 2 ms and 2 seconds. A root expected to finish within 1 ms receives the
@@ -28,9 +34,21 @@ public record PackedAutoSearchPolicy(long minimumPlanningNanos, long maximumPlan
 
 	public PackedAutoSearchPolicy {
 		if (minimumPlanningNanos < 0 || maximumPlanningNanos < minimumPlanningNanos || cheapExecutionNanos < 0
-				|| !Double.isFinite(planningFraction) || planningFraction <= 0 || opportunityNanos < 0) {
+				|| !Double.isFinite(planningFraction) || planningFraction <= 0 || opportunityNanos < 0
+				|| planningNanosPerWorkUnit < 0) {
 			throw new IllegalArgumentException("invalid foreground AUTO planning policy");
 		}
+	}
+
+	/**
+	 * The same allowances, spent as planning work instead of as time on the clock: every unit of search and provider
+	 * work counts as {@code nanosPerWorkUnit}. A search then stops after the same work on a fast, a cold and a loaded
+	 * machine, and returns the same plan. The clock still ends a search at {@link #maximumPlanningNanos()}. Zero
+	 * measures the allowances on the clock.
+	 */
+	public PackedAutoSearchPolicy withPlanningNanosPerWorkUnit(long nanosPerWorkUnit) {
+		return new PackedAutoSearchPolicy(minimumPlanningNanos, maximumPlanningNanos, cheapExecutionNanos,
+				planningFraction, opportunityNanos, nanosPerWorkUnit);
 	}
 
 	long allowance(long executionNanos) {

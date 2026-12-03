@@ -1166,14 +1166,23 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		}
 	}
 
+	/**
+	 * The default mode measures its planning allowance on the clock, so a loaded or cold machine searches less and can
+	 * return another plan. {@code rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit} makes it count every
+	 * unit of search and provider work at that price instead, which gives the same plan on every machine. It is off by
+	 * default: on the held-out workload one unit takes between 0.1 and 12 microseconds depending on the query and the
+	 * engine, so no single price keeps the planning time of a cheap query near its allowance.
+	 */
 	static PackedAutoSearchPolicy configuredAutoPolicy() {
 		PackedAutoSearchPolicy defaults = PackedAutoSearchPolicy.DEFAULT;
 		String fraction = System.getProperty(AUTO_PROPERTY + "planningFraction");
+		String perUnit = System.getProperty(AUTO_PROPERTY + "planningNanosPerWorkUnit");
 		return new PackedAutoSearchPolicy(autoDuration("minPlanningMillis", defaults.minimumPlanningNanos()),
 				autoDuration("maxPlanningMillis", defaults.maximumPlanningNanos()),
 				autoDuration("cheapExecutionMillis", defaults.cheapExecutionNanos()),
 				fraction == null ? defaults.planningFraction() : Double.parseDouble(fraction),
-				autoDuration("opportunityMillis", defaults.opportunityNanos()));
+				autoDuration("opportunityMillis", defaults.opportunityNanos()),
+				perUnit == null ? defaults.planningNanosPerWorkUnit() : Long.parseLong(perUnit));
 	}
 
 	private static long autoDuration(String property, long defaultNanos) {
