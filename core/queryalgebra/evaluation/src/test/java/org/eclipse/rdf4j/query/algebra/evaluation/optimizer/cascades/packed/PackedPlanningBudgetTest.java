@@ -370,7 +370,9 @@ class PackedPlanningBudgetTest {
 		List<String> discarded = new ArrayList<>();
 		int completelyCostedBudgets = 0;
 		int firstCompleteBudget = 0;
-		for (int budget = 1; budget <= 10_000 && firstCompleteBudget == 0; budget++) {
+		// Every budget up to 512, then steps of a sixteenth: the nine-factor fixture needs between 10,000 and 30,000
+		// units to complete, and a search at every budget up to there would take minutes.
+		for (int budget = 1; budget <= 200_000 && firstCompleteBudget == 0; budget += budget < 512 ? 1 : budget / 16) {
 			observer.reset();
 			PackedPlanningResult bounded = PackedCascadesPlanner.optimize(fixture.source(),
 					OptimizationGoal.root().asBudgeted(null, budget), costs);

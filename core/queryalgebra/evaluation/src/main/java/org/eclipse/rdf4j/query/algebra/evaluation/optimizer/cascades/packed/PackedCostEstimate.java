@@ -38,7 +38,11 @@ public final class PackedCostEstimate {
 	static final String PEAK_BYTES_LOWER = "plannedCostPeakMemoryBytesLower";
 	static final String PEAK_BYTES = "plannedCostPeakMemoryBytes";
 	static final String PEAK_BYTES_UPPER = "plannedCostPeakMemoryBytesUpper";
-	private static final Set<String> PEAK_BYTE_METRICS = Set.of(PEAK_BYTES_LOWER, PEAK_BYTES, PEAK_BYTES_UPPER);
+
+	/** Kept outside the fields of this hot-path class, which holds no collections. */
+	private static final class PeakByteMetrics {
+		static final Set<String> NAMES = Set.of(PEAK_BYTES_LOWER, PEAK_BYTES, PEAK_BYTES_UPPER);
+	}
 
 	/**
 	 * Declares the planned physical peak in bytes in this event's execution scope. A positive infinite upper endpoint
@@ -67,7 +71,7 @@ public final class PackedCostEstimate {
 
 	private void discardPeakMemoryBytes() {
 		if (Double.isFinite(peakMemoryBytes())) {
-			removePlannedMetrics(PEAK_BYTE_METRICS);
+			removePlannedMetrics(PeakByteMetrics.NAMES);
 		}
 	}
 

@@ -286,6 +286,10 @@ class PackedCostSessionLifecycleTest {
 		assertEquals(PackedRelOp.STATEMENT_PATTERN, queryView.operatorTag(2),
 				"the recorded PREFIX_EXTENSION event's relation 2 must exist and not be a Group");
 		when(request.query()).thenReturn(queryView);
+		// the trace is replayed in the generation that recorded it
+		PackedPlanCache.Context generation = new PackedPlanCache.Context(1L, 2L, 3L, 4L, 5L, 6L, 7L);
+		when(request.cachedContext()).thenReturn(generation);
+		when(request.currentContext()).thenReturn(generation);
 		when(request.costingTrace()).thenReturn(trace);
 		when(request.evidenceBundle()).thenReturn(FrontierEvidenceBundle.empty(trace.stateReferenceCount()));
 		try (PackedCostSession provider = prefixProtocolProvider()) {
