@@ -1,0 +1,331 @@
+diff --git a/STATUS.md b/STATUS.md
+new file mode 100644
+index 0000000000..064eb0ee95
+--- /dev/null
++++ b/STATUS.md
+@@ -0,0 +1,54 @@
++# Agent a: lmdb evaluation, five LmdbNative* region/order classes (50 red at start)
++
++## Shared cause (41 cases): ProjectionBoundary wrapper = outdated tests, route retired on purpose
++- `NativeRootPipeline.projectionBoundary` (called first in `LmdbNativeAggregateCompiler.compilePhysical`, line ~479) wraps
++  a root Projection in `ProjectionBoundary(NativeBindingSetProjectionStep(<body prepared via exactOriginView>))` whenever
++  `needsSemanticProjection` holds (NativeRootPipeline.java:207): the body is not a plain pattern join with every
++  projected name proved bound. All five fixtures project `?c ?u` (generic VALUES/CONCAT subquery, UNDEF) so the proof fails.
++- Introduced 2026-11-04 (`4b2a72bc4c fixes`), body prep extended 2026-12-01 (`437fd596ea`); the tests are unchanged since
++  2026-10-23 (`628dc21272`). `main` has none of it. Design is documented and intended:
++  `.agent/execplans/GH-0000-native-engine-exact-origin.md` ("Context and Orientation": boundary prepares the argument with
++  exactOriginView, "joins, OPTIONAL and the rest run in the ordinary evaluator") and
++  `.agent/designs/GH-0000-sealed-projection-rule-table-2026-11-19.md` lines 8-12.
++- Rows are NOT wrong: the first agentrun (a-lm1/a-lm2) showed the tests failing only on shape assertions; the
++  compiled-body runs (a-lm5) pass the "complete hand bag" row comparisons for 17 of the 25 row checks.
++- Consequence for the tests: with a Projection root the body runs in the ordinary evaluator
++  (`DefaultEvaluationStrategy$$Lambda` as the boundary argument, a-lm2), so NO NativeRowsStep exists to inspect.
++- Fix applied (test-only): new `NativeRowsRootBody` (test package) compiles the body below the identity projection,
++  asserts the projection is an identity over exactly the body's result names, and strips `_`-prefixed constant-var names
++  from drained/read rows. Applied at the compile sites and in `drain`/`read` of the five classes.
++
++## Result (agentrun a-lm5 / a-lm7)
++Green after change (15): all of LmdbNativeUnknownInteriorOrderTest (2), plus in Trailing/Boundary the refusal tests
++(aRealLateralFrame..., boundaryNameDependencies...Refuse..., volatile...BoundaryKeepsFullBindings..., alreadyContiguousPrefix...,
++nativeDirections[4,6], nativeAssociations[7,8], ...) - see a-lm5.fail for the exact remaining set (35 red).
++
++## Still red (35) - classification
++1. `consumerRequest` / `hasAlternatives` / "shared selection" assertions (Trailing: nativeDirections[1,2,3,5],
++   trailingContiguous..., sharedBoundaryDemands[1-4]; Boundary: nativeAssociations[1-6], sharedBoundaryDemands[1,2];
++   GenericCore: independentGenericProducers[1,2]; Final: all 8): **undecided, needs owner decision.**
++   The native alternatives machinery (lexical-vs-optimized graph, consumerRequest derived from the final consumer of the
++   Projection) is only reachable through a Projection root that is compiled natively. Compiling the bare body gives
++   `consumerRequest == null`; compiling the Projection gives the boundary (ordinary evaluator). So the behaviour these
++   tests pin cannot be reached for any projection with an unproved name. Either (a) product decision that the region is
++   retired for such roots (then these tests should be rewritten to pin the boundary + exact-origin native leaves, losing the
++   alternative-selection coverage, or the coverage moves to a fixture whose names are proved), or (b) defect: needsSemanticProjection
++   is too conservative for a generic island whose names are in fact guaranteed (VALUES 1 1, CONCAT). The gap audit
++   (.agent/reviews/GH-0000-gap-audit-2026-11-22) lists the same loss ("fallback queries lose join optimisations"). Not decided here.
++   Final class additionally reads metrics from the root (OPTIMIZED/LEXICAL) that the boundary route never records
++   (assertLexicalNativeOpen -> -1).
++2. 7 cases `Expecting Set: [] to contain "c"` (Trailing: completeCoreDependencies[1-5], sharedInnerCarrierSurvivesARefused...;
++   GenericCore: leading/interior...MustStay...): **undecided, not LMDB.** The fixture assertion
++   `filter.getRequiredInputBindingNames()).contains("c")` (Trailing:639, GenericCore:231) fails inside the test's own setup,
++   after `new FilterOptimizer().optimize(root, ...)`: the filter is no longer given `c` as required input when pushed into the
++   right arm of Join(boundary, q). Owner is `FilterOptimizer`/`FilterPlacementRules.staticPlacementIntoJoinChild` in
++   core/queryalgebra/evaluation (not touched; another agent works there). Likely candidate: the rightPlacement branch in
++   `FilterOptimizer.meet(Join)` returning null (bindingsStableAt) or `shouldKeepFilterAtJoin`. Not confirmed.
++
++## Files changed
++- NEW core/sail/lmdb/src/test/java/.../evaluation/NativeRowsRootBody.java
++- MOD the five LmdbNative*Test classes (compile sites, drain/read name filtering). No production file changed.
++
++## Evidence (tags in scratchpad)
++a-lm1: Unknown 2 + GenericCore 4 red, original. a-lm2: ProjectionBoundary unwrapped -> boundary argument is a generic lambda.
++a-lm3/a-lm4: body compile, then constant-var leak. a-lm5: 52 run, 35 red (was 50). a-lm7: final confirmation.
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeBoundaryFirstAssociationTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeBoundaryFirstAssociationTest.java
+index bf9504860a..e7f0c4d078 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeBoundaryFirstAssociationTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeBoundaryFirstAssociationTest.java
+@@ -440,7 +440,8 @@ class LmdbNativeBoundaryFirstAssociationTest {
+ 			MapBindingSet binding = new MapBindingSet();
+ 			for (int index = 0; index < step.sourceSlots.length; index++) {
+ 				int slot = step.sourceSlots[index];
+-				if ((row.boundMask() & (1L << slot)) != 0L) {
++				if ((row.boundMask() & (1L << slot)) != 0L
++						&& NativeRowsRootBody.isResultName(step.targetNames[index])) {
+ 					binding.addBinding(step.targetNames[index], LmdbNativeValueCodec.toValue(
+ 							row.decodedValue(slot, row.source.nativeValueCodec(), false)));
+ 				}
+@@ -632,7 +633,8 @@ class LmdbNativeBoundaryFirstAssociationTest {
+ 
+ 	private static NativeRowsStep compile(TupleExpr root, LmdbNativeEvaluationStrategy strategy, SailDataset dataset) {
+ 		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+-				QueryEvaluationUtility.pinFunctions(root), context(), strategy, (NativeLmdbQuerySource) dataset);
++				QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(root)), context(), strategy,
++				(NativeLmdbQuerySource) dataset);
+ 		assertThat(compiled.isSupported()).isTrue();
+ 		assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+ 		return (NativeRowsStep) compiled.step();
+@@ -644,7 +646,7 @@ class LmdbNativeBoundaryFirstAssociationTest {
+ 
+ 	private static List<BindingSet> drain(QueryEvaluationStep step) {
+ 		try (CloseableIteration<BindingSet> result = step.evaluate(EmptyBindingSet.getInstance())) {
+-			return QueryResults.asList(result);
++			return NativeRowsRootBody.visible(QueryResults.asList(result));
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFinalTupleResultOrderContractTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFinalTupleResultOrderContractTest.java
+index d688e4858f..0cb43912cc 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFinalTupleResultOrderContractTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeFinalTupleResultOrderContractTest.java
+@@ -187,7 +187,8 @@ class LmdbNativeFinalTupleResultOrderContractTest {
+ 			LmdbNativeEvaluationStrategy strategy = strategy(source);
+ 			assertOrderedValues(source, strategy);
+ 			TupleExpr root = orderedRoot(query(), source);
+-			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
++			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(
++					NativeRowsRootBody.of(root),
+ 					context(), strategy, (NativeLmdbQuerySource) dataset);
+ 			assertThat(outcome.isSupported()).isTrue();
+ 			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
+@@ -224,7 +225,8 @@ class LmdbNativeFinalTupleResultOrderContractTest {
+ 			LmdbNativeEvaluationStrategy strategy = strategy(source);
+ 			assertOrderedValues(source, strategy);
+ 			LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+-					QueryEvaluationUtility.pinFunctions(orderedRoot(query(), source)), context(), strategy,
++					QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(orderedRoot(query(), source))), context(),
++					strategy,
+ 					(NativeLmdbQuerySource) dataset);
+ 			assertThat(compiled.isSupported()).isTrue();
+ 			assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+@@ -322,7 +324,8 @@ class LmdbNativeFinalTupleResultOrderContractTest {
+ 				TupleExpr root = orderedRoot(query(), source);
+ 				LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler
+ 						.compileFinalTupleResult(
+-								QueryEvaluationUtility.pinFunctions(root), context(), strategy,
++								QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(root)), context(),
++								strategy,
+ 								(NativeLmdbQuerySource) dataset);
+ 				assertThat(compiled.isSupported()).isTrue();
+ 				assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+@@ -449,7 +452,8 @@ class LmdbNativeFinalTupleResultOrderContractTest {
+ 				long before = LmdbNativeAggregateCompiler.ISLAND_HOISTS.get();
+ 				LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler
+ 						.compileFinalTupleResult(
+-								QueryEvaluationUtility.pinFunctions(root), context(), strategy,
++								QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(root)), context(),
++								strategy,
+ 								(NativeLmdbQuerySource) dataset);
+ 				assertThat(compiled.isSupported()).isTrue();
+ 				assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+@@ -656,7 +660,7 @@ class LmdbNativeFinalTupleResultOrderContractTest {
+ 
+ 	private static List<BindingSet> drain(QueryEvaluationStep step) {
+ 		try (CloseableIteration<BindingSet> result = step.evaluate(EmptyBindingSet.getInstance())) {
+-			return QueryResults.asList(result);
++			return NativeRowsRootBody.visible(QueryResults.asList(result));
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGenericCoreReadDependencyTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGenericCoreReadDependencyTest.java
+index cc9996f024..5ef9e4d5a2 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGenericCoreReadDependencyTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeGenericCoreReadDependencyTest.java
+@@ -405,7 +405,8 @@ class LmdbNativeGenericCoreReadDependencyTest {
+ 			MapBindingSet binding = new MapBindingSet();
+ 			for (int index = 0; index < step.sourceSlots.length; index++) {
+ 				int slot = step.sourceSlots[index];
+-				if ((row.boundMask() & (1L << slot)) != 0L) {
++				if ((row.boundMask() & (1L << slot)) != 0L
++						&& NativeRowsRootBody.isResultName(step.targetNames[index])) {
+ 					binding.addBinding(step.targetNames[index], LmdbNativeValueCodec.toValue(
+ 							row.decodedValue(slot, row.source.nativeValueCodec(), false)));
+ 				}
+@@ -428,7 +429,8 @@ class LmdbNativeGenericCoreReadDependencyTest {
+ 
+ 	private static NativeRowsStep compile(TupleExpr root, LmdbNativeEvaluationStrategy strategy, SailDataset dataset) {
+ 		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+-				QueryEvaluationUtility.pinFunctions(root), context(), strategy, (NativeLmdbQuerySource) dataset);
++				QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(root)), context(), strategy,
++				(NativeLmdbQuerySource) dataset);
+ 		assertThat(compiled.isSupported()).isTrue();
+ 		assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+ 		return (NativeRowsStep) compiled.step();
+@@ -440,7 +442,7 @@ class LmdbNativeGenericCoreReadDependencyTest {
+ 
+ 	private static List<BindingSet> drain(QueryEvaluationStep step) {
+ 		try (CloseableIteration<BindingSet> result = step.evaluate(EmptyBindingSet.getInstance())) {
+-			return QueryResults.asList(result);
++			return NativeRowsRootBody.visible(QueryResults.asList(result));
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java
+index 17b6129a7f..3af269e099 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeTrailingRegionDependencyTest.java
+@@ -517,7 +517,8 @@ class LmdbNativeTrailingRegionDependencyTest {
+ 			MapBindingSet binding = new MapBindingSet();
+ 			for (int index = 0; index < step.sourceSlots.length; index++) {
+ 				int slot = step.sourceSlots[index];
+-				if ((row.boundMask() & (1L << slot)) != 0L) {
++				if ((row.boundMask() & (1L << slot)) != 0L
++						&& NativeRowsRootBody.isResultName(step.targetNames[index])) {
+ 					binding.addBinding(step.targetNames[index], LmdbNativeValueCodec.toValue(
+ 							row.decodedValue(slot, row.source.nativeValueCodec(), false)));
+ 				}
+@@ -901,7 +902,8 @@ class LmdbNativeTrailingRegionDependencyTest {
+ 
+ 	private static NativeRowsStep compile(TupleExpr root, LmdbNativeEvaluationStrategy strategy, SailDataset dataset) {
+ 		LmdbNativeAggregateCompiler.CompileOutcome compiled = LmdbNativeAggregateCompiler.compileFinalTupleResult(
+-				QueryEvaluationUtility.pinFunctions(root), context(), strategy, (NativeLmdbQuerySource) dataset);
++				QueryEvaluationUtility.pinFunctions(NativeRowsRootBody.of(root)), context(), strategy,
++				(NativeLmdbQuerySource) dataset);
+ 		assertThat(compiled.isSupported()).isTrue();
+ 		assertThat(compiled.step()).isInstanceOf(NativeRowsStep.class);
+ 		return (NativeRowsStep) compiled.step();
+@@ -913,7 +915,7 @@ class LmdbNativeTrailingRegionDependencyTest {
+ 
+ 	private static List<BindingSet> drain(QueryEvaluationStep step) {
+ 		try (CloseableIteration<BindingSet> result = step.evaluate(EmptyBindingSet.getInstance())) {
+-			return QueryResults.asList(result);
++			return NativeRowsRootBody.visible(QueryResults.asList(result));
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeUnknownInteriorOrderTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeUnknownInteriorOrderTest.java
+index 65651a583a..c06f6eb765 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeUnknownInteriorOrderTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeUnknownInteriorOrderTest.java
+@@ -146,7 +146,8 @@ class LmdbNativeUnknownInteriorOrderTest {
+ 			LmdbNativeEvaluationStrategy strategy = strategy(source);
+ 			assertOrderedValues(source, strategy);
+ 			TupleExpr root = orderedRoot(query(), source);
+-			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(root,
++			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(
++					NativeRowsRootBody.of(root),
+ 					context(), strategy, (NativeLmdbQuerySource) dataset);
+ 			assertThat(outcome.isSupported()).isTrue();
+ 			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
+@@ -181,7 +182,8 @@ class LmdbNativeUnknownInteriorOrderTest {
+ 			LmdbNativeEvaluationStrategy strategy = strategy(source);
+ 			assertOrderedValues(source, strategy);
+ 			LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(
+-					orderedRoot(query(), source), context(), strategy, (NativeLmdbQuerySource) dataset);
++					NativeRowsRootBody.of(orderedRoot(query(), source)), context(), strategy,
++					(NativeLmdbQuerySource) dataset);
+ 			assertThat(outcome.isSupported()).isTrue();
+ 			assertThat(outcome.step()).isInstanceOf(NativeRowsStep.class);
+ 			NativeRowsStep step = (NativeRowsStep) outcome.step();
+@@ -293,7 +295,7 @@ class LmdbNativeUnknownInteriorOrderTest {
+ 
+ 	private static List<BindingSet> drain(QueryEvaluationStep step) {
+ 		try (CloseableIteration<BindingSet> result = step.evaluate(EmptyBindingSet.getInstance())) {
+-			return QueryResults.asList(result);
++			return NativeRowsRootBody.visible(QueryResults.asList(result));
+ 		}
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeRowsRootBody.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeRowsRootBody.java
+new file mode 100644
+index 0000000000..8bd5ca5e91
+--- /dev/null
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeRowsRootBody.java
+@@ -0,0 +1,80 @@
++/*******************************************************************************
++ * Copyright (c) 2026 Eclipse RDF4J contributors.
++ *
++ * All rights reserved. This program and the accompanying materials
++ * are made available under the terms of the Eclipse Distribution License v1.0
++ * which accompanies this distribution, and is available at
++ * http://www.eclipse.org/org/documents/edl-v10.php.
++ *
++ * SPDX-License-Identifier: BSD-3-Clause
++ *******************************************************************************/
++// Some portions generated by Claude
++package org.eclipse.rdf4j.sail.lmdb.evaluation;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++
++import org.eclipse.rdf4j.query.BindingSet;
++import org.eclipse.rdf4j.query.algebra.Projection;
++import org.eclipse.rdf4j.query.algebra.ProjectionElem;
++import org.eclipse.rdf4j.query.algebra.QueryRoot;
++import org.eclipse.rdf4j.query.algebra.TupleExpr;
++import org.eclipse.rdf4j.query.impl.MapBindingSet;
++
++/**
++ * Gives the tests of the native row step the body it compiles. A root projection whose outputs are not proved bound
++ * runs as a semantic projection boundary: the ordinary evaluator runs the body over native leaves, so no native row
++ * step exists for it (see {@code NativeRootPipeline.projectionBoundary}). The projections in these tests only list
++ * every name of the body, so the same rows are compiled without the projection and the native row step is reached.
++ */
++final class NativeRowsRootBody {
++
++	private NativeRowsRootBody() {
++	}
++
++	/** The body below an identity projection (and query root); fails if the projection renames or drops a name. */
++	static TupleExpr of(TupleExpr root) {
++		TupleExpr node = root instanceof QueryRoot queryRoot ? queryRoot.getArg() : root;
++		assertThat(node).isInstanceOf(Projection.class);
++		Projection projection = (Projection) node;
++		for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
++			assertThat(element.getProjectionAlias()).as("identity projection of " + element.getName()).isEmpty();
++		}
++		Set<String> bodyNames = new HashSet<>();
++		for (String name : projection.getArg().getBindingNames()) {
++			if (isResultName(name)) {
++				bodyNames.add(name);
++			}
++		}
++		assertThat(projection.getProjectionElemList().getProjectedNames())
++				.as("the projection lists exactly the result names of its body")
++				.containsExactlyInAnyOrderElementsOf(bodyNames);
++		TupleExpr body = projection.getArg();
++		body.setRuntimeTelemetryEnabled(projection.isRuntimeTelemetryEnabled());
++		return body;
++	}
++
++	/** Constant and anonymous variables are named with a leading underscore and are not result names. */
++	static boolean isResultName(String name) {
++		return !name.startsWith("_");
++	}
++
++	/** The rows of a body compiled without its projection, reduced to the names that projection would keep. */
++	static List<BindingSet> visible(List<BindingSet> rows) {
++		List<BindingSet> result = new ArrayList<>(rows.size());
++		for (BindingSet row : rows) {
++			MapBindingSet visible = new MapBindingSet();
++			for (String name : row.getBindingNames()) {
++				if (isResultName(name)) {
++					visible.addBinding(name, row.getValue(name));
++				}
++			}
++			result.add(visible);
++		}
++		return result;
++	}
++}

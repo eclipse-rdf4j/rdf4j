@@ -9009,11 +9009,11 @@ close the open points. Each item is committed separately; the workspace is `ten`
 - [ ] 5. LMDB planner, native engine and feedback classes.
 - [ ] 6. LMDB storage, value store and lifecycle classes.
 - [ ] 7. Order-dependent and flaky cases; the whole LMDB module finishes in one run at 4 GB.
-- [ ] 8. One price per join order: an oracle with access evidence compares the appended and the
+- [x] 8. One price per join order: an oracle with access evidence compares the appended and the
       continued form, and a fixed sequence is priced as given.
 - [ ] 9. A continued recipe gets the Frontier estimate of its prefix instead of the scalar fallback.
-- [ ] 10. The default search mode never returns an unsearched written order; regret measured in the
-      default mode; final count of both modules.
+      Measured, not done.
+- [x] 10. The default search mode and an unsearched written order: investigated and withdrawn, see below.
 
 ### Surprises & Discoveries
 
@@ -9163,3 +9163,175 @@ Still red in that class, three cases, not changed:
 - One expects a rows-only VALUES to keep its place in the join order. `PreparedValuesSnapshot` captures
   such an assignment into a list before any optimizer runs (November 25), after which it is an ordinary
   VALUES and is placed by cost. Either the test is outdated or VALUES placement has to be constrained.
+
+Item 8: the oracle of the first list could not see a difference between the forms of one join order,
+because its cost model reports no access evidence and the planner charges iterator work only for a
+probe whose provider reports its access. `OracleCostModels.AccessPriced` reports, for every probe, how
+often it opens its iterator, as a function of the factor and the bound set alone; the oracle adds the
+planner's charge of 2 per invocation to each append. The same 480 cases then run with both models.
+
+With access evidence the exact search disagreed with the oracle in 375 of 480 cases and the bounded
+runs in 1,000. One example: the order 0, 1, 2 costs 71 as a chain; the search returned the same order
+as factor 0 joined with the retained recipe `(1 2)` and reported 63. In other cases it returned an
+order that costs more than the optimum because its recipe form looked cheaper (80 against 67). The
+cause was one missing charge. A dependent join whose right input is a continued recipe probes the first
+factor of that recipe once per left row. `continuedProbeWork` charged that work when the right input
+was a single factor (the fix of the first list) and nothing when it had several, on the argument that
+a recipe charges its own factors when it is continued; the recipe charges every factor it appends, and
+its first factor is appended by nobody. `continueRetainedFactorUnderPrefix` now records the iterator
+work of each factor it continues, and the join that probes a recipe charges the recorded work of the
+recipe's first factor. All 960 cases and the bounded runs agree after that.
+
+The fixed-sequence request (`ObservationOrder.EXACT_SEQUENCE`, which LMDB sets when it has to preserve
+the serializable observation order) was a third form. `aRequiredSequenceIsPricedAsTheOrderItReads`
+writes random join trees and asks for them as written. Two differences:
+
+- The reported price left the iterator work out altogether (54 for a plan that costs 80 in the free
+  search), in 343 of 454 trees. `refineWrittenJoinCandidate` passed zero where an append passes the
+  probe work; it passes the work of a right factor that was priced over this left prefix. This is also
+  the price of the written order when the free search compares it with its own candidates.
+- Open: a written tree with a join as a right operand does not keep its factor order. `(0 (1 (3 2)))`
+  comes back as `(((0 1) 2) 3)`. `PackedIncumbentSearch.contextualizeJoinRight` hands the right
+  operand to `optimizeWithInheritedPrefix`, which plans it freely under the left input, and the
+  enumerator has no mode that keeps a written order. The price it reports is the price of the order
+  it returns, and a written chain keeps its order (both asserted). A nested loop over a different
+  factor order yields the rows in a different sequence, so for a nested right operand the exact
+  sequence is not delivered. The parser writes a basic graph pattern as a chain; a nested right
+  operand needs a nested group in the query.
+
+Items 5 to 7, the LMDB module. The count this list started from was wrong. Surefire's limit of 1,800
+seconds, set in the root pom, covers the whole test run of a module and not one test. The LMDB module
+has 1,635 test classes; every whole-module run of the first list was stopped at that limit after 458
+of them, and the "96 red" of December 3 described that quarter. Run in eight selections that each stay
+under the limit, the unchanged baseline `77ac7aee85` has 22,389 cases and 702 red in 226 classes (the
+last selection still hit the limit, so a few classes are missing even from this count). Most of the
+red classes are in `org.eclipse.rdf4j.sail.lmdb.evaluation` and assert which native route executed a
+query. The module's pom now sets its own limit (`rdf4j.lmdb.test.runTimeoutSeconds`, six hours), so a
+whole-module run reports all of its classes.
+
+Triaged by supervised subagents, one failure cluster each, on the same terms as items 3 and 4. Merged
+after review:
+
+- `LmdbPhysicalFallbackFrameAuthorityTest` (31): outdated by this branch's own `1f5ad11c98`, which
+  passes the prefix factors to the fallback estimate for the value-domain bound and still declares that
+  they do not describe the prefix rows. The class never ran in the truncated runs, so the first list
+  did not see it. `LmdbPhysicalReadCompositionTest` (2): a defect, `union` inspected each input twice.
+- `NativePureUnionVisibilityBoundaryTest` (28) and the union shapes of
+  `NativeCompositeOriginBoundaryTest` (8): the sealed-projection proof refused every node that carries
+  the parser's group-scope flag unless the source has a canonical dictionary. The scope argument (each
+  FILTER, BIND and OPTIONAL condition is checked against the names of its own operands) does not
+  depend on the dictionary, and the checks that do (own origin, object-only join keys) stay. Rows were
+  compared with the ordinary evaluator before and after.
+- Runtime feedback (20 cases in nine classes): outdated. A store-backed statistics object ignores a
+  numeric snapshot epoch on purpose; only a paired read authorizes feedback, as two green neighbours
+  assert. The tests moved to a shared paired-read fixture (`LmdbPairedPlanningRead`).
+- Native ORDER and DISTINCT (33 cases): one defect in `OrderComparator.compareSortKeys`, which since
+  `5e167b376c` swallowed a failing comparison of a non-repeatable ORDER key and returned a tie where
+  the native engine propagates it; the rest outdated by `437fd596ea` (decision id `batch(hashJoin)`,
+  DISTINCT wrapped in a produced iteration, general sorts as ORDER candidates) and `26f0bc9757`.
+- Store life cycle (23 cases): outdated. Asynchronous value cleanup became the default on October 30
+  (`08f1369ea3`), which changed where retired ids are queued; sibling tests were switched to the
+  synchronous mode then and these were not. Learned services are created after `init()` returns.
+- Planner tests (8 cases): outdated plan-shape and visibility assertions.
+
+Not merged, diagnosis only. Each of these is a decision or a piece of native-engine work, not a test
+to edit:
+
+- Projection boundary (35 cases in five classes, and about 30 more that assert a native step for a
+  root query): since `4b2a72bc4c` a root projection whose names are not all proved bound runs in the
+  ordinary evaluator over native leaves. The tests ask for native alternatives the boundary hides.
+  Either the boundary is too conservative for these shapes or the tests pin a route that was retired.
+- ORDER below a projection and the lexical OPTIONAL plan are refused by the sealed proof
+  (`NODE_CLASS:Order`, `PLAN_OPTIONAL`), 23 cases; admitting them is new proof work.
+- A hand-built statement pattern with an unvalued graph variable and no dataset is refused by
+  `NativeContextSelection.supports` (about 18 cases); the rule is as old as the tests.
+- A native GROUP is now dispatched to the IR aggregate producer by cost. Counters that only the
+  classic group iteration moves stay at zero, and the executed root appears not to publish its FILTER
+  feedback on that route (being traced).
+- Feedback observed before the optional providers are published is dropped (14 cases): no buffer
+  exists, and a read opened before publication is no longer current afterwards.
+- Store format 6 fixtures (8 cases) are rejected on purpose since `75753ac897`; the writer that made
+  them is gone. Five golden digests of learning keys moved and cannot be explained without a bisect.
+- `LmdbLegacyPredicateDomainFreshnessTest` (6): the predicate domain stays empty after a legacy store
+  is opened and rebuilt. Looks like a defect, not traced.
+- A finding outside LMDB: with `?s` bound through the request to `:a`, the MemoryStore answers
+  `VALUES ?s { :a :missing } ?s :p ?o` with a row for `:missing`. Both LMDB engines return only `:a`.
+
+Item 10, withdrawn: the default search mode stops a search by planning time, 2 ms for a query it
+expects to finish within 1 ms, and the first plan of a process can then be the written order. I built
+a floor of work under the allowance (the allowance may stop a search only after 1,024 work units; 256
+were enough for the hosted engine and not for the native one) and took it out again. With the floor
+the first plan of the three-pattern product query was the searched one for both engines, after 193 ms
+of cold planning for the native engine. But `PackedPlanningDeadlineOverrunTest` pins the opposite on
+purpose: for a query whose calibrated execution estimate is cheap, AUTO skips the optional join
+search and saves the provider calls. The query of the item is such a query: its written order costs
+742 work rows, far below a millisecond. Planning for 193 ms to improve it is the wrong trade, and
+later executions of the same query continue the search from the retained memo anyway. What remains
+true is narrower: a planning test cannot rely on the default mode and has to set
+`rdf4j.optimizer.lmdb.cascades.mode=exact`, and AUTO depends on the execution estimate of the plan it
+has, so an underestimated written order is stopped as "cheap". The patch is kept in the session
+scratchpad as `item10-withdrawn.patch`. `LmdbPackedPlanCacheTest` keeps one change from the attempt:
+its helper now knows the third reuse authority (an AUTO search stopped with a priced plan is an
+incumbent for exactly its input), which `LmdbAdjacencyPlannerEvidenceTest` already asserted.
+
+Later results of the LMDB triage, merged after review:
+
+- Statement reads (36 of 44 cases): `LmdbSailDataset.statementRecords` sent generic scans through the
+  encounter-order path that never retains a cursor, so main's per-transaction cursor reuse did not run
+  (13 cases). Two wrappers this branch added around a statement iteration did not forward the count of
+  buffered rows, which stopped read-ahead (5). A selected dataset with several default-graph aliases
+  was declined by the native engine although its lowering can request the physical graph once (1). The
+  rest were tests that still expected a repeated graph name to be read twice.
+- `LmdbNativeKernelHooks`: the compiled-kernel route marked a FILTER's observations incomplete whenever
+  the filter has a page proof, also for the proof that makes no claim and can never skip a page. A
+  query that the cost-based dispatch sends to the IR aggregate producer therefore never taught its
+  filter anything. The proof without a claim no longer marks them incomplete (8 cases).
+- `LmdbStoreConnection.copyBindings` copied only the visible bindings of the caller's input and lost
+  the hidden request names and the graph frame: `SELECT ?x ?o WHERE { :a :p+ ?o }` with `?x` bound by
+  the request returned rows without `?x` on LMDB with the native engine off.
+- Open, a wrong answer in the core evaluator found by an LMDB test
+  (`LmdbNativeScopeAndValuesRegressionTest#externalBindingConflictingWithInlineValuesYieldsNoRows`): a
+  request binding is folded into the statement pattern that reads the variable. When the join order
+  then puts a VALUES block of the same variable in front, the pattern looks up the folded value and
+  returns its matches under the VALUES value. The MemoryStore and LMDB with the native engine off
+  return a row; the native engine returns none. Two repairs were tried and taken out, because each
+  contradicts a contract that is pinned by green tests: dropping the VALUES row
+  (`MemoryInitialBindingBindingParityTest`: a VALUES block owns its output even against a request
+  binding) and refusing the row in the pattern (`ValuedProducerFixedOutputFactsTest`: a value on a
+  pattern's variable is a lookup restriction, and the caller's binding stays). What is left is the
+  step between them: the fold is valid for the input the pattern has when it is made, and
+  `QueryJoinOptimizer` later gives the pattern a different input.
+
+What the triage says about the remaining LMDB reds: it is no longer a list of unrelated failures. In
+every round the largest unexplained group came back to the same place. Since `4b2a72bc4c`, a root
+projection whose names are not all proved bound (an OPTIONAL name, a path, a scope-changing block) goes
+to `NativeRootPipeline.projectionBoundary` before the native row-root compile is tried. When the sealed
+proof then refuses the body, the query runs in the ordinary evaluator over native leaves. Rows are
+right in every case that was checked. The native path plans, the zero-length node operator, the wide
+query demotion, the native OPTIONAL replay and the alternatives of the ORDER owner are never reached
+for such a query, and roughly 150 tests assert that they are. Whether the boundary should fall through
+to the row-root compile when the sealed proof refuses, or the ordinary route is final for these
+shapes, decides all of them at once.
+
+The agents' status files, the baseline red list with its clusters, the two unmerged patches and the
+scripts (chunked whole-module run, per-agent runner, the brief) are in
+`.agent/research/GH-0000-second-list-2026-12-03/`.
+
+Item 9, measured and not done. `LmdbFrontierStatisticsCostSession.appendFactor` gives an appended
+factor the Frontier estimate only when the context names an evidence state whose semantic proof covers
+the prefix. A temporary counter on the two regret workloads (116 queries, exact search, commit
+`da18efa378`) counted 54,528 appends to a non-empty prefix:
+
+- 30,452 (56%) were priced from Frontier statistics.
+- 8,918 (16%) came with no evidence state at all: the caller passed state id 0.
+- 9,919 (18%) had a state and a compatible frame, but the proof's relations did not cover the prefix
+  the context lists (`LmdbSemanticPopulationProof.describesPrefix`, the `collect` step).
+- 5,239 (10%) had a prefix that was itself the result of a fallback (bound-only), so one fallback makes
+  every later append of that chain a fallback.
+
+These are three different repairs: pass the state where the enumerator has one (the continuation of a
+retained recipe is the first place to look), find out which prefixes the proof does not cover and
+whether it should, and decide whether a bound-only prefix can regain a population when the next factor
+has statistics of its own. The first list's value-domain bound limits what the fallback gets wrong;
+with item 8 the two forms of one order at least pay the same iterator work. The regret harness is the
+measure for each repair: 1.06 and 1.03 in the geometric mean, 1.63 and 1.37 at worst.

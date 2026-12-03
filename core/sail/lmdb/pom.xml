@@ -12,6 +12,9 @@
 	<properties>
 		<forkCount>2</forkCount>
 		<rdf4j.lmdb.test.maxHeap>4G</rdf4j.lmdb.test.maxHeap>
+		<!-- The limit covers the whole test run of the module, not one test: at the root's 30 minutes surefire
+		     stops the forks after about a quarter of this module's test classes and reports only those. -->
+		<rdf4j.lmdb.test.runTimeoutSeconds>21600</rdf4j.lmdb.test.runTimeoutSeconds>
 		<maven.test.skip>false</maven.test.skip>
 	</properties>
 	<dependencies>
@@ -734,6 +737,7 @@
 					<!-- Test classes change JVM-wide settings, so run them in separate reusable JVMs. -->
 					<forkCount>${forkCount}</forkCount>
 					<reuseForks>true</reuseForks>
+					<forkedProcessTimeoutInSeconds>${rdf4j.lmdb.test.runTimeoutSeconds}</forkedProcessTimeoutInSeconds>
 					<argLine>@{argLine} ${mockito.javaagent} -Xmx${rdf4j.lmdb.test.maxHeap} -Djava.awt.headless=true "-Djava.io.tmpdir=${rdf4j.test.tmpDirectory}/fork-${surefire.forkNumber}" "-Drdf4j.lmdb.test.forkTmpDirectory=${rdf4j.test.tmpDirectory}/fork-${surefire.forkNumber}" -Drdf4j.lmdb.test.forkNumber=${surefire.forkNumber}</argLine>
 					<systemPropertyVariables>
 						<junit.jupiter.execution.timeout.default>10 m</junit.jupiter.execution.timeout.default>
