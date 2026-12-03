@@ -241,6 +241,17 @@ public class OrderComparator implements Comparator<BindingSet> {
 	}
 
 	public int compareSortKeys(SortKey left, SortKey right) {
+		if (snapshotExpressionRows) {
+			// Keys of a non-repeatable expression were evaluated once per solution occurrence. A failing comparison of
+			// them is a query failure, not a tie: swallowing it would hide an error the expression itself caused.
+			for (int i = 0; i < ascending.length; i++) {
+				int compared = cmp.compare(left.values[i], right.values[i]);
+				if (compared != 0) {
+					return ascending[i] ? compared : -compared;
+				}
+			}
+			return compareVisibleBindings(left, right);
+		}
 		try {
 			for (int i = 0; i < ascending.length; i++) {
 				int compared = cmp.compare(left.values[i], right.values[i]);
@@ -248,6 +259,15 @@ public class OrderComparator implements Comparator<BindingSet> {
 					return ascending[i] ? compared : -compared;
 				}
 			}
+			return compareBindingSets(left.bindings, right.bindings);
+		} catch (QueryEvaluationException | IllegalArgumentException e) {
+			logger.debug(e.getMessage(), e);
+			return 0;
+		}
+	}
+
+	private int compareVisibleBindings(SortKey left, SortKey right) {
+		try {
 			return compareBindingSets(left.bindings, right.bindings);
 		} catch (QueryEvaluationException | IllegalArgumentException e) {
 			logger.debug(e.getMessage(), e);

@@ -19,8 +19,10 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
@@ -704,12 +706,18 @@ public final class BindingSetOrigin implements Serializable {
 		return with(row, inheritParameters(row, sharedInput).producing(names));
 	}
 
-	private static class ProducedIteration extends IterationWrapper<BindingSet> {
+	private static class ProducedIteration extends IterationWrapper<BindingSet> implements BufferedIteration {
 		private final Function<BindingSet, BindingSet> mapper;
 
 		private ProducedIteration(CloseableIteration<BindingSet> rows, Function<BindingSet, BindingSet> mapper) {
 			super(rows);
 			this.mapper = mapper;
+		}
+
+		/** The mapper rewrites each row in place and never adds or drops one, so the source's count stays exact. */
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return BufferedIteration.bufferedRowsSource(wrappedIter);
 		}
 
 		@Override

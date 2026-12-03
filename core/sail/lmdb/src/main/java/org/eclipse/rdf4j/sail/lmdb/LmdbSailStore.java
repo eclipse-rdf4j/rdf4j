@@ -19717,8 +19717,10 @@ class LmdbSailStore implements SailStore {
 			boolean distinctAccess = statementPattern != null && LmdbDistinctCursorSkipSupport.ACCESS_MODE.equals(
 					statementPattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
 			if (idFilter.isEmpty() && !distinctAccess) {
+				// The caller materializes each quad before its next pull, so the cursor may be retained for reuse.
 				return statementPattern == null || statementPattern.getSelectedStatementIndex() == null
-						? statementsInEncounterOrder(subj, pred, obj, context, null, cancellation)
+						? statementsArbitrated(null, subj, pred, obj, context, null, cancellation, true, true, null,
+								true)
 						: statementsUsingIndex(statementPattern, null, null, true, subj, pred, obj, context, null,
 								cancellation);
 			}
@@ -22582,7 +22584,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private final class ReplaySafepointIndexIteration<T> extends IterationWrapper<T>
-				implements IndexReportingIterator {
+				implements IndexReportingIterator, BufferedIteration {
 			private final IndexReportingIterator indexReporter;
 			private final QueryExecutionContext.ReplayCheckpoint checkpoint = QueryExecutionContext
 					.replayCheckpoint();
@@ -22598,6 +22600,12 @@ class LmdbSailStore implements SailStore {
 				// Replay checks only buy promptness; once per row, in hasNext(), is enough.
 				checkpoint.checkpoint();
 				return super.hasNext();
+			}
+
+			/** The checkpoint neither adds nor drops rows, so the source's copied-row count is still exact. */
+			@Override
+			public IntSupplier bufferedRowsSource() {
+				return BufferedIteration.bufferedRowsSource(wrappedIter);
 			}
 
 			@Override

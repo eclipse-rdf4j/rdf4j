@@ -1407,9 +1407,22 @@ abstract class LmdbNativeAggregatePlannerBase {
 					continue;
 				}
 			}
-			ids[size++] = id;
+			// Several default-graph aliases (and an explicit null) select the same physical graph, which is scanned
+			// once.
+			if (!containsId(ids, size, id)) {
+				ids[size++] = id;
+			}
 		}
 		return size == 0 ? ContextConstraint.EMPTY : new ContextConstraint(Arrays.copyOf(ids, size));
+	}
+
+	private static boolean containsId(long[] ids, int size, long id) {
+		for (int i = 0; i < size; i++) {
+			if (ids[i] == id) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	Term compileTerm(Var var, NativePatternField field) {

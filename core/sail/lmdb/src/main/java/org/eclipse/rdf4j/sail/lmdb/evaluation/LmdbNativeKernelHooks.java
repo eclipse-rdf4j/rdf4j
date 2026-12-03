@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelHooks;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelTermKindProof;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentBinding;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.FragmentTelemetry;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.LongPredicateFragment;
@@ -174,8 +175,11 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			for (int i = 0; i < filterHooks.length; i++) {
 				var hook = filterHooks[i];
 				NativeBooleanFilter opened = hook.source.filter.open(scratch);
-				// Page-level proofs may bypass testFilter; their physical coverage is not this recorder's coverage.
-				if (hook.source.filter.pageProof(hook.argSlots) != null) {
+				// Page-level proofs may bypass testFilter; their physical coverage is not this recorder's coverage. A
+				// proof that makes no claim (every outcome possible) can never prune a page, so every row still
+				// reaches the recorder and the population stays complete.
+				KernelTermKindProof proof = hook.source.filter.pageProof(hook.argSlots);
+				if (proof != null && !proof.equals(KernelTermKindProof.unknown())) {
 					opened.incompleteInput();
 				}
 				this.filters[i] = new LmdbNativeKernelBindings.FilterHook(new MaskedFilter(opened,

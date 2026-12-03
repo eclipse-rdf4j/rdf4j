@@ -1020,11 +1020,13 @@ final class NativeSealedProjection {
 			}
 			// A group scope matters where a condition or an assignment inside the group could read a name from
 			// outside it. A statement pattern reads none, and every FILTER, BIND and OPTIONAL condition below is
-			// checked against the names of its own operands only (the rules below), so with a real dictionary the
-			// group flag on these node classes (the parser sets it on every { A } UNION { B } and on each group arm)
-			// does not change what they mean inside a join. A sub-select is a unit of its own and is handled above.
+			// checked against the names of its own operands only (the rules below), so the group flag on these node
+			// classes (the parser sets it on every { A } UNION { B } and on each group arm) does not change what they
+			// mean inside a join. This does not depend on the dictionary: a source without a canonical dictionary
+			// still has to pass the own-origin check above, and the join-key rules below keep refusing object-only
+			// keys there. A sub-select is a unit of its own and is handled above.
 			Class<?> scoped = node.getClass();
-			boolean scopeFreeNode = storeIds && (scoped == StatementPattern.class || scoped == Filter.class
+			boolean scopeFreeNode = (scoped == StatementPattern.class || scoped == Filter.class
 					|| scoped == Union.class || scoped == Join.class || scoped == LeftJoin.class
 					|| scoped == Extension.class || scoped == BindingSetAssignment.class
 					|| scoped == Difference.class || scoped == Service.class);

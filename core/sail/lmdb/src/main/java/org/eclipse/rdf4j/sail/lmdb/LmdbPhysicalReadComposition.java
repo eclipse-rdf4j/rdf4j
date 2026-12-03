@@ -28,7 +28,10 @@ interface LmdbPhysicalReadComposition {
 
 	/** A representable table mask, or zero for repeated/unknown plane bags; never flattens a Combined tree. */
 	default int frontierPlaneMask() {
-		List<PlaneOccurrence> occurrences = planeOccurrences();
+		return planeMask(planeOccurrences());
+	}
+
+	private static int planeMask(List<PlaneOccurrence> occurrences) {
 		if (occurrences.isEmpty() || occurrences.size() > 2) {
 			return 0;
 		}
@@ -43,28 +46,30 @@ interface LmdbPhysicalReadComposition {
 		return mask;
 	}
 
-	private static int combinedPlaneMask(LmdbPhysicalReadComposition left, LmdbPhysicalReadComposition right) {
-		int first = left.frontierPlaneMask();
-		int second = right.frontierPlaneMask();
-		return first == 0 || second == 0 || (first & second) != 0 ? 0 : first | second;
-	}
-
 	record PlaneOccurrence(LmdbPinnedReadTxnSource owner, boolean explicit) {
 	}
 
 	static Optional<LmdbPhysicalReadComposition> union(LmdbPhysicalReadComposition left,
 			LmdbPhysicalReadComposition right) {
-		Optional<PairSummary> first = summary(left);
-		Optional<PairSummary> second = summary(right);
-		return first.isPresent() && second.isPresent() && first.orElseThrow().samePair(second.orElseThrow())
-				? Optional.of(new Combined(left, right, first.orElseThrow(), combinedPlaneMask(left, right)))
-				: Optional.empty();
+		Optional<Inspected> first = inspect(left);
+		Optional<Inspected> second = inspect(right);
+		if (first.isEmpty() || second.isEmpty() || !first.orElseThrow().pair().samePair(second.orElseThrow().pair())) {
+			return Optional.empty();
+		}
+		int firstMask = first.orElseThrow().mask();
+		int secondMask = second.orElseThrow().mask();
+		int mask = firstMask == 0 || secondMask == 0 || (firstMask & secondMask) != 0 ? 0 : firstMask | secondMask;
+		return Optional.of(new Combined(left, right, first.orElseThrow().pair(), mask));
 	}
 
-	private static Optional<PairSummary> summary(LmdbPhysicalReadComposition composition) {
+	/** The pair and plane mask of one input, read from a single walk of its plane occurrences. */
+	record Inspected(PairSummary pair, int mask) {
+	}
+
+	private static Optional<Inspected> inspect(LmdbPhysicalReadComposition composition) {
 		if (composition instanceof Combined combined) {
 			// This immutable summary was authenticated when its children were composed. Liveness is rechecked at use.
-			return Optional.of(combined.pair());
+			return Optional.of(new Inspected(combined.pair(), combined.frontierPlaneMask()));
 		}
 		List<PlaneOccurrence> occurrences = composition.planeOccurrences();
 		if (occurrences.isEmpty()) {
@@ -82,7 +87,7 @@ interface LmdbPhysicalReadComposition {
 				return Optional.empty();
 			}
 		}
-		return Optional.of(pair);
+		return Optional.of(new Inspected(pair, planeMask(occurrences)));
 	}
 
 	record PairSummary(Txn transaction, ValueStore.ReadSnapshot dictionary) {

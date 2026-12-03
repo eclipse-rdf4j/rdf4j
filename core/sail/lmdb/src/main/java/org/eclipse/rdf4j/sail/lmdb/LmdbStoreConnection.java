@@ -54,14 +54,17 @@ import org.eclipse.rdf4j.model.impl.SimpleNamespace;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -1492,7 +1495,12 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		for (Binding binding : bindings) {
 			copy.addBinding(binding.getName(), detachValue(binding.getValue()));
 		}
-		return copy;
+		// The visible mapping alone loses which names the caller supplied (a hidden request carries no visible
+		// binding at all) and the private graph frame; both travel with the input, as in every other Sail.
+		MutableBindingSet preserved = BindingSetOrigin.isTrackedInput(bindings)
+				? BindingSetOrigin.mutableCopy(bindings, copy)
+				: copy;
+		return GraphFrameBindings.preserve(bindings, preserved);
 	}
 
 	private void detachTupleValues(TupleExpr expression) {

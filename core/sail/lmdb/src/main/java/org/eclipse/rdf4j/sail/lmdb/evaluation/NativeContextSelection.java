@@ -125,7 +125,7 @@ final class NativeContextSelection {
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
 			@Override
 			public void meet(StatementPattern pattern) {
-				supported[0] &= supports(pattern.getScope(), pattern.getContextVar(), context, false);
+				supported[0] &= supports(pattern.getScope(), pattern.getContextVar(), context, false, true);
 			}
 
 			@Override
@@ -166,6 +166,15 @@ final class NativeContextSelection {
 	}
 
 	private static boolean supports(Scope scope, Var operand, QueryEvaluationContext context, boolean path) {
+		return supports(scope, operand, context, path, false);
+	}
+
+	/**
+	 * @param aliasesCollapse whether the lowering of this operator requests a physical graph once however many
+	 *                        default-graph aliases select it; see {@code compileContextConstraint}
+	 */
+	private static boolean supports(Scope scope, Var operand, QueryEvaluationContext context, boolean path,
+			boolean aliasesCollapse) {
 		if (context.getActiveGraph() != null && scope == Scope.DEFAULT_CONTEXTS) {
 			// Active graph overrides the lookup operand; the current primitive term still applies that operand.
 			return operand == null;
@@ -204,8 +213,9 @@ final class NativeContextSelection {
 		int physicalDefaults = 0;
 		for (Resource graph : graphs) {
 			if (!ordinaryGraph(graph)) {
-				if (scope == Scope.NAMED_CONTEXTS && graph == null || ++physicalDefaults > 1) {
-					// Scope-only lowering drops named null; several aliases collapse to one physical graph.
+				if (scope == Scope.NAMED_CONTEXTS && graph == null || ++physicalDefaults > 1 && !aliasesCollapse) {
+					// Scope-only lowering drops named null. Several aliases select one physical graph; a lowering
+					// that does not request it once would return its rows once per alias.
 					return false;
 				}
 			}
