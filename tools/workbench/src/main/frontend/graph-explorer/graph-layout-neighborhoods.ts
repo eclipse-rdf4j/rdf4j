@@ -13,7 +13,7 @@
 import {graphNodeDisplayBoxes, graphNodeFootprint, graphNodeSize} from './graph-geometry.ts';
 import {attachedFanUnits, placeAttachedFan, treeEndFans} from './graph-layout-attached-fans.ts';
 import {branchSectors} from './graph-layout-branch-geometry.ts';
-import {arrangeCommunities} from './graph-layout-communities.ts';
+import {arrangeCommunities, refineCommunities} from './graph-layout-communities.ts';
 import {segmentIntersectsBounds} from './graph-curve-collision.ts';
 import {placeFan, type FanPlacement, type Side, type UnitShape} from './graph-layout-fans.ts';
 import {computeGroupedLayout, layoutNeighborhoods} from './graph-layout-groups.ts';
@@ -110,7 +110,7 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
   // fans can be balanced directly; recursively solving those same subtrees adds no new ownership.
   const treeFans = structuralTree && detailed ? treeEndFans(graph) : [];
   const structure = structuralTree ? undefined : inferOrganizeBranches(graph, existingCutLayout);
-  if (!structure && !treeFans.length && (structuralTree || !detailed)) return undefined;
+  if (!structure && !treeFans.length && structuralTree) return undefined;
   // Ownership that puts most of the cards in one branch names no neighbourhoods: there is one, and nothing to set it
   // apart from. How well connected the cards are among themselves can still divide such a graph.
   const lopsided = Boolean(structure?.branches.some(branch => branch.cards.length > graph.nodes.length / 2));
@@ -120,7 +120,7 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
     return clusters.length >= 2 && clusters.reduce((sum, group) => sum + group.length, 0) > graph.nodes.length / 2;
   };
   if (!structure && !treeFans.length && !cohesive(neighborhoods?.groups ?? [])) return undefined;
-  const communities = neighborhoods && cohesive(neighborhoods.groups) ? neighborhoods.groups : undefined;
+  const communities = neighborhoods && cohesive(neighborhoods.groups) ? refineCommunities(graph, neighborhoods.groups, options) : undefined;
   const geometry = layoutScoreGeometry(graph, baseline, options);
   const measure = (positions: Map<string, PointerPosition>) => {
     const nodes = geometry.nodes.map(node => ({...node, ...positions.get(node.entityId)!}));
@@ -188,8 +188,10 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
     }
     return best;
   };
-  if (communities && detailed) {
-    const apart = select(communities, arrangeCommunities(graph, options, neighborhoods!.groups, solve), true);
+  // Not only for a graph small enough for the detailed search below: the larger the graph, the less a reader can
+  // make of it without its communities set apart.
+  if (communities) {
+    const apart = select(communities, arrangeCommunities(graph, options, communities, solve), true);
     if (apart) return apart;
   }
   const owned = structure ? arrangeOwnedNeighborhoods(graph, options, solve, detailed, structure) : undefined;

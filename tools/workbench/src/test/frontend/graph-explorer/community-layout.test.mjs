@@ -15,10 +15,11 @@ import {graphNodeSize} from '../../../main/frontend/graph-explorer/graph-geometr
 import {computeGraphLayout} from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
 import {layoutNeighborhoods} from '../../../main/frontend/graph-explorer/graph-layout-groups.ts';
 import {inferOrganizeBranches} from '../../../main/frontend/graph-explorer/graph-layout-ownership.ts';
-import {labelLengths, links} from './fixtures/layout-lopsided-ownership.mjs';
+import * as lopsided from './fixtures/layout-lopsided-ownership.mjs';
+import * as oversized from './fixtures/layout-oversized-community.mjs';
 
-/** The explored catalogue of the fixture: its links, and cards as wide as the real ones. */
-function catalogue() {
+/** The explored catalogue of a fixture: its links, and cards as wide as the real ones. */
+function catalogue({labelLengths, links}) {
   return {revision: 1,
     nodes: labelLengths.map((length, i) => ({id: 'n' + i, label: ('Card ' + i).padEnd(length, 'x'), kind: 'iri'})),
     edges: links.map(([source, target], i) => ({id: 'e' + i, source: 'n' + source, target: 'n' + target, predicate: 'p', label: 'p'}))};
@@ -43,7 +44,7 @@ function separation(groups, at) {
 }
 
 test('organizing a graph that one branch owns nearly all of sets its communities apart', async () => {
-  const graph = catalogue();
+  const graph = catalogue(lopsided);
   // Ownership names no neighbourhoods here: one branch holds nine cards in ten.
   const largest = Math.max(...inferOrganizeBranches(graph).branches.map(branch => branch.cards.length));
   assert.ok(largest > 0.8 * graph.nodes.length, `the largest branch owns ${largest} of ${graph.nodes.length} cards`);
@@ -54,13 +55,38 @@ test('organizing a graph that one branch owns nearly all of sets its communities
   const apart = separation(communities, graph.nodes.map(node => positions.get(node.id)));
   assert.ok(apart > 0.3, `mean community separation is ${apart.toFixed(3)}`);
 
-  // Whitespace sets the communities apart, and the drawing still fits a view at a readable scale.
+  assertFits(graph, positions, 7000);
+});
+
+test('organizing a graph whose broadest hubs leave most cards connected divides that remainder too', async () => {
+  const graph = catalogue(oversized);
+  const neighborhoods = layoutNeighborhoods(graph).groups;
+  const lump = Math.max(...neighborhoods.map(group => group.length));
+  assert.ok(lump > graph.nodes.length / 2, `without its four broadest hubs, ${lump} of ${graph.nodes.length} cards stay connected`);
+
+  const {refineCommunities} = await import('../../../main/frontend/graph-explorer/graph-layout-communities.ts');
+  const groups = refineCommunities(graph, neighborhoods, {});
+  assert.deepEqual(groups.flat().sort((a, b) => a - b), graph.nodes.map((_, i) => i), 'every card is in one community');
+  const communities = groups.filter(group => group.length > 1);
+  const largest = Math.max(...communities.map(group => group.length));
+  assert.ok(largest <= graph.nodes.length / 4, `the largest community holds ${largest} of ${graph.nodes.length} cards`);
+  // A card whose links all go to one community belongs to it: the cards of a hub stay with the hub.
+  assert.ok(groups.length - communities.length <= 10, `${groups.length - communities.length} cards are on their own`);
+
+  const {positions} = await computeGraphLayout(graph, {mode: 'network', aspectRatio: 1.6});
+  const apart = separation(communities, graph.nodes.map(node => positions.get(node.id)));
+  assert.ok(apart > 0.2, `mean community separation is ${apart.toFixed(3)}`);
+  assertFits(graph, positions, 10000);
+});
+
+/** Whitespace sets the communities apart, and the drawing still fits a view at a readable scale. */
+function assertFits(graph, positions, limit) {
   const boxes = graph.nodes.map(node => ({...positions.get(node.id), ...graphNodeSize(node)}));
   const span = (key, size) => Math.max(...boxes.map(box => box[key] + box[size] / 2)) - Math.min(...boxes.map(box => box[key] - box[size] / 2));
   const width = span('x', 'width'), height = span('y', 'height');
-  assert.ok(Math.max(width / 1.6, height) < 7000, `the drawing spans ${Math.round(width)} by ${Math.round(height)}`);
+  assert.ok(Math.max(width / 1.6, height) < limit, `the drawing spans ${Math.round(width)} by ${Math.round(height)}`);
   for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
     assert.ok(Math.abs(boxes[i].x - boxes[j].x) >= (boxes[i].width + boxes[j].width) / 2 ||
       Math.abs(boxes[i].y - boxes[j].y) >= (boxes[i].height + boxes[j].height) / 2, `cards ${i} and ${j} overlap`);
   }
-});
+}
