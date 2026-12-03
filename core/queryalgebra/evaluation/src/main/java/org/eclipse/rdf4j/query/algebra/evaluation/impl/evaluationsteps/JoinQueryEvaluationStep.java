@@ -253,7 +253,7 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 			eval = bindings -> new MaterializedReplayJoinIterator(leftPrepared, rightPrepared, null, bindings,
 					false, joinAttributes, strategy.getCollectionFactory(), strategy.getQueryExecutionPolicy());
 			join.setAlgorithm(MaterializedReplayJoinIterator.class.getSimpleName());
-		} else if (rightDiscardable && join.isMergeJoin() && context.getComparator() != null) {
+		} else if (rightDiscardable && usesMergeJoin(join, context)) {
 			eval = bindings -> InnerMergeJoinIterator.getInstance(leftPrepared, rightPrepared, bindings,
 					context.getComparator(), context.getValue(join.getOrder().getName()), context,
 					strategy.getQueryExecutionPolicy());
@@ -733,10 +733,28 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 				|| nullableGraphJoinInputs(join, defaultContextScan(context), null) != null) {
 			return "independently evaluated hash join";
 		}
-		if (join.isMergeJoin() && context.getComparator() != null) {
+		if (usesMergeJoin(join, context)) {
 			return "merge join";
 		}
 		return null;
+	}
+
+	/**
+	 * A merge join streams both operands as sorted statement-pattern output. A flag carried by a pre-marked model or a
+	 * cached plan does not prove that: an operand that only advertises an order, such as a rows-only VALUES, is
+	 * evaluated by the ordinary join instead.
+	 */
+	private static boolean usesMergeJoin(Join join, QueryEvaluationContext context) {
+		return join.isMergeJoin() && context.getComparator() != null && isMergeJoinInput(join.getLeftArg())
+				&& isMergeJoinInput(join.getRightArg());
+	}
+
+	private static boolean isMergeJoinInput(TupleExpr expr) {
+		if (expr instanceof StatementPattern) {
+			return true;
+		}
+		return expr instanceof Join nested && nested.isMergeJoin() && isMergeJoinInput(nested.getLeftArg())
+				&& isMergeJoinInput(nested.getRightArg());
 	}
 
 	private static boolean containsDifferenceInCurrentScope(TupleExpr expr) {

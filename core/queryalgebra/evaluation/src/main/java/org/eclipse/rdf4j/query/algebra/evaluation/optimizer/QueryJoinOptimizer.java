@@ -580,6 +580,10 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 				// Reorder the (recursive) join arguments to a more optimal sequence
 				Deque<TupleExpr> orderedJoinArgs = new ArrayDeque<>(joinArgs.size());
+				Map<TupleExpr, Integer> sourcePositions = new IdentityHashMap<>();
+				for (TupleExpr joinArg : joinArgs) {
+					sourcePositions.put(joinArg, sourcePositions.size());
+				}
 
 				// We order all remaining join arguments based on cardinality and
 				// variable frequency statistics
@@ -622,9 +626,11 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						// Recursively optimize join arguments
 						Join parent = (Join) tupleExpr.getParentNode();
 						boolean leftArgument = parent.getLeftArg() == tupleExpr;
+						TupleExpr sourceExpr = tupleExpr;
 						tupleExpr.visit(this);
 						// Optimizing a nested join can replace its root. Retain the actual optimized operand.
 						tupleExpr = leftArgument ? parent.getLeftArg() : parent.getRightArg();
+						sourcePositions.putIfAbsent(tupleExpr, sourcePositions.get(sourceExpr));
 						orderedJoinArgs.addLast(tupleExpr);
 
 						boundVars.addAll(getBindingInfo(tupleExpr).guaranteedOutput);
@@ -639,6 +645,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				// into, IterativeEvaluationOptimizer would hoist it away from that filter. Hoisting single-row tables
 				// to the front stays an experimental reordering. See QueryJoinOptimizerValuesPlacementTest.
 				orderedJoinArgs = placeBindingSetAssignments(orderedJoinArgs, ordinaryEntryBoundVars, experimental);
+				orderedJoinArgs = keepRepresentativeSensitiveOrder(orderedJoinArgs, sourcePositions);
 
 				// Build new join hierarchy
 				TupleExpr priorityJoins = null;
@@ -666,6 +673,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 						supportedOrders = new HashSet<>(supportedOrders);
 						supportedOrders.retainAll(right.getSupportedOrders(tripleSource));
+						retainBoundMergeKeys(supportedOrders, left, right);
 
 						// A merge join is only worthwhile when both arguments are streamed in full and joined once,
 						// and only statement patterns (or nested merge joins) provide the sorted access it needs. If a
@@ -713,6 +721,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 
 						Set<Var> supportedOrders = new HashSet<>(left.getSupportedOrders(tripleSource));
 						supportedOrders.retainAll(right.getSupportedOrders(tripleSource));
+						retainBoundMergeKeys(supportedOrders, left, right);
 
 						Join join = new Join(left, right);
 
@@ -1312,6 +1321,71 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			}
 
 			return ret;
+		}
+
+		/**
+		 * A join row keeps the value of the operand that comes first when two operands bind a variable to RDF-equal but
+		 * distinct terms, such as "x"@EN and "x"@en. Reordering two operands that can both supply such terms would
+		 * change which term, and so what a later LANG or STR would see. Only rows supplied by the query itself can
+		 * differ this way: two VALUES tables with a shared variable, or a rows-only source whose columns cannot be
+		 * inspected. Such operands keep their source order; every other operand stays free to move.
+		 */
+		private Deque<TupleExpr> keepRepresentativeSensitiveOrder(Deque<TupleExpr> orderedJoinArgs,
+				Map<TupleExpr, Integer> sourcePositions) {
+			if (orderedJoinArgs.size() < 2) {
+				return orderedJoinArgs;
+			}
+			boolean sensitive = false;
+			for (TupleExpr arg : orderedJoinArgs) {
+				if (arg instanceof BindingSetAssignment) {
+					sensitive = true;
+					break;
+				}
+			}
+			if (!sensitive) {
+				return orderedJoinArgs;
+			}
+			List<TupleExpr> remaining = new ArrayList<>(orderedJoinArgs);
+			Deque<TupleExpr> result = new ArrayDeque<>(remaining.size());
+			while (!remaining.isEmpty()) {
+				TupleExpr chosen = null;
+				for (TupleExpr candidate : remaining) {
+					boolean blocked = false;
+					for (TupleExpr other : remaining) {
+						if (other != candidate && precedesInSource(other, candidate, sourcePositions)
+								&& representativesMayDiffer(other, candidate)) {
+							blocked = true;
+							break;
+						}
+					}
+					if (!blocked) {
+						chosen = candidate;
+						break;
+					}
+				}
+				if (chosen == null) {
+					return orderedJoinArgs;
+				}
+				remaining.remove(chosen);
+				result.addLast(chosen);
+			}
+			return result;
+		}
+
+		private boolean precedesInSource(TupleExpr first, TupleExpr second, Map<TupleExpr, Integer> sourcePositions) {
+			Integer firstPosition = sourcePositions.get(first);
+			Integer secondPosition = sourcePositions.get(second);
+			return firstPosition != null && secondPosition != null && firstPosition < secondPosition;
+		}
+
+		private boolean representativesMayDiffer(TupleExpr first, TupleExpr second) {
+			boolean firstOpaque = first instanceof BindingSetAssignment a && !a.hasRepeatableBindingSets();
+			boolean secondOpaque = second instanceof BindingSetAssignment b && !b.hasRepeatableBindingSets();
+			if (firstOpaque || secondOpaque) {
+				return true;
+			}
+			return first instanceof BindingSetAssignment && second instanceof BindingSetAssignment
+					&& !Collections.disjoint(first.getBindingNames(), second.getBindingNames());
 		}
 
 		private Deque<TupleExpr> placeBindingSetAssignments(Deque<TupleExpr> orderedJoinArgs,
@@ -2791,6 +2865,21 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				return result;
 
 			}
+		}
+
+		/**
+		 * A merge join compares the key of every row on both sides, so each row must carry a value for it. A variable
+		 * that is only possibly bound, such as the graph variable of a pattern that can also match default-graph
+		 * statements, is not a complete key: a row without it is compatible with every row on the other side, which the
+		 * sorted merge cannot reproduce.
+		 */
+		private void retainBoundMergeKeys(Set<Var> supportedOrders, TupleExpr left, TupleExpr right) {
+			if (supportedOrders.isEmpty()) {
+				return;
+			}
+			Set<String> leftBound = getBindingInfo(left).guaranteedOutput;
+			Set<String> rightBound = getBindingInfo(right).guaranteedOutput;
+			supportedOrders.removeIf(key -> !leftBound.contains(key.getName()) || !rightBound.contains(key.getName()));
 		}
 
 		/**

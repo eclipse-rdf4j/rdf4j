@@ -9133,3 +9133,33 @@ GH-6189) expect that a variable which an EXISTS sub-select does not project is s
 made such a variable fresh on September 28 (`BindingAssignerOptimizer.substituteInScope`,
 `ExistsSubSelectScopeTest` in the memory module). The two contracts exclude each other and both are the
 owner's. Nothing was changed.
+
+`JoinRepresentativeRouteDiagnosticTest` and `ValuedProducerFixedOutputFactsTest` (item 3, 8 cases; five
+fixed by a subagent, reviewed and merged):
+
+- A merge join was selected on a key that one operand does not bind in every row: a constant-flagged
+  variable without a value, and the graph variable of a pattern that also matches default-graph
+  statements. `QueryJoinOptimizer.retainBoundMergeKeys` keeps a key only when both operands guarantee it.
+- `JoinQueryEvaluationStep` ran a merge join that was marked on the model although an operand was not
+  a statement pattern or a merge join of statement patterns, which is the optimizer's own rule for
+  selecting one. It checks that rule now and evaluates such a join as an ordinary join.
+- Where both rows of a hash join carry equal but distinct terms (`"x"@EN` and `"x"@en`), the joined row
+  kept the probe row's term, so the answer depended on which input was hashed. It keeps the left row's
+  term, as the nested loop does. The optimizer keeps the written order of two VALUES tables that share
+  a variable and of a rows-only assignment it cannot inspect, since swapping them changes which term a
+  later `LANG` sees.
+- One assertion of the test contradicted the next (two rows expected, then compared with a list of one).
+
+Still red in that class, three cases, not changed:
+
+- Two ask that a merge join over a source whose comparator ties distinct terms (`"01"^^xsd:integer` and
+  `"1"^^xsd:integer`) or separates equal ones (`"x"@EN` before `"x"@en`) returns the rows of the nested
+  loop. `InnerMergeJoinIterator` takes a tie for term equality and finds runs of equal keys with
+  `equals`. The first half can be repaired in the iterator (pair the rows of a tied run only when the
+  keys are equal terms); the second cannot be repaired there at all, because a merge never sees two rows
+  that the order puts apart. `TripleSource.getComparator` promises "the order of values in the store",
+  and the LMDB store orders by its own value ids, where a tie is identity. So the question is whether a
+  source may hand out a comparator that disagrees with term equality. That is a contract decision.
+- One expects a rows-only VALUES to keep its place in the join order. `PreparedValuesSnapshot` captures
+  such an assignment into a list before any optimizer runs (November 25), after which it is an ordinary
+  VALUES and is placed by cost. Either the test is outdated or VALUES placement has to be constrained.

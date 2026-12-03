@@ -374,7 +374,8 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	}
 
 	private MutableBindingSet merge(BindingSet probe, BindingSet buildRow) {
-		if (rightBindings == null || rightBindings.isEmpty()) {
+		boolean hasInheritedBindings = rightBindings != null && !rightBindings.isEmpty();
+		if (!hasInheritedBindings && !buildIsLeft) {
 			return merge(bsMaker.apply(probe), buildRow);
 		}
 		MutableBindingSet result = bsMaker.apply(probe);
@@ -385,8 +386,13 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 				continue;
 			}
 			Value current = result.getValue(name);
-			if (current == null || inheritedOnly(probe, !buildIsLeft, name, current)
-					&& bindingContract.canProduceLocally(buildIsLeft, name)) {
+			// Where both rows carry RDF-equal but distinct terms, the joined row keeps the left row's term whichever
+			// input was hashed, exactly as the nested loop and the merge join do. A left value that is only the
+			// inherited ambient binding still yields to the right row's local output.
+			if (current == null
+					|| buildIsLeft && current != candidate && !inheritedOnly(buildRow, true, name, candidate)
+					|| inheritedOnly(probe, !buildIsLeft, name, current)
+							&& bindingContract.canProduceLocally(buildIsLeft, name)) {
 				result.setBinding(name, candidate);
 				addedNames.add(name);
 			}

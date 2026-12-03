@@ -103,7 +103,8 @@ class JoinRepresentativeRouteDiagnosticTest {
 
 		assertThat(rawJoinRows).hasSize(2);
 		assertThat(rawFilteredRows).hasSize(1);
-		assertThat(fullRows).hasSize(2);
+		// The full pipeline must keep the filter's effect: the same single row as the unoptimized filtered join.
+		assertThat(fullRows).hasSize(1);
 		assertThat(representatives(fullRows, upper, lower))
 				.containsExactlyElementsOf(representatives(rawFilteredRows, upper, lower));
 		assertThat(fullyOptimizedJoin.getAlgorithmName()).isEqualTo("JoinIterator");
@@ -520,6 +521,23 @@ class JoinRepresentativeRouteDiagnosticTest {
 		assertThat(optimizedJoin.getLeftArg()).isInstanceOf(StatementPattern.class);
 		assertThat(optimizedJoin.getRightArg()).isInstanceOf(BindingSetAssignment.class);
 		assertThat(optimizedValues).containsExactlyElementsOf(ordinary);
+	}
+
+	@Test
+	void anAssignmentWhoseRowsWereNotInspectedKeepsItsSourcePositionInTheJoinOptimizer() {
+		Literal lower = VF.createLiteral("label", "en");
+		IRI predicate = VF.createIRI("urn:join:opaque-source-order");
+		StatementPattern pattern = statementPattern(predicate);
+		pattern.setCardinality(100.0d);
+		BindingSetAssignment opaque = opaqueUnorderedAssignment(lower);
+		opaque.setResultSizeEstimate(1.0d);
+		TupleExpr plan = new QueryRoot(new Join(pattern, opaque));
+
+		new QueryJoinOptimizer(new EvaluationStatistics()).optimize(plan, null, EmptyBindingSet.getInstance());
+
+		// Its rows may carry undeclared columns, so no operand may be moved across it: a join row keeps the term
+		// of the operand that comes first.
+		assertThat(joinLeaves(firstJoin(plan))).containsExactly(pattern, opaque);
 	}
 
 	@Test
