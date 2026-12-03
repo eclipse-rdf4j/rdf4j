@@ -9361,25 +9361,25 @@ or loosened. Workspace `ten`, 4 GB heap, Sonnet subagents on narrow clusters und
       identity, repriced locally), a forced compatible child that must bind and open, a forced
       independent hash child that must end in a replacement or the ordinary sort, exact sequences
       with a unique tie-breaker for full drain and Slice, replay with a changed access identity.
-- [ ] M3. Answers before estimates: request binding against a VALUES block of the same variable;
+- [ ] M3. (partly) Answers before estimates: request binding against a VALUES block of the same variable;
       (EXISTS over a sub-select under VERSION 1.2 is excluded, see the Decision Log); merge join over a
       comparator that disagrees with term equality; rows-only VALUES placement. Evaluation and
       MemoryStore modules at zero red.
-- [ ] M4. The native projection boundary: a refusal census of the red cases; per refusal reason the
+- [ ] M4. (census done, no case fixed) The native projection boundary: a refusal census of the red cases; per refusal reason the
       sealed proof is widened (shape matrix first) or the route assertion is rewritten.
-- [ ] M5. The remaining LMDB red families to zero: sealed refusals (ORDER below a projection, lexical
+- [ ] M5. (partly) The remaining LMDB red families to zero: sealed refusals (ORDER below a projection, lexical
       OPTIONAL), the guard-less graph slot, IR aggregate route counters and FILTER feedback,
       feedback before provider publication, format-6 fixtures, golden digests, legacy predicate
       domain, flaky cases.
 - [x] M6. One record per physical candidate: offered, priced, retained, bound, opened, with the
       reason at the step where it stopped, readable from the explanation.
-- [x] M7. Attributed comparison (review, piece 2): stock RDF4J, a matched greedy search, the bounded
+- [x] M7. (enumeration varied; estimates and cost not varied separately) Attributed comparison (review, piece 2): stock RDF4J, a matched greedy search, the bounded
       search and exact search over the same candidates; estimates, enumeration and cost varied one
       at a time; planning, first row and full drain timed separately; rows checked independently.
-- [ ] M8. The three join-search remainders: the Frontier estimate for continued recipes (44% of
+- [ ] M8. (default mode measured, opt-in work clock; the other two not started) The three join-search remainders: the Frontier estimate for continued recipes (44% of
       appends fall back today), a staged AUTO policy with a ceiling that does not follow a wrong
       incumbent estimate, a nested right operand under a required sequence.
-- [ ] M9. Qualification of the default against stock (review, piece 3): cold and prepared, ordinary
+- [ ] M9. (basic graph patterns only; recommendation written) Qualification of the default against stock (review, piece 3): cold and prepared, ordinary
       LMDB first, then native B-tree and adjacency; held-out data and query families; p50, p95 and
       the worst cases with timeouts in the denominator. Ends in a written recommendation.
 - [ ] M10. Whole-module runs of the three modules on the final tree, evidence, memory note, handoff.
@@ -9536,7 +9536,78 @@ stopped search that repeats do not continue, the per-row cost of the ordinary ev
 the campaign does not cover (OPTIONAL, paths, aggregates, ORDER BY with LIMIT, a real graph, a
 quiet machine). The second half of M9, the qualification on those shapes, was not run.
 
-(more as the milestones land)
+M6. `LmdbSelectedProgramAccountTest` counts, on the held-out workload with the native engine, every
+node for which the plan selected a physical program: 136 selections of row, sort, DISTINCT and GROUP
+programs. All but 18 carried the recipe that opened. The 18 were row programs of a projection under
+a sort or a DISTINCT, where the enclosing operator reads the scans itself. The audit of M2 now writes
+`nativeSelectedProgramOutcome` on such a node (the enclosing operator and its recipe, or the path
+the native engine recorded, or that nothing opened it); the test requires one of the three accounts
+for every selection.
+
+M3 and M5, what the agents and I settled after M1 (each merged after review and a run against the
+whole-module red list; status files in the research directory):
+
+- A wrong answer in the core merge join: `InnerMergeJoinIterator` joined `"01"^^xsd:integer` with
+  `"1"^^xsd:integer` because the order comparator ties them (`5f89717a42`). The opposite case, a
+  comparator that separates equal terms (`"x"@EN`, `"x"@en`), cannot be repaired in the iterator.
+  Two LMDB tests of November 4 ask that a literal object key does not use a merge join at all and
+  only a predicate key does; nothing implements that admission rule. Open, an owner decision about
+  how a source certifies the keys its order is good for.
+- Request bindings (`77c8f0eea9`): a hidden request value no longer fills a name that a UNION arm or
+  an OPTIONAL right side owns, and a value fixed by an outer VALUES no longer enters a sub-select
+  that hides the name. A third change, carrying local names without a value through the hash join
+  merge, made the ordinary evaluator's origin facts differ from the native engine's on two shapes of
+  the sealed shape matrix and was left out; its test stays red. `SELECT ?x WHERE {}` with `?x` bound
+  by the request stays red too: the test wants an empty row, and three green tests want the request
+  value exported over an empty group with a VALUES in it.
+- LMDB, fixed: the null marker in the native lexical OPTIONAL cursor (a defect), the hosted root
+  that did not record its route (a defect), and about 60 outdated tests (hand-built graph patterns
+  without the guard production installs, domain reads outside a pinned planning read, numeric
+  epochs instead of paired reads, fixtures below the break-even of a cost-based dispatch, plans
+  asserted under a search the clock stops).
+- LMDB, tried and withdrawn: degrading the learned services when a commit went through and an
+  exception followed made three provider tests green and
+  `LmdbDeferredFilterBoundaryControlTest#deferredFacadeBatchCannotPublishAfterAnUnsettledNativeCommit`
+  red (`980e975071`). The two contracts disagree about what that path may publish.
+- LMDB, diagnosed and open: eight tests need feedback observed before the providers are published
+  to survive publication (there is no buffer, and a read opened before is not current after); a
+  completed FILTER receipt of a typed physical root is published with `rootComplete=false` because
+  nothing owns the root until the chain ends; a GROUP inside a UNION arm runs as a generic island
+  and publishes before the first row; a worker cannot bind a generic island, so a NOT EXISTS over a
+  materialized MINUS is not forkable; `LmdbIndependentFiniteAnchorJoinPlanningTest` shows a bridge
+  priced by the average out-degree where six subjects have 255 edges each; the reflexive path
+  estimate puts a zero-length path first; the finite value anchor of a filter needs a pass estimate
+  that the tests' reads do not get; legacy stores at a 32 MiB budget cannot rebuild their Frontier
+  statistics. Each is in a status file with file and line.
+
+A regression of my own, found by the last whole-module run and not by the targeted ones: the ORDER
+outcome record of M2 read telemetry from the step's expression, and steps built without one threw
+(eight cases; `e6eda3eba0`). The classes that build a row step by hand were not in the selection I
+ran after M2.
+
+### Outcomes & Retrospective (completion plan)
+
+Zero red was not reached. Counts on the last commit (`77c8f0eea9`), whole modules:
+
+- evaluation: FINAL_EVAL.
+- MemoryStore: FINAL_MEM.
+- LMDB: FINAL_LMDB.
+
+What is left is no longer a list of unexamined failures. The largest group is still the projection
+boundary: about 130 cases assert a native route for queries the sealed proof refuses, a third of
+them by rules that were decided (empty rows, evaluation scope, API inputs). The second is route
+counters and ids that moved with `437fd596ea` (65 cases, not worked on). Nine cases wait for the
+SPARQL 1.2 context solution, eight for a feedback buffer, three for a merge-key certificate.
+
+The comparison with upstream main is the result that matters most and was not expected: on held-out
+basic graph patterns the branch's planner returns the same answers and is slower everywhere, by
+planning time first. The report is `.agent/research/GH-0000-completion-2026-12-03/campaign/REPORT.md`.
+
+Not done: proof work for the boundary family (M4), the route-counter family, the Frontier estimate
+for continued recipes and the nested required sequence (M8), the comparison on OPTIONAL, paths,
+aggregates and ORDER BY and with estimates and cost varied separately (M7, M9).
+
+(end of the completion plan)
 
 ### Decision Log
 
