@@ -9524,8 +9524,8 @@ four arms of the branch; report with the table in
   one, and reached 2.2 s for a query that runs 4 ms: the allowance follows the incumbent's estimate.
 - Repeats are 1.8 to 2.7 times slower on the native engines and 4.3 to 6.8 times on the ordinary one.
 - Queries with one possible plan separate planner from evaluator: the ordinary evaluator of this
-  branch spends 2.2 to 2.6 times stock's time per row; the native engines scan on par and lose 1 to
-  1.5 ms per query on the plan cache path.
+  branch spends 2.2 to 2.6 times stock's time per row; the native engines are close to stock on
+  scans and lookups.
 - A 20 ms ceiling on planning removes the tail and makes repeats worse (57 ms of planning instead
   of 2.7), because every repeat continues the stopped search.
 

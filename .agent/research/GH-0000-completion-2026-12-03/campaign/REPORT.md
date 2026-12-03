@@ -72,21 +72,22 @@ Reading the table:
 
 Queries whose plan no optimizer can change (a scan, a lookup, a count), repeats, 106 thousand statements:
 
-| query | rows | stock, ordinary | branch, ordinary | stock, adjacency | branch, adjacency | branch, native |
-|---|---|---|---|---|---|---|
-| `?s ?p ?o` | 106,289 | 35.7 ms | 93.0 ms | 59.6 ms | 63.6 ms | 58.0 ms |
-| `?a knows ?b` | 57,132 | 17.7 ms | 38.9 ms | 21.1 ms | 31.2 ms | 28.7 ms |
-| `person1 knows ?b` | 23 | 0.20 ms | 1.39 ms | 0.77 ms | 2.04 ms | 1.87 ms |
-| `person1 knows ?b . ?b livesIn ?c` | 23 | 0.56 ms | 1.97 ms | 0.84 ms | 2.32 ms | 4.29 ms |
-| `COUNT` over `?a knows ?b` | 1 | 9.96 ms | 16.4 ms | 4.23 ms | 1.90 ms | 4.87 ms |
+| query | rows | stock, ordinary | branch, ordinary | stock, native | branch, native | stock, adjacency | branch, adjacency |
+|---|---|---|---|---|---|---|---|
+| `?s ?p ?o` | 106,289 | 35.7 ms | 93.0 ms | 53.2 ms | 58.0 ms | 59.6 ms | 63.6 ms |
+| `?a knows ?b` | 57,132 | 17.7 ms | 38.9 ms | 25.7 ms | 28.7 ms | 21.1 ms | 31.2 ms |
+| `person1 knows ?b` | 23 | 0.20 ms | 1.39 ms | 2.32 ms | 1.87 ms | 0.77 ms | 2.04 ms |
+| `person1 knows ?b . ?b livesIn ?c` | 23 | 0.56 ms | 1.97 ms | 13.1 ms | 4.29 ms | 0.84 ms | 2.32 ms |
+| `COUNT` over `?a knows ?b` | 1 | 9.96 ms | 16.4 ms | 2.35 ms | 4.87 ms | 4.23 ms | 1.90 ms |
 
 (The branch's ordinary column is the arm without search; the plan is the same.)
 
 - On the ordinary engine a row costs the branch 2.2 to 2.6 times what it costs stock, whatever the plan. That is
   the evaluator, not the planner.
-- On the native engines a scan is on par (58 to 64 ms against 60) and the larger scans are up to 1.5 times
-  slower; a point lookup takes 1.9 to 2.3 ms against 0.8, of which 1.3 to 1.5 ms is the planning path on a plan
-  cache hit (0.5 ms on stock).
+- On the native engines the two trees are close on these queries: scans within 10 to 50%, lookups between
+  faster and 2.7 times slower depending on the arm. The stock native column was measured while a test suite ran
+  next to it and its small numbers are noisy (13 ms for a two-pattern lookup). A plan cache hit costs the branch
+  1.3 to 1.5 ms of planning path where stock spends 0.5 to 1.
 - Planning in the default mode, by phase (median over the held-out queries, `explain`, ordinary / native): search
   8 / 6 ms for 15 units of search work, materialization of the plan 3.9 / 2.9 ms, cache 0.7 / 0.5 ms, and 7 / 4 ms
   outside the planner. Exact search costs 12 to 15 ms for three patterns, 41 to 97 for four, 146 to 606 for five
