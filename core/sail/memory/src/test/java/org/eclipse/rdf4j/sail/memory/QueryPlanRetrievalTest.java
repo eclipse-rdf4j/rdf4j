@@ -364,6 +364,9 @@ public class QueryPlanRetrievalTest {
 		try (SailRepositoryConnection connection = sailRepository.getConnection()) {
 			TupleQuery query = connection.prepareTupleQuery(sparql);
 			String actual = query.explain(Explanation.Level.Optimized).toString();
+			// UNION B never binds ?o2, so the pushed-down ?o2 IN (...) can only reject its rows. FilterOptimizer
+			// replaces that branch by an empty VALUES (GH-6189); assertSpecificScopeResultBags above proves the
+			// bag is unchanged, including with a matching named-graph row for the pruned branch.
 			assertExplainTextEqualsIgnoringAnnotations(actual, """
 					Projection
 					╠══ ProjectionElemList
@@ -374,7 +377,7 @@ public class QueryPlanRetrievalTest {
 					║     ProjectionElem "g"
 					╚══ LeftJoin (LeftJoinIterator)
 					      Compare (>)
-					      ╠══ PinnedFunctionCall (http://www.w3.org/2005/xpath-functions#string-length)
+					      ╠══ Prepared (http://www.w3.org/2005/xpath-functions#string-length)
 					      ║     Str
 					      ║        Var (name=x)
 					      ╚══ ValueConstant (value="3"^^<http://www.w3.org/2001/XMLSchema#integer>)
@@ -413,20 +416,7 @@ public class QueryPlanRetrievalTest {
 					         │     ValueConstant (value="3"^^<http://www.w3.org/2001/XMLSchema#integer>)
 					         │     ValueConstant (value="4"^^<http://www.w3.org/2001/XMLSchema#integer>)
 					         │     ValueConstant (value="5"^^<http://www.w3.org/2001/XMLSchema#integer>)
-					         └── Filter (new scope)
-					            ╠══ Compare (!=)
-					            ║     Var (name=g)
-					            ║     ValueConstant (value=http://example.com/Bad)
-					            ╚══ Filter
-					               ├── Compare (!=)
-					               │     Var (name=o)
-					               │     ValueConstant (value="42"^^<http://www.w3.org/2001/XMLSchema#integer>)
-					               └── Graph
-					                  ╠══ Var (name=g)
-					                  ╚══ StatementPattern (resultSizeEstimate=0)
-					                        s: Var (name=s)
-					                        p: Var (name=_const_2, value=http://example.com/r, anonymous)
-					                        o: Var (name=o)
+					         └── BindingSetAssignment ([]) (new scope)
 					      Filter
 					      ╠══ Var (name=hasX)
 					      ╚══ Extension

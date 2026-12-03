@@ -54,9 +54,18 @@ public class FilterInValuesRewriteRegressionTest {
 					.as(testCase.id() + " empty IN may fold to an empty algebra result")
 					.contains("EmptySet");
 		} else {
+			// b89b1fcca6 stopped introducing a leading VALUES anchor for FILTER IN: it would become a local binding
+			// and could replace the statement producer's observable representative. The FILTER stays authoritative.
 			assertThat(optimizedPlan)
-					.as(testCase.id() + " should expose a VALUES semijoin anchor")
-					.contains("BindingSetAssignment");
+					.as(testCase.id() + " must keep the IN filter instead of introducing a VALUES anchor")
+					.contains("Filter")
+					.doesNotContain("BindingSetAssignment");
+			// A one-element IN is normalised to an equality test before this point, longer lists stay an IN.
+			assertThat(optimizedPlan)
+					.as(testCase.id() + " must still test membership in the listed constants")
+					.satisfiesAnyOf(plan -> assertThat(plan).contains("ListMemberOperator"),
+							plan -> assertThat(plan).contains("Compare (=)"),
+							plan -> assertThat(plan).contains("SameTerm"));
 		}
 	}
 
