@@ -198,7 +198,8 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 			}
 		}
 		if (sharedSortedBindingNamesCache != null) {
-			this.activeBindingMask = toCopy.bindingNames == names ? toCopy.activeBindingMask
+			this.activeBindingMask = toCopy.bindingNames == names && toCopy.sharedSortedBindingNamesCache != null
+					? toCopy.activeBindingMask
 					: calculateActiveBindingMask();
 		}
 		assert !this.empty || size() == 0;

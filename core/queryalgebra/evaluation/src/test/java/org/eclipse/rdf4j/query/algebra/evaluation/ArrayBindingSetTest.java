@@ -362,6 +362,48 @@ public class ArrayBindingSetTest {
 	}
 
 	@Test
+	void copyingToTrackedLayoutInitializesMaskForSharedNames() {
+		String[] names = { "first", "second" };
+		ArrayBindingSet source = new ArrayBindingSet(names);
+		source.setBinding("second", vf.createIRI("urn:second"));
+		var context = new ArrayBindingBasedQueryEvaluationContext(
+				new QueryEvaluationContext.Minimal(vf.createLiteral("now"), null, null), names, null);
+
+		ArrayBindingSet copied = context.createBindingSet(source);
+		assertEquals(Set.of("second"), copied.getBindingNames());
+		assertEquals(List.of("second"), copied.getSortedBindingNames());
+	}
+
+	@Test
+	void copyingDeserializedRowRefreshesMaskAfterUntrackedWrites() throws Exception {
+		String[] names = { "first", "second" };
+		var context = new ArrayBindingBasedQueryEvaluationContext(
+				new QueryEvaluationContext.Minimal(vf.createLiteral("now"), null, null), names, null);
+		ArrayBindingSet original = context.createBindingSet();
+		original.setBinding("first", vf.createIRI("urn:first"));
+		ArrayBindingSet restored;
+		String[] restoredNames;
+		try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+				ObjectOutputStream output = new ObjectOutputStream(bytes)) {
+			output.writeObject(names);
+			output.writeObject(original);
+			output.flush();
+			try (ObjectInputStream input = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+				restoredNames = (String[]) input.readObject();
+				restored = (ArrayBindingSet) input.readObject();
+			}
+		}
+		restored.removeBinding("first");
+		restored.setBinding("second", vf.createIRI("urn:second"));
+		var restoredContext = new ArrayBindingBasedQueryEvaluationContext(
+				new QueryEvaluationContext.Minimal(vf.createLiteral("now"), null, null), restoredNames, null);
+
+		ArrayBindingSet copied = restoredContext.createBindingSet(restored);
+		assertEquals(Set.of("second"), copied.getBindingNames());
+		assertEquals(List.of("second"), copied.getSortedBindingNames());
+	}
+
+	@Test
 	public void serializationRoundTripWithoutSharedSortedNamesCachePreservesBindings() throws Exception {
 		ArrayBindingSet bindings = populatedBindingSet(new ArrayBindingSet("z", "a", "unbound"));
 
