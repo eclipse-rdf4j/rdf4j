@@ -497,7 +497,8 @@ class LmdbNativeBoundaryFirstAssociationTest {
 
 	private StatementPattern pattern(String predicate, String name) {
 		return new StatementPattern(new Var("s"),
-				new Var("_" + predicate, repository.getValueFactory().createIRI(EX, predicate)), new Var(name));
+				Var.of("_" + predicate, repository.getValueFactory().createIRI(EX, predicate), true, true),
+				new Var(name));
 	}
 
 	private static TupleExpr project(TupleExpr body, List<String> names) {

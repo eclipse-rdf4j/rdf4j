@@ -478,7 +478,7 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 		TupleExpr island = genericValues("g");
 		TupleExpr body = islandOnLeft ? new Join(island, anchor) : new Join(anchor, island);
 		StatementPattern scan = new StatementPattern(new Var("b"),
-				new Var("_bPredicate", repository.getValueFactory().createIRI(EX, "b")), new Var("n"));
+				Var.of("_bPredicate", repository.getValueFactory().createIRI(EX, "b"), true, true), new Var("n"));
 		assertThat(scan.getSupportedOrders(source)).contains(scan.getSubjectVar());
 		scan.setOrder(scan.getSubjectVar());
 		body = new Join(new Join(body, scan), anchorPattern("tail"));
@@ -499,8 +499,8 @@ class LmdbNativeFinalTupleResultOrderContractTest {
 	}
 
 	private StatementPattern anchorPattern(String name) {
-		return new StatementPattern(new Var("_anchor", repository.getValueFactory().createIRI(EX, "anchor")),
-				new Var("_aPredicate", repository.getValueFactory().createIRI(EX, "a")), new Var(name));
+		return new StatementPattern(Var.of("_anchor", repository.getValueFactory().createIRI(EX, "anchor"), true, true),
+				Var.of("_aPredicate", repository.getValueFactory().createIRI(EX, "a"), true, true), new Var(name));
 	}
 
 	private Distinct genericValues(String name) {
