@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.workbench.RepositoryServlet;
 import org.eclipse.rdf4j.workbench.base.AbstractRepositoryServlet;
 import org.eclipse.rdf4j.workbench.base.WorkbenchViewRegistry;
 import org.eclipse.rdf4j.workbench.commands.ConfigServlet;
+import org.eclipse.rdf4j.workbench.commands.ExploreServlet;
 import org.eclipse.rdf4j.workbench.commands.QueryServlet;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.exceptions.MissingInitParameterException;
@@ -112,6 +113,12 @@ public class ProxyRepositoryServlet extends AbstractRepositoryServlet {
 		}
 		if (pathInfo != null && !pathInfo.isEmpty() && !"/".equals(pathInfo) && servlet == null) {
 			throw new BadRequestException("Unconfigured path: " + pathInfo);
+		}
+		if (Boolean.TRUE.equals(req.getAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE))
+				&& (servlet == null || !("/query".equals(route) && servlet.getClass() == QueryServlet.class
+						|| "/explore".equals(route) && servlet.getClass() == ExploreServlet.class))) {
+			resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
 		}
 		boolean sessionBacked = !Boolean.FALSE.equals(
 				req.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE));

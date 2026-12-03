@@ -407,6 +407,29 @@ class WorkbenchGatewayTest {
 		return gateway;
 	}
 
+	@Test
+	void expiredCancellationCannotReachAnOverlappingConnectionRoute() throws Exception {
+		TestWorkbenchGateway gateway = policyGateway(policy("server,query"), "/repo/query");
+		try {
+			MockHttpServletRequest request = request("POST", "/workbench/repo/query", "/repo/query");
+			request.addParameter("action", "cancel-query");
+			request.addParameter("workbench-server", "https://default.example/rdf4j-server");
+			request.setAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE, Boolean.TRUE);
+			MockHttpServletResponse denied = new MockHttpServletResponse();
+			gateway.service(request, denied);
+			assertThat(denied.getStatus()).isEqualTo(HttpServletResponse.SC_FORBIDDEN);
+			assertThat(denied.getCookies()).isEmpty();
+			assertThat(request.getSession(false)).isNull();
+
+			request.removeAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE);
+			MockHttpServletResponse allowed = new MockHttpServletResponse();
+			gateway.service(request, allowed);
+			assertThat(allowed.getRedirectedUrl()).isEqualTo("/workbench");
+		} finally {
+			gateway.destroy();
+		}
+	}
+
 	private static org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy policy(String menuItems) {
 		return org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy.fromProperties(policyProperties(menuItems),
 				java.util.Set.of());

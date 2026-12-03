@@ -12,7 +12,9 @@
 package org.eclipse.rdf4j.workbench.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.nio.file.Files;
@@ -40,6 +42,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockFilterConfig;
@@ -234,20 +237,68 @@ class WorkbenchCsrfFilterTest {
 
 	@Test
 	void expiredBindingRejectsTheEchoAndIsReplacedOnASafePage() throws Exception {
-		TokenState state = tokenState(filter(context, START), request("GET"));
-		WorkbenchCsrfFilter expired = filter(context, Clock.offset(START, Duration.ofMinutes(30)));
-		MockHttpServletRequest stale = post(state);
+		MockServletContext node = context("expiring-binding", key(1), false);
+		MockHttpServletRequest originalPage = request(node, "GET");
+		TokenState state = tokenState(filter(node, START), originalPage);
+		WorkbenchCsrfFilter expired = filter(node, Clock.offset(START, Duration.ofMinutes(30)));
+		MockHttpServletRequest stale = post(node, state);
 		stale.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
 
 		assertDenied(expired, stale);
 
-		MockHttpServletRequest freshPage = request("GET");
+		MockHttpServletRequest freshPage = request(node, "GET");
 		freshPage.setCookies(state.cookies());
 		TokenState renewed = tokenState(expired, freshPage);
 		assertThat(renewed.binding().getValue()).isNotEqualTo(state.binding().getValue());
-		MockHttpServletRequest fresh = post(renewed);
+		MockHttpServletRequest fresh = post(node, renewed);
 		fresh.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, renewed.token());
 		assertAllowed(expired, fresh);
+		assertThat(fresh.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE))
+				.as("a refreshed browser can cancel an operation started before expiry")
+				.isEqualTo(originalPage.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE));
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "/test/query,cancel-query", "/test/query,cancel-explain", "/test/explore,cancel-query" })
+	void anExpiredBindingOnlyAuthorizesCancellation(String route, String action) throws Exception {
+		MockServletContext node = context("expiring-cancellation", key(1), false);
+		MockHttpServletRequest page = request(node, "GET");
+		TokenState original = tokenState(filter(node, START), page);
+		WorkbenchCsrfFilter expired = filter(node, Clock.offset(START, Duration.ofMinutes(30)));
+		MockHttpServletRequest cancellation = cancellation(node, original, route, action);
+		MockHttpServletResponse accepted = assertAllowed(expired, cancellation);
+		assertThat(accepted.getCookies()).isEmpty();
+		assertThat(cancellation.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE))
+				.isEqualTo(page.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE));
+
+		MockHttpServletRequest crossOrigin = cancellation(node, original, route, action);
+		crossOrigin.addHeader("Origin", "https://elsewhere.example");
+		MockHttpServletRequest write = cancellation(node, original, "/test/delete", action);
+		MockHttpServletRequest ambiguous = cancellation(node, original, route, action);
+		ambiguous.addParameter("action", "save");
+		MockHttpServletRequest matrixAction = cancellation(node, original, route, action);
+		matrixAction.setRequestURI(matrixAction.getRequestURI() + ";action=save");
+		for (MockHttpServletRequest rejected : new MockHttpServletRequest[] { crossOrigin, write, ambiguous,
+				matrixAction,
+				cancellation(node, original, route, "save") }) {
+			MockHttpServletResponse forbidden = new MockHttpServletResponse();
+			expired.doFilter(rejected, forbidden, (req, resp) -> {
+				throw new AssertionError("Only same-origin cancellation may use an expired binding");
+			});
+			assertThat(forbidden.getStatus()).isEqualTo(403);
+			assertThat(forbidden.getCookies()).isEmpty();
+		}
+	}
+
+	private MockHttpServletRequest cancellation(MockServletContext node, TokenState state, String route,
+			String action) {
+		MockHttpServletRequest request = request(node, "POST", route);
+		request.setContentType("application/x-www-form-urlencoded;charset=UTF-8");
+		request.setCookies(state.cookies());
+		request.addParameter("action", action);
+		request.addParameter("cancel-explain".equals(action) ? "explain-request-id" : "query-request-id", "request");
+		request.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+		return request;
 	}
 
 	@Test
@@ -474,6 +525,19 @@ class WorkbenchCsrfFilterTest {
 		request.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
 
 		assertAllowed(request);
+	}
+
+	@Test
+	void expiredBindingRejectsAnUploadBeforeParsingItsBody() throws Exception {
+		TokenState state = tokenState(filter(context, START), request("GET"));
+		MockHttpServletRequest upload = spy(request(context, "POST", "/test/add"));
+		upload.setCookies(state.cookies());
+		upload.setContentType("multipart/form-data; boundary=test");
+		doThrow(new AssertionError("the expired upload body was parsed"))
+				.when(upload)
+				.getParameterValues(WorkbenchCsrfFilter.TOKEN_PARAMETER);
+
+		assertDenied(filter(context, Clock.offset(START, Duration.ofMinutes(30))), upload);
 	}
 
 	@Test

@@ -26,7 +26,11 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
+import org.eclipse.rdf4j.http.client.CancellableOperationCoordinator;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.repository.manager.RepositoryManager;
@@ -35,6 +39,7 @@ import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
 import org.eclipse.rdf4j.workbench.security.WorkbenchSessionState;
 import org.eclipse.rdf4j.workbench.support.TestServletConfig;
 import org.eclipse.rdf4j.workbench.util.ServerCredentials;
+import org.eclipse.rdf4j.workbench.util.WorkbenchCancellation;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -310,6 +315,53 @@ class WorkbenchCredentialModeTest {
 	}
 
 	@Test
+	void anInternallyIdentifiedOperationRetainsItsEndpointAfterTheResponseEnds() throws Exception {
+		MockServletContext context = contextWithCredentials(false);
+		WorkbenchServlet owner = mock(WorkbenchServlet.class);
+		AtomicReference<WorkbenchServlet> firstEndpoint = new AtomicReference<>(owner);
+		CancellableOperationCoordinator coordinator = new CancellableOperationCoordinator();
+		AtomicReference<CancellableOperationCoordinator.Handle> operation = new AtomicReference<>();
+		doAnswer(call -> {
+			HttpServletRequest request = call.getArgument(0);
+			assertThat(request.getParameter("query-request-id")).isNull();
+			operation.set(WorkbenchCancellation.register(request,
+					() -> coordinator.register("repo", "internally-assigned-id", null),
+					CancellableOperationCoordinator.Handle::onTerminal));
+			return null;
+		}).when(owner).service(any(HttpServletRequest.class), any(HttpServletResponse.class));
+
+		String[] otherEndpoints = IntStream.rangeClosed(1, 33)
+				.mapToObj(i -> "https://alternate.example/server/" + i)
+				.toArray(String[]::new);
+		WorkbenchGateway gateway = gatewayWithDefault(context, () -> {
+			WorkbenchServlet first = firstEndpoint.getAndSet(null);
+			return first == null ? mock(WorkbenchServlet.class) : first;
+		}, "https://example.org/rdf4j-server", otherEndpoints);
+		try {
+			gateway.service(request(context, "POST", "/repo/query"), new MockHttpServletResponse());
+			assertThat(operation.get()).isNotNull();
+			for (int i = 0; i < 32; i++) {
+				visitEndpoint(gateway, context, otherEndpoints[i]);
+			}
+			verify(owner, never()).destroy();
+
+			coordinator.complete(operation.get());
+			visitEndpoint(gateway, context, otherEndpoints[32]);
+			verify(owner).destroy();
+		} finally {
+			coordinator.shutdown();
+			gateway.destroy();
+		}
+	}
+
+	private static void visitEndpoint(WorkbenchGateway gateway, MockServletContext context, String endpoint)
+			throws Exception {
+		MockHttpServletRequest request = request(context, "GET", "/NONE/repositories");
+		request.setCookies(new Cookie("workbench-server", endpoint));
+		gateway.service(request, new MockHttpServletResponse());
+	}
+
+	@Test
 	void sharedServletOnlyCancelsAnOperationForItsOwningBrowser() throws Exception {
 		MockServletContext context = contextWithCredentials(false);
 		RepositoryManager manager = mock(RepositoryManager.class);
@@ -388,6 +440,12 @@ class WorkbenchCredentialModeTest {
 
 	private static WorkbenchGateway gatewayWithDefault(MockServletContext context, WorkbenchServlet servlet,
 			String endpoint, String... additionalEndpoints) throws ServletException {
+		return gatewayWithDefault(context, () -> servlet, endpoint, additionalEndpoints);
+	}
+
+	private static WorkbenchGateway gatewayWithDefault(MockServletContext context,
+			Supplier<WorkbenchServlet> servletFactory, String endpoint, String... additionalEndpoints)
+			throws ServletException {
 		ServerValidator validator = mock(ServerValidator.class);
 		when(validator.isValidServer(endpoint)).thenReturn(true);
 		for (String additional : additionalEndpoints) {
@@ -396,7 +454,7 @@ class WorkbenchCredentialModeTest {
 		WorkbenchGateway gateway = new WorkbenchGateway() {
 			@Override
 			protected WorkbenchServlet createWorkbenchServlet() {
-				return servlet;
+				return servletFactory.get();
 			}
 
 			@Override

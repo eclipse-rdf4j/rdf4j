@@ -131,6 +131,15 @@ public final class WorkbenchSessionState implements HttpSessionBindingListener, 
 			return entry.servlet();
 		}
 
+		public Lease retain() {
+			synchronized (WorkbenchSessionState.this) {
+				if (released) {
+					throw new IllegalStateException("The Workbench servlet lease is closed.");
+				}
+				return entry.acquire();
+			}
+		}
+
 		@Override
 		public void close() {
 			synchronized (WorkbenchSessionState.this) {

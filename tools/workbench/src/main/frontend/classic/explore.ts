@@ -179,9 +179,10 @@ namespace workbench {
                 request.abort.abort();
                 try {
                     if (options.cancel) {
-                        Promise.resolve(options.cancel(id)).then(null, () => {});
+                        Promise.resolve(options.cancel(id, request.generation)).then(null, () => {});
                     } else {
-                        workbench.cancellation.post(base.toString(), 'cancel-query', id, { fetcher, leaving });
+                        workbench.cancellation.post(base.toString(), 'cancel-query', id,
+                            { fetcher, leaving, generation: request.generation });
                     }
                 } catch (_error) {
                     // A browser leaving the document can refuse the request synchronously.
@@ -199,6 +200,7 @@ namespace workbench {
                 return enqueue(kind, () => {
                     if (disposed || current && !current()) { throw new Error('Explore was closed.'); }
                     const id = idPrefix + (++sequence);
+                    const generation = workbench.generateRequestId();
                     const url = new URL(base.toString());
                     url.searchParams.set('section', key);
                     url.searchParams.set('kind', kind);
@@ -208,8 +210,9 @@ namespace workbench {
                         (options.languages || []).forEach((language: string) => url.searchParams.append('language', language));
                     }
                     url.searchParams.set('query-request-id', id);
+                    url.searchParams.set(workbench.cancellation.generationParameter, generation);
                     const abort = new AbortController();
-                    active[id] = { abort, key, kind };
+                    active[id] = { abort, key, kind, generation };
                     const maximum = scalarSections.indexOf(key) >= 0 ? 1
                         : loadKind === 'more' ? expandedLimit : initialLimit;
                     let received = 0;

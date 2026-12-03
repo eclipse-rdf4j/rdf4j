@@ -469,10 +469,18 @@ public class WorkbenchServlet extends AbstractServlet {
 			return;
 		}
 		QueryServlet.RequestOperation operation = null;
-		if ("/query".equals(pathInfo)) {
-			operation = QueryServlet.requestOperation(new WorkbenchRequest(null, http, Map.of()));
-		} else if ("/explore".equals(pathInfo)) {
-			operation = ExploreServlet.requestOperation(new WorkbenchRequest(null, http, Map.of()));
+		String generation = null;
+		boolean queryRoute = "/query".equals(pathInfo);
+		if (queryRoute || "/explore".equals(pathInfo)) {
+			WorkbenchRequest operationRequest = new WorkbenchRequest(null, http, Map.of());
+			operation = queryRoute ? QueryServlet.requestOperation(operationRequest)
+					: ExploreServlet.requestOperation(operationRequest);
+			generation = WorkbenchPageProtocol.operationGeneration(operationRequest);
+		}
+		if (Boolean.TRUE.equals(req.getAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE))
+				&& (operation == null || !operation.cancellation())) {
+			resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
 		}
 		if (operation != null && !policy.isServerCredentialsEnabled()
 				&& WorkbenchPageProtocol.statelessBrowserScope(req) == null) {
@@ -483,7 +491,7 @@ public class WorkbenchServlet extends AbstractServlet {
 				? scope
 				: null;
 		RepositoryOperation key = operation == null ? null
-				: new RepositoryOperation(repoID, browserScope, operation.kind(), operation.requestId());
+				: new RepositoryOperation(repoID, browserScope, operation.kind(), operation.requestId(), generation);
 		boolean cancellation = operation != null && operation.cancellation();
 		RepositoryServletEntry entry = null;
 		OperationOwner owner = null;
@@ -672,7 +680,8 @@ public class WorkbenchServlet extends AbstractServlet {
 		}
 	}
 
-	private record RepositoryOperation(String repositoryId, String browserScope, String kind, String requestId) {
+	private record RepositoryOperation(String repositoryId, String browserScope, String kind, String requestId,
+			String generation) {
 	}
 
 	/** Guarded by activeOperations. All requests sharing a key retain the same repository coordinator. */
@@ -688,6 +697,11 @@ public class WorkbenchServlet extends AbstractServlet {
 			this.entry = entry;
 		}
 
+		private boolean canAcknowledgeCompletion() {
+			// A reusable ID alone cannot distinguish completed work here from a newer execution on another node.
+			return policy.isServerCredentialsEnabled() || key.generation() != null;
+		}
+
 		private OperationExecution beginExecution() {
 			pendingExecutions++;
 			leases++;
@@ -697,7 +711,7 @@ public class WorkbenchServlet extends AbstractServlet {
 		private void release() {
 			synchronized (activeOperations) {
 				if (--leases == 0 && activeOperations.remove(key, this) && registered != null
-						&& registered.acknowledged) {
+						&& registered.acknowledged && canAcknowledgeCompletion()) {
 					long now = System.nanoTime();
 					pruneCompletedOperations(now);
 					completedOperations.put(key, now);
@@ -783,7 +797,8 @@ public class WorkbenchServlet extends AbstractServlet {
 		@Override
 		public boolean isAcknowledged() {
 			synchronized (activeOperations) {
-				return !hasPendingSuccessor() && owner.registered != null && owner.registered.acknowledged;
+				return owner.canAcknowledgeCompletion() && !hasPendingSuccessor() && owner.registered != null
+						&& owner.registered.acknowledged;
 			}
 		}
 	}

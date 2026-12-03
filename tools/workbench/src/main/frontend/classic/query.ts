@@ -151,6 +151,7 @@ namespace workbench {
         interface RequestSignature {
             requestId: number;
             serverRequestId: string;
+            operationGeneration?: string;
             pane: PaneKey;
             source: 'primary-explain' | 'primary-rerun' | 'compare-auto' | 'compare-refresh-both' | 'compare-refresh-right';
             queryHash: string;
@@ -642,6 +643,7 @@ namespace workbench {
             return {
                 requestId: requestId,
                 serverRequestId: generateRequestId(),
+                operationGeneration: generateRequestId(),
                 pane: paneKey,
                 source: source,
                 queryHash: getPaneQueryHashFromInputs(paneKey, currentInputs),
@@ -3344,7 +3346,8 @@ namespace workbench {
             level: string,
             format: string,
             serverRequestId: string,
-            forcedLmdbExecutionStrategy?: string
+            forcedLmdbExecutionStrategy?: string,
+            operationGeneration?: string
         ): string {
             forcedLmdbExecutionStrategy = forcedLmdbExecutionStrategy || '';
             var serializedForm: any[] = <any[]>$('form[action="query"]').serializeArray();
@@ -3403,6 +3406,9 @@ namespace workbench {
             if (!seenExplainRequestId) {
                 serializedForm.push({ name: 'explain-request-id', value: serverRequestId });
             }
+            if (operationGeneration) {
+                serializedForm.push({ name: workbench.cancellation.generationParameter, value: operationGeneration });
+            }
             var explanationTimeout = getExplanationTimeout();
             if (explanationTimeout) {
                 serializedForm = serializedForm.filter(function(entry: any) {
@@ -3433,8 +3439,9 @@ namespace workbench {
             return queryEndpointUrl || 'query';
         }
 
-        function postCancelExplain(serverRequestId: string, leaving?: boolean) {
-            return workbench.cancellation.post(queryEndpoint(), 'cancel-explain', serverRequestId, { leaving });
+        function postCancelExplain(signature: RequestSignature, leaving?: boolean) {
+            return workbench.cancellation.post(queryEndpoint(), 'cancel-explain', signature.serverRequestId,
+                { leaving, generation: signature.operationGeneration });
         }
 
         /**
@@ -3445,7 +3452,7 @@ namespace workbench {
          */
         function cancelUnansweredExplanation(jqXHR: JQueryXHR, textStatus: string, signature: RequestSignature) {
             if (textStatus !== 'abort' && (!jqXHR || !jqXHR.status) && signature && signature.serverRequestId) {
-                postCancelExplain(signature.serverRequestId);
+                postCancelExplain(signature);
             }
         }
 
@@ -3461,14 +3468,14 @@ namespace workbench {
             });
             signatures.forEach(function(signature: RequestSignature) {
                 if (signature && signature.serverRequestId) {
-                    postCancelExplain(signature.serverRequestId, leaving);
+                    postCancelExplain(signature, leaving);
                 }
             });
         }
 
         /** Cancel a query on the server: at url, the endpoint the query ran at, or this page's own. */
-        export function cancelServerQuery(queryRequestId: string, url?: string, leaving?: boolean) {
-            return workbench.cancellation.post(url || queryEndpoint(), 'cancel-query', queryRequestId, { leaving });
+        export function cancelServerQuery(queryRequestId: string, url?: string, leaving?: boolean, generation?: string) {
+            return workbench.cancellation.post(url || queryEndpoint(), 'cancel-query', queryRequestId, { leaving, generation });
         }
 
         function setQueryCancelVisible(visible: boolean) {
@@ -3698,7 +3705,8 @@ namespace workbench {
                     signature.level,
                     signature.format,
                     signature.serverRequestId,
-                    signature.forcedLmdbExecutionStrategy
+                    signature.forcedLmdbExecutionStrategy,
+                    signature.operationGeneration
                 ),
                 error: function(jqXHR: JQueryXHR, textStatus: string, errorThrown: string) {
                     clearStaleCsrfCookieForForbiddenResponse(jqXHR);
@@ -4090,7 +4098,8 @@ namespace workbench {
                     signature.level,
                     signature.format,
                     signature.serverRequestId,
-                    signature.forcedLmdbExecutionStrategy
+                    signature.forcedLmdbExecutionStrategy,
+                    signature.operationGeneration
                 ),
                 error: function(jqXHR: JQueryXHR, textStatus: string, errorThrown: string) {
                     clearStaleCsrfCookieForForbiddenResponse(jqXHR);
@@ -4371,7 +4380,7 @@ namespace workbench {
                 pane: 'primary',
                 signature: cancelledSignature
             });
-            postCancelExplain(cancelledSignature.serverRequestId);
+            postCancelExplain(cancelledSignature);
             activePrimaryRequestSignature = null;
             if (activeExplainJqXHR) {
                 activeExplainJqXHR.abort();
@@ -4426,7 +4435,7 @@ namespace workbench {
                 }
             }
             for (var i = 0; i < cancelledSignatures.length; i++) {
-                postCancelExplain(cancelledSignatures[i].serverRequestId);
+                postCancelExplain(cancelledSignatures[i]);
             }
             activeCompareRequestId += 1;
             activeComparePendingRequests = 0;

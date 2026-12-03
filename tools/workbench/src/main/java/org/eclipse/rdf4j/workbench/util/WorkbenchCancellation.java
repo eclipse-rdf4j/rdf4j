@@ -16,6 +16,8 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.workbench.security.WorkbenchSessionState.Lease;
+
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
@@ -24,6 +26,7 @@ public final class WorkbenchCancellation {
 
 	private static final String EXECUTION_ATTRIBUTE = WorkbenchCancellation.class.getName() + ".execution";
 	private static final String CANCELLATION_ATTRIBUTE = WorkbenchCancellation.class.getName() + ".cancellation";
+	private static final String SERVLET_LEASE_ATTRIBUTE = WorkbenchCancellation.class.getName() + ".servletLease";
 	public static final String STATUS_HEADER = "X-RDF4J-Workbench-Cancellation";
 
 	private WorkbenchCancellation() {
@@ -37,12 +40,30 @@ public final class WorkbenchCancellation {
 		request.setAttribute(CANCELLATION_ATTRIBUTE, cancellation);
 	}
 
+	public static void bindServletLease(HttpServletRequest request, Lease lease) {
+		request.setAttribute(SERVLET_LEASE_ATTRIBUTE, lease);
+	}
+
 	public static <T> T register(HttpServletRequest request, Supplier<T> register,
 			BiConsumer<T, Consumer<Boolean>> observeCompletion) {
-		if (request.getAttribute(EXECUTION_ATTRIBUTE) instanceof Execution execution) {
-			return execution.register(register, observeCompletion);
+		// The coordinator can outlive the HTTP request, including when it assigns its own operation ID.
+		// Retain before registration: retiring a servlet tree also takes the operation owner's monitor.
+		Lease operationLease = request.getAttribute(SERVLET_LEASE_ATTRIBUTE) instanceof Lease lease ? lease.retain()
+				: null;
+		try {
+			T operation = request.getAttribute(EXECUTION_ATTRIBUTE) instanceof Execution execution
+					? execution.register(register, observeCompletion)
+					: register.get();
+			if (operationLease != null) {
+				observeCompletion.accept(operation, completed -> operationLease.close());
+			}
+			return operation;
+		} catch (RuntimeException | Error failure) {
+			if (operationLease != null) {
+				operationLease.close();
+			}
+			throw failure;
 		}
-		return register.get();
 	}
 
 	public static void reply(HttpServletRequest request, HttpServletResponse response, BooleanSupplier cancel) {

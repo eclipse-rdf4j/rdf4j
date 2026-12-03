@@ -38,6 +38,8 @@ public final class WorkbenchPageProtocol {
 	public static final String SERVER_USER_METADATA = "server-user";
 	public static final String SERVER_CREDENTIALS_ENABLED_ATTRIBUTE = "org.eclipse.rdf4j.workbench.serverCredentialsEnabled";
 	public static final String CLIENT_QUERY_REQUEST_ID_ATTRIBUTE = "org.eclipse.rdf4j.workbench.clientQueryRequestId";
+	public static final String EXPIRED_CANCELLATION_ATTRIBUTE = "org.eclipse.rdf4j.workbench.expiredCancellation";
+	private static final String OPERATION_GENERATION_PARAMETER = "workbench-operation-generation";
 
 	public static final String SERVER_IDENTITY_HEADER = "X-Workbench-Server-Identity";
 
@@ -54,7 +56,15 @@ public final class WorkbenchPageProtocol {
 
 	public static String operationScope(HttpServletRequest request, String repository) {
 		String scope = statelessBrowserScope(request);
-		return scope == null ? repository : scope + ":" + repository;
+		String scopedRepository = scope == null ? repository : scope + ":" + repository;
+		String generation = operationGeneration(request);
+		return generation == null ? scopedRepository : scopedRepository + '\0' + generation;
+	}
+
+	/** A client-chosen, per-execution value sent unchanged to cancel that specific execution. */
+	public static String operationGeneration(HttpServletRequest request) {
+		String generation = request.getParameter(OPERATION_GENERATION_PARAMETER);
+		return generation == null || generation.isBlank() ? null : generation;
 	}
 
 	/** Starts a separately identified upstream request when a tree services multiple browsers. */

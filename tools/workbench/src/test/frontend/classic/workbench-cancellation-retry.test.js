@@ -75,6 +75,17 @@ test('a cancellation does not retry an ordinary 404 or a rejected authorization 
     }
 });
 
+test('a cancellation retries with the same execution generation', async () => {
+    let attempts = 0;
+    const harness = setup(() => ++attempts === 1 ? ownerUnknown : accepted);
+    const confirmation = harness.context.workbench.query.cancelServerQuery('query-1', ownRepositoryQuery,
+        false, 'execution-1');
+    await nextRetry(harness);
+    assert.equal(await confirmation, true);
+    assert.equal(harness.sends.length, 2);
+    assert.ok(harness.sends.every(({ params }) => params.get('workbench-operation-generation') === 'execution-1'));
+});
+
 test('the configured cancellation attempt count includes the first POST', async () => {
     let attempts = 0;
     const harness = setup(() => { attempts++; return ownerUnknown; }, '2');

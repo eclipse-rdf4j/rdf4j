@@ -2122,10 +2122,12 @@ namespace workbench {
     /** The cancellation protocol shared by streamed Query, Explain and Explore. */
     export namespace cancellation {
         export type Action = 'cancel-query' | 'cancel-explain';
+        export const generationParameter = 'workbench-operation-generation';
 
         interface Options {
             leaving?: boolean;
             fetcher?: typeof fetch;
+            generation?: string;
         }
 
         interface Pending {
@@ -2200,7 +2202,7 @@ namespace workbench {
             if (!id) {
                 return Promise.resolve(false);
             }
-            const key = JSON.stringify([url, action, id]);
+            const key = JSON.stringify([url, action, id, options?.generation]);
             const existing = pending.get(key);
             if (existing) {
                 if (options?.leaving) {
@@ -2221,12 +2223,16 @@ namespace workbench {
             const maximum = operation.leaving ? 1 : maxAttempts();
             const fetcher = options?.fetcher || (window.fetch && window.fetch.bind(window));
             const field = action === 'cancel-explain' ? 'explain-request-id' : 'query-request-id';
+            let body = 'action=' + action + '&' + field + '=' + encodeURIComponent(id);
+            if (options?.generation) {
+                body += '&' + generationParameter + '=' + encodeURIComponent(options.generation);
+            }
             const request: RequestInit = {
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
                     workbench.csrfHeaders(url)),
-                body: 'action=' + action + '&' + field + '=' + encodeURIComponent(id),
+                body,
                 redirect: 'manual',
                 // Only the POST that is sent can outlive pagehide. The browser may still refuse it.
                 keepalive: true

@@ -67,9 +67,11 @@ const test = base.extend({
                     && (action === 'cancel-query' || action === 'cancel-explain');
                 const requestId = (action === 'explain' || action === 'cancel-explain' ? form.get('explain-request-id')
                     : form.get('query-request-id') || url.searchParams.get('query-request-id'));
+                const generation = form.get('workbench-operation-generation')
+                    || url.searchParams.get('workbench-operation-generation');
                 const held = hold(url, action);
                 const node = useNodeB(browserRequest.method, url, action, requestId, cancellations) ? 1 : 0;
-                const operation = held ? { requestId, node, status: null, completed: false, finished: false } : null;
+                const operation = held ? { requestId, generation, node, status: null, completed: false, finished: false } : null;
                 if (operation) {
                     operations.push(operation);
                 }
@@ -80,7 +82,7 @@ const test = base.extend({
                 }, response => {
                     response.once('error', error => browserResponse.destroy(error));
                     if (cancel) {
-                        cancellations.push({ requestId, node, action, target: url.pathname + url.search,
+                        cancellations.push({ requestId, generation, node, action, target: url.pathname + url.search,
                             path: url.pathname, body: body.toString(), status: response.statusCode,
                             reason: response.headers[cancellationHeader] });
                     }
@@ -158,16 +160,17 @@ function firstCancellationGoesToB(_method, _url, action, id, seen) {
         && !seen.some(attempt => attempt.requestId === id);
 }
 
-async function expectCancellationRetry(ingress, requestId, action, view) {
+async function expectCancellationRetry(ingress, { requestId, generation }, action, view) {
     expect(requestId).toBeTruthy();
+    expect(generation).toBeTruthy();
     const attempts = () => ingress.cancellations.filter(attempt => attempt.requestId === requestId);
     const path = new URL(ingress.pageUrl(view)).pathname;
     await expect.poll(() => attempts()[0], { message: 'B must identify that it has never owned this request' })
         .toMatchObject({ node: 1, action, path, status: 404, reason: 'owner-unknown' });
     await expect.poll(() => attempts(), { message: 'the browser must send the same cancellation once more' })
         .toMatchObject([
-            { node: 1, action, path, status: 404, reason: 'owner-unknown' },
-            { node: 0, action, path, status: 204 }
+            { node: 1, action, path, generation, status: 404, reason: 'owner-unknown' },
+            { node: 0, action, path, generation, status: 204 }
         ]);
     expect(attempts()[1]).toMatchObject({ target: attempts()[0].target, body: attempts()[0].body });
 }
@@ -218,7 +221,7 @@ test('Cancel query retries on the node running it', async ({ page, cluster }) =>
         await expect.poll(() => ingress.operations).toMatchObject([{ node: 0, finished: false }]);
         const operation = ingress.operations[0];
         await page.locator('#query-cancel').click();
-        await expectCancellationRetry(ingress, operation.requestId, 'cancel-query', 'query');
+        await expectCancellationRetry(ingress, operation, 'cancel-query', 'query');
         await expect.poll(() => operation, { message: 'A finishes its HTTP response while the SERVICE is still held' })
             .toMatchObject({ status: 200, completed: true, finished: true });
     } finally {
@@ -235,7 +238,7 @@ test('Cancel explanation retries on the node that completed it', async ({ page, 
     await page.locator('#explain-trigger').click();
     const operation = await completedOperation(ingress);
     await page.locator('#explain-trigger-cancel').click();
-    await expectCancellationRetry(ingress, operation.requestId, 'cancel-explain', 'query');
+    await expectCancellationRetry(ingress, operation, 'cancel-explain', 'query');
 });
 
 test('Leaving Explore retries section cancellation on the node that completed the section', async ({ page, cluster }) => {
@@ -249,7 +252,7 @@ test('Leaving Explore retries section cancellation on the node that completed th
     const operation = await completedOperation(ingress);
     await page.locator('#navigation').getByRole('link', { name: 'Summary', exact: true }).click();
     await waitForRoute(page, 'summary');
-    await expectCancellationRetry(ingress, operation.requestId, 'cancel-query', 'explore');
+    await expectCancellationRetry(ingress, operation, 'cancel-query', 'explore');
 });
 
 test('Cancel query stops at the configured attempt limit when the owner never receives it', async ({ page, cluster }) => {

@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.workbench.security.WorkbenchSessionState;
 import org.eclipse.rdf4j.workbench.util.BasicServletConfig;
 import org.eclipse.rdf4j.workbench.util.ServerCredentials;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
+import org.eclipse.rdf4j.workbench.util.WorkbenchCancellation;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageResultWriter;
 import org.eclipse.rdf4j.workbench.util.WorkbenchRequest;
@@ -180,6 +181,11 @@ public class WorkbenchGateway extends AbstractServlet {
 			req.setAttribute(WorkbenchPageProtocol.SERVER_FIXED_ATTRIBUTE, Boolean.TRUE);
 		}
 		String pathInfo = req.getPathInfo();
+		if (change != null && change.equals(pathInfo)
+				&& Boolean.TRUE.equals(req.getAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE))) {
+			resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
+		}
 		if (change == null || !change.equals(pathInfo)) {
 			String effectiveRoute = pathInfo;
 			if (effectiveRoute == null || "/".equals(effectiveRoute)) {
@@ -241,7 +247,10 @@ public class WorkbenchGateway extends AbstractServlet {
 				resp.sendRedirect(uri.append(getChangeServerPath()).toString());
 			} else {
 				try (lease) {
+					WorkbenchCancellation.bindServletLease(req, lease);
 					lease.servlet().service(req, resp);
+				} finally {
+					WorkbenchCancellation.bindServletLease(req, null);
 				}
 			}
 		}
