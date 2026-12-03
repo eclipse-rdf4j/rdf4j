@@ -115,15 +115,15 @@ class NativeQueryRootFeedbackLifecycleTest {
 		try (Fixture fixture = new Fixture(directory)) {
 			assertEquals(List.of(expected), values(fixture.ordinary(queryRoot(query)), output));
 			Prepared prepared = fixture.prepare(queryRoot(query), true);
-			long summariesBeforeOpen = NativeGroupIteration.LENGTH_SUMMARY_RESULTS.get();
+			long witnessBeforeOpen = nativeAggregateWitness();
 			fixture.assertNoLearning();
 			try (Opened rows = transport.open(prepared.step())) {
 				BindingSet row = rows.next();
 				assertNotNull(row);
 				assertEquals(expected, row.getValue(output).stringValue());
 				if (output.equals("length")) {
-					assertTrue(NativeGroupIteration.LENGTH_SUMMARY_RESULTS.get() > summariesBeforeOpen,
-							"this invocation actually produced a native typed lexical-summary aggregate cell");
+					assertTrue(nativeAggregateWitness() > witnessBeforeOpen,
+							"this invocation actually ran a native typed aggregate producer");
 				}
 				assertNativeGroup(prepared);
 				fixture.assertNoLearning();
@@ -163,12 +163,22 @@ class NativeQueryRootFeedbackLifecycleTest {
 			assertEquals(List.of(expected), values(fixture.ordinary(queryRoot(LENGTH_QUERY)), "length"));
 			Prepared prepared = fixture.prepare(queryRoot(LENGTH_QUERY), false);
 			assertFalse(prepared.root().isExecutionSummaryEnabled());
-			long summariesBeforeOpen = NativeGroupIteration.LENGTH_SUMMARY_RESULTS.get();
+			long witnessBefore = nativeAggregateWitness();
 			assertEquals(List.of(expected), values(drain(prepared.step()), "length"));
-			assertTrue(NativeGroupIteration.LENGTH_SUMMARY_RESULTS.get() > summariesBeforeOpen,
+			assertTrue(nativeAggregateWitness() > witnessBefore,
 					"native typed Group execution is witnessed without enabling any telemetry");
 			fixture.assertLearned(prepared.filter(), INPUTS);
 		}
+	}
+
+	/**
+	 * Counters that only a native typed aggregate producer moves, so they witness native Group execution without
+	 * telemetry. The GROUP_PHYSICAL decision prices the lexical-summary producer against the full-value aggregate
+	 * kernels (since 855a77e816), and on this small census the kernel wins, so the witness covers either producer.
+	 */
+	private static long nativeAggregateWitness() {
+		return NativeGroupIteration.LENGTH_SUMMARY_RESULTS.get() + LmdbNativeKernelExecution.AGG_COMPILED_BINDS.get()
+				+ LmdbNativeKernelExecution.AGG_INTERPRETED_BINDS.get();
 	}
 
 	static Stream<Arguments> stops() {
@@ -201,6 +211,9 @@ class NativeQueryRootFeedbackLifecycleTest {
 	@ParameterizedTest
 	@EnumSource(Transport.class)
 	void limitEofCannotUpgradeAnIncompleteFilterInputPopulation(Transport transport) throws Exception {
+		// A batch larger than the whole population drains it while filling its first batch, which is a complete
+		// census. Hold the batch below the 32 passing rows so LIMIT 1 really stops the input early.
+		String previousRows = System.setProperty(NativeBatch.ROWS_PROPERTY, "8");
 		try (Fixture fixture = new Fixture(directory)) {
 			assertEquals(List.of("kept"), values(fixture.ordinary(queryRoot(PARTIAL_QUERY)), "marker"));
 			Prepared prepared = fixture.prepare(queryRoot(PARTIAL_QUERY), true);
@@ -212,6 +225,12 @@ class NativeQueryRootFeedbackLifecycleTest {
 			assertNotNull(path, "the limited query must execute its actual native root");
 			assertNotEquals(LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, path);
 			fixture.assertNoLearning();
+		} finally {
+			if (previousRows == null) {
+				System.clearProperty(NativeBatch.ROWS_PROPERTY);
+			} else {
+				System.setProperty(NativeBatch.ROWS_PROPERTY, previousRows);
+			}
 		}
 	}
 

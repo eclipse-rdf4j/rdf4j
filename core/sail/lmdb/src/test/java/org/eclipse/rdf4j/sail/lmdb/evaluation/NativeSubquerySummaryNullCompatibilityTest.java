@@ -97,6 +97,10 @@ class NativeSubquerySummaryNullCompatibilityTest {
 					() -> LmdbNativeAggregateCompiler.tryCompile(summary, context, strategy, source));
 			assertNotNull(prepared);
 			assertTrue(assertInstanceOf(NativeResultStep.class, prepared).requiresPhysicalResults());
+			// This test pins how a lexical-summary cell survives a null child scope, so the lexical-summary producer
+			// must run. Since 855a77e816 the GROUP_PHYSICAL decision prices that producer against the full-value
+			// alternative and on three rows the alternative wins; leave the producer as the only candidate.
+			assertInstanceOf(NativeGroupStep.class, prepared).fullValueCompiler = null;
 			NativeSubqueryPlan parent = new NativeSubqueryPlan(prepared, new int[] { 0 }, new String[] { "marker" },
 					new int[0], new String[0]);
 			NativeSubqueryPlan child = new NativeSubqueryPlan(nullableStep, new int[] { 0 }, new String[] { "marker" },

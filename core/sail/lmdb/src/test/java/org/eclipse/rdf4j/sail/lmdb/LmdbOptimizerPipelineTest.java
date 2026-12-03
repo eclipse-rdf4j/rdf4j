@@ -691,9 +691,10 @@ class LmdbOptimizerPipelineTest {
 				}
 				optimizer.optimize(root, null, EmptyBindingSet.getInstance());
 			}
-			Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg());
-			Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg());
-			Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg());
+			Slice selectedSlice = assertInstanceOf(Slice.class, root.getArg(), () -> root.toString());
+			Order selectedOrder = assertInstanceOf(Order.class, selectedSlice.getArg(), () -> root.toString());
+			Projection selectedInput = assertInstanceOf(Projection.class, selectedOrder.getArg(),
+					() -> root.toString());
 			assertInstanceOf(BindingSetAssignment.class, selectedInput.getArg());
 			assertEquals("COMPLETE", root.getStringMetricPlanned("optimizer.cascadesCompleteness"));
 		} finally {
@@ -1605,26 +1606,15 @@ class LmdbOptimizerPipelineTest {
 			}
 		}
 		assertTrue(encounteredCascades, "The costed D3 boundary must actually be executed before finalization");
-		// Generic statistics expose no physical lookup/invocation profile. Costed D3 retains the conservative filter;
-		// the independent algebra-equivalent finalizer may subsequently represent its exact string terms as VALUES.
+		// Generic statistics expose no physical lookup/invocation profile. Costed D3 retains the conservative filter,
+		// and the shared FilterInValuesOptimizer no longer authors a new VALUES anchor (b89b1fcca6): it only
+		// intersects the filter with an existing VALUES relation, so the filter stays authoritative.
 		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
 		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
 		StandardQueryOptimizerPipeline.getFilterInValuesOptimizer()
 				.optimize(tupleExpr, null, EmptyBindingSet.getInstance());
-		List<Value> anchorValues = new ArrayList<>();
-		tupleExpr.visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			public void meet(BindingSetAssignment assignment) {
-				if (assignment.getBindingNames().equals(Set.of("candidate"))) {
-					assignment.getBindingSets().forEach(row -> anchorValues.add(row.getValue("candidate")));
-				}
-			}
-		});
-		assertEquals(2, anchorValues.size(), tupleExpr.toString());
-		assertEquals(Set.of(SimpleValueFactory.getInstance().createLiteral("alpha"),
-				SimpleValueFactory.getInstance().createLiteral("beta")), new HashSet<>(anchorValues),
-				tupleExpr.toString());
-		assertFalse(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
+		assertFalse(containsBindingSetAssignmentFor(tupleExpr, "candidate"), tupleExpr.toString());
+		assertTrue(hasLiteralFilterFor(tupleExpr, "candidate", Set.of("alpha", "beta")), tupleExpr.toString());
 	}
 
 	@Test
@@ -3031,7 +3021,9 @@ class LmdbOptimizerPipelineTest {
 				BindingSetAssignment assignment = firstBindingSetAssignment(tupleExpr);
 				if (valueCount <= 64) {
 					assertFalse(containsFilter(tupleExpr),
-							"Safe exact values should replace the filter for " + valueCount + " distinct constants");
+							"Safe exact values should replace the filter for " + valueCount
+									+ " distinct constants (run "
+									+ execution + "):\n" + tupleExpr);
 					assertEquals(valueCount, bindingSetCount(assignment),
 							"Duplicate constants must not count against the shared distinct-value limit");
 				} else {

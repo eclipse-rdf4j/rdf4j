@@ -321,9 +321,22 @@ public class LmdbNativeParallelAggregationTest {
 	}
 
 	@Test
-	public void singlePatternPlainCountDefaultsToExactIndexedCardinality() {
+	public void singlePatternPlainCountDefaultsToExactIndexedCardinality() throws Exception {
+		// The exact index count is priced at a fixed number of seeks and a row aggregate per row (the measured selector
+		// of 855a77e816), so the fixture's 200-row p1 is cheaper to scan. Give the pattern a population where the exact
+		// count is the cheaper answer, which is what this test is about.
+		try (SailRepositoryConnection conn = repository.getConnection()) {
+			ValueFactory vf = conn.getValueFactory();
+			IRI big = vf.createIRI(EX, "pBig");
+			conn.begin();
+			for (int i = 0; i < 20_000; i++) {
+				conn.add(vf.createIRI(EX, "big" + i), big, vf.createIRI(EX, "o" + (i % 97)));
+			}
+			conn.commit();
+		}
+		LmdbTestUtil.awaitBackgroundMaintenance((LmdbStore) repository.getSail(), 30, TimeUnit.SECONDS);
 		String query = "PREFIX ex: <" + EX + ">\n"
-				+ "SELECT (COUNT(?s) AS ?c) WHERE { ?s ex:p1 ?a . }";
+				+ "SELECT (COUNT(?s) AS ?c) WHERE { ?s ex:pBig ?a . }";
 		GenericPlanNode plan = explain(query);
 		assertThat(findMetric(plan, "nativeExecutionPath"))
 				.as("default arbitration should use exact index cardinality instead of materializing rows")

@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.BindingSetOrigin;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -118,13 +119,19 @@ class LmdbNativeQualifiedFilterFeedbackTest {
 				@Override
 				public String getLabel() {
 					if (failCompatibility.get()) {
+						// The failure is raised here, inside the compatibility check, so its trace must start here.
+						primary.fillInStackTrace();
 						throw primary;
 					}
 					return super.getLabel();
 				}
 			};
-			QueryBindingSet input = new QueryBindingSet();
-			input.addBinding("count", caller);
+			QueryBindingSet outerRow = new QueryBindingSet();
+			outerRow.addBinding("count", caller);
+			// A binding the entry adapter marks as a request is not compared with a SELECT-local result of the same
+			// name (NativeSubSelectScopeBoundaryStep.ScopeJoinCursor.compatible), so the failing boundary needs the
+			// caller's value to be an outer row's own binding, as it is for a real enclosing join.
+			BindingSet input = BindingSetOrigin.produced(outerRow, List.of("count"));
 
 			TupleExpr ordinaryRoot = parseNestedGroup();
 			var ordinary = new org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy(

@@ -47,6 +47,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.rules.TemporaryFolder;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 class LmdbSubSelectDirectLookupEstimateTest {
 
@@ -124,6 +125,9 @@ class LmdbSubSelectDirectLookupEstimateTest {
 		cleanupStore();
 	}
 
+	// Asserts the shape of a completed join search; the default clock-bounded search may stop earlier on a loaded
+	// machine.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	@Test
 	void subSelectPlanDoesNotDoubleCountRepeatedDirectLookupRows() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {

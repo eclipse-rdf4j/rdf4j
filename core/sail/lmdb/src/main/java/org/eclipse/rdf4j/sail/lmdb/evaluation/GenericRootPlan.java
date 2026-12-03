@@ -50,6 +50,8 @@ final class GenericRootPlan implements QueryEvaluationStep, LmdbNativePhysicalPl
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "generic dispatch",
 				LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, reason);
+		// The hosted root's actual route is the generic one; every other generic fallback records it the same way.
+		LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK);
 		return generic.evaluate(bindings);
 	}
 

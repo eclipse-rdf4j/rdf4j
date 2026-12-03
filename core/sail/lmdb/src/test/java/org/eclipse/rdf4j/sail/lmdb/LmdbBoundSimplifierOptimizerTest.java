@@ -12,10 +12,12 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
@@ -26,6 +28,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Bound;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
@@ -90,7 +93,12 @@ class LmdbBoundSimplifierOptimizerTest {
 		QueryRoot root = optimizeBeforeSketch(
 				new Filter(statementPattern("s", "p", "o"), new Bound(new Var("missing"))));
 
-		assertInstanceOf(EmptySet.class, root.getArg(), () -> root.getArg().toString());
+		// FilterOptimizer (6cc97f2503) replaces a filter that always rejects with an empty VALUES that keeps the
+		// declared binding names, instead of a name-less EmptySet; the result is still the empty relation.
+		BindingSetAssignment empty = assertInstanceOf(BindingSetAssignment.class, root.getArg(),
+				() -> root.getArg().toString());
+		assertFalse(empty.getBindingSets().iterator().hasNext(), () -> root.getArg().toString());
+		assertEquals(Set.of("s", "p", "o"), empty.getBindingNames(), () -> root.getArg().toString());
 	}
 
 	@Test
@@ -194,15 +202,15 @@ class LmdbBoundSimplifierOptimizerTest {
 	}
 
 	@Test
-	void leavesScopeChangedFilterOnOptionalRightSideUntouched() {
+	void foldsBoundOfOuterNameInsideScopeChangedOptionalGroupToFalse() {
+		// A scope-changing FILTER is a nested group: it sees only its own group's bindings (BindingScopeAnalysis,
+		// FilterIterator), so BOUND(?x) is false there exactly as for a sub-SELECT, and the OPTIONAL side is empty.
 		Filter nestedGroup = new Filter(statementPattern("s", "q", "o"), new Bound(new Var("x")));
 		nestedGroup.setVariableScopeChange(true);
 		QueryRoot root = optimizeBoundSimplifier(new LeftJoin(statementPattern("s", "p", "x"), nestedGroup));
 
 		LeftJoin leftJoin = assertInstanceOf(LeftJoin.class, root.getArg(), () -> root.getArg().toString());
-		Filter retained = assertInstanceOf(Filter.class, leftJoin.getRightArg(), () -> root.getArg().toString());
-		assertInstanceOf(Bound.class, retained.getCondition());
-		assertTrue(retained.isVariableScopeChange());
+		assertInstanceOf(EmptySet.class, leftJoin.getRightArg(), () -> root.getArg().toString());
 	}
 
 	@Test
