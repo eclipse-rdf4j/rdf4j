@@ -1,0 +1,115 @@
+c stored :p* ?o	sealed=true	sameRows=true
+c stored no outgoing :p* ?o	sealed=false	sameRows=true
+c absent :p* ?o	sealed=false	sameRows=true
+?s :p* c	sealed=true	sameRows=true
+?s :p* c absent	sealed=false	sameRows=true
+c :p* d (c!=d reachable)	sealed=true	sameRows=true
+c :p* d (unreachable)	sealed=true	sameRows=true
+c :p* c	sealed=false	sameRows=true
+absent :p* absent	sealed=false	sameRows=true
+?s :p* ?o	sealed=true	sameRows=true
+c :p* ?o . ?o :q ?v	sealed=true	sameRows=true
+?s :q ?v . c :p* ?s	sealed=true	sameRows=true
+?s :q ?v OPTIONAL ?s :p* d	sealed=true	sameRows=true
+c :p* ?o OPTIONAL ?o :q ?v	sealed=true	sameRows=true
+UNION p* / q	sealed=false	sameRows=true
+c (:p|:q)+ ?o	sealed=true	sameRows=true
+c (:p|^:q)+ ?o	sealed=false	sameRows=true
+c (:p/:q)+ ?o	sealed=false	sameRows=true
+c (:p|:q)* ?o	sealed=true	sameRows=true
+c :p? ?o	sealed=false	sameRows=true
+?s (:p|:q)+ d	sealed=false	sameRows=true
+c (:p|:q)+ ?o . ?o :q ?v	sealed=true	sameRows=true
+c (:p|:q)+ d	sealed=true	sameRows=true
+c stored :p* ?o	sealed=true	sameRows=true
+c stored no outgoing :p* ?o	sealed=false	sameRows=true
+c absent :p* ?o	sealed=false	sameRows=true
+?s :p* c	sealed=true	sameRows=true
+?s :p* c absent	sealed=false	sameRows=true
+c :p* d (c!=d reachable)	sealed=true	sameRows=true
+c :p* d (unreachable)	sealed=true	sameRows=true
+c :p* c	sealed=false	sameRows=true
+absent :p* absent	sealed=false	sameRows=true
+?s :p* ?o	sealed=false	sameRows=true
+c :p* ?o . ?o :q ?v	sealed=true	sameRows=true
+?s :q ?v . c :p* ?s	sealed=true	sameRows=true
+?s :q ?v OPTIONAL ?s :p* d	sealed=true	sameRows=true
+c :p* ?o OPTIONAL ?o :q ?v	sealed=true	sameRows=true
+UNION p* / q	sealed=false	sameRows=true
+c (:p|:q)+ ?o	sealed=true	sameRows=true
+c (:p|^:q)+ ?o	sealed=false	sameRows=true
+c (:p/:q)+ ?o	sealed=false	sameRows=true
+c (:p|:q)* ?o	sealed=true	sameRows=true
+c :p? ?o	sealed=false	sameRows=true
+?s (:p|:q)+ d	sealed=false	sameRows=true
+c (:p|:q)+ ?o . ?o :q ?v	sealed=true	sameRows=true
+c (:p|:q)+ d	sealed=true	sameRows=true
+c stored :p* ?o	sealed=false	sameRows=true
+c stored no outgoing :p* ?o	sealed=false	sameRows=true
+c absent :p* ?o	sealed=false	sameRows=true
+?s :p* c	sealed=false	sameRows=true
+?s :p* c absent	sealed=false	sameRows=true
+c :p* d (c!=d reachable)	sealed=false	sameRows=true
+c :p* d (unreachable)	sealed=false	sameRows=true
+c :p* c	sealed=false	sameRows=true
+absent :p* absent	sealed=false	sameRows=true
+?s :p* ?o	sealed=false	sameRows=true
+c :p* ?o . ?o :q ?v	sealed=false	sameRows=true
+?s :q ?v . c :p* ?s	sealed=false	sameRows=true
+?s :q ?v OPTIONAL ?s :p* d	sealed=false	sameRows=true
+c :p* ?o OPTIONAL ?o :q ?v	sealed=false	sameRows=true
+UNION p* / q	sealed=false	sameRows=true
+c (:p|:q)+ ?o	sealed=false	sameRows=true
+c (:p|^:q)+ ?o	sealed=false	sameRows=true
+c (:p/:q)+ ?o	sealed=false	sameRows=true
+c (:p|:q)* ?o	sealed=false	sameRows=true
+c :p? ?o	sealed=false	sameRows=true
+?s (:p|:q)+ d	sealed=false	sameRows=true
+c (:p|:q)+ ?o . ?o :q ?v	sealed=false	sameRows=true
+c (:p|:q)+ d	sealed=false	sameRows=true
+c stored :p* ?o	sealed=true	sameRows=true
+c stored no outgoing :p* ?o	sealed=false	sameRows=true
+c absent :p* ?o	sealed=false	sameRows=true
+?s :p* c	sealed=true	sameRows=true
+?s :p* c absent	sealed=false	sameRows=true
+c :p* d (c!=d reachable)	sealed=true	sameRows=true
+c :p* d (unreachable)	sealed=true	sameRows=true
+c :p* c	sealed=false	sameRows=true
+absent :p* absent	sealed=false	sameRows=true
+?s :p* ?o	sealed=false	sameRows=true
+c :p* ?o . ?o :q ?v	sealed=true	sameRows=true
+?s :q ?v . c :p* ?s	sealed=true	sameRows=true
+?s :q ?v OPTIONAL ?s :p* d	sealed=true	sameRows=true
+c :p* ?o OPTIONAL ?o :q ?v	sealed=true	sameRows=true
+UNION p* / q	sealed=false	sameRows=true
+c (:p|:q)+ ?o	sealed=true	sameRows=true
+c (:p|^:q)+ ?o	sealed=false	sameRows=true
+c (:p/:q)+ ?o	sealed=false	sameRows=true
+c (:p|:q)* ?o	sealed=true	sameRows=true
+c :p? ?o	sealed=false	sameRows=true
+?s (:p|:q)+ d	sealed=false	sameRows=true
+c (:p|:q)+ ?o . ?o :q ?v	sealed=true	sameRows=true
+c (:p|:q)+ d	sealed=true	sameRows=true
+c stored :p* ?o	sealed=false	sameRows=true
+c stored no outgoing :p* ?o	sealed=false	sameRows=true
+c absent :p* ?o	sealed=false	sameRows=true
+?s :p* c	sealed=false	sameRows=true
+?s :p* c absent	sealed=false	sameRows=true
+c :p* d (c!=d reachable)	sealed=false	sameRows=true
+c :p* d (unreachable)	sealed=false	sameRows=true
+c :p* c	sealed=false	sameRows=true
+absent :p* absent	sealed=false	sameRows=true
+?s :p* ?o	sealed=false	sameRows=true
+c :p* ?o . ?o :q ?v	sealed=false	sameRows=true
+?s :q ?v . c :p* ?s	sealed=false	sameRows=true
+?s :q ?v OPTIONAL ?s :p* d	sealed=false	sameRows=true
+c :p* ?o OPTIONAL ?o :q ?v	sealed=false	sameRows=true
+UNION p* / q	sealed=false	sameRows=true
+c (:p|:q)+ ?o	sealed=false	sameRows=true
+c (:p|^:q)+ ?o	sealed=false	sameRows=true
+c (:p/:q)+ ?o	sealed=false	sameRows=true
+c (:p|:q)* ?o	sealed=false	sameRows=true
+c :p? ?o	sealed=false	sameRows=true
+?s (:p|:q)+ d	sealed=false	sameRows=true
+c (:p|:q)+ ?o . ?o :q ?v	sealed=false	sameRows=true
+c (:p|:q)+ d	sealed=false	sameRows=true

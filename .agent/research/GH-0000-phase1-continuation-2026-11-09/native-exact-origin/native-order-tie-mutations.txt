@@ -1,0 +1,5 @@
+MUTATION count-rule: [ERROR] Tests run: 12, Failures: 4, Errors: 0, Skipped: 0
+MUTATION names-rule: [ERROR] Tests run: 12, Failures: 2, Errors: 0, Skipped: 0
+MUTATION string-rule: [ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0
+MUTATION value-rule: [ERROR] Tests run: 12, Failures: 4, Errors: 0, Skipped: 0
+RESTORED

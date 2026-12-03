@@ -1,0 +1,48 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest
+-------------------------------------------------------------------------------
+Tests run: 6, Failures: 4, Errors: 0, Skipped: 0, Time elapsed: 0.170 s <<< FAILURE! -- in org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest
+org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.inputRowsWithTheSameFactsShareOneBatchedInvocation -- Time elapsed: 0.008 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting map:
+  {"urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]", "urn:b"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]", "urn:c"="tracked=false locals=[] requests=[] bound=[s, serviceRef]"}
+to contain entries:
+  ["urn:a"="tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]"]
+but the following map entries had different values:
+  ["urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]" (expected: "tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]")]
+	at org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.inputRowsWithTheSameFactsShareOneBatchedInvocation(ServiceRowOriginTest.java:231)
+
+org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.anInputRowWithoutFactsGivesARowWhoseOnlyLocalNamesAreTheServiceNames -- Time elapsed: 0.002 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting map:
+  {"urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]"}
+to contain entries:
+  ["urn:a"="tracked=true locals=[r, s] requests=[] bound=[r, s, v]"]
+but the following map entries had different values:
+  ["urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]" (expected: "tracked=true locals=[r, s] requests=[] bound=[r, s, v]")]
+	at org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.anInputRowWithoutFactsGivesARowWhoseOnlyLocalNamesAreTheServiceNames(ServiceRowOriginTest.java:240)
+
+org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.aRowOfABatchedInvocationCarriesTheFactsOfItsOwnInputRow -- Time elapsed: 0.002 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting map:
+  {"urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]", "urn:b"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef]", "urn:c"="tracked=false locals=[] requests=[] bound=[q, s, serviceRef]"}
+to contain entries:
+  ["urn:a"="tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]"]
+but the following map entries had different values:
+  ["urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]" (expected: "tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]")]
+	at org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.aRowOfABatchedInvocationCarriesTheFactsOfItsOwnInputRow(ServiceRowOriginTest.java:212)
+
+org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.aRowOfOneInvocationKeepsItsInputFactsAndMarksBoundServiceNamesLocal -- Time elapsed: 0.002 s <<< FAILURE!
+java.lang.AssertionError: 
+
+Expecting map:
+  {"urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]", "urn:b"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef]", "urn:c"="tracked=false locals=[] requests=[] bound=[q, s, serviceRef]"}
+to contain entries:
+  ["urn:a"="tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]"]
+but the following map entries had different values:
+  ["urn:a"="tracked=false locals=[] requests=[] bound=[r, s, serviceRef, v]" (expected: "tracked=true locals=[r, s, v] requests=[] bound=[r, s, v]")]
+	at org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceRowOriginTest.aRowOfOneInvocationKeepsItsInputFactsAndMarksBoundServiceNamesLocal(ServiceRowOriginTest.java:203)
+

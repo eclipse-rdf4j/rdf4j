@@ -1,0 +1,44 @@
+group                                                                                  methods hit/total  exits (calls)
+1 optimisation-pinning, root boundary: Association (14), Trailing (16 non-fixture)     13/13 {'E2b': 31}
+1b optimisation-pinning, Island 4 root-boundary methods                                3/3 {'E2b': 5}
+1c optimisation-pinning, Island 4 nested-boundary methods                              3/4 {'E2b': 5}
+2 wrong-result: LateralDifferential hiddenLateral…                                     1/1 {'E2b': 2}
+2 wrong-result: ApiParameterParity 3 methods                                           3/3 {'E3b': 6}
+2 wrong-result: ContextSelection 2 path methods                                        2/2 {'E2b': 228}
+3 LexicalOptionalCondition (whole class)                                               4/4 {'E3b': 2, 'E2b': 26}
+4 authority-fact g2r methods: NativeCompositeOriginBoundaryTest                        10/10 {'E3b': 110, 'E3a': 2, 'FALSE': 10, 'E2b': 24}
+4 authority-fact g2r methods: NativePureUnionVisibilityBoundaryTest                    9/9 {'E2b': 120, 'E3b': 50}
+4 authority-fact g2r methods: NativeProjectionOrderTieBoundaryTest                     6/6 {'E2b': 13, 'E3b': 38, 'E3a': 10}
+4 authority-fact g2r methods: NativePathProjectionProvenanceContractTest               8/8 {'E2b': 34}
+
+-- 1 optimisation-pinning, root boundary: Association (14), Trailing (16 non-fixture)
+    aRealLateralFrameRefusesMovementEvenAcrossUnrelatedNames                 {'E2b': 1}
+    boundaryNameDependenciesRefuseTheLeadingAlternative                      {'E2b': 2}
+    nativeAssociationsKeepTheirFullBagAndQualifiedPhysicalCore               {'E2b': 8}
+    sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen                         {'E2b': 2}
+    volatileLeadingBoundaryKeepsFullBindingsAndFreshEvaluationState          {'E2b': 1}
+    aRealLateralFrameRefusesMovementEvenAcrossUnrelatedNames                 {'E2b': 1}
+    alreadyContiguousPrefixKeepsItsLexicalGraph                              {'E2b': 1}
+    boundaryNameDependenciesRefuseTheTrailingAlternative                     {'E2b': 2}
+    completeCoreDependenciesAreProvedAtEveryNativeCrossing                   {'E2b': 1}
+    nativeDirectionsKeepTheirFullBagAndQualifiedPhysicalCore                 {'E2b': 6}
+    sharedBoundaryDemandsSelectOneGraphBeforeAnyOpen                         {'E2b': 4}
+    trailingContiguousCoreExposesTheExistingNativeRegion                     {'E2b': 1}
+    volatileTrailingBoundaryKeepsFullBindingsAndFreshEvaluationState         {'E2b': 1}
+-- 1b optimisation-pinning, Island 4 root-boundary methods
+    explainClassifiesNativeScopeRoot                                         {'E2b': 1}
+    finalSailSelectOpensTheOptimizedInteriorInput                            {'E2b': 2}
+    independentNativeBoundaryHoistPreservesDuplicateUndefAndNesting          {'E2b': 2}
+-- 1c optimisation-pinning, Island 4 nested-boundary methods
+    independentNativeBoundaryHoistsWithItsCompleteHandBag                    {'E2b': 1}
+    independentNativeSubqueryKeepsPatternBagReorderable                      {'E2b': 2}
+    repeatedIndependentBoundariesRetainTheirFullHandBag                      {'E2b': 2}
+-- 2 wrong-result: LateralDifferential hiddenLateral…
+    hiddenLateralInputIsRenamedAcrossValuesBindNestedProjectionAndGroup      {'E2b': 2}
+-- 2 wrong-result: ApiParameterParity 3 methods
+    freeProjectionParameterDoesNotRequireABindProducer                       {'E3b': 2}
+    orderedDistinctAliasKeepsItsRequestValue                                 {'E3b': 2}
+    projectedFreeRequestParameterSurvivesNativeEvaluation                    {'E3b': 2}
+-- 2 wrong-result: ContextSelection 2 path methods
+    pathIdentityDomainBelongsToTheEnclosingSelector                          {'E2b': 12}
+    pathStepScopeGraphAndAlternativesRetainTheirOwnDomains                   {'E2b': 216}

@@ -1,0 +1,33 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest
+-------------------------------------------------------------------------------
+Tests run: 2, Failures: 1, Errors: 1, Skipped: 0, Time elapsed: 31.98 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest
+org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest.startupDomainPublicationWaitsForAnAdmittedWriterAndRetriesAfterCapacityFailure(Path) -- Time elapsed: 1.707 s <<< ERROR!
+java.io.IOException: LMDB post-ready initialization did not complete: FAILED: LMDB map is full
+	at org.eclipse.rdf4j.sail.lmdb.LmdbTestUtil.awaitPostReadyInitialization(LmdbTestUtil.java:141)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest.startupDomainPublicationWaitsForAnAdmittedWriterAndRetriesAfterCapacityFailure(LmdbDeferredDomainStartupWriterOverlapTest.java:123)
+Caused by: org.eclipse.rdf4j.sail.lmdb.TripleStore$MapFullException: LMDB map is full
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.endTransaction(TripleStore.java:12279)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.endTransaction(TripleStore.java:12134)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.commitDeferredDomainTransaction(TripleStore.java:1952)
+	at org.eclipse.rdf4j.sail.lmdb.TripleStore.publishDeferredRdfTermDomains(TripleStore.java:1869)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$DeferredDomainNativeAttempt.lambda$publish$0(LmdbSailStore.java:7709)
+	at org.eclipse.rdf4j.sail.lmdb.WriterTransaction.invoke(WriterTransaction.java:54)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$DeferredDomainNativeAttempt.publish(LmdbSailStore.java:7709)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7862)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: org.eclipse.rdf4j.sail.lmdb.LmdbTransactionRetryException: LMDB capacity recovery cannot replace another admitted writer's continuation capacity exhausted while replay tracking was omitted; roll back and retry the entire transaction
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.certifyEmergency(LmdbSailStore.java:1250)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.begin(LmdbSailStore.java:1332)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore$MapGrowthCoordinator.begin(LmdbSailStore.java:1304)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7922)
+		... 4 more
+
+org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest.startupDomainPublicationWaitsForEveryWriterHoldingAWriteTransactionWhenGrowthIsRefused(Path) -- Time elapsed: 30.25 s <<< FAILURE!
+java.lang.AssertionError: post-ready thread neither ended nor waited for the admitted writer
+	at org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest.awaitPostReadyEndedOrWaiting(LmdbDeferredDomainStartupWriterOverlapTest.java:282)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbDeferredDomainStartupWriterOverlapTest.startupDomainPublicationWaitsForEveryWriterHoldingAWriteTransactionWhenGrowthIsRefused(LmdbDeferredDomainStartupWriterOverlapTest.java:216)
+

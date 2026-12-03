@@ -1,0 +1,44 @@
+S0 proof: S0 proof: TupleExprs sha256 54522b6cd75f492c2bcff72981329600045c0fd9194a75007c6f45761bf16cea; model compile line from clean S0 install (round4 rr1-S0-install.log): rdf4j-queryalgebra-model classes 135;rdf4j-queryalgebra-model test-classes 52;; b03-S0 run (13:09 round4) used jars from the clean m-S0 install, so not rerun
+S1 proof: S1 proof: TupleExprs sha256 959f1d952e955b5c7879f6442064802c9f1e34a562d87f33791f3180ca2cb099 (expected result 959f1d95...); compile lines (b03-S1-install.log): rdf4j-queryalgebra-model classes 135;rdf4j-queryalgebra-model test-classes 52;rdf4j-queryalgebra-evaluation classes 664;rdf4j-queryalgebra-evaluation test-classes 456;rdf4j-sail-lmdb classes 877;rdf4j-sail-lmdb test-classes 1803;
+
+## b03 cases 1811 {'PASS/PASS': 1759, 'green->red': 2, 'FAIL/FAIL': 45, 'red->green': 5}
+  RED->GREEN LmdbEstimatorPublicationAdmissionTest#singletonCapturedContextBorrowsParentViewAcrossNestedScope(Path)
+  RED->GREEN LmdbEstimatorPublicationAdmissionTest#synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path)
+  RED->GREEN LmdbGenericActualSourceFilterAdmissionTest#actualBoundLookupKeepsNullableProjectedUndefAndUnknownEffectSurfacesDistinct
+  RED->GREEN LmdbGenericActualSourceFilterAdmissionTest#actualInferredPlaneDoesNotBorrowTheExplicitPlane
+  RED->GREEN LmdbGenericActualSourceFilterAdmissionTest#incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[2]
+  GREEN->RED LmdbEstimatorPublicationAdmissionTest#delegateCloseFailureIsIdempotentAndReleasesGuard(Path)
+  GREEN->RED LmdbPredicateObjectDomainIndexTest#rebuildsBroadenedResourceGuaranteeOnRestartAfterPotentiallyRestoringDelete(File)
+## b04 cases 964 {'PASS/PASS': 890, 'FAIL/FAIL': 37, 'red->green': 1, 'SKIP/SKIP': 5}
+  RED->GREEN LmdbNativeAliasJoinEncounterOrderTest#correlatedMemoAggregateStrategyDiagnosticIncludesForcedSerialIr
+## b05 cases 936 {'PASS/PASS': 887, 'FAIL/FAIL': 47, 'red->green': 2}
+  RED->GREEN LmdbNativeConcurrentComputedAggregateTest#concurrentEntryBoundComputedAggregatesRemainIndependentAndParallel
+  RED->GREEN LmdbNativeFactorizedRangeParityTest#aFactorizedRootRetainsItsRangeWithoutDisablingPlainKeys(boolean)[1]
+## b06 cases 721 {'PASS/PASS': 677, 'FAIL/FAIL': 44}
+## b07 cases 762 {'PASS/PASS': 717, 'FAIL/FAIL': 39, 'green->red': 5, 'red->green': 1}
+  RED->GREEN LmdbNativeRangePartitionedScanTest#skewedIdsStillMatchSequential
+  GREEN->RED LmdbNativeRangePartitionedScanTest#chainJoinMatchesMorselSequentialAndGeneric
+  GREEN->RED LmdbNativeRangePartitionedScanTest#explicitAndInferredCompositePartitionsBothMembers
+  GREEN->RED LmdbNativeRangePartitionedScanTest#flagOffRecordsRejectionAndStaysInMorselMode
+  GREEN->RED LmdbNativeRawEqualityDispatchTest#equalityProbePreservesRowsAndCountAcrossRawExecutionRoutes(String, String, Path)[3]
+  GREEN->RED LmdbNativeRawEqualityDispatchTest#equalityProbePreservesRowsAndCountAcrossRawExecutionRoutes(String, String, Path)[4]
+## b08 cases 904 {'PASS/PASS': 829, 'FAIL/FAIL': 67, 'red->green': 5, 'green->red': 3}
+  RED->GREEN LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[23]
+  RED->GREEN LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[24]
+  RED->GREEN LmdbParallelPrefixRunGroupsTest#countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset
+  RED->GREEN LmdbParallelPrefixRunGroupsTest#outDegreeCountsMatchOnLargerRandomDataset
+  RED->GREEN NativeAliasJoinMemoMultiplicityTest#realSourceMemoPreservesEmptyAndDuplicateCorrelationsWhenEntriesCannotBeAdmitted
+  GREEN->RED LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[73]
+  GREEN->RED LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation(String, boolean, String, String, boolean)[74]
+  GREEN->RED LmdbParallelPrefixRunGroupsTest#skewedPredicateCountsSurviveRawBoundarySplits
+## b09 cases 908 {'PASS/PASS': 875, 'FAIL/FAIL': 29, 'SKIP/SKIP': 4}
+
+b04-S0 report dir was polluted by a concurrent round4 rerun (LmdbNativeGeneratedQueryCoverageTest xml), those ONE-STATE-ONLY lines are artifacts and dropped; batch04.txt does not contain that class
+
+RERUNS (class alone, 2x per state: S0 in a2, S1 in a2b)
+STABLE green->red (forced strategy declined, 'no operator fusion opportunity' / 'no-fusion-opportunity'; exception, not row mismatch):
+  LmdbNativeRawEqualityDispatchTest#equalityProbePreservesRowsAndCountAcrossRawExecutionRoutes[3] (irKernelInterpreted), [4] (irKernel)
+  LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation[73] (irKernelInterpreted), [74] (irKernel)
+STABLE red->green: LmdbNativeConcurrentComputedAggregateTest#concurrentEntryBoundComputedAggregatesRemainIndependentAndParallel; LmdbNativeRangePartitionedScanTest#skewedIdsStillMatchSequential; LmdbNativeServiceQueryCompletenessTest#queryRunsWithRealKernelAndFederation[23],[24] ('bind-before-service must actually bind the requested kernel tier'); NativeAliasJoinMemoMultiplicityTest#realSourceMemoPreservesEmptyAndDuplicateCorrelationsWhenEntriesCannotBeAdmitted
+Unstable (flaky either state): all other green->red and red->green entries above.
+b01/b02 comparisons are in round4/compare.txt (b01: 1 unstable green->red; b02: FoldShapes [7],[14] red->green).

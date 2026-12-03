@@ -1,0 +1,1110 @@
+==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+  1x {o=urn:sp:absent} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4} tracked=true locals=[s] requests=[] params={} graphs={}
+==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+  1x {s=urn:sp:absent} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>, s="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>, s="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>, s="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>, s="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>, s="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s="leaf"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="one", s="one"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n9} tracked=true locals=[o, s] requests=[] params={} graphs={}
+==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+  1x {o=urn:sp:absent} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4} tracked=true locals=[s] requests=[] params={} graphs={}
+==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+  1x {s=urn:sp:absent} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>, s="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>, s="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>, s="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>, s="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>, s="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s="leaf"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="one", s="one"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n9} tracked=true locals=[o, s] requests=[] params={} graphs={}
+==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+  1x {o=urn:sp:absent} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4} tracked=true locals=[s] requests=[] params={} graphs={}
+==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+  1x {s=urn:sp:absent} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>, s="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>, s="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>, s="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>, s="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>, s="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s="leaf"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="one", s="one"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n9} tracked=true locals=[o, s] requests=[] params={} graphs={}
+==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+  1x {o=urn:sp:absent} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4} tracked=true locals=[s] requests=[] params={} graphs={}
+==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+  1x {s=urn:sp:absent} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>, s="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>, s="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>, s="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>, s="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>, s="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s="leaf"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="one", s="one"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n9} tracked=true locals=[o, s] requests=[] params={} graphs={}
+==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c stored :p* ?o :: SELECT ?o WHERE { :n0 :p* ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c stored no outgoing :p* ?o :: SELECT ?o WHERE { :n9 :p* ?o }
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c absent :p* ?o :: SELECT ?o WHERE { :absent :p* ?o }
+  1x {o=urn:sp:absent} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s :p* c :: SELECT ?s WHERE { ?s :p* :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4} tracked=true locals=[s] requests=[] params={} graphs={}
+==== ?s :p* c absent :: SELECT ?s WHERE { ?s :p* :absent }
+  1x {s=urn:sp:absent} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c :p* d (c!=d reachable) :: SELECT * WHERE { :n0 :p* :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== c :p* d (unreachable) :: SELECT * WHERE { :n4 :p* :n0 }
+==== c :p* c :: SELECT * WHERE { :n3 :p* :n3 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== absent :p* absent :: SELECT * WHERE { :absent :p* :absent }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}
+==== ?s :p* ?o :: SELECT ?s ?o WHERE { ?s :p* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>, s="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>, s="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>, s="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>, s="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>, s="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s="leaf"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="leaf", s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o="one", s="one"} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=_:b1, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=_:b1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n0} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n1} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n2} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n3} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n4} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n5} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n6} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n7} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n8} tracked=true locals=[o, s] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9, s=urn:sp:n9} tracked=true locals=[o, s] requests=[] params={} graphs={}
+==== c :p* ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o . ?o :q ?v }
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== ?s :q ?v . c :p* ?s :: SELECT ?s ?v WHERE { ?s :q ?v . :n0 :p* ?s }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== ?s :q ?v OPTIONAL ?s :p* d :: SELECT ?s ?v WHERE { ?s :q ?v OPTIONAL { ?s :p* :n4 } }
+  1x {s=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1, v="one"} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+  1x {s=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[s, v] requests=[] params={} graphs={}
+==== c :p* ?o OPTIONAL ?o :q ?v :: SELECT ?o ?v WHERE { :n0 :p* ?o OPTIONAL { ?o :q ?v } }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0, v=urn:sp:n6} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== UNION p* / q :: SELECT ?o WHERE { { :n0 :p* ?o } UNION { :n0 :q ?o } }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|:q)+ ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|^:q)+ ?o :: SELECT ?o WHERE { :n0 (:p|^:q)+ ?o }
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p/:q)+ ?o :: SELECT ?o WHERE { :n0 (:p/:q)+ ?o }
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c (:p|:q)* ?o :: SELECT ?o WHERE { :n0 (:p|:q)* ?o }
+  1x {o="0"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="leaf"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o="one"} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=_:b1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n3} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n5} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n7} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n9} tracked=true locals=[o] requests=[] params={} graphs={}
+==== c :p? ?o :: SELECT ?o WHERE { :n0 :p? ?o }
+  1x {o=urn:sp:n0} tracked=true locals=[o] requests=[] params={} graphs={}
+  1x {o=urn:sp:n1} tracked=true locals=[o] requests=[] params={} graphs={}
+==== ?s (:p|:q)+ d :: SELECT ?s WHERE { ?s (:p|:q)+ :n4 }
+  1x {s=urn:sp:n0} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n1} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n2} tracked=true locals=[s] requests=[] params={} graphs={}
+  1x {s=urn:sp:n3} tracked=true locals=[s] requests=[] params={} graphs={}
+==== c (:p|:q)+ ?o . ?o :q ?v :: SELECT ?o ?v WHERE { :n0 (:p|:q)+ ?o . ?o :q ?v }
+  1x {o=urn:sp:n1, v="one"} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v="2"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n2, v=urn:sp:n5} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n4, v="4"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n6, v="6"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+  1x {o=urn:sp:n8, v="8"^^<http://www.w3.org/2001/XMLSchema#int>} tracked=true locals=[o, v] requests=[] params={} graphs={}
+==== c (:p|:q)+ d :: SELECT * WHERE { :n0 (:p|:q)+ :n4 }
+  1x {} tracked=true locals=[] requests=[] params={} graphs={}

@@ -1,0 +1,9 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+-------------------------------------------------------------------------------
+Tests run: 140, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 50.77 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission -- Time elapsed: 2.385 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed admission differs from lmdb-native/sealed-shape-matrix.tsv; re-run with -Drdf4j.lmdb.sealedShapeMatrix.update=true to rewrite the fixture, then review the diff ==> expected: <[]> but was: <[pinned: union: a constant bind in one arm	sealed	 | actual: union: a constant bind in one arm	refused	NO_BRANCH_WITNESS]>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission(NativeSealedShapeMatrixTest.java:414)
+

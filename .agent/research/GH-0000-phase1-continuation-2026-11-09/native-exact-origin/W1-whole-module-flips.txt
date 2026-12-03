@@ -1,0 +1,62 @@
+cases 21291 Counter({'GREEN': 20302, 'RED': 930, 'SKIP': 59}) g2r 36 r2g 25 new 147 new red 0
+G2R AsyncValueRetirementQueuePressureTest pressureTargetRemainsFixedWhileNewStreamsArrive | expected: <100> but was: <0>
+G2R LmdbAASPropertyProjectionPlanningTest propertyProjectionKeepsConnectedBoundedRequiredIsland(File) | propertyProjectionKeepsConnectedBoundedRequiredIsland(java.io.File) timed out after 60 seconds
+G2R LmdbAASQuery2CascadesHypergraphPlanningTest query3UsesConnectedBoundedPlanWithDirectPropertyValueLookup(File) | query3UsesConnectedBoundedPlanWithDirectPropertyValueLookup(java.io.File) timed out after 60 seconds
+G2R LmdbBlankNodePreCacheReservationTest originalFixedIdentityIsReservedBeforeColdOrHotNativeOptimization(boole | the hot control must execute a genuine native pipeline-cache hit ==> expected: <true> but was: <false>
+G2R LmdbBuiltinValueCacheAdmissionTest parsedOrdinaryLiteralQueryHitsPipelineCacheWithNativeAdjacency(boolean | the second fresh parsed query must hit the pipeline cache ==> expected: <true> but was: <false>
+G2R LmdbDeferredDelegateCloseTest everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[8] | [child transcript: 07:55:29,099 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+G2R LmdbDeferredDelegateCloseTest everyQueuedDelegateClosesAndPreservesFailureOrder(Drain, Path)[9] | [child transcript: 07:55:32,716 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+G2R LmdbEstimatorPublicationAdmissionTest capturedLiveViewRemainsBorrowableAfterItsAttemptCloses(Path) | org.eclipse.rdf4j.sail.SailException: LMDB store transaction active
+G2R LmdbEstimatorPublicationAdmissionTest delegateCloseFailureIsIdempotentAndReleasesGuard(Path) | An active LMDB native/publication owner cannot close its own store
+G2R LmdbEstimatorPublicationAdmissionTest ordinaryConnectionReadScopeBorrowsItsUnboundViewForEstimatorLookup(Pat | The estimator lookup must reuse the query's paired TripleStore snapshot ==> expected: <125> but was: <126>
+G2R LmdbFrontierReadOwnershipContractTest exactFallbackBothPlaneUnrestrictedControlRetainsExactEvidence(Path) | a genuinely represented bounded exact provider stays available ==> expected: <true> but was: <false>
+G2R LmdbGenericActualSourceFilterAdmissionTest actualApiBoundInputDoesNotTeachTheUnboundSurface | Expecting value to be true but was false
+G2R LmdbGenericActualSourceFilterAdmissionTest exhaustedActualGenericSourceTrainsTheSameStoresQualifiedEstimate | Expecting value to be true but was false
+G2R LmdbGenericActualSourceFilterAdmissionTest sourceLessStatisticsCannotBorrowTheActualExplicitRead | Expecting value to be true but was false
+G2R LmdbGenericActualSourceFilterAdmissionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggreg | Expecting value to be true but was false
+G2R LmdbGenericFilterFactorReadContextTest sameReadFactorCacheRetainsQualifiedEvidenceWithinOneOptimizationScope | Multiple Failures (1 failure)
+G2R LmdbGenericPreboundLearnedFilterCompositionTest exhaustedRealGenericPlanTrainsTheSameStoresQualifiedEstimate | actual unmodified OFF source needs a FILTER-only contract
+G2R LmdbGenericPreboundLearnedFilterCompositionTest incompleteFailedOrStaleRealGenericPlanDoesNotTrain(Stop)[1] | actual unmodified OFF source needs a FILTER-only contract
+G2R LmdbGenericPreboundLearnedFilterCompositionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggreg | actual unmodified OFF source needs a FILTER-only contract
+G2R LmdbGenericPreboundLearnedFilterCompositionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggreg | Expecting value to be true but was false
+G2R LmdbGenericPreboundLearnedFilterCompositionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggreg | actual unmodified OFF source needs a FILTER-only contract
+G2R LmdbGenericPreboundLearnedFilterCompositionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggreg | actual unmodified OFF source needs a FILTER-only contract
+G2R LmdbNativeFilterAttemptCompletionTest actualCompiledContradictoryStoredEntryReachesARealEmptyInputEof | [one selected filter owns one terminal aggregate] 
+G2R LmdbNativeIrAggregateParallelTest lexicalExistsAggregatesKeepIndependentWorkerFrames | LMDB execution strategy 'irAggregateParallelInterpreted' could not be forced at GROUP BY dispatch: it was offered and declined ('snapshot-unavailable'
+G2R LmdbNativeParallelAdmissionTest parallelReaderAdmissionDoesNotHoldNativeGuards(NativeGuard, Path)[2] | java.lang.AssertionError: the family must reach exhausted ordinary reader admission
+G2R LmdbNativePrefixRangeParityTest aPrefixRepresentativeCannotRejectItsLaterRangeMatch(boolean)[1] | [the FILTER became a physical pattern range, not an outer hook] 
+G2R LmdbNativeWorkerLifecycleTest workerLifecycleCompletesWithoutStrandingItsOwner(Lifecycle)[2] | [native lifecycle must terminate; child output:
+G2R LmdbNativeWorkerLifecycleTest workerLifecycleCompletesWithoutStrandingItsOwner(Lifecycle)[7] | [native lifecycle must terminate; child output:
+G2R LmdbNoneStreamingIngestionTest admittedPeerPublishesWhileNoOpNamespaceOwnerGrows(NamespaceNoOp, Path) | admitting the peer row must not publish a native prefix yet ==> expected: <1> but was: <3>
+G2R LmdbParallelPrefixRunGroupsTest countDistinctObjectsPerPredicateMatchesOnLargerRandomDataset | Expecting actual:
+G2R LmdbParallelPrefixRunGroupsTest countStarPerPredicateRunsParallel | Expecting actual:
+G2R LmdbParallelPrefixRunGroupsTest skewedPredicateCountsSurviveRawBoundarySplits | Expecting actual:
+G2R LmdbStoreFlushReproductionTest failedWholeSnapshotRecreationPoisonsTheLogicalReadAttempt(FailedReplay | a failed logical replay must not start or publish another native commit ==> expected: <3> but was: <4>
+G2R NativeSealedPathProjectionTest refusedShapesKeepTheOrdinaryBagAndAreNotSealed(String, String)[15] | not sealed: object-only join of path object with pattern object ==> expected: <false> but was: <true>
+G2R NativeSealedPathProjectionTest refusedShapesKeepTheOrdinaryBagAndAreNotSealed(String, String)[16] | not sealed: zero-length path object joined on a pattern object only ==> expected: <false> but was: <true>
+G2R ParallelismBenchmarkTest selectorsReturnStableDigestsAndExposeEngagement | LMDB execution strategy 'parallelPipelines' could not be forced at row/join dispatch: it was offered and declined ('snapshot-unavailable').
+R2G LmdbEstimatorPublicationAdmissionTest borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path)
+R2G LmdbEstimatorPublicationAdmissionTest synchronousFreshSourceReleasesAdmissionAfterPostAdmissionGuardMiss(Path)
+R2G LmdbGenericActualSourceFilterAdmissionTest validCompiledKeysStillRequireEveryFilterOpenToExhaust(IncompleteAggregate)[4]
+R2G LmdbLazyNamespaceTest lossOfAPublishedNativeEmptyNamespaceSnapshotStillFencesPublication
+R2G LmdbNativeDistinctDemandQuoteTest aParsedTwoPatternJoinReachesTheSameDistinctDemandMismatch(String)[2]
+R2G LmdbNativeIrKernelParallelTest optionalForkableFilterKernelRunsParallelWithoutLosingParity
+R2G LmdbNativeKernelDeclineCensusTest highlyConnectedDenormalizedViewCancelsBlockingKernelWithoutHeapExhaustion
+R2G LmdbNativeKernelDeclineCensusTest noThemeQueryDeclinesTheKernel
+R2G LmdbNativeKernelRangeTest rangedOptionalPreservesNullExtension(boolean)[1]
+R2G LmdbNativeKernelRangeTest rangedOptionalPreservesNullExtension(boolean)[2]
+R2G LmdbNativePackedAlgebraTest rowsMatchGeneric(String)[2]
+R2G LmdbNativePackedAlgebraTest rowsMatchGeneric(String)[3]
+R2G LmdbNativePackedAlgebraTest rowsMatchGeneric(String)[9]
+R2G LmdbNativePackedMorselsTest rowBagsMatchGeneric(String)[4]
+R2G LmdbNativePackedMorselsTest rowBagsMatchGeneric(String)[7]
+R2G LmdbNativePackedMorselsTest rowBagsMatchGeneric(String)[8]
+R2G LmdbNativePropertyPathTest repeatedDrivingTargetRunsOneBackwardTraversal
+R2G LmdbNativePropertyPathTest sameVariableBothEndsRunNatively
+R2G LmdbPhysicalReadCompositionTest physicalCostCurrentnessDeclinesOldOwnerWithoutReplacingItsSnapshot(File)
+R2G LmdbPhysicalReadCompositionTest physicalCostCurrentnessPreservesClosedOwnerFailure(File)
+R2G LmdbPhysicalReadCompositionTest physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, Fil
+R2G LmdbPhysicalReadCompositionTest physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, Fil
+R2G LmdbStoreConnectionAdjacencyBatchTest combinedNativeCommitPublishesBothPlanesBeforeWaitingForAdjacency
+R2G LmdbStoreFlushReproductionTest prepareWaitsForAndRetainsWholeSnapshotRecreationFailure(Path)
+R2G LmdbTypeMatrixTest typeMatrixPostGroupNowUsesFreshEvaluationScope

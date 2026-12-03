@@ -1,0 +1,247 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
+index fa2b928a4b..506fdb3e5c 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/ScopedUnionFilterStoreTest.java
+@@ -230,7 +230,7 @@ class ScopedUnionFilterStoreTest {
+ 							    SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) }
+ 							  }
+ 							}
+-							""", List.of(row("x", "1")), false),
++							""", List.of(), false),
+ 					new CorrelatedSubquery("""
+ 							SELECT ?x WHERE {
+ 							  VALUES ?x { 1 2 UNDEF }
+@@ -360,21 +360,21 @@ class ScopedUnionFilterStoreTest {
+ 						  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 						  FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+ 						}
+-						""", List.of(row("x", "1"), row("x", "1")), false),
++						""", List.of(), false),
+ 				new CorrelatedSubquery("""
+ 						VERSION "1.2"
+ 						SELECT ?x WHERE {
+ 						  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 						  FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }
+ 						}
+-						""", List.of(row("x", "2"), emptyRow()), false),
++						""", List.of(row("x", "1"), row("x", "1"), row("x", "2"), emptyRow()), false),
+ 				new CorrelatedSubquery("""
+ 								VERSION "1.2"
+ 								SELECT ?x ?ok WHERE {
+ 								  ?seed <urn:marker> true OPTIONAL { ?seed <urn:p> ?x }
+ 								  BIND(EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } } AS ?ok)
+ 								}
+-						""", List.of(rowWithBoolean("1", true), rowWithBoolean("1", true),
++						""", List.of(rowWithBoolean("1", false), rowWithBoolean("1", false),
+ 						rowWithBoolean("2", false), rowWithBoolean(null, false)), false)));
+ 		try (var memoryCleanup = LmdbTestUtil.onClose(memoryRepository::shutDown);
+ 				var lmdbCleanup = LmdbTestUtil.onClose(lmdbRepository::shutDown)) {
+@@ -420,15 +420,15 @@ class ScopedUnionFilterStoreTest {
+ 		String previousNativeSetting = System.getProperty(NATIVE_FLAG);
+ 		List<CorrelatedSubquery> cases = List.of(
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("FILTER NOT EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+-						List.of(row("x", "2"), emptyRow()), false),
++						List.of(row("x", "1"), row("x", "1"), row("x", "2"), emptyRow()), false),
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { "
+ 						+ "{ ?z <urn:q> ?v } UNION { VALUES ?z { <urn:other> } } FILTER(?x = 1) } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("FILTER EXISTS { SELECT ?z WHERE { ?z <urn:q> ?v "
+ 						+ "FILTER EXISTS { SELECT ?w WHERE { ?w <urn:q> ?v2 FILTER(?x = 1) } } } }",
+-						List.of(row("x", "1"), row("x", "1")), false),
++						List.of(), false),
+ 				new CorrelatedSubquery("{ SELECT ?z WHERE { ?z <urn:q> ?v FILTER(?x = 1) } }",
+ 						List.of(), false));
+ 		SoftAssertions assertions = new SoftAssertions();
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeComparisonCompilerTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeComparisonCompilerTest.java
+index 6fb6c00137..03640bdb01 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeComparisonCompilerTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeComparisonCompilerTest.java
+@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
+ import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
+ import org.eclipse.rdf4j.model.Value;
+ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
++import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+ import org.eclipse.rdf4j.query.algebra.Compare;
+ import org.eclipse.rdf4j.query.algebra.ValueConstant;
+ import org.eclipse.rdf4j.query.algebra.ValueExpr;
+@@ -55,6 +56,7 @@ class LmdbNativeComparisonCompilerTest {
+ 		QueryValueEvaluationStep generic = bindings -> SimpleValueFactory.getInstance().createLiteral(false);
+ 
+ 		when(strategy.getQueryEvaluationMode()).thenReturn(QueryEvaluationMode.STRICT);
++		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+ 		when(strategy.precompile(any(ValueExpr.class), any(QueryEvaluationContext.class))).thenReturn(generic);
+ 		when(source.nativeValueCodec()).thenReturn(codec);
+ 		when(source.idOf(any(Value.class))).thenAnswer(invocation -> LmdbNativeValueCodec
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsPlacementTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsPlacementTest.java
+index 3028e00d57..80f5510e22 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsPlacementTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsPlacementTest.java
+@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+ import org.eclipse.rdf4j.query.Dataset;
++import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+ import org.eclipse.rdf4j.query.algebra.Compare;
+ import org.eclipse.rdf4j.query.algebra.Exists;
+ import org.eclipse.rdf4j.query.algebra.Filter;
+@@ -208,9 +209,10 @@ class LmdbNativeCompoundExistsPlacementTest {
+ 	void compilerPinsAnOutOfScopeScalarInputBeforeALaterSibling() {
+ 		Filter filter = new Filter(pattern("b", "q", "c"),
+ 				new Compare(new Var("a"), new Var("c"), Compare.CompareOp.NE));
++		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
++		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
+ 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(
+-				new QueryEvaluationContext.Minimal((Dataset) null), mock(LmdbNativeEvaluationStrategy.class),
+-				mock(NativeLmdbQuerySource.class));
++				new QueryEvaluationContext.Minimal((Dataset) null), strategy, mock(NativeLmdbQuerySource.class));
+ 		SlotPlan planned = planner.compileTuple(new Join(filter, pattern("c", "r", "a")), false);
+ 		assertThat(planned).isInstanceOf(JoinPlan.class);
+ 		assertThat(((JoinPlan) planned).left).isInstanceOf(FilterPlan.class);
+@@ -529,7 +531,8 @@ class LmdbNativeCompoundExistsPlacementTest {
+ 
+ 	private static StatementPattern pattern(String subject, String predicate, String object) {
+ 		return new StatementPattern(new Var(subject),
+-				new Var("constant-" + predicate, SimpleValueFactory.getInstance().createIRI("urn:" + predicate)),
++				new Var("constant-" + predicate, SimpleValueFactory.getInstance().createIRI("urn:" + predicate), true,
++						true),
+ 				new Var(object));
+ 	}
+ 
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsTest.java
+index be0a32a10a..9f2b7a4e7a 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeCompoundExistsTest.java
+@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+ import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
+ 
+ import java.util.List;
+ import java.util.Map;
+@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
+ 
+ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+ import org.eclipse.rdf4j.query.Dataset;
++import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+ import org.eclipse.rdf4j.query.algebra.And;
+ import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+ import org.eclipse.rdf4j.query.algebra.Exists;
+@@ -275,7 +277,13 @@ class LmdbNativeCompoundExistsTest {
+ 
+ 	private static LmdbNativeAggregatePlanner planner() {
+ 		return new LmdbNativeAggregatePlanner(new QueryEvaluationContext.Minimal((Dataset) null),
+-				mock(LmdbNativeEvaluationStrategy.class), mock(NativeLmdbQuerySource.class));
++				strategyWithDefaultPolicy(), mock(NativeLmdbQuerySource.class));
++	}
++
++	private static LmdbNativeEvaluationStrategy strategyWithDefaultPolicy() {
++		LmdbNativeEvaluationStrategy strategy = mock(LmdbNativeEvaluationStrategy.class);
++		when(strategy.getQueryExecutionPolicy()).thenReturn(QueryExecutionPolicy.DEFAULT);
++		return strategy;
+ 	}
+ 
+ 	private static final class GroupedFixture implements AutoCloseable {
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEntryBindingSeedTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEntryBindingSeedTest.java
+index 5c54c7c932..76fb381b0d 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEntryBindingSeedTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeEntryBindingSeedTest.java
+@@ -131,9 +131,9 @@ public class LmdbNativeEntryBindingSeedTest {
+ 
+ 		List<String> generic = genericRows(query, "x", bound);
+ 		assertThat(generic)
+-				.as("generic evaluator: the pattern still matches (the root projection drops the unmatched input"
+-						+ " binding, but the row survives)")
+-				.containsExactly("s=" + EX + "s2");
++				.as("generic evaluator: the pattern still matches and the root projection exports the request binding"
++						+ " that no operand produces, like the Memory store's public initial-binding contract")
++				.containsExactly("s=" + EX + "s2|x=\"zzz-absent-from-store\"");
+ 		assertThat(rows(query, "x", bound))
+ 				.as("native rows must match the generic evaluator for a store-absent projection-only binding")
+ 				.isEqualTo(generic);
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeParallelNodeDomainIntersectionTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeParallelNodeDomainIntersectionTest.java
+index 9033fd03ab..eb2b9ea27a 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeParallelNodeDomainIntersectionTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeParallelNodeDomainIntersectionTest.java
+@@ -212,12 +212,15 @@ class LmdbNativeParallelNodeDomainIntersectionTest {
+ 		long parallelRunsBefore = parallelBefore.get();
+ 		List<BindingSet> results;
+ 		try {
+-			results = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
++			List<BindingSet> produced = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
+ 					new NativeLmdbQuerySource.NativeAdjacency[0],
+ 					LmdbNativeKernelBindings.VariablePredicateViews.NONE,
+ 					new NativeLmdbQuerySource.NodeDomainIntersection[] { rootView },
+ 					null, domains, SlotPlan.singleton(), row, emitter, telemetry,
+ 					LmdbNativeParallelNodeDomainIntersectionTest::compiledKernel);
++			// The result list replays rows through the execution context's memory ledger; drain it before the
++			// context is closed.
++			results = produced == null ? null : List.copyOf(produced);
+ 		} finally {
+ 			row.closeDecodedInputs();
+ 			source.executionContext().close();
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeScopeAndValuesRegressionTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeScopeAndValuesRegressionTest.java
+index 40df279f3d..55a5417f35 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeScopeAndValuesRegressionTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeScopeAndValuesRegressionTest.java
+@@ -478,8 +478,8 @@ public class LmdbNativeScopeAndValuesRegressionTest {
+ 
+ 		List<String> nativeRows = rows(query, true, "external", external);
+ 		assertThat(nativeRows).isEqualTo(rows(query, false, "external", external));
+-		assertThat(nativeRows).containsExactly(
+-				"[copy=http://example.org/not-present-in-store;s=http://example.org/s4]");
++		assertThat(nativeRows).containsExactly("[copy=http://example.org/not-present-in-store;"
++				+ "external=http://example.org/not-present-in-store;s=http://example.org/s4]");
+ 	}
+ 
+ 	@Test
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeValueOverlayTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeValueOverlayTest.java
+index 684f69aa31..54c34dbae4 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeValueOverlayTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeValueOverlayTest.java
+@@ -24,6 +24,7 @@ import java.io.File;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.Future;
+@@ -350,7 +351,9 @@ class LmdbNativeValueOverlayTest {
+ 		assertEquals(expected, actual);
+ 		if (expected instanceof Literal literal) {
+ 			assertEquals(literal.getLabel(), decoded.label());
+-			assertEquals(literal.getLanguage(), decoded.language());
++			// the dictionary canonicalizes language tags to lower case (StoreProperties.LANGUAGE_TAG_KEY_CANONICAL)
++			assertEquals(literal.getLanguage().map(language -> language.toLowerCase(Locale.ROOT)),
++					decoded.language());
+ 			assertEquals(literal.getBaseDirection(), decoded.baseDirection());
+ 			assertEquals(literal.getDatatype().stringValue(), decoded.datatypeIri());
+ 		}
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroFractionDateTimeTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroFractionDateTimeTest.java
+index fcf4765484..c4181a7778 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroFractionDateTimeTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeZeroFractionDateTimeTest.java
+@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+ import org.eclipse.rdf4j.query.algebra.evaluation.function.datetime.Seconds;
+ import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+ import org.eclipse.rdf4j.sail.lmdb.ValueStore;
++import org.eclipse.rdf4j.sail.lmdb.ValueStoreTestSeams;
+ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+ import org.eclipse.rdf4j.sail.lmdb.inlined.Values;
+ import org.junit.jupiter.api.Test;
+@@ -53,7 +54,9 @@ class LmdbNativeZeroFractionDateTimeTest {
+ 
+ 	@Test
+ 	void computedDateValuesHonorTheLegacyStoreCapability(@TempDir File directory) throws Exception {
+-		ValueStore store = new ValueStore(directory, new LmdbStoreConfig());
++		// The public standalone dictionary now writes the modern capabilities; a store without the zero-fraction
++		// capability is only reachable through the transient dictionary seam.
++		ValueStore store = ValueStoreTestSeams.openWithoutWriterCapabilities(directory, new LmdbStoreConfig());
+ 		try {
+ 			LmdbNativeValueCodec codec = new LmdbNativeValueCodec(store);
+ 			for (String fraction : List.of(".0", ".00", ".000", ".001")) {

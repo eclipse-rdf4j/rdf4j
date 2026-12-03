@@ -1,0 +1,343 @@
+04:03:28,893 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+04:03:28,893 |-INFO in ch.qos.logback.classic.util.ContextInitializer@bae47a0 - No custom configurators were discovered as a service.
+04:03:28,893 |-INFO in ch.qos.logback.classic.util.ContextInitializer@bae47a0 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:03:28,893 |-INFO in ch.qos.logback.classic.util.ContextInitializer@bae47a0 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+04:03:28,894 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-jkA/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+04:03:28,909 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+04:03:28,909 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+04:03:28,919 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+04:03:28,921 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@74a9c4b0 - No contradictions in caller extraction instruction were detected
+04:03:28,921 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+04:03:28,921 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+04:03:28,923 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+04:03:28,936 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+04:03:28,936 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+04:03:28,936 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+04:03:28,936 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+04:03:28,936 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+04:03:28,936 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@85ec632 - End of configuration.
+04:03:28,937 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@1c05a54d - Registering current configuration as safe fallback point
+04:03:28,937 |-INFO in ch.qos.logback.classic.util.ContextInitializer@bae47a0 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 44 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+TRIAGE-JK-START [a1 computed IRI as subject]
+TRIAGE-JK [a1 computed IRI as subject] shape=0Projection  | rows=739 sealedRows=739 bag=equal originFacts=equal
+TRIAGE-JK-START [a2 computed IRI, OPTIONAL]
+TRIAGE-ALG plainBody=admitted
+LeftJoin (LeftJoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=100, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=604, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=604, plannedCostFinalRows=100, plannedCostSequentialRows=604, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         Datatype
+            Var (name=v)
+   StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=context-conditioned-leaf, plannedCardinalityShape=vector, plannedEstimateFusion=contextual_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostIteratorOpens=50, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=50, plannedWorkRows=200, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=200, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=50)
+      Var (name=x)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=t)
+
+TRIAGE-ALG plainBody=admitted
+LeftJoin (LeftJoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=100, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=604, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=604, plannedCostFinalRows=100, plannedCostSequentialRows=604, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         Datatype
+            Var (name=v)
+   StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=context-conditioned-leaf, plannedCardinalityShape=vector, plannedEstimateFusion=contextual_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostIteratorOpens=50, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=50, plannedWorkRows=200, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=200, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=50)
+      Var (name=x)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=t)
+
+TRIAGE-ALG plainBody=admitted
+LeftJoin (LeftJoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=100, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=604, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=604, plannedCostFinalRows=100, plannedCostSequentialRows=604, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         Datatype
+            Var (name=v)
+   StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=context-conditioned-leaf, plannedCardinalityShape=vector, plannedEstimateFusion=contextual_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostIteratorOpens=50, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=50, plannedWorkRows=200, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=200, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=50)
+      Var (name=x)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=t)
+
+TRIAGE-JK [a2 computed IRI, OPTIONAL] shape=0Projection  | rows=752 sealedRows=739 bag=equal originFacts=equal
+TRIAGE-JK-START [a3a v+1 as object]
+TRIAGE-JK [a3a v+1 as object] shape=0Projection  | rows=1376 sealedRows=1376 bag=equal originFacts=equal
+TRIAGE-JK-START [a3b str(v) as object]
+TRIAGE-JK [a3b str(v) as object] shape=0Projection  | rows=391 sealedRows=391 bag=equal originFacts=equal
+TRIAGE-JK-START [a4a LeftJoin condition >]
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (>)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (>)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (>)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-JK [a4a LeftJoin condition >] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK-START [a4b LeftJoin condition =]
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (=)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (=)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-ALG plainBody=REFUSED
+LeftJoin (LeftJoinIterator) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=0, plannedRepeatedInvocations=1.00, plannedCostFinalRows=138, plannedCardinalityRows=138)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Filter (plannedCostScope=local, plannedEstimateSource=uniform-filter, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedFilterPassRatio=0.50, plannedCostResultRows=28, plannedRepeatedInvocations=1.00, plannedWorkRows=83, plannedCostHashProbeRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=55, plannedCardinalityRows=28, plannedCostHashBuildRows=0, plannedFilterPassRatioRaw=0.50, plannedCostWorkRows=83, plannedCostFinalRows=28, plannedCostSequentialRows=0)
+      Compare (=)
+         Var (name=w)
+         Var (name=x)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+
+TRIAGE-JK [a4b LeftJoin condition =] shape=0Projection  | rows=50 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK-START [a5a UNION off spine]
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=105, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=521, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=521, plannedCostFinalRows=105, plannedCostSequentialRows=521, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+      Var (name=s)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=x)
+
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=105, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=521, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=521, plannedCostFinalRows=105, plannedCostSequentialRows=521, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+      Var (name=s)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=x)
+
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=105, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=521, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=521, plannedCostFinalRows=105, plannedCostSequentialRows=521, plannedCostRandomSeeks=0)
+   Extension (plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary/frontier-NO_GENERATION, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedEstimateFusion=delegated_factor_cost, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=304, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=304, plannedCostFinalRows=50, plannedCostSequentialRows=304, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=50, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=50, plannedCostResultRows=50, plannedRepeatedInvocations=1.00, plannedWorkRows=102, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=50, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=102, plannedCostFinalRows=50, plannedCostSequentialRows=50, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_0, value=urn:cb:p, anonymous)
+         Var (name=v)
+      ExtensionElem (x)
+         MathExpr (+)
+            Var (name=v)
+            ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+      Var (name=s)
+      Var (name=_const_1, value=urn:cb:q, anonymous)
+      Var (name=x)
+
+TRIAGE-JK [a5a UNION off spine] shape=0Projection  | rows=105 sealedRows=0 bag=equal originFacts=equal
+TRIAGE-JK-START [a5b BIND on spine, UNION beside]
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=41, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=523, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=523, plannedCostFinalRows=41, plannedCostSequentialRows=523, plannedCostRandomSeeks=0)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=25, plannedRepeatedInvocations=1.00, plannedWorkRows=25, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=25, plannedCostFinalRows=25, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=215, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=215, plannedCostFinalRows=25, plannedCostSequentialRows=215, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=25, plannedRepeatedInvocations=55, plannedWorkRows=190, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=55, plannedCostIteratorOpens=55, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedPrefixSurfaceRows=55, plannedCostHashBuildRows=0, plannedCostWorkRows=190, plannedCostFinalRows=25, plannedCostSequentialRows=55)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=16, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=16, plannedCostFinalRows=16, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=16, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=34, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=16, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=34, plannedCostFinalRows=16, plannedCostSequentialRows=16, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_2, value=urn:cb:r, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=80, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=80, plannedCostFinalRows=16, plannedCostSequentialRows=80, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=16, plannedRepeatedInvocations=16, plannedWorkRows=64, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=16, plannedCostIteratorOpens=16, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedPrefixSurfaceRows=16, plannedCostHashBuildRows=0, plannedCostWorkRows=64, plannedCostFinalRows=16, plannedCostSequentialRows=16)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=41, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=523, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=523, plannedCostFinalRows=41, plannedCostSequentialRows=523, plannedCostRandomSeeks=0)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=25, plannedRepeatedInvocations=1.00, plannedWorkRows=25, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=25, plannedCostFinalRows=25, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=215, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=215, plannedCostFinalRows=25, plannedCostSequentialRows=215, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=25, plannedRepeatedInvocations=55, plannedWorkRows=190, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=55, plannedCostIteratorOpens=55, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedPrefixSurfaceRows=55, plannedCostHashBuildRows=0, plannedCostWorkRows=190, plannedCostFinalRows=25, plannedCostSequentialRows=55)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=16, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=16, plannedCostFinalRows=16, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=16, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=34, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=16, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=34, plannedCostFinalRows=16, plannedCostSequentialRows=16, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_2, value=urn:cb:r, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=80, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=80, plannedCostFinalRows=16, plannedCostSequentialRows=80, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=16, plannedRepeatedInvocations=16, plannedWorkRows=64, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=16, plannedCostIteratorOpens=16, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedPrefixSurfaceRows=16, plannedCostHashBuildRows=0, plannedCostWorkRows=64, plannedCostFinalRows=16, plannedCostSequentialRows=16)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+
+TRIAGE-ALG plainBody=REFUSED
+Union (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=41, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=523, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=523, plannedCostFinalRows=41, plannedCostSequentialRows=523, plannedCostRandomSeeks=0)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=25, plannedRepeatedInvocations=1.00, plannedWorkRows=25, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=25, plannedCostFinalRows=25, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=55, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=55, plannedCostResultRows=55, plannedRepeatedInvocations=1.00, plannedWorkRows=112, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=55, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=112, plannedCostFinalRows=55, plannedCostSequentialRows=55, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_1, value=urn:cb:q, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=215, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=215, plannedCostFinalRows=25, plannedCostSequentialRows=215, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=25, plannedRepeatedInvocations=55, plannedWorkRows=190, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=55, plannedCostIteratorOpens=55, plannedCostExpressionEvaluations=0, plannedCardinalityRows=25, plannedPrefixSurfaceRows=55, plannedCostHashBuildRows=0, plannedCostWorkRows=190, plannedCostFinalRows=25, plannedCostSequentialRows=55)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+   Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=16, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=16, plannedCostFinalRows=16, plannedCostSequentialRows=0, plannedCostRandomSeeks=0)
+      StatementPattern (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=16, plannedCostIteratorOpens=1.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=16, plannedRepeatedInvocations=1.00, plannedWorkRows=34, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedAccessWorkRows=16, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=34, plannedCostFinalRows=16, plannedCostSequentialRows=16, plannedCostRandomSeeks=1.00)
+         Var (name=s)
+         Var (name=_const_2, value=urn:cb:r, anonymous)
+         Var (name=w)
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=80, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=80, plannedCostFinalRows=16, plannedCostSequentialRows=80, plannedCostRandomSeeks=0)
+         StatementPattern (plannedCostScope=local, plannedEstimateUsage=alternative_ranking, plannedCostShape=vector, plannedEstimateSource=lmdb-finite-derived-surface, plannedCardinalityShape=vector, plannedEstimateFusion=exact_connected_surface, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, plannedCostResultRows=16, plannedRepeatedInvocations=16, plannedWorkRows=64, plannedCostHashProbeRows=0, plannedAccessWorkRows=1.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostRandomSeeks=16, plannedCostIteratorOpens=16, plannedCostExpressionEvaluations=0, plannedCardinalityRows=16, plannedPrefixSurfaceRows=16, plannedCostHashBuildRows=0, plannedCostWorkRows=64, plannedCostFinalRows=16, plannedCostSequentialRows=16)
+            Var (name=s)
+            Var (name=_const_0, value=urn:cb:p, anonymous)
+            Var (name=v)
+         ExtensionElem (x)
+            MathExpr (+)
+               Var (name=v)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+
+TRIAGE-JK [a5b BIND on spine, UNION beside] shape=0Projection 5MathExpr 6ValueConstant  | rows=41 sealedRows=0 bag=equal originFacts=equal

@@ -1,0 +1,475 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="4.655" tests="45" errors="0" skipped="0" failures="3" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118223617456_5.jar /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T22-36-16_120-jvmRun1 surefire-20261118223617456_1tmp surefire_0-20261118223617456_2tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbNativeFactorizedTailAggregationTest,LmdbNativeGeneralPathTest,LmdbNativeGeneratedQueryCoverageTest,LmdbNativeGoldenDecisionsTest,LmdbNativeGroupedOptionalStabilityTest,LmdbNativeHashJoinBatchTest,LmdbNativeHashJoinChainStatsTest,LmdbNativeHashScanFallbackBoundTest,LmdbNativeIndexedCountParityTest,LmdbNativeInnerJoinSweepTest,LmdbNativeInteriorIslandTest,LmdbNativeIrAggregateCompletenessTest,LmdbNativeIrAggregateParallelTest,LmdbNativeIrKernelParallelTest,LmdbNativeIslandPostureTest,LmdbNativeJaninoAggregateTest,LmdbNativeKernelAggregateTest,LmdbNativeKernelDeclineCensusTest,LmdbNativeKernelExecutionTest,LmdbNativeKernelHashBuildQuoteTest,LmdbNativeKernelRangeTest,LmdbNativeKernelRangedHashBuildParityTest,LmdbNativeLateralDifferentialTest,LmdbNativeLeftJoinCursorTest,LmdbNativeLeftJoinFilterRewriteTest,LmdbNativeLeftJoinHashTest,LmdbNativeLegacyScalarExpressionTest,LmdbNativeMarkJoinTest,LmdbNativeMedicalQ0SemanticTest,LmdbNativeNonCountAggregateTest,LmdbNativeNullableWitnessParityTest,LmdbNativeOrderedDistinctTest"/>
+    <property name="surefire.test.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/tmp/ff-BOFF-pb_01/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/tmp/ff-BOFF-pb_01"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118223617456_5.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/tmp/ff-BOFF-pb_01/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/tmp/ff-BOFF-pb_01/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="1"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/postmerge-b1/tmp/ff-BOFF-pb_01/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="diag.boundaryOff" value="true"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/premerge-314bba3beb/.mvnf/workspaces/pre/repository"/>
+  </properties>
+  <testcase name="orderByLimitUsesTheSemanticNativeTopK" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.151"/>
+  <testcase name="unionInsideExistsLowersAsOneCorrelatedWitness" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.037">
+    <system-err><![CDATA[[exists-compile] replay=true worker=true plan=Union(left=Pattern(s=?a#0, p=const(4226), o=?d#2, c=*, contexts=any), right=Pattern(s=?b#1, p=const(12162), o=?label#3, c=*, contexts=any))
+]]></system-err>
+  </testcase>
+  <testcase name="nullRejectedOptionalAndExistsFuseIntoGroupedKernel" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.465">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(1->3,rows,[3];0:[];1:[];2:[];3:[];4:[]);bg1;tmN;cols=4;ED(d0,k0,sip,sk);lg[P(a0,v0->1);P(a1,v1->2);ba(v2->3:true);];lg-frame[reset=1,2,3,restore=];fv(0,v0,v3);fv(1,v1);agg(g=0;o=1:1@-1,2:1@-1;h=0:5:2);
+]]></system-err>
+  </testcase>
+  <testcase name="strlenBindErrorLeavesTheTargetUnboundInsideTheKernel" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.259">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->2,aggregate,[2];0:[];1:[];2:[0];3:[];4:[]);bg1;tmN;cols=3;EA(a0,k1,x0);bh(0,v1->2);agg(g=2;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="havingSinkFlagOffStaysInertWithCorrectResults" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.158">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+[ir-aggregate] shape ir1:schedule(1->2,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);bg1;tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);agg(g=2;o=0:-1@-1,0:-1@-1);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+]]></system-err>
+  </testcase>
+  <testcase name="emptyNumericAggregatesEngageAndMatchGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.125">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:tmN;cols=1;ED(d0,k0);agg(g=;o=3:0@-1,6:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="bigIntegerSumEngagesAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.125">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->1,aggregate,[];0:[];1:[];2:[];3:[0];4:[]);tmN;cols=2;EA(a0,k0,x1);agg(g=;o=3:1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="groupedDecimalAccumulatorsGrowAndMatchGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.091">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=SUM distinct=false slot=0
+[ir-aggregate] shape ir1:schedule(1->2,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);agg(g=2;o=3:1@-1,6:1@-1);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=SUM distinct=false slot=0
+]]></system-err>
+  </testcase>
+  <testcase name="constantBindFoldsToAnAliasWithoutABindHook" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.061">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->2,aggregate,[0];0:[];1:[];2:[0];3:[];4:[]);bg1;tmN;cols=3;EA(a0,k0,x1);ba(c0->2:false);agg(g=2;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="graphVariableGroupedCountProjectsTheContextColumn" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.064">
+    <failure message="GRAPH-variable pattern was not lowered against the adjacency context column ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: GRAPH-variable pattern was not lowered against the adjacency context column ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest.graphVariableGroupedCountProjectsTheContextColumn(LmdbNativeKernelAggregateTest.java:798)
+]]></failure>
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="rowExistsFilterRunsAsAnInKernelWitnessAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.06">
+    <system-err><![CDATA[[ir-kernel] shape ir1:rs;tmN;cols=4;EA(a0,k0,x1,sip);P(a1,v1->2);ex{P(a2,v0->3);};emit(0,1,2);
+[ir-kernel] shape ir1:rs;tmN;cols=4;EA(a0,k0,x1,sip);P(a1,v1->2);ex{P(a2,v0->3);};emit(0,1,2);
+]]></system-err>
+  </testcase>
+  <testcase name="triangleLowersThroughTheKernelIntersectAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.026">
+    <system-err><![CDATA[[ir-kernel] shape ir1:rs;tmN;cols=3;EA(a0,k0,x1,sip);I(a1:v1,a2:v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:rs;tmN;cols=3;EA(a0,k0,x1,sip);I(a1:v1,a2:v0->2);emit(0,1,2);
+]]></system-err>
+  </testcase>
+  <testcase name="bindHookFlagOffKeepsCorrectResultsWithoutLowering" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.055">
+    <system-err><![CDATA[[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+[ir-lowering] decline: agg:bind-computed
+]]></system-err>
+  </testcase>
+  <testcase name="minMaxSumMatchGenericWithExactTypes" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.065">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->1,aggregate,[];0:[];1:[];2:[];3:[0, 1, 2];4:[]);tmN;cols=2;EA(a0,k0,x1);agg(g=;o=7:1@-1,8:1@-1,3:1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="notExistsWitnessCountEngagesAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.091">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=3;EA(a0,k0,x1,sip);nx{P(a1,v0->2);};agg(g=;o=2:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="orderByDescendingWithOffsetMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.032"/>
+  <testcase name="generatedCountDistinctUsesRdfTermEqualityForLanguageTagSpellingVariants" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.027">
+    <system-err><![CDATA[[ir-aggregate] shape ir1:bg1;tmN;cols=1;ED(d0,k0);agg(g=;o=2:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="strlenBindLowersThroughTheBindHookAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.069">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->2,aggregate,[2];0:[];1:[];2:[0];3:[];4:[]);bg1;tmN;cols=3;EA(a0,k1,x0);bh(0,v1->2);agg(g=2;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="generatedGroupKeysUseRdfTermEqualityForLanguageTagSpellingVariants" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.022">
+    <system-err><![CDATA[[ir-aggregate] shape ir1:bg1;tmN;cols=1;ED(d0,k0);agg(g=0;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="wcojKernelFlagOffKeepsCorrectTriangleResults" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.017"/>
+  <testcase name="nullRejectedOptionalsRetainColdJaninoAggregateEngagement" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.086">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(1->3,rows,[3];0:[];1:[];2:[];3:[];4:[]);tmN;cols=4;ED(d0,k0,sip,sk);ex{P(a0,v0->1);P(a1,v1->2);ne(v2,v0);};agg(g=;o=2:0@0);
+[ir-aggregate] shape ir1:schedule(1->3,rows,[3];0:[];1:[];2:[];3:[];4:[]);tmN;cols=4;ED(d0,k0,sip,sk);ex{P(a0,v0->1);P(a1,v1->2);ne(v2,v0);};agg(g=;o=2:0@0);
+]]></system-err>
+  </testcase>
+  <testcase name="contextColumnsFlagOffKeepsCorrectResultsWithoutLowering" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.104">
+    <system-err><![CDATA[[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+[ir-aggregate] shape ir1:bg1;tmN;cols=4;PR(p0->0,1,2,3);agg(g=1;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="nonNumericSumAndAverageOmitBindingsInsideKernel" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.062">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->1,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);tmN;cols=2;EA(a0,k0,x1);agg(g=;o=3:1@-1,6:1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="graphConstantCountEngagesTheKernelAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.041">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->1,aggregate,[];0:[];1:[];2:[0];3:[];4:[]);tmN;cols=2;EA(a0,k0,x1,g-1,c0,n);agg(g=;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="twoKeyZeroPayloadHashJoinMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.056">
+    <system-err><![CDATA[[ir-kernel] shape ir1:rs;tmN;cols=4;hb0(2,3||m1048576){EA(a1,k2,x3);};EA(a0,k0,x1);hp0(v1,v0->);emit(0,1);
+]]></system-err>
+  </testcase>
+  <testcase name="oneKeyTwoPatternJoinUsesTheRowKernelWithExactResults" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.016">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);emit(0,1,2);
+]]></system-err>
+  </testcase>
+  <testcase name="orderedDistinctKeepsTheInterpretedDedupAndStaysCorrect" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.048"/>
+  <testcase name="decimalSumAndAverageEngageWithExactPromotion" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.05">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:schedule(0->1,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);tmN;cols=2;EA(a0,k0,x1);agg(g=;o=3:1@-1,6:1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="havingGuardWithConstantOnTheLeftReversesTheOperator" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.057">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+[ir-aggregate] shape ir1:schedule(1->2,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);bg1;tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);agg(g=2;o=0:-1@-1,0:-1@-1;h=0:4:1);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+]]></system-err>
+  </testcase>
+  <testcase name="unionBranchesWithDifferentProducersCountDistinctExactly" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.049">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=2;u{[ED(d0,k0,sk);][EA(a0,k1,x0,sip);C(a1,v1,c0,m,k);]};agg(g=;o=2:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="graphVariableMidChainGroupedMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.05">
+    <failure message="mid-chain GRAPH pattern was not lowered against the adjacency context column ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: mid-chain GRAPH pattern was not lowered against the adjacency context column ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest.graphVariableMidChainGroupedMatchesGeneric(LmdbNativeKernelAggregateTest.java:810)
+]]></failure>
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=5;EA(a0,k0,x1);PR(p0,v0,v1->2,1,3,4);agg(g=3;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="orderByWithoutLimitUsesTheSemanticNativeFullSort" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.012"/>
+  <testcase name="generatedMultiColumnGroupKeysUseRdfTermEquality" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.024">
+    <system-err><![CDATA[[ir-aggregate] shape ir1:bg1;tmN;cols=2;PR(p0->0,1);agg(g=1,0;o=0:-1@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="nonCountHavingKeepsTheKernelWithoutSinking" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.054">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=SUM distinct=false slot=0
+[ir-aggregate] shape ir1:schedule(1->2,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);agg(g=2;o=3:1@-1,3:1@-1);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=SUM distinct=false slot=0
+]]></system-err>
+  </testcase>
+  <testcase name="syntheticValuesWitnessEngagesAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.027"/>
+  <testcase name="outputModsFlagOffRestoresTheInterpretedSort" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.021"/>
+  <testcase name="multiPatternExistsWitnessGroupedCountMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.017">
+    <system-err><![CDATA[[exists-compile] replay=true worker=true plan=MultiJoin(order=[Pattern(s=?b#0, p=const(12034), o=?c#2, c=*, contexts=any) -> Pattern(s=?c#2, p=const(12034), o=?a#1, c=*, contexts=any)])
+]]></system-err>
+  </testcase>
+  <testcase name="forcedInterpreterUsesTheSemanticTierWhenJaninoIsDisabled" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.004">
+    <system-err><![CDATA[[ir-aggregate] shape ir1:bg1;tmN;cols=3;EA(a0,k0,x1,sip);nx{P(a1,v0->2);};agg(g=;o=2:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="havingCountGuardSinksIntoTheKernelAndMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.209">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+[ir-aggregate] shape ir1:schedule(1->2,aggregate,[];0:[];1:[];2:[];3:[0, 1];4:[]);bg1;tmN;cols=3;EA(a0,k0,x1,sip);P(a1,v0->2);agg(g=2;o=0:-1@-1,0:-1@-1;h=0:4:1);
+[janino-aggregate] propose: children=2 groupSlots=1 aggregates=2
+[janino-aggregate] decline: spec: kind=COUNT distinct=false slot=-1
+]]></system-err>
+  </testcase>
+  <testcase name="sharedGraphVariableJoinsOnlyWithinOneGraph" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.064">
+    <failure message="shared-GRAPH-variable patterns were not lowered against the adjacency context column ==&gt; expected: &lt;true&gt; but was: &lt;false&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: shared-GRAPH-variable patterns were not lowered against the adjacency context column ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest.sharedGraphVariableJoinsOnlyWithinOneGraph(LmdbNativeKernelAggregateTest.java:822)
+]]></failure>
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=6;PR(p0->0,1,2,3,4,5);agg(g=2;o=0:-1@-1);
+[ir-lowering] decline: pattern-guards
+[ir-lowering] decline: pattern-guards
+[ir-lowering] decline: pattern-guards
+[ir-lowering] decline: pattern-guards
+]]></system-err>
+  </testcase>
+  <testcase name="minusInsideExistsLowersAsOneCorrelatedAntiWitness" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.061">
+    <system-err><![CDATA[[exists-compile] replay=true worker=true plan=Minus(left=Pattern(s=?a#0, p=const(12034), o=?c#2, c=*, contexts=any), right=Pattern(s=?c#2, p=const(4226), o=?d#3, c=*, contexts=any), sharedMask=0x4 [?c#2])
+]]></system-err>
+  </testcase>
+  <testcase name="graphScopedTriangleKeepsItsOrdinaryRouteAndStaysCorrect" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.028">
+    <system-err><![CDATA[[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+[ir-kernel] shape ir1:rs;tmN;cols=5;PR(p0->0,1,2,3);P(a0,v2->4);C(a1,v4,v0,m,k);emit(0,1,2,3,4);
+]]></system-err>
+  </testcase>
+  <testcase name="minusArmAntiJoinCountMatchesGeneric" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.135">
+    <system-err><![CDATA[[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-kernel] shape ir1:vt1;rs;tmN;cols=3;SDP(d0->a0,k0->1);P(a1,v0->2);emit(0,1,2);
+[ir-aggregate] shape ir1:bg1;tmN;cols=3;EA(a0,k0,x1,sip);nx{P(a1,v0->2);};agg(g=;o=2:0@-1);
+]]></system-err>
+  </testcase>
+  <testcase name="floatingSumAndAverageFallBackWithoutChangingResults" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.024"/>
+  <testcase name="optionalInsideExistsLowersAsOneCorrelatedWitness" classname="org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelAggregateTest" time="0.04">
+    <system-err><![CDATA[[exists-compile] replay=true worker=true plan=LeftJoin(left=Pattern(s=?a#0, p=const(12034), o=?c#2, c=*, contexts=any), right=Pattern(s=?c#2, p=const(12162), o=?label#3, c=*, contexts=any))
+]]></system-err>
+  </testcase>
+</testsuite>

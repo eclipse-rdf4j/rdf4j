@@ -1,0 +1,242 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryValueIdentity.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryValueIdentity.java
+index cdbb12fd6a..1a75fec1ba 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryValueIdentity.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbQueryValueIdentity.java
+@@ -309,10 +309,25 @@ final class LmdbQueryValueIdentity {
+ 			this.allowLoadedNative = allowLoadedNative;
+ 		}
+ 
++		/**
++		 * A query-owned prepared value only holds its immutable decoded payload and keeps no store, reader or source
++		 * reference. Like any loaded native scalar, that payload may be copied for an already consumed result, but a
++		 * retained query input never admits it.
++		 */
++		private Value unwrap(Value value) {
++			if (allowLoadedNative && value instanceof PreparedLmdbValue.Prepared prepared && prepared.isInitialized()) {
++				Value payload = prepared.copyInitializedValue(child -> child);
++				return payload == null || payload instanceof PreparedLmdbValue.Prepared ? value : payload;
++			}
++			return value;
++		}
++
+ 		LmdbQueryValueIdentity of(Value root) {
+ 			if (root == null) {
+ 				return NULL;
+ 			}
++			Value original = root;
++			root = unwrap(root);
+ 			LmdbQueryValueIdentity known = captured.get(root);
+ 			if (known != null) {
+ 				return known;
+@@ -351,7 +366,7 @@ final class LmdbQueryValueIdentity {
+ 								&& nativeType != LmdbBNode.class) || !nativeValue.isInitialized()) {
+ 							return null; // native nested semantic-version traversal is not a flat readiness witness
+ 						}
+-						Value[] loadedChildren = safeLoadedNativeChildren(nativeValue, nativeType);
++						Value[] loadedChildren = safeLoadedNativeChildren(nativeValue, nativeType, this::unwrap);
+ 						if (loadedChildren == null) {
+ 							return null;
+ 						}
+@@ -383,7 +398,7 @@ final class LmdbQueryValueIdentity {
+ 					Value ready = value;
+ 					if (value instanceof LmdbValue nativeValue) {
+ 						ready = nativeValue.copyInitializedValue(child -> {
+-							LmdbQueryValueIdentity identity = captured.get(child);
++							LmdbQueryValueIdentity identity = captured.get(unwrap(child));
+ 							return identity == null ? null : identity.value();
+ 						});
+ 						if (ready == null || !ordinary(ready) || frame.version() != nativeValue.getSemanticVersion()) {
+@@ -429,7 +444,11 @@ final class LmdbQueryValueIdentity {
+ 					active.remove(value);
+ 				}
+ 			}
+-			return captured.get(root);
++			LmdbQueryValueIdentity result = captured.get(root);
++			if (result != null && original != root) {
++				captured.put(original, result);
++			}
++			return result;
+ 		}
+ 
+ 		private LmdbQueryValueIdentity child(Value original, Value ready, Value child) {
+@@ -442,9 +461,10 @@ final class LmdbQueryValueIdentity {
+ 	 * may inspect child versions, so every raw child must already be a known immutable built-in or an admitted exact
+ 	 * native value. Today only a literal has one child, its datatype IRI.
+ 	 */
+-	private static Value[] safeLoadedNativeChildren(LmdbValue nativeValue, Class<?> nativeType) {
++	private static Value[] safeLoadedNativeChildren(LmdbValue nativeValue, Class<?> nativeType,
++			java.util.function.UnaryOperator<Value> unwrap) {
+ 		ArrayList<Value> children = new ArrayList<>(1);
+-		nativeValue.visitValueChildren(children::add);
++		nativeValue.visitValueChildren(child -> children.add(child == null ? null : unwrap.apply(child)));
+ 		if (nativeType == LmdbLiteral.class) {
+ 			if (children.size() != 1 || !(children.get(0) instanceof IRI)) {
+ 				return null;
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
+index b1368068bb..017078a14b 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
+@@ -13199,6 +13199,18 @@ class LmdbSailStore implements SailStore {
+ 
+ 		long count = 0;
+ 		LmdbValueIdFilter idFilter = LmdbValueIdFilter.fromStatementPattern(statementPattern);
++		if (source != null && subjID < 0 && predID < 0 && objID < 0 && !contextIDList.isEmpty() && idFilter.isEmpty()
++				&& !distinctPrefixAccess(statementPattern)) {
++			// A context-only or whole-store count is answered from the context catalog or statistics by the
++			// owning source; sweeping the records (or an adjacency catalog) would grow with the statement count.
++			for (long contextID : contextIDList) {
++				count += source.count(subjID, predID, objID, contextID);
++			}
++			if (statementPattern != null) {
++				statementPattern.setStringMetricActual(COUNT_RUNTIME_METRIC, "source-count");
++			}
++			return count;
++		}
+ 		if (canUseDirectStatementCount(subjID, predID, objID, contextIDList, idFilter)) {
+ 			for (long contextID : contextIDList) {
+ 				long statementCount = exactStatementCount(txn, exactStatementCountCache, cacheTxnVersion, subjID,
+@@ -13225,6 +13237,11 @@ class LmdbSailStore implements SailStore {
+ 				idFilter);
+ 	}
+ 
++	private static boolean distinctPrefixAccess(StatementPattern statementPattern) {
++		return statementPattern != null && LmdbDistinctCursorSkipSupport.ACCESS_MODE
++				.equals(statementPattern.getStringMetricPlanned(TelemetryMetricNames.PLANNED_INDEX_ACCESS_MODE));
++	}
++
+ 	private long exactStatementCount(Txn txn, Map<StatementCountCacheKey, Long> exactStatementCountCache,
+ 			long cacheTxnVersion, long subjID,
+ 			long predID, long objID, long contextID, boolean explicit) throws IOException {
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/RdfTermDomainQualification.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/RdfTermDomainQualification.java
+index 1c5b21997f..773c57d61e 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/RdfTermDomainQualification.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/RdfTermDomainQualification.java
+@@ -153,6 +153,16 @@ final class RdfTermDomainQualification {
+ 		if (properties.ownerLocalLegacyRdfTermDomains) {
+ 			return;
+ 		}
++		if (properties.getRdfTermDomainQualification() == null && durableVersion == null) {
++			// Only a stored qualification witness is durable authority: every reader requires it together with the
++			// matching native transaction identities, so a bare version marker is inert at the next open. There is
++			// nothing durable to retract, and rewriting store.properties would discard owner-managed comments and
++			// unknown keys of a store that was merely opened (restore replay, snapshot verification, quick close).
++			// The live owner still stops publishing the domains: its in-memory version is withdrawn without
++			// scheduling a rewrite.
++			properties.withdrawRdfTermDomainsVersionInMemory();
++			return;
++		}
+ 		properties.setRdfTermDomainQualification(null);
+ 		if (!Objects.equals(properties.getRdfTermDomainsVersion(), durableVersion)) {
+ 			properties.setRdfTermDomainsVersion(durableVersion);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java
+index 5432d11fe6..97802f5e8d 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/StoreProperties.java
+@@ -629,6 +629,11 @@ class StoreProperties {
+ 		rdfTermDomainQualification = qualification;
+ 	}
+ 
++	/** Drops the live version marker without marking the file dirty; the persisted marker is inert without a witness. */
++	synchronized void withdrawRdfTermDomainsVersionInMemory() {
++		this.predicateObjectDomainsVersion = null;
++	}
++
+ 	synchronized StoreProperties setRdfTermDomainsVersion(String predicateObjectDomainsVersion) {
+ 		this.predicateObjectDomainsVersion = predicateObjectDomainsVersion;
+ 		markDirty(true);
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TxnManager.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TxnManager.java
+index 19a5543d6e..3b0c323ee6 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TxnManager.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/TxnManager.java
+@@ -1192,7 +1192,7 @@ final class TxnManager {
+ 	}
+ 
+ 	private Semaphore tryAcquireReaderPermit(boolean underReadLock, boolean reclaimIdle) throws IOException {
+-		checkReaderInterrupted();
++		// A pending interrupt is reported by the timed zero-wait tryAcquire below as an InterruptedException cause.
+ 		checkNotClosed();
+ 		boolean acquired = false;
+ 		boolean keepPermit = false;
+@@ -1605,6 +1605,11 @@ final class TxnManager {
+ 		private volatile boolean idle;
+ 		private volatile boolean resetOnWrite;
+ 		private volatile boolean stale;
++		/**
++		 * An idle pooled reader lost its snapshot to deactivation, which already advanced {@link #version}. Nobody can
++		 * have observed the intermediate version, so the reuse that follows describes the same event.
++		 */
++		private boolean deactivationAdvancedVersion;
+ 		// The native snapshot identity only changes when the reader is (re)activated; cache it so hot compatibility
+ 		// checks need no JNI call.
+ 		private volatile long nativeTransactionId;
+@@ -1967,6 +1972,7 @@ final class TxnManager {
+ 				}
+ 			} else if (this.active) {
+ 				version++;
++				deactivationAdvancedVersion = idle;
+ 				if (snapshotBound) {
+ 					snapshotInvalidated = true;
+ 					snapshotInvalidationKind = mapResizeKind;
+@@ -1993,7 +1999,10 @@ final class TxnManager {
+ 			this.snapshotInvalidationKind = null;
+ 			this.valueLookupScope = new Object();
+ 			this.dictionaryLookupScope = null;
+-			this.version++;
++			if (!deactivationAdvancedVersion) {
++				this.version++;
++			}
++			this.deactivationAdvancedVersion = false;
+ 			this.idle = false;
+ 			this.closed = false;
+ 			this.lease = leaseSequence.incrementAndGet();
+@@ -2009,6 +2018,7 @@ final class TxnManager {
+ 				renewReadTxn(txn, waitForNativeReader);
+ 				nativeTransactionId = mdb_txn_id(txn);
+ 				active = true;
++				deactivationAdvancedVersion = false;
+ 				valueLookupScope = new Object();
+ 			}
+ 		}
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStore.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStore.java
+index 8e5670aecf..55add387d2 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStore.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/ValueStore.java
+@@ -3763,8 +3763,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
+ 
+ 	private boolean hasActiveValueMapping(MemoryStack stack, long txn, long id, ByteBuffer value) throws IOException {
+ 		if (value.hasRemaining() && value.get(value.position()) == LITERAL_VALUE
+-				&& (languageTagKeyMode == LanguageTagKeyMode.CANONICAL || format.isLegacy()
+-						&& !StoreProperties.LANGUAGE_TAG_KEY_BYTE_EXACT.equals(properties.getLanguageTagKey()))) {
++				&& (languageTagKeyMode == LanguageTagKeyMode.CANONICAL && (format.isLegacy()
++						|| hasUpperCaseLanguageTag(value))
++						|| format.isLegacy()
++								&& !StoreProperties.LANGUAGE_TAG_KEY_BYTE_EXACT.equals(properties.getLanguageTagKey()))) {
++			// Only a payload whose language tag is not already lower case has a different canonical lookup key, so
++			// every other literal is checked in place; copying a large lexical record here would defeat that.
+ 			byte[] payload = new byte[value.remaining()];
+ 			value.duplicate().get(payload);
+ 			return isLiveReverseOwner(stack, txn, id, payload);
+@@ -15709,10 +15713,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
+ 							removeOwnedReverseKey(stack, writeTxn, idValue, canonical);
+ 						}
+ 					} else if (dataLength > MAX_KEY_SIZE) {
+-						byte[] data = new byte[dataLength];
+-						dataBuffer.get(data);
+-						// the hash association is keyed by the canonical form of the stored encoding
+-						long dataHash = hash(lookupKey(data));
++						long dataHash;
++						if (!format.isLegacy() && languageTagKeyMode == LanguageTagKeyMode.CANONICAL
++								&& hasUpperCaseLanguageTag(dataBuffer)) {
++							byte[] data = new byte[dataLength];
++							dataBuffer.get(data);
++							// the hash association is keyed by the canonical form of the stored encoding
++							dataHash = hash(lookupKey(data));
++						} else {
++							// the encoding is its own lookup key: hash the native buffer without copying it
++							CRC32 checksum = new CRC32();
++							checksum.update(dataBuffer.duplicate());
++							dataHash = checksum.getValue();
++						}
+ 
+ 						hashBb.clear();
+ 						hashBb.put(HASH_KEY);

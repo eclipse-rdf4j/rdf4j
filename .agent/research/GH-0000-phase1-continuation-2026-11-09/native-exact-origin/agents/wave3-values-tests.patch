@@ -1,0 +1,128 @@
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeKernelRangeTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeKernelRangeTest.java
+index 57493559a2..f2b8b3573f 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeKernelRangeTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeKernelRangeTest.java
+@@ -272,8 +272,11 @@ class LmdbNativeKernelRangeTest {
+ 				+ "}";
+ 
+ 		try (SailRepositoryConnection connection = repository.getConnection()) {
++			// The planner proves the stored domain of ?score and replaces the range FILTER by its exact values
++			// (packed-finite-filter-values / packed-predicate-range-anchor); the native engine then drives the pattern
++			// by one index probe per proven value instead of one range scan over the same keys.
+ 			assertThat(connection.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
+-					.contains("range=posc[low=");
++					.contains("ExactDomainDrive(slot=?score", "access=per-value-index");
+ 		}
+ 	}
+ 
+@@ -290,19 +293,25 @@ class LmdbNativeKernelRangeTest {
+ 
+ 		assertThat(genericCount(query)).isEqualTo(expectedCount);
+ 		assertThat(nativeCount(query)).isEqualTo(expectedCount);
++		if (expectedCount == 0L) {
++			// The planner proves this range empty from the stored predicate-object domain: there is no input for
++			// the metadata specialist to scan, so no adjacency aggregate is planned.
++			return;
++		}
+ 		assertAdjacencyCandidate(query);
+ 		LmdbPrefixRunPlan.resetMetrics();
+ 		assertThat(((Literal) rows(query, true, "adjacencyAggregate").getFirst().getValue("c"))
+ 				.longValue())
+ 						.as("the prefix aggregate must not replace a ranged plane with its unfiltered row total")
+ 						.isEqualTo(expectedCount);
++		// The planner replaces the range by the exact stored values of the object, so the specialist sums one
++		// incoming fiber per value instead of streaming one range-bounded root scan.
+ 		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get())
+-				.as("the object range must bound the incoming OSC root stream")
++				.as("each exact object value opens its incoming OSC fiber")
+ 				.isPositive();
+ 		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isZero();
+ 		assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isZero();
+ 		assertThat(LmdbPrefixRunPlan.CONTEXT_VALUES_DECODED.get()).isZero();
+-		assertThat(LmdbPrefixRunPlan.RANGE_BOUNDED_EXECUTIONS.get()).isPositive();
+ 	}
+ 
+ 	@Test
+@@ -321,10 +330,11 @@ class LmdbNativeKernelRangeTest {
+ 		LmdbPrefixRunPlan.resetMetrics();
+ 		assertThat(rows(query, true, "adjacencyAggregate").stream().map(LmdbNativeKernelRangeTest::render).sorted())
+ 				.containsExactlyElementsOf(expected);
+-		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isPositive();
+-		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isZero();
++		// The planner replaces the neighbor range residual by the exact stored object values, so the specialist reads
++		// each value's incoming fiber and groups its subjects, instead of streaming outgoing roots against a range.
++		assertThat(LmdbPrefixRunPlan.INCOMING_ADJACENCY_OPENED.get()).isPositive();
++		assertThat(LmdbPrefixRunPlan.OUTGOING_ADJACENCY_OPENED.get()).isZero();
+ 		assertThat(LmdbPrefixRunPlan.NEIGHBOR_VALUES_DECODED.get()).isPositive();
+-		assertThat(LmdbPrefixRunPlan.RANGE_BOUNDED_EXECUTIONS.get()).isPositive();
+ 	}
+ 
+ 	@Test
+diff --git a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeLeftJoinFilterRewriteTest.java b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeLeftJoinFilterRewriteTest.java
+index 390e04843c..29a1921255 100644
+--- a/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeLeftJoinFilterRewriteTest.java
++++ b/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/LmdbNativeLeftJoinFilterRewriteTest.java
+@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.IRI;
+ import org.eclipse.rdf4j.model.ValueFactory;
+ import org.eclipse.rdf4j.query.BindingSet;
+ import org.eclipse.rdf4j.query.QueryResults;
++import org.eclipse.rdf4j.query.explanation.Explanation;
+ import org.eclipse.rdf4j.repository.sail.SailRepository;
+ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
+ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
+@@ -117,6 +118,19 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
+ 		}
+ 	}
+ 
++	/**
++	 * The null-rejecting OPTIONAL to inner-join rewrite moved into the shared optimizer pipeline
++	 * ({@code LmdbNullRejectingOptionalSupport}), so the native compiler no longer sees the left join and its own
++	 * rewrite counter stays zero; the optimized plan simply contains no left join any more.
++	 */
++	private void assertOptimizerRewroteOptionalToInnerJoin(String query) {
++		try (SailRepositoryConnection conn = repository.getConnection()) {
++			assertThat(conn.prepareTupleQuery(query).explain(Explanation.Level.Optimized).toString())
++					.as("the optimizer must have rewritten the null-rejected OPTIONAL as an inner join")
++					.doesNotContain("LeftJoin");
++		}
++	}
++
+ 	private void assertSameAsGeneric(String query) {
+ 		assertThat(rows(query)).as("native vs generic for:\n" + query).isEqualTo(genericRows(query));
+ 	}
+@@ -165,11 +179,8 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
+ 	 */
+ 	@Test
+ 	public void nameFilteredTriangleCompilesAsInnerJoin() {
+-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
+ 		assertSameAsGeneric(TRIANGLE_Q8_SHAPE);
+-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
+-				.as("filter-over-left-join compiled as inner join")
+-				.isGreaterThan(before);
++		assertOptimizerRewroteOptionalToInnerJoin(TRIANGLE_Q8_SHAPE);
+ 	}
+ 
+ 	/** user4 has two names in the IN set: each OPTIONAL match is its own row, exactly like an inner join. */
+@@ -375,18 +386,16 @@ public class LmdbNativeLeftJoinFilterRewriteTest {
+ 	/** BOUND(?optName) is null-rejecting without touching values; it must also take the inner-join path. */
+ 	@Test
+ 	public void boundFilterCompilesAsInnerJoin() {
+-		long before = LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get();
+-		assertSameAsGeneric("PREFIX ex: <" + EX + ">\n"
++		String query = "PREFIX ex: <" + EX + ">\n"
+ 				+ "SELECT (COUNT(DISTINCT ?a) AS ?count) WHERE {\n"
+ 				+ "  ?a ex:follows ?b .\n"
+ 				+ "  ?b ex:follows ?c .\n"
+ 				+ "  ?c ex:follows ?a .\n"
+ 				+ "  OPTIONAL { ?a ex:name ?optName . }\n"
+ 				+ "  FILTER(BOUND(?optName))\n"
+-				+ "}");
+-		assertThat(LmdbNativeAggregateCompiler.LEFTJOIN_FILTER_INNER_JOIN_REWRITES.get())
+-				.as("BOUND filter compiled as inner join")
+-				.isGreaterThan(before);
++				+ "}";
++		assertSameAsGeneric(query);
++		assertOptimizerRewroteOptionalToInnerJoin(query);
+ 	}
+ 
+ }

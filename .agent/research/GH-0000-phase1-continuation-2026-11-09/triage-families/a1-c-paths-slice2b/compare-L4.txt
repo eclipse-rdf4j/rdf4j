@@ -1,0 +1,4 @@
+classes P0 172 P1 172 common 172
+cases P0 2137 P1 2137
+green->red 1 red->green 0 other (missing/skip) 0
+G2R LmdbValueResolutionScopeTest#oldTransactionAndStandaloneResultsNeverAcquireTheNextTransactionsScope(File) | expected: <true> but was: <false>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <true> but was: <false> 	at org.junit.jupiter.api.Assertions.asser

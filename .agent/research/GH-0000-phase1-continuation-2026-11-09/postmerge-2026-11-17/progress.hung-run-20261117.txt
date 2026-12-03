@@ -1,0 +1,6 @@
+20:42:33 start core/queryalgebra/evaluation
+exit=1 core/queryalgebra/evaluation
+20:48:53 end core/queryalgebra/evaluation
+20:48:53 start core/sail/lmdb
+exit=143 core/sail/lmdb
+05:02:31 end core/sail/lmdb

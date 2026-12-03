@@ -1,0 +1,195 @@
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=67108864 candidateRows=699050 bufferBytes=16777200
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=15 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=67108864 candidateRows=699050 bufferBytes=16777200
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=15 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=67108864 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=16101972 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=16101972 async=false dataCapacityBytes=10729186 recordCapacity=335287 producerMemoryBytes=16101970 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=16101972 candidateRows=125796 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=15 runs=1
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=15 runs=1
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=15 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=15 runs=1
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=16101972 async=false dataCapacityBytes=10729186 recordCapacity=335287 producerMemoryBytes=16101970 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=15 runs=1
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=15 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=32483674 candidateRows=253778 bufferBytes=8120896
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=32483674 candidateRows=253778 bufferBytes=8120896
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=7 runs=1
+TRIAGE-FANIN tuple prefix=index-posc fanIn=7 runs=1
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=67108864 candidateRows=1000000 bufferBytes=8000000
+TRIAGE-FANIN tuple prefix=contexts fanIn=15 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=32755116 candidateRows=255899 bufferBytes=8188768
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=32755116 candidateRows=255899 bufferBytes=8188768
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=7 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=7 runs=0
+01:26:47,198 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+01:26:47,198 |-INFO in ch.qos.logback.classic.util.ContextInitializer@5d446658 - No custom configurators were discovered as a service.
+01:26:47,198 |-INFO in ch.qos.logback.classic.util.ContextInitializer@5d446658 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+01:26:47,199 |-INFO in ch.qos.logback.classic.util.ContextInitializer@5d446658 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+01:26:47,199 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-bbA/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+01:26:47,216 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+01:26:47,216 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+01:26:47,229 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+01:26:47,231 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@50a72fc0 - No contradictions in caller extraction instruction were detected
+01:26:47,231 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+01:26:47,231 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+01:26:47,234 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+01:26:47,249 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+01:26:47,249 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+01:26:47,249 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+01:26:47,249 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+01:26:47,250 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+01:26:47,250 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@1af23b41 - End of configuration.
+01:26:47,250 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@3d9e208f - Registering current configuration as safe fallback point
+01:26:47,251 |-INFO in ch.qos.logback.classic.util.ContextInitializer@5d446658 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 51 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+TRIAGE-BB budgetMiB=64 workers=1 status=OK wallMs=2414 peakFiles=13 peakRunFiles=2 maxPass=0 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=16777216 candidateRows=174762 bufferBytes=4194288
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=15 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=16777216 candidateRows=174762 bufferBytes=4194288
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=15 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=16777216 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=3519060 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=3519060 async=false dataCapacityBytes=2340578 recordCapacity=73143 producerMemoryBytes=3519058 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=3519060 candidateRows=36656 bufferBytes=879744
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=3519060 candidateRows=36656 bufferBytes=879744
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=3519060 candidateRows=27492 bufferBytes=879744
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=3519060 candidateRows=36656 bufferBytes=879744
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=5 runs=1
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=5 runs=1
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=5 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=5 runs=1
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=3519060 async=false dataCapacityBytes=2340578 recordCapacity=73143 producerMemoryBytes=3519058 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=5 runs=1
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=5 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=7317850 candidateRows=57170 bufferBytes=1829440
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=7317850 candidateRows=57170 bufferBytes=1829440
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=7 runs=1
+TRIAGE-FANIN tuple prefix=index-posc fanIn=7 runs=1
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=16777216 candidateRows=524288 bufferBytes=4194304
+TRIAGE-FANIN tuple prefix=contexts fanIn=15 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=7589292 candidateRows=59291 bufferBytes=1897312
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=7589292 candidateRows=59291 bufferBytes=1897312
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=7 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=7 runs=0
+TRIAGE-BB budgetMiB=16 workers=1 status=OK wallMs=975 peakFiles=13 peakRunFiles=1 maxPass=0 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=8388608 candidateRows=87381 bufferBytes=2097144
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=13 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=8388608 candidateRows=87381 bufferBytes=2097144
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=13 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=8388608 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=1421908 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=1421908 async=false dataCapacityBytes=942477 recordCapacity=29452 producerMemoryBytes=1421901 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=1421908 candidateRows=14811 bufferBytes=355464
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=1421908 candidateRows=14811 bufferBytes=355464
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=1421908 candidateRows=11108 bufferBytes=355456
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=1421908 candidateRows=14811 bufferBytes=355464
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=2 runs=1
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=2 runs=1
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=2 runs=1
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=1421908 async=false dataCapacityBytes=942477 recordCapacity=29452 producerMemoryBytes=1421901 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=2 runs=2
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=3123546 candidateRows=24402 bufferBytes=780864
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=3123546 candidateRows=24402 bufferBytes=780864
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=4 runs=1
+TRIAGE-FANIN tuple prefix=index-posc fanIn=4 runs=1
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=8388608 candidateRows=262144 bufferBytes=2097152
+TRIAGE-FANIN tuple prefix=contexts fanIn=13 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=3394988 candidateRows=26523 bufferBytes=848736
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=3394988 candidateRows=26523 bufferBytes=848736
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=4 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=4 runs=0
+TRIAGE-BB budgetMiB=8 workers=1 status=OK wallMs=887 peakFiles=13 peakRunFiles=1 maxPass=0 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=4194304 candidateRows=43690 bufferBytes=1048560
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=6 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=4194304 candidateRows=43690 bufferBytes=1048560
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=6 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=4194304 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=373332 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=373332 async=false dataCapacityBytes=243426 recordCapacity=7607 producerMemoryBytes=373330 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=373332 candidateRows=3888 bufferBytes=93312
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=373332 candidateRows=3888 bufferBytes=93312
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=373332 candidateRows=2916 bufferBytes=93312
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=373332 candidateRows=3888 bufferBytes=93312
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=2 runs=2
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=2 runs=3
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=2 runs=3
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=373332 async=false dataCapacityBytes=243426 recordCapacity=7607 producerMemoryBytes=373330 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=2 runs=8
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=1026394 candidateRows=8018 bufferBytes=256576
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=1026394 candidateRows=8018 bufferBytes=256576
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=2 runs=1
+TRIAGE-FANIN tuple prefix=index-posc fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=4194304 candidateRows=131072 bufferBytes=1048576
+TRIAGE-FANIN tuple prefix=contexts fanIn=6 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=1297836 candidateRows=10139 bufferBytes=324448
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=1297836 candidateRows=10139 bufferBytes=324448
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=2 runs=0
+TRIAGE-BB budgetMiB=4 workers=1 status=OK wallMs=922 peakFiles=19 peakRunFiles=7 maxPass=0 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=3145728 candidateRows=32768 bufferBytes=786432
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=4 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=3145728 candidateRows=32768 bufferBytes=786432
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=4 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=3145728 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=111188 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=111188 async=false dataCapacityBytes=68664 recordCapacity=2145 producerMemoryBytes=111176 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=111188 candidateRows=1158 bufferBytes=27792
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=111188 candidateRows=1158 bufferBytes=27792
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=111188 candidateRows=868 bufferBytes=27776
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=111188 candidateRows=1158 bufferBytes=27792
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=2 runs=5
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=2 runs=9
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=2 runs=9
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=111188 async=false dataCapacityBytes=68664 recordCapacity=2145 producerMemoryBytes=111176 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=2 runs=33
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=2 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=502106 candidateRows=3922 bufferBytes=125504
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=502106 candidateRows=3922 bufferBytes=125504
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=2 runs=2
+TRIAGE-FANIN tuple prefix=index-posc fanIn=2 runs=2
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=3145728 candidateRows=98304 bufferBytes=786432
+TRIAGE-FANIN tuple prefix=contexts fanIn=4 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=773548 candidateRows=6043 bufferBytes=193376
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=773548 candidateRows=6043 bufferBytes=193376
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=2 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=2 runs=0
+TRIAGE-BB budgetMiB=3 workers=1 status=OK wallMs=998 peakFiles=53 peakRunFiles=47 maxPass=2 statements=10000 sha256=e6cbc35d7ec27d4d
+TRIAGE-LAYOUT tuple prefix=resolved-components width=3 budget=67108864 candidateRows=699050 bufferBytes=16777200
+TRIAGE-FANIN tuple prefix=resolved-components fanIn=15 runs=4
+TRIAGE-LAYOUT tuple prefix=resolved-value-components width=3 budget=67108864 candidateRows=699050 bufferBytes=16777200
+TRIAGE-FANIN tuple prefix=resolved-value-components fanIn=15 runs=2
+TRIAGE-BUDGET memoryBudgetBytes=67108864 resolvedReaderBytes=1085576 valueConversionBytes=17792 largestSpillOutputBytes=796740 2xSpill=1593480 4x256xInt=4096 asyncSpillMeta(4)=32 deductions=2700976 sorterBudget=16101972 maxOpenFiles=16 compression=staged=none
+TRIAGE-LAYOUT byteKey prefix=value-main budget=16101972 async=true dataCapacityBytes=2678200 recordCapacity=83693 producerMemoryBytes=4025480 maxFanInDescriptors=15
+TRIAGE-LAYOUT tuple prefix=value-hash-candidates width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-reference-candidates width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-triple-terms width=4 budget=16101972 candidateRows=125796 bufferBytes=4025472
+TRIAGE-LAYOUT tuple prefix=value-hashes width=3 budget=16101972 candidateRows=167728 bufferBytes=4025472
+TRIAGE-FANIN tuple prefix=value-hash-candidates-spill-00000000 fanIn=13 runs=1
+TRIAGE-FANIN tuple prefix=value-hash-candidates fanIn=15 runs=1
+TRIAGE-FANIN tuple prefix=value-reference-candidates-spill-00000000 fanIn=13 runs=1
+TRIAGE-FANIN tuple prefix=value-reference-candidates fanIn=15 runs=1
+TRIAGE-FANIN tuple prefix=value-triple-terms fanIn=15 runs=0
+TRIAGE-FANIN tuple prefix=value-hashes-spill-00000000 fanIn=13 runs=1
+TRIAGE-FANIN tuple prefix=value-hashes fanIn=15 runs=1
+TRIAGE-LAYOUT byteKey prefix=value-ref-counts budget=16101972 async=true dataCapacityBytes=2678200 recordCapacity=83693 producerMemoryBytes=4025480 maxFanInDescriptors=15
+TRIAGE-FANIN byteKey prefix=value-main fanIn=15 runs=1
+TRIAGE-FANIN byteKey prefix=value-ref-counts fanIn=15 runs=1
+TRIAGE-LAYOUT tuple prefix=index-spoc width=4 budget=32483674 candidateRows=253778 bufferBytes=8120896
+TRIAGE-LAYOUT tuple prefix=index-posc width=4 budget=32483674 candidateRows=253778 bufferBytes=8120896
+TRIAGE-FANIN tuple prefix=index-spoc-spill-00000000 fanIn=7 runs=1
+TRIAGE-FANIN tuple prefix=index-spoc fanIn=7 runs=1
+TRIAGE-FANIN tuple prefix=index-posc-spill-00000000 fanIn=7 runs=1
+TRIAGE-FANIN tuple prefix=index-posc fanIn=7 runs=1
+TRIAGE-LAYOUT tuple prefix=contexts width=1 budget=67108864 candidateRows=1000000 bufferBytes=8000000
+TRIAGE-FANIN tuple prefix=contexts-spill-00000000 fanIn=15 runs=1
+TRIAGE-FANIN tuple prefix=contexts fanIn=15 runs=1
+TRIAGE-LAYOUT tuple prefix=term-index-spoc width=4 budget=32755116 candidateRows=255899 bufferBytes=8188768
+TRIAGE-LAYOUT tuple prefix=term-index-cspo width=4 budget=32755116 candidateRows=255899 bufferBytes=8188768
+TRIAGE-FANIN tuple prefix=term-index-spoc fanIn=7 runs=0
+TRIAGE-FANIN tuple prefix=term-index-cspo fanIn=7 runs=0
+TRIAGE-BB budgetMiB=64 workers=4 status=OK wallMs=854 peakFiles=13 peakRunFiles=1 maxPass=0 statements=10000 sha256=e6cbc35d7ec27d4d

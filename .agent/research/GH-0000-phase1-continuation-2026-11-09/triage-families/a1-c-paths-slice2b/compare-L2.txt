@@ -1,0 +1,6 @@
+classes P0 150 P1 150 common 150
+cases P0 2042 P1 2042
+green->red 2 red->green 1 other (missing/skip) 0
+G2R LmdbPhysicalReadCompositionTest#physicalCostCurrentnessDeclinesOldOwnerWithoutReplacingItsSnapshot(File) | expected: <true> but was: <false>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <true> but was: <false> 	at org.junit.jupiter.api.Assertions.asser
+G2R LmdbNoneStreamingIngestionTest#publicNoneCapacityRecoveryFailureRejectsContinuationAndPreservesPrefix(Path) | a public NONE capacity retry that terminates cannot be committed by a later call (1 failure) 	org.opentest4j.AssertionFailedError: the first suffix batch must remain uncommitted before the namespace c
+R2G LmdbPhysicalReadCompositionTest#physicalCostCurrentnessRejectsAnOpenPublicationDespiteActiveDatasetCurrentness(String, File)[1]

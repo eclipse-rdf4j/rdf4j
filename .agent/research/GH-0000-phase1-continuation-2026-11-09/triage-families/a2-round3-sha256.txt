@@ -1,0 +1,6 @@
+production file core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompiler.java
+ base   44188e47d7a47d4afafb836bb683c7ac5ab4fdce0972090fe30326b9b773f635
+ result 7790584cfd04b30380686ca81810714f072466a7d7aae1c05ac1f2d1afab2c0c
+test file core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregateValuesCompilerTest.java
+ base   d789519febaab5e2be04bae5cccb17ad6d83483288a5a70a2b6783c34dab1c17
+ result d5aef7e5e7ff68337c3c25418b704e9b7984c10efc52b39bd4a4b73b199140e7

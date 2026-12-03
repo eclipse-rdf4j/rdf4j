@@ -1,0 +1,14 @@
+2026-11-20 late, quiet machine (load 4-12). 150 timed executions per query, columns min median max p90.
+main:
+  run 1: m07 38.8	39.8	43.0	p90=41.1 over2xMin=0/150 | m02 27.6	29.0	33.3 | m01 10.7 | b01 200.3
+  run 2: m07 37.4	40.1	42.8	p90=40.9 over2xMin=0/150 | m02 28.2	29.7	32.5 | m01 10.5 | b01 201.6
+  run 3: m07 38.1	40.0	42.9	p90=40.9 over2xMin=0/150 | m02 26.9	28.5	31.1 | m01 10.7 | b01 201.6
+branch, re-sampling both candidates (withdrawn):
+  run 1: m07 123.3	127.1	147.3	p90=137.7 over2xMin=0/150 | m02 23.7	25.1	40.8 | m01 11.0 | b01 231.4
+  run 2: m07 124.6	132.2	152.5	p90=148.0 over2xMin=0/150 | m02 21.8	23.5	32.4 | m01 6.5 | b01 213.4
+  run 3: m07 133.7	141.6	158.2	p90=149.4 over2xMin=0/150 | m02 24.6	26.2	45.6 | m01 7.4 | b01 217.5
+branch, re-sampling the preferred candidate only (current):
+  run 1: m07 41.1	43.2	87.0	p90=49.1 over2xMin=1/150 | m02 32.3	35.2	38.0 | m01 11.2 | b01 222.9
+  run 2: m07 127.1	130.5	146.4	p90=139.9 over2xMin=0/150 | m02 21.8	24.3	34.9 | m01 6.6 | b01 234.2
+  run 3: m07 127.8	129.5	135.9	p90=131.1 over2xMin=0/150 | m02 23.0	23.8	32.7 | m01 6.3 | b01 209.3
+  run 4: m07 38.6	39.5	46.6	p90=40.7 over2xMin=0/150 | m02 32.1	33.2	49.5 | m01 10.8 | b01 205.1

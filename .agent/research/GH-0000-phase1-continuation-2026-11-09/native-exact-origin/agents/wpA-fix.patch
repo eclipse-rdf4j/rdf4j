@@ -1,0 +1,37 @@
+diff --git a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
+index 28251e7552..6987641e7c 100644
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/LmdbNativeAggregatePatternCompiler.java
+@@ -665,7 +665,7 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
+ 		}
+ 		return new PatternPlan(s, p, o, c, contexts, isNamedContextScope(sp, c, contexts),
+ 				sp.getStatementOrder(), indexName(sp.getStatementOrder(), s, p, o, c), null,
+-				algebraEstimate(sp), accessProfile(), source);
++				scanEstimate(sp, s, p, o, c, contexts), accessProfile(), source);
+ 	}
+ 
+ 	/**
+@@ -769,6 +769,23 @@ abstract class LmdbNativeAggregatePatternCompiler extends LmdbNativeAggregatePla
+ 				c.isConstant() ? c.constant : UNKNOWN);
+ 	}
+ 
++	/**
++	 * The rows this pattern holds when scanned on its own. The planner annotates a pattern that it probes under a
++	 * correlation with the rows over all of its invocations, so that figure is not a scan size: a consumer that
++	 * prices a scan or a hash build of the pattern would read it as a relation as large as the join output.
++	 */
++	double scanEstimate(StatementPattern sp, Term s, Term p, Term o, Term c, ContextConstraint contexts) {
++		if (sp.getDoubleMetricPlanned(PLANNED_REPEATED_INVOCATIONS_METRIC) > 1D) {
++			// the planner's own standalone figure keeps planning-time statistics; the source is the fallback
++			double global = sp.getDoubleMetricPlanned(PLANNED_CONTEXT_GLOBAL_ROWS_METRIC);
++			return Double.isFinite(global) && global >= 0D ? global : staticEstimate(s, p, o, c, contexts);
++		}
++		return algebraEstimate(sp);
++	}
++
++	private static final String PLANNED_REPEATED_INVOCATIONS_METRIC = "plannedRepeatedInvocations";
++	private static final String PLANNED_CONTEXT_GLOBAL_ROWS_METRIC = "plannedContextGlobalRows";
++
+ 	double algebraEstimate(StatementPattern sp) {
+ 		double estimate = sp.getResultSizeEstimate();
+ 		return Double.isFinite(estimate) && estimate > 0D ? estimate : Double.POSITIVE_INFINITY;

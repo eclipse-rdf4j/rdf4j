@@ -1,0 +1,73 @@
+== mapping of @L codes (instrumented line -> original source line/condition)
+@L209 -> orig L198 | continue; / if (variable.getClass() != Var.class || variable.isConstant() && !variable.hasValue() / || !variable.isConstant() && variable.hasValue() / || variable.isConstant() && observed.contains(variable.getName())) / return null;
+@L247 -> orig L236 | java.util.ArrayList<Alias> copies = new java.util.ArrayList<>(); / for (ExtensionElem element : extension.getElements()) { / if (element.getClass() != ExtensionElem.class || !TupleExprs.isEvaluatedExtensionElement(element) / || element.getExpr().getClass() != Var.class) / return null;
+@L254 -> orig L243 | return null; / Integer source = slots.get(variable.getName()); / if (variable.hasValue() || variable.isConstant() || source == null / || (assured & 1L << source) == 0L) / return null;
+@L285 -> orig L274 | right = ((Join) node).getRightArg(); / } else if (type == LeftJoin.class) { / LeftJoin optional = (LeftJoin) node; / if (optional.hasCondition()) / return null;
+@L292 -> orig L281 | } else if (type == Union.class) { / left = ((Union) node).getLeftArg(); / right = ((Union) node).getRightArg(); / } else / return null;
+@L304 -> orig L293 | long shared = a.possible & b.possible; / if (type != Union.class && (shared & ~(a.resource | b.resource)) != 0L) { / // Object-only equality may compare language or nested triple terms. Canonical-language storage / // does not certify model equality for every accepted Unicode spelling; preserve semantic admission. / return null;
+@L509 -> orig L498 | // frames whose problem names cannot yet be bound; the existing cursor then takes its plain arm. / if (optional.lexicalProblemSlots != null) / for (int slot : optional.lexicalProblemSlots) / if ((input & 1L << slot) != 0L) / return false;
+
+== run excluding LmdbNativeGeneratedQueryCoverageTest (generated queries):
+1538 creations
+  640  body:Filter@L292
+  138  body:Extension@L247
+   92  body:BindingSetAssignment@L292
+   88  body:Projection:variable-scope-change
+   87  body:ArbitraryLengthPath@L292
+   77  body:Distinct@L292
+   74  SEALED
+   62  body:Graph@L292
+   51  body:StatementPattern@L209
+   42  body:Difference@L292
+   33  body:Lateral:variable-scope-change
+   28  body:LeftJoin@L285
+   24  body:Union:variable-scope-change
+   19  physical:completeRows@L509
+
+== (d) one example per dominant reason code, six biggest classes (test method | algebra excerpt)
+
+### LmdbNativeServiceQueryCompletenessTest 38 creations; reasons: {'body:StatementPattern@L209': 24, 'body:BindingSetAssignment@L292': 10, 'body:ArbitraryLengthPath@L292': 4}
+  [body:StatementPattern@L209] exit=E2b root=Join test=queryRunsWithRealKernelAndFederation
+      Join StatementPattern Var (name=s) LmdbValueVar (name=_const_0, value=urn:query-boundary:p, anonymous) Var (name=k) Service Var (name=_const_1, value=urn:query-boundary:remote, anonymous) StatementPattern (new scope) Var (name=k) LmdbValueV
+  [body:BindingSetAssignment@L292] exit=E2b root=Join test=queryRunsWithRealKernelAndFederation
+      Join Join BindingSetAssignment ([[s=urn:query-boundary:a], [s=urn:query-boundary:a], [s=urn:query-boundary:b]]) StatementPattern Var (name=s) LmdbValueVar (name=_const_0, value=urn:query-boundary:p, anonymous) Var (name=k) Service Var (name
+  [body:ArbitraryLengthPath@L292] exit=E2b root=Join test=queryRunsWithRealKernelAndFederation
+      Join Join ArbitraryLengthPath Var (name=_const_0, value=urn:query-boundary:a, anonymous) StatementPattern LmdbValueVar (name=_const_0, value=urn:query-boundary:a, anonymous) LmdbValueVar (name=_const_1, value=urn:query-boundary:edge, anonym
+
+### LmdbNativePropertyPathTest 65 creations; reasons: {'body:ArbitraryLengthPath@L292': 58, 'body:Filter@L292': 2, 'body:BindingSetAssignment@L292': 2, 'body:Graph@L292': 2}
+  [body:ArbitraryLengthPath@L292] exit=E2b root=ArbitraryLengthPath test=earlyCloseReleasesIdleParallelPathWorkers
+      ArbitraryLengthPath (plannedCostScope=inclusive, plannedEstimateSource=lmdb-property-path, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=5.00, plannedCostRemoteC
+  [body:Filter@L292] exit=E2b root=Filter test=sameVariableBothEndsRunNatively
+      Filter (plannedCostScope=local, plannedEstimateSource=heuristic, plannedEstimateUsage=alternative_ranking, filterSelectivitySource=heuristic, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostR
+  [body:BindingSetAssignment@L292] exit=E2b root=Join test=sameEndpointPlusRetainsNonZeroCycleSearch
+      Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCo
+
+### LmdbNativeLexicalOptionalConditionTest 28 creations; reasons: {'body:LeftJoin@L285': 26, 'body:BindingSetAssignment@L292': 2}
+  [body:LeftJoin@L285] exit=E2b root=LeftJoin test=nestedExistsOptionalUsesBothMergedSidesAndRejectsFalseOrErrorWitnesses
+      LeftJoin (HashJoinIteration) (plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostCartesianWorkRows=1.00, plannedRepeatedInvocations=1.00, plannedCost
+  [body:BindingSetAssignment@L292] exit=E3b root=Extension test=independentProducerKeepsItsBlankNodesAcrossRepeatedOuterKeys
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIterator
+
+### LmdbNativePackedMorselsTest 16 creations; reasons: {'body:Extension@L247': 7, 'body:SingletonSet@L292': 4, 'body:Graph@L292': 2, 'body:ArbitraryLengthPath@L292': 1}
+  [body:Extension@L247] exit=E3b root=Extension test=packedDistinctRetainsOptionalExtensionDependencies
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIterator
+  [body:SingletonSet@L292] exit=E3b root=Extension test=earlyCloseAndEntryBindingsDoNotLeak
+      Extension (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIterator
+  [body:Graph@L292] exit=E2b root=Join test=namedGraphPackedForcingIsRejectedButNormalDispatchMatchesGeneric
+      Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCo
+
+### LmdbKeyedSubqueryJoinTest 31 creations; reasons: {'body:Projection:variable-scope-change': 25, 'body:Graph@L292': 4, 'body:Union:variable-scope-change': 2}
+  [body:Projection:variable-scope-change] exit=E2b root=Join test=rowsWhoseKeyHasNoSubqueryRowAreDropped
+      Join (JoinIterator) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCo
+  [body:Graph@L292] exit=E2b root=Graph test=joinInsideAGraphBodyUsesTheKeyedJoinPerGraph
+      Graph (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpen
+  [body:Union:variable-scope-change] exit=E2b root=Union test=countLiteralsAgreeWithStoredLiteralsUnderDistinct
+      Union (new scope) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCost
+
+### LmdbNativeWildcardPredicateBatchTest 49 creations; reasons: {'body:Filter@L292': 19, 'body:BindingSetAssignment@L292': 18, 'body:StatementPattern:independent-input-scope': 4, 'body:Difference@L292': 3}
+  [body:Filter@L292] exit=E2b root=Filter test=reducedAndCorrelatedWildcardDemandsShareTheIncidenceRoute
+      Filter (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostResultRows=
+  [body:BindingSetAssignment@L292] exit=E2b root=Join test=contextRestrictedBatchJoinsPreserveBagsAndCorrelation
+      Join (HashJoinIteration) (plannedCostScope=local, plannedEstimateSource=cascades, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plan
+  [body:StatementPattern:independent-input-scope] exit=E2b root=StatementPattern test=predicateMajorContextSpansKeepRawParallelWindowsAligned
+      StatementPattern FROM NAMED CONTEXT (new scope) (plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedCostPathExpans

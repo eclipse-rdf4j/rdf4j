@@ -1,0 +1,9 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+-------------------------------------------------------------------------------
+Tests run: 100, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 43.37 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission -- Time elapsed: 1.345 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: sealed admission differs from lmdb-native/sealed-shape-matrix.tsv; re-run with -Drdf4j.lmdb.sealedShapeMatrix.update=true to rewrite the fixture, then review the diff ==> expected: <[]> but was: <[pinned: values: beside optional	sealed	 | actual: values: beside optional	refused	NODE_CLASS:BindingSetAssignment, pinned: values: inside an optional	sealed	 | actual: values: inside an optional	refused	NODE_CLASS:BindingSetAssignment, pinned: values: with UNDEF beside optional	sealed	 | actual: values: with UNDEF beside optional	refused	NODE_CLASS:BindingSetAssignment, pinned: values: a language tag in another case	sealed	 | actual: values: a language tag in another case	refused	NODE_CLASS:BindingSetAssignment, pinned: values: a term no statement has, before optionals	sealed	 | actual: values: a term no statement has, before optionals	refused	NODE_CLASS:BindingSetAssignment, pinned: values: UNDEF column before an optional	sealed	 | actual: values: UNDEF column before an optional	refused	NODE_CLASS:BindingSetAssignment]>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedShapeMatrixTest.everyShapeKeepsItsPinnedAdmission(NativeSealedShapeMatrixTest.java:333)
+

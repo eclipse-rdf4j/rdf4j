@@ -9355,7 +9355,7 @@ or loosened. Workspace `ten`, 4 GB heap, Sonnet subagents on narrow clusters und
 
 ### Progress
 
-- [ ] M1. Close the verification of the pushed tree: the 25 cases that were red only in the final
+- [x] M1. Close the verification of the pushed tree: the 25 cases that were red only in the final
       whole-module run are each rerun alone on both trees and classified.
 - [x] M2. ORDER admission (review, piece 1): one decline reason per cause (child shape, quote
       identity, repriced locally), a forced compatible child that must bind and open, a forced
@@ -9401,6 +9401,43 @@ reason and the same sequence from the ordinary sort; the compiled plan run for a
 contract reports `declined:input-shape` for the factor producer and `repriced:caller-bound-input`
 for the general sorts. With a hash frame under it the query ends at the projection boundary
 (`nativeProjectionBoundary`), not in a native sort over the hash join.
+
+M1. The whole-module LMDB run on `bf3dad9a22` had 22,439 cases and 503 red (702 on the baseline),
+224 fixed and 25 red only there. Each of the ten classes behind the 25 was run alone on the final
+tree and on `da18efa378`:
+
+- One was mine. `copyBindings` (merged in `ba3d9e1844`) kept the whole origin of a tracked input, so
+  a row that another evaluation had produced entered with that evaluation's local names and the
+  native engine returned a binding of the input that the generic route drops
+  (`LmdbNativeSlotLayoutIntegrationTest`). Fixed in `049c7cb690`: the origin travels only when it
+  names request bindings or hidden parameters.
+- `LmdbLearnedFilterResidualWiringTest` (2 red on the baseline, 3, 5 and 6 in three later runs) is
+  green in all twelve cases with `rdf4j.optimizer.lmdb.cascades.mode=exact`. The default mode stops
+  the search by wall time, so on a loaded machine the plan without the finite value anchor comes
+  back. The plan of a query depends on the load of the machine: that is M8's subject, and these
+  cases are its acceptance test.
+- `LmdbNativeKernelRangedCycleParityTest` is the same dependency from the other side: both cases
+  are red with exact search and green when the search stops early. The searched plan has no
+  pattern with a pushed range. Open, with M8.
+- `LmdbStoreMultiRepoTest#testRandomLoadManyRepositoriesInParallel` ran out of its 4 GB heap on
+  both trees under load and then never returned from the store's shutdown: threads wait for the
+  writer lease (`LmdbSailStore.acquireWriterLease`) of a writer that died with the error. Thread
+  dumps are kept. Not pursued: after an OutOfMemoryError nothing is guaranteed.
+- The others (`LmdbParallelPrefixRunGroupsTest`, `LmdbNativeParallelQueryScopeTest`, one case each
+  of `LmdbNativeFilterAttemptCompletionTest`, `LmdbNativeGeneratedQueryCoverageTest`,
+  `TripleStoreRetirementNativeFailureTest`, a thirteenth `LmdbEstimateAuditHarnessTest` case) are
+  red or green on both trees depending on the run. `LmdbEstimateAuditHarnessTest` has twelve
+  steady reds that the truncated baseline never reached.
+
+The 503 are grouped into 23 families in
+`.agent/research/GH-0000-completion-2026-12-03/lmdb-red-families-bf3dad9a22.md`. About 133 belong to
+the projection boundary (79 by their message, 54 by an earlier diagnosis only), 65 are route
+counters and ids that moved with `437fd596ea`, 18 are load-dependent.
+
+MemoryStore module: 18 red to 9 (`9d8fa5613d`, nine outdated tests in three classes). Three
+`QueryPlanRetrievalTest` cases differ from main in one cost estimate (1.25 against 2.80) and in a
+VALUES block placed first with a hash join; an agent traced both to this branch's
+`QueryJoinOptimizer`. Open, with M3.
 
 (more as the milestones land)
 

@@ -1,0 +1,988 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest
+-------------------------------------------------------------------------------
+Tests run: 6, Failures: 5, Errors: 0, Skipped: 0, Time elapsed: 4.187 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(String, String, String)[1] -- Time elapsed: 0.483 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+refusal reason: a FILTER node beside an OPTIONAL
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: batch
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Filter(mask=0x2 [?v#1], arg=Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc))
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=2887]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        LMDB:
+          completed: 1
+          censored: 0
+          rowsScannedActual: 61
+          rowsMatchedActual: 60
+          rowsFilteredActual: 1
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=FilterPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 32
+    strategy: nestedLoop
+    initialBoundMask: 0x1
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[2690]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=3047]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[2690]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+      measurements:
+        LMDB:
+          completed: 32
+          censored: 0
+          rowsScannedActual: 46
+          rowsMatchedActual: 14
+          rowsFilteredActual: 32
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=542, resultSizeEstimate=60, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=3.4M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=542, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=11, optimizer.cascadesLogicalExpressions=6.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=9.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=542, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=841.7K, optimizer.cascadesPhysicalExpressions=7.00, optimizer.cascadesFrontierHighWaterMark=7.00, optimizer.costEventSequentialRows=542, optimizer.cascadesWinners=10, plannedObjectiveScore=602, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=395.8K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=9.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=6.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=12.4M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=10, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=60, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=602, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=542, plannedCostHashBuildRows=0, optimizer.costEventRows=60, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=10, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=542, plannedCostFinalRows=60, plannedCostSequentialRows=542, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00000e00017a4000), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=bb74198eeb105e3d, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=f241014312a09d04f1651ade652e1c96, nativeInvocationsActual=1, varsDroppedActual=2, outputRowsActual=52, timingSampleCountActual=65, firstRowTimeNanosActual=8.3M, openCountActual=1, lastRowTimeNanosActual=35.7M, timingInvocationCountActual=105, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=64, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=sampled, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "v" (hasNextFalseCountActual=0)
+║     ProjectionElem "w" (hasNextFalseCountActual=0)
+╚══ LeftJoin (LeftJoinIterator) (costEstimate=482, resultSizeEstimate=60, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=482, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=482, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=482, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=60, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=482, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=482, plannedCostFinalRows=60, plannedCostSequentialRows=482, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=834d5c7cb8ccb5b4, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=04fa0afb19083450c3350c8afee31ac0, inputRowsActual=0, expansionFactorActual=0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0)
+   ├── Filter (costEstimate=90, resultSizeEstimate=30, resultSizeActual=0, sourceRowsFilteredActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=60, optimizer.estimateConfidence=0.55, plannedFilterPassRatio=0.50, optimizer.costEventResultRows=30, optimizer.filterComplete=0, optimizer.costEventWorkRows=90, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=60, plannedCostResultRows=30, plannedCompositeChildWorkRows=60, plannedRepeatedInvocations=1.00, optimizer.filterConfidence=0, plannedWorkRows=90, optimizer.costEventPathExpansions=0, optimizer.filterLowerRatio=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=0, plannedFilterPassRatioLower=0, plannedAccessWorkRows=60, optimizer.estimateUpperRows=120, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedFilterConfidence=0.25, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=60, optimizer.costEventAccessRows=60, plannedCostIteratorOpens=0, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=30, optimizer.costEventHashBuildRows=0, plannedFilterPassRatioUpper=1.00, plannedCostExpressionEvaluations=60, plannedCardinalityRows=30, optimizer.costEventObjective=90, plannedCostHashBuildRows=0, optimizer.costEventRows=30, optimizer.costEventIteratorOpens=0, plannedFilterPassRatioRaw=0.50, optimizer.filterUpperRatio=1.00, plannedCostWorkRows=90, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=30, plannedSeeks=1.00, plannedCostSequentialRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, filterSelectivitySource=heuristic, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=uniform-filter, nativePhysicalPlan=NativeRows(arg=Filter(mask=0x2 [?v#1], arg=Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)), sourceSlots=[?s#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=bb74198eeb105e3d, optimizer.costEventCostScope=local, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=3cc35a016f1f933f20bdea39a8985aa0, nativeInvocationsActual=1, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, nativeExecutionPath=batch, nativeDecisionOutcome=winner=batch;reason=Lowest expected price (31580 ns) among 2 eligible candidates;kind=NORMAL;expectedNanos=31580, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeStrategyProposalCosts=batch=31580,nestedLoop=39140, nativeInitialBoundMask=0x0 [], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeStrategyProposalFeatures=batch=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|INTERPRETED_ROW:60|BATCH_ROW:60|OUTPUT_MATERIALIZATION:60,nestedLoop=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|INTERPRETED_ROW:198|OUTPUT_MATERIALIZATION:60, nativeDecision.ROW.0=winner=batch; mode=normal; reason=Lowest expected price (31580 ns) among 2 eligible candidates; batch 0..142110 ns (expected 31580) WINNER; nestedLoop 0..176130 ns (expected 39140); prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, hasNextFalseCountActual=0) [left]
+   │  ╠══ Compare (!=) (hasNextFalseCountActual=0)
+   │  ║     Var (name=v) (bindingState=bound, hasNextFalseCountActual=0)
+   │  ║     ValueConstant (value="3"^^<http://www.w3.org/2001/XMLSchema#integer>) (hasNextFalseCountActual=0)
+   │  ╚══ StatementPattern (costEstimate=122, resultSizeEstimate=60, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=60, plannedAccessRows=60, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=60, optimizer.costEventWorkRows=122, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCostResultRows=60, plannedRepeatedInvocations=1.00, plannedWorkRows=122, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=122, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=60, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=60, plannedAccessWorkRows=60, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=60, plannedCostWorkRows=122, plannedIndexPrefixLength=1.00, plannedCostFinalRows=60, plannedCostSequentialRows=60, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=lmdb-packed-cardinality, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:p, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=c583c08f4ae6ce33e0f276d2b4ea2780, varsAddedActual=3, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+   │        s: Var (name=s) (bindingState=unbound, hasNextFalseCountActual=0)
+   │        p: Var (name=_const_0, value=urn:sd:p, anonymous) (hasNextFalseCountActual=0)
+   │        o: Var (name=v) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:p, bindingState=unbound, hasNextFalseCountActual=0)
+   └── StatementPattern (costEstimate=210, resultSizeEstimate=30, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, optimizer.costEventResultRows=30, optimizer.costEventWorkRows=210, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=30, plannedCostResultRows=30, plannedRepeatedInvocations=60, plannedWorkRows=210, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=60, optimizer.costEventSequentialRows=60, plannedAccessWorkRows=1.00, plannedContextGlobalRows=24, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=30, optimizer.costEventRandomSeeks=60, plannedCostRandomSeeks=60, optimizer.costEventAccessRows=1.00, plannedCostIteratorOpens=60, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=30, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=60, optimizer.costEventObjective=210, plannedCostHashBuildRows=0, optimizer.costEventRows=30, optimizer.costEventIteratorOpens=60, plannedSurfaceRows=30, plannedContextPrefixRows=30, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=210, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=30, plannedContextConditionedRows=24, plannedSeeks=60, plannedCostSequentialRows=60, plannedSurfaceBranches=60, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_1#2, ?w#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:q, optimizer.costEventContextFingerprint=57fffce6de3247d, optimizer.costEventCostScope=local, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=64c949de421b9f8d15b113919ed246b2, nativeInvocationsActual=52, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=nestedLoop, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeDecision.ROW.7=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.6=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.5=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeInitialBoundMask=0x1 [?s#0], nativeDecision.ROW.4=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.3=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.2=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.1=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.0=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecisionOutcome=winner=nestedLoop;reason=Only admitted candidate;kind=NORMAL;expectedNanos=602, nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | batch:correlated-entry | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [right]
+         s: Var (name=s) (bindingState=bound, hasNextFalseCountActual=0)
+         p: Var (name=_const_1, value=urn:sd:q, anonymous) (hasNextFalseCountActual=0)
+         o: Var (name=w) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:q, bindingState=unbound, hasNextFalseCountActual=0)
+ ==> expected: <NODE_CLASS:Filter> but was: <null>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(NativeSealedProjectionRefusalReasonTest.java:72)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(String, String, String)[2] -- Time elapsed: 2.037 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+refusal reason: a VALUES node beside an OPTIONAL
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 2
+    strategy: nestedLoop
+    initialBoundMask: 0x1
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[898]
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 2
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=3047]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[898]
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 2
+      measurements:
+        LMDB:
+          completed: 2
+          censored: 0
+          rowsScannedActual: 6
+          rowsMatchedActual: 4
+          rowsFilteredActual: 2
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 4
+    strategy: nestedLoop
+    initialBoundMask: 0x1
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[898]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 4
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=3047]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[898]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 4
+      measurements:
+        LMDB:
+          completed: 4
+          censored: 0
+          rowsScannedActual: 8
+          rowsMatchedActual: 4
+          rowsFilteredActual: 4
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=53, resultSizeEstimate=8.00, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=5.0M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=53, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=16, optimizer.cascadesLogicalExpressions=7.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=12, plannedCostRowQErrorMax=1.00, plannedWorkRows=53, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=547.8K, optimizer.cascadesPhysicalExpressions=10, optimizer.cascadesFrontierHighWaterMark=10, optimizer.costEventSequentialRows=53, optimizer.cascadesWinners=16, plannedObjectiveScore=61, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=471.4K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=12, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=9.0M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=16, plannedCostExpressionEvaluations=0, plannedCardinalityRows=8.00, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=8.00, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=61, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=53, plannedCostHashBuildRows=0, optimizer.costEventRows=8.00, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=16, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=53, plannedCostFinalRows=8.00, plannedCostSequentialRows=53, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.connectedEnumeration=connected-prefix-only, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00000e00017a4000), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=16148022efa486a7, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=8681b29ba3230d2f5f56bf2d82e4bf0b, nativeInvocationsActual=1, varsDroppedActual=2, outputRowsActual=4, timingSampleCountActual=9, firstRowTimeNanosActual=4.1M, openCountActual=1, lastRowTimeNanosActual=8.0M, timingInvocationCountActual=9, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=1, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=exact, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "v" (hasNextFalseCountActual=0)
+║     ProjectionElem "w" (hasNextFalseCountActual=0)
+╚══ LeftJoin (LeftJoinIterator) (costEstimate=45, resultSizeEstimate=8.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=45, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=11, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=8.00, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=45, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=45, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=8.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=45, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=45, plannedCostFinalRows=8.00, plannedCostSequentialRows=45, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=d88a7b3744167629, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=b1a902806bd0121e82906788badfe526, inputRowsActual=0, expansionFactorActual=0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0)
+   ├── Join (JoinIterator) (costEstimate=4.00, resultSizeEstimate=4.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.dependentJoinCandidateCost=21, plannedCostIteratorOpens=0, optimizer.costEventResultRows=4.00, optimizer.contextualEvidenceCandidateStateId=0, optimizer.costEventWorkRows=4.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=4.00, plannedCostResultRows=4.00, plannedRepeatedInvocations=1.00, optimizer.contextualEvidenceJoinRows=4.00, plannedWorkRows=4.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=4.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=4.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=0, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=4.00, plannedCostFinalRows=4.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=2.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, optimizer.contextualEvidenceCandidateRows=4.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, optimizer.contextualEvidenceCandidateRowScope=component, optimizer.contextualEvidenceCandidateRetention=declined:no-state, plannedEstimateSource=cascades, optimizer.physicalJoinImplementation=dependent-iteration, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.connectedEnumeration=connected-prefix-only, optimizer.costEventContextFingerprint=70564721fecd9b75, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=physical-join, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=0128916ee4a2b38df42036235e4ba926, inputRowsActual=0, expansionFactorActual=0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0) [left]
+   │  ╠══ BindingSetAssignment ([[s=urn:sd:a0], [s=urn:sd:a2]]) (costEstimate=5.00, resultSizeEstimate=2.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=2.00, optimizer.costEventWorkRows=5.00, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=2.00, plannedCostExpressionEvaluations=2.00, plannedCardinalityRows=2.00, plannedCostResultRows=2.00, plannedRepeatedInvocations=1.00, plannedWorkRows=5.00, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=5.00, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=2.00, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=0, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=5.00, plannedIndexPrefixLength=0, plannedMemoryRows=0, plannedCostFinalRows=2.00, plannedAccessPathCandidates=3.00, plannedSeeks=1.00, plannedCostSequentialRows=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexAccessMode=inMemoryValues, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, plannedEstimateSource=finite-values, plannedFrontierGuarantee=database_exact, optimizer.cascadesRule=packed-selected-plan, nativePhysicalPlan=NativeRows(arg=Values(rows=2), sourceSlots=[?s#0], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=9f129f606aabc043b7764214056bfb7c, varsAddedActual=1, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [left]
+   │  ╚══ StatementPattern (costEstimate=12, resultSizeEstimate=4.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=2.00, plannedAccessRows=2.00, plannedCostIteratorOpens=2.00, optimizer.costEventResultRows=4.00, optimizer.costEventWorkRows=12, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=2.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=4.00, plannedFiniteProbeExact=1.00, plannedCostResultRows=4.00, plannedRepeatedInvocations=2.00, plannedLookupDomainAverageOutputRows=2.00, plannedDistinctLookupBindings=2.00, plannedWorkRows=12, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=12, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=4.00, optimizer.costEventInvocations=2.00, optimizer.costEventIteratorOpens=2.00, optimizer.costEventSequentialRows=4.00, plannedAccessWorkRows=2.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=2.00, plannedCostWorkRows=12, plannedIndexPrefixLength=2.00, plannedCostFinalRows=4.00, plannedCostSequentialRows=4.00, optimizer.costEventPrefixRows=2.00, optimizer.costEventRandomSeeks=2.00, plannedCostRandomSeeks=2.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-binding-lookup, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:p, optimizer.costEventContextFingerprint=41f82810b2cc1238, optimizer.costEventCostScope=local, plannedEstimateFusion=finite_binding_probe, optimizer.costEventDigest=3da13a2d7936bd3d3d14479088048c80, nativeInvocationsActual=2, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=nestedLoop, nativeDecisionOutcome=winner=nestedLoop;reason=Only admitted candidate;kind=NORMAL;expectedNanos=669, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeInitialBoundMask=0x1 [?s#0], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | batch:correlated-entry | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeDecision.ROW.1=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 7..4016 ns (expected 669) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.0=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 7..4016 ns (expected 669) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [right]
+   │        s: Var (name=s) (bindingState=bound, hasNextFalseCountActual=0)
+   │        p: Var (name=_const_0, value=urn:sd:p, anonymous) (hasNextFalseCountActual=0)
+   │        o: Var (name=v) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:p, bindingState=unbound, hasNextFalseCountActual=0)
+   └── StatementPattern (costEstimate=16, resultSizeEstimate=4.00, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=1.00, plannedAccessRows=1.00, plannedCostIteratorOpens=4.00, optimizer.costEventResultRows=4.00, optimizer.costEventWorkRows=16, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=9.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=4.00, plannedExactSurfaceScannedRows=4.00, plannedSurfaceExact=1.00, plannedCostResultRows=4.00, plannedRepeatedInvocations=4.00, plannedPrefixSurfaceRows=4.00, plannedLookupDomainAverageOutputRows=1.00, plannedDistinctLookupBindings=2.00, plannedWorkRows=16, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=16, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=4.00, optimizer.costEventInvocations=4.00, optimizer.costEventIteratorOpens=4.00, optimizer.costEventSequentialRows=4.00, plannedAccessWorkRows=1.00, plannedSurfaceRows=4.00, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=16, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=4.00, plannedSeeks=4.00, plannedAccessPathCandidates=3.00, plannedCostSequentialRows=4.00, optimizer.costEventPrefixRows=4.00, optimizer.costEventRandomSeeks=4.00, plannedCostRandomSeeks=4.00, plannedSurfaceBranches=4.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_1#2, ?w#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:q, optimizer.costEventContextFingerprint=74e6ac89312e03c8, optimizer.costEventCostScope=local, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=e0819b4fd518fce504474b8723737745, nativeInvocationsActual=4, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=nestedLoop, nativeDecisionOutcome=winner=nestedLoop;reason=Only admitted candidate;kind=NORMAL;expectedNanos=602, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeInitialBoundMask=0x1 [?s#0], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | batch:correlated-entry | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeDecision.ROW.3=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.2=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.1=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.0=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [right]
+         s: Var (name=s) (bindingState=bound, hasNextFalseCountActual=0)
+         p: Var (name=_const_1, value=urn:sd:q, anonymous) (hasNextFalseCountActual=0)
+         o: Var (name=w) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:q, bindingState=unbound, hasNextFalseCountActual=0)
+ ==> expected: <NODE_CLASS:BindingSetAssignment> but was: <null>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(NativeSealedProjectionRefusalReasonTest.java:72)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(String, String, String)[3] -- Time elapsed: 0.154 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+refusal reason: a function call in a computed BIND
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: batch
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=2887]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        LMDB:
+          completed: 1
+          censored: 0
+          rowsScannedActual: 61
+          rowsMatchedActual: 60
+          rowsFilteredActual: 1
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=666, resultSizeEstimate=60, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=60, optimizer.estimateConfidence=0.55, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.2M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=666, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.cascadesLogicalExpressions=4.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedCompositeChildWorkRows=60, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=4.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=666, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=4.00, plannedCompositeAccessPathCount=1.00, optimizer.cascadesFrontierHighWaterMark=4.00, optimizer.costEventSequentialRows=666, optimizer.cascadesWinners=4.00, plannedObjectiveScore=726, plannedAccessWorkRows=60, optimizer.estimateUpperRows=120, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=1.3M, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=212.5K, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, optimizer.costEventAccessRows=60, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=4.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=4.00, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=30, optimizer.cascadesSearchNanos=2.8M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=4.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=60, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=726, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=666, plannedCostHashBuildRows=0, optimizer.costEventRows=60, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=4.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=666, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=60, plannedSeeks=1.00, plannedCostSequentialRows=666, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=inclusive, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=projection, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00000e00017a4000), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=bb74198eeb105e3d, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=inclusive, plannedEstimateFusion=delegated_factor_cost, optimizer.cascadesApproximate=false, optimizer.costEventDigest=1cbf46bb076a556dd823832101bed521, nativeInvocationsActual=1, varsDroppedActual=2, outputRowsActual=60, timingSampleCountActual=65, firstRowTimeNanosActual=4.1M, openCountActual=1, lastRowTimeNanosActual=11.5M, timingInvocationCountActual=121, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=64, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=sampled, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "x" (hasNextFalseCountActual=0)
+╚══ Extension (costEstimate=364, resultSizeEstimate=60, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=60, plannedAccessRows=60, optimizer.estimateConfidence=0.55, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=364, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventPeakMemoryRows=0, optimizer.estimateLowerRows=30, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCostResultRows=0, plannedCompositeChildWorkRows=60, plannedRepeatedInvocations=1.00, plannedWorkRows=364, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=364, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=60, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, plannedCompositeAccessPathCount=1.00, optimizer.costEventSequentialRows=364, plannedAccessWorkRows=60, optimizer.estimateUpperRows=120, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=364, plannedIndexPrefixLength=1.00, plannedMemoryRows=0, plannedCostFinalRows=60, plannedSeeks=1.00, plannedAccessPathCandidates=3.00, plannedCostSequentialRows=364, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedCompositeLocalWorkRows=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedCostScope=inclusive, plannedEstimateSource=lmdb-storage-summary, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=bb74198eeb105e3d, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=inclusive, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateFusion=delegated_factor_cost, optimizer.costEventDigest=9c55ef308216222762ba8eb84ee95e48, varsAddedActual=1, metricOrigin.varsAddedActual=derived, expansionFactorActual=0, hasNextFalseCountActual=0)
+   ├── StatementPattern (costEstimate=122, resultSizeEstimate=60, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=60, plannedAccessRows=60, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=60, optimizer.costEventWorkRows=122, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCostResultRows=60, plannedRepeatedInvocations=1.00, plannedWorkRows=122, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=122, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=60, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=60, plannedAccessWorkRows=60, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=60, plannedCostWorkRows=122, plannedIndexPrefixLength=1.00, plannedCostFinalRows=60, plannedCostSequentialRows=60, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:p, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.costEventDigest=c583c08f4ae6ce33e0f276d2b4ea2780, nativeInvocationsActual=1, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=batch, nativeDecisionOutcome=winner=batch;reason=Lowest expected price (24380 ns) among 2 eligible candidates;kind=NORMAL;expectedNanos=24380, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeStrategyProposalCosts=batch=24380,nestedLoop=27260, nativeInitialBoundMask=0x0 [], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeStrategyProposalFeatures=batch=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|BATCH_ROW:60|OUTPUT_MATERIALIZATION:60,nestedLoop=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|INTERPRETED_ROW:99|OUTPUT_MATERIALIZATION:60, nativeDecision.ROW.0=winner=batch; mode=normal; reason=Lowest expected price (24380 ns) among 2 eligible candidates; batch 508..109710 ns (expected 24380) WINNER; nestedLoop 568..122670 ns (expected 27260); prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+   │     s: Var (name=s) (bindingState=unbound, hasNextFalseCountActual=0)
+   │     p: Var (name=_const_0, value=urn:sd:p, anonymous) (hasNextFalseCountActual=0)
+   │     o: Var (name=v) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:p, bindingState=unbound, hasNextFalseCountActual=0)
+   └── ExtensionElem (x) (hasNextFalseCountActual=0)
+         FunctionCall (http://www.w3.org/2005/xpath-functions#string-length) (hasNextFalseCountActual=0)
+            Str (hasNextFalseCountActual=0)
+               Var (name=v) (bindingState=bound, hasNextFalseCountActual=0)
+ ==> expected: <EXPRESSION_CLASS:FunctionCall> but was: <null>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(NativeSealedProjectionRefusalReasonTest.java:72)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(String, String, String)[4] -- Time elapsed: 0.145 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+refusal reason: an OPTIONAL joined on an object-only key
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: batch
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7426]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=2887]
+          where: Pattern(s=?s#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7426]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        LMDB:
+          completed: 1
+          censored: 0
+          rowsScannedActual: 33
+          rowsMatchedActual: 32
+          rowsFilteredActual: 1
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 32
+    strategy: nestedLoop
+    initialBoundMask: 0x2
+    actualOrder:
+      0: Pattern(s=?z#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?z#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7426]
+          object: BOUND[547338]
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=3527]
+          where: Pattern(s=?z#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7426]
+          object: BOUND[547338]
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+      measurements:
+        LMDB:
+          completed: 32
+          censored: 0
+          rowsScannedActual: 162
+          rowsMatchedActual: 130
+          rowsFilteredActual: 32
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=714, resultSizeEstimate=162, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=3.9M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=714, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=10, optimizer.cascadesLogicalExpressions=5.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=8.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=714, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=0, optimizer.cascadesPhysicalExpressions=7.00, optimizer.cascadesFrontierHighWaterMark=7.00, optimizer.costEventSequentialRows=714, optimizer.cascadesWinners=12, plannedObjectiveScore=876, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=1.5M, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=264.2K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=8.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=4.0M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=12, plannedCostExpressionEvaluations=0, plannedCardinalityRows=162, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=162, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=876, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=714, plannedCostHashBuildRows=0, optimizer.costEventRows=162, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=12, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=714, plannedCostFinalRows=162, plannedCostSequentialRows=714, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00000e00017a4000), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=f664a43c495f6088, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=800e1c3411bb6458a819ea9591d1052e, nativeInvocationsActual=1, varsDroppedActual=1, outputRowsActual=130, timingSampleCountActual=68, firstRowTimeNanosActual=1.2M, openCountActual=1, lastRowTimeNanosActual=15.0M, timingInvocationCountActual=261, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=64, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=sampled, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "o" (hasNextFalseCountActual=0)
+║     ProjectionElem "z" (hasNextFalseCountActual=0)
+╚══ LeftJoin (LeftJoinIterator) (costEstimate=552, resultSizeEstimate=162, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=552, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=162, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=552, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=552, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=162, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=552, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=552, plannedCostFinalRows=162, plannedCostSequentialRows=552, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=b2a4be420c3b8bab, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=bec26bdad0b37f5a1287134a112601fb, inputRowsActual=0, expansionFactorActual=0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0)
+   ├── StatementPattern (costEstimate=66, resultSizeEstimate=32, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=32, plannedAccessRows=32, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=32, optimizer.costEventWorkRows=66, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=32, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=32, plannedCostResultRows=32, plannedRepeatedInvocations=1.00, plannedWorkRows=66, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=66, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=32, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=32, plannedAccessWorkRows=32, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=32, plannedCostWorkRows=66, plannedIndexPrefixLength=1.00, plannedCostFinalRows=32, plannedCostSequentialRows=32, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?o#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:n, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.costEventDigest=7acbf32a2291440eea5ae9e4d782a966, nativeInvocationsActual=1, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=batch, nativeDecisionOutcome=winner=batch;reason=Lowest expected price (13096 ns) among 2 eligible candidates;kind=NORMAL;expectedNanos=13096, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeStrategyProposalCosts=batch=13096,nestedLoop=14632, nativeInitialBoundMask=0x0 [], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeStrategyProposalFeatures=batch=INDEX_SEEK:1|SCANNED_ROW:32|DECODED_ROW:32|BATCH_ROW:32|OUTPUT_MATERIALIZATION:32,nestedLoop=INDEX_SEEK:1|SCANNED_ROW:32|DECODED_ROW:32|INTERPRETED_ROW:53|OUTPUT_MATERIALIZATION:32, nativeDecision.ROW.0=winner=batch; mode=normal; reason=Lowest expected price (13096 ns) among 2 eligible candidates; batch 273..58932 ns (expected 13096) WINNER; nestedLoop 305..65844 ns (expected 14632); prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [left]
+   │     s: Var (name=s) (bindingState=unbound, hasNextFalseCountActual=0)
+   │     p: Var (name=_const_0, value=urn:sd:n, anonymous) (hasNextFalseCountActual=0)
+   │     o: Var (name=o) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:n, bindingState=unbound, hasNextFalseCountActual=0)
+   └── StatementPattern (costEstimate=324, resultSizeEstimate=130, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=4.06, optimizer.costEventResultRows=130, optimizer.costEventWorkRows=324, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=4.06, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=130, plannedCostResultRows=130, plannedRepeatedInvocations=32, plannedWorkRows=324, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=32, optimizer.costEventSequentialRows=130, plannedAccessWorkRows=4.06, plannedContextGlobalRows=32, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=32, optimizer.costEventRandomSeeks=32, plannedCostRandomSeeks=32, optimizer.costEventAccessRows=4.06, plannedCostIteratorOpens=32, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=130, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=32, optimizer.costEventObjective=324, plannedCostHashBuildRows=0, optimizer.costEventRows=130, optimizer.costEventIteratorOpens=32, plannedSurfaceRows=130, plannedContextPrefixRows=32, plannedNativeCandidateRowsPerInvocation=4.06, plannedCostWorkRows=324, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=130, plannedContextConditionedRows=32, plannedSeeks=32, plannedCostSequentialRows=130, plannedSurfaceBranches=32, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P, O], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=Pattern(s=?z#0, p=const(7426), o=?o#1, c=*, contexts=any, indexName=posc), sourceSlots=[?z#0, ?_const_0#2, ?o#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:n, optimizer.costEventContextFingerprint=5b79704d6af88b78, optimizer.costEventCostScope=local, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=102c81e7534887926802b163e4e38358, nativeInvocationsActual=32, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=nestedLoop, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeDecision.ROW.7=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.6=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.5=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeInitialBoundMask=0x2 [?o#1], nativeDecision.ROW.4=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.3=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.2=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.1=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.0=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 20..11332 ns (expected 1889) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecisionOutcome=winner=nestedLoop;reason=Only admitted candidate;kind=NORMAL;expectedNanos=1889, nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | batch:correlated-entry | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [right]
+         s: Var (name=z) (bindingState=unbound, hasNextFalseCountActual=0)
+         p: Var (name=_const_0, value=urn:sd:n, anonymous) (hasNextFalseCountActual=0)
+         o: Var (name=o) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:n, bindingState=bound, hasNextFalseCountActual=0)
+ ==> expected: <OBJECT_ONLY_JOIN_KEY> but was: <null>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(NativeSealedProjectionRefusalReasonTest.java:72)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(String, String, String)[5] -- Time elapsed: 0.160 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+refusal reason: a computed BIND inside an OPTIONAL
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 1
+    strategy: batch
+    initialBoundMask: 0x0
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=2887]
+          where: Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: UNBOUND
+          predicate: BOUND[7554]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: exact
+          opens: 1
+      measurements:
+        LMDB:
+          completed: 1
+          censored: 0
+          rowsScannedActual: 61
+          rowsMatchedActual: 60
+          rowsFilteredActual: 1
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+LMDB native physical plan (executed)
+  invocation[0]:
+    status: COMPLETED
+    opens: 32
+    strategy: nestedLoop
+    initialBoundMask: 0x1
+    actualOrder:
+      0: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+    janino:
+      used: false
+      reason: NOT_ATTEMPTED[no Janino activation point reached]
+    adjacencyAccess:
+      used: false
+      attempts:
+        0:
+          source: IN_MEMORY_ADJACENCY
+          outcome: INELIGIBLE
+          reason: FEATURE_DISABLED[direct adjacency is not configured]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[2690]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+        1:
+          source: LMDB
+          outcome: SELECTED
+          reason: SELECTED_LMDB[variant=3047]
+          where: Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc)
+          requestedOrder: <default>
+          subject: BOUND[2690]
+          predicate: BOUND[7682]
+          object: UNBOUND
+          context: UNBOUND
+          bindingValues: representative (aggregated by bound/unbound shape)
+          opens: 32
+      measurements:
+        LMDB:
+          completed: 32
+          censored: 0
+          rowsScannedActual: 44
+          rowsMatchedActual: 12
+          rowsFilteredActual: 32
+    adjacencySIP:
+      used: false
+      scope: planner/interpreted
+      state: NOT_CONSIDERED
+      reason: NOT_ATTEMPTED[no adjacency SIP activation point reached]
+    adaptiveFilterPlacement:
+      used: false
+      scope: planner/interpreted
+      reason: UNSUPPORTED_PLAN[type=PatternPlan]
+      epochs: []
+      finalDepth: <not applicable>
+    runtimeSIP:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/runtime SIP domain installed]
+      activeDomains: 0
+      installedDomains: 0
+      membershipTests: 0
+      domainDrivenRows: 0
+      rowsRejectedBeforeProbe: 0
+      bypassedTests: 0
+      rejectionRatio: 0.0000
+      retainedBytes: 0
+      memoryRefusals: 0
+      domains:
+        <none>
+    factorization:
+      used: false
+      scope: native/generated
+      modes: []
+      rootRows: 0
+      parentRows: 0
+      candidateRows: 0
+      storedLanes: 0
+      flatEquivalentRows: 0
+      rowsRejectedBeforeMaterialization: 0
+      optionalNullLanes: 0
+      multiplicityExtra: 0
+      materializationBoundaries: 0
+      flattenedRows: 0
+      compressionRatio: 1.0000
+      admissionRefusals: 0
+    runtimeFilterPlacement:
+      used: false
+      scope: generated/factorized
+      reason: NOT_ATTEMPTED[no generated/factorized filter placement observed]
+      filtersRelocated: 0
+      tests: 0
+      filters:
+        <none>
+
+Query explanation
+Projection (costEstimate=542, resultSizeEstimate=90, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedUncertaintyRows=0, optimizer.cascadesMaterializationNanos=1.4M, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=542, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=7.00, optimizer.cascadesLogicalExpressions=6.00, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedCostUncertaintyRows=0, optimizer.cascadesPartitionProbes=0, optimizer.cascadesWorkUnits=8.00, plannedCostRowQErrorMax=1.00, plannedWorkRows=542, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=1.00, optimizer.cascadesEncodeNanos=519.0K, optimizer.cascadesPhysicalExpressions=7.00, optimizer.cascadesFrontierHighWaterMark=7.00, optimizer.costEventSequentialRows=542, optimizer.cascadesWinners=8.00, plannedObjectiveScore=632, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, optimizer.cascadesCacheNanos=0, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, optimizer.cascadesExtractionNanos=226.8K, plannedCostRandomSeeks=0, plannedCostIteratorOpens=0, optimizer.cascadesCandidateEvaluations=8.00, plannedCardinalityConfidence=1.00, optimizer.cascadesGroups=6.00, optimizer.costEventPeakMemoryRows=0, optimizer.cascadesSearchNanos=4.9M, optimizer.costEventHashBuildRows=0, optimizer.cascadesRetainedCandidates=8.00, plannedCostExpressionEvaluations=0, plannedCardinalityRows=90, plannedCardinalityQError=1.00, plannedCostWorkQErrorMax=1.00, optimizer.cascadesRuleWork=0, optimizer.cascadesRootRows=90, plannedCascadesEvidenceCount=0, optimizer.cascadesRootCostWorkRows=632, optimizer.cascadesPredicateProbes=0, optimizer.costEventObjective=542, plannedCostHashBuildRows=0, optimizer.costEventRows=90, optimizer.costEventIteratorOpens=0, optimizer.cascadesRetainedCandidateHighWaterMark=8.00, optimizer.cascadesDphypPairProbes=0, plannedCostWorkRows=542, plannedCostFinalRows=90, plannedCostSequentialRows=542, plannedEstimateUsage=alternative_ranking, plannedEstimateDecisionId=packed-selected-plan:g0:e0, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.cascadesQueryTemplateCacheHit=false, optimizer.costEventPhase=operator, optimizer.pipelinePlanCacheHit=false, optimizer.cascadesPriceAvailability=AVAILABLE, optimizer.frontierSessionFallbackReason=no_generation, optimizer.cascadesCompleteness=COMPLETE, optimizer.cascadesPlanCacheHit=false, plannedEstimateSource=cascades, nativePhysicalPlan=NativeProjection(arg=DefaultEvaluationStrategy$$Lambda/0x00000e00017a4000), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.planAssumptions=none, optimizer.cascadesCostComparisonCompleteness=COMPLETE, optimizer.costEventContextFingerprint=5d65e29e6642beb0, optimizer.cascadesApplied=true, optimizer.cascadesSkipSketchJoinOrder=false, optimizer.cascadesMode=auto, optimizer.costEventCostScope=local, optimizer.cascadesApproximate=false, optimizer.costEventDigest=b4c7941732723e6619d890470fee5f3f, nativeInvocationsActual=1, varsDroppedActual=3, outputRowsActual=60, timingSampleCountActual=65, firstRowTimeNanosActual=1.6M, openCountActual=1, lastRowTimeNanosActual=22.1M, timingInvocationCountActual=121, optimizer.exhaustedCloseCountActual=1, closeCountActual=1, timingSampleIntervalActual=64, nativeExecutionPath=nativeProjectionBoundary, metricOrigin.varsDroppedActual=derived, timingModeActual=sampled, inputRowsActual=0, hasNextFalseCountActual=0)
+╠══ ProjectionElemList (hasNextFalseCountActual=0)
+║     ProjectionElem "s" (hasNextFalseCountActual=0)
+║     ProjectionElem "v" (hasNextFalseCountActual=0)
+║     ProjectionElem "x" (hasNextFalseCountActual=0)
+╚══ LeftJoin (LeftJoinIterator) (costEstimate=452, resultSizeEstimate=90, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=452, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=5.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=90, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=452, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=452, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=90, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=452, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=452, plannedCostFinalRows=90, plannedCostSequentialRows=452, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=5709ffda95ed9952, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=d33c72dc3082bf0576510c8cd0c9a260, inputRowsActual=0, expansionFactorActual=0, hasNextFalseCountActual=0, leftRowsProbedActual=0, rightRowsScannedActual=0)
+   ├── StatementPattern (costEstimate=122, resultSizeEstimate=60, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, optimizer.costEventAccessRows=60, plannedAccessRows=60, plannedCostIteratorOpens=1.00, optimizer.costEventResultRows=60, optimizer.costEventWorkRows=122, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=1.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=60, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=60, plannedCostResultRows=60, plannedRepeatedInvocations=1.00, plannedWorkRows=122, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=122, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=60, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=1.00, optimizer.costEventSequentialRows=60, plannedAccessWorkRows=60, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedNativeCandidateRowsPerInvocation=60, plannedCostWorkRows=122, plannedIndexPrefixLength=1.00, plannedCostFinalRows=60, plannedCostSequentialRows=60, optimizer.costEventPrefixRows=1.00, optimizer.costEventRandomSeeks=1.00, plannedCostRandomSeeks=1.00, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=posc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=leaf, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-packed-cardinality, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7554), o=?v#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_0#2, ?v#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:p, optimizer.costEventContextFingerprint=5ef3788ea7f9412c, optimizer.costEventCostScope=local, optimizer.costEventDigest=c583c08f4ae6ce33e0f276d2b4ea2780, nativeInvocationsActual=1, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=batch, nativeDecisionOutcome=winner=batch;reason=Lowest expected price (24380 ns) among 2 eligible candidates;kind=NORMAL;expectedNanos=24380, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeStrategyProposalCosts=batch=24380,nestedLoop=27260, nativeInitialBoundMask=0x0 [], nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, nativeStrategyProposalFeatures=batch=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|BATCH_ROW:60|OUTPUT_MATERIALIZATION:60,nestedLoop=INDEX_SEEK:1|SCANNED_ROW:60|DECODED_ROW:60|INTERPRETED_ROW:99|OUTPUT_MATERIALIZATION:60, nativeDecision.ROW.0=winner=batch; mode=normal; reason=Lowest expected price (24380 ns) among 2 eligible candidates; batch 508..109710 ns (expected 24380) WINNER; nestedLoop 568..122670 ns (expected 27260); prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0) [left]
+   │     s: Var (name=s) (bindingState=unbound, hasNextFalseCountActual=0)
+   │     p: Var (name=_const_0, value=urn:sd:p, anonymous) (hasNextFalseCountActual=0)
+   │     o: Var (name=v) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:p, bindingState=unbound, hasNextFalseCountActual=0)
+   └── Extension (costEstimate=240, resultSizeEstimate=30, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedCostIteratorOpens=0, optimizer.costEventResultRows=0, optimizer.costEventWorkRows=240, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=3.00, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, optimizer.costEventHashProbeRows=0, optimizer.costEventExpressionEvaluations=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=30, plannedCostResultRows=0, plannedRepeatedInvocations=1.00, plannedWorkRows=240, optimizer.costEventPathExpansions=0, optimizer.costEventObjective=240, plannedCostHashBuildRows=0, plannedCostHashProbeRows=0, optimizer.costEventRows=30, optimizer.costEventInvocations=1.00, optimizer.costEventIteratorOpens=0, optimizer.costEventSequentialRows=240, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedCostWorkRows=240, plannedCostFinalRows=30, plannedCostSequentialRows=240, optimizer.costEventPrefixRows=60, optimizer.costEventRandomSeeks=0, plannedCostRandomSeeks=0, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannerId=lmdb-packed-cascades, plannedCostScope=local, plannedEstimateSource=cascades, optimizer.cascadesRule=packed-selected-plan, optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.costEventContextFingerprint=a395e2a63986e7f9, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=operator, optimizer.costEventCostScope=local, optimizer.frontierSessionFallbackReason=no_generation, optimizer.costEventDigest=6262f97db6c9fe53f04cbeea2cdcfda1, varsAddedActual=1, metricOrigin.varsAddedActual=derived, expansionFactorActual=0, hasNextFalseCountActual=0) [right]
+      ╠══ StatementPattern (costEstimate=210, resultSizeEstimate=30, resultSizeActual=0, plannedCostPathExpansions=0, plannedCostRemoteCalls=0, plannedAccessRows=1.00, optimizer.costEventResultRows=30, optimizer.costEventWorkRows=210, optimizer.costEventRemoteCalls=0, optimizer.costEventOrdinal=2.00, optimizer.costEventHashProbeRows=0, plannedRowsPerInvocation=1.00, optimizer.costEventExpressionEvaluations=0, plannedExactSurfaceScannedRows=30, plannedCostResultRows=30, plannedRepeatedInvocations=60, plannedWorkRows=210, optimizer.costEventPathExpansions=0, plannedCostHashProbeRows=0, optimizer.costEventInvocations=60, optimizer.costEventSequentialRows=60, plannedAccessWorkRows=1.00, plannedContextGlobalRows=24, plannedCostPeakMemoryRows=0, plannedCostCartesianWorkRows=0, plannedAccessPathCandidates=3.00, optimizer.costEventPrefixRows=60, optimizer.costEventRandomSeeks=60, plannedCostRandomSeeks=60, optimizer.costEventAccessRows=1.00, plannedCostIteratorOpens=60, optimizer.costEventPeakMemoryRows=0, optimizer.costEventHashBuildRows=0, plannedCostExpressionEvaluations=0, plannedCardinalityRows=30, plannedSurfaceExact=1.00, plannedPrefixSurfaceRows=60, optimizer.costEventObjective=210, plannedCostHashBuildRows=0, optimizer.costEventRows=30, optimizer.costEventIteratorOpens=60, plannedSurfaceRows=30, plannedContextPrefixRows=60, plannedNativeCandidateRowsPerInvocation=1.00, plannedCostWorkRows=210, plannedIndexPrefixLength=2.00, plannedMemoryRows=0, plannedCostFinalRows=30, plannedContextConditionedRows=24, plannedSeeks=60, plannedCostSequentialRows=60, plannedSurfaceBranches=60, plannedEstimateUsage=alternative_ranking, plannedCardinalityShape=vector, plannedCostShape=vector, plannedIndexName=spoc, plannedIndexAccessMode=prefixScan, plannedLookupComponents=[S, P], plannerId=lmdb-packed-cascades, plannedExecutionEngine=lmdb-native, plannedExecutionKind=row, plannedCostScope=local, optimizer.cascadesRule=packed-selected-plan, optimizer.objectGuarantee=UNKNOWN, optimizer.cascadesRuleKind=IMPLEMENTATION, optimizer.costEventPhase=prefix-extension, optimizer.frontierSessionFallbackReason=no_generation, plannedEstimateSource=lmdb-finite-derived-surface, plannedFrontierGuarantee=database_exact, nativePhysicalPlan=NativeRows(arg=Pattern(s=?s#0, p=const(7682), o=?w#1, c=*, contexts=any, indexName=posc), sourceSlots=[?s#0, ?_const_1#2, ?w#1], distinct=false, orderSlots=[], offset=0, limit=-1), optimizer.frontierSessionFallbackDisposition=scalar-session, optimizer.objectGuaranteePredicate=urn:sd:q, optimizer.costEventContextFingerprint=661263029a25e08f, optimizer.costEventCostScope=local, plannedEstimateFusion=exact_connected_surface, optimizer.costEventDigest=6aabb7c828106641aa7d6bb03a59f5b0, nativeInvocationsActual=60, adaptiveFilterPlacementAdmitted=0, nativeRowTermDomainLastTupleActual=0, nativeRowTermDomainInputRowsActual=0, nativeRowTermDomainSpillsActual=0, nativeRowTermDomainUncachedActual=0, nativeRowTermDomainIoReadsActual=0, nativeRowTermDomainEvaluationsActual=0, nativeRowTermDomainIoWritesActual=0, nativeRowTermDomainHitsActual=0, nativeRowTermDomainHashedActual=0, adaptiveFilterPlacementEligible=0, nativeRowTermDomainIoWriteBytesActual=0, nativeRowTermDomainRefusalsActual=0, nativeRowTermDomainIoReadBytesActual=0, varsAddedActual=3, nativeExecutionPath=nestedLoop, adaptiveFilterPlacementReason=NOT_MULTI_JOIN, nativeDecision.ROW.7=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.6=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.5=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeInitialBoundMask=0x1 [?s#0], nativeDecision.ROW.4=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.3=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.2=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.1=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecision.ROW.0=winner=nestedLoop; mode=normal; reason=Only admitted candidate; nestedLoop 6..3609 ns (expected 602) WINNER; prefixRun declined: No prefix-run plan over a leading pattern; factorizedRows declined: not-multi-join; batch declined: correlated-entry; parallelPipelines declined: not-multi-join; irKernelParallel declined: The compiled input has no operator fusion opportunity; irKernel declined: no-fusion-opportunity; irKernelParallelInterpreted declined: The compiled input has no operator fusion opportunity; irKernelWildcard declined: No eligible wildcard-view input for this source and shape; irKernelWildcardInterpreted declined: No eligible wildcard-view input for this source and shape; offer#9 declined: Not applicable for this plan shape; irKernelInterpreted declined: The compiled input has no operator fusion opportunity; adaptiveFilterPlacement declined: not-multi-join, nativeDecisionOutcome=winner=nestedLoop;reason=Only admitted candidate;kind=NORMAL;expectedNanos=602, nativeStrategyDeclines=adaptiveFilterPlacement:not-multi-join | batch:correlated-entry | factorizedRows:not-multi-join | irKernel:no-fusion-opportunity | offer#9:Not applicable for this plan shape | orderedDistinct:global-hash | parallelPipelines:not-multi-join | prefixRun:No prefix-run plan over a leading pattern, metricOrigin.varsAddedActual=derived, hasNextFalseCountActual=0)
+      ║     s: Var (name=s) (bindingState=bound, hasNextFalseCountActual=0)
+      ║     p: Var (name=_const_1, value=urn:sd:q, anonymous) (hasNextFalseCountActual=0)
+      ║     o: Var (name=w) (optimizer.objectGuarantee=UNKNOWN, optimizer.objectGuaranteePredicate=urn:sd:q, bindingState=unbound, hasNextFalseCountActual=0)
+      ╚══ ExtensionElem (x) (hasNextFalseCountActual=0)
+            MathExpr (+) (hasNextFalseCountActual=0)
+               Var (name=w) (bindingState=bound, hasNextFalseCountActual=0)
+               ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>) (hasNextFalseCountActual=0)
+ ==> expected: <EXTENSION_OFF_SPINE> but was: <null>
+	at org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:1210)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedProjectionRefusalReasonTest.aRefusedProjectionNamesItsFirstReason(NativeSealedProjectionRefusalReasonTest.java:72)
+

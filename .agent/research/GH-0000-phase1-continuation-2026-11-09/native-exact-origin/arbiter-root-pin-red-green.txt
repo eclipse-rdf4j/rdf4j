@@ -1,0 +1,27 @@
+RED before pinning root scans, 2026-11-21
+Command: runtest.sh <repo> LmdbStatementAccessArbiterTest
+Report: /private/tmp/claude-501/-Users-havardottestad-Documents-Programming-rdf4j-small-things/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/build-main-tree/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire-reports/org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.txt
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+-------------------------------------------------------------------------------
+Tests run: 22, Failures: 2, Errors: 0, Skipped: 0, Time elapsed: 0.065 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aRootScanDoesNotSampleTheAlternative -- Time elapsed: 0.005 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[decision 8] 
+expected: ADJACENCY
+ but was: LMDB
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aRootScanDoesNotSampleTheAlternative(LmdbStatementAccessArbiterTest.java:406)
+
+org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aRootScanKeepsThePreferredSourceWhateverWasMeasured -- Time elapsed: 0.001 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: 
+[decision 0] 
+expected: ADJACENCY
+ but was: LMDB
+	at org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest.aRootScanKeepsThePreferredSourceWhateverWasMeasured(LmdbStatementAccessArbiterTest.java:395)
+
+
+GREEN after pinning root scans (2026-11-21)
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest
+-------------------------------------------------------------------------------
+Tests run: 22, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.072 s -- in org.eclipse.rdf4j.sail.lmdb.LmdbStatementAccessArbiterTest

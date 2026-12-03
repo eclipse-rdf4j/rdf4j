@@ -1,0 +1,9 @@
+[INFO] Compiling 10 source files with javac [debug release 25] to ../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-model-compliance/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 40 source files with javac [debug release 25] to ../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sparql-compliance/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 3 source files with javac [debug release 25] to ../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-lucene-compliance/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 9 source files with javac [debug release 25] to ../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-elasticsearch-compliance/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 1 source file with javac [debug release 25] to ../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-geosparql-compliance/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 19 source files with javac [debug release 25] to ../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-examples/6.2.0-SNAPSHOT/classes
+[INFO] Compiling 1803 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes
+[INFO] Compiling 877 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes
+[INFO] Compiling 1803 source files with javac [debug release 25] to ../../../.mvnf/workspaces/triage-a1/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes

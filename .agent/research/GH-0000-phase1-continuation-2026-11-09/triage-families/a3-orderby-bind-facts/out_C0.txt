@@ -1,0 +1,26 @@
+03:17:06,560 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+03:17:06,560 |-INFO in ch.qos.logback.classic.util.ContextInitializer@50d68830 - No custom configurators were discovered as a service.
+03:17:06,560 |-INFO in ch.qos.logback.classic.util.ContextInitializer@50d68830 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+03:17:06,561 |-INFO in ch.qos.logback.classic.util.ContextInitializer@50d68830 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+03:17:06,561 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/private/tmp/claude-501/-Users-havardottestad--claude-spares-spare-5bPeTt/157f627d-35d8-4517-9d49-1f48286fcd13/scratchpad/trees/triage-a3-q0/.mvnf/workspaces/triage-a3-q0-obE/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+03:17:06,577 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+03:17:06,577 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+03:17:06,588 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+03:17:06,590 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@1e53135d - No contradictions in caller extraction instruction were detected
+03:17:06,590 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+03:17:06,590 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+03:17:06,592 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+03:17:06,605 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+03:17:06,605 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+03:17:06,605 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+03:17:06,605 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+03:17:06,605 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+03:17:06,605 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@7674a051 - End of configuration.
+03:17:06,605 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@3a7704c - Registering current configuration as safe fallback point
+03:17:06,606 |-INFO in ch.qos.logback.classic.util.ContextInitializer@50d68830 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 44 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+TRIAGE-OB-COST query: PREFIX : <urn:ob:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s ?x { ?s :p ?v BIND(?v * 2 AS ?x) } ORDER BY ?x LIMIT 100
+TRIAGE-OB-COST round=1 BOUNDARY_ON rows=100 min=121 median=154 max=179
+TRIAGE-OB-COST round=1 BOUNDARY_OFF rows=100 min=19 median=21 max=22
+TRIAGE-OB-COST round=2 BOUNDARY_ON rows=100 min=119 median=168 max=172
+TRIAGE-OB-COST round=2 BOUNDARY_OFF rows=100 min=19 median=20 max=29

@@ -1,0 +1,51 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/LmdbSailStore.java
+@@ -7823,6 +7823,7 @@
+ 	/** Scans a paired snapshot first, then publishes only after fresh writer and generation validation. */
+ 	private void initializeDeferredRdfTermDomains() throws IOException {
+ 		IOException firstCapacity = null;
++		long conflictRetriedAtMapSize = -1L;
+ 		while (!closing && tripleStore.hasDeferredRdfTermDomainStartup()) {
+ 			TripleStore.DeferredRdfTermDomainPlan plan;
+ 			try (ReadView view = openDomainMaintenanceReadView()) {
+@@ -7917,14 +7918,25 @@
+ 				if (!autoGrow || capacity.getSuppressed().length != 0) {
+ 					throw firstCapacity;
+ 				}
++				// Another admitted writer (or the growth it owns) may legitimately make emergency growth unavailable
++				// here: the failed publication was rolled back, so wait for that writer and retry it completely.
++				boolean writerConflict = false;
+ 				try {
+ 					Object owner = new Object();
+ 					try (MapGrowthAttempt growth = mapGrowthCoordinator.begin(owner)) {
+ 						growth.requestQuiescence(MapResizeKind.TRIPLE_STORE);
+ 						if (!tripleStore.growMapForEstimatedWrite(tripleStore.mapSizeBytes(), growth)) {
+-							throw new IOException("Predicate-domain rebuild could not grow the TripleStore map");
++							long mapSize = tripleStore.mapSizeBytes();
++							if (conflictRetriedAtMapSize == mapSize) {
++								throw new IOException("Predicate-domain rebuild could not grow the TripleStore map");
++							}
++							// A writer completed its own growth or still holds a write transaction: retry once per size.
++							conflictRetriedAtMapSize = mapSize;
++							writerConflict = true;
+ 						}
+ 					}
++				} catch (LmdbTransactionRetryException conflict) {
++					writerConflict = true;
+ 				} catch (IOException | RuntimeException | Error growthFailure) {
+ 					if (firstCapacity != growthFailure) {
+ 						Throwable contextualFailure = growthFailure;
+@@ -7937,6 +7949,13 @@
+ 						firstCapacity.addSuppressed(contextualFailure);
+ 					}
+ 					throw firstCapacity;
++				}
++				if (writerConflict) {
++					// Released as soon as the conflicting logical writer is gone; closing or interrupt end the wait
++					// by throwing from the lease acquisition, exactly as in the waitForWriter arm below.
++					try (WriterLease ignored = acquireWriterLease(new Object())) {
++						// Rescan and republish the complete domain after the conflicting writer released authority.
++					}
+ 				}
+ 			} else if (waitForWriter) {
+ 				try (WriterLease ignored = acquireWriterLease(new Object())) {

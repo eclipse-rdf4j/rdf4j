@@ -1,0 +1,79 @@
+04:00:22 done triage-a3-q0 JK1 exit-xmls=       1 compile877=1
+04:00:23 copied outputs JK1
+04:01:30 done triage-a3-q0 JK2 exit-xmls=       1 compile877=1
+04:01:31 copied outputs JK2
+04:01:57 done triage-a3-q0 JK3 exit-xmls=       0 compile877=1
+04:01:58 copied outputs JK3
+04:02:35 done triage-a3-q0 JK4 exit-xmls=       0 compile877=1
+04:02:37 copied outputs JK4
+04:03:31 done triage-a3-q0 JK5 exit-xmls=       1 compile877=1
+04:03:32 copied outputs JK5
+04:04:43 done triage-a3-q0 JK6 exit-xmls=       1 compile877=1
+04:04:44 copied outputs JK6
+04:06:42 done triage-a3-q0 A_POST2 exit-xmls=       1 compile877=1
+04:06:43 copied outputs A_POST2
+04:08:04 done triage-a3-q0 A_PRE2 exit-xmls=       1 compile877=1
+04:08:05 copied outputs A_PRE2
+04:10:27 done triage-a3-q0 A_C13 exit-xmls=      14 compile877=1
+04:10:28 copied outputs A_C13
+04:24:52 done triage-a3 pb_00 exit-xmls=     100 compile877=1
+04:25:00 done triage-a3-q0 pb_00 exit-xmls=     100 compile877=1
+04:27:50 done triage-a3 pb_01 exit-xmls=     100 compile877=1
+04:27:51 done triage-a3-q0 pb_01 exit-xmls=     100 compile877=1
+04:41:27 done triage-a3-q0 pb_03 exit-xmls=     100 compile877=1
+04:41:54 done triage-a3 pb_03 exit-xmls=     100 compile877=1
+04:46:57 done triage-a3-q0 pb_02 exit-xmls=      99 compile877=1
+04:47:01 done triage-a3 pb_02 exit-xmls=      99 compile877=1
+04:48:45 done triage-a3 pb_04 exit-xmls=     100 compile877=1
+04:50:11 done triage-a3-q0 pb_04 exit-xmls=     100 compile877=1
+04:51:28 done triage-a3-q0 pb_06 exit-xmls=     100 compile877=1
+04:53:59 done triage-a3 pb_06 exit-xmls=     100 compile877=1
+05:03:45 done triage-a3-q0 pb_05 exit-xmls=     100 compile877=1
+05:04:03 done triage-a3 pb_05 exit-xmls=     100 compile877=1
+05:04:57 done triage-a3 pb_07 exit-xmls=      99 compile877=1
+05:05:14 done triage-a3-q0 pb_09 exit-xmls=     100 compile877=1
+05:06:13 done triage-a3-q0 pb_07 exit-xmls=      99 compile877=1
+05:06:51 done triage-a3 pb_09 exit-xmls=     100 compile877=1
+05:10:23 done triage-a3-q0 pb_08 exit-xmls=     100 compile877=1
+05:10:27 done triage-a3 pb_08 exit-xmls=     100 compile877=1
+05:24:22 done triage-a3-q0 pb_12 exit-xmls=     100 compile877=1
+05:31:14 done triage-a3 pb_12 exit-xmls=     100 compile877=1
+05:34:57 done triage-a3 pb_10 exit-xmls=     100 compile877=1
+05:37:47 done triage-a3-q0 pb_15 exit-xmls=      45 compile877=1
+CHAIN-DONE triage-a3-q0 0
+05:38:29 done triage-a3-q0 pb_10 exit-xmls=     100 compile877=1
+05:39:04 done triage-a3-q0 pb_11 exit-xmls=     100 compile877=1
+05:39:18 done triage-a3 pb_11 exit-xmls=     100 compile877=1
+05:41:09 done triage-a3 pb_15 exit-xmls=      45 compile877=1
+CHAIN-DONE triage-a3 0
+05:41:59 done triage-a3 pb_13 exit-xmls=     100 compile877=1
+CHAIN-DONE triage-a3 1
+05:44:34 done triage-a3-q0 pb_13 exit-xmls=     100 compile877=1
+CHAIN-DONE triage-a3-q0 1
+05:49:21 done triage-a3-q0 pb_14 exit-xmls=     100 compile877=1
+CHAIN-DONE triage-a3-q0 2
+05:49:25 done triage-a3 pb_14 exit-xmls=     100 compile877=1
+CHAIN-DONE triage-a3 2
+05:50:36 done triage-a3-q0 rest_offers exit-xmls=       1 compile877=1
+05:50:38 done triage-a3 rest_offers exit-xmls=       1 compile877=1
+05:53:41 done triage-a3 rest_bulk exit-xmls=       1 compile877=1
+05:53:42 done triage-a3-q0 rest_bulk exit-xmls=       1 compile877=1
+REST-DONE
+06:04:07 done triage-a3-q0 F_r1 exit-xmls=      19 compile877=1
+06:04:18 done triage-a3 F_r1 exit-xmls=      19 compile877=1
+06:04:20 done triage-a3-q0 F_r3 exit-xmls=      19 compile877=1
+06:04:56 done triage-a3 F_r3 exit-xmls=      19 compile877=1
+06:05:13 done triage-a3 F_r2 exit-xmls=      19 compile877=1
+06:05:21 done triage-a3 F_r4 exit-xmls=      19 compile877=1
+06:05:22 done triage-a3-q0 F_r2 exit-xmls=      19 compile877=1
+06:05:22 done triage-a3-q0 F_r4 exit-xmls=      19 compile877=1
+06:18:18 done triage-a3-q0 F_r7 exit-xmls=      19 compile877=1
+06:18:34 done triage-a3 F_r5 exit-xmls=      19 compile877=1
+06:18:35 done triage-a3 F_r8 exit-xmls=      19 compile877=1
+06:18:35 done triage-a3-q0 F_r8 exit-xmls=      19 compile877=1
+06:18:37 done triage-a3 F_r6 exit-xmls=      19 compile877=1
+06:18:37 done triage-a3-q0 F_r6 exit-xmls=      19 compile877=1
+06:18:38 done triage-a3-q0 F_r5 exit-xmls=      19 compile877=1
+RERUN-DONE triage-a3-q0 F
+06:18:38 done triage-a3 F_r7 exit-xmls=      19 compile877=1
+RERUN-DONE triage-a3 F

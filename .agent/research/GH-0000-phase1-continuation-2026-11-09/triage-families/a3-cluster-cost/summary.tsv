@@ -1,0 +1,18 @@
+query	rows_ON	rows_OFF	rows_equal	boundary_ON	exit_ON	ON_median_ms	OFF_median_ms	ratio	ON_min	ON_max	OFF_min	OFF_max	root_path_ON	root_path_OFF
+14-order-limit-bind	100	100	True	yes	E3b/Extension/semantic	170.0	25.5	6.67	160	332	23	26	nativeProjectionBoundary|batch	batch | orderedTopK
+04-optional-cond	120000	120000	True	yes	E3b/LeftJoin/semantic	1490.5	313.0	4.76	1343	2148	300	535	nativeProjectionBoundary|batch|nestedLoop	irKernelInterpreted
+12-distinct-subq	100000	100000	True	yes	E2b/Join/semantic	344.5	195.0	1.77	302	449	180	217	nativeProjectionBoundary|batch|nestedLoop	irKernelInterpreted
+01-bind-computed	120000	120000	True	yes	E3b/Extension/semantic	436.0	265.5	1.64	400	636	224	500	nativeProjectionBoundary|irKernelInterpreted	irKernel | irKernelParallelInterpreted
+09-not-exists	79999	79999	True	yes	E2b/Filter/semantic	329.0	221.5	1.49	318	341	191	510	nativeProjectionBoundary|batch	batch
+07-nested-plain	120000	120000	True	yes	E2b/Join/semantic	1319.5	939.0	1.41	1253	1476	508	4897	nativeProjectionBoundary|batch|nestedLoop	irKernel
+03-bind-string	100000	100000	True	yes	E3b/Extension/semantic	277.0	199.0	1.39	238	401	184	343	nativeProjectionBoundary|batch	batch
+08-minus	79999	79999	True	yes	E2b/Filter/semantic	293.5	222.0	1.32	282	319	194	438	nativeProjectionBoundary|batch	batch
+02-bind-coalesce	120000	120000	True	yes	E3b/Extension/semantic	299.5	230.5	1.30	273	363	191	331	nativeProjectionBoundary|batch	batch
+05-optional-plain	120000	120000	True	yes	E3b/LeftJoin/sealed	382.0	301.5	1.27	345	768	271	716	nativeProjectionBoundary|irKernelInterpreted	irKernelInterpreted
+11-union-bind	220000	220000	True	yes	E3b/Union/semantic	560.0	451.5	1.24	520	644	398	552	nativeProjectionBoundary|batch|batch	irKernel
+13a-graph-const	20000	20000	True	yes	E2b/StatementPattern/semantic	51.5	42.5	1.21	48	59	40	49	nativeProjectionBoundary	batch
+16-two-pattern	120000	120000	True	no		331.5	316.5	1.05	306	791	309	334	irKernelInterpreted	irKernel
+15-agg-bind	1	1	True	no		23.5	23.5	1.00	18	98	18	29	irAggregateParallelInterpreted	irAggregateParallelInterpreted
+13b-graph-var	20000	20000	True	yes	E2b/Graph/semantic	53.5	73.0	0.73	52	59	71	81	nativeProjectionBoundary	irKernel|batch
+06-nested-count	120000	120000	True	yes	E2b/Join/semantic	857.5	1698.5	0.50	789	1118	644	5780	nativeProjectionBoundary|batch|batch	irKernelInterpreted|keyedSubqueryJoin(generic)
+10-values-join	0	0	True	yes	E3b/EmptySet/semantic	0.5	1.0	0.50	0	2	0	14	nativeProjectionBoundary|nestedLoop	nestedLoop

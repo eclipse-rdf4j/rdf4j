@@ -1,0 +1,135 @@
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=100)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  MathExpr (*)
+                     Var (name=v)
+                     ValueConstant (value="2"^^<http://www.w3.org/2001/XMLSchema#integer>)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=100)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  MathExpr (*)
+                     Var (name=v)
+                     ValueConstant (value="2"^^<http://www.w3.org/2001/XMLSchema#integer>)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=10)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  MathExpr (+)
+                     Var (name=v)
+                     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=10)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  MathExpr (+)
+                     Var (name=v)
+                     ValueConstant (value="1"^^<http://www.w3.org/2001/XMLSchema#integer>)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=10)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  Str
+                     Var (name=v)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=10)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  Str
+                     Var (name=v)
+----
+wrappers=[Slice, Order]
+QueryRoot
+   Slice (limit=10)
+      Order
+         OrderElem (ASC)
+            Var (name=x)
+         Projection
+            ProjectionElemList
+               ProjectionElem "s"
+               ProjectionElem "x"
+            Extension
+               StatementPattern
+                  Var (name=s)
+                  Var (name=_const_0, value=urn:ob:p, anonymous)
+                  Var (name=v)
+               ExtensionElem (x)
+                  Var (name=v)

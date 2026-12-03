@@ -1,0 +1,30 @@
+2026-11-21 morning, load 5-9. 150 timed executions per query, median ms (min in brackets where useful).
+Adjacency PREFER/FULL + native engine on. Shapes:
+  m01 SELECT ?s ?v { ?s :p ?v } ORDER BY ?v LIMIT 100
+  m02 SELECT ?s ?x { ?s :p ?v BIND(?v * 2 AS ?x) } ORDER BY ?x LIMIT 100
+  m07 SELECT ?s ?v ?w { ?s :p ?v . ?s :q ?w } ORDER BY DESC(?w) ?s LIMIT 50
+
+main (same session, 2 runs):        m07 37.5 / 36.9   m02 26.9 / 26.7   m01 9.6 / 9.7
+                                    j01 167.3 / 166.6  j08 140.0 / 139.7  b01 182.6 / 182.6  m03 454.8 / 446.1
+
+branch, lazy top-K, root scans NOT pinned (3 runs; arbiter chose LMDB in 2, adjacency in 1):
+  LMDB scan:      m07 50.8 / 50.9 (was 127-142)   m02 23.1 / 23.1   m01 6.2 / 6.2
+  adjacency scan: m07 38.8                        m02 31.7          m01 10.1
+
+branch, lazy top-K + root scans pinned to the structural preference (4 runs, all on adjacency):
+  m07 38.5 / 38.1 / 39.3 / 38.0     m02 32.7 / 32.4 / 35.0 / 32.9     m01 9.9 / 10.3 / 10.5 / 9.9
+  j01 173.8 / 173.9 / 182.5 / 173.5  j08 147.3 / 145.9 / 150.1 / 144.8
+  b01 191.4 / 190.3 / 199.5 / 191.9  m03 454.1 / 455.6 / 473.9 / 447.1
+
+Against main after both changes: m07 1.03x, m01 1.04x, m03 1.00x, j01 1.04x, j08 1.04x, b01 1.05x, m02 1.22x.
+
+Profile of m02, branch vs main, 400 executions each (asprof cpu, 500 us), test thread samples 25685 vs 21511:
+  self-time increases: NativeCancellationToken.isCancellationRequested +1003 (same five call sites per row on both
+  trees, each 1.5-2x the samples; the file is identical, so the token chain is deeper or the calls inline worse),
+  NativeBatch.copyFromRow +608 (RowBatchCursor.fill), ThreadLocalMap.getEntryAfterMiss +534 (LmdbNativeProbeDeadline
+  .poll(0) from NativeExpressionDomain.checkReader, unmasked, twice per row), NativeExpressionDomain.uncached +434,
+  DecimalDigits + createLiteral +750, NativeExecutionContext.nextLogicalSolutionIdentity +299 (RowState
+  .beginLogicalSolution per Extension row, absent on main), RowBindingSetView.countBoundSlots +266.
+  Tried and withdrawn: a global "no deadline scope entered" fast path in LmdbNativeProbeDeadline.poll; m02 33.1 / 33.2
+  with it, 32.4-32.9 without: no gain, so the sampled thread-local cost is not where the time goes.
+  Collapsed stacks: scratchpad prof_pm02now / prof_pm02main (not kept); callers.py prints the callers of a frame.

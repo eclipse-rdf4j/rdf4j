@@ -1,0 +1,1011 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="80.857" tests="28" errors="0" skipped="0" failures="0" flakes="0">
+  <properties>
+    <property name="maven.compiler.showWarnings" value="false"/>
+    <property name="java.specification.version" value="27"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.predicateBucketCount" value="64"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.subjectBucketCount" value="4096"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="formatter.skip" value="true"/>
+    <property name="java.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="skipFrontend" value="true"/>
+    <property name="java.vm.vendor" value="Azul Systems, Inc."/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="maven.test.redirectTestOutputToFile" value="true"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextBucketCount" value="16"/>
+    <property name="rdf4j.lmdb.test.forkCount" value="2"/>
+    <property name="java.vendor.url" value="http://www.azul.com/"/>
+    <property name="user.timezone" value="Europe/Oslo"/>
+    <property name="java.vm.specification.version" value="27"/>
+    <property name="os.name" value="Mac OS X"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu/lib"/>
+    <property name="sun.java.command" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118060033999_5.jar /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire 2026-11-18T06-00-33_020-jvmRun1 surefire-20261118060033999_1tmp surefire_0-20261118060033999_3tmp"/>
+    <property name="http.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="test" value="LmdbPrefixRunIteratorTest,LmdbPrefixRunQueryTest,LmdbPreflightGrowthTest,LmdbPreparedBulkDomainCompletionTest,LmdbPreparedBulkStoreTest,LmdbPreparedConstantPlannerProbeTest,LmdbPreparedDomainCompositionTest,LmdbPreparedDomainStartupTest,LmdbPreparedForeignSnapshotRaceTest,LmdbPreparedMaxIndexDomainPreflightTest,LmdbPreparedSparseBindingContinuationTest,LmdbProjectedCaptureLifetimeTest,LmdbPropertyPathCorrelatedBudgetTest,LmdbPropertyPathEstimateTest,LmdbPropertyPathEstimatorTest,LmdbPropertyPathRowScopeTest,LmdbProportionalMutationDecayTest,LmdbProviderClosePersistenceRegressionTest,LmdbProviderCommittedFailureRegressionTest,LmdbProviderPublicationCacheTest,LmdbProviderRecoveryBehaviorTest,LmdbProviderRecoveryRegressionTest,LmdbPublicationPathMockingArchitectureTest,LmdbQuadSynopsisMarkerWritersTest,LmdbQuadSynopsisPublishedProbeTest,LmdbQuadSynopsisReentrantCloseTest,LmdbQuadSynopsisServiceTest,LmdbQuadSynopsisStoreCommitFenceTest,LmdbQualifiedFilterSamplingBudgetTest,LmdbQualifiedRowFallbackNativeSessionTest,LmdbQueryMemoryManagerTest,LmdbQueryReadyBulkLoadTest,LmdbQueryResultCacheCompletionTest,LmdbQueryResultCacheTest,LmdbQueryTimeoutTest,LmdbRawDomainQualificationTest,LmdbRdfTermDomainStartupCapacityTest,LmdbReadAttemptCancellationTest,LmdbReadIterationExceptionTest,LmdbReadRegistrationFailureTest,LmdbRealEstateExactBagParityTest,LmdbRealEstateNativeParityTest,LmdbRealEstateQueryTimingTest,LmdbRecordIteratorFilteredKeyCancellationTest,LmdbRecordIteratorRangeBoundsTest,LmdbRecordIteratorSeekTest,LmdbRecordIteratorSkipScanTest,LmdbRefCountMarkerPreflightRaceTest,LmdbReferenceCountContractTest,LmdbRegressionPlanCaptureTest,LmdbRejectedOpenPublicationContractTest,LmdbRemoteValueCaptureTest,LmdbRepeatedContextRequestSemanticsTest,LmdbReplayCheckpointContractTest,LmdbReplayCloseBeforeInstallBaselineControlTest,LmdbReplayContextAdmissionTest,LmdbReplayExposureContractTest,LmdbReplayOnlyDecisionCacheTest,LmdbReplayReservationCloseRaceTest,LmdbRepositoryValueExposureTest,LmdbResourceDatasetCompositionTest,LmdbRetainedComponentBindingExtentTest,LmdbRetiredValueCascadeTest,LmdbRetirementForeignWriterWindowTest,LmdbRetirementLivenessRegressionTest,LmdbRetirementPairedReaderAdmissionTest,LmdbRetirementPinnedExplicitRecoveryTest,LmdbRetirementSingleCallDrainTest,LmdbRetirementTermOverlapTest,LmdbRewriteProofKindsTest,LmdbRewriteProofTest,LmdbRolledBackFeedbackTest,LmdbRowDomainRecipeCompatibilityTest,LmdbRunCollectorTest,LmdbRunCountHistogramTest,LmdbRuntimeFeedbackTargetTest,LmdbRuntimeFilterRelocatorTest,LmdbRuntimePropertiesTest,LmdbSPARQL11ComplianceRegressionTest,LmdbSailStoreCloseFailureTest,LmdbSailStoreCloseTest,LmdbSailStoreEstimatorPersistenceTest,LmdbSailStoreFailedCloseAuthorityTest,LmdbSailStoreFixtureCleanupTest,LmdbSailStoreOverlayStartupTest,LmdbSailStorePostCommitFailureTest,LmdbSailStoreTerminalCloseTest,LmdbSailStoreTest,LmdbSailStoreVirtualThreadTest,LmdbSameTermExistsScopeTest,LmdbScalarSubqueryCorrelationExecutionTest,LmdbScalarWorkInputCompatibilityTest,LmdbScopeSafetyTest,LmdbScopedBindValuesPushSoundnessTest,LmdbSelectedIndexAccessTest,LmdbSemanticKindPersistenceTest,LmdbSemiAntiFeedbackSurfaceTest,LmdbSetSemanticsBoundaryTest,LmdbSetSemanticsOptimizerTest,LmdbSharedAttemptCancellationTest"/>
+    <property name="surefire.test.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/classes:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/datasketches/datasketches-java/9.0.0/datasketches-java-9.0.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl-lmdb/3.4.2/lwjgl-lmdb-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-linux-ppc64le.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-macos-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2-natives-windows-arm64.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-base/6.2.0-SNAPSHOT/rdf4j-sail-base-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-api/6.2.0-SNAPSHOT/rdf4j-sail-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-transaction/6.2.0-SNAPSHOT/rdf4j-common-transaction-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-order/6.2.0-SNAPSHOT/rdf4j-common-order-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-evaluation/6.2.0-SNAPSHOT/rdf4j-queryalgebra-evaluation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sparql/6.2.0-SNAPSHOT/rdf4j-repository-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-sparqlxml/6.2.0-SNAPSHOT/rdf4j-queryresultio-sparqlxml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-iterator/6.2.0-SNAPSHOT/rdf4j-common-iterator-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client/6.2.0-SNAPSHOT/rdf4j-http-client-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-api/6.2.0-SNAPSHOT/rdf4j-http-client-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-jdk/6.2.0-SNAPSHOT/rdf4j-http-client-jdk-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-client-apache5/6.2.0-SNAPSHOT/rdf4j-http-client-apache5-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/client5/httpclient5/5.6.5/httpclient5-5.6.5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5/5.4.4/httpcore5-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/httpcomponents/core5/httpcore5-h2/5.4.4/httpcore5-h2-5.4.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-binary/6.2.0-SNAPSHOT/rdf4j-queryresultio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-api/6.2.0-SNAPSHOT/rdf4j-collection-factory-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-math3/3.6.1/commons-math3-3.6.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryalgebra-model/6.2.0-SNAPSHOT/rdf4j-queryalgebra-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-query/6.2.0-SNAPSHOT/rdf4j-query-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-api/6.2.0-SNAPSHOT/rdf4j-rio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-xml/6.2.0-SNAPSHOT/rdf4j-common-xml-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-codec/commons-codec/1.22.1/commons-codec-1.22.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/no/hasmac/hasmac-json-ld/0.10.2/hasmac-json-ld-0.10.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/github/jsonld-java/jsonld-java/0.13.6/jsonld-java-0.13.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-annotations/2.22/jackson-annotations-2.22.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-core/3.2.4/jackson-core-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/tools/jackson/core/jackson-databind/3.2.4/jackson-databind-3.2.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-text/1.15.0/commons-text-1.15.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apache/commons/commons-lang3/3.21.0/commons-lang3-3.21.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model/6.2.0-SNAPSHOT/rdf4j-model-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-api/6.2.0-SNAPSHOT/rdf4j-model-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-annotation/6.2.0-SNAPSHOT/rdf4j-common-annotation-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-vocabulary/6.2.0-SNAPSHOT/rdf4j-model-vocabulary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-exception/6.2.0-SNAPSHOT/rdf4j-common-exception-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-text/6.2.0-SNAPSHOT/rdf4j-common-text-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-common-io/6.2.0-SNAPSHOT/rdf4j-common-io-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-collection-factory-mapdb3/6.2.0-SNAPSHOT/rdf4j-collection-factory-mapdb3-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.25/kotlin-stdlib-1.9.25.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-api/10.4.0/eclipse-collections-api-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections/10.4.0/eclipse-collections-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/eclipse/collections/eclipse-collections-forkjoin/10.4.0/eclipse-collections-forkjoin-10.4.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mapdb/elsa/3.0.0-M5/elsa-3.0.0-M5.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/janino/3.1.12/janino-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/codehaus/janino/commons-compiler/3.1.12/commons-compiler-3.1.12.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/guava/33.7.2-jre/guava-33.7.2-jre.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/failureaccess/1.0.3/failureaccess-1.0.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/it/unimi/dsi/fastutil/8.5.18/fastutil-8.5.18.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-testsuite/6.2.0-SNAPSHOT/rdf4j-sail-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-api/6.2.0-SNAPSHOT/rdf4j-repository-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-api/6.2.0-SNAPSHOT/rdf4j-queryparser-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-ntriples/6.2.0-SNAPSHOT/rdf4j-rio-ntriples-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-api/6.1.3/junit-jupiter-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-commons/6.1.3/junit-platform-commons-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-sail-memory/6.2.0-SNAPSHOT/rdf4j-sail-memory-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-testsuite/6.2.0-SNAPSHOT/rdf4j-repository-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryresultio-api/6.2.0-SNAPSHOT/rdf4j-queryresultio-api-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-engine/6.1.3/junit-platform-suite-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-suite-api/6.1.3/junit-platform-suite-api-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/vintage/junit-vintage-engine/6.1.3/junit-vintage-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/junit/junit/4.13.2/junit-4.13.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest-core/3.0/hamcrest-core-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-sail/6.2.0-SNAPSHOT/rdf4j-repository-sail-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-turtle/6.2.0-SNAPSHOT/rdf4j-rio-turtle-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-manager/6.2.0-SNAPSHOT/rdf4j-repository-manager-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-event/6.2.0-SNAPSHOT/rdf4j-repository-event-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-repository-http/6.2.0-SNAPSHOT/rdf4j-repository-http-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-binary/6.2.0-SNAPSHOT/rdf4j-rio-binary-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-http-protocol/6.2.0-SNAPSHOT/rdf4j-http-protocol-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-nquads/6.2.0-SNAPSHOT/rdf4j-rio-nquads-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-datatypes/6.2.0-SNAPSHOT/rdf4j-rio-datatypes-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-languages/6.2.0-SNAPSHOT/rdf4j-rio-languages-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/commons-io/commons-io/2.22.0/commons-io-2.22.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-model-testsuite/6.2.0-SNAPSHOT/rdf4j-model-testsuite-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-benchmark-common/6.2.0-SNAPSHOT/rdf4j-benchmark-common-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-databind/2.22.4/jackson-databind-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/fasterxml/jackson/core/jackson-core/2.22.4/jackson-core-2.22.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-core/1.37/jmh-core-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/sf/jopt-simple/jopt-simple/5.0.4/jopt-simple-5.0.4.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/openjdk/jmh/jmh-generator-annprocess/1.37/jmh-generator-annprocess-1.37.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-params/6.1.3/junit-jupiter-params-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/awaitility/awaitility/4.3.0/awaitility-4.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/hamcrest/hamcrest/3.0/hamcrest-3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-launcher/6.1.3/junit-platform-launcher-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/platform/junit-platform-engine/6.1.3/junit-platform-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit-pioneer/junit-pioneer/2.3.0/junit-pioneer-2.3.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryrender/6.2.0-SNAPSHOT/rdf4j-queryrender-6.2.0-SNAPSHOT-tests.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/com/google/errorprone/error_prone_annotations/2.48.0/error_prone_annotations-2.48.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-queryparser-sparql/6.2.0-SNAPSHOT/rdf4j-queryparser-sparql-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository/org/eclipse/rdf4j/rdf4j-rio-trig/6.2.0-SNAPSHOT/rdf4j-rio-trig-6.2.0-SNAPSHOT.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/junit/jupiter/junit-jupiter-engine/6.1.3/junit-jupiter-engine-6.1.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/assertj/assertj-core/3.27.7/assertj-core-3.27.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy/1.18.3/byte-buddy-1.18.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-core/5.24.0/mockito-core-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/net/bytebuddy/byte-buddy-agent/1.17.7/byte-buddy-agent-1.17.7.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/objenesis/objenesis/3.3/objenesis-3.3.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/mockito/mockito-junit-jupiter/5.24.0/mockito-junit-jupiter-5.24.0.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-classic/1.6.6/logback-classic-1.6.6.jar:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/ch/qos/logback/logback-core/1.6.6/logback-core-1.6.6.jar"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.nominalEntries" value="64"/>
+    <property name="user.home" value="/Users/havardottestad"/>
+    <property name="user.language" value="en"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.objectBucketCount" value="4096"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="rdf4j.build.root" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build"/>
+    <property name="java.version.date" value="2026-10-20"/>
+    <property name="java.home" value="/Users/havardottestad/.sdkman/candidates/java/27.0.1.0+9-zulu"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="rdf4j.test.tmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="org.eclipse.rdf4j.sail.lmdb.sketch.SketchBasedJoinEstimator.contextPairSketchesEnabled" value="false"/>
+    <property name="rdf4j.test.tmpRoot" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11"/>
+    <property name="skipITs" value="true"/>
+    <property name="java.awt.headless" value="true"/>
+    <property name="rdf4j.test.outputDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT"/>
+    <property name="apple.awt.application.name" value="ForkedBooter"/>
+    <property name="surefire.real.class.path" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/surefire/surefirebooter-20261118060033999_5.jar"/>
+    <property name="rdf4j.lmdb.test.forkTmpDirectory" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="ftp.nonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.runtime.version" value="27.0.1+9"/>
+    <property name="user.name" value="havardottestad"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="junit.jupiter.execution.timeout.mode.default" value="enabled"/>
+    <property name="os.version" value="26.7.2"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="org.lwjgl.librarypath" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/lwjgl_havardottestad/3.4.2+13/arm64"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="rdf4j.lmdb.test.forkNumber" value="1"/>
+    <property name="rdf4j.lmdb.test.surefire" value="true"/>
+    <property name="surefire.failIfNoSpecifiedTests" value="false"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Zulu27.30+107-CA"/>
+    <property name="localRepository" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+    <property name="java.vendor.url.bug" value="http://www.azul.com/support/"/>
+    <property name="java.io.tmpdir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1"/>
+    <property name="java.version" value="27.0.1"/>
+    <property name="user.dir" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/core/sail/lmdb"/>
+    <property name="junit.jupiter.execution.timeout.default" value="10 m"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/Users/havardottestad/Library/Java/Extensions:/Library/Java/Extensions:/Network/Library/Java/Extensions:/System/Library/Java/Extensions:/usr/lib/java:."/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Azul Systems, Inc."/>
+    <property name="java.vm.version" value="27.0.1+9"/>
+    <property name="stdin.encoding" value="UTF-8"/>
+    <property name="japicmp.skip" value="true"/>
+    <property name="impsort.skip" value="true"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeBig"/>
+    <property name="maven.repo.local" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo"/>
+    <property name="socksNonProxyHosts" value="local|*.local|169.254/16|*.169.254/16"/>
+    <property name="java.class.version" value="71.0"/>
+    <property name="maven.repo.local.head" value="/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/revertverify/repository"/>
+  </properties>
+  <testcase name="privateGenerationPublicAppendCannotReplaceOriginalPreparedAuthority(boolean)[1]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="4.243">
+    <system-out><![CDATA[QUALIFY_PHASE=PRIVATE_GENERATION_CALLBACK_AFTER_OWNER_CLOSE, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7456900890746952859/publication/.lmdb-bulk-generation-7ff4ebda-1364-4216-8054-b0edeaff38ec
+QUALIFY_PUBLIC_BAGS_PASS=PRIVATE_CALLBACK, rows=8
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=PRIVATE_CALLBACK, rows=9
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PHASE=PRIVATE_CALLBACK_PUBLIC_APPEND_COMMITTED_AND_CLOSED
+06:02:49.181 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7456900890746952859/publication/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7456900890746952859/publication/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+QUALIFY_PHASE=ORIGINAL_PREPARED_AUTHORITY_REJECTED_AND_ABORT_PUBLISHED_NO_DATA
+]]></system-out>
+  </testcase>
+  <testcase name="privateGenerationPublicAppendCannotReplaceOriginalPreparedAuthority(boolean)[2]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="4.62">
+    <system-out><![CDATA[QUALIFY_PHASE=PRIVATE_GENERATION_CALLBACK_AFTER_OWNER_CLOSE, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-275794746320996053/publication/.lmdb-bulk-generation-a225dfa8-7a5b-44e7-8399-a7b4405be9c1
+QUALIFY_PUBLIC_BAGS_PASS=PRIVATE_CALLBACK, rows=8
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=PRIVATE_CALLBACK, rows=9
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=PRIVATE_CALLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PHASE=PRIVATE_CALLBACK_PUBLIC_APPEND_COMMITTED_AND_CLOSED
+06:02:53.955 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-275794746320996053/publication/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-275794746320996053/publication/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+	at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+	... 5 common frames omitted
+QUALIFY_PHASE=ORIGINAL_PREPARED_AUTHORITY_REJECTED_AND_ABORT_PUBLISHED_NO_DATA
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[1]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="5.762">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=CURRENT, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+06:02:59.383 [LmdbStore-PostReady] WARN  Optional LMDB post-ready maintenance failed; committed indexes remain available
+java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw/store.properties
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7901)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializePostReadyMaintenance(LmdbSailStore.java:7637)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$new$5(LmdbSailStore.java:7552)
+	at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.lambda$startBackgroundMaintenanceAfterInitialization$0(LmdbSailStore.java:7597)
+	at java.base/java.lang.Thread.run(Thread.java:1527)
+	Suppressed: java.lang.IllegalStateException: Unable to store properties to /Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw/store.properties
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:325)
+		at org.eclipse.rdf4j.sail.lmdb.RdfTermDomainQualification.withdraw(RdfTermDomainQualification.java:160)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withholdRdfTermDomains(TripleStore.java:1666)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.withdrawCommittedDeferredDomains(TripleStore.java:2002)
+		at org.eclipse.rdf4j.sail.lmdb.TripleStore.abandonDeferredRdfTermDomainPublication(TripleStore.java:1995)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.abandonDeferredRdfTermDomains(LmdbSailStore.java:8125)
+		at org.eclipse.rdf4j.sail.lmdb.LmdbSailStore.initializeDeferredRdfTermDomains(LmdbSailStore.java:7907)
+		... 4 common frames omitted
+	Caused by: java.nio.channels.ClosedByInterruptException
+		at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+		at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+		at java.base/sun.nio.ch.FileChannelImpl.implWrite(FileChannelImpl.java:368)
+		at java.base/sun.nio.ch.FileChannelImpl.write(FileChannelImpl.java:339)
+		at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.writeAndForce(NioStorePropertiesFileOps.java:41)
+		at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:315)
+		... 10 common frames omitted
+Caused by: java.nio.channels.ClosedByInterruptException
+	at java.base/java.nio.channels.spi.AbstractInterruptibleChannel.end(AbstractInterruptibleChannel.java:214)
+	at java.base/sun.nio.ch.FileChannelImpl.endBlocking(FileChannelImpl.java:182)
+	at java.base/sun.nio.ch.FileChannelImpl.implForce(FileChannelImpl.java:631)
+	at java.base/sun.nio.ch.FileChannelImpl.force(FileChannelImpl.java:639)
+	at org.eclipse.rdf4j.sail.lmdb.NioStorePropertiesFileOps.forceDirectory(NioStorePropertiesFileOps.java:59)
+	at org.eclipse.rdf4j.sail.lmdb.StoreProperties.save(StoreProperties.java:317)
+	... 5 common frames omitted
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14955750117939349049/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[2]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.653">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=AUTO_REBUILD_OFF, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4619537524753910828/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4619537524753910828/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4619537524753910828/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4619537524753910828/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4619537524753910828/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[3]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.252">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=AUTO_REBUILD_OFF, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7069674420065280690/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7069674420065280690/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7069674420065280690/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7069674420065280690/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-7069674420065280690/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[4]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.907">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=DISABLED, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-10288670072879050729/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-10288670072879050729/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-10288670072879050729/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-10288670072879050729/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-10288670072879050729/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[5]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.006">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=DISABLED, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8329746768817341549/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8329746768817341549/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8329746768817341549/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8329746768817341549/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-8329746768817341549/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[6]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.082">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=EXCLUDED, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14402631636438668272/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14402631636438668272/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14402631636438668272/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14402631636438668272/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14402631636438668272/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[7]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.04">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=EXCLUDED, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18320027256658285424/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18320027256658285424/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18320027256658285424/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18320027256658285424/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-18320027256658285424/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[8]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.921">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=CURRENT, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17364849419800208732/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17364849419800208732/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17364849419800208732/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17364849419800208732/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17364849419800208732/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[9]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.04">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=CURRENT, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15912453331418718114/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15912453331418718114/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15912453331418718114/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15912453331418718114/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15912453331418718114/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[10]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="5.543">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=AUTO_REBUILD_OFF, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11887341490979760054/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11887341490979760054/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11887341490979760054/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11887341490979760054/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11887341490979760054/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[11]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.917">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=AUTO_REBUILD_OFF, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-9213746669111320775/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-9213746669111320775/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-9213746669111320775/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-9213746669111320775/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-9213746669111320775/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-unreadable, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[12]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.978">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=DISABLED, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15781340241205341097/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15781340241205341097/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15781340241205341097/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15781340241205341097/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15781340241205341097/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[13]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.966">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=DISABLED, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5784552695581073255/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5784552695581073255/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5784552695581073255/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5784552695581073255/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5784552695581073255/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[14]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.141">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=EXCLUDED, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11583765682841969178/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11583765682841969178/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11583765682841969178/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11583765682841969178/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-11583765682841969178/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="rawCloseAcrossProfilesRoutesAndColdReopen(boolean, Profile, RawRoute)[15]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.958">
+    <system-out><![CDATA[QUALIFY_PHASE=REAL_WRITER_ALL_RAW_STREAMS_BEFORE_COMPLETION
+QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=BEFORE_PREPARATION_INTERRUPTION, profile=EXCLUDED, inline=true, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-3104889467987522763/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-3104889467987522763/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-3104889467987522763/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-3104889467987522763/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-3104889467987522763/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="directRawCloseCannotCreateFalseCanonicalIntegerProof" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="1.557">
+    <system-out><![CDATA[QUALIFY_PHASE=RAW_OWNER_CLOSED_WITHOUT_PUBLICATION_MARKER, route=DIRECT_OWNER, profile=CURRENT, inline=false, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5882654454623163954/raw
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=false, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5882654454623163954/raw
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5882654454623163954/raw
+QUALIFY_OPEN_READY=reopen=0, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=false, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5882654454623163954/raw
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-5882654454623163954/raw
+QUALIFY_OPEN_READY=reopen=1, operations=[DISCOVERY, CATALOG_SCAN, CATALOG_SCAN, REFCOUNT_INTEGRITY]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="newRawOwnerRejectsCompletedGenerationBeforeMutation(boolean)[1]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.778">
+    <system-out><![CDATA[QUALIFY_PHASE=NEW_RAW_OWNER_REJECTED_COMPLETED_GENERATION, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1584494900203037244/owner
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1584494900203037244/owner
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1584494900203037244/owner
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1584494900203037244/owner
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1584494900203037244/owner
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="newRawOwnerRejectsCompletedGenerationBeforeMutation(boolean)[2]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.752">
+    <system-out><![CDATA[QUALIFY_PHASE=NEW_RAW_OWNER_REJECTED_COMPLETED_GENERATION, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4917552232189651024/owner
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4917552232189651024/owner
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4917552232189651024/owner
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4917552232189651024/owner
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-4917552232189651024/owner
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[1]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="4.944">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1456069981872936194/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1456069981872936194/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1456069981872936194/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1456069981872936194/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1456069981872936194/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[2]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="5.53">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-16478395872780478741/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-16478395872780478741/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-16478395872780478741/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-16478395872780478741/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-16478395872780478741/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[3]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.504">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1228121645968856290/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1228121645968856290/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1228121645968856290/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1228121645968856290/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-1228121645968856290/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[4]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.689">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17616553591110783917/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17616553591110783917/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17616553591110783917/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17616553591110783917/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17616553591110783917/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[5]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.643">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17158237004766543178/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17158237004766543178/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17158237004766543178/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17158237004766543178/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-17158237004766543178/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[6]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.633">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15070695187792363623/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15070695187792363623/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15070695187792363623/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, STRING]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15070695187792363623/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-15070695187792363623/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[IRI, LITERAL, LITERAL_WITHOUT_LANGUAGE, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, INT, STRING]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6, known=Optional[RdfTermDomain[LITERAL, LITERAL_WITHOUT_LANGUAGE, NUMBER, INT]]
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6, known=Optional[UNRESTRICTED]
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[7]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.807">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14348475289678834816/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=null, canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14348475289678834816/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14348475289678834816/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-disabled, canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14348475289678834816/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-14348475289678834816/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-disabled, known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-disabled, known=Optional.empty
+]]></system-out>
+  </testcase>
+  <testcase name="completedCanonicalOutputRemainsSafeOnOrdinaryAppend(boolean, Profile)[8]" classname="org.eclipse.rdf4j.sail.lmdb.bulk.LmdbRawDomainQualificationTest" time="2.97">
+    <system-out><![CDATA[QUALIFY_PHASE=CANONICAL_PUBLISHED_AND_OWNER_CLOSED, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12645545720946882247/completed
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=true, reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12645545720946882247/completed
+QUALIFY_OPEN_BEGIN=reopen=0, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12645545720946882247/completed
+QUALIFY_OPEN_READY=reopen=0, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=8
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=ROLLBACK, rows=8
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=ROLLBACK, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PUBLIC_BAGS_PASS=APPEND, rows=12
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=APPEND, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_PROPERTIES_BEFORE_OPEN=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], canonical=true, reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12645545720946882247/completed
+QUALIFY_OPEN_BEGIN=reopen=1, path=/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/postmerge-b2/tmp/ff-M-pb_11/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/fork-1/junit-12645545720946882247/completed
+QUALIFY_OPEN_READY=reopen=1, operations=[]
+QUALIFY_PUBLIC_BAGS_PASS=INITIAL_OR_COLD, rows=12
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-0, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-1, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-2, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+QUALIFY_DOMAIN=INITIAL_OR_COLD, predicate=urn:domain-qualification:p-3, served=rdf-term-domain-v6-exclude[-28:urn:domain-qualification:p-0-28:urn:domain-qualification:p-1-28:urn:domain-qualification:p-2-28:urn:domain-qualification:p-3], known=Optional.empty
+]]></system-out>
+  </testcase>
+</testsuite>

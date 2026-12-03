@@ -1,0 +1,67 @@
+Counter({'other': 557, 'forced-declined': 104, 'boundary-in-text': 83, 'null-admission': 68, 'npe': 50, 'counter-zero': 33, 'result-diff?': 21, 'timeout': 3})
+--- rule x family
+  ('boundary-in-text', 'A-') 45
+  ('boundary-in-text', 'C-') 11
+  ('boundary-in-text', 'D-') 3
+  ('boundary-in-text', 'E-') 9
+  ('boundary-in-text', 'F2') 2
+  ('boundary-in-text', 'H-') 13
+  ('counter-zero', 'A-') 3
+  ('counter-zero', 'C-') 17
+  ('counter-zero', 'D-') 2
+  ('counter-zero', 'E-') 8
+  ('counter-zero', 'H-') 3
+  ('forced-declined', 'B-') 3
+  ('forced-declined', 'C-') 37
+  ('forced-declined', 'D-') 38
+  ('forced-declined', 'H-') 24
+  ('forced-declined', 'SK') 2
+  ('npe', 'B-') 1
+  ('npe', 'E-') 40
+  ('npe', 'F2') 2
+  ('npe', 'H-') 6
+  ('npe', 'ne') 1
+  ('null-admission', 'B-') 31
+  ('null-admission', 'D-') 1
+  ('null-admission', 'E-') 3
+  ('null-admission', 'F1') 19
+  ('null-admission', 'F2') 8
+  ('null-admission', 'H-') 4
+  ('null-admission', 'SK') 2
+  ('other', 'A-') 13
+  ('other', 'B-') 85
+  ('other', 'C-') 39
+  ('other', 'D-') 61
+  ('other', 'E-') 112
+  ('other', 'F1') 72
+  ('other', 'F2') 65
+  ('other', 'H-') 89
+  ('other', 'SK') 7
+  ('other', 'ne') 14
+  ('result-diff?', 'B-') 1
+  ('result-diff?', 'C-') 8
+  ('result-diff?', 'D-') 8
+  ('result-diff?', 'F1') 1
+  ('result-diff?', 'H-') 3
+  ('timeout', 'F2') 3
+===== result-diff?
+LmdbNativeEncounterOrderSourceTest | 8 | C- | AssertionFailedError: independent complete RDF bag validates the generic oracle ==> expected: <{Quad[subject=iri:urn:encounter-source:s:N, predicate=iri:urn:encounter-sou | at 
+LmdbNativeFactorizedTailAggregationTest | 8 | D- | AssertionFailedError: [native vs generic for: PREFIX ex: <http://example.com/> SELECT (SUM(?v) AS ?sum) (AVG(?v) AS ?avg) WHERE { ?s ex:weightedFloatValue ?v . ?s ex:weig | at 
+LmdbNativeNonCountAggregateTest | 3 | H- | AssertionFailedError: [native vs generic for: PREFIX ex: <http://example.com/> PREFIX xsd: <http://www.wN.org/N/XMLSchema#> SELECT ?c (COUNT(?s) AS ?n) (SUM(?v) AS ?sum)  | at 
+LmdbCorrelatedScopeRewriteTest | 1 | F1 | AssertionFailedError: LMDB pipeline vs SPARQL spec query=… | at 
+NativePathProjectionProvenanceContractTest | 1 | B- | AssertionFailedError: Memory vs real ordinary LMDB bag: explicitly projected hidden request ==> expected: <{{o=urn:path-projection:b, x=urn:path-projection:b}=N, {o=urn:p | at 
+===== npe
+LmdbMappedWholeOperatorSurfaceTest | 37 | E- | NullPointerException: Cannot invoke "LmdbFrontierReadSelection.matchesSource(TripleSource)" because "this.readSelection" is null | at org.eclipse.rdf4j.sail.lmdb.LmdbPackedCostModel.ownedReadCurrent(LmdbPackedCostModel.java:
+LmdbNativeCompoundExistsTest | 2 | H- | NullPointerException: policy must not be null | at org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.querySafetySnapshot
+LmdbZeroFractionDateTimeTest | 2 | F2 | NullPointerException: Cannot read field "valueIds" because "session" is null | at org.eclipse.rdf4j.sail.lmdb.ValueStore.assignFreshValues(ValueStore.java:14783)
+LmdbAdjacencyStartupConcurrencyTest | 1 | E- | NullPointerException: Cannot invoke "java.nio.ByteBuffer.duplicate()" because the return value of "org.lwjgl.util.lmdb.MDBVal.mv_data()" is null | at org.eclipse.rdf4j.sail.lmdb.LmdbUtil.readTransaction(LmdbUtil.java:217)
+LmdbGenericActualSourceFilterAdmissionTest | 1 | E- | NullPointerException: Cannot invoke "LmdbOperatorFeedbackStats.reset()" because the return value of "LmdbEstimatorRuntime.feedback()" is null | at 
+LmdbGenericPreboundLearnedFilterCompositionTest | 1 | E- | NullPointerException: Cannot invoke "LmdbOperatorFeedbackStats.reset()" because the return value of "LmdbEstimatorRuntime.feedback()" is null | at 
+LmdbNativeComparisonCompilerTest | 1 | H- | NullPointerException: policy must not be null | at org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.querySafetySnapshot
+LmdbNativeCompoundExistsPlacementTest | 1 | H- | NullPointerException: policy must not be null | at org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.querySafetySnapshot
+LmdbNativeGeneratedQueryCoverageTest | 1 | H- | AssertionFailedError: [the forced nestedLoop evaluation completes] expected: null but was: "NullPointerException: Cannot invoke "CloseableIteration.hasNext()" because "th | at 
+LmdbNativeRowPlanPollPointTest | 1 | H- | NullPointerException: Cannot read field "cancellation" because "this.row" is null | at org.eclipse.rdf4j.sail.lmdb.evaluation.FilterCursor.next(LmdbNativeRowPlans.java:360)
+LmdbStoreConnectionAdjacencyBatchTest | 1 | ne | NullPointerException: Cannot invoke "java.nio.ByteBuffer.duplicate()" because the return value of "org.lwjgl.util.lmdb.MDBVal.mv_data()" is null | at org.eclipse.rdf4j.sail.lmdb.LmdbUtil.readTransaction(LmdbUtil.java:217)
+NativeProjectedBindingSetSerializationCaptureTest | 1 | B- | NullPointerException | at 
+===== timeout
+LmdbRetirementForeignWriterWindowTest | 3 | F2 | java.util.concurrent.TimeoutException | at 

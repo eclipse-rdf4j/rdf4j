@@ -1,0 +1,93 @@
+8102 boundary creations in 44 classes
+
+(a) reason codes (all):
+ 1352  body:Graph:variable-scope-change
+ 1108  body:Filter@L292
+  811  body:Projection:variable-scope-change
+  751  body:Difference:variable-scope-change
+  727  body:LeftJoin:variable-scope-change
+  703  body:Join:variable-scope-change
+  687  body:Filter:variable-scope-change
+  597  body:Union:variable-scope-change
+  202  body:Extension@L247
+  155  body:BindingSetAssignment@L292
+  154  precondition:no-own-logical-origin
+  143  precondition:active-graph
+   91  precondition:parent-node
+   87  body:ArbitraryLengthPath@L292
+   77  body:Distinct@L292
+   74  SEALED
+   64  body:Graph@L292
+   59  body:Difference@L292
+   51  body:StatementPattern@L209
+   48  precondition:substitution-names
+   33  body:Lateral:variable-scope-change
+   28  body:LeftJoin@L285
+   22  body:SingletonSet@L292
+   19  body:StatementPattern:independent-input-scope
+   19  physical:completeRows@L509
+   12  body:Slice:variable-scope-change
+    9  body:Distinct:variable-scope-change
+    7  body:Join@L304
+    3  body:TupleFunctionCall@L292
+    2  body:EmptySet@L292
+    2  precondition:too-many-slots
+    1  body:Order@L292
+    1  body:StatementPattern:variable-scope-change
+    1  body:Service@L292
+    1  body:Extension@L254
+    1  body:Join:independent-input-scope
+
+(b) exit x argument root class
+exit\arg	Graph	Filter	Join	LeftJoin	Difference	Union	Projection	Extension	Distinct	ArbitraryLengthPath	Lateral	StatementPattern	BindingSetAssignment	TupleFunctionCall	EmptySet	Slice	Order	total
+E2b	1495	1367	1313	839	876	733	756	75	66	58	29	15	0	3	0	1	0	7626
+E3b	0	3	2	132	1	101	2	214	0	0	0	7	6	0	1	0	1	470
+E3c:not-guaranteed-by-origin-or-authority	0	2	0	0	0	4	0	0	0	0	0	0	0	0	0	0	0	6
+
+SEALED vs semantic result: Counter({'semantic': 8028, 'choice': 74})
+
+(c) per class top three reason codes
+LmdbNativeGeneratedQueryCoverageTest                 6564  body:Graph:variable-scope-change x1352 | body:Difference:variable-scope-change x751 | body:LeftJoin:variable-scope-change x727
+LmdbNativeKernelAggregateTest                         320  body:Filter@L292 x300 | body:Graph@L292 x20
+ScopedUnionFilterStoreTest                            222  body:Filter@L292 x172 | body:BindingSetAssignment@L292 x26 | body:Projection:variable-scope-change x12
+GeneratedValueKeysIntegrationTest                     167  body:Extension@L247 x106 | body:Filter@L292 x32 | body:BindingSetAssignment@L292 x13
+LmdbNativeZeroLengthNodeIdsTest                        80  body:Distinct@L292 x68 | body:Graph@L292 x9 | body:Union:variable-scope-change x3
+LmdbNativeInteriorIslandTest                           76  body:Difference@L292 x24 | body:StatementPattern@L209 x11 | body:Slice:variable-scope-change x10
+LmdbNativePropertyPathTest                             65  body:ArbitraryLengthPath@L292 x58 | body:Filter@L292 x2 | body:BindingSetAssignment@L292 x2
+LmdbNativeKernelDeclineCensusTest                      56  SEALED x25 | physical:completeRows@L509 x17 | body:Graph@L292 x5
+LmdbNativeWildcardPredicateBatchTest                   49  body:Filter@L292 x19 | body:BindingSetAssignment@L292 x18 | body:StatementPattern:independent-input-scope x4
+LmdbNativeScopeAndValuesRegressionTest                 43  precondition:no-own-logical-origin x14 | body:Graph@L292 x10 | body:SingletonSet@L292 x6
+LmdbNativeKernelRangeTest                              41  body:Filter@L292 x33 | body:BindingSetAssignment@L292 x2 | body:Difference@L292 x2
+LmdbNativeServiceQueryCompletenessTest                 38  body:StatementPattern@L209 x24 | body:BindingSetAssignment@L292 x10 | body:ArbitraryLengthPath@L292 x4
+LmdbNativePackedAlgebraTest                            37  SEALED x13 | body:Extension@L247 x11 | body:Filter@L292 x7
+LmdbNativeLateralDifferentialTest                      32  body:Lateral:variable-scope-change x29 | body:Union:variable-scope-change x3
+LmdbKeyedSubqueryJoinTest                              31  body:Projection:variable-scope-change x25 | body:Graph@L292 x4 | body:Union:variable-scope-change x2
+LmdbNativeLexicalOptionalConditionTest                 28  body:LeftJoin@L285 x26 | body:BindingSetAssignment@L292 x2
+LmdbAdjacencySemijoinTest                              27  body:Filter@L292 x17 | body:Difference@L292 x5 | SEALED x5
+LmdbNativeGeneralPathTest                              22  body:ArbitraryLengthPath@L292 x15 | body:Graph@L292 x4 | body:Filter@L292 x1
+LmdbAdjacencyUsageCensusTest                           18  body:Filter@L292 x5 | body:StatementPattern:independent-input-scope x5 | body:ArbitraryLengthPath@L292 x4
+LmdbNativeLeftJoinCursorTest                           18  SEALED x9 | body:Filter@L292 x6 | body:Difference@L292 x3
+LmdbNativeTrailingRegionDependencyTest                 17  body:StatementPattern@L209 x10 | body:Projection:variable-scope-change x5 | body:Lateral:variable-scope-change x1
+LmdbNativePackedMorselsTest                            16  body:Extension@L247 x7 | body:SingletonSet@L292 x4 | body:Graph@L292 x2
+LmdbNativeBoundaryFirstAssociationTest                 14  body:Projection:variable-scope-change x11 | body:StatementPattern@L209 x2 | body:Lateral:variable-scope-change x1
+LmdbNativeLeftJoinHashTest                             14  SEALED x11 | body:BindingSetAssignment@L292 x3
+LmdbNativeFinalTupleResultOrderContractTest            10  body:Projection:variable-scope-change x8 | body:StatementPattern@L209 x1 | body:Distinct@L292 x1
+LmdbNativeIrKernelParallelTest                         10  body:Filter@L292 x6 | SEALED x3 | body:Extension@L247 x1
+LmdbNativeIslandPostureTest                            10  body:Projection:variable-scope-change x2 | body:ArbitraryLengthPath@L292 x2 | body:Lateral:variable-scope-change x2
+LmdbNativeAliasJoinEncounterOrderTest                   9  body:Extension@L247 x9
+LmdbNativeNullableWitnessParityTest                     9  body:Filter@L292 x9
+LmdbNativeQueryExplanationTest                          8  body:Extension@L247 x2 | body:Union:variable-scope-change x2 | body:ArbitraryLengthPath@L292 x2
+LmdbNativeMarkJoinTest                                  7  body:Filter@L292 x7
+LmdbNativeExpressionSemanticsDivergenceTest             6  body:Filter@L292 x4 | body:Extension@L247 x2
+LmdbNativeZeroLengthNodeIdsReadinessTest                6  body:Distinct@L292 x6
+LmdbNativeWideQueryTest                                 5  body:Join:variable-scope-change x2 | precondition:too-many-slots x2 | SEALED x1
+LmdbNativeOrderedFactorizedTest                         4  body:Graph@L292 x4
+LmdbNativePackedSortTest                                4  SEALED x4
+LmdbNativeRootPipelineTest                              4  body:TupleFunctionCall@L292 x3 | body:Slice:variable-scope-change x1
+LmdbNativeTermDomainTest                                4  body:StatementPattern:independent-input-scope x2 | body:Join:independent-input-scope x1 | body:BindingSetAssignment@L292 x1
+LmdbNativeUnknownInteriorOrderTest                      4  body:Projection:variable-scope-change x3 | precondition:parent-node x1
+LmdbNativeGenericCoreReadDependencyTest                 2  body:Distinct@L292 x1 | body:StatementPattern@L209 x1
+LmdbNativeKernelExecutionTest                           2  body:BindingSetAssignment@L292 x1 | body:Filter@L292 x1
+LmdbNativeCorrelatedBodyQuoteTest                       1  body:Filter@L292 x1
+LmdbNativeChunkPipelineTest                             1  body:StatementPattern:independent-input-scope x1
+LmdbNativeParallelPipelinesTest                         1  body:Filter@L292 x1

@@ -1,0 +1,10 @@
+classes P0 301 P1 301 common 301
+cases P0 3047 P1 3047
+green->red 4 red->green 3 other (missing/skip) 0
+G2R LmdbEstimatorPublicationAdmissionTest#borrowedParentAdmissionDefersOnContentionAndRemainsUsable(Path) | org.eclipse.rdf4j.sail.SailException: LMDB store transaction active" type="org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatementSourceException"><![CDATA[org.eclipse.rdf4j.sail.lmdb.sketch.SketchStatemen
+G2R LmdbEstimatorPublicationAdmissionTest#delegateCloseFailureIsIdempotentAndReleasesGuard(Path) | Delegate close failure must not retain a native reader reservation ==> expected: <127> but was: <126>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: Delegate
+G2R LmdbBlankNodePreCacheReservationTest#originalFixedIdentityIsReservedBeforeColdOrHotNativeOptimization(boolean, Path)[2] | the hot control must execute a genuine native pipeline-cache hit ==> expected: <true> but was: <false>" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: the hot
+G2R LmdbCommitAtomicityTest#autogrowCommitFailureBeforeTheFirstPhysicalCommitLeavesThePreexistingModel | Multiple Failures (1 failure) 	org.opentest4j.AssertionFailedError:  expected: 1  but was: 2" type="org.opentest4j.MultipleFailuresError"><![CDATA[org.opentest4j.MultipleFailuresError:  Multiple Failu
+R2G LmdbExplicitRetirementFailureTest#failedRollbackStillSettlesTheExactNativeOwner(String, String, Path)[3]
+R2G LmdbExplicitRetirementFailureTest#incompleteBatchPreservesItsDurableCandidateAndExactOwner(FailurePoint, Path)[3]
+R2G LmdbExplicitRetirementFailureTest#nativeAbortDuringCommitKeepsTheRetirementQueueAndOverlay(Path)

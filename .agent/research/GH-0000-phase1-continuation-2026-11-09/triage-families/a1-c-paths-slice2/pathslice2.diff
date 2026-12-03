@@ -1,0 +1,125 @@
+--- a/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedProjection.java
++++ b/core/sail/lmdb/src/main/java/org/eclipse/rdf4j/sail/lmdb/evaluation/NativeSealedProjection.java
+@@ -150,33 +150,66 @@
+ 	private record Visit(TupleExpr node, boolean after) {
+ 	}
+ 
+-	/**
+-	 * Slice 1: a positive closure (minimum length one) of one default-graph statement pattern with a constant IRI
+-	 * predicate. Every anchor of the proof mirrors the statement-pattern admission above; anything not named here is
+-	 * refused. Only the endpoint that is the stored subject of the step is claimed as a resource.
+-	 */
+-	private static Domain pathDomain(ArbitraryLengthPath path, Set<String> observed,
+-			Map<String, Integer> slots) {
+-		if (path.getMinLength() < 1L || path.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+-				|| path.getContextVar() != null || path.getPathExpression().getClass() != StatementPattern.class)
+-			return null;
+-		StatementPattern step = (StatementPattern) path.getPathExpression();
+-		if (step.isContextBindingOriginInherited() || !TupleExprs.tupleBindingObservationDomain(step).known()
++	private static boolean constantIri(Var endpoint) {
++		return endpoint.isConstant() && endpoint.hasValue() && endpoint.getValue() instanceof IRI;
++	}
++
++	/** One exact statement pattern passing the single-step checks, over the two named endpoints. */
++	private static boolean validArm(StatementPattern step, Var subject, Var object, Set<String> observed) {
++		if (step.getClass() != StatementPattern.class || step.isContextBindingOriginInherited()
++				|| !TupleExprs.tupleBindingObservationDomain(step).known()
+ 				|| step.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || step.getContextVar() != null)
+-			return null;
++			return false;
+ 		Var predicate = step.getPredicateVar();
+ 		if (predicate == null || predicate.getClass() != Var.class || !predicate.isConstant() || !predicate.hasValue()
+ 				|| !(predicate.getValue() instanceof IRI) || observed.contains(predicate.getName()))
+-			return null;
+-		Var subject = path.getSubjectVar(), object = path.getObjectVar();
++			return false;
+ 		Var stepSubject = step.getSubjectVar(), stepObject = step.getObjectVar();
+-		if (subject == null || object == null || subject.getClass() != Var.class || object.getClass() != Var.class
+-				|| stepSubject.getClass() != Var.class || stepObject.getClass() != Var.class
+-				|| subject.getName().equals(object.getName())
+-				|| !(stepSubject.getName().equals(subject.getName()) && stepObject.getName().equals(object.getName())
++		return stepSubject.getClass() == Var.class && stepObject.getClass() == Var.class
++				&& (stepSubject.getName().equals(subject.getName()) && stepObject.getName().equals(object.getName())
+ 						|| stepSubject.getName().equals(object.getName())
+-								&& stepObject.getName().equals(subject.getName())))
++								&& stepObject.getName().equals(subject.getName()));
++	}
++
++	/** The leaves of a tree of exact Union nodes; any other node (sequence, path, filter, ...) is refused. */
++	private static boolean collectArms(TupleExpr expression, List<StatementPattern> arms) {
++		if (expression.getClass() == StatementPattern.class) {
++			arms.add((StatementPattern) expression);
++			return true;
++		}
++		if (expression.getClass() == Union.class && !((Union) expression).isVariableScopeChange()) {
++			return collectArms(((Union) expression).getLeftArg(), arms)
++					&& collectArms(((Union) expression).getRightArg(), arms);
++		}
++		return false;
++	}
++
++	/**
++	 * A closure of one default-graph statement pattern, or of alternatives of such patterns that all run in the
++	 * same direction, with a constant IRI predicate. Minimum length zero is admitted only with a constant IRI
++	 * endpoint. Only the endpoint that is the stored subject of every alternative is claimed as a resource, and
++	 * only for minimum length one or more.
++	 */
++	private static Domain pathDomain(ArbitraryLengthPath path, Set<String> observed,
++			Map<String, Integer> slots) {
++		if (path.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || path.getContextVar() != null)
+ 			return null;
++		Var subject = path.getSubjectVar(), object = path.getObjectVar();
++		if (subject == null || object == null || subject.getClass() != Var.class || object.getClass() != Var.class
++				|| subject.getName().equals(object.getName()))
++			return null;
++		boolean zeroLength = path.getMinLength() < 1L;
++		if (zeroLength && !(constantIri(subject) || constantIri(object)))
++			return null;
++		List<StatementPattern> arms = new java.util.ArrayList<>();
++		if (!collectArms(path.getPathExpression(), arms) || arms.isEmpty())
++			return null;
++		boolean forward = arms.get(0).getSubjectVar().getName().equals(subject.getName());
++		for (StatementPattern arm : arms) {
++			if (!validArm(arm, subject, object, observed)
++					|| arm.getSubjectVar().getName().equals(subject.getName()) != forward)
++				return null;
++		}
+ 		long possible = 0L, resources = 0L;
+ 		for (Var endpoint : new Var[] { subject, object }) {
+ 			if (endpoint.isConstant()) {
+@@ -195,8 +228,9 @@
+ 			}
+ 			long bit = 1L << slot;
+ 			possible |= bit;
+-			// The stored subject of the first step is a Resource; the other endpoint may be a literal.
+-			if (endpoint.getName().equals(stepSubject.getName()))
++			// The stored subject of every alternative is a Resource; the other endpoint may be a literal. A
++			// zero-length identity row can be any node, so it carries no claim.
++			if (!zeroLength && (endpoint == subject) == forward)
+ 				resources |= bit;
+ 		}
+ 		return new Domain(possible, possible, resources);
+@@ -522,12 +556,18 @@
+ 						|| pattern.contexts.isFixed() && pattern.contexts.contains(0L)))
+ 					return false;
+ 			} else if (node instanceof PathPlan path) {
+-				// One step, no zero-length identity, default-graph scope over an unrestricted context set (a FROM
+-				// dataset yields a fixed set), no context term. The plan has no key range or entry-dependent field.
+-				if (path.steps.length != 1 || path.zeroLength || path.namedContextScope || path.ctx.hasSlot()
+-						|| path.ctx.bindConstant || path.ctx.readOnly || path.ctx.preserveExisting
+-						|| path.contexts.isFixed())
++				// One or more alternatives that all run in the same direction, a zero-length identity only with a
++				// constant endpoint, default-graph scope over an unrestricted context set (a FROM dataset yields a
++				// fixed set), no context term. The plan has no key range or entry-dependent field.
++				if (path.steps.length < 1 || path.namedContextScope || path.ctx.hasSlot()
++						|| path.ctx.bindConstant || path.ctx.readOnly || path.ctx.preserveExisting
++						|| path.contexts.isFixed()
++						|| path.zeroLength && path.subjConst == NativeLmdbQuerySource.UNKNOWN_ID
++								&& path.objConst == NativeLmdbQuerySource.UNKNOWN_ID)
+ 					return false;
++				for (PathStep step : path.steps)
++					if (step.subjPos != path.steps[0].subjPos || step.objPos != path.steps[0].objPos)
++						return false;
+ 			} else if (node instanceof ExtensionPlan extension) {
+ 				long possible = input | physical.possible.get(extension.arg);
+ 				long assured = physical.assured.get(extension.arg);

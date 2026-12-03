@@ -1,0 +1,5 @@
+[ERROR]   NativeSealedShapeMatrixTest.everyShapeKeepsBagOriginFactsAndKeyOrder:401 row origin facts: values: a row of only UNDEF before a pattern ==> expected: <> but was: <24 ordinary rows differ, 24 native-only rows
+[ERROR]   NativeSealedShapeMatrixTest.everyShapeKeepsBagOriginFactsAndKeyOrder:401 row origin facts: values: a row of only UNDEF before two patterns ==> expected: <> but was: <30 ordinary rows differ, 30 native-only rows
+[ERROR]   NativeSealedShapeMatrixTest.everyShapeKeepsBagOriginFactsAndKeyOrder:401 row origin facts: values: a row of only UNDEF after a pattern ==> expected: <> but was: <24 ordinary rows differ, 24 native-only rows
+[ERROR]   NativeSealedShapeMatrixTest.everyShapeKeepsBagOriginFactsAndKeyOrder:401 row origin facts: values: a row of only UNDEF before a service ==> expected: <> but was: <5 ordinary rows differ, 5 native-only rows
+[ERROR]   NativeSealedShapeMatrixTest.everyShapeKeepsBagOriginFactsAndKeyOrder:401 row origin facts: bind: a failed bind before a pattern ==> expected: <> but was: <24 ordinary rows differ, 24 native-only rows

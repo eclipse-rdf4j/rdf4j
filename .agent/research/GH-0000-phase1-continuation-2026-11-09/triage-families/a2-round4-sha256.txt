@@ -1,0 +1,6 @@
+core/queryalgebra/model/src/main/java/org/eclipse/rdf4j/query/algebra/helpers/TupleExprs.java
+ base   54522b6cd75f492c2bcff72981329600045c0fd9194a75007c6f45761bf16cea
+ result 959f1d952e955b5c7879f6442064802c9f1e34a562d87f33791f3180ca2cb099
+core/queryalgebra/model/src/test/java/org/eclipse/rdf4j/query/algebra/helpers/TupleExprsTest.java
+ base   98850bfd062e6892e39881d831557d4ab1e4349fb6b962c3cc991c91c5a6b6ef
+ result 4dff3e33bc36fa5cb26e30dd177d6390ad732a9dec502977d1c0b03d50650db3

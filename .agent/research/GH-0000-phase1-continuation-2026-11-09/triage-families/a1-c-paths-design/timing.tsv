@@ -1,0 +1,8 @@
+A1DT	ON	a	rows=200000	min=1594	med=1670	max=1755
+A1DT	ON	d	rows=20001	min=2712	med=3059	max=3530
+A1DT	ON	d1	rows=200001	min=1673	med=1696	max=1698
+A1DT	ON	d2	rows=20001	min=28	med=29	max=29
+A1DT	OFF	a	rows=200000	min=284	med=292	max=303
+A1DT	OFF	d	rows=20001	min=51	med=52	max=55
+A1DT	OFF	d1	rows=200001	min=291	med=296	max=327
+A1DT	OFF	d2	rows=20001	min=23	med=23	max=24

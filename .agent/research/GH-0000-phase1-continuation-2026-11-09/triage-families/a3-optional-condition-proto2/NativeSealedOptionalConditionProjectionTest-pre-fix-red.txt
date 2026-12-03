@@ -1,0 +1,74 @@
+-------------------------------------------------------------------------------
+Test set: org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest
+-------------------------------------------------------------------------------
+Tests run: 50, Failures: 14, Errors: 0, Skipped: 0, Time elapsed: 16.77 s <<< FAILURE! -- in org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[1] -- Time elapsed: 0.203 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?w > ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[2] -- Time elapsed: 0.222 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?w = ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[3] -- Time elapsed: 0.204 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?w != ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[4] -- Time elapsed: 0.225 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: ?v = <const> (left names only) ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[5] -- Time elapsed: 0.178 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: sameTerm(?v, ?w) ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[6] -- Time elapsed: 0.205 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: !isLiteral(?w) || ?w > ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[7] -- Time elapsed: 0.179 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: str(?w) = str(?v) ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[8] -- Time elapsed: 0.213 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: lang(?w) = en || ?v = <const> ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[9] -- Time elapsed: 2.007 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: datatype(?w) = xsd:integer || ?w = ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[10] -- Time elapsed: 1.329 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: isURI(?w) || isBlank(?w) || ?w < ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[11] -- Time elapsed: 0.230 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: BOUND(?v) && ?w > ?v ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[12] -- Time elapsed: 0.216 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: type error: ?w > ?v on strings ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[13] -- Time elapsed: 0.246 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: two chained conditioned OPTIONALs ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
+org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(String, String)[14] -- Time elapsed: 0.205 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: executed plan is a sealed projection: projection subset s,w ==> expected: <true> but was: <false>
+	at org.junit.jupiter.api.Assertions.assertTrue(Assertions.java:232)
+	at org.eclipse.rdf4j.sail.lmdb.evaluation.NativeSealedOptionalConditionProjectionTest.admittedShapesExecuteSealedAroundANativeLeftJoin(NativeSealedOptionalConditionProjectionTest.java:242)
+
