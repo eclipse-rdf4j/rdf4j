@@ -25,11 +25,16 @@ import {keepPreviousOrientation, orientToViewport} from './graph-layout-orientat
 import {layoutSubset} from './graph-layout-selection.ts';
 import type { EdgeRoute, Graph, PointerPosition } from './graph-types.ts';
 import {computeOrganicLayout} from './graph-layout-organic.ts';
+import {refineBranchPlacements} from './graph-layout-branch-refinement.ts';
 import {routeEdges as routeArrows} from './graph-edge-router.ts';
 import {alignCollectionLeaves} from './graph-layout-collections.ts';
 
 export type LayoutOptions = {
   incremental?: boolean;
+  /** Class hubs in the complete visible graph when an expansion only transfers a subgraph. */
+  collapsedClassIds?: ReadonlySet<string>;
+  /** Existing cards whose visible outlines changed during an expansion. */
+  resizedNodeIds?: ReadonlySet<string>;
   localNodeIds?: Set<string> | null;
   movableNodeIds?: Set<string>;
   /** Start from the cards' current positions instead of afresh: the group centres of a grouped drawing being extended. */
@@ -38,6 +43,8 @@ export type LayoutOptions = {
   aspectRatio?: number;
   mode?: 'network' | 'hierarchy' | 'square';
   nodeSizes?: Map<string, {width: number; height: number}>;
+  /** Widths of visible link-count badges when the user organizes the whole network. */
+  badgeWidths?: ReadonlyMap<string, number>;
   groups?: readonly {id: string; nodeIds: readonly string[]}[];
   repairOnly?: boolean;
   /** Include final arrow geometry (default true). Does not change node placement or readability repairs. */
@@ -51,7 +58,7 @@ export type LayoutOptions = {
 };
 /** Graphs up to this many cards are laid out by the organic engine (`graph-layout-organic.ts`). */
 export const ORGANIC_LIMIT = 1500;
-export type LayoutResult = {positions: Map<string, PointerPosition>; bends: Map<string, number>; routes?: Map<string, EdgeRoute>; grouped?: boolean; fanned?: boolean; fixedOverlaps?: number; protectedNodeIds?: Set<string>};
+export type LayoutResult = {routePatch?: Set<string>; positions: Map<string, PointerPosition>; bends: Map<string, number>; routes?: Map<string, EdgeRoute>; grouped?: boolean; fanned?: boolean; fixedOverlaps?: number; protectedNodeIds?: Set<string>};
 
 /**
  * Lanes and routes for the drawn edges (`graph-edge-router.ts`): statement-link springs shape the layout but are never
@@ -186,10 +193,16 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     checked(result);
     return Object.assign(result, routeEdges(graph, result.positions, options.includeRoutes));
   }
+  const organize = options.mode === 'network' && !options.incremental && !options.localNodeIds?.size &&
+    !options.movableNodeIds?.size && !options.groups?.length && !graph.nodes.some(node => node.pinned);
   if (organic) {
-    const result = computeOrganicLayout(graph, options);
-    if (!options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
+    const result = computeOrganicLayout(graph, options, organize ? 'whole' : false);
+    const orientBadges = organize && options.badgeWidths?.size;
+    if (!orientBadges && !options.incremental && !graph.nodes.some(node => node.pinned)) keepPreviousOrientation(graph, result.positions);
     checked(result);
+    // Compare mirrors after the last rectangle cleanup, in the coordinates that will actually be routed.
+    if (orientBadges) keepPreviousOrientation(graph, result.positions, options);
+    if (organize) refineBranchPlacements(graph, result.positions, options);
     // Last, so nothing turns or spreads the columns: the cards beside a list stand across from its rows.
     if (!options.incremental && !options.nodeSizes) alignCollectionLeaves(graph, result.positions);
     return Object.assign(result, routeEdges(graph, result.positions, options.includeRoutes));
@@ -203,7 +216,7 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     // Keep edits to an existing large map local; full organization is coarsened.
     return checked(constrained ? computeSparseLayout(graph, {...options, incremental: true,
       movableNodeIds: options.incremental ? options.movableNodeIds : new Set(graph.nodes.filter(n => !layoutNodeFixed(n, options)).map(n => n.id)),
-    }) : computeMultilevelLayout(graph, options));
+    }) : computeMultilevelLayout(graph, options, organize));
   }
   let result: LayoutResult;
   if (options.mode === 'hierarchy' && !constrained) {

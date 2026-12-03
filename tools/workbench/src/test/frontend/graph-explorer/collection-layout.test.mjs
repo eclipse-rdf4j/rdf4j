@@ -17,6 +17,8 @@ import { computeGraphLayout } from "../../../main/frontend/graph-explorer/graph-
 import { drawnEdgeGeometry, graphNodePresentation, graphNodeSize } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
 import { COLLECTION_ROW_HEIGHT } from "../../../main/frontend/graph-explorer/collection-presentation.ts";
 import { projectCollections, RDF_FIRST, RDF_REST, RDF_NIL } from "../../../main/frontend/graph-explorer/graph-collections.ts";
+import { collectionCanvasId } from "../../../main/frontend/graph-explorer/collection-selection.ts";
+import { expansionIntent, expansionOrigins } from "../../../main/frontend/graph-explorer/graph-expansion-motion.ts";
 
 const node = (id, kind = "iri") => ({ id, label: id, kind, x: 0, y: 0 });
 const edge = (id, source, predicate, target) => ({ id, source, predicate, target, label: predicate });
@@ -199,4 +201,31 @@ test("a statement about the list meets the card at its header, not at a row", as
   // From below (or above) the arrow ends on the bottom (or top) edge, where no row has a port.
   const below = drawnEdgeGeometry(about, head, { ...owner, x: head.x - 40, y: head.y + 400 }, 0).start;
   assert.ok(Math.abs(below.y - (head.y + card.height / 2)) < 3 && Math.abs(below.x - head.x) < card.width / 2, JSON.stringify(below));
+});
+
+test("expanding an item of a folded list anchors the expansion at the list's card", () => {
+  const before = {
+    nodes: [node("owner"), { ...node("head", "blank"), x: 500, y: 300 }, node("tail", "blank"), node("a"), node("b"), node(RDF_NIL)],
+    edges: [edge("owner-head", "owner", "members", "head"), edge("first-a", "head", RDF_FIRST, "a"),
+      edge("rest-tail", "head", RDF_REST, "tail"), edge("first-b", "tail", RDF_FIRST, "b"),
+      edge("rest-nil", "tail", RDF_REST, RDF_NIL)],
+    revision: 0,
+  };
+  const after = { nodes: [...before.nodes, node("writer")], edges: [...before.edges, edge("writer", "a", "author", "writer")], revision: 1 };
+  const draw = graph => projectCollections(graph).graph;
+  const projection = projectCollections(before);
+  assert.ok(!projection.graph.nodes.some(n => n.id === "a"), "the item is a row of the card");
+  const shown = id => collectionCanvasId(id, projection);
+  const view = { x: 0, y: 0, k: 1 };
+  const intent = expansionIntent(before, after, true, true, ["a"].map(shown), shown("a"), view, draw);
+  assert.deepEqual(intent.anchorIds, ["head"]);
+  assert.equal(intent.anchorId, "head");
+  assert.deepEqual([...intent.newNodeIds], ["writer"]);
+  assert.ok(!intent.previousNodeIds.has("tail"), "cells folded into the card are not drawn cards");
+  const drawn = draw(after);
+  assert.ok(intent.changedEdgeIds.size);
+  for (const id of intent.changedEdgeIds) assert.ok(drawn.edges.some(e => e.id === id), `${id} is a drawn arrow`);
+  const origin = expansionOrigins(drawn, intent).get("writer");
+  assert.ok(origin, "the new card emerges from the list's card");
+  assert.ok(Math.hypot(origin.x - 500, origin.y - 300) <= graphNodeSize(drawn.nodes.find(n => n.id === "head")).height / 4 + 1e-6);
 });

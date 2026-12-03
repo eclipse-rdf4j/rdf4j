@@ -30,6 +30,8 @@ import type {
 } from "./graph-types.ts";
 
 export type LargeGraphProps = {
+  expansionRevision?: number;
+  expansionFrameRef?: {current: import("./graph-expansion-motion.ts").CanvasExpansionFrame | null};
   graph: Graph;
   transform: GraphTransform;
   selected: Set<string>;
@@ -144,6 +146,7 @@ export class CanvasGraph {
   scene: GraphScene;
   transform: GraphTransform;
   private targetTransform: GraphTransform;
+  private lastViewProp: GraphTransform;
   private gl: IndexedGraphGl | null = null;
   private ctx: CanvasRenderingContext2D;
   private frame = 0;
@@ -202,6 +205,7 @@ export class CanvasGraph {
     this.scene = new GraphScene(props().graph);
     this.transform = { ...props().transform };
     this.targetTransform = { ...this.transform };
+    this.lastViewProp = props().transform;
     this.fromTransform = { ...this.transform };
     this.ctx = overlay.getContext("2d")!;
     try {
@@ -308,6 +312,25 @@ export class CanvasGraph {
       ? ease((performance.now() - this.animationStart) / 450)
       : 1;
   }
+  /** Update just these coordinates in the spatial index and attached GPU vertex buffer. */
+  expansionFrame(revision: number, positions: ReadonlyMap<string, PointerPosition>, view?: GraphTransform) {
+    if (this.scene.graph.revision !== revision || this.drag?.moved) return;
+    this.origins = null;
+    for (const [id, p] of positions) {
+      const index = this.scene.index.get(id);
+      if (index === undefined) continue;
+      this.scene.move(index, p.x, p.y);
+      this.gl?.move(index, this.scene.positions);
+    }
+    if (view) {
+      this.transform = {...view};
+      this.targetTransform = {...view};
+    }
+    // The expansion clock is already inside requestAnimationFrame. Scheduling another frame here would leave
+    // a fresh vertex on its attachment for one extra refresh and keep every later motion frame a refresh behind.
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.draw();
+  }
   update() {
     const props = this.props(),
       old = this.scene;
@@ -321,10 +344,11 @@ export class CanvasGraph {
           if (j !== undefined)
             target.move(j, old.positions[2 * i], old.positions[2 * i + 1]);
         }
+      const localExpansion = props.expansionRevision === props.graph.revision;
       let changed = target.positions.length !== old.positions.length;
       const t = this.progress(),
-        origins = target.positions.slice();
-      props.graph.nodes.forEach((node, i) => {
+        origins = localExpansion ? null : target.positions.slice();
+      if (origins) props.graph.nodes.forEach((node, i) => {
         const j = old.index.get(node.id);
         if (j === undefined) {
           changed = true;
@@ -341,7 +365,7 @@ export class CanvasGraph {
         }
       });
       this.scene = target;
-      if (changed && !this.drag) {
+      if (changed && !this.drag && origins) {
         this.origins = origins;
         this.fromTransform = { ...this.transform };
         this.animationStart = performance.now();
@@ -355,11 +379,13 @@ export class CanvasGraph {
         this.overlay.dataset.renderer = "canvas2d";
       }
     }
-    if (
+    const previousView = this.lastViewProp;
+    this.lastViewProp = props.transform;
+    if ((props.transform.x !== previousView.x || props.transform.y !== previousView.y || props.transform.k !== previousView.k) && (
       props.transform.x !== this.targetTransform.x ||
       props.transform.y !== this.targetTransform.y ||
       props.transform.k !== this.targetTransform.k
-    ) {
+    )) {
       this.targetTransform = { ...props.transform };
       if (!this.origins) {
         this.origins = this.scene.positions.slice();
@@ -893,6 +919,10 @@ export class CanvasGraph {
       )
         return;
       if (!drag.moved) {
+        // The pointer may have rested over a card while a sparse expansion was still moving it.
+        for (const index of drag.origins.keys()) drag.origins.set(index, {
+          x: this.scene.positions[index * 2], y: this.scene.positions[index * 2 + 1],
+        });
         this.props().onDragStart();
         drag.moved = true;
         clearTimeout(this.hold);

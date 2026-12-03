@@ -145,6 +145,30 @@ export function graphNodeSize(node: Pick<GraphNode, "label" | "kind" | "collecti
   return { width, height };
 }
 
+export const MORE_BADGE_HEIGHT = 18;
+
+export function moreBadgeWidth(text: string) {
+  return 12 + text.length * 6.5;
+}
+
+/** Centered clearance around a card. The badge is centered on its top-right corner. */
+export function graphNodeFootprint(node: Pick<GraphNode, "label" | "kind">, badgeWidth = 0) {
+  const body = graphNodeSize(node);
+  return badgeWidth ? {width: body.width + badgeWidth, height: body.height + MORE_BADGE_HEIGHT} : body;
+}
+
+/** Local, axis-aligned bounds of each visible rectangle, measured from the center of the card. */
+export function graphNodeDisplayBoxes(node: Pick<GraphNode, "label" | "kind">, badgeWidth = 0): Bounds[] {
+  const {width, height} = graphNodeSize(node);
+  const right = width / 2, top = -height / 2;
+  const boxes = [{minX: -right, minY: top, maxX: right, maxY: -top}];
+  if (badgeWidth) {
+    boxes.push({minX: right - badgeWidth / 2, minY: top - MORE_BADGE_HEIGHT / 2,
+      maxX: right + badgeWidth / 2, maxY: top + MORE_BADGE_HEIGHT / 2});
+  }
+  return boxes;
+}
+
 export function edgeLabelSize(edge: Pick<GraphEdge, "label">) {
   const labelCharacters = [...edge.label];
   const label =
@@ -411,7 +435,10 @@ export function roundedRectPointAtParameter(
 
 export function nodePortAtParameter(node: GraphNode, parameter: number, padding = 1.5) {
   const { width, height } = graphNodeSize(node);
-  const radius = nodeCornerRadius(node);
+  return boundaryPort(node, parameter, width, height, nodeCornerRadius(node), padding);
+}
+
+function boundaryPort(node: GraphNode, parameter: number, width: number, height: number, radius: number, padding = 1.5) {
   const { point, normal } = roundedRectPointAtParameter(
     parameter,
     width,
@@ -708,19 +735,29 @@ export function curvePointAt(curve: EdgeCurve, progress: number) {
 }
 
 /** SVG path of a stepped route with rounded corners. */
-function steppedPath(points: readonly PointerPosition[]) {
-  const parts = [`M ${points[0].x} ${points[0].y}`];
+/** Visit the lines and quadratic corners making up a rendered route. */
+export function visitSteppedPath(points: readonly PointerPosition[],
+  line: (start: PointerPosition, end: PointerPosition) => void,
+  quadratic: (start: PointerPosition, control: PointerPosition, end: PointerPosition) => void) {
+  let start = points[0];
   for (let i = 1; i < points.length - 1; i++) {
     const before = points[i - 1], corner = points[i], after = points[i + 1];
     const inLength = Math.hypot(corner.x - before.x, corner.y - before.y), outLength = Math.hypot(after.x - corner.x, after.y - corner.y);
     const radius = Math.min(10, inLength / 2, outLength / 2);
-    if (radius < 0.5) {parts.push(`L ${corner.x} ${corner.y}`); continue;}
+    if (radius < 0.5) {line(start, corner); start = corner; continue;}
     const enter = { x: corner.x - ((corner.x - before.x) / inLength) * radius, y: corner.y - ((corner.y - before.y) / inLength) * radius };
     const leave = { x: corner.x + ((after.x - corner.x) / outLength) * radius, y: corner.y + ((after.y - corner.y) / outLength) * radius };
-    parts.push(`L ${enter.x} ${enter.y}`, `Q ${corner.x} ${corner.y} ${leave.x} ${leave.y}`);
+    line(start, enter);
+    quadratic(enter, corner, leave);
+    start = leave;
   }
-  const last = points[points.length - 1];
-  parts.push(`L ${last.x} ${last.y}`);
+  line(start, points[points.length - 1]);
+}
+
+function steppedPath(points: readonly PointerPosition[]) {
+  const parts = [`M ${points[0].x} ${points[0].y}`];
+  visitSteppedPath(points, (_, p) => parts.push(`L ${p.x} ${p.y}`),
+    (_, control, end) => parts.push(`Q ${control.x} ${control.y} ${end.x} ${end.y}`));
   return parts.join(" ");
 }
 
@@ -1028,7 +1065,7 @@ const PORT_WINDOW_STEP = 6;
  * router's lines stay clear of the cards around). Keyed by edgePortKey.
  */
 export function computeEdgePorts(nodes: GraphNode[], edges: GraphEdge[], aims?: ReadonlyMap<string, PointerPosition>,
-  clear?: (edgeId: string, nodeId: string, port: PointerPosition) => boolean) {
+  clear?: (edgeId: string, nodeId: string, port: PointerPosition, face: {toward: PointerPosition; width: number; height: number}) => boolean) {
   type PortCandidate = {
     edgeId: string;
     node: GraphNode;
@@ -1069,7 +1106,9 @@ export function computeEdgePorts(nodes: GraphNode[], edges: GraphEdge[], aims?: 
       // PORT_WINDOW_REACH either way; it need not hold the ideal (a nudged turn can leave the ideal's own leg blocked).
       // With no such stretch the port stays at the ideal.
       const steps = Math.floor(PORT_WINDOW_REACH / PORT_WINDOW_STEP);
-      const open = (step: number) => clear(edgeId, node.id, nodePortAtParameter(node, idealParameter + step * PORT_WINDOW_STEP));
+      const face = {toward, width, height};
+      const open = (step: number) => clear(edgeId, node.id,
+        boundaryPort(node, idealParameter + step * PORT_WINDOW_STEP, width, height, radius), face);
       let nearest: number | null = null;
       for (let step = 0; step <= steps && nearest === null; step += 1) {
         if (open(step)) nearest = step;
