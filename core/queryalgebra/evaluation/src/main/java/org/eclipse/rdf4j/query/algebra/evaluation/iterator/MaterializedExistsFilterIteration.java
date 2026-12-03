@@ -162,7 +162,9 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 					? HybridDistinctBindingTracker.fingerprint(left, sharedBindingNames)
 					: 0L;
 			boolean exists;
-			if (strategyMode == STREAMING) {
+			if (strategyMode == STREAMING || hasValuelessBinding(left)) {
+				// A name that is present without a value is not an unbound name: it matches nothing, while every
+				// key and every compatibility check here reads values only.
 				exists = probe(left);
 			} else if (strategyMode == MATERIALIZED) {
 				MaterializedPartition partition = materializedPartition(left);
@@ -189,6 +191,20 @@ final class MaterializedExistsFilterIteration extends LookAheadIteration<Binding
 		}
 		inputExhausted = !closing;
 		return null;
+	}
+
+	private boolean hasValuelessBinding(BindingSet left) {
+		return hasValuelessBinding(left, correlationKeyBindingNames)
+				|| correlationKeyBindingNames != sharedBindingNames && hasValuelessBinding(left, sharedBindingNames);
+	}
+
+	private static boolean hasValuelessBinding(BindingSet left, String[] names) {
+		for (String name : names) {
+			if (left.getValue(name) == null && left.hasBinding(name)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private boolean probe(BindingSet left) {

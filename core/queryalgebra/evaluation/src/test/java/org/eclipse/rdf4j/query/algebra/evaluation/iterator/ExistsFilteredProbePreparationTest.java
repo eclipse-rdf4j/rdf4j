@@ -216,6 +216,10 @@ class ExistsFilteredProbePreparationTest {
 		QueryBindingSet marker = binding("patient", P0);
 		marker.setBinding("code", null);
 		frames.add(marker);
+		if (shape == Unsafe.SELECT) {
+			assertSubSelectHidesProducedRowsButNotRequestBindings(body, frames, incomingMiss, mode, negated);
+			return;
+		}
 		List<Boolean> ordinary = reference(body, frames, ConditionBindingScope.ALL, negated, medications());
 		Filter filter = outer(body, negated, ConditionBindingScope.ALL);
 		mode.configure(filter);
@@ -227,6 +231,60 @@ class ExistsFilteredProbePreparationTest {
 			assertFalse(FilterBindingScope.conditionBindingReads(inner.getCondition()).complete(),
 					"An arbitrary whole-row observation is not a finite empty dependency set");
 		}
+	}
+
+	/**
+	 * The substitution oracle describes an outer row that an operator of the query produced: a sub-select then exposes
+	 * only the names it projects, so a produced {@code ?code} never reaches its inner filter. A row that enters through
+	 * the query's own entry is a request binding instead, and a request binding is a constant of the whole query,
+	 * sub-selects included (see {@link BindingAssignerOptimizer#optimize}). The two therefore answer differently for a
+	 * name the sub-select hides, and each is checked with rows of its own kind.
+	 */
+	private static void assertSubSelectHidesProducedRowsButNotRequestBindings(TupleExpr body, List<BindingSet> frames,
+			BindingSet incomingMiss, Mode mode, boolean negated) {
+		// VALUES cannot produce a name that is present without a value
+		List<BindingSet> produced = new ArrayList<>();
+		for (BindingSet frame : frames) {
+			boolean valueless = false;
+			for (String name : frame.getBindingNames()) {
+				valueless |= frame.hasBinding(name) && frame.getValue(name) == null;
+			}
+			if (!valueless) {
+				produced.add(frame);
+			}
+		}
+		assertEquals(8, produced.size());
+		List<Boolean> ordinary = reference(body, produced, ConditionBindingScope.ALL, negated, medications());
+		assertEquals(negate(List.of(true, true, false, true, true, true, true, true), negated), ordinary,
+				"a produced code is hidden by the sub-select, whatever its value");
+		Filter filter = outer(body, negated, ConditionBindingScope.ALL);
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingNames(Set.of("patient", "code"));
+		values.setBindingSets(produced);
+		filter.setArg(values);
+		mode.configure(filter);
+		Source source = medications();
+		List<BindingSet> actual = drain(new CountingStrategy(source).precompile(filter));
+		source.assertClosed();
+		List<BindingSet> expected = new ArrayList<>();
+		for (int i = 0; i < produced.size(); i++) {
+			if (ordinary.get(i)) {
+				expected.add(produced.get(i));
+			}
+		}
+		assertEquals(expected.size(), actual.size(), "Keep the exact duplicate-sensitive outer bag");
+		for (int i = 0; i < expected.size(); i++) {
+			for (String name : List.of("patient", "code")) {
+				assertSame(expected.get(i).getValue(name), actual.get(i).getValue(name), name + " of row " + i);
+			}
+		}
+
+		Filter entered = outer(body, negated, ConditionBindingScope.ALL);
+		mode.configure(entered);
+		Source requestSource = medications();
+		assertEquals(List.of(negated), evaluate(new CountingStrategy(requestSource).precompile(entered),
+				List.of(incomingMiss)), "a request binding reaches the filter inside the sub-select");
+		requestSource.assertClosed();
 	}
 
 	@ParameterizedTest(name = "{0}, preparer={1}, requested={2}, negated={3}")

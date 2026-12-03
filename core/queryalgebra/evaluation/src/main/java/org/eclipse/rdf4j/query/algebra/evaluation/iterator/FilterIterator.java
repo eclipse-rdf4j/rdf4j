@@ -541,8 +541,60 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		if (!requiresPerProbeExistsSubstitution(subQuery)) {
 			return compiled::evaluate;
 		}
-		return bindings -> evaluateSubstitutedExists(subQuery, strategy,
-				QueryEvaluationContext.withSubstitutionBindings(context, bindings), bindings);
+		String[] observed = substitutionObservers(subQuery);
+		if (observed == null) {
+			return bindings -> evaluateSubstitutedExists(subQuery, strategy,
+					QueryEvaluationContext.withSubstitutionBindings(context, bindings), bindings);
+		}
+		return bindings -> {
+			for (String name : observed) {
+				if (bindings.hasBinding(name)) {
+					return evaluateSubstitutedExists(subQuery, strategy,
+							QueryEvaluationContext.withSubstitutionBindings(context, bindings), bindings);
+				}
+			}
+			// No filter of the body reads a name this row supplies, so substituting the row changes nothing a
+			// correlated evaluation of the prepared body does not already do.
+			return compiled.evaluate(bindings);
+		};
+	}
+
+	/**
+	 * The names whose incoming value substitution carries into a FILTER condition of the body, when FILTERs are the
+	 * only operators of the body that correlation cannot express. An outer row that supplies none of them is evaluated
+	 * by the prepared body: its bindings then only select compatible rows, and every condition reads values the body
+	 * itself produces. {@code null} when the body has an operator for which that is not established, or a condition
+	 * whose reads are not a finite set of names.
+	 */
+	private static String[] substitutionObservers(TupleExpr subQuery) {
+		Set<String> names = new LinkedHashSet<>();
+		return collectSubstitutionObservers(subQuery, names) ? names.toArray(String[]::new) : null;
+	}
+
+	private static boolean collectSubstitutionObservers(TupleExpr expression, Set<String> names) {
+		if (expression instanceof StatementPattern || expression instanceof BindingSetAssignment
+				|| expression instanceof SingletonSet || expression instanceof EmptySet) {
+			return true;
+		}
+		if (expression instanceof Join join) {
+			return collectSubstitutionObservers(join.getLeftArg(), names)
+					&& collectSubstitutionObservers(join.getRightArg(), names);
+		}
+		if (expression instanceof Union union) {
+			return collectSubstitutionObservers(union.getLeftArg(), names)
+					&& collectSubstitutionObservers(union.getRightArg(), names);
+		}
+		if (expression.getClass() == Filter.class) {
+			Filter filter = (Filter) expression;
+			FilterBindingScope.ConditionBindingReads reads = FilterBindingScope
+					.conditionBindingReads(filter.getCondition());
+			if (!reads.complete()) {
+				return false;
+			}
+			names.addAll(reads.bindingNames());
+			return collectSubstitutionObservers(filter.getArg(), names);
+		}
+		return false;
 	}
 
 	private static CloseableIteration<BindingSet> evaluateSubstitutedExists(TupleExpr subQuery,
