@@ -98,6 +98,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimiz
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -1093,11 +1094,20 @@ public class FilterOptimizerTest extends QueryOptimizerTest {
 			optimizer.optimize(optimized, null, EmptyBindingSet.getInstance());
 			assertThat(evaluate(optimized)).containsExactlyInAnyOrderElementsOf(originalResults);
 
-			assertThat(findAll(optimized, Filter.class)).singleElement()
-					.satisfies(filter -> assertThat(filter.getArg())
-							.as("the x = new filter cannot run directly on the old-value input")
+			assertThat(findAll(optimized, Filter.class)).singleElement().satisfies(filter -> {
+				if (VarNameCollector.process(filter.getCondition()).contains("x")) {
+					assertThat(filter.getArg())
+							.as("a filter that still reads x cannot run directly on the old-value input")
 							.isNotInstanceOf(BindingSetAssignment.class)
-							.isNotInstanceOf(SingletonSet.class));
+							.isNotInstanceOf(SingletonSet.class);
+				} else {
+					// The binding analysis proves that the sibling's write fixes x to the new value above the join,
+					// so FilterConditionSimplifier folds the read into that constant. Such a condition no longer
+					// depends on the old-value input, and placing it there is harmless.
+					assertThat(filter.getCondition()).isEqualTo(
+							new Compare(new ValueConstant(newValue), new ValueConstant(newValue), CompareOp.EQ));
+				}
+			});
 		}
 	}
 
@@ -1756,7 +1766,15 @@ public class FilterOptimizerTest extends QueryOptimizerTest {
 		Value expected = SimpleValueFactory.getInstance().createLiteral("Eclipse");
 		assertThat(pattern.getObjectVar().getName()).isEqualTo("label");
 		assertThat(pattern.getObjectVar().getValue()).isEqualTo(expected);
-		assertThat(findAll(optimized, Filter.class)).isEmpty();
+		// A value on a statement pattern's Var is only a lookup restriction: the binding analysis no longer treats it
+		// as
+		// an exact output fact (4b2a72bc4c), because a source may return a different representation of an equal
+		// term. The sameTerm check therefore stays as the single explicit constraint directly above the pattern.
+		assertThat(findAll(optimized, Filter.class)).singleElement().satisfies(filter -> {
+			assertThat(filter.getArg()).isSameAs(pattern);
+			assertThat(filter.getCondition()).isEqualTo(
+					new SameTerm(Var.of("label"), new ValueConstant(expected)));
+		});
 		ValueFactory vf = SimpleValueFactory.getInstance();
 		TripleSource source = statementListTripleSource(
 				vf.createStatement(vf.createIRI("urn:matched"), vf.createIRI("urn:label"), expected),

@@ -979,10 +979,16 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 				}
 				Set<String> reads = extensionObservations.names();
 				Set<String> writes = extensionWriteNames(extension);
+				boolean afterExtension = false;
 				for (TupleExpr sibling : joinArgs) {
 					if (sibling == extension) {
+						afterExtension = true;
 						continue;
 					}
+					// A sibling that follows the BIND already sees the BIND's output injected from the left, and
+					// priority extraction keeps the BIND first, so sharing a written name only joins on it. Only a
+					// sibling that precedes the BIND would see its own value for that name replaced.
+					boolean joinsOnWrittenName = afterExtension && !extensions.contains(sibling);
 					TupleExprs.ConditionBindingDomain siblingObservations = TupleExprs
 							.tupleBindingObservationDomain(sibling);
 					if (!siblingObservations.known()) {
@@ -996,9 +1002,26 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 						return true;
 					}
 					Set<String> siblingNames = new HashSet<>(siblingFacts.possibleOutputs());
-					siblingNames.addAll(siblingFacts.retainedInputNames());
-					if (!Collections.disjoint(reads, siblingNames) || !Collections.disjoint(writes, siblingNames)
-							|| !Collections.disjoint(writes, siblingObservations.names())) {
+					Set<String> retainedNames = new HashSet<>(siblingFacts.retainedInputNames());
+					if (joinsOnWrittenName) {
+						// Inputs that a later sibling retains include what this BIND itself supplies to it.
+						QueryAlgebraBindingAnalysis.OutputFacts extensionFacts = bindingAnalysis
+								.outputFacts(extension, bindingAnalysis.contextAt(extension));
+						if (!extensionFacts.possibleOutputsKnown()) {
+							return true;
+						}
+						retainedNames.removeAll(extensionFacts.possibleOutputs());
+					}
+					siblingNames.addAll(retainedNames);
+					// The observation domain lists the written names too; a later sibling only joins on those.
+					Set<String> readsFromSiblings = reads;
+					if (joinsOnWrittenName) {
+						readsFromSiblings = new HashSet<>(reads);
+						readsFromSiblings.removeAll(writes);
+					}
+					if (!Collections.disjoint(readsFromSiblings, siblingNames)
+							|| !joinsOnWrittenName && (!Collections.disjoint(writes, siblingNames)
+									|| !Collections.disjoint(writes, siblingObservations.names()))) {
 						return true;
 					}
 				}

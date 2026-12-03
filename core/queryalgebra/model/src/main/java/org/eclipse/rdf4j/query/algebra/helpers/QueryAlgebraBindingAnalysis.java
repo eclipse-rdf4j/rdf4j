@@ -2395,6 +2395,11 @@ public final class QueryAlgebraBindingAnalysis {
 		return result;
 	}
 
+	private static boolean guaranteedAfter(OutputFacts facts, String name) {
+		return facts.guaranteedOutputs.contains(name)
+				|| facts.retainedInputNames.contains(name) && facts.inheritedInput.guaranteedNames.contains(name);
+	}
+
 	private Map<String, Set<ValueKind>> joinKindsForRelationalOutputs(OutputFacts left, OutputFacts right,
 			Set<String> guaranteed) {
 		Map<String, Set<ValueKind>> result = new HashMap<>();
@@ -2410,6 +2415,12 @@ public final class QueryAlgebraBindingAnalysis {
 					Set<ValueKind> merged = new HashSet<>(a);
 					merged.addAll(b);
 					result.put(name, Set.copyOf(merged));
+				} else if (a != null && guaranteedAfter(left, name)) {
+					// Every joined row carries the left value or a term equal to it, so its kind is the left kind
+					// even when the sibling's kind is unknown.
+					result.put(name, a);
+				} else if (b != null && guaranteedAfter(right, name)) {
+					result.put(name, b);
 				}
 			} else if (leftMayProduce && a != null) {
 				result.put(name, a);

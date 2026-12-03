@@ -15,6 +15,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Service;
@@ -74,6 +75,14 @@ public class BindingSetAssignmentInlinerOptimizer implements QueryOptimizer {
 				var.replaceWith(replacement);
 				bindingAnalysis.invalidate(root);
 			}
+		}
+
+		@Override
+		public void meet(Filter filter) {
+			// The condition reads the rows of the argument. A value folded into the argument is a fact for the
+			// condition, so the argument goes first.
+			filter.getArg().visit(this);
+			filter.getCondition().visit(this);
 		}
 
 		@Override

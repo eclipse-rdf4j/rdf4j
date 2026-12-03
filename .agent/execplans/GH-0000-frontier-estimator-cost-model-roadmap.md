@@ -9002,8 +9002,8 @@ close the open points. Each item is committed separately; the workspace is `ten`
 
 ### Progress
 
-- [ ] 1. `TupleFunction*` contract classes (100 red cases in three classes).
-- [ ] 2. `ExistsFilteredProbePreparationTest` (20).
+- [x] 1. `TupleFunction*` contract classes (100 red cases in three classes).
+- [x] 2. `ExistsFilteredProbePreparationTest` (20).
 - [ ] 3. Join and SERVICE runtime classes (24).
 - [ ] 4. Optimizer classes outside the packed planner (21).
 - [ ] 5. LMDB planner, native engine and feedback classes.
@@ -9056,3 +9056,80 @@ Item 1: the three contract classes are green (185 cases with their neighbours, 1
 on free, bound, single-row, assigned, repeated, fixed and request-bound result positions, as rows and
 below an aggregate; `BindingSetAssignmentInlinerTest#aTupleFunctionResultPositionKeepsItsVariable` pins
 the inliner.
+
+Item 2: the 20 `ExistsFilteredProbePreparationTest` cases were three things.
+
+- Eight asked that an EXISTS body with a FILTER is not compiled again for every outer row. A body with
+  a FILTER is not a selection of compatible rows, so `FilterIterator.existsProbeFunction` substituted
+  the outer row into a clone of the body and compiled the clone, once per probe. It now collects, once,
+  the names the FILTER conditions of the body read (`substitutionObservers`; only for bodies of
+  statement patterns, VALUES, joins, unions and filters whose reads are a finite set). A row that
+  supplies none of those names is evaluated by the prepared body: its bindings then only select
+  compatible rows and every condition reads values the body itself produces. A row that supplies one of
+  them is substituted as before, and so is every body with another operator.
+- Eight were a wrong answer. The memoized and the materialized anti-join key a row by its values, so a
+  name that is present without a value had the key of an unbound name and took its cached answer. Such
+  a row is now answered by the probe (`MaterializedExistsFilterIteration.hasValuelessBinding`).
+- Four were the test. Its oracle describes an outer row that an operator of the query produced; the
+  test fed the rows through the query's own entry, where they are request bindings, and a request
+  binding is a constant of the whole query, sub-selects included. The two differ exactly for a name the
+  sub-select hides. With the same rows produced by a VALUES clause the evaluator returns the oracle's
+  answers in all four modes. The sub-select case now checks each kind of row against its own contract.
+
+Items 3 and 4 were triaged by five supervised subagents, one family each, in worktrees of their own.
+I reviewed every diff, asked for proof where a claim was not shown, merged the patches into this tree
+and ran the whole module. What they found:
+
+- `JoinIteratorTest` (6) and `JoinGuardKernelTrackingTest` (2): outdated. Main removed the cache of
+  fully bound statement reads on purpose (`a08727c366`, "Remove the statement pattern direct lookup
+  cache") and changed the neighbouring tests from one lookup to one per input; these eight still counted
+  the cached lookups. They now assert the uncached counts, with the arithmetic in a comment.
+- SERVICE (7 cases in `ServiceQueryEvaluationStepBindingScopeTest` and `GraphScopeOptimizerTest`): one
+  defect. `FederatedServiceIdentity.runtimeAssignedInputs` recovered a value that an optimizer had
+  folded into the service body only when the binding analysis reported it as a fixed output. Since
+  `4b2a72bc4c` the analysis reports the value on a statement pattern's variable as a fixed output only
+  when the caller already supplies that name, so nothing was recovered, the service saw free variables,
+  took the SELECT route where ASK was right and neither sent nor returned the body's bindings. The
+  values are now offered to the analysis as inputs and accepted when every row the body can produce
+  carries exactly that value. `FederatedServiceIdentityRuntimeInputsTest` shows that this is not
+  vacuous: a union arm that leaves the name free or does not mention it, an OPTIONAL right side and two
+  arms with different values are all refused.
+- `ServiceQueryEvaluationStepWireBindingsTest` (1): outdated. A request binding that is guaranteed now
+  wins over a VALUES column of the same name, so one value is assigned where the test expected two.
+  The request count and the rows, which the test compares with an independent evaluation, are unchanged.
+- `QueryJoinOptimizer*` (5): one defect. `hasUnsafeExtensionReorder` (added in `4b2a72bc4c`) refused to
+  keep a BIND first whenever a later sibling touched a name the BIND writes, which is every pattern
+  that joins on the BIND's result; a group with a BIND kept its written order. A sibling that follows
+  the BIND and is not itself a BIND now only joins on the written name. Siblings before the BIND, other
+  BINDs and a BIND that reads a sibling's output are refused as before.
+- `QueryJoinOptimizerAdversarialTest#positiveLengthPath...` (1): outdated; the analysis guarantees only
+  the endpoints of a positive-length path since `4b2a72bc4c`, because the path expression is rewritten
+  for each expansion step.
+- `QueryJoinOptimizerExistenceScopeTest` (1): outdated, rewritten by me. It pinned a plan shape (BIND
+  on the left, hash join). The invariant behind it is that the EXISTS body never sees the value the
+  BIND writes; the test now accepts the filter before the BIND or independently evaluated inputs.
+- `FilterOptimizerTest` (2) and `FilterInValuesOptimizerTest` (2): one defect in
+  `QueryAlgebraBindingAnalysis.joinKindsForRelationalOutputs`. When both inputs of a join produce a name
+  and only one knows its kind, the join reported no kind, the filter could not be placed on the VALUES
+  input and `FilterInValuesOptimizer` could not intersect it. A side that guarantees the name now
+  supplies the kind: every joined row carries a term equal to that side's.
+- `SameTermFilterOptimizerScopeTest` (1): defect. The guard of GH-6506 returned whenever either operand
+  of `sameTerm` was an incoming variable; it now applies to the variable that gets a constant or is
+  renamed away, and renaming an inner variable into the incoming one is done again.
+- `FilterOptimizerTest` (3): outdated; two accept a condition that was folded to a constant comparison
+  and no longer reads the overwritten variable, one expects the `sameTerm` filter to stay because a
+  value on a statement pattern's variable is a lookup restriction and no longer an output fact.
+- `BindingSetOriginRequestEntryTest` (2), mine: `BindingSetOrigin` keeps one layer per producer.
+  `isRequest` and `isLocal` walked the layers by recursion and Java serialization followed the parent
+  references, so a chain of 65,536 layers overflowed the stack in a lookup and in a spill. The lookups
+  are loops and a chain is written as one layer with the names of the whole chain.
+- `BindingSetAssignmentInlinerTest#testOptimize_FilterNotExists` (1), mine: the inliner visited a
+  filter's condition before its argument. The value it folds into the argument is what makes the name a
+  fixed fact for the condition, so the NOT EXISTS body kept its variable. The argument goes first now.
+
+Open in item 4, a decision for the owner: two cases of `ScopedUnionFilterOptimizerTest` (from main,
+GH-6189) expect that a variable which an EXISTS sub-select does not project is still visible inside it
+(`FILTER EXISTS { SELECT ?z WHERE { VALUES ?z { 1 } FILTER(?x = 1) } }` keeps `?x = 1`). This branch
+made such a variable fresh on September 28 (`BindingAssignerOptimizer.substituteInScope`,
+`ExistsSubSelectScopeTest` in the memory module). The two contracts exclude each other and both are the
+owner's. Nothing was changed.

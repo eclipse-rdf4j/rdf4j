@@ -168,13 +168,10 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				}
 			}
 
-			// Do not shadow a binding that may already be supplied by the caller.
-			// A later filter simplification can otherwise mistake the replacement for a proof of equality.
+			// Do not shadow a binding that may already be supplied by the caller: binding a constant into an
+			// incoming variable, or renaming one away, lets a later filter simplification mistake the replacement
+			// for a proof of equality. Renaming an inner variable into an incoming one is still sound.
 			var incoming = bindingAnalysis.contextAt(filter);
-			if (isIncomingVar(leftArg, incoming) || isIncomingVar(rightArg, incoming)) {
-				return;
-			}
-
 			// Binding or renaming removes the filter, so each variable must be bound by the filter's own argument. A
 			// variable supplied only by an incoming row (OPTIONAL left side, EXISTS correlation) would otherwise lose
 			// its constraint and be overwritten.
@@ -189,8 +186,14 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 			if (leftValue != null && rightValue != null) {
 				// ConstantOptimizer should have taken care of this
 			} else if (leftValue != null && rightArg instanceof Var) {
+				if (isIncomingVar(rightArg, incoming)) {
+					return;
+				}
 				bindVar((Var) rightArg, leftValue, hasApiInputOrigin(leftArg), filter);
 			} else if (rightValue != null && leftArg instanceof Var) {
+				if (isIncomingVar(leftArg, incoming)) {
+					return;
+				}
 				bindVar((Var) leftArg, rightValue, hasApiInputOrigin(rightArg), filter);
 			} else if (leftArg instanceof Var leftVar && rightArg instanceof Var rightVar) {
 				// Two unbound variables: rename one into the other. A variable visible from an enclosing scope
@@ -201,6 +204,10 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				boolean leftOuterVisible = outerVisibleNames.contains(leftVar.getName());
 				boolean rightOuterVisible = outerVisibleNames.contains(rightVar.getName());
 				if (leftOuterVisible && rightOuterVisible) {
+					return;
+				}
+				Var renamedAway = rightOuterVisible ? leftVar : rightVar;
+				if (isIncomingVar(renamedAway, incoming)) {
 					return;
 				}
 				if (rightOuterVisible) {
