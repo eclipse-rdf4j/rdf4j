@@ -9466,6 +9466,52 @@ default needs first is a unit of planning work that costs about the same whereve
 `LmdbLearnedFilterResidualWiringTest` asserts a plan that only a completed search reaches and now
 says so (exact mode on that method); its six cases no longer follow the machine.
 
+M4, the refusal census. Every sealed compile of the 28 classes behind the projection-boundary
+families was made to print its outcome (`.agent/research/GH-0000-completion-2026-12-03/sealed-refusal-census.md`).
+What it shows:
+
+- The family is not one cause. Some classes have red cases and no refusal at all (their queries are
+  sealed; the red is a route counter or an id, family 2). The rest spread over a dozen reasons.
+- The first hypothesis was wrong in a useful way. The most frequent reason in three classes was
+  `PATTERN_SHAPE` on a predicate variable that the tests build as `new Var(name, value)`: a valued
+  variable that is not a constant, which no parser produces and the proof refuses as an API input.
+  An agent corrected the fixtures (four classes, six lines) and no case turned green: each of the
+  59 then meets another rule. 36 cases in `LmdbNativeTrailingRegionDependencyTest` and
+  `LmdbNativeBoundaryFirstAssociationTest` meet `EMPTY_ROW_RULE`, which the exact-origin plan put in
+  on purpose (a join whose operand can give an empty row with a local-only name takes its facts
+  from the join order). The others: `PLAN_NODE_CLASS:Carrier` and `NODE_CLASS:Distinct` (ordered and
+  DISTINCT consumers below the projection), `EVALUATION_SCOPED`, `NO_BRANCH_WITNESS`,
+  `PLAN_OPTIONAL`, `PATH_SHAPE`, `PLAN_NODE_CLASS:NativeAliasJoinPlan`, `TOO_MANY_SLOTS`, and API
+  inputs in `LmdbNativeInteriorIslandTest`.
+- So these tests fall into two kinds that need different work. Where the proof refuses by a rule
+  that was decided (empty rows, evaluation scope, API inputs), the test asserts a native route for
+  a query that by decision runs in the ordinary evaluator: it tests the native planner through an
+  entry that no longer reaches it. Where the proof lacks a shape (a consumer below the projection,
+  the alias join plan, general path shapes), admitting it is proof work with the shape matrix. Both
+  are the open list of `.agent/execplans/GH-0000-native-engine-exact-origin.md`; neither was done
+  here. `NativeSealedShapeMatrixTest#everyShapeKeepsItsPinnedAdmission` was red in one agent run
+  ("minus with an inner filter": pinned sealed, refused `PLAN_NODE_CLASS:MaterializedMinusPlan`)
+  and green in mine an hour earlier: the MINUS algorithm is chosen by cost, so the pin follows the
+  search like the cases of M1.
+
+M7, first numbers (ordinary engine, 3,000 statements, 120 held-out queries, every arm in its own
+virtual machine; `LmdbStockComparisonCampaignTest`, tables and scripts in
+`.agent/research/GH-0000-completion-2026-12-03/campaign/`). All arms return the same bag for every
+query. Against upstream main (`fcef900358`):
+
+- Planning. Until `evaluate()` returns: stock 0.75 ms (median), the default mode 19 ms, a search
+  budget of one unit 11 ms, exact search 107 ms (4.3 s at worst). Eleven milliseconds are spent
+  before any search.
+- First execution, whole query: the default mode is slower on 117 of 120 queries, 7.9 times in the
+  geometric mean; the sum over the workload is 40 s against 14 s.
+- Repeats (plan cache warm): 4.3 times slower in the geometric mean; planning is 2 ms against 0.5.
+- The largest queries (two to five million rows) run 2 to 3 times longer with every search mode,
+  including the one that does no search (3.3 s against 9.2 s with 38 ms of planning). That is
+  execution, not planning: either the plan differs or a row costs more. Not attributed yet.
+
+These are numbers from a shared machine and a tiny store, and the ordinary engine is not what the
+branch was built for. The native engines and a store 25 times the size are running.
+
 (more as the milestones land)
 
 ### Decision Log

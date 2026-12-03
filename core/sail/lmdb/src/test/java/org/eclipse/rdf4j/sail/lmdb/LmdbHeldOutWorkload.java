@@ -166,11 +166,19 @@ final class LmdbHeldOutWorkload {
 
 	/** People, cities, companies and products with skewed degrees and attributes that depend on each other. */
 	static List<Statement> data(long seed) {
+		return data(seed, 1);
+	}
+
+	/**
+	 * The same population {@code scale} times as large. Degrees and the correlations stay as they are, so results of
+	 * the unanchored queries grow with the scale.
+	 */
+	static List<Statement> data(long seed, int scale) {
 		Random random = new Random(seed);
-		int people = 400;
-		int cities = 20;
-		int companies = 60;
-		int products = 150;
+		int people = 400 * scale;
+		int cities = 20 * scale;
+		int companies = 60 * scale;
+		int products = 150 * scale;
 		int tags = 12;
 		List<Statement> statements = new ArrayList<>();
 		int[] companyCity = new int[companies];
