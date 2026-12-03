@@ -2251,7 +2251,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		var attached = bound != null && originalExpr.isRuntimeTelemetryEnabled() ? new ArrayList<String>() : null;
 		// What became of each producer the plan priced: bound to its retained quote, priced again here because the
 		// retained quote does not describe this input, or not available for this input at all.
-		var planned = originalExpr.isRuntimeTelemetryEnabled() ? plannedOrderProgram() : null;
+		var planned = originalExpr != null && originalExpr.isRuntimeTelemetryEnabled() ? plannedOrderProgram() : null;
 		var outcomes = planned == null ? null : new java.util.TreeMap<String, String>();
 		String unbound = outcomes == null ? null : orderProgramRefusal(row, emitCap);
 		for (var arm : LmdbNativeOrderArm.REGISTERED) {
