@@ -683,6 +683,27 @@ class Rdf4jServerWorkbenchApplicationTest {
 	}
 
 	@Test
+	void systemPagesFollowTheWorkbenchTheme() {
+		ResponseEntity<String> page = restTemplate.getForEntity(
+				"http://localhost:" + port + "/system/overview.view", String.class);
+		assertThat(page.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(page.getBody())
+				.contains("<meta name=\"color-scheme\" content=\"light dark\" />")
+				// The theme chosen in the Workbench, kept by the browser.
+				.contains("localStorage.getItem('rdf4j-workbench-theme')");
+		assertThat(page.getBody().indexOf("rdf4j-workbench-theme")).as("Theme chosen before the stylesheet is applied")
+				.isLessThan(page.getBody().indexOf("screen.css"));
+
+		ResponseEntity<String> stylesheet = restTemplate.getForEntity(
+				"http://localhost:" + port + "/styles/default/screen.css", String.class);
+		assertThat(stylesheet.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(stylesheet.getBody())
+				.contains("html[data-theme=\"dark\"]")
+				// Without a choice the pages follow the system setting.
+				.contains("@media (prefers-color-scheme: dark)");
+	}
+
+	@Test
 	void loggingOverviewRequiresExplicitOptIn() {
 		String property = "org.eclipse.rdf4j.server.logging.ui.enabled";
 		String previous = System.getProperty(property);
