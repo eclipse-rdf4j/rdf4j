@@ -54,9 +54,13 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 		this.capturer = capturer;
 		IndexedLayout layout = delegate.indexedBindingLayout();
 		OwnedValueCapturer owned = capturer instanceof OwnedValueCapturer ownership ? ownership : null;
-		this.indexedLayout = layout == null ? null
-				: layout.withCapture(value -> captureValue(value, owned),
-						owned == null ? null : owned::replayOwnershipToken);
+		if (layout == null) {
+			this.indexedLayout = null;
+		} else if (owned == null) {
+			this.indexedLayout = layout.withCapture(value -> captureValue(value, null), null);
+		} else {
+			this.indexedLayout = layout.withOwnedCapture(value -> captureValue(value, owned), owned);
+		}
 	}
 
 	@Override
