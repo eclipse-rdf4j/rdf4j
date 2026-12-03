@@ -171,6 +171,50 @@ public class LmdbPrefixRunIteratorTest {
 		}
 	}
 
+	@Test
+	public void seekingAndChangingStopBoundsKeepExactCountedRunsMonotone() throws Exception {
+		tripleStore.startTransaction();
+		for (long object : new long[] { 240, 241, 248, 255, 2287, 2288, 3000 }) {
+			tripleStore.storeTriple(100, 10, object, 1, true);
+			tripleStore.storeTriple(101, 10, object, 1, true);
+		}
+		tripleStore.storeTriple(100, 11, 1, 1, true);
+		tripleStore.commit();
+
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			LmdbPrefixRunPlan plan = tripleStore.prefixRunPlan(new int[] { TripleIndex.OBJ_IDX }, -1, 10, -1, -1);
+			try (LmdbPrefixRunCursor cursor = tripleStore.getPrefixRuns(txn, plan, -1, 10, -1, -1, true, true)) {
+				assertThat(cursor).isInstanceOf(LmdbExactPrefixRunCursor.class);
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(240L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
+
+				cursor.stopBefore(new long[] { 10, 248 });
+				assertThat(cursor.seekTo(new long[] { 10, 240 })).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(241L);
+
+				cursor.stopBefore(null);
+				assertThat(cursor.seekTo(241L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(248L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
+
+				cursor.stopBefore(new long[] { 10, 3000 });
+				assertThat(cursor.seekTo(2287L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(2287L);
+
+				// The encoded object ends in 0xff, so seeking past this run must carry into an earlier byte.
+				cursor.stopBefore(new long[] { 10, 3000 });
+				assertThat(cursor.seekTo(2287L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(2288L);
+				assertThat(cursor.next()).isFalse();
+			}
+		}
+	}
+
 	private void storeDefaultRows() throws Exception {
 		tripleStore.startTransaction();
 		tripleStore.storeTriple(100, 10, 1000, 1, true);

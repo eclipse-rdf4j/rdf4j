@@ -325,39 +325,34 @@ final class LmdbBtreeRangeCounter {
 			int keyLength = leaf.keySizeAt(offset);
 			byte[] representative = new byte[keyLength];
 			int keyOffset = leaf.keyOffsetAt(offset);
-			ByteBuffer key = leaf.buffer.duplicate();
-			key.position(keyOffset);
-			key.get(representative);
-			int prefixLength = prefixLength(leaf, index);
-			byte[] prefix = Arrays.copyOf(representative, prefixLength);
+			leaf.buffer.get(keyOffset, representative, 0, keyLength);
+			int prefixLength = prefixLength(leaf, keyOffset, keyLength);
 			long count = 0L;
-			while (hasSelectedKey()) {
-				if (!samePrefix(index, prefix)) {
-					break;
-				}
+			// The first selected key is the representative itself. Check the first key again only on a new leaf.
+			do {
 				int end = selectedEnd();
-				if (samePrefix(end - 1, prefix)) {
+				if (samePrefix(end - 1, representative, prefixLength)) {
 					count = addExact(count, end - index);
 					index = end;
 					continue;
 				}
-				int runEnd = runEnd(prefix, end);
+				int runEnd = runEnd(representative, prefixLength, end);
 				count = addExact(count, runEnd - index);
 				index = runEnd;
 				break;
-			}
+			} while (hasSelectedKey() && samePrefix(index, representative, prefixLength));
 			return new PrefixRun(representative, count);
 		}
 
 		/** Immediate different successors cost one comparison; longer mixed-leaf runs use a galloping bound. */
-		private int runEnd(byte[] prefix, int end) throws IOException {
+		private int runEnd(byte[] representative, int prefixLength, int end) throws IOException {
 			int low = index + 1;
-			if (low >= end || !samePrefix(low, prefix)) {
+			if (low >= end || !samePrefix(low, representative, prefixLength)) {
 				return low;
 			}
 			int stride = 1;
 			int high = low + 1;
-			while (high < end && samePrefix(high, prefix)) {
+			while (high < end && samePrefix(high, representative, prefixLength)) {
 				low = high;
 				stride = Math.min(end - low, stride * 2);
 				high = low + stride;
@@ -365,7 +360,7 @@ final class LmdbBtreeRangeCounter {
 			high = Math.min(high, end);
 			while (low + 1 < high) {
 				int middle = low + (high - low) / 2;
-				if (samePrefix(middle, prefix)) {
+				if (samePrefix(middle, representative, prefixLength)) {
 					low = middle;
 				} else {
 					high = middle;
@@ -374,12 +369,9 @@ final class LmdbBtreeRangeCounter {
 			return high;
 		}
 
-		private int prefixLength(LmdbPage page, int position) throws IOException {
+		private int prefixLength(LmdbPage page, int offset, int length) throws IOException {
 			checkCancelled(cancelled);
 			prefixes++;
-			int node = page.nodeOffset(position);
-			int offset = page.keyOffsetAt(node);
-			int length = page.keySizeAt(node);
 			int cursor = 0;
 			for (int field = 0; field < fields; field++) {
 				if (cursor >= length) {
@@ -393,13 +385,14 @@ final class LmdbBtreeRangeCounter {
 			return cursor;
 		}
 
-		private boolean samePrefix(int position, byte[] prefix) throws IOException {
-			if (prefixLength(leaf, position) != prefix.length) {
+		private boolean samePrefix(int position, byte[] representative, int length) throws IOException {
+			int node = leaf.nodeOffset(position);
+			int offset = leaf.keyOffsetAt(node);
+			if (prefixLength(leaf, offset, leaf.keySizeAt(node)) != length) {
 				return false;
 			}
-			int offset = leaf.keyOffsetAt(leaf.nodeOffset(position));
-			for (int index = 0; index < prefix.length; index++) {
-				if (leaf.buffer.get(offset + index) != prefix[index]) {
+			for (int index = 0; index < length; index++) {
+				if (leaf.buffer.get(offset + index) != representative[index]) {
 					return false;
 				}
 			}
