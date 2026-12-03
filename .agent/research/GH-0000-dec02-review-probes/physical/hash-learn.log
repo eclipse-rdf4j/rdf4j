@@ -1,0 +1,37 @@
+18:46:37,866 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+18:46:37,866 |-INFO in ch.qos.logback.classic.util.ContextInitializer@4cc451f2 - No custom configurators were discovered as a service.
+18:46:37,866 |-INFO in ch.qos.logback.classic.util.ContextInitializer@4cc451f2 - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:46:37,867 |-INFO in ch.qos.logback.classic.util.ContextInitializer@4cc451f2 - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:46:37,868 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/upstream-main-merge-20261202/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+18:46:37,898 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+18:46:37,898 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+18:46:37,922 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+18:46:37,925 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@6379eb - No contradictions in caller extraction instruction were detected
+18:46:37,926 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+18:46:37,926 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+18:46:37,929 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+18:46:37,947 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+18:46:37,947 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+18:46:37,947 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+18:46:37,947 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+18:46:37,948 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+18:46:37,948 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@294425a7 - End of configuration.
+18:46:37,948 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@67d48005 - Registering current configuration as safe fallback point
+18:46:37,949 |-INFO in ch.qos.logback.classic.util.ContextInitializer@4cc451f2 - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 81 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+rows=100
+rows=100
+rows=100
+rows=100
+rows=100
+rows=100
+rows=100
+rows=100
+refusals=8 builds=0
+# rdf4j LMDB native advisory learner v1
+batch	(hashJoin)	-9217024385414652012	LMDB	0	3	8	7.7846347979520925	2.593583022720431
+

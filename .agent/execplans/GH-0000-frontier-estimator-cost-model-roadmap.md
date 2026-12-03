@@ -8666,7 +8666,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 
 - [x] Merge `origin/main` `fcef900358` (commit `47e1860558`).
 - [x] 1. Align native ORDER costing with lowering.
-- [ ] 2. Independent exact-search oracle for oriented join trees.
+- [x] 2. Independent exact-search oracle for oriented join trees.
 - [ ] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
 - [ ] 4. Known-answer suite for the Omni and center estimators.
 - [ ] 5. Honest labels for multiway estimates.
@@ -8688,6 +8688,21 @@ Main replaced the thread-local cursor pool with one pool per read transaction. A
 native handle of its own. It reads through its target's handle under the target's monitor, so it shares
 the target's pool.
 
+The oracle agreed with the exact search on all 480 cases (chain, cycle, clique and seeded tree graphs
+of three to seven factors, twelve seeds, with and without hash joins). Outside the exact search it
+found two defects and one asymmetry that is intended:
+
+- A greedy seed that preferred a hash join for an extension returned the independent input's price as
+  the factor's price. The emitting step then priced a dependent join with it, kept that join and dropped
+  the hash join. On a four-factor cycle the stopped search reported 26 for a plan whose two legal
+  prices are 36 and 35. Any search that stops before the dense pass replaces the seed returns such a
+  plan, and AUTO admission reads the same root price.
+- A right input of several factors was hash-joined even when one of its factors, or a factor of the
+  left input, has observable evaluation effects. The same factor as a single right input was refused.
+- Intended: with one row per relation the planner never offered the provider a hash join with a single
+  right factor, while it offered every hash join with a right input of several factors. This is the
+  minimum input-row rule. The oracle runs at 256 rows, where both are admitted.
+
 For the two `LmdbBoundedOrderPlanningTest` errors the ORDER owner had selected the ordered factorized
 producer at 615 work rows against 754 for the selected hash join plus a sort. The memo's independent
 hash frame still reached the installed plan. The native compiler flattens lexical joins only, so it
@@ -8707,9 +8722,53 @@ identity is computed before installation and is unchanged.
 A region that contains a merge join is left as selected. The producer is still priced from its scans in
 that case and cannot bind. Item 8 covers this together with delivered order.
 
+The oracle for the join search is a dynamic program over factor subsets that knows nothing about the
+enumerator. It has two steps: append one factor to a plan, or hash-join two independently planned
+inputs. `OracleCostModels.SubsetPriced` gives every step a price that depends only on the factor sets
+it combines, with a different price for each orientation, and issues one evidence state per factor
+set. A probe is the provider's price for the complete prefix, so a plan costs the sum of its steps and
+the oracle needs none of the planner's repetition rules. A nested loop that reopens an independent
+input of several factors is priced out on both sides. Every relation has 256 rows because the planner
+hash-joins a single factor only from 256 input rows.
+
+The planner's own fixed-sequence request cannot serve as the evaluator of a given tree. It
+reassociates and reorients the tree it is given, for example `(2 (0 1))` becomes `(2 (1 0))`.
+
+A hash join the runtime does not require may only take factors that `hashJoinSafeFactor` accepts.
+The enumerator applied that to a single right factor and not to a right input of several factors.
+`hashJoinSafeInputs` now applies it where such a candidate enters the search. A retained recipe that
+is priced again under a prefix is not checked again: it was admitted when it was built, and its row
+counts and prefix differ in the new context. The minimum of 256 input rows stays specific to a single
+right factor. An index probe serves a small single factor; a right input of several factors has no
+probe and would be reopened for every left row.
+
+The greedy seed ranks an extension by the cheaper of its two implementations and hands the factor back
+as the prefix probes it. The emitting step prices both implementations again from that.
+
 ### Outcomes & Retrospective
 
 Item 1: the ORDER selection of 461 LMDB tests had 21 red cases on `47e1860558` and has 19 with the
 change. The two fixed cases are the ordered-factor tests; no case turned red. The 19 remaining cases
 are the same on both sides and belong to item 10. Evidence is in `initial-evidence.ten.txt`.
+
+Item 2: `PackedExactSearchOracleTest` holds three tests. The exact search returns the oracle's optimum
+on all 480 cases, and the plan it returns costs that optimum when the test prices the returned tree
+itself. Across 3,840 bounded runs (AUTO and BUDGETED at four budgets) the reported price equals the
+price of the returned plan and no run reports exact completion above the optimum. No selected hash
+join has a volatile factor in either input. Before the two fixes the bounded test and the volatile
+test failed. The whole `core/queryalgebra/evaluation` module has 182 red cases of 8,374 with the
+change and 183 of 8,371 on `ffe874501c`; no case turned red. The planner-sensitive LMDB selection of
+1,270 cases has the same 42 red cases on both sides.
+
+Open from item 2:
+
+- `PackedPlanningBudgetTest` has three red cases on both sides. A stopped search returns the optimal
+  order of `GREEDY_THREE_FACTORS` at 7.0 where the complete search prices it at 5.0. The provider in
+  that fixture sets access evidence and no physical join cost, so the planner's own composition differs
+  between the seed and the dense pass. This belongs to item 10.
+- A provider that leaves `refineOperator` and the dependent join's local cost at their defaults gets the
+  source join priced as the sum of its independently priced inputs. The oracle model prices that recipe
+  out. Whether the LMDB session prices a source join and an appended factor the same way is a question
+  for the plan-regret harness of item 9.
+- A request for `EXACT_SEQUENCE` still reorients the right input of a join, see the decision log.
 

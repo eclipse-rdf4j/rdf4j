@@ -11102,10 +11102,19 @@ final class PackedJoinEnumerator {
 				dependentProbeWork, logicalEstimate, executionPartitions, null, lookupMaskId, compatibilityMaskId);
 	}
 
+	/**
+	 * Prices a new hash join of two independently planned inputs. This is where a candidate enters the search, so the
+	 * safety rule applies here. A retained recipe that is priced again under a prefix was admitted when it was built
+	 * and goes through the overload with an offset.
+	 */
 	private double refineIndependentHashPhysicalCandidate(int[] leftRelations, int leftCount,
 			int[] rightRelations, int rightCount, double leftRows, double leftWork, double rightRows, double rightWork,
 			double outputRows, int leftEvidenceStateId, int rightEvidenceStateId, double dependentProbeWork,
 			PackedCostEstimate logicalEstimate) {
+		if (!hashJoinSafeInputs(leftRelations, leftCount, rightRelations, 0, rightCount)) {
+			copyEstimate(logicalEstimate, physicalJoinEstimate);
+			return Double.POSITIVE_INFINITY;
+		}
 		return refineIndependentHashPhysicalCandidate(leftRelations, leftCount, rightRelations, 0, rightCount,
 				leftRows, leftWork, rightRows, rightWork, outputRows, leftEvidenceStateId, rightEvidenceStateId,
 				dependentProbeWork, logicalEstimate);
@@ -11978,8 +11987,6 @@ final class PackedJoinEnumerator {
 					candidateRelationId) || hashCost < dependentCost;
 			double totalCost = hashSelected ? hashCost : dependentCost;
 			double selectedOutputRows = hashSelected ? independentHashRows : outputRows;
-			double selectedFactorWork = hashSelected ? memo.winnerTotalCost(candidateWinnerId) : factorWork;
-			double selectedContributionRows = hashSelected ? Double.NaN : contributionRows;
 			long candidateDigest = relationDigest(candidateRelationId);
 			if (betterGreedyCandidate(totalCost, selectedOutputRows, baseRows, candidateDigest,
 					bestTotalCost, bestOutputRows, bestBaseRows, bestDigest)) {
@@ -11988,10 +11995,15 @@ final class PackedJoinEnumerator {
 				bestTotalCost = totalCost;
 				bestOutputRows = selectedOutputRows;
 				bestBaseRows = baseRows;
-				bestGreedyRows = selectedOutputRows;
-				bestGreedyWork = selectedFactorWork;
-				bestGreedyContributionRows = selectedContributionRows;
-				copyEstimate(hashSelected ? independentJoinEstimate : costEstimate, selectedEstimate);
+				/*
+				 * The cheaper implementation ranks the extension. The emitting step prices both implementations again
+				 * and needs the factor as this prefix probes it: handing back the independent input's price here made
+				 * it emit a dependent join at the cost of opening that input once and drop the cheaper hash join.
+				 */
+				bestGreedyRows = outputRows;
+				bestGreedyWork = factorWork;
+				bestGreedyContributionRows = contributionRows;
+				copyEstimate(costEstimate, selectedEstimate);
 			}
 		}
 		return bestOrdinal;
@@ -12364,6 +12376,36 @@ final class PackedJoinEnumerator {
 		}
 		double inputRows = saturatedAdd(leftRows, rightRows, 0.0d);
 		return saturatedAdd(leftWork, rightWork, saturatedAdd(inputRows, outputRows, 0.0d));
+	}
+
+	/**
+	 * The safety half of the admission rule in {@link #hashJoinCost}, for a right input of several factors. A hash join
+	 * the runtime does not require may only take factors whose result does not depend on how often they are evaluated;
+	 * without this a volatile factor was refused as a single right input and accepted inside a join of two.
+	 *
+	 * <p>
+	 * The minimum input rows of that rule are deliberately not applied here. They prefer an index probe of one factor
+	 * for small inputs. A right input of several factors has no such probe: its alternative is to open the whole input
+	 * again for every left row.
+	 */
+	private boolean hashJoinSafeInputs(int[] leftRelations, int leftCount, int[] rightRelations, int rightOffset,
+			int rightCount) {
+		for (int ordinal = 0; ordinal < rightCount; ordinal++) {
+			if (runtimeRequiresIndependentHashJoin(leftRelations, leftCount, rightRelations[rightOffset + ordinal])) {
+				return true;
+			}
+		}
+		for (int ordinal = 0; ordinal < leftCount; ordinal++) {
+			if (!hashJoinSafeFactor(leftRelations[ordinal])) {
+				return false;
+			}
+		}
+		for (int ordinal = 0; ordinal < rightCount; ordinal++) {
+			if (!hashJoinSafeFactor(rightRelations[rightOffset + ordinal])) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**

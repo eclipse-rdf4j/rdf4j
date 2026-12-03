@@ -1,0 +1,39 @@
+18:44:26,670 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found logback-core version 1.6.6
+18:44:26,670 |-INFO in ch.qos.logback.classic.util.ContextInitializer@20a8a64e - No custom configurators were discovered as a service.
+18:44:26,671 |-INFO in ch.qos.logback.classic.util.ContextInitializer@20a8a64e - Trying to configure with ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:44:26,671 |-INFO in ch.qos.logback.classic.util.ContextInitializer@20a8a64e - Constructed configurator of type class ch.qos.logback.classic.util.DefaultJoranConfigurator
+18:44:26,671 |-INFO in ch.qos.logback.classic.LoggerContext[default] - Found resource [logback-test.xml] at [file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.mvnf/workspaces/upstream-main-merge-20261202/build/org.eclipse.rdf4j/rdf4j-sail-lmdb/6.2.0-SNAPSHOT/test-classes/logback-test.xml]
+18:44:26,693 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - <level> element is deprecated. Near [level] on line 9
+18:44:26,693 |-WARN in ch.qos.logback.classic.joran.action.LevelAction - Please use "level" attribute within <logger> or <root> elements instead.
+18:44:26,711 |-INFO in ch.qos.logback.classic.model.processor.ConfigurationModelHandlerFull - Scan attribute not set.
+18:44:26,713 |-INFO in ch.qos.logback.classic.model.processor.CallerInstructionLogic@62f4ff3b - No contradictions in caller extraction instruction were detected
+18:44:26,714 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - Processing appender named [STDOUT]
+18:44:26,714 |-INFO in ch.qos.logback.core.model.processor.AppenderModelHandler - About to instantiate appender of type [ch.qos.logback.core.ConsoleAppender]
+18:44:26,716 |-INFO in ch.qos.logback.core.model.processor.ImplicitModelHandler - Assuming default type [ch.qos.logback.classic.encoder.PatternLayoutEncoder] for [encoder] property
+18:44:26,727 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - NOTE: Writing to the console can be slow. Try to avoid logging to the 
+18:44:26,727 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - console in production environments, especially in high volume systems.
+18:44:26,727 |-INFO in ch.qos.logback.core.ConsoleAppender[STDOUT] - See also https://logback.qos.ch/codes.html#slowConsole
+18:44:26,727 |-INFO in ch.qos.logback.classic.model.processor.LevelModelHandler - ROOT level set to WARN
+18:44:26,727 |-INFO in ch.qos.logback.core.model.processor.AppenderRefModelHandler - Attaching appender named [STDOUT] to Logger[ROOT]
+18:44:26,727 |-INFO in ch.qos.logback.core.model.processor.DefaultProcessor@1698fc68 - End of configuration.
+18:44:26,728 |-INFO in ch.qos.logback.classic.joran.JoranConfigurator@4504d271 - Registering current configuration as safe fallback point
+18:44:26,729 |-INFO in ch.qos.logback.classic.util.ContextInitializer@20a8a64e - ch.qos.logback.classic.util.DefaultJoranConfigurator.configure() call lasted 57 milliseconds. ExecutionStatus=DO_NOT_INVOKE_NEXT_IF_ANY
+
+MemoryStore SELECT ?s WHERE { ?s :p ?o FILTER("false") } => [[s=urn:s]]
+MemoryStore SELECT ?s WHERE { ?s :p ?o FILTER("test") } => [[s=urn:s]]
+MemoryStore SELECT ?s WHERE { ?s :p ?o FILTER(2) } => [[s=urn:s]]
+MemoryStore SELECT ?s WHERE { ?s :p ?o FILTER(0) } => []
+MemoryStore SELECT ?s WHERE { ?s :p ?o FILTER("false"^^<http://www.w3.org/2001/XMLSchema#boolean>) } => []
+MemoryStore SELECT ?s ?x WHERE { { ?s :p ?t OPTIONAL { ?s :missing ?x } FILTER(?x = ?t) } ?s :supplies ?x } => []
+MemoryStore SELECT ?s ?x WHERE { { { ?s :p ?t } UNION { ?s :missing ?x } FILTER(?x = ?t) } ?s :supplies ?x } => []
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::objectFieldOffset has been called by org.lwjgl.system.MemoryBackendUnsafeLegacy (file:/Users/havardottestad/Documents/Programming/rdf4j-small-things/.m2_repo/org/lwjgl/lwjgl/3.4.2/lwjgl-3.4.2.jar)
+WARNING: Please consider reporting this to the maintainers of class org.lwjgl.system.MemoryBackendUnsafeLegacy
+WARNING: sun.misc.Unsafe::objectFieldOffset will be removed in a future release
+LmdbStore SELECT ?s WHERE { ?s :p ?o FILTER("false") } => [[s=urn:s]]
+LmdbStore SELECT ?s WHERE { ?s :p ?o FILTER("test") } => [[s=urn:s]]
+LmdbStore SELECT ?s WHERE { ?s :p ?o FILTER(2) } => [[s=urn:s]]
+LmdbStore SELECT ?s WHERE { ?s :p ?o FILTER(0) } => []
+LmdbStore SELECT ?s WHERE { ?s :p ?o FILTER("false"^^<http://www.w3.org/2001/XMLSchema#boolean>) } => []
+LmdbStore SELECT ?s ?x WHERE { { ?s :p ?t OPTIONAL { ?s :missing ?x } FILTER(?x = ?t) } ?s :supplies ?x } => []
+LmdbStore SELECT ?s ?x WHERE { { { ?s :p ?t } UNION { ?s :missing ?x } FILTER(?x = ?t) } ?s :supplies ?x } => []
