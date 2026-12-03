@@ -20,6 +20,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
@@ -32,6 +33,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.LmdbHeldOutWorkload.Pattern;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -60,7 +62,9 @@ class LmdbStockComparisonCampaignTest {
 	private static final long[] MEASURED_SEEDS = { 11L, 12L };
 	private static final int REPEATS = 3;
 
+	// An arm over a large store runs for longer than the module's default limit for one test.
 	@Test
+	@Timeout(value = 3, unit = TimeUnit.HOURS)
 	void runArm(@TempDir Path directory) throws IOException {
 		String arm = System.getProperty("rdf4j.lmdb.campaign.arm", "unnamed");
 		String engine = System.getProperty("rdf4j.lmdb.campaign.engine", "ordinary");
