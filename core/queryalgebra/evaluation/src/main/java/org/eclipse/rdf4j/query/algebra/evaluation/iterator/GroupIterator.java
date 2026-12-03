@@ -66,7 +66,6 @@ import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupConcat;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
-import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.Max;
 import org.eclipse.rdf4j.query.algebra.Min;
 import org.eclipse.rdf4j.query.algebra.NAryValueOperator;
@@ -87,7 +86,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil.NumericSubtotal;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateCollector;
@@ -667,7 +666,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 			SumAggregate agg = new SumAggregate(argument);
 			Supplier<Predicate<Value>> predicate = createDistinctSingleValueTest(operator);
-			return new AggregatePredicateCollectorSupplier<>(agg, predicate, () -> new IntegerCollector(vf),
+			return new AggregatePredicateCollectorSupplier<>(agg, predicate, () -> new SumCollector(vf),
 					ge.getName(), argument);
 		} else if (operator instanceof Avg) {
 			Function<BindingSet, Value> argument = precompileUnaryArg(operator);
@@ -1030,14 +1029,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		}
 	}
 
-	private static class IntegerCollector implements AggregateCollector {
+	private static class SumCollector implements AggregateCollector {
 		private ValueExprEvaluationException typeError;
 
-		private Literal value;
+		private final NumericSubtotal subtotal;
 
-		public IntegerCollector(ValueFactory vf) {
-			super();
-			this.value = vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
+		public SumCollector(ValueFactory vf) {
+			subtotal = new NumericSubtotal(vf);
 		}
 
 		public void setTypeError(ValueExprEvaluationException typeError) {
@@ -1054,20 +1052,20 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				// a type error occurred while processing the aggregate, throw it now.
 				throw typeError;
 			}
-			return value;
+			return subtotal.sum();
 		}
 	}
 
 	private class AvgCollector implements AggregateCollector {
 		private final ValueFactory vf;
-		private Literal sum;
+		private final NumericSubtotal subtotal;
 		private long count;
 		private ValueExprEvaluationException typeError;
 
 		public AvgCollector(ValueFactory vf) {
 			super();
 			this.vf = vf;
-			sum = vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
+			subtotal = new NumericSubtotal(vf);
 		}
 
 		public void setTypeError(ValueExprEvaluationException typeError) {
@@ -1090,8 +1088,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				return vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
 			}
 
-			Literal sizeLit = SimpleValueFactory.getInstance().createLiteral(count);
-			return MathUtil.compute(sum, sizeLit, MathOp.DIVIDE);
+			return subtotal.divide(count);
 		}
 	}
 
@@ -1276,13 +1273,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		}
 	}
 
-	private static class SumAggregate extends AggregateFunction<IntegerCollector, Value> {
+	private static class SumAggregate extends AggregateFunction<SumCollector, Value> {
 		public SumAggregate(Function<BindingSet, Value> f) {
 			super(f);
 		}
 
 		@Override
-		public void processAggregate(BindingSet s, Predicate<Value> distinctValue, IntegerCollector sum)
+		public void processAggregate(BindingSet s, Predicate<Value> distinctValue, SumCollector sum)
 				throws QueryEvaluationException {
 			if (sum.hasError()) {
 				// halt further processing if a type error has been raised
@@ -1296,7 +1293,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 						Literal literal = (Literal) v;
 						CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 						if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-							sum.value = MathUtil.compute(sum.value, literal, MathOp.PLUS);
+							sum.subtotal.add(literal);
 						} else {
 							sum.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 						}
@@ -1330,7 +1327,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 					CoreDatatype.XSD datatype = nextLiteral.getCoreDatatype().asXSDDatatypeOrNull();
 
 					if (datatype != null && datatype.isNumericDatatype()) {
-						avg.sum = MathUtil.compute(avg.sum, nextLiteral, MathOp.PLUS);
+						avg.subtotal.add(nextLiteral);
 					} else {
 						avg.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 					}
