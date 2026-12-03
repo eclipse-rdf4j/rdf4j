@@ -2700,6 +2700,11 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		Value[] resultConstants = new Value[resultSlots.length];
 		for (int i = 0; i < resultSlots.length; i++) {
 			Var result = call.getResultVars().get(i);
+			if (result.hasValue() && result.hasApiInputOrigin()) {
+				// A value folded in from the request is satisfied by the request's own binding when the function
+				// leaves the cell unbound; the generic evaluator materializes that binding.
+				return null;
+			}
 			resultSlots[i] = slot(result.getName());
 			resultConstants[i] = result.getValue();
 		}

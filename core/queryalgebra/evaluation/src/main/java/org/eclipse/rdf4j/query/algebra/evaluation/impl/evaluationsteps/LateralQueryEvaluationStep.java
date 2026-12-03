@@ -274,7 +274,9 @@ public final class LateralQueryEvaluationStep implements QueryEvaluationStep {
 			}
 		}
 		BindingSetOrigin.copy(leftBindings, filtered);
-		return filtered.isEmpty() ? EmptyBindingSet.getInstance() : filtered;
+		// A row without visible bindings can still carry the request's parameters for the right side.
+		return filtered.isEmpty() && !BindingSetOrigin.of(filtered).hasParameters() ? EmptyBindingSet.getInstance()
+				: filtered;
 	}
 
 	private static final class HiddenLateralBindingRenamer extends AbstractSimpleQueryModelVisitor<RuntimeException> {

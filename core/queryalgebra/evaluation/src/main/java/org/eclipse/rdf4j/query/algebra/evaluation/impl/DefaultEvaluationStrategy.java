@@ -421,21 +421,31 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 								Var resultVar = resultVars.get(i);
 								Value varValue = resultVar.getValue();
 								String varName = resultVar.getName();
-								Value boundValue = bindings.getValue(varName);
+								if (result == null) {
+									// An unbound slot is VALUES UNDEF: it constrains and writes nothing. A value the
+									// query fixes still has to be produced; a value folded in from the request is
+									// satisfied by the request's own binding.
+									if (varValue != null && !(resultVar.hasApiInputOrigin()
+											&& varValue.equals(resultBindings.getValue(varName)))) {
+										resultBindings = null;
+										break;
+									}
+									continue;
+								}
+								// the input's value, or the result an earlier position wrote under the same name
+								Value boundValue = resultBindings.getValue(varName);
 								if (mapper != null) {
 									result = result == boundValue || result == varValue ? result
 											: mapper.mapPreservingInputs(result, originals);
 								}
 								if ((varValue == null || result.equals(varValue))
 										&& (boundValue == null || result.equals(boundValue))) {
-									if (boundValue == null) { // if not already present
-										resultBindings.addBinding(varName, result);
-										if (result != null) {
-											if (written == null) {
-												written = new HashSet<>();
-											}
-											written.add(varName);
+									if (boundValue == null) { // a name that is present without a value takes the result
+										resultBindings.setBinding(varName, result);
+										if (written == null) {
+											written = new HashSet<>();
 										}
+										written.add(varName);
 									}
 								} else {
 									resultBindings = null;

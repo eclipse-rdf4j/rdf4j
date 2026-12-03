@@ -8990,3 +8990,69 @@ Still open:
   recipe the Frontier estimate the chain form gets.
 - A request for `EXACT_SEQUENCE` still reorients the right input of a join, see the decision log.
 
+
+## December 3 work list: zero red and one price per join order
+
+The owner asked for a second list of ten. The first list ended with two modules that are not at zero
+red (164 cases in `core/queryalgebra/evaluation`, 96 in `core/sail/lmdb`) and three open points in the
+join search. Zero red is the bar of this branch, so seven items take the red families one by one: every
+red case is either a real defect, which is fixed at its cause, or an outdated test, which is rewritten
+to the contract the code has now and says so in its commit. No case is muted or baselined. Three items
+close the open points. Each item is committed separately; the workspace is `ten`.
+
+### Progress
+
+- [ ] 1. `TupleFunction*` contract classes (100 red cases in three classes).
+- [ ] 2. `ExistsFilteredProbePreparationTest` (20).
+- [ ] 3. Join and SERVICE runtime classes (24).
+- [ ] 4. Optimizer classes outside the packed planner (21).
+- [ ] 5. LMDB planner, native engine and feedback classes.
+- [ ] 6. LMDB storage, value store and lifecycle classes.
+- [ ] 7. Order-dependent and flaky cases; the whole LMDB module finishes in one run at 4 GB.
+- [ ] 8. One price per join order: an oracle with access evidence compares the appended and the
+      continued form, and a fixed sequence is priced as given.
+- [ ] 9. A continued recipe gets the Frontier estimate of its prefix instead of the scalar fallback.
+- [ ] 10. The default search mode never returns an unsearched written order; regret measured in the
+      default mode; final count of both modules.
+
+### Surprises & Discoveries
+
+The 100 `TupleFunction*` cases were never green. They were written on November 4 as the contract for a
+tuple function that leaves a cell of a result row unbound, and for a result variable that occurs twice;
+`DefaultEvaluationStrategy.evaluateTupleFunction` called `equals` on the unbound cell and `addBinding` on
+the repeated name. Making the contract true through a repository showed three more defects that no test
+had:
+
+- `VALUES ?a { 1 }` in front of a call answered differently from the same row inside `VALUES ?a { 1 7 }`.
+  `BindingSetAssignmentInlinerOptimizer` folded the single value into the call's result variable, which
+  turned a position the row joins with into one the function has to produce.
+- A variable bound through `setBinding` lost its request authority on the way to the call.
+  `LateralQueryEvaluationStep.filterLateralInputBindings` returned the shared empty binding set whenever
+  the right side received no visible binding, and with it dropped the hidden request parameters of the
+  row. The MemoryStore returned one row where the contract gives three; an LmdbStore returned one row for
+  `SELECT ?a ?b` and counted three.
+- The native engine compiles a call below an aggregate itself, and `TupleFunctionCursor` had the same
+  null dereference.
+
+### Decision Log
+
+An unbound cell of a tuple function row is VALUES UNDEF. It writes nothing and is compatible with any
+value the row already has. A position the query fixes with a constant still has to be produced, so an
+unbound cell does not match it. A value folded in from a request binding is satisfied by that binding
+when the row actually carries it. Where one name occurs in several positions the first value written
+stays, and later positions have to equal it.
+
+The VALUES inliner does not fold into result positions of a `TupleFunctionCall`; arguments are still
+folded. The alternative, treating every folded non-constant value as satisfied by a matching row value,
+contradicts `authoredFixedNullDoesNotBecomeARequestPassThrough`.
+
+The native aggregate planner declines a call with a request-folded result variable, because the generic
+evaluator is the one that materializes the request's binding into the row.
+
+### Outcomes & Retrospective
+
+Item 1: the three contract classes are green (185 cases with their neighbours, 100 of them red before).
+`LmdbTupleFunctionUnboundSlotTest` compares a MemoryStore with an LmdbStore, native engine off and on,
+on free, bound, single-row, assigned, repeated, fixed and request-bound result positions, as rows and
+below an aggregate; `BindingSetAssignmentInlinerTest#aTupleFunctionResultPositionKeepsItsVariable` pins
+the inliner.
