@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -34,6 +35,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -49,6 +52,44 @@ class QueryExecutionPolicyTest {
 			assertSame(GraphJoinOptimization.FORCE_INDEPENDENT, independent.graphJoinOptimization());
 			assertEquals(profile.experimentalQueryOptimizations(), independent.experimentalQueryOptimizations());
 			assertSame(profile, bcp47.withLangTagCase(LangTagCase.LOWERCASE));
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void systemPropertyOverridesTheConfiguredLangTagCase() {
+		QueryExecutionPolicy bcp47 = QueryExecutionPolicy.DEFAULT.withLangTagCase(LangTagCase.BCP47);
+		withLangTagCaseProperty("BCP47", () -> {
+			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.DEFAULT.langTagCase());
+			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.EXPERIMENTAL.langTagCase());
+		});
+		withLangTagCaseProperty(" lowercase ", () -> assertSame(LangTagCase.LOWERCASE, bcp47.langTagCase()));
+		withLangTagCaseProperty("", () -> assertSame(LangTagCase.BCP47, bcp47.langTagCase()));
+		// the override is not stored in the policy
+		assertSame(LangTagCase.LOWERCASE, QueryExecutionPolicy.DEFAULT.langTagCase());
+		assertSame(LangTagCase.BCP47, bcp47.langTagCase());
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void unknownLangTagCasePropertyValueIsRejected() {
+		withLangTagCaseProperty("uppercase", () -> {
+			var exception = assertThrows(IllegalArgumentException.class, QueryExecutionPolicy.DEFAULT::langTagCase);
+			assertTrue(exception.getMessage().contains("org.eclipse.rdf4j.query.langTagCase"), exception.getMessage());
+			assertTrue(exception.getMessage().contains("uppercase"), exception.getMessage());
+		});
+	}
+
+	private static void withLangTagCaseProperty(String value, Runnable assertions) {
+		String previous = System.setProperty("org.eclipse.rdf4j.query.langTagCase", value);
+		try {
+			assertions.run();
+		} finally {
+			if (previous == null) {
+				System.clearProperty("org.eclipse.rdf4j.query.langTagCase");
+			} else {
+				System.setProperty("org.eclipse.rdf4j.query.langTagCase", previous);
+			}
 		}
 	}
 

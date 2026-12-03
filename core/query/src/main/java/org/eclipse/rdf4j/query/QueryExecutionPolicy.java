@@ -23,6 +23,13 @@ import org.eclipse.rdf4j.model.util.Literals;
 public final class QueryExecutionPolicy {
 
 	/**
+	 * System property that overrides the configured {@link LangTagCase} of every repository in this JVM. Accepts
+	 * {@code LOWERCASE} or {@code BCP47}, ignoring case. Set it at JVM startup: queries that are already prepared keep
+	 * the spelling they were prepared with.
+	 */
+	public static final String LANG_TAG_CASE_PROPERTY = "org.eclipse.rdf4j.query.langTagCase";
+
+	/**
 	 * Spelling of the string returned by <a href="https://www.w3.org/TR/sparql12-query/#func-lang">SPARQL LANG</a>. RDF
 	 * language tags are case-insensitive. Subsequent string comparisons can observe the chosen spelling. See the
 	 * <a href="https://github.com/w3c/rdf-tests/pull/379#issuecomment-5794898789">W3C test discussion</a>.
@@ -36,6 +43,21 @@ public final class QueryExecutionPolicy {
 		/** Formats the language tag or the empty string returned for an untagged literal. */
 		public String format(String tag) {
 			return this == BCP47 ? Literals.normalizeLanguageTagCase(tag) : tag.toLowerCase(Locale.ROOT);
+		}
+
+		/** The casing selected by {@link #LANG_TAG_CASE_PROPERTY}, or {@code null} when the property is not set. */
+		private static LangTagCase systemOverride() {
+			String value = System.getProperty(LANG_TAG_CASE_PROPERTY);
+			if (value == null || value.isBlank()) {
+				return null;
+			}
+			for (LangTagCase casing : values()) {
+				if (casing.name().equalsIgnoreCase(value.trim())) {
+					return casing;
+				}
+			}
+			throw new IllegalArgumentException("System property " + LANG_TAG_CASE_PROPERTY
+					+ " must be LOWERCASE or BCP47, but was '" + value + "'");
 		}
 	}
 
@@ -89,6 +111,12 @@ public final class QueryExecutionPolicy {
 		return experimentalQueryOptimizations;
 	}
 
+	/** Selects the optimization profile and keeps the other settings. */
+	public QueryExecutionPolicy withExperimentalQueryOptimizations(boolean enabled) {
+		return enabled == experimentalQueryOptimizations ? this
+				: of(enabled).withGraphJoinOptimization(graphJoinOptimization).withLangTagCase(langTagCase);
+	}
+
 	@Experimental
 	public GraphJoinOptimization graphJoinOptimization() {
 		return graphJoinOptimization;
@@ -104,8 +132,13 @@ public final class QueryExecutionPolicy {
 				: new QueryExecutionPolicy(experimentalQueryOptimizations, optimization, langTagCase);
 	}
 
+	/**
+	 * The spelling that LANG returns: the {@link #LANG_TAG_CASE_PROPERTY} override when that system property is set,
+	 * otherwise the casing selected with {@link #withLangTagCase(LangTagCase)}.
+	 */
 	public LangTagCase langTagCase() {
-		return langTagCase;
+		LangTagCase override = LangTagCase.systemOverride();
+		return override == null ? langTagCase : override;
 	}
 
 	/** Selects the spelling that LANG returns in queries prepared under this policy. */

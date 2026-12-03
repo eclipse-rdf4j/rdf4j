@@ -139,9 +139,7 @@ public abstract class AbstractSail implements Sail {
 	public final void setExperimentalQueryOptimizations(boolean enabled) {
 		initializationLock.writeLock().lock();
 		try {
-			setQueryExecutionPolicy(QueryExecutionPolicy.of(enabled)
-					.withGraphJoinOptimization(queryExecutionPolicy.graphJoinOptimization())
-					.withLangTagCase(queryExecutionPolicy.langTagCase()));
+			setQueryExecutionPolicy(queryExecutionPolicy.withExperimentalQueryOptimizations(enabled));
 		} finally {
 			initializationLock.writeLock().unlock();
 		}

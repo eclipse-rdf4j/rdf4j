@@ -199,6 +199,9 @@ Base Sails commonly take the following parameter:
   With `LOWERCASE`, `LANG("bonjour"@fr-CA)` returns `"fr-ca"`. With `BCP47`, it returns `"fr-CA"`, and
   `LANG("中文"@zh-hans)` returns `"zh-Hans"`. Configure the base Sail before initializing the repository.
   Java applications can use `BaseSailConfig.setLangTagCase(QueryExecutionPolicy.LangTagCase.BCP47)`.
+  To override the setting for every repository in a JVM, start it with the system property
+  `-Dorg.eclipse.rdf4j.query.langTagCase=BCP47` (or `LOWERCASE`). The property takes precedence over each
+  repository's `config:sail.langTagCase`.
 - `config:sail.experimentalQueryOptimizations` (boolean, default `false`). Enables optional query planning, learned
   estimates, additional shared ordered access, seek hints, eager indexed replay and extra calendar exact-term ordering
   ties. Existing backend ordering and explicitly enabled native-engine physical operators remain available. Correctness

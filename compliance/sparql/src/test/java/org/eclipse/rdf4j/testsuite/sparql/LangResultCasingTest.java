@@ -43,6 +43,7 @@ class LangResultCasingTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI LANG_TAG_CASE = VF.createIRI(CONFIG.NAMESPACE, "sail.langTagCase");
 	private static final String PREFIX = "PREFIX ex: <urn:lang-test:>\n";
+	private static final String LANG_TAG_CASE_PROPERTY = "org.eclipse.rdf4j.query.langTagCase";
 
 	private enum Store {
 		MEMORY,
@@ -241,6 +242,37 @@ class LangResultCasingTest {
 						.satisfies(row -> assertTag(row, "tag", "fr-ca"));
 				assertThat(select(defaults, projection.formatted("fr-CA"))).isEmpty();
 			} finally {
+				bcp47Repository.shutDown();
+				defaultRepository.shutDown();
+			}
+		});
+	}
+
+	@TestFactory
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	Stream<DynamicTest> systemPropertyOverridesTheCasingOfEveryRepository() {
+		return eachStore(store -> {
+			var bcp47Repository = repository(store, "BCP47");
+			var defaultRepository = repository(store);
+			String previous = System.getProperty(LANG_TAG_CASE_PROPERTY);
+			try (var bcp47 = bcp47Repository.getConnection(); var defaults = defaultRepository.getConnection()) {
+				String query = "SELECT (LANG(?v) AS ?tag) WHERE { VALUES ?v { \"x\"@FR-ca } FILTER(LANG(?v) = \"%s\") }";
+				for (var connection : List.of(bcp47, defaults)) {
+					System.setProperty(LANG_TAG_CASE_PROPERTY, "BCP47");
+					assertThat(select(connection, query.formatted("fr-CA")))
+							.singleElement()
+							.satisfies(row -> assertTag(row, "tag", "fr-CA"));
+					System.setProperty(LANG_TAG_CASE_PROPERTY, "LOWERCASE");
+					assertThat(select(connection, query.formatted("fr-ca")))
+							.singleElement()
+							.satisfies(row -> assertTag(row, "tag", "fr-ca"));
+				}
+			} finally {
+				if (previous == null) {
+					System.clearProperty(LANG_TAG_CASE_PROPERTY);
+				} else {
+					System.setProperty(LANG_TAG_CASE_PROPERTY, previous);
+				}
 				bcp47Repository.shutDown();
 				defaultRepository.shutDown();
 			}

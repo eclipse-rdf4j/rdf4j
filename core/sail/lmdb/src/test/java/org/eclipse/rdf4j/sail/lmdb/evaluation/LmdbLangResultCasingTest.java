@@ -34,6 +34,8 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -93,6 +95,47 @@ class LmdbLangResultCasingTest {
 					.containsExactlyInAnyOrder(vf.createLiteral("zh-Hans"), vf.createLiteral("fr-CA"));
 		} finally {
 			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"false, BCP47, LOWERCASE, zh-Hans",
+			"true, BCP47, LOWERCASE, zh-Hans",
+			"false, lowercase, BCP47, zh-hans",
+			"true, lowercase, BCP47, zh-hans" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void systemPropertyOverridesTheConfiguredCase(boolean nativeEnabled, String property, LangTagCase configured,
+			String expected, @TempDir Path dataDir) {
+		String previous = System.setProperty("org.eclipse.rdf4j.query.langTagCase", property);
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEnabled);
+		config.setLangTagCase(configured);
+		var repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
+		try (var connection = repository.getConnection()) {
+			var vf = SimpleValueFactory.getInstance();
+			connection.add(vf.createIRI("urn:test:s"), vf.createIRI("urn:test:p"),
+					vf.createLiteral("match", "zh-HANS"));
+			connection.add(vf.createIRI("urn:test:t"), vf.createIRI("urn:test:p"), vf.createLiteral("other", "fr-ca"));
+			var query = connection.prepareTupleQuery("""
+					SELECT (LANG(?v) AS ?tag) WHERE {
+					  ?s <urn:test:p> ?v .
+					  FILTER(LANG(?v) = "%s")
+					}
+					""".formatted(expected));
+			if (nativeEnabled) {
+				assertThat(query.explain(Explanation.Level.Timed).toString())
+						.contains("plannedExecutionEngine=lmdb-native", "nativeExecutionPath=batch");
+			}
+			assertThat(QueryResults.asList(query.evaluate()))
+					.extracting(row -> row.getValue("tag"))
+					.containsExactly(vf.createLiteral(expected));
+		} finally {
+			repository.shutDown();
+			if (previous == null) {
+				System.clearProperty("org.eclipse.rdf4j.query.langTagCase");
+			} else {
+				System.setProperty("org.eclipse.rdf4j.query.langTagCase", previous);
+			}
 		}
 	}
 
