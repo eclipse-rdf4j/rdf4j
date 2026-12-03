@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -185,7 +186,11 @@ class NativeSubqueryNullWritebackTest {
 		}
 		var strategy = new LmdbNativeEvaluationStrategy(memory, null, null, 0L, new EvaluationStatistics(), false)
 				.forWorker(memory);
-		var nativeStep = LmdbNativeAggregateCompiler.tryCompile(expression, context, strategy, memory);
+		// The marker is a runtime graph variable on a hand-built pattern with no GRAPH node and no dataset;
+		// NativeContextSelection.supports admits that only under the guard NativeGraphFusion installs for a fused
+		// GRAPH selector. This test supplies no invocation binding for the marker, so no alias can reach it.
+		var nativeStep = NativeContextSelection.withGuardedSelectors(Set.of("marker"),
+				() -> LmdbNativeAggregateCompiler.tryCompile(expression, context, strategy, memory));
 		assertNotNull(nativeStep,
 				"the normal compiler must admit the exact composition before any native result claim");
 		assertTrue(nativeStep instanceof LmdbNativePhysicalPlan);
@@ -207,7 +212,8 @@ class NativeSubqueryNullWritebackTest {
 		assertEquals(1, aggregateExpected.size());
 		assertEquals(expected.size(),
 				((org.eclipse.rdf4j.model.Literal) aggregateExpected.getFirst().getValue("rows")).intValue());
-		var aggregateStep = LmdbNativeAggregateCompiler.tryCompile(aggregateRoot, context, strategy, memory);
+		var aggregateStep = NativeContextSelection.withGuardedSelectors(Set.of("marker"),
+				() -> LmdbNativeAggregateCompiler.tryCompile(aggregateRoot, context, strategy, memory));
 		if (aggregateStep == null) {
 			aggregateStep = strategy.precompileRuntimeSubtree(aggregateRoot, context);
 		}

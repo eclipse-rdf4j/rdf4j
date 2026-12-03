@@ -49,6 +49,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.Projectio
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -143,8 +144,14 @@ class NativeNestedSelectInvocationScopeTest {
 		BindingSet lowered = ProjectionQueryEvaluationStep.withInheritedGraphInput(inner, values,
 				new QueryEvaluationContext.Minimal((Dataset) null));
 		assertTrue(GraphFrameBindings.isSupplied(lowered, "privateGraph"));
+		// A lowered NAMED pattern whose graph is a runtime variable is admitted natively only when the selection
+		// proves every graph the variable can take is an ordinary resource (NativeContextSelection.supports);
+		// with no dataset a default-graph alias could arrive and needs the GRAPH node's two-branch guard.
+		SimpleDataset namedGraphs = new SimpleDataset();
+		namedGraphs.addNamedGraph(G);
+		namedGraphs.addNamedGraph(OTHER);
 		assertParity(root, List.of(VF.createStatement(A, P, O, G), VF.createStatement(B, P, O, OTHER)),
-				lowered, typed, 1L, false, true, true);
+				lowered, typed, 1L, 1, true, true, namedGraphs);
 	}
 
 	@ParameterizedTest(name = "LATERAL, typed={0}")
@@ -369,8 +376,13 @@ class NativeNestedSelectInvocationScopeTest {
 
 	private static void assertParity(TupleExpr root, List<Statement> data, BindingSet input, boolean typed,
 			long result, int expectedRows, boolean summary, boolean completeRoot) {
+		assertParity(root, data, input, typed, result, expectedRows, summary, completeRoot, null);
+	}
+
+	private static void assertParity(TupleExpr root, List<Statement> data, BindingSet input, boolean typed,
+			long result, int expectedRows, boolean summary, boolean completeRoot, Dataset dataset) {
 		var source = new Source(data);
-		var context = new QueryEvaluationContext.Minimal((Dataset) null);
+		var context = new QueryEvaluationContext.Minimal(dataset);
 		var ordinary = new DefaultEvaluationStrategy(source,
 				(org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver) null);
 		List<BindingSet> expected;

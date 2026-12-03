@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.LEFTJOIN_REPLAY_ENABLED;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.LEFTJOIN_REPLAY_MATERIALIZATIONS;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.NULL_CONTEXT_ID;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.memoReadMask;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.slotsOf;
@@ -416,10 +417,13 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					for (int i = 0; i < rightSlots.length; i++) {
 						int slot = rightSlots[i];
 						NativeResultCell summary = row.summaryCell(slot);
+						// An occupied null marker has no RDF term but is a member of the mapping domain.
 						cells[i] = summary != null ? summary
 								: row.slots[slot] == UNKNOWN
 										? NativeResultCell.unbound()
-										: NativeResultCell.term(term(row.slots[slot]));
+										: row.slots[slot] == NULL_CONTEXT_ID
+												? NativeResultCell.presentNull()
+												: NativeResultCell.term(term(row.slots[slot]));
 					}
 					materialized.append(new NativeResultRow(schema, cells));
 				}
@@ -524,6 +528,10 @@ final class LexicalLeftJoinCursor implements RowCursor {
 				// an unbound shared attribute is compatible with every value on the other side
 				continue;
 			}
+			if (leftValue == NULL_CONTEXT_ID) {
+				// A null-valued mapping has no RDF value to conflict with; bindRight replaces it.
+				continue;
+			}
 			if (!term(leftValue).equals(rightValue.value())) {
 				return false;
 			}
@@ -547,12 +555,15 @@ final class LexicalLeftJoinCursor implements RowCursor {
 		for (int i = 0; i < rightSlots.length; i++) {
 			int slot = rightSlots[i];
 			NativeResultCell value = values.cell(i);
+			// A right null is never installed: the ordinary merge omits a right-only null, and a left null is
+			// already present.
 			if (value.kind() == NativeResultCell.Kind.LEXICAL_SUMMARY) {
 				row.bindSummary(slot, value);
 			} else if (value.state() == NativeResultCell.State.BOUND) {
 				row.requireRdfTerm(slot);
-				if (row.slots[slot] != UNKNOWN) {
-					if (!term(row.slots[slot]).equals(value.value())) {
+				long current = row.slots[slot];
+				if (current != UNKNOWN && current != NULL_CONTEXT_ID) {
+					if (!term(current).equals(value.value())) {
 						row.rollback(mark);
 						activeMark = -1;
 						return false;
@@ -564,7 +575,13 @@ final class LexicalLeftJoinCursor implements RowCursor {
 					if (id == UNKNOWN) {
 						throw new QueryEvaluationException("Replayed RDF term has no native term authority");
 					}
-					row.bind(slot, id);
+					if (current == UNKNOWN) {
+						row.bind(slot, id);
+					} else if (!row.bindReturnedTerm(slot, id)) {
+						row.rollback(mark);
+						activeMark = -1;
+						return false;
+					}
 				}
 			}
 		}

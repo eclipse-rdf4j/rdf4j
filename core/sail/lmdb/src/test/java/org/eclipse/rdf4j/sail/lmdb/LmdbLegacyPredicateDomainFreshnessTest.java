@@ -29,11 +29,14 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Statement;
@@ -127,6 +130,7 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 			LmdbStore store = new LmdbStore(copy.toFile(), config);
 			SailRepository repository = new SailRepository(store);
 			repository.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				assertEquals(LmdbStoreFormat.LEGACY_VERSION, store.getFormat().getVersion());
 				assertFalse(store.isNativeQueryEngineEnabled(), "the original profile uses the ordinary strategy");
@@ -144,8 +148,9 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 				long predicateId = values.getId(predicate);
 				assertTrue(predicateId != LmdbValue.UNKNOWN_ID, "predicate ID is read from the actual dictionary");
 				TripleStore triples = store.getBackingStore().getTripleStore();
-				Optional<RdfTermDomain> domain = triples.getKnownRdfTermDomain(predicateId);
-				Optional<RdfTermDomain> persisted = triples.getPersistedRdfTermDomain(predicateId);
+				Optional<RdfTermDomain> domain = inPinnedView(store, () -> triples.getKnownRdfTermDomain(predicateId));
+				Optional<RdfTermDomain> persisted = inPinnedView(store,
+						() -> triples.getPersistedRdfTermDomain(predicateId));
 				List<String> observations = new ArrayList<>();
 				observations.add("schema\tlegacy-predicate-domain-freshness-v1");
 				observations.add("inline\t" + inline);
@@ -222,6 +227,7 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 			LmdbStore store = new LmdbStore(copy.toFile(), config);
 			SailRepository repository = new SailRepository(store);
 			repository.init();
+			LmdbTestUtil.awaitPostReadyInitialization(store, 60, TimeUnit.SECONDS);
 			try (RepositoryConnection connection = repository.getConnection()) {
 				assertEquals(LmdbStoreFormat.LEGACY_VERSION, store.getFormat().getVersion());
 				assertTrue(connection.hasStatement(subject, predicate, expected, false));
@@ -257,6 +263,7 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 		LmdbStore first = new LmdbStore(directory.toFile(), config);
 		SailRepository repository = new SailRepository(first);
 		repository.init();
+		LmdbTestUtil.awaitPostReadyInitialization(first, 60, TimeUnit.SECONDS);
 		RdfTermDomain before;
 		try (RepositoryConnection connection = repository.getConnection()) {
 			assertCurrentCapabilities(first, config);
@@ -277,6 +284,7 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 		LmdbStore second = new LmdbStore(directory.toFile(), config);
 		repository = new SailRepository(second);
 		repository.init();
+		LmdbTestUtil.awaitPostReadyInitialization(second, 60, TimeUnit.SECONDS);
 		try (RepositoryConnection connection = repository.getConnection()) {
 			assertCurrentCapabilities(second, config);
 			RdfTermDomain after = known(second, predicate).orElseThrow();
@@ -308,9 +316,27 @@ class LmdbLegacyPredicateDomainFreshnessTest {
 		assertEquals(config.getOrderedNumericIds(), format.usesOrderedNumericIds());
 	}
 
-	private static Optional<RdfTermDomain> known(LmdbStore store, IRI predicate) throws IOException {
+	private static Optional<RdfTermDomain> known(LmdbStore store, IRI predicate) throws Exception {
 		ValueStore values = (ValueStore) store.getBackingStore().getValueFactory();
-		return store.getBackingStore().getTripleStore().getKnownRdfTermDomain(values.getId(predicate));
+		TripleStore triples = store.getBackingStore().getTripleStore();
+		return inPinnedView(store, () -> triples.getKnownRdfTermDomain(values.getId(predicate)));
+	}
+
+	/**
+	 * Domain authority of a paired owner is served only inside a pinned planning view of one paired snapshot, and only
+	 * after the post-ready worker has published it; the callers wait for that worker first.
+	 */
+	private static <T> T inPinnedView(LmdbStore store, Callable<T> read) throws Exception {
+		LmdbSailStore backing = store.getBackingStore();
+		LmdbEstimatorRuntime runtime = ((LmdbEvaluationStatistics) store.getSailStore().getEvaluationStatistics())
+				.estimatorRuntime();
+		try (LmdbSailStore.DatasetAdmission view = backing.beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null)) {
+			view.view().requireDictionaryTermSnapshot();
+			try (TripleStore.PlanningReadPin ignored = runtime.pinPlanningReads(view.view().tripleTxn(),
+					view.view().valueSnapshot())) {
+				return read.call();
+			}
+		}
 	}
 
 	private static boolean admits(RdfTermDomain domain, Value value) {

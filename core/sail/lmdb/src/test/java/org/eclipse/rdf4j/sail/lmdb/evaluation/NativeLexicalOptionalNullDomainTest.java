@@ -102,14 +102,22 @@ class NativeLexicalOptionalNullDomainTest {
 		}
 		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false)
 				.forWorker(source);
+		// The marker is a runtime graph variable on a hand-built pattern with no GRAPH node and no dataset;
+		// NativeContextSelection.supports admits that only under the guard NativeGraphFusion installs for a fused
+		// GRAPH selector. This test supplies no invocation binding for the marker, so no alias can reach it.
 		NativeGroupStep compiled = assertInstanceOf(NativeGroupStep.class,
-				LmdbNativeAggregateCompiler.tryCompile(owner, context, strategy, source));
+				NativeContextSelection.withGuardedSelectors(Set.of("marker"),
+						() -> LmdbNativeAggregateCompiler.tryCompile(owner, context, strategy, source)));
 		LeftJoinPlan plan = assertInstanceOf(LeftJoinPlan.class, compiled.arg);
 		assertNotNull(plan.lexicalSharedSlots,
 				"the UNION closing SELECT naturally admits independent lexical materialization");
 		assertNull(plan.lexicalProblemSlots,
 				"the materialized route is distinct from a lexical-frame correlated OPTIONAL");
-		RowState row = new RowState(compiled.source, compiled.layout, EmptyBindingSet.getInstance());
+		// The compiled plan's own source is the compile-scoped carrier; one invocation reads through an
+		// evaluation-scoped source that owns the term authority and interner the replay needs.
+		SyntheticValueSource evaluation = SyntheticValueSource.forEvaluation(source);
+		evaluation.executionContext().initializeQueryBase(EmptyBindingSet.getInstance());
+		RowState row = new RowState(evaluation, compiled.layout, EmptyBindingSet.getInstance());
 		assertTrue(LmdbNativeAggregateCompiler.initializeRow(row, row.base, row.source, row.layout));
 		int openedBefore = source.opened;
 		List<Map<String, Value>> actual = new ArrayList<>();
@@ -126,9 +134,7 @@ class NativeLexicalOptionalNullDomainTest {
 			assertTrue(row.view.isEmpty(), "actual scope marks restore the entry mapping after cursor close");
 		} finally {
 			row.closeDecodedInputs();
-			if (compiled.source instanceof SyntheticValueSource synthetic) {
-				synthetic.executionContext().close();
-			}
+			evaluation.executionContext().close();
 		}
 		assertEquals(source.opened, source.closed);
 	}

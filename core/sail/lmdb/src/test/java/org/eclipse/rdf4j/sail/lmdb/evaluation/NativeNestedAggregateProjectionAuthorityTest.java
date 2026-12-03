@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ProjectionQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -152,10 +153,16 @@ class NativeNestedAggregateProjectionAuthorityTest {
 				new QueryEvaluationContext.Minimal((Dataset) null));
 		assertEquals(graph, lowered.getValue("privateGraph"));
 		assertTrue(GraphFrameBindings.isSupplied(lowered, "privateGraph"));
+		// A lowered NAMED pattern whose graph is a runtime variable is admitted natively only when the selection
+		// proves every graph the variable can take is an ordinary resource (NativeContextSelection.supports);
+		// with no dataset a default-graph alias could arrive and needs the GRAPH node's two-branch guard.
+		SimpleDataset namedGraphs = new SimpleDataset();
+		namedGraphs.addNamedGraph(graph);
+		namedGraphs.addNamedGraph(other);
 		assertParity(root, List.of(VF.createStatement(SUBJECT, PREDICATE, OBJECT, graph),
 				VF.createStatement(VF.createIRI("urn:nested-origin:other"), PREDICATE,
 						VF.createIRI("urn:wrong-long-object"), other)),
-				input, false, typed, true, 6, false, false, true);
+				input, false, typed, true, 6, false, false, true, namedGraphs);
 	}
 
 	private static TupleExpr parse(String query) {
@@ -174,6 +181,13 @@ class NativeNestedAggregateProjectionAuthorityTest {
 	private static void assertParity(TupleExpr root, List<Statement> data, MapBindingSet supplied, boolean metadataOnly,
 			boolean typed, boolean summary, int expectedLength, boolean fullCat, boolean failedTarget,
 			boolean physical) {
+		assertParity(root, data, supplied, metadataOnly, typed, summary, expectedLength, fullCat, failedTarget,
+				physical, null);
+	}
+
+	private static void assertParity(TupleExpr root, List<Statement> data, MapBindingSet supplied, boolean metadataOnly,
+			boolean typed, boolean summary, int expectedLength, boolean fullCat, boolean failedTarget,
+			boolean physical, Dataset dataset) {
 		var source = new LmdbNativeRepeatedStatementTermRoleTest.MemorySource(data, EXTERNAL);
 		BindingSet input = metadataOnly ? BindingSetOrigin.optimizationInput(supplied)
 				: BindingSetOrigin.requestInput(supplied);
@@ -216,7 +230,7 @@ class NativeNestedAggregateProjectionAuthorityTest {
 		var strategy = new LmdbNativeEvaluationStrategy(source, null, null, 0L, new EvaluationStatistics(), false)
 				.forWorker(source);
 		var compiled = LmdbNativeAggregateCompiler.tryCompile(root,
-				new QueryEvaluationContext.Minimal((Dataset) null), strategy, source);
+				new QueryEvaluationContext.Minimal(dataset), strategy, source);
 		assertNotNull(compiled, "the real nested aggregate admits a native component without forcing a strategy");
 		NativeResultStep nativeStep = assertInstanceOf(NativeResultStep.class, compiled);
 		assertEquals(physical, nativeStep.requiresPhysicalResults(),
