@@ -167,4 +167,9 @@ export class IndexedGraphGl {
     gl.deleteBuffer(this.colors);
     gl.deleteProgram(this.program);
   }
+  /** Dispose, and give the context back to the browser. For a canvas that will not be drawn on again. */
+  release() {
+    this.dispose();
+    this.gl.getExtension?.("WEBGL_lose_context")?.loseContext?.();
+  }
 }

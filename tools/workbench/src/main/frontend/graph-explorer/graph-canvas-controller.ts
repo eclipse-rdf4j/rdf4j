@@ -55,7 +55,7 @@ export type LargeGraphProps = {
 
 /** The note in the corner of the large canvas. */
 export function largeGraphHint(nodes: number, arranging: boolean) {
-  return `${nodes.toLocaleString()} nodes · ${arranging ? "Arranging…" : "Zoom in or select a node for labels"}`;
+  return `${nodes.toLocaleString()} nodes · ${arranging ? "Arranging…" : "Zoom in for cards"}`;
 }
 type Point = { x: number; y: number };
 type Contact = Point & {
@@ -744,8 +744,9 @@ export class CanvasGraph {
   private gestureChange = (event: Event) => {
     event.preventDefault();
     const gesture = event as Event & { scale?: number; clientX?: number; clientY?: number };
+    // A gesture that began over the cards continues from where it is, not from its start.
     const scale = gesture.scale ?? 1,
-      previous = this.gestureScale ?? 1;
+      previous = this.gestureScale ?? scale;
     this.gestureScale = scale;
     const r = this.overlay.getBoundingClientRect();
     this.viewportMoved(
@@ -1012,6 +1013,8 @@ export class CanvasGraph {
     this.overlay.removeEventListener("gesturechange", this.gestureChange);
     this.overlay.removeEventListener("gestureend", this.gestureEnd);
     this.canvas.removeEventListener("webglcontextlost", this.contextLost);
-    this.gl?.dispose();
+    // The canvas leaves the document for good: every change between dots and cards would otherwise leave a context
+    // behind until the browser collects it, and a browser allows only a few.
+    this.gl?.release();
   }
 }

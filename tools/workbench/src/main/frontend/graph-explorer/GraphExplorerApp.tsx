@@ -83,6 +83,7 @@ import { explorePageUrl, fetchNamespaces, graphEndpoint, queryPageUrl, queryRepo
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -110,6 +111,8 @@ import {
   wheelTransform,
   isApplePlatform,
 } from "./graph-viewport";
+import { DOT_VIEW_BELOW_ZOOM, canvasDotView } from "./graph-canvas-mode.ts";
+import { CARD_CULL_NODES, boxInWindow, linkInWindow, rectContains, viewWorldRect } from "./graph-card-window.ts";
 import {
   sparqlNodeId,
   sparqlTermFromNodeId,
@@ -197,13 +200,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     current, analyzeCollections(current), { ...collectionSettingsRef.current, showValues: valuesVisible },
   ).graph, []);
   const drawnGraph = collectionProjection.graph;
-  const largeGraph = drawnGraph.nodes.length >= LARGE_GRAPH_NODES;
-  // Type links to a class with many instances are not drawn; they appear for the cards pointed at or selected.
-  const classLinks = useMemo(
-    () => (largeGraph ? { graph: drawnGraph, collapsed: [] as GraphEdge[] } : withCollapsedClassLinks(drawnGraph)),
-    [drawnGraph, largeGraph],
-  );
-  const shownGraph = classLinks.graph;
+  /** Costs of layout and data that follow the size of the graph, whichever way it is drawn (see `LARGE_GRAPH_NODES`). */
+  const manyNodes = drawnGraph.nodes.length >= LARGE_GRAPH_NODES;
   const {
     policy: labelPolicy, localChanges: labelPolicyChanges, followsPreferences: labelPolicyFollowsPreferences, updateLanguages,
     updateProperties, resetLanguages, resetProperties, restorePolicy, revertPolicy,
@@ -338,6 +336,33 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const canvasWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<SVGSVGElement | null>(null);
   const graphLayerRef = useRef<SVGGElement | null>(null);
+  // Dots or cards: the zoom decides (graph-canvas-mode.ts). What is shown now is kept for the band between the two
+  // thresholds, and for a layout animation or drag, which ends in the renderer it began in.
+  const dotViewRef = useRef(false);
+  const canvasView = {
+    previous: dotViewRef.current, zoom: transform.k, drawnNodes: drawnGraph.nodes.length,
+    hold: isLayoutAnimating || draggingNodeId !== null || isLargeGraphDragging,
+    awaitingLayout: layoutIntentRef.current?.mode === "replace",
+  };
+  const dotView = canvasDotView(canvasView);
+  dotViewRef.current = dotView;
+  /** The view a zoom would give, for a gesture that has not reached React's state yet. */
+  const dotViewAtRef = useRef<(zoom: number) => boolean>(() => false);
+  dotViewAtRef.current = zoom => canvasDotView({ ...canvasView, previous: dotView, zoom });
+  // Type links to a class with many instances are not drawn; they appear for the cards pointed at or selected.
+  const classLinks = useMemo(
+    () => (dotView ? { graph: drawnGraph, collapsed: [] as GraphEdge[] } : withCollapsedClassLinks(drawnGraph)),
+    [drawnGraph, dotView],
+  );
+  const shownGraph = classLinks.graph;
+  // A graph of many cards has only those in view in the document (graph-card-window.ts).
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
+  const canvasSizeRef = useRef(canvasSize);
+  canvasSizeRef.current = canvasSize;
+  const culling = !dotView && drawnGraph.nodes.length >= CARD_CULL_NODES;
+  const cardWindow = useMemo(() => (culling ? viewWorldRect(transform, canvasSize) : null), [culling, transform, canvasSize]);
+  const cardWindowRef = useRef(cardWindow);
+  cardWindowRef.current = cardWindow;
   const graphPanelRef = useRef<HTMLElement | null>(null);
   const contextMenuRef = useRef<HTMLElement | null>(null);
   const detailsCardRef = useRef<HTMLElement | null>(null);
@@ -532,8 +557,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       const sourceGraph = graphRef.current;
       const animationStartedAt = performance.now();
       const viewIsOurs = () => viewportTouchedAtRef.current < animationStartedAt;
-      // The canvas renderer (500+ drawn nodes) jumps; SVG graphs animate, however many values they hide.
-      if (drawCollections(targetGraph, showValuesRef.current).nodes.length >= LARGE_GRAPH_NODES) {
+      // Dots jump (their renderer moves them itself), and so does a graph of many cards; other graphs animate,
+      // however many values they hide.
+      if (dotViewRef.current || drawCollections(targetGraph, showValuesRef.current).nodes.length >= LARGE_GRAPH_NODES) {
         if (options.skipLayout && targetGraph.revision !== sourceGraph.revision) skipLayoutRevisionRef.current = targetGraph.revision;
         if (options.skipLayout) {
           graphRef.current = targetGraph;
@@ -683,6 +709,16 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
             webglRenderRef.current?.();
           });
       }
+      // A zoom that turns cards into dots is shown at once: waiting for the wheel to rest would shrink the cards to
+      // specks first.
+      if (dotViewAtRef.current(next.k) !== dotViewRef.current) {
+        commitInteractiveTransform();
+        return;
+      }
+      // The view has moved past the cards that are in the document: draw the ones it shows now. The idle commit
+      // below still ends the move.
+      const drawn = cardWindowRef.current;
+      if (drawn && !rectContains(drawn, viewWorldRect(next, canvasSizeRef.current, 0))) setTransform(next);
       if (interactiveTransformTimerRef.current !== null) {
         window.clearTimeout(interactiveTransformTimerRef.current);
       }
@@ -1207,6 +1243,60 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     (focusedNodeId && drawnNodeById.has(focusedNodeId) ? focusedNodeId : null) ??
     drawnGraph.nodes[0]?.id ??
     null;
+  /** The cards in the document: all of them, or those in view and the ones the keyboard and pointer hold. */
+  const windowNodes = useMemo(() => {
+    if (!cardWindow) return drawnGraph.nodes;
+    const held = new Set([tabbableNodeId, focusedNodeId, hoveredNodeId, draggingNodeId, contextMenuNodeId]);
+    return drawnGraph.nodes.filter(node => held.has(node.id) ||
+      boxInWindow({ x: node.x ?? 0, y: node.y ?? 0, ...graphNodeSize(node) }, cardWindow));
+  }, [cardWindow, drawnGraph.nodes, tabbableNodeId, focusedNodeId, hoveredNodeId, draggingNodeId, contextMenuNodeId]);
+
+  // The canvas in pixels, for the window of cards. Measured only while cards are left out.
+  useLayoutEffect(() => {
+    const wrap = canvasWrapRef.current;
+    if (!culling || !wrap) return;
+    const measure = () => {
+      const rect = (canvasRef.current ?? wrap).getBoundingClientRect();
+      setCanvasSize(current => (current.width === rect.width && current.height === rect.height
+        ? current : { width: rect.width, height: rect.height }));
+    };
+    measure();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(wrap);
+    return () => observer.disconnect();
+  }, [culling]);
+
+  // One renderer leaves and the other arrives. Selection, the focused node and the open cards are state and stay;
+  // what belonged to the renderer that left goes with it.
+  const canvasHadFocusRef = useRef(false);
+  useEffect(() => {
+    // An element that leaves the document takes the keyboard focus with it and fires nothing: remember where it was.
+    const track = (event: FocusEvent) => {
+      canvasHadFocusRef.current = event.target instanceof Node && Boolean(canvasWrapRef.current?.contains(event.target));
+    };
+    document.addEventListener("focusin", track);
+    return () => document.removeEventListener("focusin", track);
+  }, []);
+  const shownDotViewRef = useRef(dotView);
+  useLayoutEffect(() => {
+    if (shownDotViewRef.current === dotView) return;
+    shownDotViewRef.current = dotView;
+    touchPointersRef.current.clear();
+    pinchRef.current = null;
+    panRef.current = null;
+    doubleTapZoomRef.current = null;
+    backgroundTapRef.current = null;
+    marqueeRef.current = null;
+    nodeDragRef.current = null;
+    gestureScaleRef.current = null;
+    setHoveredNodeId(null);
+    setHoveredEdgeId(null);
+    const wrap = canvasWrapRef.current;
+    if (canvasHadFocusRef.current && wrap && !wrap.contains(document.activeElement)) {
+      wrap.querySelector<HTMLElement | SVGElement>('.large-graph-interactive, .graph-node[tabindex="0"]')?.focus({ preventScroll: true });
+    }
+  }, [dotView]);
 
   // "+N" on a node: links the repository has that are not loaded. Counts come once per node (cached by the explorer).
   const [linkTotals, setLinkTotals] = useState<ReadonlyMap<string, LinkTotal>>(() => new Map());
@@ -1218,10 +1308,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   }, [explorer]);
   const drawnIriKey = useMemo(
     () =>
-      largeGraph
-        ? "" // the canvas renderer draws no badges
+      manyNodes
+        ? "" // a graph of this many nodes draws no badges
         : drawnGraph.nodes.flatMap((node) => (isQueryableResource(node.id) ? [node.id] : [])).join("\n"),
-    [drawnGraph.nodes],
+    [drawnGraph.nodes, manyNodes],
   );
   // The drawn resources whose links are to be counted, each with how far: past the links the graph holds (so loaded
   // links never use up the count), and again once the loaded links reach an earlier count. One "cap id" per line, so
@@ -1348,7 +1438,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     [filterNodes, selectedNodeIds],
   );
   const useWebglRenderer =
-    !largeGraph && webglAvailable && layoutIntentRef.current?.mode !== "expansion" &&
+    !dotView && webglAvailable && layoutIntentRef.current?.mode !== "expansion" &&
     viewMode === "graph" &&
     drawnGraph.nodes.length >= WEBGL_NODE_THRESHOLD;
   const namedGroupBounds = useMemo(
@@ -1373,14 +1463,14 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     });
     return connected;
   }, [activeNodeId, drawnGraph.edges, collectionProjection]);
-  const edgeLanes = useMemo(() => largeGraph ? new Map<string, number>() : computeEdgeLanes(shownGraph.edges), [shownGraph.edges, largeGraph]);
+  const edgeLanes = useMemo(() => dotView ? new Map<string, number>() : computeEdgeLanes(shownGraph.edges), [shownGraph.edges, dotView]);
   const edgePorts = useMemo(
-    () => largeGraph ? new Map<string, PointerPosition>() : computeEdgePorts(shownGraph.nodes, shownGraph.edges),
-    [shownGraph.edges, shownGraph.nodes, largeGraph],
+    () => dotView ? new Map<string, PointerPosition>() : computeEdgePorts(shownGraph.nodes, shownGraph.edges),
+    [shownGraph.edges, shownGraph.nodes, dotView],
   );
   const edgeCurves = useMemo(() => {
     const curves = new Map<string, EdgeCurve>();
-    if (largeGraph) return curves;
+    if (dotView) return curves;
     shownGraph.edges.forEach((edge) => {
       const source = drawnNodeById.get(edge.source);
       const target = drawnNodeById.get(edge.target);
@@ -1410,7 +1500,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const stable = stableCurves(curves, previousCurvesRef.current);
     previousCurvesRef.current = stable;
     return stable;
-  }, [edgeBends, edgeRoutes, edgeLanes, edgePorts, shownGraph.edges, drawnNodeById, largeGraph]);
+  }, [edgeBends, edgeRoutes, edgeLanes, edgePorts, shownGraph.edges, drawnNodeById, dotView]);
   const rowPorts = useMemo(() => collectionPortMarkers(shownGraph.edges, edgeCurves), [shownGraph.edges, edgeCurves]);
   /** Collapsed class links of the cards pointed at or selected, drawn straight between the cards. */
   const revealedClassLinks = useMemo(() => {
@@ -1427,13 +1517,13 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   /** RDF 1.2 statements about statements, drawn from their node to the middle of the statement's edge. */
   const statementConnectors = useMemo(
     () =>
-      largeGraph
+      dotView
         ? []
         : (drawnGraph.statementLinks ?? []).flatMap((link) => {
             const curve = statementConnector(link, drawnNodeById, edgeCurves);
             return curve ? [{ link, curve }] : [];
           }),
-    [drawnGraph.statementLinks, edgeCurves, largeGraph, drawnNodeById],
+    [drawnGraph.statementLinks, edgeCurves, dotView, drawnNodeById],
   );
   /** What a click or hover near a line finds: the edges, and each statement's connector standing for the statement. */
   const edgeHitCurves = useMemo(() => {
@@ -1451,11 +1541,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       graph.edges.find((edge) => edge.id === link.statementEdgeId)?.label ?? predicateLabel(link.statementPredicate)
     } ${metadataNodeById.get(link.object)?.label ?? compactTerm(link.object)}`;
   const edgeLabelPlacements = useMemo(() => {
-    if (largeGraph || (isLayoutAnimating && layoutIntentRef.current?.mode !== "expansion") || draggingNodeId) return new Map<string, EdgeLabelPlacement>();
+    if (dotView || (isLayoutAnimating && layoutIntentRef.current?.mode !== "expansion") || draggingNodeId) return new Map<string, EdgeLabelPlacement>();
     return placeEdgeLabels({ nodes: shownGraph.nodes, edges: shownGraph.edges, revision: 0 }, edgeCurves, activeNodeId, showAllEdgeLabels);
   }, [
     activeNodeId,
-    largeGraph,
+    dotView,
     edgeCurves,
     shownGraph.edges,
     shownGraph.nodes,
@@ -1597,7 +1687,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         }
         const moved = new Set(targets.keys());
         for (const id of moved) expansionRepairIdsRef.current.add(id);
-        const svg = graphLayerRef.current && graphSnapshot.nodes.length < LARGE_GRAPH_NODES && moved.size
+        const svg = graphLayerRef.current && moved.size
           ? svgExpansionFrames(graphLayerRef.current, graphSnapshot, moved, new Set(), edgeBends, edgeCurvesRef.current, namedGroupsRef.current) : null;
         const view = {...transformRef.current};
         const anchor = nodeById.get(intent.anchorId);
@@ -1607,7 +1697,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           return n && at ? [{...graphNodeSize(n), ...at}] : [];
         });
         const reveal = anchorAt && boxes.length ? revealBoxesIncrementally(view, anchorAt,
-          targets.get(intent.anchorId) ?? anchorAt, boxes, detailsCardInset()) : view;
+          targets.get(intent.anchorId) ?? anchorAt, boxes, detailsCardInset(), dotViewRef.current ? 0 : DOT_VIEW_BELOW_ZOOM) : view;
         const moveView = view.x !== reveal.x || view.y !== reveal.y || view.k !== reveal.k;
         setIsLayoutAnimating(true);
         stopMotion = animateExpansion(origins, targets, (positions, t) => {
@@ -1788,6 +1878,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
                   targetAnchor,
                   revealBoxes,
                   detailsCardInset(),
+                  // Showing what an expansion added never turns the cards into dots; the person's own zoom does.
+                  dotViewRef.current ? 0 : DOT_VIEW_BELOW_ZOOM,
                 )
               : startTransform;
           animationRunId = animateProgrammaticGraph(
@@ -1935,8 +2027,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const timer = window.setTimeout(() => {
       const current = drawCollections(graphRef.current, showValuesRef.current);
       if (current.revision !== measured.revision) return;
-      // The canvas renderer draws nodes as dots, whatever their labels: a repair would only move them about.
-      if (current.nodes.length >= LARGE_GRAPH_NODES) return;
+      // Many nodes drawn as dots, whatever their labels: a repair would only move them about. It waits for cards.
+      if (dotViewRef.current && current.nodes.length >= LARGE_GRAPH_NODES) return;
       const expansion = lastExpansionRef.current;
       if (expansion?.revision === current.revision) {
         const resizedNodeIds = resizedCards(measured.nodes, current.nodes, measured.badges ?? new Map(),
@@ -1952,7 +2044,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       setLayoutNonce(value => value + 1);
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [metadataNodes, graph.revision, linkTotals, isLayoutComputing, isLayoutAnimating, draggingNodeId, isLargeGraphDragging]);
+  }, [metadataNodes, graph.revision, linkTotals, isLayoutComputing, isLayoutAnimating, draggingNodeId, isLargeGraphDragging, dotView]);
 
   // When the canvas changes size (a narrower window turns the card into a sheet over the canvas, full screen, a side
   // panel), the node shown in the card moves out from under it again, as it does when the card opens.
@@ -3261,14 +3353,15 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       { width: GRAPH_WIDTH, height: GRAPH_HEIGHT },
     );
     applyInteractiveTransform(wheelTransform(transformRef.current, event, focalPoint,
-      Math.min(rect.width / GRAPH_WIDTH, rect.height / GRAPH_HEIGHT), largeGraph ? 0.001 : undefined,
+      Math.min(rect.width / GRAPH_WIDTH, rect.height / GRAPH_HEIGHT), undefined,
       { wheelZooms: zoomOnScroll }));
   };
   gestureHandlerRef.current = (event) => {
     const svg = canvasRef.current;
     if (!svg) return;
     const scale = event.scale ?? 1;
-    const previous = gestureScaleRef.current ?? 1;
+    // A gesture that began over the other renderer continues from where it is, not from its start.
+    const previous = gestureScaleRef.current ?? scale;
     gestureScaleRef.current = scale;
     const rect = svg.getBoundingClientRect();
     zoomAt(
@@ -3291,7 +3384,6 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       transformRef.current,
       factor,
       focalPoint,
-      largeGraph ? 0.001 : undefined,
     );
     if (interactive) {
       applyInteractiveTransform(next);
@@ -3542,7 +3634,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
    */
   const edgeAt = (clientX: number, clientY: number) => {
     const svg = canvasRef.current;
-    if (!svg || largeGraph) return null;
+    if (!svg || dotView) return null;
     const rect = svg.getBoundingClientRect();
     const viewport = { width: GRAPH_WIDTH, height: GRAPH_HEIGHT };
     const point = clientPointToViewport(clientX, clientY, rect, viewport);
@@ -4129,7 +4221,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     invalidateAsyncRequests();
     pushHistory();
     requestedLayoutRef.current = {mode};
-    if (mode === 'network' && !selection && !largeGraph && linkTotals.size) {
+    if (mode === 'network' && !selection && !manyNodes && linkTotals.size) {
       const widths = new Map<string, number>();
       for (const {id} of drawnGraph.nodes) {
         const badge = visibleMoreText(id);
@@ -4695,7 +4787,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     nodes={metadataNodeById}
                     headId={inspectorNode.id}
                     expanded={expandedCollections.has(inspectorNode.id)}
-                    overview={largeGraph}
+                    overview={dotView || manyNodes}
                     connected={connectedCollections.has(inspectorNode.id)}
                     loading={isQuerying}
                     canLoad={!inspectorContinuationBlocked && isQueryableResource(collectionAnalysis.collections.get(inspectorNode.id)?.continuationId ?? "")}
@@ -4710,7 +4802,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 ) : null}
               </NodeDetailsCard>
             ) : null}
-            {largeGraph ? <LargeGraphCanvas
+            {dotView ? <LargeGraphCanvas
               expansionFrameRef={canvasExpansionFrameRef}
               expansionRevision={layoutIntentRef.current?.mode === "expansion" ? layoutIntentRef.current.revision : lastExpansionRef.current?.revision}
               graph={drawnGraph} transform={transform} selected={selectedNodeIds} focused={focusedNodeId}
@@ -5100,6 +5192,11 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 {shownGraph.edges.map((edge) => {
                   const curve = edgeCurves.get(edge.id);
                   if (!curve) return null;
+                  if (cardWindow) {
+                    const source = drawnNodeById.get(edge.source), target = drawnNodeById.get(edge.target);
+                    if (source && target && !linkInWindow({ x: source.x ?? 0, y: source.y ?? 0 },
+                      { x: target.x ?? 0, y: target.y ?? 0 }, cardWindow)) return null;
+                  }
                   const touchesActive = edgeTouchesResource(edge, activeNodeId);
                   const touchesSelection = hasSelectionCriteria && (selectedNodeIds.has(edge.sourceRow?.memberId ?? edge.source) || selectedNodeIds.has(edge.targetRow?.memberId ?? edge.target));
                   const onPath = Boolean(pathHighlight?.edgeIds.has(edge.id));
@@ -5146,7 +5243,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     <circle cx={curve.end.x} cy={curve.end.y} r="3.5" />
                   </g>
                 ))}
-                {drawnGraph.nodes.map((node) => (
+                {windowNodes.map((node) => (
                   <NodeView
                     key={node.id}
                     node={node}

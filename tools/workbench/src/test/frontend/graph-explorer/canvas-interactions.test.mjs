@@ -162,7 +162,7 @@ test("label hydration during a drag preserves the current pointer-driven coordin
 
 test("the large canvas says when its nodes are still being arranged", () => {
   assert.equal(largeGraphHint(50000, true), "50,000 nodes · Arranging…");
-  assert.equal(largeGraphHint(50000, false), "50,000 nodes · Zoom in or select a node for labels");
+  assert.equal(largeGraphHint(50000, false), "50,000 nodes · Zoom in for cards");
 });
 
 const mouse = (x, y, modifiers = {}) => ({ pointerId: 1, pointerType: "mouse", button: 0, x, y,

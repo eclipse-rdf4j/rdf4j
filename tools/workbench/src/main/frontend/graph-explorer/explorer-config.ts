@@ -74,5 +74,10 @@ export const EXPAND_PAGE_LIMIT = 25;
 /** Above this many drawn nodes, nodes have no drop shadow: repainting hundreds of shadows makes the canvas lag. */
 export const SHADOW_NODE_LIMIT = 150;
 
-/** From this many drawn nodes the canvas renderer (dots, straight edges, labels on zoom) replaces the SVG one. */
+/**
+ * From this many drawn nodes a graph is a large one, whichever way it is drawn (the zoom chooses between cards and
+ * dots: `graph-canvas-mode.ts`). What costs per node or link in layout and data is left out: links are not routed
+ * around cards, lists are summary cards without rows, links not yet loaded are not counted, and layouts are not
+ * animated. A large graph that awaits its first layout is drawn as dots.
+ */
 export const LARGE_GRAPH_NODES = 500;

@@ -89,5 +89,6 @@ Touch devices and windows ≤ 900px get the Workbench's 44px control height. `pr
 ## Large-graph canvas
 
 `graph-canvas-controller.ts` reads `--graph-explorer-canvas-*` (edge, node, label plate, group, labels, selection)
-from the island at draw time and passes the edge and node colours into the WebGL layer, so the 500+ node renderer
-follows the theme too; the WebGL edge layer of 180–499 node graphs reads the same edge and node tokens.
+from the island at draw time and passes the edge and node colours into the WebGL layer, so the dot renderer (shown
+below 20 % zoom, and for graphs above 2,000 drawn nodes) follows the theme too; the WebGL edge layer under the cards
+of graphs from 180 nodes reads the same edge and node tokens.

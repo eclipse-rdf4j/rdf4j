@@ -563,7 +563,7 @@ function projectionTopology(
       if (!previous || headId < previous.headId) memberRows.set(memberId, { headId, memberId, position });
     }
   }
-  // The 500+ node canvas has summary glyphs and an ordered inspector, but no on-canvas rows.
+  // A large graph (500+ nodes) has summary cards and an ordered inspector, but no on-canvas rows, as dots or cards.
   // Decide at the folded size, so thousands of hidden list cells alone never trigger the fallback.
   const standalone = new Set(base.nodes.filter(node => !hiddenNodes.has(node.id)).map(node => node.id));
   for (const id of restoredNodes) standalone.add(id);

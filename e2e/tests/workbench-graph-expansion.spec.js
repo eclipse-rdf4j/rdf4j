@@ -249,8 +249,11 @@ for (const [initial, additions] of [[100, 12], [498, 1], [499, 1], [500, 12], [1
             await importMap(page, repository, scenario);
             const expand = page.getByRole('button', { name: 'Expand', exact: true });
             await expect(expand).toBeVisible();
+            // The map opens at 75 % zoom: cards, however many there are, up to the limit above which it is always dots.
+            const cards = initial + additions <= 2000;
             const overlay = page.locator('.large-graph-interactive');
-            if (initial >= 500) await expect.poll(() => overlay.getAttribute('data-frames')).not.toBeNull();
+            if (cards) await expect(node(page, scenario.id(0))).toBeVisible();
+            else await expect.poll(() => overlay.getAttribute('data-frames')).not.toBeNull();
             if (process.env.RDF4J_EXPANSION_WARM_METADATA === '1') {
                 await expect.poll(() => scenario.pending === 0 && scenario.lastResponse > 0 &&
                     Date.now() - scenario.lastResponse >= 300, { timeout: 15000 }).toBe(true);
@@ -274,7 +277,7 @@ for (const [initial, additions] of [[100, 12], [498, 1], [499, 1], [500, 12], [1
             };
             info.annotations.push({ type: 'expansion-timing', description: JSON.stringify(result) });
             console.log(JSON.stringify(result));
-            expect(times.renderer === 'svg').toBe(initial + additions < 500);
+            expect(times.renderer === 'svg').toBe(cards);
             if (initial === 10000 && times.renderer === 'webgl') expect(times.firstMotion).toBeGreaterThan(times.response);
         });
 }
