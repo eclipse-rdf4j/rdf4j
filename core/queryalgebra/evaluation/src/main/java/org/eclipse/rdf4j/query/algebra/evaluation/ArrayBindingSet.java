@@ -441,7 +441,8 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		/** Uses the typed provider's callback-free replay token without changing the capture policy. */
 		@InternalUseOnly
 		public IndexedLayout withOwnedCapture(UnaryOperator<Value> capture, OwnedValueCapturer owner) {
-			return this.capture == null ? new IndexedLayout(template, capture, owner::replayOwnershipToken, true) : null;
+			return this.capture == null ? new IndexedLayout(template, capture, owner::replayOwnershipToken, true)
+					: null;
 		}
 
 		private boolean recognizesReplayOwner(Object owner) {
@@ -507,8 +508,8 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		}
 
 		/**
-		 * Prepares an identity projection that takes ownership of its input and removes any unselected slots.
-		 * The compiled projection supplies distinct valid layout indices in projection order.
+		 * Prepares an identity projection that takes ownership of its input and removes any unselected slots. The
+		 * compiled projection supplies distinct valid layout indices in projection order.
 		 */
 		public Function<BindingSet, ArrayBindingSet> prepareOwnedIdentityProjection(int[] sources) {
 			boolean[] selected = new boolean[template.values.length];
