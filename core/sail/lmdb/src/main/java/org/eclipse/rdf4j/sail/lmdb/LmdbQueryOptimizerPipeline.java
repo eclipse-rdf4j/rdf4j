@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimi
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.UnionScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 @Experimental
@@ -128,7 +129,8 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 				.supportsPureValueFactoryTermConstruction(sourceValueFactory);
 		List<QueryOptimizer> optimizers = new ArrayList<>(List.of(
 				BINDING_ASSIGNER,
-				new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(), sourceValueFactoryIsTrusted),
+				new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(),
+						GraphPreparationSafety.from(tripleSource)),
 				StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER,
 				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted),
 				new RegexAsStringFunctionOptimizer(sourceValueFactory, sourceValueFactoryIsTrusted),

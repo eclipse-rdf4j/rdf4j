@@ -79,7 +79,9 @@ class LmdbGraphWitnessAndSumTest {
 		}
 		assertThat(reference.opens).isEqualTo(96);
 		assertThat(reference.scanned).isEqualTo(9216);
-		assertThat(actual.opens).as("%s existing-graph body opens", operator).isEqualTo(1);
+		// A statement in the body witnesses graph membership, so each selected name is probed by its own context
+		// scan instead of a catalog lookup. The missing name scans no rows.
+		assertThat(actual.opens).as("%s body opens, one per selected name", operator).isEqualTo(2);
 		assertThat(actual.scanned).as("%s source rows scanned", operator).isEqualTo(operator.equals("MINUS") ? 2 : 96);
 	}
 

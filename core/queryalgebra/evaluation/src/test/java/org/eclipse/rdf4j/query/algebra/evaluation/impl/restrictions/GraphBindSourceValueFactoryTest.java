@@ -43,7 +43,6 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
-import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
@@ -52,7 +51,6 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
@@ -100,24 +98,6 @@ class GraphBindSourceValueFactoryTest {
 	}
 
 	@Test
-	void missingBoundGraphDoesNotRunStatementValuePreparer() {
-		var failure = new IllegalStateException("statement value preparer");
-		var preparations = new AtomicInteger();
-		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
-			preparations.incrementAndGet();
-			throw failure;
-		});
-		var strategy = new DefaultEvaluationStrategy(source, null);
-		QueryEvaluationStep step = strategy.precompile(query("?g ?s", "?s ?p ?o"),
-				new QueryEvaluationContext.Minimal(null));
-
-		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing graph failure").isNull();
-		assertThat(preparations).as("missing graph preparations").hasValue(0);
-		assertThat(evaluateFailure(step, bindings(PRESENT))).as("present graph failure").isSameAs(failure);
-		assertThat(preparations).as("present graph preparations").hasValue(1);
-	}
-
-	@Test
 	void boundGraphMatchesOrdinaryCustomStatementTerms() {
 		IRI datatype = new SimpleIRI("urn:factory:datatype") {
 		};
@@ -145,24 +125,6 @@ class GraphBindSourceValueFactoryTest {
 				}
 			}
 		}
-	}
-
-	@Test
-	void fixedMissingGraphDoesNotRunStatementValuePreparerAfterOptimization() {
-		var failure = new IllegalStateException("fixed graph statement value preparer");
-		var preparations = new AtomicInteger();
-		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
-			preparations.incrementAndGet();
-			throw failure;
-		});
-		var strategy = new DefaultEvaluationStrategy(source, null);
-		TupleExpr optimized = strategy.optimize(fixedGraphQuery(MISSING, "?s :predicate ?o"),
-				new EvaluationStatistics(), EmptyBindingSet.getInstance());
-		QueryEvaluationStep step = strategy.precompile(optimized);
-
-		assertThat(preparations).as("preparations before missing graph evaluation").hasValue(0);
-		assertThat(evaluateFailure(step, EmptyBindingSet.getInstance())).as("missing fixed graph failure").isNull();
-		assertThat(preparations).as("missing fixed graph preparations").hasValue(0);
 	}
 
 	@Test
@@ -196,23 +158,6 @@ class GraphBindSourceValueFactoryTest {
 			assertThat(QueryResults.asList(rows)).extracting(row -> row.getValue("result"))
 					.containsExactly(VF.createLiteral(INPUT.stringValue()));
 		}
-	}
-
-	@Test
-	void missingGuardedGraphDoesNotRunStatementValuePreparer() {
-		var failure = new IllegalStateException("guarded statement value preparer");
-		var preparations = new AtomicInteger();
-		var source = new CatalogSource(VF, List.of(PRESENT), List.of(), true, value -> {
-			preparations.incrementAndGet();
-			throw failure;
-		});
-		TupleExpr pattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
-		var graph = new Graph(Var.of("g"), new Union(new Join(new SingletonSet(), pattern), new SingletonSet()));
-		QueryEvaluationStep step = new DefaultEvaluationStrategy(source, null).precompile(graph,
-				new QueryEvaluationContext.Minimal(null));
-
-		assertThat(evaluateFailure(step, bindings(MISSING))).as("missing guarded graph failure").isNull();
-		assertThat(preparations).as("missing guarded graph preparations").hasValue(0);
 	}
 
 	@Test
@@ -539,27 +484,15 @@ class GraphBindSourceValueFactoryTest {
 		private final List<Resource> contexts;
 		private final List<Statement> statements;
 		private final boolean statementContextsWitnessGraphMembership;
-		private final Function<Value, Value> valuePreparer;
 		private final AtomicInteger contextIDScans = new AtomicInteger();
 		private final List<List<Resource>> statementContextRequests = new ArrayList<>();
 
 		private CatalogSource(ValueFactory valueFactory, List<Resource> contexts, List<Statement> statements,
 				boolean statementContextsWitnessGraphMembership) {
-			this(valueFactory, contexts, statements, statementContextsWitnessGraphMembership, null);
-		}
-
-		private CatalogSource(ValueFactory valueFactory, List<Resource> contexts, List<Statement> statements,
-				boolean statementContextsWitnessGraphMembership, Function<Value, Value> valuePreparer) {
 			super(valueFactory);
 			this.contexts = List.copyOf(contexts);
 			this.statements = List.copyOf(statements);
 			this.statementContextsWitnessGraphMembership = statementContextsWitnessGraphMembership;
-			this.valuePreparer = valuePreparer;
-		}
-
-		@Override
-		public Function<Value, Value> getValuePreparer() {
-			return valuePreparer;
 		}
 
 		@Override

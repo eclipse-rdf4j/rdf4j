@@ -70,14 +70,6 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false);
 	}
 
-	/**
-	 * Conservative source-aware variant for callers that only know the factory's construction contract.
-	 */
-	@InternalUseOnly
-	public GraphScopeOptimizer(QueryExecutionPolicy policy, boolean sourceValueFactoryIsTrusted) {
-		this(policy, new GraphPreparationSafety(sourceValueFactoryIsTrusted, false), true);
-	}
-
 	@InternalUseOnly
 	public GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation) {
 		this(policy, preparation, true);

@@ -103,6 +103,7 @@ import org.eclipse.rdf4j.query.algebra.ValueExprTripleRef;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -540,12 +541,17 @@ public class QueryEvaluationUtility {
 				&& valueFactory.getClass().isAnnotationPresent(PureValueFactoryTermConstruction.class);
 	}
 
-	/** Source capabilities used when preparing a GRAPH body before named graph membership is known. */
+	/**
+	 * Source capabilities used when preparing a GRAPH body before named graph membership is known.
+	 * {@code noValuePreparer} also holds for a {@link StatementInputLookup}, which only resolves a statement input as
+	 * part of the physical access.
+	 */
 	@InternalUseOnly
 	public record GraphPreparationSafety(boolean pureValueFactory, boolean noValuePreparer) {
 		public static GraphPreparationSafety from(TripleSource source) {
+			var preparer = source.getValuePreparer();
 			return new GraphPreparationSafety(supportsPureValueFactoryTermConstruction(source.getValueFactory()),
-					source.getValuePreparer() == null);
+					preparer == null || preparer instanceof StatementInputLookup);
 		}
 
 		public static GraphPreparationSafety assumingNoPreparer(boolean pureValueFactory) {

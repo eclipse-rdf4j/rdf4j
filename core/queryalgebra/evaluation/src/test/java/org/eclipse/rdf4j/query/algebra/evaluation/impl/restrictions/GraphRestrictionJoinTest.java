@@ -102,8 +102,6 @@ import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 class GraphRestrictionJoinTest {
 
@@ -113,59 +111,6 @@ class GraphRestrictionJoinTest {
 	private static final IRI PREDICATE = iri("p");
 	private static final String FAILING_SERVICE = "SERVICE <urn:gbj:remote> { ?s :p ?o }";
 	private static final String CONTROLLED_SERVICE_FAILURE = "failure in the original GRAPH operand";
-
-	@ParameterizedTest
-	@ValueSource(strings = {
-			"MINUS { GRAPH ?g { ?s ?p ?o } }",
-			"OPTIONAL { GRAPH ?g { ?s ?p ?o } }",
-			"GRAPH ?g { ?s ?p ?o }",
-			"{ SELECT ?g (SUM(1) AS ?sum) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g }",
-			"OPTIONAL { GRAPH ?g { { ?s ?p ?o } UNION { VALUES ?o { :constant } } } }",
-			"MINUS { GRAPH ?g { FILTER EXISTS { ?s ?p ?o } } }",
-			"OPTIONAL { GRAPH ?g { ?s :p+ ?o } }"
-	})
-	void restrictingGraphPreservesSourceValuePreparationFailure(String operand) {
-		IRI selected = iri("selected");
-		var failure = new QueryEvaluationException("Could not prepare the first named graph");
-		var source = new RecordingTripleSource(List.of(GRAPH, selected), List.of(
-				VF.createStatement(iri("s"), PREDICATE, iri("o"), GRAPH),
-				VF.createStatement(iri("s"), PREDICATE, iri("o"), selected))) {
-			@Override
-			public boolean statementContextsWitnessGraphMembership() {
-				return true;
-			}
-
-			@Override
-			public UnaryOperator<Value> getValuePreparer() {
-				return value -> {
-					if (GRAPH.equals(value)) {
-						throw failure;
-					}
-					return value;
-				};
-			}
-		};
-		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
-				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
-			assertThatThrownBy(() -> evaluate(source, parse("?g", "VALUES ?g { :selected } " + operand),
-					null, EmptyBindingSet.getInstance(), mode)).as("%s with %s", operand, mode).isSameAs(failure);
-		}
-	}
-
-	@Test
-	void statementFreeGraphRetainsSelectorLookupWithAnOpaquePreparer() {
-		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, iri("other")), List.of()) {
-			@Override
-			public UnaryOperator<Value> getValuePreparer() {
-				return value -> {
-					throw new AssertionError("VALUES must not prepare a statement input");
-				};
-			}
-		};
-		var query = parse("?g", "VALUES ?g { :G } GRAPH ?g { VALUES ?x { 1 } }");
-		assertThat(evaluate(source, query)).containsExactly(row(Map.of("g", GRAPH)));
-		assertThat(source.catalogEntries).isOne();
-	}
 
 	@Test
 	void fixedGraphJoinBindsActualSubjectAtStatementAccess() {

@@ -27,7 +27,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
@@ -102,9 +101,7 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 	@Override
 	public Iterable<QueryOptimizer> getOptimizers() {
 		ValueFactory sourceValueFactory = tripleSource.getValueFactory();
-		GraphPreparationSafety preparation = new GraphPreparationSafety(
-				QueryEvaluationUtility.supportsPureValueFactoryTermConstruction(sourceValueFactory),
-				tripleSource.getValuePreparer() == null);
+		GraphPreparationSafety preparation = GraphPreparationSafety.from(tripleSource);
 		boolean sourceValueFactoryIsTrusted = preparation.pureValueFactory();
 		QueryExecutionPolicy policy = strategy.getQueryExecutionPolicy();
 		GraphScopeOptimizer graphScopeOptimizer = new GraphScopeOptimizer(policy, preparation);
