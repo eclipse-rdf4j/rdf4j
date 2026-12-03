@@ -19,7 +19,7 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactPrefixCursor;
-import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ReadView;
 
 /** Exact ordinary-index groups borrowing one pinned transaction and its validated page mapping. */
@@ -36,6 +36,9 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 	private final byte[] rangeLower;
 	private final byte[] rangeUpper;
 	private final long[] quad = new long[4];
+	// Keep the last delivered key intact until a replacement has been read and decoded successfully.
+	private PrefixRunBuffer lastRun = new PrefixRunBuffer();
+	private PrefixRunBuffer nextRun = new PrefixRunBuffer();
 	private ExactPrefixCursor cursor;
 	private byte[] lower;
 	private byte[] stop;
@@ -106,18 +109,21 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 	}
 
 	private boolean advance() throws IOException {
-		PrefixRun run = cursor.next();
-		if (run == null) {
+		if (!cursor.nextInto(nextRun)) {
 			closePinned();
 			return false;
 		}
-		byte[] key = run.representativeKey();
-		index.keyToQuad(ByteBuffer.wrap(key), quad);
-		rowCount = countRunRows ? run.entries() : 1L;
+		ByteBuffer representative = nextRun.key();
+		index.keyToQuad(representative, quad);
+		byte[] key = representative.array();
+		rowCount = countRunRows ? nextRun.entries() : 1L;
 		// Only a prefix of all 0xff bytes has no successor. Sequential pulls otherwise need no resume key.
 		terminalPrefix = key[0] == (byte) 0xff && successorIndex(key, encodedPrefixLength(key)) < 0;
 		pendingSuccessor = terminalPrefix ? null : key;
 		afterCurrent = null;
+		PrefixRunBuffer reusable = lastRun;
+		lastRun = nextRun;
+		nextRun = reusable;
 		emitted++;
 		if (countRunRows) {
 			counted = Math.addExact(counted, rowCount);

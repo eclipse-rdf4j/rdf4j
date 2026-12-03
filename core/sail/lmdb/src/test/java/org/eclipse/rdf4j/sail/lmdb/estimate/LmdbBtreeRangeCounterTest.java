@@ -13,7 +13,9 @@ package org.eclipse.rdf4j.sail.lmdb.estimate;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,6 +33,7 @@ import java.util.function.IntFunction;
 
 import org.eclipse.rdf4j.sail.lmdb.Varint;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -353,6 +356,40 @@ class LmdbBtreeRangeCounterTest {
 	}
 
 	@Test
+	void reusesTheKeyBufferAcrossWideAndShortRunsAndKeepsDetachedKeys(@TempDir Path directory) throws Exception {
+		IntFunction<byte[]> key = ordinal -> ordinal < 4
+				? varintKey(1, Long.MAX_VALUE - 4L + ordinal, 241, 0)
+				: varintKey(ordinal < 8 ? 2 : 3, ordinal, 0, 0);
+		TreeFile tree = writeSingleBranchTree(directory.resolve("data.mdb"), 4, 3, key);
+		try (LmdbDataFile file = new LmdbDataFile(tree.path.toFile(), tree.meta.byteOrder(), PAGE_SIZE);
+				var cursor = new LmdbBtreeRangeCounter(file, tree.meta).prefixRunsExact(tree.db,
+						null, 0, true, null, 0, true, 1, () -> false)) {
+			var destination = new PrefixRunBuffer();
+			assertTrue(cursor.nextInto(destination));
+			assertEquals(4, destination.entries());
+			ByteBuffer reused = destination.key();
+			byte[] first = new byte[reused.remaining()];
+			reused.get(first);
+			assertArrayEquals(key.apply(0), first);
+
+			PrefixRun detached = cursor.next();
+			assertEquals(4, detached.entries());
+			assertArrayEquals(key.apply(4), detached.representativeKey());
+			assertEquals(first.length, reused.position());
+
+			assertTrue(cursor.nextInto(destination));
+			assertSame(reused, destination.key());
+			assertEquals(0, reused.position());
+			byte[] third = new byte[reused.remaining()];
+			reused.get(third);
+			assertArrayEquals(key.apply(8), third);
+			assertEquals(4, destination.entries());
+			assertFalse(cursor.nextInto(destination));
+			assertArrayEquals(key.apply(4), detached.representativeKey());
+		}
+	}
+
+	@Test
 	void exactWalkerRejectsUnsupportedFlagsAndPropagatesCancellation(@TempDir Path directory) throws Exception {
 		TreeFile tree = writeSingleBranchTree(directory.resolve("data.mdb"), 4, 10,
 				LmdbBtreeRangeCounterTest::quadKey);
@@ -402,6 +439,7 @@ class LmdbBtreeRangeCounterTest {
 			var counter = new LmdbBtreeRangeCounter(file, tree.meta);
 			try (var cursor = counter.prefixRunsExact(tree.db, null, 0, true, null, 0, true, 1, () -> false)) {
 				assertThrows(IOException.class, cursor::next);
+				assertThrows(IOException.class, () -> cursor.nextInto(new PrefixRunBuffer()));
 			}
 			LmdbDb wrongDepth = new LmdbDb(tree.db.pad(), 0, 1, tree.db.branchPages(), tree.db.leafPages(),
 					0, tree.db.entries(), tree.db.rootPgno());

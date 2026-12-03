@@ -12,12 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import org.eclipse.rdf4j.http.client.QueryExecutionContext;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.BeforeEach;
@@ -211,6 +213,36 @@ public class LmdbPrefixRunIteratorTest {
 				assertThat(cursor.next()).isTrue();
 				assertThat(cursor.quad()[TripleIndex.OBJ_IDX]).isEqualTo(2288L);
 				assertThat(cursor.next()).isFalse();
+			}
+		}
+	}
+
+	@Test
+	public void exactCountedSeekUsesLastDeliveredPrefixAfterAFailedPull() throws Exception {
+		storeDefaultRows();
+		try (Txn txn = tripleStore.getTxnManager().createReadTxn()) {
+			var plan = tripleStore.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, -1, -1, -1, -1);
+			try (var cursor = tripleStore.getPrefixRuns(txn, plan, -1, -1, -1, -1, true, true)) {
+				assertThat(cursor).isInstanceOf(LmdbExactPrefixRunCursor.class);
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(10L);
+				var walker = StackWalker.getInstance();
+				try (var checked = QueryExecutionContext.activateReplaySafepoint(() -> {
+					if (walker.walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("prefixLength")
+							&& frame.getClassName()
+									.equals(
+											"org.eclipse.rdf4j.sail.lmdb.estimate.LmdbBtreeRangeCounter$ExactWalker")))) {
+						throw new IllegalStateException("Interrupted after copying the next key");
+					}
+				})) {
+					assertThatThrownBy(cursor::next)
+							.isInstanceOf(QueryExecutionContext.ReplaySafepointException.class)
+							.hasRootCauseMessage("Interrupted after copying the next key");
+				}
+				assertThat(cursor.seekTo(10L)).isTrue();
+				assertThat(cursor.next()).isTrue();
+				assertThat(cursor.quad()[TripleIndex.PRED_IDX]).isEqualTo(20L);
+				assertThat(cursor.runRowCount()).isEqualTo(2L);
 			}
 		}
 	}

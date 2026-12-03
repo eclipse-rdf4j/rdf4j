@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactCo
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactPrefixCursor;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactWork;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 
 /**
@@ -317,13 +318,34 @@ final class LmdbBtreeRangeCounter {
 
 		@Override
 		public PrefixRun next() throws IOException {
-			checkCancelled(cancelled);
-			if (!hasSelectedKey()) {
+			int offset = nextNode();
+			if (offset < 0) {
 				return null;
 			}
-			int offset = leaf.nodeOffset(index);
 			int keyLength = leaf.keySizeAt(offset);
 			byte[] representative = new byte[keyLength];
+			long count = readRun(offset, keyLength, representative);
+			return new PrefixRun(representative, count);
+		}
+
+		@Override
+		public boolean nextInto(PrefixRunBuffer destination) throws IOException {
+			int offset = nextNode();
+			if (offset < 0) {
+				return false;
+			}
+			int keyLength = leaf.keySizeAt(offset);
+			long count = readRun(offset, keyLength, destination.storage(keyLength));
+			destination.complete(keyLength, count);
+			return true;
+		}
+
+		private int nextNode() throws IOException {
+			checkCancelled(cancelled);
+			return hasSelectedKey() ? leaf.nodeOffset(index) : -1;
+		}
+
+		private long readRun(int offset, int keyLength, byte[] representative) throws IOException {
 			int keyOffset = leaf.keyOffsetAt(offset);
 			leaf.buffer.get(keyOffset, representative, 0, keyLength);
 			int prefixLength = prefixLength(leaf, keyOffset, keyLength);
@@ -341,7 +363,7 @@ final class LmdbBtreeRangeCounter {
 				index = runEnd;
 				break;
 			} while (hasSelectedKey() && samePrefix(index, representative, prefixLength));
-			return new PrefixRun(representative, count);
+			return count;
 		}
 
 		/** Immediate different successors cost one comparison; longer mixed-leaf runs use a galloping bound. */
