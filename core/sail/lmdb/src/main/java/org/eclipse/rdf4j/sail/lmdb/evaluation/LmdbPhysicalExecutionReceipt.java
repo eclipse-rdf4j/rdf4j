@@ -115,11 +115,24 @@ public final class LmdbPhysicalExecutionReceipt {
 		});
 	}
 
+	/**
+	 * What became of a selected program that no executor reported on: its rows were produced inside the program of an
+	 * enclosing operator (a sort or a DISTINCT that reads the scans itself), or nothing opened it.
+	 */
+	public static final String SELECTION_OUTCOME = "nativeSelectedProgramOutcome";
+
 	private static void audit(TupleExpr owner) {
 		PackedPhysicalStrategy choice = PackedPhysicalStrategy.selected(owner);
-		if (choice == null || !(choice.payload() instanceof LmdbNativeSortPlanning.Program program)
-				|| owner.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE) != null
-				|| owner.getStringMetricActual(OFFER_OUTCOMES) != null) {
+		if (choice == null || owner.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE) != null) {
+			return;
+		}
+		if (!(choice.payload() instanceof LmdbNativeSortPlanning.Program program)) {
+			if (owner.getStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON) == null) {
+				owner.setStringMetricActual(SELECTION_OUTCOME, enclosingExecution(owner, choice));
+			}
+			return;
+		}
+		if (owner.getStringMetricActual(OFFER_OUTCOMES) != null) {
 			return;
 		}
 		TreeMap<String, String> outcomes = new TreeMap<>();
@@ -133,6 +146,25 @@ public final class LmdbPhysicalExecutionReceipt {
 		owner.setStringMetricActual(TelemetryMetricNames.PHYSICAL_FALLBACK_REASON,
 				"all executions used a fallback because the planned sort program was not dispatched; "
 						+ (path == null ? "no native sort reported on this node" : "the native engine ran " + path));
+	}
+
+	/** The nearest enclosing operator that reported an execution; the visit is parent first, so it is settled. */
+	private static String enclosingExecution(TupleExpr owner, PackedPhysicalStrategy choice) {
+		for (QueryModelNode parent = owner.getParentNode(); parent != null; parent = parent.getParentNode()) {
+			String recipe = parent.getStringMetricActual(TelemetryMetricNames.EXECUTED_PHYSICAL_RECIPE);
+			if (recipe != null) {
+				return "rows produced inside " + parent.getClass().getSimpleName() + " " + recipe;
+			}
+		}
+		// No recipe was reported at or above the node. The path the native engine recorded there is what ran.
+		for (QueryModelNode node = owner; node != null; node = node.getParentNode()) {
+			String path = node.getStringMetricActual("nativeExecutionPath");
+			if (path != null) {
+				return "no recipe reported; the native engine ran " + path + " at "
+						+ node.getClass().getSimpleName();
+			}
+		}
+		return "not opened: no executor reported on the selected " + choice.strategy();
 	}
 
 	public static void record(TupleExpr expression, String recipe, String variant, String fallback) {
