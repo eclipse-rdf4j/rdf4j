@@ -788,13 +788,28 @@ public class LmdbNativeCustomAggregateTest {
 	}
 
 	@Test
-	public void unknownCustomAggregateStillErrorsLikeGeneric() {
+	public void unknownCustomAggregateIsUnboundLikeGeneric() {
+		// DISTINCT makes the unregistered IRI an aggregate call. It is an expression error for its group, so only
+		// its own result stays unbound.
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertThat(rows(query, false)).containsExactly("{}");
+		assertThat(rows(query, true)).containsExactly("{}");
+
+		String withCount = PREFIX + "SELECT ?g (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) "
+				+ "(COUNT(?v) AS ?n) WHERE { ?s ex:group ?g ; ex:value ?v . } GROUP BY ?g";
+		assertThat(rows(withCount, false)).isNotEmpty()
+				.allSatisfy(row -> assertThat(row).contains("g=", "n=").doesNotContain("x="));
+		assertSameRows(withCount);
+	}
+
+	@Test
+	public void unknownFunctionOverSolutionsIsUnboundLikeGeneric() {
+		// without DISTINCT the unregistered IRI is an ordinary function call, which fails once per solution
 		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
 				+ "?s ex:value ?v . }";
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, true))
-				.hasMessageContaining("aggregate");
-		org.assertj.core.api.Assertions.assertThatThrownBy(() -> rows(query, false))
-				.hasMessageContaining("aggregate");
+		assertThat(rows(query, false)).hasSizeGreaterThan(1).containsOnly("{}");
+		assertSameRows(query);
 	}
 
 	private static List<BindingSet> evaluate(QueryEvaluationStep step) {
