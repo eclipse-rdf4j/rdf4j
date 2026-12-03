@@ -297,9 +297,18 @@ final class FrontierMappedStatistics {
 						|| scalarEstimate.pointRows() == 0.0d) {
 					return omniEstimate;
 				}
-				return new FrontierLeafEstimate(scalarEstimate.pointRows(),
-						Math.min(omniEstimate.lowerRows(), scalarEstimate.lowerRows()),
-						Math.max(omniEstimate.upperRows(), scalarEstimate.upperRows()),
+				/*
+				 * No lane sampled a witness, and the sketch cannot rule the probe out. The sketch count is an upper
+				 * bound made of whatever else shares its counters, so it only caps the point. The point is what the
+				 * sample design says about rows it did not keep.
+				 */
+				double lower = Math.min(omniEstimate.lowerRows(), scalarEstimate.lowerRows());
+				double upper = Math.max(omniEstimate.upperRows(), scalarEstimate.upperRows());
+				double unwitnessed = omni.unwitnessedRows(probe, scratch);
+				double point = Double.isNaN(unwitnessed)
+						? scalarEstimate.pointRows()
+						: Math.min(scalarEstimate.pointRows(), unwitnessed);
+				return new FrontierLeafEstimate(Math.max(lower, Math.min(upper, point)), lower, upper,
 						Math.min(omniEstimate.confidence(), scalarEstimate.confidence()),
 						"frontier-v2-count-min-supported-omni", FrontierFallbackReason.NONE);
 			}

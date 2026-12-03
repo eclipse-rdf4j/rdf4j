@@ -8668,7 +8668,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 1. Align native ORDER costing with lowering.
 - [x] 2. Independent exact-search oracle for oriented join trees.
 - [x] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
-- [ ] 4. Known-answer suite for the Omni and center estimators.
+- [x] 4. Known-answer suite for the Omni and center estimators.
 - [ ] 5. Honest labels for multiway estimates.
 - [ ] 6. Price alternative leapfrog variable orders.
 - [ ] 7. Bounded Cartesian-prefix bridge candidates.
@@ -8770,6 +8770,20 @@ a tail) for every bound-slot mask with present, absent and repeated VALUES rows,
 once with the worst-case optimal join forced. All agree. The repairs they guard were already in the
 tree, so three temporary mutants, one per repaired behaviour, supplied the red state: each mutant
 fails exactly its own test.
+
+Item 4: `FrontierKnownAnswerEstimatorTest` builds statistics over synthetic statement populations and
+compares the mapped estimators with exact answers from a scan of the same statements, over several
+seeds. On a census (every cell complete) all 6,480 leaf estimates and 540 join estimates are exact. On
+a skewed population of about 34,000 statements with 64 witnesses per cell every exact label is exact,
+every leaf and join interval contains the exact count, sampled leaves have a mean ratio of 1.08 and a
+largest q-error of 2.2, projected distinct counts stay within 1.33 with 256 sketch registers, and center
+joins within 2.8. One path was wrong by two orders of magnitude. When no lane sampled a witness and the
+count-min sketch could not rule the probe out, the leaf estimate took the sketch count as its point.
+That count is collision noise of about rows over sketch width. Probes for one or no statement were
+answered with about 100 rows. The point is now the number of rows the sample design leaves unseen,
+`(1 - p) / p` for the best lane's row inclusion probability `p`, capped by the sketch count. The bounds
+and the confidence are unchanged. The statistics and planner selection of 1,897 LMDB cases has no new
+red case.
 
 Open from item 2:
 

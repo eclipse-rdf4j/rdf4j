@@ -211,6 +211,58 @@ final class FrontierOmniIndex {
 				exact ? FrontierLeafEstimate.Guarantee.EXACT : FrontierLeafEstimate.Guarantee.ESTIMATE);
 	}
 
+	/**
+	 * The rows a probe is expected to match when no lane sampled a witness for it, or NaN when the lanes give no basis
+	 * for one.
+	 *
+	 * <p>
+	 * A sampled lane keeps each row of its smallest cell with a known probability {@code p}. If the probe matched
+	 * {@code m} rows, the lane would have missed all of them with probability {@code (1 - p)^m}. Weighting every
+	 * {@code m} by that probability gives a mean of {@code (1 - p) / p}: next to nothing for a well sampled cell, and
+	 * large for a thinly sampled one. The lanes share their row ranks and are not independent, so only the lane with
+	 * the highest probability is used. If some lane did see a witness, the mean of the lane estimates is the answer.
+	 */
+	double unwitnessedRows(FrontierLeafProbe probe, Scratch scratch) throws IOException {
+		scratch.beginEstimate();
+		try {
+			double rows = 0.0d;
+			for (int plane = 0; plane < FrontierOmniLayout.PLANE_COUNT; plane++) {
+				if ((probe.planeMask() & 1 << plane) == 0) {
+					continue;
+				}
+				double sum = 0.0d;
+				int lanes = 0;
+				double inclusion = 0.0d;
+				double complete = Double.NaN;
+				for (int lane = 0; lane < layout.designLanes() && Double.isNaN(complete); lane++) {
+					LaneEstimate estimate = scanLane(plane, lane, probe, null, scratch);
+					if (!estimate.available) {
+						continue;
+					}
+					if (estimate.exact) {
+						complete = estimate.point;
+						continue;
+					}
+					sum += estimate.point;
+					lanes++;
+					inclusion = Math.max(inclusion, estimate.samplingMode == SamplingMode.BOTTOM_K
+							? bottomKInclusionProbability(estimate.samplingPopulation, estimate.samplingSize, 1.0d)
+							: inclusionProbability(estimate.rowInclusionProbability(), 1.0d));
+				}
+				if (!Double.isNaN(complete)) {
+					rows = saturatedAdd(rows, complete);
+				} else if (lanes == 0 || !(sum > 0.0d) && !(inclusion > 0.0d)) {
+					return Double.NaN;
+				} else {
+					rows = saturatedAdd(rows, sum > 0.0d ? sum / lanes : (1.0d - inclusion) / inclusion);
+				}
+			}
+			return rows;
+		} finally {
+			scratch.endEstimate();
+		}
+	}
+
 	double estimateProjectedDistinct(FrontierLeafProbe probe, int component, Scratch scratch) throws IOException {
 		scratch.beginEstimate();
 		try {
