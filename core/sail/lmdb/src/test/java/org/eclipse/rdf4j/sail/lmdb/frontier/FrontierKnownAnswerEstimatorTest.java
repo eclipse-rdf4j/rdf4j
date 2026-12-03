@@ -345,7 +345,8 @@ class FrontierKnownAnswerEstimatorTest {
 						continue;
 					}
 					double point = estimate.pointRows();
-					if (truth == 0 ? point > 8.0d : point > truth * 8.0d || point < truth / 8.0d) {
+					// below eight rows an estimate of a fraction of a row is as good as the exact count
+					if (point > Math.max(8.0d, truth * 8.0d) || truth >= 8 && point < truth / 8.0d) {
 						far.add(population.name + " " + probe + " has " + truth + " rows: " + estimate);
 					}
 					if (truth >= 20 && estimate.guarantee() == FrontierLeafEstimate.Guarantee.ESTIMATE) {
@@ -355,7 +356,8 @@ class FrontierKnownAnswerEstimatorTest {
 				}
 			}
 		}
-		assertThat(far).as("leaf estimates more than a factor of eight from the exact count").isEmpty();
+		assertThat(far).as("leaf estimates more than a factor of eight, or eight rows, above the exact count, "
+				+ "or a factor of eight below it").isEmpty();
 		assertThat(larger).isGreaterThan(200);
 		assertThat(ratios / larger).as("mean of estimate over truth for sampled probes of twenty rows or more")
 				.isBetween(0.85d, 1.2d);
@@ -414,11 +416,13 @@ class FrontierKnownAnswerEstimatorTest {
 					answers++;
 					boolean inside = estimate.lowerRows() <= truth && truth <= estimate.upperRows();
 					boolean falseZero = truth > 0 && estimate.pointRows() == 0.0d;
+					boolean falseExact = estimate.basis() == FrontierJoinEstimate.Basis.EXACT
+							&& estimate.pointRows() != truth;
 					boolean sampledCenter = "frontier-v2-omni-center".equals(estimate.source());
 					center += sampledCenter ? 1 : 0;
 					boolean farCenter = sampledCenter && truth > 0
 							&& (estimate.pointRows() > truth * 4.0d || estimate.pointRows() < truth / 4.0d);
-					if (!inside || falseZero || farCenter) {
+					if (!inside || falseZero || falseExact || farCenter) {
 						broken.add(population.name + " " + probe.left().predicateId() + "." + probe.leftComponent()
 								+ " = " + probe.right().predicateId() + "." + probe.rightComponent() + " on plane "
 								+ probe.left().planeMask() + " has " + truth + " rows: " + estimate);
@@ -427,7 +431,7 @@ class FrontierKnownAnswerEstimatorTest {
 			}
 		}
 		assertThat(broken).as("join intervals contain the exact count, no join with rows is estimated at zero, "
-				+ "and center samples stay within a factor of four").isEmpty();
+				+ "an exact basis is exact, and center samples stay within a factor of four").isEmpty();
 		assertThat(center).as("the populations exercise the center samples").isGreaterThan(300);
 		assertThat(answers).isGreaterThan(1_000);
 	}

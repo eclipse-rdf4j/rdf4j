@@ -217,10 +217,11 @@ final class FrontierOmniIndex {
 	 *
 	 * <p>
 	 * A sampled lane keeps each row of its smallest cell with a known probability {@code p}. If the probe matched
-	 * {@code m} rows, the lane would have missed all of them with probability {@code (1 - p)^m}. Weighting every
-	 * {@code m} by that probability gives a mean of {@code (1 - p) / p}: next to nothing for a well sampled cell, and
-	 * large for a thinly sampled one. The lanes share their row ranks and are not independent, so only the lane with
-	 * the highest probability is used. If some lane did see a witness, the mean of the lane estimates is the answer.
+	 * {@code m} rows, the lane would have missed all of them with probability {@code (1 - p)^m}. The lanes rank rows
+	 * with independent hashes, so all of them miss with probability {@code q^m}, where {@code q} is the product of
+	 * their {@code 1 - p}. Weighting every {@code m} by that probability gives a mean of {@code q / (1 - q)}: next to
+	 * nothing for well sampled cells, and large for thinly sampled ones. If some lane did see a witness, the mean of
+	 * the lane estimates is the answer.
 	 */
 	double unwitnessedRows(FrontierLeafProbe probe, Scratch scratch) throws IOException {
 		scratch.beginEstimate();
@@ -232,7 +233,7 @@ final class FrontierOmniIndex {
 				}
 				double sum = 0.0d;
 				int lanes = 0;
-				double inclusion = 0.0d;
+				double miss = 1.0d;
 				double complete = Double.NaN;
 				for (int lane = 0; lane < layout.designLanes() && Double.isNaN(complete); lane++) {
 					LaneEstimate estimate = scanLane(plane, lane, probe, null, scratch);
@@ -245,16 +246,16 @@ final class FrontierOmniIndex {
 					}
 					sum += estimate.point;
 					lanes++;
-					inclusion = Math.max(inclusion, estimate.samplingMode == SamplingMode.BOTTOM_K
+					miss *= 1.0d - (estimate.samplingMode == SamplingMode.BOTTOM_K
 							? bottomKInclusionProbability(estimate.samplingPopulation, estimate.samplingSize, 1.0d)
 							: inclusionProbability(estimate.rowInclusionProbability(), 1.0d));
 				}
 				if (!Double.isNaN(complete)) {
 					rows = saturatedAdd(rows, complete);
-				} else if (lanes == 0 || !(sum > 0.0d) && !(inclusion > 0.0d)) {
+				} else if (lanes == 0 || !(sum > 0.0d) && !(miss < 1.0d)) {
 					return Double.NaN;
 				} else {
-					rows = saturatedAdd(rows, sum > 0.0d ? sum / lanes : (1.0d - inclusion) / inclusion);
+					rows = saturatedAdd(rows, sum > 0.0d ? sum / lanes : miss / (1.0d - miss));
 				}
 			}
 			return rows;
@@ -468,8 +469,10 @@ final class FrontierOmniIndex {
 		if (available == 0) {
 			return FrontierJoinEstimate.unavailable(FrontierFallbackReason.CONFIDENCE_TOO_WIDE);
 		}
-		return sampledJoinEstimate(lanePoints, available, sharedWitnesses, productBound,
+		FrontierJoinEstimate star = sampledJoinEstimate(lanePoints, available, sharedWitnesses, productBound,
 				program.patternCount(), "frontier-v2-omni-star");
+		// With more arms than spare lanes one lane serves two arms and their degree estimates are not independent.
+		return program.patternCount() > layout.designLanes() ? star.heuristic() : star;
 	}
 
 	private FrontierJoinEstimate estimatePathProgram(FrontierJoinProgram program, Scratch scratch) throws IOException {
@@ -784,6 +787,7 @@ final class FrontierOmniIndex {
 		double contribution = anchorWeight;
 		long witnesses = Long.MAX_VALUE;
 		boolean exact = true;
+		int arm = 0;
 		for (int pattern = 0; pattern < program.patternCount(); pattern++) {
 			if (pattern == anchor) {
 				continue;
@@ -792,7 +796,9 @@ final class FrontierOmniIndex {
 			if (bound == null) {
 				return new StarContribution(true, 0.0d, true, 0L);
 			}
-			int crossLane = (lane + 1 + pattern) % layout.designLanes();
+			// Arms take the lanes after the anchor's in turn, so each has a lane of its own while lanes last and
+			// none reads the lane that sampled the centers.
+			int crossLane = (lane + 1 + arm++) % layout.designLanes();
 			SingleLaneEstimate degree = estimateSingleLaneDetailed(bound, crossLane, scratch);
 			if (!usableConditionalDegree(degree)) {
 				return StarContribution.UNAVAILABLE;

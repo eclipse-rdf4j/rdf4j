@@ -794,7 +794,8 @@ final class LmdbPackedCostModel
 		if (mappedJoin != null && transitionRows) {
 			output.setEstimateProvenance(mappedJoin.source(), "frontier_v2_mapped_join");
 			// Mapped join intervals express estimator uncertainty. The result carries no sampling-design proof.
-			annotateMappedJoinEvidence(output, mappedJoin.lowerRows(), mappedJoin.upperRows(), mappedJoin.confidence());
+			annotateMappedJoinEvidence(output, mappedJoin.lowerRows(), mappedJoin.upperRows(), mappedJoin.confidence(),
+					mappedJoin.basis());
 		}
 		if (mappedTransition.finiteDomainSelected()
 				&& mappedFiniteDomain.distinctLookupBindings() >= 0.0d) {
@@ -2213,7 +2214,7 @@ final class LmdbPackedCostModel
 			output.setContextualRows(finiteDomain.pointRows(), workRows);
 			output.setEstimateProvenance(finiteDomain.source(), "frontier_v2_mapped_finite_domain_join");
 			annotateMappedJoinEvidence(output, finiteDomain.lowerRows(), finiteDomain.upperRows(),
-					finiteDomain.confidence());
+					finiteDomain.confidence(), finiteDomain.asJoinEstimate().basis());
 			return true;
 		}
 		if (output.evidenceGuarantee() == EvidenceGuarantee.DATABASE_EXACT) {
@@ -2278,8 +2279,12 @@ final class LmdbPackedCostModel
 						: null;
 	}
 
+	/** What the selected mapped join estimate rests on: exact, sampled or heuristic. */
+	static final String ESTIMATE_BASIS_METRIC = "plannedFrontierEstimateBasis";
+
 	private void annotateMappedJoinEvidence(PackedCostEstimate output, double lowerRows, double upperRows,
-			double estimateQuality) {
+			double estimateQuality, FrontierJoinEstimate.Basis basis) {
+		output.putPlannedStringMetric(ESTIMATE_BASIS_METRIC, basis.name().toLowerCase(Locale.ROOT));
 		output.setEvidenceGuarantee(EvidenceGuarantee.SCALAR_FALLBACK);
 		annotateMappedStatistics(output);
 		output.putPlannedDoubleMetric("plannedFrontierLowerRows", lowerRows);

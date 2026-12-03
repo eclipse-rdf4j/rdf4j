@@ -8669,7 +8669,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 2. Independent exact-search oracle for oriented join trees.
 - [x] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
 - [x] 4. Known-answer suite for the Omni and center estimators.
-- [ ] 5. Honest labels for multiway estimates.
+- [x] 5. Honest labels for multiway estimates.
 - [ ] 6. Price alternative leapfrog variable orders.
 - [ ] 7. Bounded Cartesian-prefix bridge candidates.
 - [ ] 8. Delivered-order physical property versus explicit sort.
@@ -8784,6 +8784,27 @@ answered with about 100 rows. The point is now the number of rows the sample des
 `(1 - p) / p` for the best lane's row inclusion probability `p`, capped by the sketch count. The bounds
 and the confidence are unchanged. The statistics and planner selection of 1,897 LMDB cases has no new
 red case.
+
+Item 5: `FrontierJoinEstimate` carries a basis: exact, sampled, heuristic or unavailable. An estimate
+that does not state one is exact when its interval is one certain point and sampled otherwise. Two
+estimators now state heuristic. The edge-tree estimate multiplies the pair joins of a path and divides
+by the shared relations, which assumes the joins are independent; `FrontierJoinEstimateBasisTest` holds
+the counterexample of the review as a fixture, where both adjacent joins have 3,000 rows, the path has
+none and the estimate is above 750. The Omni star multiplies conditional degrees read from lanes. The
+lanes rank rows with independent hashes, so the product is a sampled estimate while every arm has a
+lane of its own. The arms used to take lane `(lane + 1 + pattern) % lanes`, which gave the third arm of
+a four-pattern star the lane that had sampled the centers. They now take the lanes after the anchor's
+in turn, and a star with more patterns than lanes is heuristic. The cost model writes the basis of the
+selected mapped join estimate as `plannedFrontierEstimateBasis`. It already treats every mapped join as
+a scalar fallback without statistical confidence, so no proof authority changed.
+
+The Omni star declines whenever a sampled center shows no witness in some arm. On sampled populations
+it therefore answers only stars whose centers have dozens of rows in every arm, and the service prefers
+the center-sample estimate, which samples whole centers and is sampled by design.
+
+`FrontierOmniIndex.unwitnessedRows` of item 4 multiplies the miss probabilities of all lanes for the
+same reason: with independent lanes all of them miss `m` rows with probability `q^m` for the product
+`q`, and the point is `q / (1 - q)`.
 
 Open from item 2:
 

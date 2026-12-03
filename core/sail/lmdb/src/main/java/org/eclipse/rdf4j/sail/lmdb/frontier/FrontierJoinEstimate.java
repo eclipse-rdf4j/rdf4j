@@ -15,11 +15,35 @@ import java.util.Objects;
 
 /** Calibratable interval returned by a persisted V2 join estimator. */
 public record FrontierJoinEstimate(double pointRows, double lowerRows, double upperRows, double confidence,
-		String source, FrontierFallbackReason fallbackReason) {
+		String source, FrontierFallbackReason fallbackReason, Basis basis) {
+
+	/** What a join estimate rests on. Its interval and confidence mean something different for each basis. */
+	public enum Basis {
+		/** Counted from statements the statistics hold completely. */
+		EXACT,
+		/** Computed from probability samples or sketches whose design is known, each used for one factor. */
+		SAMPLED,
+		/**
+		 * Combined under an assumption the statistics cannot check, such as independent joins, or with one sample
+		 * serving several factors. The interval is not a statistical one.
+		 */
+		HEURISTIC,
+		UNAVAILABLE
+	}
+
+	/** An estimate that does not state its basis is exact when its interval is one certain point, else sampled. */
+	public FrontierJoinEstimate(double pointRows, double lowerRows, double upperRows, double confidence,
+			String source, FrontierFallbackReason fallbackReason) {
+		this(pointRows, lowerRows, upperRows, confidence, source, fallbackReason,
+				fallbackReason != FrontierFallbackReason.NONE ? Basis.UNAVAILABLE
+						: lowerRows == pointRows && pointRows == upperRows && confidence == 1.0d ? Basis.EXACT
+								: Basis.SAMPLED);
+	}
 
 	public FrontierJoinEstimate {
 		Objects.requireNonNull(source, "source");
 		Objects.requireNonNull(fallbackReason, "fallbackReason");
+		Objects.requireNonNull(basis, "basis");
 		if (Double.isNaN(pointRows) || lowerRows < 0.0d || Double.isNaN(upperRows)
 				|| pointRows < lowerRows || pointRows > upperRows
 				|| !Double.isFinite(confidence) || confidence < 0.0d || confidence > 1.0d) {
@@ -30,5 +54,12 @@ public record FrontierJoinEstimate(double pointRows, double lowerRows, double up
 	static FrontierJoinEstimate unavailable(FrontierFallbackReason reason) {
 		return new FrontierJoinEstimate(1.0d, 0.0d, Double.MAX_VALUE, 0.0d,
 				"frontier-v2-join-unavailable", reason);
+	}
+
+	/** The same numbers on a weaker basis. */
+	FrontierJoinEstimate heuristic() {
+		return basis == Basis.HEURISTIC || fallbackReason != FrontierFallbackReason.NONE ? this
+				: new FrontierJoinEstimate(pointRows, lowerRows, upperRows, confidence, source, fallbackReason,
+						Basis.HEURISTIC);
 	}
 }

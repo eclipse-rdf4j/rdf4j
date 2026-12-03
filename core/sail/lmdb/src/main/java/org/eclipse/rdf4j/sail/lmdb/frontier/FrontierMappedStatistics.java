@@ -737,8 +737,9 @@ final class FrontierMappedStatistics {
 		}
 		point = Math.min(productBound, point);
 		confidence *= Math.exp(-Math.max(0, edges - 1) / 8.0d);
+		// The product of pair joins over the shared relations assumes that the joins of a path are independent.
 		return new FrontierJoinEstimate(point, 0.0d, productBound, confidence,
-				"frontier-v2-omni-edge-tree", FrontierFallbackReason.NONE);
+				"frontier-v2-omni-edge-tree", FrontierFallbackReason.NONE, FrontierJoinEstimate.Basis.HEURISTIC);
 	}
 
 	private static boolean connectedTree(int[] pairMasks, int patternCount) {
