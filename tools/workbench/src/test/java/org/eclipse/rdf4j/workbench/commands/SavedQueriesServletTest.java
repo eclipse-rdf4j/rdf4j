@@ -25,7 +25,6 @@ import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.lang.reflect.Method;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -369,7 +368,7 @@ class SavedQueriesServletTest {
 		servlet.setRepository(repository);
 		servlet.setRepositoryInfo(null);
 
-		assertThat(invokeRepositoryReference(servlet)).isEqualTo(expectedReference(repository.getClass().getName()));
+		assertThat(servlet.repositoryReference()).isEqualTo(expectedReference(repository.getClass().getName()));
 	}
 
 	private TestSavedQueriesServlet initServlet(QueryStorage storage, Repository repository, RepositoryInfo info)
@@ -385,16 +384,6 @@ class SavedQueriesServletTest {
 		servlet.init(TestServletConfig.withParams("saved", "transformations", "/transform"));
 		servlet.useOwnerDataDir(ownerDataDir);
 		return servlet;
-	}
-
-	private static String invokeRepositoryReference(SavedQueriesServlet servlet) {
-		try {
-			Method method = SavedQueriesServlet.class.getDeclaredMethod("getRepositoryReference");
-			method.setAccessible(true);
-			return (String) method.invoke(servlet);
-		} catch (ReflectiveOperationException e) {
-			throw new AssertionError("Could not invoke getRepositoryReference", e);
-		}
 	}
 
 	private static Repository accessibleRepository() throws RepositoryException {
@@ -417,6 +406,10 @@ class SavedQueriesServletTest {
 		private TestSavedQueriesServlet(QueryStorage storage, RepositoryException failure) {
 			this.storage = storage;
 			this.failure = failure;
+		}
+
+		private String repositoryReference() {
+			return getRepositoryReference();
 		}
 
 		private void useOwnerDataDir(Path dataDir) {

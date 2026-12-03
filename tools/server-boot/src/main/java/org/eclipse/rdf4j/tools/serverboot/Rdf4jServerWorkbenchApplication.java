@@ -375,7 +375,7 @@ public class Rdf4jServerWorkbenchApplication {
 		Map<String, String> params = new LinkedHashMap<>();
 		params.put("workbenchBasePath", "/rdf4j-workbench");
 		String serverPath = getServerPath(contextPath);
-		params.put("default-server", serverPath);
+		params.put("default-server", "local:" + serverPath);
 		params.put("accepted-server-prefixes", serverPath);
 		params.put("change-server-path", "/NONE/server");
 		params.put("cookie-max-age", "2592000");

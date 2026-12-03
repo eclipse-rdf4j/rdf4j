@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.workbench.proxy.config;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -20,6 +21,9 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 
@@ -45,6 +49,12 @@ public final class WorkbenchPolicyLoader {
 
 	private static final String APP_CONFIGURATION_ATTRIBUTE = WorkbenchPolicyLoader.class.getName()
 			+ ".appConfiguration";
+	private static final String CSRF_SECRET_ATTRIBUTE = WorkbenchPolicyLoader.class.getName() + ".csrfSecret";
+	private static final String CSRF_SECRET_FILE_ENV = "RDF4J_WORKBENCH_CSRF_SECRET_FILE";
+	private static final String CSRF_SECRET_ENV = "RDF4J_WORKBENCH_CSRF_SECRET";
+	private static final String CSRF_SECRET_PROPERTY = "csrf.secret";
+	private static final int CSRF_KEY_BYTES = 32;
+	private static final int ENCODED_CSRF_KEY_LENGTH = 44;
 
 	private WorkbenchPolicyLoader() {
 	}
@@ -96,9 +106,115 @@ public final class WorkbenchPolicyLoader {
 		}
 	}
 
+	/** Returns a copy of the Workbench application's signing key, loaded once at startup. */
+	public static byte[] getCsrfSecret(ServletContext context) throws ServletException {
+		return getCsrfSecret(context, System.getenv());
+	}
+
+	static byte[] getCsrfSecret(ServletContext context, Map<String, String> environment) throws ServletException {
+		if (context == null) {
+			throw new ServletException("Workbench CSRF signing requires a ServletContext");
+		}
+		synchronized (context) {
+			Object existing = context.getAttribute(CSRF_SECRET_ATTRIBUTE);
+			if (existing instanceof byte[] key) {
+				return key.clone();
+			}
+			if (existing instanceof String failure) {
+				throw new ServletException(failure);
+			}
+			try {
+				Path dataDirectory = getAppConfiguration(context, null).getDataDir().toPath();
+				byte[] key = loadCsrfSecret(dataDirectory, environment);
+				context.setAttribute(CSRF_SECRET_ATTRIBUTE, key);
+				return key.clone();
+			} catch (ServletException e) {
+				context.setAttribute(CSRF_SECRET_ATTRIBUTE, e.getMessage());
+				throw e;
+			} catch (IOException | IllegalArgumentException | SecurityException e) {
+				String failure = "Cannot load the Workbench CSRF signing key configuration.";
+				context.setAttribute(CSRF_SECRET_ATTRIBUTE, failure);
+				throw new ServletException(failure);
+			}
+		}
+	}
+
+	private static byte[] loadCsrfSecret(Path dataDirectory, Map<String, String> environment) throws IOException,
+			ServletException {
+		String keyFile = environment.get(CSRF_SECRET_FILE_ENV);
+		if (keyFile != null) {
+			return decodeCsrfSecret(readCsrfSecretFile(keyFile), CSRF_SECRET_FILE_ENV);
+		}
+		String envSecret = environment.get(CSRF_SECRET_ENV);
+		if (envSecret != null) {
+			return decodeCsrfSecret(envSecret, CSRF_SECRET_ENV);
+		}
+		Properties properties = new Properties();
+		Path external = externalPropertiesFile(dataDirectory);
+		if (Files.isRegularFile(external)) {
+			loadExternalProperties(external, properties);
+			String secret = properties.getProperty(CSRF_SECRET_PROPERTY);
+			if (secret != null) {
+				return decodeCsrfSecret(secret, CSRF_SECRET_PROPERTY);
+			}
+		}
+		byte[] key = new byte[CSRF_KEY_BYTES];
+		new SecureRandom().nextBytes(key);
+		return key;
+	}
+
+	private static String readCsrfSecretFile(String fileName) throws ServletException {
+		try {
+			Path file = Path.of(fileName);
+			if (!Files.isRegularFile(file)) {
+				throw new ServletException(
+						"Cannot read the Workbench signing key specified by " + CSRF_SECRET_FILE_ENV);
+			}
+			try (InputStream in = Files.newInputStream(file)) {
+				// Allow a terminal LF or CRLF. Read one extra byte to detect an oversized file.
+				int maxBytes = ENCODED_CSRF_KEY_LENGTH + 2;
+				byte[] bytes = in.readNBytes(maxBytes + 1);
+				if (bytes.length > maxBytes) {
+					throw invalidCsrfSecret(CSRF_SECRET_FILE_ENV);
+				}
+				String secret = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+				if (secret.endsWith("\r\n")) {
+					return secret.substring(0, secret.length() - 2);
+				}
+				return secret.endsWith("\n") ? secret.substring(0, secret.length() - 1) : secret;
+			}
+		} catch (IOException | IllegalArgumentException | SecurityException e) {
+			throw new ServletException("Cannot read the Workbench signing key specified by " + CSRF_SECRET_FILE_ENV);
+		}
+	}
+
+	private static byte[] decodeCsrfSecret(String encoded, String setting) throws ServletException {
+		if (encoded.length() != ENCODED_CSRF_KEY_LENGTH) {
+			throw invalidCsrfSecret(setting);
+		}
+		byte[] key;
+		try {
+			key = Base64.getDecoder().decode(encoded);
+		} catch (IllegalArgumentException e) {
+			throw invalidCsrfSecret(setting);
+		}
+		if (key.length != CSRF_KEY_BYTES || !Base64.getEncoder().encodeToString(key).equals(encoded)) {
+			throw invalidCsrfSecret(setting);
+		}
+		return key;
+	}
+
+	private static ServletException invalidCsrfSecret(String setting) {
+		return new ServletException(setting + " must contain 32 bytes encoded as canonical padded Base64");
+	}
+
 	private static Object externalFile(Path dataDirectory) {
 		return dataDirectory == null ? "unknown data directory"
-				: dataDirectory.resolve(Configuration.DIR).resolve("workbench.properties");
+				: externalPropertiesFile(dataDirectory);
+	}
+
+	private static Path externalPropertiesFile(Path dataDirectory) {
+		return dataDirectory.resolve(Configuration.DIR).resolve("workbench.properties");
 	}
 
 	private static AppConfiguration getAppConfiguration(ServletContext context, AppConfiguration supplied)
@@ -120,13 +236,15 @@ public final class WorkbenchPolicyLoader {
 	private static Properties loadProperties(Path dataDirectory) throws IOException {
 		Properties classpath = ConfigurationUtil.loadConfigurationProperties("workbench.properties", null);
 		Properties layered = new Properties(classpath);
-		Path external = dataDirectory.resolve(Configuration.DIR).resolve("workbench.properties");
+		Path external = externalPropertiesFile(dataDirectory);
 		if (Files.isRegularFile(external)) {
 			loadExternalProperties(external, layered);
 		}
 		Properties flattened = new Properties();
 		for (String key : layered.stringPropertyNames()) {
-			flattened.setProperty(key, layered.getProperty(key));
+			if (!CSRF_SECRET_PROPERTY.equals(key)) {
+				flattened.setProperty(key, layered.getProperty(key));
+			}
 		}
 		return flattened;
 	}

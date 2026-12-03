@@ -72,7 +72,7 @@
 		</init-param>
 		<init-param>
 			<param-name>default-server</param-name>
-			<param-value>/rdf4j-server</param-value>
+			<param-value>local:/rdf4j-server</param-value>
 		</init-param>
 		<!--
 			Whitespace-separated prefixes for server URLs that Workbench users may select.

@@ -9883,34 +9883,19 @@ namespace workbench {
 
         /**
          * Ask the server to cancel a query, at url: the endpoint of the repository it runs in (the page shown now
-         * may belong to another one). In the page the Query page's retrying request is used; a page that is being
-         * left (leaving) sends one keepalive fetch instead, the only request a browser lets outlive the page.
+         * may belong to another one). A page being unloaded sends a single best-effort keepalive request.
          */
-        function cancelServerRequest(id: string, leaving?: boolean, url?: string) {
+        function cancelServerRequest(id: string, leaving?: boolean, url?: string, generation?: string) {
             if (!id) {
                 return;
             }
             var namespace: any = typeof workbench !== 'undefined' ? workbench : {};
             if (!leaving && namespace.query && typeof namespace.query.cancelServerQuery === 'function') {
-                namespace.query.cancelServerQuery(id, url);
+                namespace.query.cancelServerQuery(id, url, leaving, generation);
                 return;
             }
-            var fetcher: any = typeof window !== 'undefined' ? (window as any).fetch : null;
-            if (!fetcher) {
-                return;
-            }
-            var body = 'action=cancel-query&query-request-id=' + encodeURIComponent(id);
-            try {
-                fetcher.call(window, url || executionUrl({ getAttribute: () => 'query' }), {
-                    method: 'POST',
-                    headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                        workbench.csrfHeaders(url || executionUrl({ getAttribute: () => 'query' }))),
-                    body: body,
-                    keepalive: true
-                });
-            } catch (error) {
-                // The request may already have completed or the browser may be leaving the page.
-            }
+            workbench.cancellation.post(url || executionUrl({ getAttribute: () => 'query' }), 'cancel-query', id,
+                { leaving, generation });
         }
 
         /**
@@ -10049,6 +10034,7 @@ namespace workbench {
             var config = options || {};
             var renderer: QueryResultRenderer = null;
             var activeId = '';
+            var activeOperationGeneration = '';
             var generation = 0;
             var abortController: any = null;
             var disposed = false;
@@ -10142,6 +10128,7 @@ namespace workbench {
                     return;
                 }
                 activeId = '';
+                activeOperationGeneration = '';
                 abortController = null;
                 setQueryRequestId('');
                 setQueryCancelVisible(false);
@@ -10173,12 +10160,14 @@ namespace workbench {
                     return false;
                 }
                 var oldId = activeId;
+                var oldOperationGeneration = activeOperationGeneration;
                 activeId = '';
+                activeOperationGeneration = '';
                 var cancelGeneration = ++generation;
                 if (abortController && typeof abortController.abort === 'function') {
                     abortController.abort();
                 }
-                cancelServerRequest(oldId, leaving, frozenCancelUrl);
+                cancelServerRequest(oldId, leaving, frozenCancelUrl, oldOperationGeneration);
                 setQueryRequestId('');
                 setQueryCancelVisible(false);
                 notifyActivity();
@@ -10197,7 +10186,9 @@ namespace workbench {
                 var currentRenderer = renderer;
                 renderer.beginBatch(offset, offset > 0 && knownTotal !== null);
                 var id = requestId();
+                var operationGeneration = requestId();
                 activeId = id;
+                activeOperationGeneration = operationGeneration;
                 var requestGeneration = ++generation;
                 setQueryRequestId(id);
                 requestStartedAt = Date.now();
@@ -10206,6 +10197,7 @@ namespace workbench {
                 var body = new URLSearchParams(frozenBody.toString());
                 body.set('action', 'exec');
                 body.set('query-request-id', id);
+                body.set(workbench.cancellation.generationParameter, operationGeneration);
                 body.set('batch-size', String(batchSize));
                 body.set('batch-offset', String(offset));
                 if (offset > 0 && knownTotal !== null) {
@@ -10279,7 +10271,7 @@ namespace workbench {
                         if (abortController && typeof abortController.abort === 'function') {
                             abortController.abort();
                         }
-                        cancelServerRequest(id, false, frozenCancelUrl);
+                        cancelServerRequest(id, false, frozenCancelUrl, operationGeneration);
                     }
                     if (error && error.quota) {
                         // Browser storage is full even after trimming: the result keeps the rows it could store.

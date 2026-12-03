@@ -13,15 +13,12 @@
 package org.eclipse.rdf4j.workbench.commands;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.UUID;
 
 import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.RepositoryException;
-import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.workbench.base.TransformationServlet;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.util.QueryStorage;
@@ -126,23 +123,5 @@ public class SavedQueriesServlet extends TransformationServlet {
 							+ "' not authorized to access repository '" + repositoryReference + "'");
 		}
 		storage.selectSavedQueries(repositoryReference, user, builder);
-	}
-
-	private String getRepositoryReference() {
-		if (repository instanceof HTTPRepository) {
-			return ((HTTPRepository) repository).getRepositoryURL();
-		}
-		String source = null;
-		if (info != null) {
-			if (info.getId() != null && !info.getId().isBlank()) {
-				source = info.getId();
-			} else if (info.getLocation() != null) {
-				source = info.getLocation().toExternalForm();
-			}
-		}
-		if (source == null || source.isBlank()) {
-			source = repository == null ? "unknown-repository" : repository.getClass().getName();
-		}
-		return "urn:rdf4j:repository:" + UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8));
 	}
 }

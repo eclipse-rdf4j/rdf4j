@@ -36,6 +36,7 @@ import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
 import org.eclipse.rdf4j.workbench.support.TestServletConfig;
 import org.eclipse.rdf4j.workbench.util.CookieHandler;
+import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.eclipse.rdf4j.workbench.util.WorkbenchRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -103,6 +104,32 @@ class ProxyRepositoryServletTest {
 
 		servlet.destroy();
 		assertThat(RecordingRepositoryServlet.destroyCount).isEqualTo(1);
+	}
+
+	@Test
+	void expiredCancellationCannotReachAReplacementQueryServlet() throws Exception {
+		ProxyRepositoryServlet servlet = configuredServlet();
+		servlet.init(TestServletConfig.withParams("proxy", "default-command", "/query",
+				"/query", RecordingRepositoryServlet.class.getName()));
+		try {
+			MockHttpServletRequest request = new MockHttpServletRequest("POST", "/proxy/query");
+			configureUrl(request);
+			request.setServletPath("/proxy");
+			request.setPathInfo("/query");
+			request.addParameter("action", "cancel-query");
+			request.setAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE, Boolean.TRUE);
+			MockHttpServletResponse denied = new MockHttpServletResponse();
+			servlet.service(request, denied);
+			assertThat(denied.getStatus()).isEqualTo(HttpServletResponse.SC_FORBIDDEN);
+			assertThat(RecordingRepositoryServlet.lastServletPath).isNull();
+
+			request.removeAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE);
+			MockHttpServletResponse allowed = new MockHttpServletResponse();
+			servlet.service(request, allowed);
+			assertThat(allowed.getContentAsString()).isEqualTo("delegated");
+		} finally {
+			servlet.destroy();
+		}
 	}
 
 	@Test

@@ -108,17 +108,20 @@ test('the result area starts afresh when the page is hidden or shown again', () 
     }
 });
 
-test('a server-side query cancellation is retried until the server accepts it', () => {
+test('a gateway outage is retried until the server accepts cancellation', async () => {
     const harness = createQueryBrowserHarness({
-        onAjaxRequest(request) {
-            if (request.action === 'cancel-query' && harness.requestsByAction('cancel-query').length < 3) {
-                request.reject('error', 'Service Unavailable');
-            }
+        async onCancellationRequest() {
+            return { status: harness.requestsByAction('cancel-query').length < 3 ? 503 : 204 };
         }
     });
 
-    harness.context.workbench.query.cancelServerQuery('query-1');
+    const cancellation = harness.context.workbench.query.cancelServerQuery('query-1');
     harness.context.workbench.query.cancelServerQuery('');
+    for (let attempt = 1; attempt < 3; attempt++) {
+        await new Promise(resolve => setImmediate(resolve));
+        harness.advanceTimers(250);
+    }
+    assert.equal(await cancellation, true);
 
     const cancels = harness.requestsByAction('cancel-query');
     assert.equal(cancels.length, 3, 'two failed attempts are retried');

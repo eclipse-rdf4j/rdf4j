@@ -864,6 +864,18 @@ test('Server form restores the username while keeping the password blank', () =>
     assert.ok(!output.includes('must-not-be-rendered'), 'the server password must remain blank on render');
 });
 
+test('Server form keeps the endpoint editable when credentials are disabled', () => {
+    const workbench = loadWorkbench();
+    const runtime = fakeRuntime();
+    const output = flattenTemplateMarkup(workbench.views.pageTemplate({
+        viewId: 'server', vars: ['server'], rows: [['http://example.test/rdf4j-server']], metadata: {}
+    }, { basePath: '/workbench', repositoryId: '', workbench: {}, serverCredentialsEnabled: false }, runtime));
+
+    assert.ok(output.includes('name="workbench-server"'));
+    assert.ok(!output.includes('name="server-user"'));
+    assert.ok(!output.includes('name="server-password"'));
+});
+
 test('all repository creation variants preserve their page-model fields and actions', () => {
     const workbench = loadWorkbench();
     const runtime = fakeRuntime();

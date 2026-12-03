@@ -2119,6 +2119,156 @@ namespace workbench {
         return target.origin === document.location.origin ? { 'X-RDF4J-CSRF-Token': token } : {};
     }
 
+    /** The cancellation protocol shared by streamed Query, Explain and Explore. */
+    export namespace cancellation {
+        export type Action = 'cancel-query' | 'cancel-explain';
+        export const generationParameter = 'workbench-operation-generation';
+
+        interface Options {
+            leaving?: boolean;
+            fetcher?: typeof fetch;
+            generation?: string;
+        }
+
+        interface Pending {
+            leaving: boolean;
+            result: Promise<boolean>;
+            finishPause?: () => void;
+        }
+
+        type Attempt = 'confirmed' | 'retry' | 'failed';
+        const markerHeader = 'X-RDF4J-Workbench-Cancellation';
+        const defaultMaxAttempts = 50;
+        const pending = new Map<string, Pending>();
+
+        function maxAttempts(): number {
+            const app = document.getElementById('workbench-app');
+            const configured = Number(app && app.getAttribute('data-workbench-cancellation-max-attempts'));
+            return Number.isSafeInteger(configured) && configured > 0 ? configured : defaultMaxAttempts;
+        }
+
+        async function send(fetcher: typeof fetch, url: string, request: RequestInit,
+                            operation: Pending): Promise<Attempt> {
+            const controller = !operation.leaving && typeof AbortController !== 'undefined'
+                ? new AbortController() : null;
+            const timeout = controller && setTimeout(() => {
+                if (!operation.leaving) {
+                    controller.abort();
+                }
+            }, 5000);
+            try {
+                const response = await fetcher(url, controller
+                    ? Object.assign({ signal: controller.signal }, request) : request);
+                switch (response.status) {
+                    case 204:
+                        return 'confirmed';
+                    case 404:
+                        return response.headers?.get(markerHeader) === 'owner-unknown' ? 'retry' : 'failed';
+                    case 408:
+                    case 502:
+                    case 503:
+                    case 504:
+                        return 'retry';
+                    default:
+                        return 'failed';
+                }
+            } catch (error) {
+                return controller?.signal.aborted || error?.name === 'TypeError' ? 'retry' : 'failed';
+            } finally {
+                if (controller) {
+                    clearTimeout(timeout);
+                }
+            }
+        }
+
+        /** This delay keeps registration races and busy replicas from causing a burst of POSTs. */
+        function pause(attempt: number, operation: Pending): Promise<void> {
+            const base = Math.min(160, 20 * Math.pow(2, attempt - 1));
+            return new Promise<void>(resolve => {
+                const wait = setTimeout(resolve, base + Math.floor(Math.random() * 40));
+                operation.finishPause = () => {
+                    clearTimeout(wait);
+                    resolve();
+                };
+            }).then(() => { operation.finishPause = null; });
+        }
+
+        function markLeaving(operation: Pending): void {
+            operation.leaving = true;
+            operation.finishPause?.();
+        }
+
+        export function post(url: string, action: Action, id: string, options?: Options): Promise<boolean> {
+            if (!id) {
+                return Promise.resolve(false);
+            }
+            const key = JSON.stringify([url, action, id, options?.generation]);
+            const existing = pending.get(key);
+            if (existing) {
+                if (options?.leaving) {
+                    markLeaving(existing);
+                }
+                return existing.result;
+            }
+            const operation: Pending = { leaving: !!options?.leaving, result: null };
+            operation.result = retry(url, action, id, operation, options);
+            pending.set(key, operation);
+            const release = () => { pending.delete(key); };
+            operation.result.then(release, release);
+            return operation.result;
+        }
+
+        async function retry(url: string, action: Action, id: string, operation: Pending,
+                             options?: Options): Promise<boolean> {
+            const maximum = operation.leaving ? 1 : maxAttempts();
+            const fetcher = options?.fetcher || (window.fetch && window.fetch.bind(window));
+            const field = action === 'cancel-explain' ? 'explain-request-id' : 'query-request-id';
+            let body = 'action=' + action + '&' + field + '=' + encodeURIComponent(id);
+            if (options?.generation) {
+                body += '&' + generationParameter + '=' + encodeURIComponent(options.generation);
+            }
+            const request: RequestInit = {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: Object.assign({ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                    workbench.csrfHeaders(url)),
+                body,
+                redirect: 'manual',
+                // Only the POST that is sent can outlive pagehide. The browser may still refuse it.
+                keepalive: true
+            };
+            const onPageHide = (event: PageTransitionEvent) => {
+                if (!event.persisted) {
+                    markLeaving(operation);
+                }
+            };
+            if (!operation.leaving) {
+                window.addEventListener('pagehide', onPageHide);
+            }
+            try {
+                for (let attempt = 1; fetcher && attempt <= maximum; attempt++) {
+                    const result = await send(fetcher, url, request, operation);
+                    if (result === 'confirmed') {
+                        return true;
+                    }
+                    if (result === 'failed' || operation.leaving || attempt === maximum) {
+                        break;
+                    }
+                    // During a backoff, pagehide can use the next attempt immediately as the final keepalive POST.
+                    await pause(attempt, operation);
+                }
+            } finally {
+                window.removeEventListener('pagehide', onPageHide);
+            }
+            if (!operation.leaving) {
+                const operation = action === 'cancel-explain' ? 'explanation' : 'query';
+                toast.show({ message: 'Could not confirm ' + operation + ' cancellation. The ' + operation
+                    + ' may still be running.' });
+            }
+            return false;
+        }
+    }
+
     function normalizeCookiePath(value: string): string {
         var path = String(value || '').trim();
         if (!path) {

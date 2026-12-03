@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.workbench.RepositoryServlet;
 import org.eclipse.rdf4j.workbench.base.AbstractRepositoryServlet;
 import org.eclipse.rdf4j.workbench.base.WorkbenchViewRegistry;
 import org.eclipse.rdf4j.workbench.commands.ConfigServlet;
+import org.eclipse.rdf4j.workbench.commands.ExploreServlet;
 import org.eclipse.rdf4j.workbench.commands.QueryServlet;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.exceptions.MissingInitParameterException;
@@ -113,7 +114,16 @@ public class ProxyRepositoryServlet extends AbstractRepositoryServlet {
 		if (pathInfo != null && !pathInfo.isEmpty() && !"/".equals(pathInfo) && servlet == null) {
 			throw new BadRequestException("Unconfigured path: " + pathInfo);
 		}
-		if (isCachable(req) && !(servlet instanceof QueryServlet) && !(servlet instanceof ConfigServlet)) {
+		if (Boolean.TRUE.equals(req.getAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE))
+				&& (servlet == null || !("/query".equals(route) && servlet.getClass() == QueryServlet.class
+						|| "/explore".equals(route) && servlet.getClass() == ExploreServlet.class))) {
+			resp.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
+		}
+		boolean sessionBacked = !Boolean.FALSE.equals(
+				req.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE));
+		if (sessionBacked && isCachable(req) && !(servlet instanceof QueryServlet)
+				&& !(servlet instanceof ConfigServlet)) {
 			long ifModifiedSince = req.getDateHeader(HEADER_IFMODSINCE);
 			if (ifModifiedSince < lastModified) {
 				resp.setDateHeader(HEADER_LASTMOD, lastModified);
@@ -139,6 +149,9 @@ public class ProxyRepositoryServlet extends AbstractRepositoryServlet {
 			hreq.setServletPath(hreq.getServletPath() + hreq.getPathInfo());
 			hreq.setPathInfo(null);
 			servlet.service(hreq, resp);
+		}
+		if (!sessionBacked) {
+			return;
 		}
 		if ("POST".equals(req.getMethod())) {
 			lastModified = System.currentTimeMillis();

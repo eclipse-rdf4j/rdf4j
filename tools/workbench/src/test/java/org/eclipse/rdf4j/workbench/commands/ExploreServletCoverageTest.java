@@ -147,26 +147,21 @@ class ExploreServletCoverageTest {
 	}
 
 	@Test
-	void completedAndUnknownCancellationAreIdempotentButBlankIdsAreRejected() throws Exception {
-		MockHttpServletRequest execution = request("GET");
-		execution.addParameter("section", "outgoing");
-		execution.addParameter("kind", "rows");
-		execution.addParameter("query-request-id", "completed");
-		servlet.service(execution, new MockHttpServletResponse());
-		for (String id : List.of("completed", "completed", "unknown")) {
-			MockHttpServletRequest cancellation = request("POST");
-			cancellation.addParameter("action", "cancel-query");
-			cancellation.addParameter("query-request-id", id);
-			MockHttpServletResponse response = new MockHttpServletResponse();
-			servlet.service(cancellation, response);
-			assertThat(response.getStatus()).as(id).isEqualTo(204);
-		}
+	void unknownCancellationReportsOwnerMissAndBlankIdsAreRejected() throws Exception {
+		MockHttpServletRequest cancellation = request("POST");
+		cancellation.addParameter("action", "cancel-query");
+		cancellation.addParameter("query-request-id", "unknown");
+		MockHttpServletResponse unknown = new MockHttpServletResponse();
+		servlet.service(cancellation, unknown);
+		assertThat(unknown.getStatus()).isEqualTo(404);
+		assertThat(unknown.getHeader("X-RDF4J-Workbench-Cancellation")).isEqualTo("owner-unknown");
 		MockHttpServletRequest blank = request("POST");
 		blank.addParameter("action", "cancel-query");
 		blank.addParameter("query-request-id", "  ");
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		servlet.service(blank, response);
 		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getHeader("X-RDF4J-Workbench-Cancellation")).isNull();
 	}
 
 	@Test
@@ -186,9 +181,6 @@ class ExploreServletCoverageTest {
 		assertThat(stopped.kind()).isEqualTo(started.kind());
 		assertThat(stopped.requestId()).isEqualTo(started.requestId());
 		assertThat(stopped.cancellation()).isTrue();
-		MockHttpServletResponse response = new MockHttpServletResponse();
-		servlet.service(cancellation, response);
-		assertThat(response.getStatus()).isEqualTo(204);
 	}
 
 	private static MockHttpServletRequest request(String method) {

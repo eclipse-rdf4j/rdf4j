@@ -15,41 +15,81 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.security.Principal;
 import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.Base64;
 import java.util.Enumeration;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
+import org.eclipse.rdf4j.workbench.proxy.config.InvalidWorkbenchPolicyException;
+import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
+import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
+
 import jakarta.servlet.Filter;
 import jakarta.servlet.FilterChain;
+import jakarta.servlet.FilterConfig;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import jakarta.servlet.http.HttpSession;
 
-/**
- * Enforces same-origin, per-session request integrity for state-changing Workbench requests.
- */
+/** Enforces same-origin, signed request integrity for state-changing Workbench requests. */
 public final class WorkbenchCsrfFilter implements Filter {
 
 	static final String TOKEN_COOKIE = "rdf4j-workbench-csrf";
+	static final String BINDING_COOKIE = "rdf4j-workbench-csrf-binding";
+	static final String BROWSER_SCOPE_COOKIE = "rdf4j-workbench-operation-scope";
 	static final String TOKEN_HEADER = "X-RDF4J-CSRF-Token";
 	static final String TOKEN_PARAMETER = "_csrf";
 
-	private static final String SESSION_ATTRIBUTE = WorkbenchCsrfFilter.class.getName() + ".token";
+	private static final String DISABLED_PROPERTY = "org.eclipse.rdf4j.workbench.csrf.disabled";
+	private static final String BINDING_VERSION = "v1";
+	private static final String HMAC_ALGORITHM = "HmacSHA256";
+	private static final Duration BINDING_LIFETIME = Duration.ofMinutes(30);
+	private static final long MAX_FUTURE_SKEW_SECONDS = 60;
+	private static final int ENCODED_NONCE_LENGTH = 43;
 	private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS", "TRACE");
 	private static final Pattern TOKEN_PATTERN = Pattern.compile("[0-9a-f]{64}");
 	private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+	private final Clock clock;
+	private boolean csrfDisabled;
+	private byte[] secret;
+
+	public WorkbenchCsrfFilter() {
+		this(Clock.systemUTC());
+	}
+
+	WorkbenchCsrfFilter(Clock clock) {
+		this.clock = Objects.requireNonNull(clock, "clock");
+	}
+
+	@Override
+	public void init(FilterConfig filterConfig) throws ServletException {
+		csrfDisabled = Boolean.getBoolean(DISABLED_PROPERTY);
+		secret = WorkbenchPolicyLoader.getCsrfSecret(filterConfig.getServletContext());
+	}
 
 	@Override
 	public void doFilter(ServletRequest servletRequest, ServletResponse servletResponse, FilterChain chain)
 			throws IOException, ServletException {
+		byte[] signingKey = secret;
+		if (signingKey == null) {
+			throw new ServletException("Workbench CSRF filter has not been initialized");
+		}
 		if (!(servletRequest instanceof HttpServletRequest)
 				|| !(servletResponse instanceof HttpServletResponse)) {
 			chain.doFilter(servletRequest, servletResponse);
@@ -58,10 +98,20 @@ public final class WorkbenchCsrfFilter implements Filter {
 
 		HttpServletRequest request = (HttpServletRequest) servletRequest;
 		HttpServletResponse response = (HttpServletResponse) servletResponse;
-		if (SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT))) {
-			String token = sessionToken(request, true);
-			if (!token.equals(cookieValue(request, TOKEN_COOKIE))) {
-				response.addCookie(tokenCookie(request, token));
+		setCredentialsEnabledAttribute(request);
+		String credentialScope = WorkbenchGateway.getSessionCredentialScope(request);
+		long now = clock.instant().getEpochSecond();
+		boolean safeMethod = SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT));
+		if (safeMethod || csrfDisabled) {
+			BrowserBinding binding = browserBinding(request, response, signingKey, now);
+			if (credentialScope == null) {
+				bindBrowserScope(request, response, signingKey, binding);
+			}
+			if (safeMethod) {
+				String token = requestToken(request, signingKey, binding, credentialScope);
+				if (!constantTimeEquals(token, cookieValue(request, TOKEN_COOKIE))) {
+					response.addCookie(cookie(request, TOKEN_COOKIE, token, false));
+				}
 			}
 			chain.doFilter(request, response);
 			return;
@@ -71,8 +121,13 @@ public final class WorkbenchCsrfFilter implements Filter {
 			response.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
 			return;
 		}
-		String expected = sessionToken(request, false);
-		if (expected == null) {
+		BrowserBinding binding = signedBrowserBinding(request, signingKey, now);
+		if (binding == null) {
+			response.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
+		}
+		String expected = requestToken(request, signingKey, binding, credentialScope);
+		if (!constantTimeEquals(expected, cookieValue(request, TOKEN_COOKIE))) {
 			response.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
 			return;
 		}
@@ -80,46 +135,206 @@ public final class WorkbenchCsrfFilter implements Filter {
 		if (request.getCharacterEncoding() == null) {
 			request.setCharacterEncoding(StandardCharsets.UTF_8.name());
 		}
+		boolean expired = binding.expiresAt() <= now;
+		if (expired && !isCancellationPost(request)) {
+			response.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
+			return;
+		}
 		String supplied = suppliedToken(request);
 		if (supplied == null || !constantTimeEquals(expected, supplied)) {
 			response.sendError(HttpServletResponse.SC_FORBIDDEN, "Request integrity validation failed");
 			return;
 		}
+		if (expired) {
+			request.setAttribute(WorkbenchPageProtocol.EXPIRED_CANCELLATION_ATTRIBUTE, Boolean.TRUE);
+		}
+		if (credentialScope == null) {
+			bindBrowserScope(request, response, signingKey, binding);
+		}
 
 		chain.doFilter(request, response);
 	}
 
-	private static String sessionToken(HttpServletRequest request, boolean create) {
-		HttpSession session = request.getSession(create);
-		if (session == null) {
-			return null;
+	private static boolean isCancellationPost(HttpServletRequest request) {
+		String path = request.getPathInfo();
+		if (!"POST".equalsIgnoreCase(request.getMethod()) || path == null || !path.startsWith("/")) {
+			return false;
 		}
-		Object current = session.getAttribute(SESSION_ATTRIBUTE);
-		if (current instanceof String && !((String) current).isEmpty()) {
-			return (String) current;
+		int routeStart = path.indexOf('/', 1);
+		if (routeStart <= 1) {
+			return false;
 		}
-		if (!create) {
-			return null;
+		String route = path.substring(routeStart);
+		if (!"/query".equals(route) && !"/explore".equals(route)) {
+			return false;
 		}
-		synchronized (session) {
-			current = session.getAttribute(SESSION_ATTRIBUTE);
-			if (current instanceof String && !((String) current).isEmpty()) {
-				return (String) current;
+		// Use the browser's form encoding and one explicit action so that the handler interprets the same request.
+		String contentType = request.getContentType();
+		if (contentType == null || request.getRequestURI().indexOf(';') >= 0) {
+			return false;
+		}
+		int charset = contentType.indexOf(';');
+		String mediaType = charset < 0 ? contentType : contentType.substring(0, charset);
+		if (!"application/x-www-form-urlencoded".equalsIgnoreCase(mediaType.trim())) {
+			return false;
+		}
+		String[] actions = request.getParameterValues("action");
+		return actions != null && actions.length == 1
+				&& ("cancel-query".equals(actions[0]) || "/query".equals(route) && "cancel-explain".equals(actions[0]));
+	}
+
+	private static void bindBrowserScope(HttpServletRequest request, HttpServletResponse response, byte[] secret,
+			BrowserBinding binding) throws ServletException {
+		String scope = binding.nonce();
+		if (Boolean.FALSE.equals(request.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE))) {
+			// Cancellation ownership follows the browser session, independently of the short-lived CSRF grant.
+			String signed = cookieValue(request, BROWSER_SCOPE_COOKIE);
+			if (signed != null && signed.length() == 2 * ENCODED_NONCE_LENGTH + 1
+					&& signed.charAt(ENCODED_NONCE_LENGTH) == '.') {
+				String nonce = signed.substring(0, ENCODED_NONCE_LENGTH);
+				if (constantTimeEquals(signed, signedBrowserScope(request, secret, nonce))) {
+					request.setAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE, nonce);
+					return;
+				}
 			}
-			byte[] random = new byte[32];
-			SECURE_RANDOM.nextBytes(random);
-			String token = HexFormat.of().formatHex(random);
-			session.setAttribute(SESSION_ATTRIBUTE, token);
-			return token;
+			Cookie scopeCookie = cookie(request, BROWSER_SCOPE_COOKIE, signedBrowserScope(request, secret, scope),
+					true);
+			scopeCookie.setAttribute("SameSite", "Lax");
+			response.addCookie(scopeCookie);
+		}
+		request.setAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE, scope);
+	}
+
+	private static String signedBrowserScope(HttpServletRequest request, byte[] secret, String nonce)
+			throws ServletException {
+		StringBuilder message = new StringBuilder("rdf4j-workbench-operation-scope-v1");
+		appendField(message, audience(request));
+		appendField(message, nonce);
+		return nonce + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(secret, message.toString()));
+	}
+
+	private BrowserBinding browserBinding(HttpServletRequest request, HttpServletResponse response, byte[] secret,
+			long now)
+			throws ServletException {
+		BrowserBinding existing = signedBrowserBinding(request, secret, now);
+		if (existing != null && existing.expiresAt() > now) {
+			if (existing.expiresAt() > now + BINDING_LIFETIME.toSeconds() / 2) {
+				return existing;
+			}
+			return renewBrowserBinding(request, response, secret, existing.nonce(), now);
+		}
+		byte[] random = new byte[32];
+		SECURE_RANDOM.nextBytes(random);
+		String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+		return renewBrowserBinding(request, response, secret, nonce, now);
+	}
+
+	private BrowserBinding renewBrowserBinding(HttpServletRequest request, HttpServletResponse response, byte[] secret,
+			String nonce, long now) throws ServletException {
+		long expiresAt = now + BINDING_LIFETIME.toSeconds();
+		String payload = BINDING_VERSION + "." + expiresAt + "." + nonce;
+		String signature = Base64.getUrlEncoder()
+				.withoutPadding()
+				.encodeToString(hmac(secret, bindingMessage(request, payload)));
+		String value = payload + "." + signature;
+		response.addCookie(cookie(request, BINDING_COOKIE, value, true));
+		return new BrowserBinding(nonce, expiresAt);
+	}
+
+	private BrowserBinding signedBrowserBinding(HttpServletRequest request, byte[] secret, long now)
+			throws ServletException {
+		String value = cookieValue(request, BINDING_COOKIE);
+		if (value == null || value.length() > 256) {
+			return null;
+		}
+		String[] fields = value.split("\\.", -1);
+		if (fields.length != 4 || !BINDING_VERSION.equals(fields[0])) {
+			return null;
+		}
+		try {
+			long expiresAt = Long.parseLong(fields[1]);
+			if (!Long.toString(expiresAt).equals(fields[1])
+					|| expiresAt > now + BINDING_LIFETIME.toSeconds() + MAX_FUTURE_SKEW_SECONDS) {
+				return null;
+			}
+			byte[] nonce = Base64.getUrlDecoder().decode(fields[2]);
+			byte[] suppliedSignature = Base64.getUrlDecoder().decode(fields[3]);
+			if (nonce.length != 32 || suppliedSignature.length != 32
+					|| !Base64.getUrlEncoder().withoutPadding().encodeToString(nonce).equals(fields[2])
+					|| !Base64.getUrlEncoder().withoutPadding().encodeToString(suppliedSignature).equals(fields[3])) {
+				return null;
+			}
+			String payload = fields[0] + "." + fields[1] + "." + fields[2];
+			byte[] expectedSignature = hmac(secret, bindingMessage(request, payload));
+			if (!MessageDigest.isEqual(expectedSignature, suppliedSignature)) {
+				return null;
+			}
+			return new BrowserBinding(fields[2], expiresAt);
+		} catch (IllegalArgumentException e) {
+			return null;
 		}
 	}
 
-	private static Cookie tokenCookie(HttpServletRequest request, String token) {
-		Cookie cookie = new Cookie(TOKEN_COOKIE, token);
+	private static String requestToken(HttpServletRequest request, byte[] secret, BrowserBinding binding,
+			String credentialScope) throws ServletException {
+		StringBuilder message = new StringBuilder("rdf4j-workbench-csrf-token-v1");
+		appendField(message, audience(request));
+		appendField(message, binding.nonce());
+		appendField(message, credentialScope == null ? "" : credentialScope);
+		Principal principal = request.getUserPrincipal();
+		appendField(message, principal == null ? "" : Objects.toString(request.getAuthType(), ""));
+		appendField(message, principal == null ? "" : Objects.toString(principal.getName(), ""));
+		return HexFormat.of().formatHex(hmac(secret, message.toString()));
+	}
+
+	private static String bindingMessage(HttpServletRequest request, String payload) {
+		StringBuilder message = new StringBuilder("rdf4j-workbench-csrf-browser-binding-v1");
+		appendField(message, audience(request));
+		appendField(message, payload);
+		return message.toString();
+	}
+
+	private static String audience(HttpServletRequest request) {
+		String scheme = request.getScheme().toLowerCase(Locale.ROOT);
+		String host = request.getServerName().toLowerCase(Locale.ROOT);
+		if (host.indexOf(':') >= 0 && !host.startsWith("[")) {
+			host = "[" + host + "]";
+		}
+		return scheme + "://" + host + ":" + effectivePort(scheme, request.getServerPort())
+				+ (request.getContextPath() == null ? "" : request.getContextPath());
+	}
+
+	private static void appendField(StringBuilder target, String value) {
+		target.append(value.length()).append(':').append(value);
+	}
+
+	private static byte[] hmac(byte[] secret, String message) throws ServletException {
+		try {
+			Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+			mac.init(new SecretKeySpec(secret, HMAC_ALGORITHM));
+			return mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+		} catch (GeneralSecurityException e) {
+			throw new ServletException("Workbench CSRF signing is unavailable", e);
+		}
+	}
+
+	private static void setCredentialsEnabledAttribute(HttpServletRequest request) throws ServletException {
+		boolean enabled;
+		try {
+			enabled = WorkbenchPolicyLoader.getPolicy(request.getServletContext(), null).isServerCredentialsEnabled();
+		} catch (InvalidWorkbenchPolicyException e) {
+			// Let WorkbenchGateway render its established 503 response for an invalid policy.
+			enabled = true;
+		}
+		request.setAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE, enabled);
+	}
+
+	private static Cookie cookie(HttpServletRequest request, String name, String value, boolean httpOnly) {
+		Cookie cookie = new Cookie(name, value);
 		String contextPath = request.getContextPath();
 		cookie.setPath(contextPath == null || contextPath.isEmpty() ? "/" : contextPath);
 		cookie.setSecure(request.isSecure());
-		cookie.setHttpOnly(false);
+		cookie.setHttpOnly(httpOnly);
 		cookie.setAttribute("SameSite", "Strict");
 		return cookie;
 	}
@@ -210,19 +425,25 @@ public final class WorkbenchCsrfFilter implements Filter {
 	}
 
 	private static boolean constantTimeEquals(String first, String second) {
-		return MessageDigest.isEqual(first.getBytes(StandardCharsets.UTF_8), second.getBytes(StandardCharsets.UTF_8));
+		return first != null && second != null
+				&& MessageDigest.isEqual(first.getBytes(StandardCharsets.UTF_8),
+						second.getBytes(StandardCharsets.UTF_8));
 	}
 
 	private static String cookieValue(HttpServletRequest request, String name) {
 		Cookie[] cookies = request.getCookies();
+		String value = null;
 		if (cookies != null) {
 			for (Cookie cookie : cookies) {
 				if (name.equals(cookie.getName())) {
-					return cookie.getValue();
+					if (value != null) {
+						return null;
+					}
+					value = cookie.getValue();
 				}
 			}
 		}
-		return null;
+		return value;
 	}
 
 	private static Header singleHeader(HttpServletRequest request, String name) {
@@ -245,6 +466,9 @@ public final class WorkbenchCsrfFilter implements Filter {
 		private static Header invalid() {
 			return new Header(null, false);
 		}
+	}
+
+	private record BrowserBinding(String nonce, long expiresAt) {
 	}
 
 	private record OriginMatch(String scheme, String host, int port, boolean sameOrigin, boolean valid) {

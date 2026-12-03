@@ -273,10 +273,12 @@ class WorkbenchPolicyBootPackagingTest {
 	}
 
 	@Test
-	void defaultServerPathIncludesTheSpringBootServletContextPath() {
+	void defaultServerPathIncludesTheSpringBootServletContextPath() throws IOException {
 		assertThat(workbenchServlet.getInitParameters())
-				.containsEntry("default-server", "/boot-mount/rdf4j-server")
+				.containsEntry("default-server", "local:/boot-mount/rdf4j-server")
 				.containsEntry("accepted-server-prefixes", "/boot-mount/rdf4j-server");
+		Path descriptor = webappResourceExtractor.getServerDocBase().resolve("rdf4j-workbench/WEB-INF/web.xml");
+		assertThat(Files.readString(descriptor)).contains("<param-value>local:/rdf4j-server</param-value>");
 	}
 
 	private String workbenchUrl(String path) {

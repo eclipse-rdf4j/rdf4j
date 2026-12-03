@@ -219,13 +219,14 @@ test('a Query page unloaded while an explanation runs cancels it with one keepal
     assert.equal(fetches[0].init.body, 'action=cancel-explain&explain-request-id=request-1');
 });
 
-test('a page being unloaded falls back to the retrying cancellation without fetch, and survives a refused fetch', () => {
+test('a page being unloaded survives an unavailable or refused keepalive request', () => {
     const withoutFetch = createQueryBrowserHarness({ serverRequestIds: ['request-1'] });
+    withoutFetch.window.fetch = undefined;
     const cleanup = withoutFetch.runPageLoad();
     withoutFetch.context.workbench.query.setQueryValue('ASK {}');
     withoutFetch.click('explain-trigger');
     cleanup('pagehide');
-    assert.equal(withoutFetch.requestsByAction('cancel-explain').length, 1);
+    assert.equal(withoutFetch.requestsByAction('cancel-explain').length, 0);
 
     const refused = createQueryBrowserHarness({ serverRequestIds: ['request-2'] });
     refused.window.fetch = () => { throw new Error('Refused while unloading'); };
@@ -291,23 +292,19 @@ test('the Query page endpoint is resolved with URL against the document base, or
     assert.equal(unresolved.requestsByAction('cancel-explain')[0].options.url, 'query');
 });
 
-// Review finding B18: a cancellation goes to the repository that runs the query. Round 2 (R6): a 404 is retried like
-// any other failure (GH-5904: a replica that does not run the query, or a cancellation that overtook its registration).
-test('a query cancellation is posted to the given endpoint and retried there when the server answers 404', () => {
+// Review finding B18: a cancellation goes to the repository that runs the query.
+test('a query cancellation is posted to the given endpoint and stops on an ordinary 404', async () => {
     const harness = createQueryBrowserHarness({
-        onAjaxRequest(request) {
-            if (request.action === 'cancel-query') {
-                request.jqXHR.status = 404;
-                request.reject('error', 'Not Found');
-            }
+        async onCancellationRequest() {
+            return { status: 404, headers: new Headers() };
         }
     });
-    harness.context.workbench.query.cancelServerQuery('query-1',
+    const confirmed = await harness.context.workbench.query.cancelServerQuery('query-1',
         'http://localhost:8080/rdf4j-workbench/repositories/shelved/query');
+    assert.equal(confirmed, false);
     const cancels = harness.requestsByAction('cancel-query');
-    assert.equal(cancels.length, 21, 'a 404 is retried, 20 times at most');
-    assert.deepEqual([...new Set(cancels.map((cancel) => cancel.options.url))],
-        ['http://localhost:8080/rdf4j-workbench/repositories/shelved/query'], 'every retry goes to the same endpoint');
+    assert.equal(cancels.length, 1);
+    assert.equal(cancels[0].options.url, 'http://localhost:8080/rdf4j-workbench/repositories/shelved/query');
 });
 
 // Review finding B10 (server contract): the server refuses a private save by an anonymous user with a JSON message;

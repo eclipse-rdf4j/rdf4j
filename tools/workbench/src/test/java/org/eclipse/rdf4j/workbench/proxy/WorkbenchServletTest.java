@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -45,10 +46,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.exception.ValidationException;
+import org.eclipse.rdf4j.common.platform.Platform;
 import org.eclipse.rdf4j.http.client.shacl.RemoteShaclValidationException;
 import org.eclipse.rdf4j.http.protocol.UnauthorizedException;
 import org.eclipse.rdf4j.model.Model;
@@ -56,16 +60,28 @@ import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
+import org.eclipse.rdf4j.query.Query;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
+import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.repository.Repository;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.repository.base.RepositoryConnectionWrapper;
+import org.eclipse.rdf4j.repository.base.RepositoryWrapper;
 import org.eclipse.rdf4j.repository.config.RepositoryConfigException;
+import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.repository.manager.LocalRepositoryManager;
 import org.eclipse.rdf4j.repository.manager.RemoteRepositoryManager;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.repository.manager.RepositoryManager;
+import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.workbench.base.AbstractRepositoryServlet;
+import org.eclipse.rdf4j.workbench.base.AbstractServlet;
+import org.eclipse.rdf4j.workbench.commands.ExploreServlet;
+import org.eclipse.rdf4j.workbench.commands.QueryServlet;
 import org.eclipse.rdf4j.workbench.commands.SummaryServlet;
 import org.eclipse.rdf4j.workbench.exceptions.BadRequestException;
 import org.eclipse.rdf4j.workbench.exceptions.MissingInitParameterException;
@@ -76,18 +92,23 @@ import org.eclipse.rdf4j.workbench.util.ServerCredentials;
 import org.eclipse.rdf4j.workbench.util.TupleResultBuilder;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageResultWriter;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
+import org.mockito.stubbing.Answer;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
 
 import jakarta.servlet.ServletConfig;
 import jakarta.servlet.ServletException;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import tools.jackson.databind.JsonNode;
@@ -95,44 +116,186 @@ import tools.jackson.databind.ObjectMapper;
 
 public class WorkbenchServletTest {
 	private static final String LEGACY_TRANSFORMATIONS = "transformations";
+	private static final String CANCELLATION_HEADER = "X-RDF4J-Workbench-Cancellation";
+	private static final String OPERATION_GENERATION = "workbench-operation-generation";
 
-	@Test
-	void completedAndUnknownExploreCancellationAreIdempotentWithinExistingRepository() throws Exception {
-		RepositoryManager manager = mock(RepositoryManager.class);
-		Repository repository = mock(Repository.class);
-		when(repository.isInitialized()).thenReturn(true);
-		when(manager.getRepository("repo")).thenReturn(repository);
-		when(manager.getRepositoryInfo("repo")).thenReturn(new RepositoryInfo());
-		TestWorkbenchServlet servlet = initServlet(manager);
-		RecordingProxyRepositoryServlet commands = new RecordingProxyRepositoryServlet();
-		servlet.createdServlets.add(commands);
+	private String previousApplicationDataDirectory;
+	private boolean temporaryApplicationDataDirectoryInstalled;
+
+	private void useTemporaryApplicationDataDirectory(Path directory) {
+		previousApplicationDataDirectory = System.setProperty(Platform.APPDATA_BASEDIR_PROPERTY, directory.toString());
+		temporaryApplicationDataDirectoryInstalled = true;
+	}
+
+	@AfterEach
+	void restoreApplicationDataDirectory() {
+		if (!temporaryApplicationDataDirectoryInstalled) {
+			return;
+		}
+		if (previousApplicationDataDirectory == null) {
+			System.clearProperty(Platform.APPDATA_BASEDIR_PROPERTY);
+		} else {
+			System.setProperty(Platform.APPDATA_BASEDIR_PROPERTY, previousApplicationDataDirectory);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "query", "explain", "explore" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void cancellationOfCompletedWorkRequiresItsOperationIdentity(String kind, @TempDir Path directory)
+			throws Exception {
+		useTemporaryApplicationDataDirectory(directory);
+		SailRepository store = new SailRepository(new MemoryStore());
+		store.init();
+		WorkbenchServlet servlet = cancellationServlet(cancellationRepositoryManager(store));
 		try {
-			MockHttpServletRequest execution = request("/workbench/repo/explore", "/repo/explore");
-			execution.setMethod("GET");
-			execution.addParameter("section", "outgoing");
-			execution.addParameter("query-request-id", "completed");
-			servlet.service(execution, new CapturedResponse());
+			MockHttpServletResponse execution = new MockHttpServletResponse();
+			servlet.service(cancellableExecution(kind, "completed"), execution);
+			assertThat(execution.getStatus()).as(execution.getContentAsString()).isEqualTo(HttpServletResponse.SC_OK);
 
-			for (String id : List.of("completed", "completed", "unknown")) {
-				MockHttpServletRequest cancellation = request("/workbench/repo/explore", "/repo/explore");
-				cancellation.setMethod("POST");
-				cancellation.addParameter("action", "cancel-query");
-				cancellation.addParameter("query-request-id", id);
-				MockHttpServletResponse response = new MockHttpServletResponse();
-				servlet.service(cancellation, response);
-				assertThat(response.getStatus()).as(id).isEqualTo(HttpServletResponse.SC_NO_CONTENT);
+			assertCancellationAccepted(cancel(servlet, "repo", kind, "owner", "completed"));
+			assertCancellationAccepted(cancel(servlet, "repo", kind, "owner", "completed"));
+			assertOwnerUnknown(cancel(servlet, "repo", kind, "owner", "unknown"));
+			assertOwnerUnknown(cancel(servlet, "repo", kind, "other", "completed"));
+			assertOwnerUnknown(cancel(servlet, "other", kind, "owner", "completed"));
+			for (String otherKind : List.of("query", "explain", "explore")) {
+				if (!kind.equals(otherKind)) {
+					assertOwnerUnknown(cancel(servlet, "repo", otherKind, "owner", "completed"));
+				}
 			}
-			assertThat(commands.serviceCount).isEqualTo(1);
 
-			MockHttpServletRequest missing = request("/workbench/missing/explore", "/missing/explore");
-			missing.setMethod("POST");
-			missing.addParameter("action", "cancel-query");
-			missing.addParameter("query-request-id", "unknown");
-			MockHttpServletResponse missingResponse = new MockHttpServletResponse();
-			servlet.service(missing, missingResponse);
+			MockHttpServletResponse missingResponse = cancel(servlet, "missing", kind, "owner", "completed");
 			assertThat(missingResponse.getStatus()).isEqualTo(HttpServletResponse.SC_NOT_FOUND);
+			assertThat(missingResponse.getHeader(CANCELLATION_HEADER)).isNull();
+			MockHttpServletResponse invalid = cancel(servlet, "repo", kind, "owner", " ");
+			assertThat(invalid.getStatus()).isEqualTo(HttpServletResponse.SC_BAD_REQUEST);
+			assertThat(invalid.getHeader(CANCELLATION_HEADER)).isNull();
+			MockHttpServletResponse forbidden = cancel(servlet, "repo", kind, null, "completed");
+			assertThat(forbidden.getStatus()).isEqualTo(HttpServletResponse.SC_FORBIDDEN);
+			assertThat(forbidden.getHeader(CANCELLATION_HEADER)).isNull();
 		} finally {
 			servlet.destroy();
+			store.shutDown();
+		}
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void anExecutionWithoutAGenerationDoesNotLeaveAnAnonymousReceipt(@TempDir Path directory) throws Exception {
+		useTemporaryApplicationDataDirectory(directory);
+		SailRepository store = new SailRepository(new MemoryStore());
+		store.init();
+		WorkbenchServlet servlet = cancellationServlet(cancellationRepositoryManager(store));
+		try {
+			MockHttpServletRequest execution = cancellableExecution("query", "legacy");
+			execution.removeParameter(OPERATION_GENERATION);
+			MockHttpServletResponse result = new MockHttpServletResponse();
+			servlet.service(execution, result);
+			assertThat(result.getStatus()).isEqualTo(HttpServletResponse.SC_OK);
+
+			MockHttpServletRequest cancel = cancellationOperation("repo", "query", "owner", "legacy");
+			cancel.setMethod("POST");
+			cancel.addParameter("action", "cancel-query");
+			cancel.removeParameter(OPERATION_GENERATION);
+			MockHttpServletResponse response = new MockHttpServletResponse();
+			servlet.service(cancel, response);
+			assertOwnerUnknown(response);
+		} finally {
+			servlet.destroy();
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void reusedRequestIdSupersedesItsReceiptBeforeCoordinatorRegistration(boolean overlapping, @TempDir Path directory)
+			throws Exception {
+		useTemporaryApplicationDataDirectory(directory);
+		SailRepository store = new SailRepository(new MemoryStore());
+		store.init();
+		RepositoryManager manager = cancellationRepositoryManager(store);
+		AtomicBoolean pauseExecution = new AtomicBoolean();
+		AtomicBoolean firstExecution = new AtomicBoolean(true);
+		CountDownLatch processing = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch originalCompleted = new CountDownLatch(1);
+		CountDownLatch releaseOriginal = new CountDownLatch(1);
+		WorkbenchServlet servlet = new WorkbenchServlet() {
+			@Override
+			protected RepositoryManager createRepositoryManager(String server) {
+				return manager;
+			}
+
+			@Override
+			protected ProxyRepositoryServlet createProxyRepositoryServlet() {
+				return new ProxyRepositoryServlet() {
+					@Override
+					public void service(HttpServletRequest request, HttpServletResponse response)
+							throws ServletException, IOException {
+						boolean isExecution = "GET".equals(request.getMethod());
+						boolean original = isExecution && firstExecution.compareAndSet(true, false);
+						if (isExecution && pauseExecution.compareAndSet(true, false)) {
+							pause(processing, release);
+						}
+						super.service(request, response);
+						if (original && overlapping) {
+							pause(originalCompleted, releaseOriginal);
+						}
+					}
+
+					private void pause(CountDownLatch paused, CountDownLatch resume) throws ServletException {
+						paused.countDown();
+						try {
+							assertThat(resume.await(10, TimeUnit.SECONDS)).isTrue();
+						} catch (InterruptedException failure) {
+							Thread.currentThread().interrupt();
+							throw new ServletException(failure);
+						}
+					}
+				};
+			}
+		};
+		initializeCancellationServlet(servlet);
+		try (var executor = Executors.newFixedThreadPool(2)) {
+			var original = executor.submit(() -> {
+				servlet.service(cancellableExecution("explore", "reused"), new MockHttpServletResponse());
+				return null;
+			});
+			try {
+				if (overlapping) {
+					assertThat(originalCompleted.await(10, TimeUnit.SECONDS)).isTrue();
+				} else {
+					original.get(10, TimeUnit.SECONDS);
+				}
+				assertCancellationAccepted(cancel(servlet, "repo", "explore", "owner", "reused"));
+				pauseExecution.set(true);
+				var replacement = executor.submit(() -> {
+					servlet.service(cancellableExecution("explore", "reused"), new MockHttpServletResponse());
+					return null;
+				});
+				try {
+					assertThat(processing.await(10, TimeUnit.SECONDS)).isTrue();
+					assertOwnerUnknown(cancel(servlet, "repo", "explore", "owner", "reused"));
+				} finally {
+					release.countDown();
+				}
+				replacement.get(10, TimeUnit.SECONDS);
+				assertCancellationAccepted(cancel(servlet, "repo", "explore", "owner", "reused"));
+			} finally {
+				releaseOriginal.countDown();
+			}
+			original.get(10, TimeUnit.SECONDS);
+
+			MockHttpServletRequest invalid = cancellableExecution("explore", "rejected");
+			invalid.setParameter("section", "unsupported-section");
+			MockHttpServletResponse response = new MockHttpServletResponse();
+			servlet.service(invalid, response);
+			assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_BAD_REQUEST);
+			assertOwnerUnknown(cancel(servlet, "repo", "explore", "owner", "rejected"));
+		} finally {
+			servlet.destroy();
+			store.shutDown();
 		}
 	}
 
@@ -178,48 +341,163 @@ public class WorkbenchServletTest {
 		}
 	}
 
-	@Test
-	void unmatchedExploreCancellationDoesNotCancelAnotherSessionOrRepository() throws Exception {
-		RepositoryManager manager = mock(RepositoryManager.class);
-		Repository repository = mock(Repository.class);
-		when(repository.isInitialized()).thenReturn(true);
-		when(manager.getRepository("repo")).thenReturn(repository);
-		when(manager.getRepositoryInfo("repo")).thenReturn(new RepositoryInfo());
-		when(manager.getRepositoryInfo("other")).thenReturn(new RepositoryInfo());
-		TestWorkbenchServlet first = initServlet(manager);
-		TestWorkbenchServlet second = initServlet(manager);
-		RecordingProxyRepositoryServlet owner = new RecordingProxyRepositoryServlet();
-		owner.serviceEntered = new CountDownLatch(1);
-		owner.serviceRelease = new CountDownLatch(1);
-		first.createdServlets.add(owner);
-		MockHttpServletRequest execution = request("/workbench/repo/explore", "/repo/explore");
-		execution.setMethod("GET");
-		execution.addParameter("section", "outgoing");
-		execution.addParameter("query-request-id", "shared-id");
+	@ParameterizedTest
+	@ValueSource(strings = { "query", "explain", "explore" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void cancellationOnAnotherWorkbenchInstanceOrRepositoryReportsUnknownOwner(String kind, @TempDir Path directory)
+			throws Exception {
+		useTemporaryApplicationDataDirectory(directory);
+		SailRepository store = new SailRepository(new MemoryStore());
+		store.init();
+		CountDownLatch preparing = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		Repository repository = new RepositoryWrapper(store) {
+			@Override
+			public RepositoryConnection getConnection() {
+				return new RepositoryConnectionWrapper(this, super.getConnection()) {
+					@Override
+					public Query prepareQuery(QueryLanguage language, String query, String base) {
+						awaitCancellation();
+						return super.prepareQuery(language, query, base);
+					}
+
+					@Override
+					public TupleQuery prepareTupleQuery(QueryLanguage language, String query, String base) {
+						awaitCancellation();
+						return super.prepareTupleQuery(language, query, base);
+					}
+
+					private void awaitCancellation() {
+						preparing.countDown();
+						try {
+							if (!release.await(30, TimeUnit.SECONDS)) {
+								throw new AssertionError(
+										"Timed out waiting for cancellation regression fixture release");
+							}
+						} catch (InterruptedException failure) {
+							interrupted.countDown();
+							throw new RepositoryException("Test operation interrupted", failure);
+						}
+					}
+				};
+			}
+		};
+		RepositoryManager manager = cancellationRepositoryManager(repository);
+		WorkbenchServlet first = cancellationServlet(manager);
+		WorkbenchServlet second = cancellationServlet(cancellationRepositoryManager(store));
 		try (var executor = Executors.newSingleThreadExecutor()) {
+			MockHttpServletRequest previousExecution = cancellableExecution(kind, "shared-id");
+			previousExecution.setParameter(OPERATION_GENERATION, "previous-execution");
+			MockHttpServletResponse previousResult = new MockHttpServletResponse();
+			second.service(previousExecution, previousResult);
+			assertThat(previousResult.getStatus()).isEqualTo(HttpServletResponse.SC_OK);
+
+			MockHttpServletRequest currentExecution = cancellableExecution(kind, "shared-id");
+			currentExecution.setParameter(OPERATION_GENERATION, "current-execution");
 			var active = executor.submit(() -> {
-				first.service(execution, new CapturedResponse());
+				first.service(currentExecution, new MockHttpServletResponse());
 				return null;
 			});
 			try {
-				assertThat(owner.serviceEntered.await(30, TimeUnit.SECONDS)).isTrue();
-				for (String repo : List.of("repo", "other")) {
-					MockHttpServletRequest cancel = request("/workbench/" + repo + "/explore", "/" + repo + "/explore");
-					cancel.setMethod("POST");
-					cancel.addParameter("action", "cancel-query");
-					cancel.addParameter("query-request-id", "shared-id");
-					MockHttpServletResponse response = new MockHttpServletResponse();
-					(repo.equals("repo") ? second : first).service(cancel, response);
-					assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_NO_CONTENT);
-				}
-				assertThat(owner.serviceCount).isEqualTo(1);
+				assertThat(preparing.await(10, TimeUnit.SECONDS)).isTrue();
+				assertOwnerUnknown(cancel(second, "repo", kind, "owner", "shared-id", "current-execution"));
+				assertOwnerUnknown(cancel(first, "other", kind, "owner", "shared-id", "current-execution"));
+				assertOwnerUnknown(cancel(first, "repo", kind, "other", "shared-id", "current-execution"));
+				assertThat(interrupted.getCount()).isEqualTo(1L);
+				assertCancellationAccepted(cancel(first, "repo", kind, "owner", "shared-id", "current-execution"));
+				assertThat(interrupted.await(10, TimeUnit.SECONDS)).isTrue();
+				active.get(10, TimeUnit.SECONDS);
+				assertCancellationAccepted(cancel(first, "repo", kind, "owner", "shared-id", "current-execution"));
+				assertOwnerUnknown(cancel(second, "repo", kind, "owner", "shared-id", "current-execution"));
 			} finally {
-				owner.serviceRelease.countDown();
-				active.get(30, TimeUnit.SECONDS);
+				release.countDown();
 			}
 		} finally {
 			first.destroy();
 			second.destroy();
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "query", "explain" })
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void cancellationsStillReachTheirOwnerWhilePairedServerCancellationIsFailing(String kind,
+			@TempDir Path directory) throws Exception {
+		useTemporaryApplicationDataDirectory(directory);
+		HTTPRepository repository = mock(HTTPRepository.class);
+		when(repository.getValueFactory()).thenReturn(SimpleValueFactory.getInstance());
+		when(repository.getRepositoryURL()).thenReturn("https://example.org/rdf4j-server/repositories/repo");
+		when(repository.isInitialized()).thenReturn(true);
+		RepositoryConnection connection = mock(RepositoryConnection.class);
+		when(repository.getConnection()).thenReturn(connection);
+		when(connection.getRepository()).thenReturn(repository);
+		when(connection.getValueFactory()).thenReturn(SimpleValueFactory.getInstance());
+		CountDownLatch evaluating = new CountDownLatch(1);
+		CountDownLatch releaseEvaluation = new CountDownLatch(1);
+		when(connection.prepareQuery(any(QueryLanguage.class), anyString())).thenAnswer(call -> {
+			evaluating.countDown();
+			try {
+				assertThat(releaseEvaluation.await(10, TimeUnit.SECONDS)).isTrue();
+				return null;
+			} catch (InterruptedException failure) {
+				throw new RepositoryException("Test operation interrupted", failure);
+			}
+		});
+		CountDownLatch retryEntered = new CountDownLatch(1);
+		CountDownLatch releaseRetry = new CountDownLatch(1);
+		AtomicInteger attempts = new AtomicInteger();
+		AtomicBoolean allowSuccess = new AtomicBoolean();
+		Answer<Void> remoteCancel = call -> {
+			if (attempts.incrementAndGet() > 1) {
+				retryEntered.countDown();
+				assertThat(releaseRetry.await(10, TimeUnit.SECONDS)).isTrue();
+			}
+			if (!allowSuccess.get()) {
+				throw new RepositoryException("Cancellation failed at the paired RDF4J Server");
+			}
+			return null;
+		};
+		doAnswer(remoteCancel).when(repository).cancelQuery(anyString());
+		doAnswer(remoteCancel).when(repository).cancelQueryExplanation(anyString());
+
+		RepositoryManager manager = cancellationRepositoryManager(repository);
+		WorkbenchGateway gateway = cancellationGateway(manager);
+		try (var executor = Executors.newFixedThreadPool(2)) {
+			var execution = executor.submit(() -> {
+				gateway.service(cancellableExecution(kind, "paired"), new MockHttpServletResponse());
+				return null;
+			});
+			try {
+				assertThat(evaluating.await(10, TimeUnit.SECONDS)).isTrue();
+				MockHttpServletResponse failed = cancel(gateway, "repo", kind, "owner", "paired");
+				assertThat(failed.getStatus()).isEqualTo(HttpServletResponse.SC_BAD_GATEWAY);
+				assertThat(failed.getHeader(CANCELLATION_HEADER)).isNull();
+				execution.get(10, TimeUnit.SECONDS);
+				assertThat(retryEntered.await(10, TimeUnit.SECONDS)).isTrue();
+				for (int endpoint = 0; endpoint < 32; endpoint++) {
+					MockHttpServletRequest other = request("/workbench/NONE/repositories", "/NONE/repositories");
+					other.setCookies(new Cookie("workbench-server", "https://alternate.example/server/" + endpoint));
+					gateway.service(other, new MockHttpServletResponse());
+				}
+				verify(manager, never()).shutDown();
+
+				var retry = executor.submit(() -> cancel(gateway, "repo", kind, "owner", "paired"));
+				releaseRetry.countDown();
+				MockHttpServletResponse alsoFailed = retry.get(10, TimeUnit.SECONDS);
+				assertThat(alsoFailed.getStatus()).isEqualTo(HttpServletResponse.SC_BAD_GATEWAY);
+				assertThat(alsoFailed.getHeader(CANCELLATION_HEADER)).isNull();
+				allowSuccess.set(true);
+				assertCancellationAccepted(cancel(gateway, "repo", kind, "owner", "paired"));
+				assertCancellationAccepted(cancel(gateway, "repo", kind, "owner", "paired"));
+			} finally {
+				allowSuccess.set(true);
+				releaseRetry.countDown();
+				releaseEvaluation.countDown();
+			}
+		} finally {
+			gateway.destroy();
 		}
 	}
 
@@ -270,7 +548,7 @@ public class WorkbenchServletTest {
 			completed.addParameter(kind + "-request-id", "active-id");
 			MockHttpServletResponse response = new MockHttpServletResponse();
 			servlet.service(completed, response);
-			assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_NOT_FOUND);
+			assertOwnerUnknown(response);
 		} finally {
 			servlet.destroy();
 		}
@@ -1286,6 +1564,131 @@ public class WorkbenchServletTest {
 
 	private static MockHttpServletRequest request(String requestUri, String pathInfo) {
 		return request(requestUri, pathInfo, "", "");
+	}
+
+	private static WorkbenchServlet cancellationServlet(RepositoryManager manager) throws Exception {
+		WorkbenchServlet servlet = new RoutedWorkbenchServlet(manager);
+		initializeCancellationServlet(servlet);
+		return servlet;
+	}
+
+	private static void initializeCancellationServlet(WorkbenchServlet servlet) throws ServletException {
+		servlet.init(new TestServletConfig("workbench", cancellationContext(), Map.of(
+				"default-path", "/repositories", "default-command", "/query", "cookie-max-age", "300",
+				WorkbenchServlet.SERVER_PARAM, "https://example.org/rdf4j-server",
+				LEGACY_TRANSFORMATIONS, "/transform", "/query", QueryServlet.class.getName(),
+				"/explore", ExploreServlet.class.getName())));
+	}
+
+	private static WorkbenchGateway cancellationGateway(RepositoryManager manager) throws ServletException {
+		String endpoint = "https://example.org/rdf4j-server";
+		WorkbenchGateway gateway = new WorkbenchGateway() {
+			private boolean first = true;
+
+			@Override
+			protected WorkbenchServlet createWorkbenchServlet() {
+				if (first) {
+					first = false;
+					return new RoutedWorkbenchServlet(manager);
+				}
+				return mock(WorkbenchServlet.class);
+			}
+
+			@Override
+			protected ServerValidator createServerValidator(ServletConfig config) {
+				ServerValidator validator = mock(ServerValidator.class);
+				when(validator.isValidServer(anyString())).thenReturn(true);
+				return validator;
+			}
+		};
+		gateway.init(new TestServletConfig("gateway", cancellationContext(), Map.of(
+				"default-server", endpoint, "change-server-path", "/NONE/server",
+				"accepted-server-prefixes", "https://alternate.example/server/ " + endpoint,
+				"default-path", "/NONE/repositories", "default-command", "/query", "cookie-max-age", "300",
+				LEGACY_TRANSFORMATIONS, "/transform", "/query", QueryServlet.class.getName(),
+				"/explore", ExploreServlet.class.getName())));
+		return gateway;
+	}
+
+	private static MockServletContext cancellationContext() {
+		Properties settings = new Properties();
+		settings.setProperty("menu.items", "query,explore,repositories");
+		settings.setProperty("menu.group.explore.visible", "true");
+		settings.setProperty("menu.group.repositories.visible", "true");
+		settings.setProperty(WorkbenchPolicy.SERVER_CREDENTIALS_ENABLED_KEY, "false");
+		MockServletContext context = new MockServletContext();
+		context.setAttribute(WorkbenchPolicyLoader.POLICY_ATTRIBUTE,
+				WorkbenchPolicy.fromProperties(settings, Set.of()));
+		return context;
+	}
+
+	private static RepositoryManager cancellationRepositoryManager(Repository repository) {
+		RepositoryManager manager = mock(RepositoryManager.class);
+		when(manager.getRepository("repo")).thenReturn(repository);
+		RepositoryInfo info = new RepositoryInfo();
+		info.setId("repo");
+		when(manager.getRepositoryInfo("repo")).thenReturn(info);
+		when(manager.getRepositoryInfo("other")).thenReturn(new RepositoryInfo());
+		return manager;
+	}
+
+	private static MockHttpServletRequest cancellableExecution(String kind, String id) {
+		MockHttpServletRequest execution = cancellationOperation("repo", kind, "owner", id);
+		if ("explore".equals(kind)) {
+			execution.addParameter("section", "outgoing");
+			execution.addParameter("kind", "rows");
+			execution.addParameter("resource", "urn:test:resource");
+		} else {
+			execution.setMethod("POST");
+			execution.addParameter("action", "query".equals(kind) ? "exec" : "explain");
+			execution.addParameter("query", "SELECT ?s WHERE { VALUES ?s { <urn:test:resource> } }");
+			execution.addParameter("queryLn", "SPARQL");
+			execution.addParameter("ref", "text");
+			if ("explain".equals(kind)) {
+				execution.addParameter("explain", "Optimized");
+			}
+		}
+		return execution;
+	}
+
+	private static MockHttpServletResponse cancel(AbstractServlet servlet, String repository, String kind,
+			String browser, String id) throws ServletException, IOException {
+		return cancel(servlet, repository, kind, browser, id, null);
+	}
+
+	private static MockHttpServletResponse cancel(AbstractServlet servlet, String repository, String kind,
+			String browser, String id, String generation) throws ServletException, IOException {
+		MockHttpServletRequest request = cancellationOperation(repository, kind, browser, id);
+		request.setMethod("POST");
+		request.addParameter("action", "explain".equals(kind) ? "cancel-explain" : "cancel-query");
+		if (generation != null) {
+			request.setParameter(OPERATION_GENERATION, generation);
+		}
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		servlet.service(request, response);
+		return response;
+	}
+
+	private static MockHttpServletRequest cancellationOperation(String repository, String kind, String browser,
+			String id) {
+		String path = "/" + repository + ("explore".equals(kind) ? "/explore" : "/query");
+		MockHttpServletRequest request = request("/workbench" + path, path);
+		request.addHeader("Accept", WorkbenchPageProtocol.ACCEPT);
+		request.setAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE, Boolean.FALSE);
+		request.setAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE, browser);
+		request.addParameter(("explain".equals(kind) ? "explain" : "query") + "-request-id", id);
+		request.addParameter(OPERATION_GENERATION, "generation-" + id);
+		return request;
+	}
+
+	private static void assertOwnerUnknown(MockHttpServletResponse response) {
+		assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_NOT_FOUND);
+		assertThat(response.getHeader(CANCELLATION_HEADER)).isEqualTo("owner-unknown");
+	}
+
+	private static void assertCancellationAccepted(MockHttpServletResponse response) {
+		assertThat(response.getStatus()).isEqualTo(HttpServletResponse.SC_NO_CONTENT);
+		assertThat(response.getHeader(CANCELLATION_HEADER)).isNull();
 	}
 
 	private static MockHttpServletRequest request(String requestUri, String pathInfo, String contextPath,

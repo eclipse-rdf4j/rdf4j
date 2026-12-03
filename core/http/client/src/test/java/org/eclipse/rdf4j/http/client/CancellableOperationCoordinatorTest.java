@@ -20,6 +20,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,6 +32,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class CancellableOperationCoordinatorTest {
 
@@ -48,6 +51,38 @@ class CancellableOperationCoordinatorTest {
 
 		assertThat(second).isNotSameAs(first);
 		coordinator.complete(second);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void failingTerminalObserversDoNotChangeLifecycleOrSuppressOtherObservers(boolean cancel) {
+		CancellableOperationCoordinator coordinator = new CancellableOperationCoordinator();
+		CancellableOperationCoordinator.Handle handle = coordinator.register("observed");
+		AtomicInteger notifications = new AtomicInteger();
+		handle.onTerminal(successful -> {
+			throw new IllegalStateException("Test observer failed");
+		});
+		handle.onTerminal(successful -> {
+			if (successful) {
+				notifications.incrementAndGet();
+			}
+		});
+
+		if (cancel) {
+			assertThat(coordinator.cancel("observed")).isTrue();
+		} else {
+			coordinator.complete(handle);
+		}
+		coordinator.complete(handle);
+		assertThat(notifications).hasValue(1);
+		assertThat(coordinator.cancel("observed")).isFalse();
+
+		handle.onTerminal(successful -> {
+			throw new IllegalStateException("Late test observer failed");
+		});
+		CompletableFuture<Boolean> late = new CompletableFuture<>();
+		handle.onTerminal(late::complete);
+		assertThat(late).isCompletedWithValue(true);
 	}
 
 	@Test
@@ -362,18 +397,21 @@ class CancellableOperationCoordinatorTest {
 		AtomicInteger remoteCalls = new AtomicInteger();
 		AtomicReference<Thread> remoteWorker = new AtomicReference<>();
 		CountDownLatch attempts = new CountDownLatch(21);
-		coordinator.register("request-exhausted", () -> {
+		CancellableOperationCoordinator.Handle handle = coordinator.register("request-exhausted", () -> {
 			remoteWorker.set(Thread.currentThread());
 			remoteCalls.incrementAndGet();
 			attempts.countDown();
 			throw new CancellableOperationCoordinator.CancellationException("downstream unavailable");
 		});
+		CompletableFuture<Boolean> completion = new CompletableFuture<>();
+		handle.onTerminal(completion::complete);
 
 		assertThatThrownBy(() -> coordinator.cancel("request-exhausted"))
 				.isInstanceOf(CancellableOperationCoordinator.CancellationException.class);
 		assertThat(attempts.await(8, TimeUnit.SECONDS)).isTrue();
 		awaitCallbackWorker(remoteWorker);
 		assertThat(remoteCalls).hasValue(21);
+		assertThat(completion).isCompletedWithValue(false);
 		assertThat(coordinator.cancel("request-exhausted")).isFalse();
 	}
 

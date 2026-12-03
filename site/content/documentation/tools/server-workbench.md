@@ -458,7 +458,23 @@ In general, read operations are effected using `GET` and write operations using 
 
 RDF4J Server checks `Origin`, `Referer`, and `Sec-Fetch-Site` on state-changing requests to `/repositories` and its descendants. It rejects a browser request from another origin unless the request carries `X-RDF4J-Request: true`. That non-simple header makes the browser ask for CORS permission before sending the request; the deployment must explicitly permit that origin and header. API clients that do not send browser origin metadata continue to work without the header. These request checks do not replace authentication or repository permissions. A reverse proxy must pass the public scheme, host, and port to the servlet container so same-origin requests compare correctly.
 
-RDF4J Workbench requires a session-bound request token on state-changing requests to `/repositories` and its descendants. Its pages add the token automatically to forms and same-origin requests. A custom client posting to Workbench must first load a Workbench page in the same session, then send the `rdf4j-workbench-csrf` cookie value as the `X-RDF4J-CSRF-Token` header or `_csrf` form field. Cross-origin browser requests are rejected even if they include a token. Clients that use the RDF4J protocol should call Server rather than Workbench directly.
+RDF4J Workbench validates a signed, HttpOnly browser cookie and a request token on state-changing requests to `/repositories` and its descendants. Its pages supply the token automatically. A custom Workbench client should first load a Workbench page, retain its cookies, and echo the readable `rdf4j-workbench-csrf` cookie value in the `X-RDF4J-CSRF-Token` header or `_csrf` form field. Workbench also checks the public origin. The signed cookie is valid for 30 minutes and can be renewed by loading a page. After a 403 caused by expiry or an upgrade, refresh the page before submitting the operation again.
+
+To disable all Workbench CSRF checks, start the Boot or servlet-container JVM with `-Dorg.eclipse.rdf4j.workbench.csrf.disabled=true`. The setting takes effect when Workbench starts. Cross-origin requests can then perform any operation that the caller's credentials allow, without supplying a CSRF token. Removing the option and restarting restores verification. In session-free deployments the signed browser cookie still identifies which browser owns a running operation, so round-robin nodes still need the same signing key for cancellation.
+
+#### Multiple Workbench nodes on one hostname
+
+For plain DNS round robin, set `server.feature.credentials.enabled=false` in each node’s `conf/workbench.properties` and configure the same CSRF signing key on all nodes. Workbench reads the first configured source in the following order.
+
+1. `RDF4J_WORKBENCH_CSRF_SECRET_FILE` names a file containing the Base64 key.
+2. `RDF4J_WORKBENCH_CSRF_SECRET` contains the Base64 key.
+3. `csrf.secret` in the external `conf/workbench.properties` contains the Base64 key.
+
+Generate the key once with `openssl rand -base64 32` and distribute it through your deployment’s secret management. Restrict access to files containing the key. An invalid configured value prevents CSRF initialization. When all sources are absent, a single Workbench installation generates a random key in memory at startup. Its old tokens expire on restart. Coordinate version and key changes across nodes, then refresh open Workbench pages.
+
+Each Workbench node owns the queries, explanations and Explore section requests it starts. If a cancellation reaches a node that does not recognize its operation ID, the browser retries at the same public URL. Set `cancellation.max-attempts` in `conf/workbench.properties` to control the total number of sends per cancellation. The default is `50`, including the first send. Set it to `1` to send once. Each attempt uses the original repository, operation ID and per-execution generation. Passing the same `workbench-operation-generation` value on execution and cancellation lets a node acknowledge an already finished execution. Use a fresh value for each execution. A legacy client that omits the generation can still cancel an active operation. In session-free deployments it receives no acknowledgement for already finished work. A verified request token remains usable past expiry for same-origin cancellation, so an open page can still cancel its work.
+
+DNS caching and persistent HTTP connections can send every attempt to the same node. Cleanup when a browser tab closes is also best effort. To hide the visible controls, set `query.feature.query-cancel.enabled=false` and `query.feature.explain-cancel.enabled=false`. Each paired Server must provide the repositories and data its users expect to see.
 
 ### Security constraints and roles
 
@@ -614,7 +630,9 @@ This chapter will refer to URLs on a local server served from port 8080, which i
 
 ## Getting Started
 
-To start using Workbench for the first time, point your browser to `http://localhost:8080/rdf4j-workbench`. Your browser will be automatically redirected to `http://localhost:8080/rdf4j-workbench/repositories/NONE/repositories`. This page will display all repositories in the default server, as indicated by the “default-server” property in `WEB-INF/web.xml`. Normally this is set to `/rdf4j-server`. That is, the default server for Workbench is usually the RDF4J Server instance at the path `/rdf4j-server` on the same web server. To view information about the RDF4J Server instance, click on “RDF4J Server” at the top of the side menu.
+To start using Workbench, open `http://localhost:8080/rdf4j-workbench`. Its repository list comes from the configured RDF4J Server. The packaged Workbench connects to its paired Server over loopback, using the local HTTP or HTTPS listener’s port and, in Boot, its configured context path. The Connection form shows that local endpoint. Client examples and repository links use the public address.
+
+For separate containers or a listener inaccessible on loopback, set the JVM property `org.eclipse.rdf4j.workbench.default-server` to an explicit Server URL and include that URL in the accepted server prefixes described below. This setting overrides the WAR's `default-server` servlet init-param and the packaged Boot default. An HTTPS connection requires a certificate valid for the chosen target. If Server advertises a public `rdf4j.externalurl`, transaction follow-ups use that advertised address.
 
 ### Setting the Server, Repository and User Credentials
 
@@ -629,7 +647,7 @@ There are two ways to reach the “Change Server” page, which allows you to en
 
 A full URL is expected in the “Change Server” field. You may enter a `file:///` URL to access a local repository on the Workbench server, but need to be sure that the Workbench server process has permission to access the given folder.
 
-User names and passwords may contain any characters: the Workbench stores the credentials UTF-8 encoded (base64 of the UTF-8 bytes of `user:password` in the `server-user-password` cookie) and sends them to the RDF4J Server UTF-8 encoded.
+The Connection form accepts credentials by default. Workbench keeps them in the servlet session and uses them only for the selected Server. Set `server.feature.credentials.enabled=false` in `conf/workbench.properties` to hide the fields and reject credential-bearing submissions. The Server selector remains available for endpoints without embedded credentials. With credentials enabled, connections using a saved password still require access to the originating servlet session.
 
 ### Configuring Accepted Server Prefixes
 
@@ -656,8 +674,7 @@ Use concrete host/path prefixes. Prefixes are plain prefix matches with a path, 
 
 ### Important Security Consideration
 
-Workbench stores user name and password credentials in plain-text cookies in the browser. You will need to configure your Workbench server for HTTPS to properly
- protect these credentials. See the [Tomcat 8.5](https://tomcat.apache.org/tomcat-8.5-doc/ssl-howto.html) or [Tomcat 9](https://tomcat.apache.org/tomcat-9.0-doc/ssl-howto.html) SSL/TLS documentation for more information.
+Serve Workbench over HTTPS to protect submitted credentials and browser cookies in transit.
 
 ### Setting the Repository
 
@@ -779,7 +796,7 @@ The two other action buttons are “Save Query” and “Execute”:
 
 For an ordinary, non-transactional query, the Query page shows a Cancel action while the query runs; Cancel stops the query on the server and keeps the results that have already arrived. Running the query again, editing a query that is being explained, or leaving the page also cancels the running query or explanation. The streamed result ends with a completion or failure record, so the page knows when the query has finished; a result download cannot signal its completion to the page.
 
-Cancellation identifiers are scoped to a repository. Clients do not need to supply an identifier for automatic cancellation; Server generates and registers one for the request. In a deployment with multiple RDF4J Server instances, a cancellation request that reaches an instance that does not own the query can return `404`, while cancellation of an active query on the owning instance returns `204`. Workbench retries failed cancellation requests a bounded number of times. When an HTTP-backed repository forwards cancellation to another RDF4J Server, a downstream failure is reported as `502` so the request can be retried instead of being acknowledged as successful.
+Cancellation identifiers are scoped to a repository. Clients do not need to supply an identifier for automatic cancellation; Server generates and registers one for the request. At the Workbench endpoint, a cancellation lookup miss is identified by HTTP `404` and the `X-RDF4J-Workbench-Cancellation: owner-unknown` response header. The browser retries this response and transient transport failures with a short backoff. HTTP `204` acknowledges cleanup. Authentication, CSRF, and validation failures stop the retry loop. When an HTTP-backed repository forwards cancellation to RDF4J Server, a downstream failure can be reported as `502`.
 
 For supported result formats, RDF4J Server and Workbench can flush one ASCII space approximately every second while evaluation is waiting for the first result. The probe uses the negotiated writer's response stream and stops before the first byte written by the serializer. XML declarations are omitted before probing when the selected XML writer supports that setting. The supported formats are SPARQL Results JSON and XML, JSON-LD, NDJSON-LD, RDF/JSON, Turtle, N3, TriG, N-Triples, N-Quads, RDF/XML, and TriX; RDF/XML and TriX require the actual XML writer to support omitting its processing instruction. See the [SPARQL Results JSON](https://www.w3.org/TR/sparql11-results-json/), [SPARQL Results XML](https://www.w3.org/TR/sparql11-results-xml/), [JSON-LD 1.1](https://www.w3.org/TR/json-ld11/), and [RDF 1.1 Turtle](https://www.w3.org/TR/turtle/) specifications for the relevant grammars.
 

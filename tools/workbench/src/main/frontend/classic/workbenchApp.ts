@@ -1094,17 +1094,20 @@ namespace workbench {
         export function viewContext(mount: any, model: PageModel, url: string, runtime: LitRuntime,
                                     repositoryId?: string): any {
             const notFound = !!model.error && model.error.code === 'repository-not-found';
+            const serverCredentialsEnabled = attribute(mount, 'data-workbench-server-credentials-enabled') !== 'false';
+            const serverUser = typeof model.metadata?.['server-user'] === 'string'
+                ? model.metadata['server-user'] : attribute(mount, 'data-workbench-server-user') || '';
             return {
                 basePath: basePathFor(mount),
                 repositoryId: notFound ? '' : (repositoryId === undefined ? repositoryIdFromUrl(url) : repositoryId),
                 serverIdentity: typeof model.metadata?.['server-identity'] === 'string'
                     ? model.metadata['server-identity'] : null,
-                serverUser: typeof model.metadata?.['server-user'] === 'string'
-                    ? model.metadata['server-user'] : attribute(mount, 'data-workbench-server-user') || '',
+                serverUser: serverCredentialsEnabled ? serverUser : '',
                 missingRepositoryId: notFound ? repositoryIdFromUrl(url) : undefined,
                 workbench: model.workbench || {},
                 // A Workbench whose server is fixed by configuration has no Connection page.
                 serverFixed: attribute(mount, 'data-workbench-server-fixed') === 'true',
+                serverCredentialsEnabled,
                 linked: model.linked,
                 pageModel: model,
                 runtime,

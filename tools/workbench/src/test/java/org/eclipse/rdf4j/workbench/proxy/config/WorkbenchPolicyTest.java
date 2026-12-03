@@ -298,6 +298,18 @@ class WorkbenchPolicyTest {
 	}
 
 	@Test
+	void cancellationLimitRequiresAPositiveTotalNumberOfAttempts() {
+		for (String invalid : List.of("0", "-1", "three", "1.5", "2147483648", "")) {
+			Properties properties = new Properties();
+			properties.setProperty("cancellation.max-attempts", invalid);
+			assertThatThrownBy(() -> WorkbenchPolicy.fromProperties(properties, Set.of()))
+					.as(invalid)
+					.isInstanceOf(IllegalArgumentException.class)
+					.hasMessageContaining("cancellation.max-attempts");
+		}
+	}
+
+	@Test
 	void invalidDeploymentThemeFailsStartupValidation() {
 		Properties properties = new Properties();
 		properties.setProperty("theme.deployment-default", "orange");

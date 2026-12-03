@@ -21,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicy;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 
@@ -74,7 +75,10 @@ public final class WorkbenchHtmlShell {
 			String viewId, String initialPost, String initialModel) throws IOException {
 		WorkbenchPageProtocol.configureDynamicPageResponse(response);
 		String basePath = getBasePath(request, config);
-		String themeDefault = getDeploymentThemeDefault(config);
+		WorkbenchPolicy policy = getDeploymentPolicy(config);
+		String themeDefault = policy == null ? "system" : policy.getDeploymentThemeDefault();
+		int cancellationMaxAttempts = policy == null ? WorkbenchPolicy.DEFAULT_CANCELLATION_MAX_ATTEMPTS
+				: policy.getCancellationMaxAttempts();
 		String colorScheme = "system".equals(themeDefault) ? "light dark" : themeDefault;
 		String repositoryId = (String) request.getAttribute(WorkbenchPageProtocol.REPOSITORY_ID_ATTRIBUTE);
 		response.setCharacterEncoding("UTF-8");
@@ -115,6 +119,9 @@ public final class WorkbenchHtmlShell {
 		writer.write("\" data-workbench-base-path=\"");
 		writer.write(escape(basePath));
 		writer.write("\" data-workbench-fetch-page-model=\"true\"");
+		writer.write(" data-workbench-cancellation-max-attempts=\"");
+		writer.write(Integer.toString(cancellationMaxAttempts));
+		writer.write('"');
 		if (initialPost != null) {
 			writer.write(" data-workbench-initial-post=\"");
 			writer.write(initialPost);
@@ -135,13 +142,19 @@ public final class WorkbenchHtmlShell {
 			writer.write(escape(serverIdentity));
 			writer.write('"');
 		}
-		if (request.getAttribute(WorkbenchPageProtocol.SERVER_USER_ATTRIBUTE) instanceof String serverUser) {
+		boolean credentialsEnabled = !Boolean.FALSE.equals(
+				request.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE));
+		if (credentialsEnabled
+				&& request.getAttribute(WorkbenchPageProtocol.SERVER_USER_ATTRIBUTE) instanceof String serverUser) {
 			writer.write(" data-workbench-server-user=\"");
 			writer.write(escape(serverUser));
 			writer.write('"');
 		}
 		if (Boolean.TRUE.equals(request.getAttribute(WorkbenchPageProtocol.SERVER_FIXED_ATTRIBUTE))) {
 			writer.write(" data-workbench-server-fixed=\"true\"");
+		}
+		if (!credentialsEnabled) {
+			writer.write(" data-workbench-server-credentials-enabled=\"false\"");
 		}
 		writer.write("></div><noscript>JavaScript is required to use the RDF4J Workbench.</noscript>");
 		writer.write("<script src=\"");
@@ -160,14 +173,14 @@ public final class WorkbenchHtmlShell {
 		return page + (hasRepository ? " · " + repositoryId : "") + " — " + APPLICATION_TITLE;
 	}
 
-	private static String getDeploymentThemeDefault(ServletConfig config) throws IOException {
+	private static WorkbenchPolicy getDeploymentPolicy(ServletConfig config) throws IOException {
 		if (config == null || config.getServletContext() == null) {
-			return "system";
+			return null;
 		}
 		try {
-			return WorkbenchPolicyLoader.getPolicy(config.getServletContext(), null).getDeploymentThemeDefault();
+			return WorkbenchPolicyLoader.getPolicy(config.getServletContext(), null);
 		} catch (ServletException e) {
-			throw new IOException("Unable to resolve the Workbench deployment theme", e);
+			throw new IOException("Unable to resolve the Workbench deployment policy", e);
 		}
 	}
 
