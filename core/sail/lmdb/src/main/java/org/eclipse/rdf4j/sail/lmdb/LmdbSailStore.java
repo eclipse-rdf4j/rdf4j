@@ -9368,19 +9368,6 @@ class LmdbSailStore implements SailStore {
 							retainRollbackFailure(e, derivedFailure);
 						}
 					}
-					if (activeTransaction && !learnedMutationSinks.isEmpty()) {
-						// The failure came before the learned-state maintenance of the normal path. The data is
-						// committed but its coordinates and touched predicates were never applied, so no learned
-						// evidence can be trusted for it: fail toward "no evidence" instead of serving what predates
-						// the commit.
-						try {
-							learnedMutationSinks.iterator().next().degradeLearnedServices();
-						} catch (Throwable maintenanceFailure) {
-							retainRollbackFailure(e, maintenanceFailure);
-						} finally {
-							discardLearnedStateTouchedByOpenTransaction();
-						}
-					}
 					publishCommittedDelta(previousRequiredTxn, backupRecords);
 					PublicationContext publication = publicationContext.get();
 					if (publication != null && publication.retainedFlush != null) {
