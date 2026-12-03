@@ -296,10 +296,13 @@ class LmdbRolledBackFeedbackTest {
 				}
 				connection.commit();
 			}
+			// The synopsis is refreshed in the background after a commit; its exact facts still describe the old rows.
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			for (int i = 0; i < 3; i++) {
 				assertEquals(COMMITTED_SUBJECTS + UNCOMMITTED_SUBJECTS, resultCount(repository, QUERY));
 			}
-			List<String> afterCommit = plannedEstimates(repository, QUERY);
+			// The learned evidence of the three executions refreshes the cached plan in the background.
+			List<String> afterCommit = convergedPlannedEstimates(repository, QUERY);
 			assertNotEquals(baseline, afterCommit,
 					"committed rows must be reflected in the plan once the transaction has committed");
 		} finally {

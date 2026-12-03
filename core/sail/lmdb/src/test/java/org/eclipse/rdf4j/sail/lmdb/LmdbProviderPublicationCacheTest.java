@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -54,16 +53,20 @@ class LmdbProviderPublicationCacheTest {
 		repository.init();
 		CompletableFuture<Void> committed = new CompletableFuture<>();
 		Thread writer = null;
+		LmdbPairedPlanningRead read = null;
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
+			read = LmdbPairedPlanningRead.open(store);
+			LmdbEvaluationStatistics statistics = read.statistics();
 			Filter filter = filter();
 			statistics.recordFilterOutcome(filter, 20L, 80L);
 			assertNotNull(statistics.estimatorRuntime().learnedFilterEvidence(filter),
 					"the current observation is visible before commit");
 			long originalRevision = statistics.estimatorRuntime().capturePlanningRevisions().leoRevision();
+			// A paired read pins the provider view of its thread; release it so that the revision below is read
+			// from the view that publication replaces.
+			read.close();
+			read = null;
 			armed.set(true);
 			writer = Thread.ofPlatform().daemon().name("feedback-publication-writer").start(() -> {
 				try (var connection = repository.getConnection()) {
@@ -88,6 +91,9 @@ class LmdbProviderPublicationCacheTest {
 			release.countDown();
 			if (writer != null) {
 				writer.join(TimeUnit.SECONDS.toMillis(20));
+			}
+			if (read != null) {
+				read.close();
 			}
 			repository.shutDown();
 		}

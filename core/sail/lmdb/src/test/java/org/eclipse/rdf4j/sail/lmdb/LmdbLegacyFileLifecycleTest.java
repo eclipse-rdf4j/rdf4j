@@ -23,7 +23,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -123,25 +122,25 @@ class LmdbLegacyFileLifecycleTest {
 			try (AutoCloseable shutdown = store::shutDown) {
 				store.init();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
-				LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-						.getEvaluationStatistics();
-				statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-				statistics.recordFilterOutcome(filter, 20L, 80L);
-				EvaluationStatistics.FilterPassEstimate estimate = statistics.estimateFilterPass(filter);
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource(),
-						"the enabled feedback provider must receive the real observation");
-				assertEquals(100L, estimate.getEvidenceCount());
+				try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+					LmdbEvaluationStatistics statistics = read.statistics();
+					statistics.recordFilterOutcome(filter, 20L, 80L);
+					EvaluationStatistics.FilterPassEstimate estimate = statistics.estimateFilterPass(filter);
+					assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource(),
+							"the enabled feedback provider must receive the real observation");
+					assertEquals(100L, estimate.getEvidenceCount());
+				}
 			}
 			LmdbStore reopened = new LmdbStore(directory.toFile(), config(false));
 			try (AutoCloseable shutdown = reopened::shutDown) {
 				reopened.init();
 				LmdbTestUtil.awaitPostReadyInitialization(reopened, 20, TimeUnit.SECONDS);
-				EvaluationStatistics.FilterPassEstimate estimate = reopened.getBackingStore()
-						.getEvaluationStatistics()
-						.estimateFilterPass(filter());
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource());
-				assertEquals(100L, estimate.getEvidenceCount());
-				assertEquals(0.2d, estimate.getPassRatio(), 0.000001d);
+				try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(reopened)) {
+					EvaluationStatistics.FilterPassEstimate estimate = read.statistics().estimateFilterPass(filter());
+					assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, estimate.getSource());
+					assertEquals(100L, estimate.getEvidenceCount());
+					assertEquals(0.2d, estimate.getPassRatio(), 0.000001d);
+				}
 			}
 		}
 	}
@@ -170,13 +169,14 @@ class LmdbLegacyFileLifecycleTest {
 			try (AutoCloseable shutdown = store::shutDown) {
 				store.init();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 20, TimeUnit.SECONDS);
-				LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-						.getEvaluationStatistics();
-				statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-				Filter filter = filter();
-				statistics.recordFilterOutcome(filter, 20L, 80L);
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-						statistics.estimateFilterPass(filter).getSource(), "a real observation reaches the provider");
+				try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+					LmdbEvaluationStatistics statistics = read.statistics();
+					Filter filter = filter();
+					statistics.recordFilterOutcome(filter, 20L, 80L);
+					assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+							statistics.estimateFilterPass(filter).getSource(),
+							"a real observation reaches the provider");
+				}
 			}
 		}
 	}

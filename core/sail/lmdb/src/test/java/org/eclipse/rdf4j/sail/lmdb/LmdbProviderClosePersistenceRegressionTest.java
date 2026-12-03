@@ -23,7 +23,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -57,12 +56,12 @@ class LmdbProviderClosePersistenceRegressionTest {
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		boolean shut = false;
+		LmdbPairedPlanningRead read = null;
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics before = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
+			read = LmdbPairedPlanningRead.open(store);
+			LmdbEvaluationStatistics before = read.statistics();
 			long revision = before.estimatorRuntime().snapshotVersion();
-			before.bindExecutionSnapshot(OptionalLong.of(revision));
 			Filter filter = filter();
 			before.recordFilterOutcome(filter, 20L, 80L);
 			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
@@ -96,6 +95,8 @@ class LmdbProviderClosePersistenceRegressionTest {
 			LmdbOperatorFeedbackStats operator = before.estimatorRuntime().feedback();
 			assertNotNull(operator.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS),
 					"the typed operator evidence was published before the commit");
+			read.close();
+			read = null;
 
 			repository.shutDown();
 			shut = true;
@@ -111,19 +112,23 @@ class LmdbProviderClosePersistenceRegressionTest {
 			second.init();
 			try {
 				LmdbTestUtil.awaitPostReadyInitialization(reopened, 30, TimeUnit.SECONDS);
-				LmdbEvaluationStatistics current = (LmdbEvaluationStatistics) reopened.getBackingStore()
-						.getEvaluationStatistics();
-				assertAll("the saved sidecars are usable after reopen",
-						() -> assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-								current.estimateFilterPass(filter()).getSource()),
-						() -> assertNotNull(current.estimatorRuntime()
-								.feedback()
-								.logicalPosterior(logical,
-										applicability, FrontierCostDimension.OUTPUT_ROWS)));
+				try (LmdbPairedPlanningRead reopenedRead = LmdbPairedPlanningRead.open(reopened)) {
+					LmdbEvaluationStatistics current = reopenedRead.statistics();
+					assertAll("the saved sidecars are usable after reopen",
+							() -> assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+									current.estimateFilterPass(filter()).getSource()),
+							() -> assertNotNull(current.estimatorRuntime()
+									.feedback()
+									.logicalPosterior(logical,
+											applicability, FrontierCostDimension.OUTPUT_ROWS)));
+				}
 			} finally {
 				second.shutDown();
 			}
 		} finally {
+			if (read != null) {
+				read.close();
+			}
 			if (!shut) {
 				repository.shutDown();
 			}

@@ -22,7 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -55,6 +54,7 @@ class LmdbProviderCommittedFailureRegressionTest {
 		LmdbStore store = new PostCommitFailureStore(directory, config(), failAfterNative);
 		SailRepository repository = new SailRepository(store);
 		repository.init();
+		LmdbPairedPlanningRead read = null;
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			try (var connection = repository.getConnection()) {
@@ -65,10 +65,9 @@ class LmdbProviderCommittedFailureRegressionTest {
 			assertEquals(org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability.READY,
 					store.rebuildFrontierStatistics().availability());
 
-			LmdbEvaluationStatistics before = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
+			read = LmdbPairedPlanningRead.open(store);
+			LmdbEvaluationStatistics before = read.statistics();
 			long revision = before.estimatorRuntime().snapshotVersion();
-			before.bindExecutionSnapshot(OptionalLong.of(revision));
 			Filter filter = filter();
 			before.recordFilterOutcome(filter, 20L, 80L);
 			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
@@ -102,6 +101,8 @@ class LmdbProviderCommittedFailureRegressionTest {
 			LmdbOperatorFeedbackStats operator = before.estimatorRuntime().feedback();
 			assertNotNull(operator.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS),
 					"the typed operator evidence was published before the commit");
+			read.close();
+			read = null;
 
 			try (var connection = repository.getConnection()) {
 				var values = connection.getValueFactory();
@@ -125,6 +126,9 @@ class LmdbProviderCommittedFailureRegressionTest {
 							operator.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS),
 							"stale operator evidence is unavailable"));
 		} finally {
+			if (read != null) {
+				read.close();
+			}
 			repository.shutDown();
 		}
 	}
