@@ -8667,7 +8667,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] Merge `origin/main` `fcef900358` (commit `47e1860558`).
 - [x] 1. Align native ORDER costing with lowering.
 - [x] 2. Independent exact-search oracle for oriented join trees.
-- [ ] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
+- [x] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
 - [ ] 4. Known-answer suite for the Omni and center estimators.
 - [ ] 5. Honest labels for multiway estimates.
 - [ ] 6. Price alternative leapfrog variable orders.
@@ -8759,6 +8759,17 @@ join has a volatile factor in either input. Before the two fixes the bounded tes
 test failed. The whole `core/queryalgebra/evaluation` module has 182 red cases of 8,374 with the
 change and 183 of 8,371 on `ffe874501c`; no case turned red. The planner-sensitive LMDB selection of
 1,270 cases has the same 42 red cases on both sides.
+
+Item 3: `LmdbOptimizerDifferentialMatrixTest` and `LmdbNativeCyclicJoinDifferentialTest` run query
+families through the public entry points of a MemoryStore and of an LmdbStore with the native engine
+off and on, and compare result bags. The families are 2,394 boolean folds (seven operands, nineteen
+constants, six connective shapes, in FILTER, BIND and IF), eighteen one-row slice consumers plus four
+tuple-algebra trees without a projection, 245 filters over OPTIONAL variables, 90 filters across MINUS,
+EXISTS, sub-select, nested-group and UNION scopes, and 66 cyclic joins (triangle, square, triangle with
+a tail) for every bound-slot mask with present, absent and repeated VALUES rows, once as planned and
+once with the worst-case optimal join forced. All agree. The repairs they guard were already in the
+tree, so three temporary mutants, one per repaired behaviour, supplied the red state: each mutant
+fails exactly its own test.
 
 Open from item 2:
 
