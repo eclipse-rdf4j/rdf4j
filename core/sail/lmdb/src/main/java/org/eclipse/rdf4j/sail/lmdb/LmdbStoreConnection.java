@@ -1501,10 +1501,14 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 			copy.addBinding(binding.getName(), detachValue(binding.getValue()));
 		}
 		// The visible mapping alone loses which names the caller supplied (a hidden request carries no visible
-		// binding at all) and the private graph frame; both travel with the input, as in every other Sail.
+		// binding at all) and the private graph frame; both travel with the input, as in every other Sail. A row
+		// without request authority is another evaluation's result handed in as input: what that evaluation
+		// produced locally says nothing about this one, so it enters as the plain mapping it is.
+		BindingSetOrigin origin = BindingSetOrigin.of(bindings);
 		MutableBindingSet preserved = BindingSetOrigin.isTrackedInput(bindings)
-				? BindingSetOrigin.mutableCopy(bindings, copy)
-				: copy;
+				&& (origin.hasParameters() || !origin.requestNames().isEmpty())
+						? BindingSetOrigin.mutableCopy(bindings, copy)
+						: copy;
 		return GraphFrameBindings.preserve(bindings, preserved);
 	}
 
