@@ -458,7 +458,19 @@ In general, read operations are effected using `GET` and write operations using 
 
 RDF4J Server checks `Origin`, `Referer`, and `Sec-Fetch-Site` on state-changing requests to `/repositories` and its descendants. It rejects a browser request from another origin unless the request carries `X-RDF4J-Request: true`. That non-simple header makes the browser ask for CORS permission before sending the request; the deployment must explicitly permit that origin and header. API clients that do not send browser origin metadata continue to work without the header. These request checks do not replace authentication or repository permissions. A reverse proxy must pass the public scheme, host, and port to the servlet container so same-origin requests compare correctly.
 
-RDF4J Workbench requires a session-bound request token on state-changing requests to `/repositories` and its descendants. Its pages add the token automatically to forms and same-origin requests. A custom client posting to Workbench must first load a Workbench page in the same session, then send the `rdf4j-workbench-csrf` cookie value as the `X-RDF4J-CSRF-Token` header or `_csrf` form field. Cross-origin browser requests are rejected even if they include a token. Clients that use the RDF4J protocol should call Server rather than Workbench directly.
+RDF4J Workbench validates a signed, HttpOnly browser cookie and a request token on state-changing requests to `/repositories` and its descendants. Its pages supply the token automatically. A custom Workbench client should first load a Workbench page, retain its cookies, and echo the readable `rdf4j-workbench-csrf` cookie value in the `X-RDF4J-CSRF-Token` header or `_csrf` form field. Workbench also checks the public origin. The signed cookie is valid for 30 minutes and can be renewed by loading a page. After a 403 caused by expiry or an upgrade, refresh the page before submitting the operation again.
+
+#### Multiple Workbench nodes on one hostname
+
+For plain DNS round robin, set `server.feature.credentials.enabled=false` in each node’s `conf/workbench.properties` and configure the same CSRF signing key on all nodes. Workbench reads the first configured source in the following order.
+
+1. `RDF4J_WORKBENCH_CSRF_SECRET_FILE` names a file containing the Base64 key.
+2. `RDF4J_WORKBENCH_CSRF_SECRET` contains the Base64 key.
+3. `csrf.secret` in the external `conf/workbench.properties` contains the Base64 key.
+
+Generate the key once with `openssl rand -base64 32` and distribute it through your deployment’s secret management. Restrict access to files containing the key. An invalid configured value prevents CSRF initialization. When all sources are absent, a single Workbench installation generates a random key in memory at startup. Its old tokens expire on restart. Coordinate version and key changes across nodes, then refresh open Workbench pages.
+
+Each node owns the operations it starts. A cancellation request reaching a different node cannot stop the original query. To hide those controls, set `query.feature.query-cancel.enabled=false` and `query.feature.explain-cancel.enabled=false`. Saved queries keep their existing feature settings. Each paired Server must provide the repositories and data its users expect to see.
 
 ### Security constraints and roles
 
@@ -614,7 +626,9 @@ This chapter will refer to URLs on a local server served from port 8080, which i
 
 ## Getting Started
 
-To start using Workbench for the first time, point your browser to `http://localhost:8080/rdf4j-workbench`. Your browser will be automatically redirected to `http://localhost:8080/rdf4j-workbench/repositories/NONE/repositories`. This page will display all repositories in the default server, as indicated by the “default-server” property in `WEB-INF/web.xml`. Normally this is set to `/rdf4j-server`. That is, the default server for Workbench is usually the RDF4J Server instance at the path `/rdf4j-server` on the same web server. To view information about the RDF4J Server instance, click on “RDF4J Server” at the top of the side menu.
+To start using Workbench, open `http://localhost:8080/rdf4j-workbench`. Its repository list comes from the configured RDF4J Server. The packaged Workbench connects to its paired Server over loopback, using the local HTTP or HTTPS listener’s port and, in Boot, its configured context path. The Connection form shows that local endpoint. Client examples and repository links use the public address.
+
+For separate containers or a listener inaccessible on loopback, set the JVM property `org.eclipse.rdf4j.workbench.default-server` to an explicit Server URL and include that URL in the accepted server prefixes described below. This setting overrides the WAR's `default-server` servlet init-param and the packaged Boot default. An HTTPS connection requires a certificate valid for the chosen target. If Server advertises a public `rdf4j.externalurl`, transaction follow-ups use that advertised address.
 
 ### Setting the Server, Repository and User Credentials
 
@@ -629,7 +643,7 @@ There are two ways to reach the “Change Server” page, which allows you to en
 
 A full URL is expected in the “Change Server” field. You may enter a `file:///` URL to access a local repository on the Workbench server, but need to be sure that the Workbench server process has permission to access the given folder.
 
-User names and passwords may contain any characters: the Workbench stores the credentials UTF-8 encoded (base64 of the UTF-8 bytes of `user:password` in the `server-user-password` cookie) and sends them to the RDF4J Server UTF-8 encoded.
+The Connection form accepts credentials by default. Workbench keeps them in the servlet session and uses them only for the selected Server. Set `server.feature.credentials.enabled=false` in `conf/workbench.properties` to hide the fields and reject credential-bearing submissions. The Server selector remains available for endpoints without embedded credentials. With credentials enabled, connections using a saved password still require access to the originating servlet session.
 
 ### Configuring Accepted Server Prefixes
 
@@ -656,8 +670,7 @@ Use concrete host/path prefixes. Prefixes are plain prefix matches with a path, 
 
 ### Important Security Consideration
 
-Workbench stores user name and password credentials in plain-text cookies in the browser. You will need to configure your Workbench server for HTTPS to properly
- protect these credentials. See the [Tomcat 8.5](https://tomcat.apache.org/tomcat-8.5-doc/ssl-howto.html) or [Tomcat 9](https://tomcat.apache.org/tomcat-9.0-doc/ssl-howto.html) SSL/TLS documentation for more information.
+Serve Workbench over HTTPS to protect submitted credentials and browser cookies in transit.
 
 ### Setting the Repository
 

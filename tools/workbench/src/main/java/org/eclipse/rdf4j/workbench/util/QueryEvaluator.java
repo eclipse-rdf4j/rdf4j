@@ -937,7 +937,10 @@ public final class QueryEvaluator {
 	}
 
 	private void addWorkbenchMetadata(TupleResultBuilder builder, WorkbenchRequest req, String responseQueryText) {
-		String queryRequestId = QueryRequestContext.getQueryRequestId();
+		String queryRequestId = req.getAttribute(
+				WorkbenchPageProtocol.CLIENT_QUERY_REQUEST_ID_ATTRIBUTE) instanceof String browserRequestId
+						? browserRequestId
+						: QueryRequestContext.getQueryRequestId();
 		if (Boolean.parseBoolean(req.getParameter(METADATA_EMBEDDED))) {
 			builder.metadata(METADATA_EMBEDDED, true);
 		}

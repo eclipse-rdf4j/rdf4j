@@ -18,6 +18,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.lang.management.ManagementFactory;
@@ -46,7 +47,6 @@ import org.eclipse.rdf4j.workbench.util.BasicServletConfig;
 import org.eclipse.rdf4j.workbench.util.ServerCredentials;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -54,6 +54,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
 
 import jakarta.servlet.ServletConfig;
+import jakarta.servlet.ServletConnection;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.WriteListener;
@@ -63,7 +64,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
-@ResourceLock(value = Resources.SYSTEM_PROPERTIES, mode = ResourceAccessMode.READ)
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class WorkbenchGatewayTest {
 
 	@Test
@@ -788,6 +789,102 @@ class WorkbenchGatewayTest {
 		MockHttpServletRequest navigation = request("GET", "/workbench/repositories", "/repositories");
 		navigation.setSession(session);
 		gateway.service(navigation, new MockHttpServletResponse());
+	}
+
+	@Test
+	void administrativeDefaultOverridesPackagedDefaultAndUsesTheAllowList() throws Exception {
+		String property = "org.eclipse.rdf4j.workbench.default-server";
+		String previous = System.getProperty(property);
+		String target = "https://other.example.org/rdf4j-server";
+		ServerValidator validator = mock(ServerValidator.class);
+		try {
+			System.setProperty(property, target);
+			TestWorkbenchGateway gateway = new TestWorkbenchGateway(new TestCookieHandler("10"), validator);
+			gateway.init(TestServletConfig.withParams("gateway", "default-server", "local:/rdf4j-server",
+					"change-server-path", "/change"));
+			assertThat(gateway.getDefaultServerPath()).isEqualTo(target);
+
+			MockHttpServletRequest request = request("GET", "/workbench/repositories", "/repositories");
+			CapturedResponse denied = new CapturedResponse();
+			gateway.service(request, denied);
+			assertThat(denied.getRedirect()).isEqualTo("/workbench/change");
+
+			when(validator.isValidServer(target)).thenReturn(true);
+			gateway.service(request, new CapturedResponse());
+			assertThat(gateway.lastServletConfigParams).containsEntry(WorkbenchServlet.SERVER_PARAM, target);
+
+			System.setProperty(property, " ");
+			TestWorkbenchGateway withPackagedDefault = new TestWorkbenchGateway(new TestCookieHandler("10"), validator);
+			withPackagedDefault.init(TestServletConfig.withParams("gateway", "default-server", "local:/rdf4j-server"));
+			assertThat(withPackagedDefault.getDefaultServerPath()).isEqualTo("local:/rdf4j-server");
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
+	}
+
+	@Test
+	void packagedDefaultUsesActualLocalListenerBehindHttpsProxy() throws Exception {
+		TestWorkbenchGateway gateway = new TestWorkbenchGateway(new TestCookieHandler("10"),
+				mock(ServerValidator.class));
+		gateway.init(TestServletConfig.withParams("gateway", "default-server", "local:/rdf4j-server"));
+		MockHttpServletRequest request = spy(request("GET", "/workbench/repositories", "/repositories"));
+		request.setLocalPort(18080);
+		when(request.getServletConnection()).thenReturn(mock(ServletConnection.class));
+
+		gateway.service(request, new CapturedResponse());
+
+		assertThat(gateway.lastServletConfigParams).containsEntry(WorkbenchServlet.SERVER_PARAM,
+				"http://127.0.0.1:18080/rdf4j-server");
+	}
+
+	@Test
+	void packagedDefaultUsesHttpsForTheLocalTlsConnector() throws Exception {
+		TestWorkbenchGateway gateway = new TestWorkbenchGateway(new TestCookieHandler("10"),
+				mock(ServerValidator.class));
+		gateway.init(TestServletConfig.withParams("gateway", "default-server", "local:/mount/rdf4j-server"));
+		MockHttpServletRequest request = spy(request("GET", "/workbench/repositories", "/repositories"));
+		request.setLocalAddr("0:0:0:0:0:0:0:1");
+		request.setLocalPort(18443);
+		ServletConnection connection = mock(ServletConnection.class);
+		when(connection.isSecure()).thenReturn(true);
+		when(request.getServletConnection()).thenReturn(connection);
+
+		gateway.service(request, new CapturedResponse());
+
+		assertThat(gateway.lastServletConfigParams)
+				.containsEntry(WorkbenchServlet.SERVER_PARAM, "https://[::1]:18443/mount/rdf4j-server")
+				.containsEntry("public-server", "https://example.org/mount/rdf4j-server");
+	}
+
+	@Test
+	void oldPublicDefaultCookieUsesLoopbackButAllowedAlternateKeepsItsOwnUrl() throws Exception {
+		ServerValidator validator = mock(ServerValidator.class);
+		String alternate = "https://other.example.org/rdf4j-server";
+		when(validator.isValidServer(alternate)).thenReturn(true);
+		TestCookieHandler cookies = new TestCookieHandler("10");
+		TestWorkbenchGateway gateway = new TestWorkbenchGateway(cookies, validator);
+		gateway.init(TestServletConfig.withParams("gateway", "default-server", "local:/rdf4j-server",
+				"change-server-path", "/change"));
+		MockHttpServletRequest request = spy(request("GET", "/workbench/repositories", "/repositories"));
+		request.setLocalPort(8088);
+		when(request.getServletConnection()).thenReturn(mock(ServletConnection.class));
+		cookies.cookies.put("workbench-server", "https://example.org/rdf4j-server");
+
+		gateway.service(request, new CapturedResponse());
+
+		assertThat(gateway.lastServletConfigParams)
+				.containsEntry(WorkbenchServlet.SERVER_PARAM, "http://127.0.0.1:8088/rdf4j-server")
+				.containsEntry("public-server", "https://example.org/rdf4j-server");
+
+		cookies.cookies.put("workbench-server", alternate);
+		gateway.service(request, new CapturedResponse());
+
+		assertThat(gateway.lastServletConfigParams).containsEntry(WorkbenchServlet.SERVER_PARAM, alternate)
+				.doesNotContainKey("public-server");
 	}
 
 	@Test

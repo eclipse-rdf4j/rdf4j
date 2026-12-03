@@ -69,7 +69,7 @@ public class InfoServlet extends TransformationServlet {
 		WorkbenchPolicy policy = WorkbenchPolicyLoader.getPolicy(config.getServletContext(), appConfig);
 		builder.start(INFO_COLUMNS);
 		String desc = info.getDescription();
-		URL loc = info.getLocation();
+		URL loc = getRepositoryLocation(info);
 		URL server = getServer();
 		builder.result(id, desc, loc, server, info.isReadable(), info.isWritable());
 		builder.namedResult("default-limit", getParameterOrEmpty(req, "limit"));
@@ -137,7 +137,8 @@ public class InfoServlet extends TransformationServlet {
 
 	private URL getServer() {
 		try {
-			return manager.getLocation();
+			String publicServer = getPublicServerURL();
+			return publicServer == null ? manager.getLocation() : new URL(publicServer);
 		} catch (MalformedURLException exc) {
 			return null;
 		}

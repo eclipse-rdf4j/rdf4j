@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.workbench.util;
 
 import java.util.Collection;
 import java.util.Locale;
+import java.util.UUID;
 
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -35,10 +36,31 @@ public final class WorkbenchPageProtocol {
 	public static final String CLIENT_SCOPE_ATTRIBUTE = "org.eclipse.rdf4j.workbench.clientScope";
 	public static final String SERVER_USER_ATTRIBUTE = "org.eclipse.rdf4j.workbench.serverUser";
 	public static final String SERVER_USER_METADATA = "server-user";
+	public static final String SERVER_CREDENTIALS_ENABLED_ATTRIBUTE = "org.eclipse.rdf4j.workbench.serverCredentialsEnabled";
+	public static final String CLIENT_QUERY_REQUEST_ID_ATTRIBUTE = "org.eclipse.rdf4j.workbench.clientQueryRequestId";
 
 	public static final String SERVER_IDENTITY_HEADER = "X-Workbench-Server-Identity";
 
 	public static final String SERVER_IDENTITY_METADATA = "server-identity";
+
+	/** The authenticated browser scope used for operations on a shared credential-free servlet. */
+	public static String statelessBrowserScope(HttpServletRequest request) {
+		if (Boolean.FALSE.equals(request.getAttribute(SERVER_CREDENTIALS_ENABLED_ATTRIBUTE))
+				&& request.getAttribute(CLIENT_SCOPE_ATTRIBUTE) instanceof String scope) {
+			return scope;
+		}
+		return null;
+	}
+
+	public static String operationScope(HttpServletRequest request, String repository) {
+		String scope = statelessBrowserScope(request);
+		return scope == null ? repository : scope + ":" + repository;
+	}
+
+	/** Starts a separately identified upstream request when a tree services multiple browsers. */
+	public static String newUpstreamRequestId(HttpServletRequest request, String browserRequestId) {
+		return statelessBrowserScope(request) == null ? browserRequestId : UUID.randomUUID().toString();
+	}
 
 	public static final String PAGE_RESULT_WRITER_ATTRIBUTE = "org.eclipse.rdf4j.workbench.pageResultWriter";
 

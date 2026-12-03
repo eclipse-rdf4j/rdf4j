@@ -712,9 +712,11 @@ public class QueryServlet extends TransformationServlet {
 		}
 
 		final AsyncExplainCoordinator.Handle handle;
+		String upstreamRequestId = WorkbenchPageProtocol.newUpstreamRequestId(req, explainRequestId);
 		try {
-			handle = asyncExplainCoordinator.register(getRepositoryReference(), explainRequestId,
-					createRemoteCancelAction(explainRequestId));
+			handle = asyncExplainCoordinator.register(
+					WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
+					explainRequestId, createRemoteCancelAction(upstreamRequestId));
 		} catch (IllegalStateException e) {
 			writeExplainErrorResponse(resp, HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
 			return;
@@ -726,8 +728,7 @@ public class QueryServlet extends TransformationServlet {
 			try {
 				con.setParserConfig(NON_VERIFYING_PARSER_CONFIG);
 				QueryEvaluator.ExplainQueryResult explainQueryResult = asyncExplainCoordinator.execute(handle, con,
-						currentHandle -> QueryExplanationRequestContext
-								.activate(currentHandle.getExplainRequestId())::close,
+						currentHandle -> QueryExplanationRequestContext.activate(upstreamRequestId)::close,
 						() -> EVAL.explain(con, queryText, explainRequest));
 				if (explainQueryResult != null && handle.isActive()) {
 					writeExplainSuccessResponse(resp, explainQueryResult);
@@ -981,10 +982,12 @@ public class QueryServlet extends TransformationServlet {
 		} else if (shouldRegisterInternalQuery(req)) {
 			queryRequestId = UUID.randomUUID().toString();
 		}
+		String upstreamRequestId = null;
 		if (queryRequestId != null) {
+			upstreamRequestId = WorkbenchPageProtocol.newUpstreamRequestId(req, queryRequestId);
 			try {
-				handle = queryCoordinator.register(getRepositoryReference(), queryRequestId,
-						createRemoteQueryCancelAction(queryRequestId));
+				handle = queryCoordinator.register(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
+						queryRequestId, createRemoteQueryCancelAction(upstreamRequestId));
 			} catch (IllegalStateException e) {
 				resp.sendError(HttpServletResponse.SC_BAD_REQUEST, e.getMessage());
 				return;
@@ -1000,7 +1003,7 @@ public class QueryServlet extends TransformationServlet {
 			if (out == null) {
 				return;
 			}
-			service(req, resp, out, handle, responseHeartbeat);
+			service(req, resp, out, handle, upstreamRequestId, responseHeartbeat);
 			responseCompleted = handle == null || handle.isActive();
 		} catch (BadRequestException | HTTPQueryEvaluationException exc) {
 			stopResponseHeartbeat(responseHeartbeat[0]);
@@ -1372,7 +1375,8 @@ public class QueryServlet extends TransformationServlet {
 				return;
 			}
 			try {
-				if (asyncExplainCoordinator.cancel(getRepositoryReference(), explainRequestId)) {
+				if (asyncExplainCoordinator.cancel(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
+						explainRequestId)) {
 					resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
 				} else {
 					resp.sendError(HttpServletResponse.SC_NOT_FOUND);
@@ -1388,7 +1392,8 @@ public class QueryServlet extends TransformationServlet {
 				return;
 			}
 			try {
-				if (queryCoordinator.cancel(getRepositoryReference(), queryRequestId)) {
+				if (queryCoordinator.cancel(WorkbenchPageProtocol.operationScope(req, getRepositoryReference()),
+						queryRequestId)) {
 					resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
 				} else {
 					resp.sendError(HttpServletResponse.SC_NOT_FOUND);
@@ -1565,25 +1570,6 @@ public class QueryServlet extends TransformationServlet {
 		return queryRequestId.isEmpty() ? null : queryRequestId;
 	}
 
-	private String getRepositoryReference() {
-		if (repository instanceof HTTPRepository) {
-			return ((HTTPRepository) repository).getRepositoryURL();
-		}
-		String source = null;
-		if (info != null) {
-			if (info.getId() != null && !info.getId().isBlank()) {
-				source = info.getId();
-			} else if (info.getLocation() != null) {
-				source = info.getLocation().toExternalForm();
-			}
-		}
-		if (source == null || source.isBlank()) {
-			source = repository == null ? "unknown-repository" : repository.getClass().getName();
-		}
-		return "urn:rdf4j:repository:"
-				+ UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8));
-	}
-
 	private boolean setContentType(final WorkbenchRequest req, final HttpServletResponse resp) {
 		if (WorkbenchQueryProtocol.version(req) > 0) {
 			WorkbenchPageProtocol.configureDynamicPageResponse(resp);
@@ -1626,15 +1612,16 @@ public class QueryServlet extends TransformationServlet {
 	}
 
 	private void service(final WorkbenchRequest req, final HttpServletResponse resp, final OutputStream out,
-			CancellableOperationCoordinator.Handle handle,
+			CancellableOperationCoordinator.Handle handle, String upstreamRequestId,
 			QueryResponseHeartbeat[] responseHeartbeat)
 			throws BadRequestException, RDF4JException, UnsupportedQueryResultFormatException, IOException {
 		try (RepositoryConnection con = repository.getConnection()) {
 			con.setParserConfig(NON_VERIFYING_PARSER_CONFIG);
 			if (handle != null) {
+				req.setAttribute(WorkbenchPageProtocol.CLIENT_QUERY_REQUEST_ID_ATTRIBUTE, handle.getRequestId());
 				try {
 					queryCoordinator.execute(handle, con,
-							currentHandle -> QueryRequestContext.activate(currentHandle.getRequestId())::close,
+							currentHandle -> QueryRequestContext.activate(upstreamRequestId)::close,
 							() -> {
 								try {
 									evaluateQuery(req, resp, out, con, handle, responseHeartbeat);

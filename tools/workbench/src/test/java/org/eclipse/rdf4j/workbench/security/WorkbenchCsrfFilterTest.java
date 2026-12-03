@@ -12,22 +12,59 @@
 package org.eclipse.rdf4j.workbench.security;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.eclipse.rdf4j.common.app.AppConfiguration;
+import org.eclipse.rdf4j.common.app.config.Configuration;
+import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
+import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
+import org.eclipse.rdf4j.workbench.support.TestServletConfig;
+import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.mock.web.MockFilterConfig;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockHttpSession;
+import org.springframework.mock.web.MockServletContext;
 
+import jakarta.servlet.ServletContext;
 import jakarta.servlet.http.Cookie;
 
 class WorkbenchCsrfFilterTest {
 
-	private final WorkbenchCsrfFilter filter = new WorkbenchCsrfFilter();
+	private static final Clock START = Clock.fixed(Instant.parse("2026-12-03T12:00:00Z"), ZoneOffset.UTC);
+	private static final String TOKEN_COOKIE = WorkbenchCsrfFilter.TOKEN_COOKIE;
+	private static final String BINDING_COOKIE = WorkbenchCsrfFilter.BINDING_COOKIE;
+
+	private WorkbenchCsrfFilter filter;
+	private MockServletContext context;
+
+	@TempDir
+	Path appData;
+
+	@BeforeEach
+	void setUp() throws Exception {
+		context = context("default", key(1), true);
+		filter = filter(context, Clock.systemUTC());
+	}
 
 	@Test
-	void createsAHardenedSessionTokenAndAllowsSafeRequests() throws Exception {
+	void createsHardenedCookiesAndAllowsSafeRequests() throws Exception {
 		MockHttpServletRequest request = request("GET");
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		AtomicBoolean invoked = new AtomicBoolean();
@@ -35,7 +72,7 @@ class WorkbenchCsrfFilterTest {
 		filter.doFilter(request, response, (req, resp) -> invoked.set(true));
 
 		assertThat(invoked).isTrue();
-		assertThat(request.getSession(false)).isNotNull();
+		assertThat(request.getSession(false)).isNull();
 		Cookie token = response.getCookie(WorkbenchCsrfFilter.TOKEN_COOKIE);
 		assertThat(token).isNotNull();
 		assertThat(token.getValue()).matches("[0-9a-f]{64}");
@@ -43,6 +80,201 @@ class WorkbenchCsrfFilterTest {
 		assertThat(token.getSecure()).isTrue();
 		assertThat(token.isHttpOnly()).isFalse();
 		assertThat(token.getAttribute("SameSite")).isEqualTo("Strict");
+		Cookie binding = response.getCookie(BINDING_COOKIE);
+		assertThat(binding).isNotNull();
+		assertThat(binding.getPath()).isEqualTo("/workbench");
+		assertThat(binding.getSecure()).isTrue();
+		assertThat(binding.isHttpOnly()).isTrue();
+		assertThat(binding.getAttribute("SameSite")).isEqualTo("Strict");
+	}
+
+	@Test
+	void issuesAnonymousCsrfTokenWithoutCreatingHttpSession() throws Exception {
+		MockHttpServletRequest request = request("GET");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+
+		filter.doFilter(request, response, (req, resp) -> {
+		});
+
+		assertThat(request.getSession(false)).isNull();
+		assertThat(response.getCookie(WorkbenchCsrfFilter.TOKEN_COOKIE)).isNotNull();
+	}
+
+	@Test
+	void sharedKeyAcceptsTokensFromAnIndependentNodeWithoutAnHttpSession() throws Exception {
+		MockHttpServletRequest first = request(context("first-node", key(2), false), "GET");
+		TokenState state = tokenState(filter(first.getServletContext(), Clock.systemUTC()), first);
+		MockHttpServletRequest subsequent = post(context("second-node", key(2), false), state);
+		subsequent.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+
+		assertAllowed(filter(subsequent.getServletContext(), Clock.systemUTC()), subsequent);
+
+		assertThat(first.getSession(false)).isNull();
+		assertThat(subsequent.getSession(false)).isNull();
+		assertThat(first.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE)).isNotNull();
+		assertThat(subsequent.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE))
+				.isEqualTo(first.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE));
+	}
+
+	@Test
+	void independentlyGeneratedKeysRejectTokensAndASafePageRenewsThem() throws Exception {
+		MockServletContext first = context("generated-first", null, false);
+		MockServletContext second = context("generated-second", null, false);
+		WorkbenchCsrfFilter otherNode = filter(second, Clock.systemUTC());
+		TokenState state = tokenState(filter(first, Clock.systemUTC()), request(first, "GET"));
+		MockHttpServletRequest stale = post(second, state);
+		stale.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+
+		assertDenied(otherNode, stale);
+
+		MockHttpServletRequest freshPage = request(second, "GET");
+		freshPage.setCookies(state.cookies());
+		TokenState renewed = tokenState(otherNode, freshPage);
+		assertThat(renewed.token()).isNotEqualTo(state.token());
+		assertThat(renewed.binding().getValue()).isNotEqualTo(state.binding().getValue());
+		MockHttpServletRequest fresh = post(second, renewed);
+		fresh.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, renewed.token());
+		assertAllowed(otherNode, fresh);
+	}
+
+	@Test
+	void expiredBindingRejectsTheEchoAndIsReplacedOnASafePage() throws Exception {
+		TokenState state = tokenState(filter(context, START), request("GET"));
+		WorkbenchCsrfFilter expired = filter(context, Clock.offset(START, Duration.ofMinutes(30)));
+		MockHttpServletRequest stale = post(state);
+		stale.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+
+		assertDenied(expired, stale);
+
+		MockHttpServletRequest freshPage = request("GET");
+		freshPage.setCookies(state.cookies());
+		TokenState renewed = tokenState(expired, freshPage);
+		assertThat(renewed.binding().getValue()).isNotEqualTo(state.binding().getValue());
+		MockHttpServletRequest fresh = post(renewed);
+		fresh.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, renewed.token());
+		assertAllowed(expired, fresh);
+	}
+
+	@Test
+	void renewingAValidBindingKeepsItsBrowserScopeAndExistingFormToken() throws Exception {
+		MockHttpServletRequest originalPage = request("GET");
+		TokenState state = tokenState(filter(context, START), originalPage);
+		WorkbenchCsrfFilter later = filter(context, Clock.offset(START, Duration.ofMinutes(20)));
+		MockHttpServletRequest laterPage = request("GET");
+		laterPage.setCookies(state.cookies());
+
+		TokenState renewed = tokenState(later, laterPage);
+
+		assertThat(renewed.binding().getValue()).isNotEqualTo(state.binding().getValue());
+		assertThat(laterPage.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE))
+				.isEqualTo(originalPage.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE));
+		MockHttpServletRequest existingForm = post(renewed);
+		existingForm.addParameter(WorkbenchCsrfFilter.TOKEN_PARAMETER, state.token());
+		assertAllowed(later, existingForm);
+	}
+
+	@Test
+	void invalidMissingOrMismatchedCookiesCannotAuthorizeAPost() throws Exception {
+		TokenState state = tokenState();
+		TokenState other = tokenState();
+		String binding = state.binding().getValue();
+		Cookie tokenCookie = new Cookie(TOKEN_COOKIE, state.token());
+		Cookie badBinding = new Cookie(BINDING_COOKIE,
+				binding.substring(0, binding.lastIndexOf('.') + 1) + "A".repeat(43));
+
+		for (Cookie[] cookies : new Cookie[][] { { tokenCookie }, { state.binding() }, { tokenCookie, badBinding },
+				{ tokenCookie, other.binding() }, { new Cookie(TOKEN_COOKIE, other.token()), state.binding() },
+				{ tokenCookie, state.binding(), other.binding() } }) {
+			MockHttpServletRequest bad = request("POST");
+			bad.setCookies(cookies);
+			bad.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+			assertDenied(bad);
+		}
+
+		MockHttpServletRequest oldClient = request("GET");
+		oldClient.setCookies(tokenCookie);
+		TokenState upgraded = tokenState(filter, oldClient);
+		assertThat(upgraded.token()).isNotEqualTo(state.token());
+		assertThat(upgraded.binding()).isNotNull();
+	}
+
+	@Test
+	void incidentalAnonymousSessionsDoNotBindTokensToOneNode() throws Exception {
+		MockHttpServletRequest page = request("GET");
+		page.setSession(new MockHttpSession(context));
+		TokenState state = tokenState(filter, page);
+		MockHttpServletRequest submit = post(state);
+		submit.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+
+		assertAllowed(submit);
+		assertThat(submit.getSession(false)).isNull();
+	}
+
+	@Test
+	void changingContainerPrincipalRequiresARefreshedToken() throws Exception {
+		MockHttpServletRequest alice = request("GET");
+		alice.setUserPrincipal(() -> "alice");
+		alice.setAuthType("BASIC");
+		TokenState state = tokenState(filter, alice);
+		MockHttpServletRequest oldPost = post(state);
+		oldPost.setUserPrincipal(() -> "bob");
+		oldPost.setAuthType("BASIC");
+		oldPost.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
+		assertDenied(oldPost);
+
+		MockHttpServletRequest bob = request("GET");
+		bob.setCookies(state.cookies());
+		bob.setUserPrincipal(() -> "bob");
+		bob.setAuthType("BASIC");
+		TokenState refreshed = tokenState(filter, bob);
+		assertThat(refreshed.token()).isNotEqualTo(state.token());
+		MockHttpServletRequest newPost = post(refreshed);
+		newPost.setUserPrincipal(() -> "bob");
+		newPost.setAuthType("BASIC");
+		newPost.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, refreshed.token());
+		assertAllowed(newPost);
+	}
+
+	@Test
+	void credentialChangesInvalidateTokensAndDisabledNodesIgnoreTheOldLogin() throws Exception {
+		TokenState anonymous = tokenState();
+		WorkbenchGateway gateway = new WorkbenchGateway();
+		gateway.init(new TestServletConfig("workbench", context, Map.of("default-server", "/rdf4j-server",
+				"change-server-path", "/NONE/server", "cookie-max-age", "60")));
+		try {
+			MockHttpSession session = new MockHttpSession(context);
+			changeCredentials(gateway, session, "alice:old-password");
+			MockHttpServletRequest page = request("GET");
+			page.setCookies(anonymous.cookies());
+			page.setSession(session);
+			TokenState signedIn = tokenState(filter, page);
+			assertThat(signedIn.token()).isNotEqualTo(anonymous.token());
+
+			MockHttpServletRequest valid = post(signedIn);
+			valid.setSession(session);
+			valid.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, signedIn.token());
+			assertAllowed(valid);
+
+			MockHttpServletRequest missingSession = post(signedIn);
+			missingSession.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, signedIn.token());
+			assertDenied(missingSession);
+
+			changeCredentials(gateway, session, "alice:new-password");
+			MockHttpServletRequest stale = post(signedIn);
+			stale.setSession(session);
+			stale.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, signedIn.token());
+			assertDenied(stale);
+
+			MockServletContext disabled = context("credentials-disabled", key(1), false);
+			MockHttpServletRequest withoutCredentials = post(disabled, anonymous);
+			withoutCredentials.setSession(session);
+			withoutCredentials.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, anonymous.token());
+			assertAllowed(filter(disabled, Clock.systemUTC()), withoutCredentials);
+			assertThat(withoutCredentials.getAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE))
+					.isNotNull();
+		} finally {
+			gateway.destroy();
+		}
 	}
 
 	@Test
@@ -53,10 +285,9 @@ class WorkbenchCsrfFilterTest {
 			MockHttpServletRequest crossOrigin = post(state);
 			crossOrigin.addHeader("Origin", "https://attacker.example");
 			crossOrigin.addHeader("Sec-Fetch-Site", "cross-site");
+			crossOrigin.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
 			if (authorization != null) {
 				crossOrigin.addHeader("Authorization", authorization);
-			} else {
-				crossOrigin.setCookies(new Cookie("JSESSIONID", state.session().getId()));
 			}
 			assertDenied(crossOrigin);
 		}
@@ -68,7 +299,7 @@ class WorkbenchCsrfFilterTest {
 	}
 
 	@Test
-	void allowsSameOriginAndNoOriginPostsOnlyWithTheSessionToken() throws Exception {
+	void allowsSameOriginAndNoOriginPostsWithTheEchoedCookieToken() throws Exception {
 		TokenState state = tokenState();
 
 		MockHttpServletRequest sameOrigin = post(state);
@@ -84,39 +315,32 @@ class WorkbenchCsrfFilterTest {
 	}
 
 	@Test
-	void rotatedSessionRejectsThePreviousToken() throws Exception {
+	void anotherBrowserRejectsThePreviousBrowsersToken() throws Exception {
 		TokenState previous = tokenState();
-		MockHttpServletRequest freshPage = request("GET");
-		freshPage.setSession(new MockHttpSession());
-		MockHttpServletResponse freshPageResponse = new MockHttpServletResponse();
-		filter.doFilter(freshPage, freshPageResponse, (req, resp) -> {
-		});
-		String freshToken = freshPageResponse.getCookie(WorkbenchCsrfFilter.TOKEN_COOKIE).getValue();
-		assertThat(freshToken).isNotEqualTo(previous.token());
+		TokenState fresh = tokenState();
+		assertThat(fresh.token()).isNotEqualTo(previous.token());
 
-		MockHttpServletRequest oldHeader = request("POST");
-		oldHeader.setSession(freshPage.getSession(false));
+		MockHttpServletRequest oldHeader = post(fresh);
 		oldHeader.addHeader("Origin", "https://example.org");
 		oldHeader.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, previous.token());
 		assertDenied(oldHeader);
 
-		MockHttpServletRequest oldFormField = request("POST");
-		oldFormField.setSession(freshPage.getSession(false));
+		MockHttpServletRequest oldFormField = post(fresh);
 		oldFormField.addHeader("Origin", "https://example.org");
 		oldFormField.addParameter(WorkbenchCsrfFilter.TOKEN_PARAMETER, previous.token());
 		assertDenied(oldFormField);
 
-		MockHttpServletRequest freshHeader = request("POST");
-		freshHeader.setSession(freshPage.getSession(false));
+		MockHttpServletRequest freshHeader = post(fresh);
 		freshHeader.addHeader("Origin", "https://example.org");
-		freshHeader.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, freshToken);
+		freshHeader.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, fresh.token());
 		assertAllowed(freshHeader);
 	}
 
 	@Test
 	void setsUtf8BeforeReadingTheFormToken() throws Exception {
 		TokenState state = tokenState();
-		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/workbench/repositories/test/add") {
+		MockHttpServletRequest request = new MockHttpServletRequest(context, "POST",
+				"/workbench/repositories/test/add") {
 			@Override
 			public String[] getParameterValues(String name) {
 				assertThat(getCharacterEncoding()).isEqualTo("UTF-8");
@@ -128,7 +352,7 @@ class WorkbenchCsrfFilterTest {
 		request.setServerName("example.org");
 		request.setServerPort(443);
 		request.setContextPath("/workbench");
-		request.setSession(state.session());
+		request.setCookies(state.cookies());
 		request.addHeader("Origin", "https://example.org");
 		request.addParameter(WorkbenchCsrfFilter.TOKEN_PARAMETER, state.token());
 		assertAllowed(request);
@@ -137,7 +361,8 @@ class WorkbenchCsrfFilterTest {
 	@Test
 	void headerTokenDoesNotForceMultipartBodyParsing() throws Exception {
 		TokenState state = tokenState();
-		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/workbench/repositories/test/add") {
+		MockHttpServletRequest request = new MockHttpServletRequest(context, "POST",
+				"/workbench/repositories/test/add") {
 			@Override
 			public String[] getParameterValues(String name) {
 				throw new AssertionError("the multipart body was parsed to check a valid header token");
@@ -148,7 +373,7 @@ class WorkbenchCsrfFilterTest {
 		request.setServerName("example.org");
 		request.setServerPort(443);
 		request.setContextPath("/workbench");
-		request.setSession(state.session());
+		request.setCookies(state.cookies());
 		request.setContentType("multipart/form-data; boundary=test");
 		request.addHeader("Origin", "https://example.org");
 		request.addHeader(WorkbenchCsrfFilter.TOKEN_HEADER, state.token());
@@ -159,7 +384,7 @@ class WorkbenchCsrfFilterTest {
 	@Test
 	void rejectsCrossOriginRequestsBeforeParsingTheirBody() throws Exception {
 		TokenState state = tokenState();
-		MockHttpServletRequest request = new MockHttpServletRequest("POST",
+		MockHttpServletRequest request = new MockHttpServletRequest(context, "POST",
 				"/workbench/repositories/test/add") {
 			@Override
 			public String[] getParameterValues(String name) {
@@ -171,7 +396,7 @@ class WorkbenchCsrfFilterTest {
 		request.setServerName("example.org");
 		request.setServerPort(443);
 		request.setContextPath("/workbench");
-		request.setSession(state.session());
+		request.setCookies(state.cookies());
 		request.addHeader("Origin", "https://attacker.example");
 		request.addHeader("Sec-Fetch-Site", "cross-site");
 
@@ -222,47 +447,128 @@ class WorkbenchCsrfFilterTest {
 	}
 
 	private TokenState tokenState() throws Exception {
-		MockHttpServletRequest request = request("GET");
+		return tokenState(filter, request("GET"));
+	}
+
+	private TokenState tokenState(WorkbenchCsrfFilter node, MockHttpServletRequest request) throws Exception {
 		MockHttpServletResponse response = new MockHttpServletResponse();
-		filter.doFilter(request, response, (req, resp) -> {
+		node.doFilter(request, response, (req, resp) -> {
 		});
-		return new TokenState((MockHttpSession) request.getSession(false),
-				response.getCookie(WorkbenchCsrfFilter.TOKEN_COOKIE).getValue());
+		Map<String, Cookie> browser = new LinkedHashMap<>();
+		if (request.getCookies() != null) {
+			for (Cookie cookie : request.getCookies()) {
+				browser.put(cookie.getName(), cookie);
+			}
+		}
+		for (Cookie cookie : response.getCookies()) {
+			browser.put(cookie.getName(), cookie);
+		}
+		return new TokenState(browser);
 	}
 
 	private MockHttpServletRequest post(TokenState state) {
-		MockHttpServletRequest request = request("POST");
-		request.setSession(state.session());
+		return post(context, state);
+	}
+
+	private MockHttpServletRequest post(MockServletContext node, TokenState state) {
+		MockHttpServletRequest request = request(node, "POST");
+		request.setCookies(state.cookies());
 		return request;
 	}
 
 	private MockHttpServletRequest request(String method) {
-		MockHttpServletRequest request = new MockHttpServletRequest(method,
-				"/workbench/repositories/test/delete");
+		return request(context, method);
+	}
+
+	private MockHttpServletRequest request(MockServletContext node, String method) {
+		return request(node, method, "/test/delete");
+	}
+
+	private MockHttpServletRequest request(MockServletContext node, String method, String path) {
+		MockHttpServletRequest request = new MockHttpServletRequest(node, method, "/workbench/repositories" + path);
 		request.setScheme("https");
 		request.setSecure(true);
 		request.setServerName("example.org");
 		request.setServerPort(443);
 		request.setContextPath("/workbench");
+		request.setServletPath("/repositories");
+		request.setPathInfo(path);
 		return request;
 	}
 
+	private MockServletContext context(String name, byte[] key, boolean credentialsEnabled) throws Exception {
+		Path directory = appData.resolve(name);
+		Path configuration = Files.createDirectories(directory.resolve(Configuration.DIR));
+		String settings = "server.feature.credentials.enabled=" + credentialsEnabled + "\n";
+		if (key != null) {
+			settings += "csrf.secret=" + Base64.getEncoder().encodeToString(key) + "\n";
+		}
+		Files.writeString(configuration.resolve("workbench.properties"), settings);
+		AppConfiguration appConfiguration = mock(AppConfiguration.class);
+		when(appConfiguration.getDataDir()).thenReturn(directory.toFile());
+		MockServletContext node = new MockServletContext();
+		WorkbenchPolicyLoader.getPolicy(node, appConfiguration);
+		return node;
+	}
+
+	private WorkbenchCsrfFilter filter(ServletContext node, Clock clock) throws Exception {
+		WorkbenchCsrfFilter filter = new WorkbenchCsrfFilter(clock);
+		filter.init(new MockFilterConfig(node, "request-integrity"));
+		return filter;
+	}
+
+	private byte[] key(int value) {
+		byte[] key = new byte[32];
+		Arrays.fill(key, (byte) value);
+		return key;
+	}
+
+	private void changeCredentials(WorkbenchGateway gateway, MockHttpSession session, String credentials)
+			throws Exception {
+		MockHttpServletRequest change = request(context, "POST", "/NONE/server");
+		change.setSession(session);
+		change.addParameter("workbench-server", "/rdf4j-server");
+		change.addParameter("server-user-password", credentials);
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		gateway.service(change, response);
+		assertThat(response.getStatus()).isEqualTo(302);
+	}
+
 	private void assertAllowed(MockHttpServletRequest request) throws Exception {
+		assertAllowed(filter, request);
+	}
+
+	private void assertAllowed(WorkbenchCsrfFilter node, MockHttpServletRequest request) throws Exception {
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		AtomicBoolean invoked = new AtomicBoolean();
-		filter.doFilter(request, response, (req, resp) -> invoked.set(true));
+		node.doFilter(request, response, (req, resp) -> invoked.set(true));
 		assertThat(invoked).isTrue();
 		assertThat(response.getStatus()).isEqualTo(200);
 	}
 
 	private void assertDenied(MockHttpServletRequest request) throws Exception {
+		assertDenied(filter, request);
+	}
+
+	private void assertDenied(WorkbenchCsrfFilter node, MockHttpServletRequest request) throws Exception {
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		AtomicBoolean invoked = new AtomicBoolean();
-		filter.doFilter(request, response, (req, resp) -> invoked.set(true));
+		node.doFilter(request, response, (req, resp) -> invoked.set(true));
 		assertThat(invoked).isFalse();
 		assertThat(response.getStatus()).isEqualTo(403);
 	}
 
-	private record TokenState(MockHttpSession session, String token) {
+	private record TokenState(Map<String, Cookie> browser) {
+		private Cookie[] cookies() {
+			return browser.values().toArray(Cookie[]::new);
+		}
+
+		private String token() {
+			return browser.get(TOKEN_COOKIE).getValue();
+		}
+
+		private Cookie binding() {
+			return browser.get(BINDING_COOKIE);
+		}
 	}
 }

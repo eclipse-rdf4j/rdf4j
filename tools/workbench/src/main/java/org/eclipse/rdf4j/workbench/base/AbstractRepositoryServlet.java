@@ -13,17 +13,21 @@ package org.eclipse.rdf4j.workbench.base;
 
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.UUID;
 
 import javax.naming.InitialContext;
 import javax.naming.NamingException;
 
+import org.eclipse.rdf4j.http.protocol.Protocol;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.repository.Repository;
 import org.eclipse.rdf4j.repository.RepositoryException;
+import org.eclipse.rdf4j.repository.http.HTTPRepository;
 import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.repository.manager.RepositoryManager;
 import org.eclipse.rdf4j.workbench.RepositoryServlet;
@@ -37,6 +41,8 @@ public abstract class AbstractRepositoryServlet extends AbstractServlet implemen
 	public static final String REPOSITORY_PARAM = "repository";
 
 	public static final String MANAGER_PARAM = "repository-manager";
+
+	public static final String PUBLIC_SERVER_PARAM = "public-server";
 
 	protected RepositoryManager manager;
 
@@ -63,6 +69,45 @@ public abstract class AbstractRepositoryServlet extends AbstractServlet implemen
 		List<RepositoryInfo> infos = new ArrayList<>(manager.getAllRepositoryInfos());
 		infos.sort(Comparator.comparing(RepositoryInfo::getId, Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER)));
 		return infos;
+	}
+
+	protected String getPublicServerURL() {
+		return config == null ? null : config.getInitParameter(PUBLIC_SERVER_PARAM);
+	}
+
+	protected URL getRepositoryLocation(RepositoryInfo repositoryInfo) {
+		String publicServer = getPublicServerURL();
+		if (publicServer == null || repositoryInfo.getId() == null) {
+			return repositoryInfo.getLocation();
+		}
+		try {
+			return new URL(Protocol.getRepositoryLocation(publicServer, repositoryInfo.getId()));
+		} catch (MalformedURLException e) {
+			throw new RepositoryException("Could not construct the public repository URL", e);
+		}
+	}
+
+	/** The repository key used for saved queries. Keep the public URL when Workbench connects over loopback. */
+	protected String getRepositoryReference() {
+		if (repository instanceof HTTPRepository remote) {
+			String publicServer = getPublicServerURL();
+			if (publicServer != null && info != null && info.getId() != null) {
+				return Protocol.getRepositoryLocation(publicServer, info.getId());
+			}
+			return remote.getRepositoryURL();
+		}
+		String source = null;
+		if (info != null) {
+			if (info.getId() != null && !info.getId().isBlank()) {
+				source = info.getId();
+			} else if (info.getLocation() != null) {
+				source = info.getLocation().toExternalForm();
+			}
+		}
+		if (source == null || source.isBlank()) {
+			source = repository == null ? "unknown-repository" : repository.getClass().getName();
+		}
+		return "urn:rdf4j:repository:" + UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8));
 	}
 
 	@Override

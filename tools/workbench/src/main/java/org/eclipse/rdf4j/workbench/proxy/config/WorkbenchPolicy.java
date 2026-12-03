@@ -73,6 +73,7 @@ public final class WorkbenchPolicy {
 	public static final String CREATE_TEMPLATES_KEY = "create.templates";
 	private static final Pattern CREATE_TEMPLATE_TYPE_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]*");
 	private static final String QUERY_DOWNLOAD_DEFAULT_LIMIT_KEY = "query.download.default-limit";
+	public static final String SERVER_CREDENTIALS_ENABLED_KEY = "server.feature.credentials.enabled";
 	private static final String DEPLOYMENT_THEME_DEFAULT_KEY = "theme.deployment-default";
 	/** Namespaces that pages treat as if every repository had stored them: {@code prefix:namespace} entries. */
 	public static final String NAMESPACES_KEY = "namespaces";
@@ -371,7 +372,13 @@ public final class WorkbenchPolicy {
 			throw new IllegalArgumentException("Workbench query feature is not built in or consumer-declared: "
 					+ featureId);
 		}
-		return parseBoolean(properties, "query.feature." + featureId + ".enabled", true);
+		return (!"query-private-save".equals(featureId) || isServerCredentialsEnabled())
+				&& parseBoolean(properties, "query.feature." + featureId + ".enabled", true);
+	}
+
+	/** Whether the Workbench Connection page accepts credentials and keeps them in an HTTP session. */
+	public boolean isServerCredentialsEnabled() {
+		return parseBoolean(properties, SERVER_CREDENTIALS_ENABLED_KEY, true);
 	}
 
 	/** Returns the fixed result-download default, with zero meaning all results. */
@@ -438,6 +445,10 @@ public final class WorkbenchPolicy {
 			}
 			if (QUERY_DOWNLOAD_DEFAULT_LIMIT_KEY.equals(key)) {
 				parseInteger(values, key, 0);
+				continue;
+			}
+			if (SERVER_CREDENTIALS_ENABLED_KEY.equals(key)) {
+				parseBoolean(values, key, true);
 				continue;
 			}
 			if (NAMESPACES_KEY.equals(key) || FALLBACK_NAMESPACES_KEY.equals(key)) {

@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.tools.serverboot;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.UncheckedIOException;
@@ -28,7 +29,9 @@ import java.util.stream.Stream;
 
 import org.apache.coyote.AbstractProtocol;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.eclipse.rdf4j.common.app.AppConfiguration;
 import org.eclipse.rdf4j.common.platform.Platform;
+import org.eclipse.rdf4j.common.platform.PlatformFactory;
 import org.eclipse.rdf4j.http.client.shacl.RemoteShaclValidationException;
 import org.eclipse.rdf4j.http.server.compression.HttpCompressionFilter;
 import org.eclipse.rdf4j.http.server.security.RequestIntegrityFilter;
@@ -38,6 +41,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
+import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.repository.Repository;
@@ -59,6 +63,8 @@ import org.eclipse.rdf4j.workbench.proxy.CacheFilter;
 import org.eclipse.rdf4j.workbench.proxy.RedirectFilter;
 import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
 import org.eclipse.rdf4j.workbench.security.WorkbenchCsrfFilter;
+import org.eclipse.rdf4j.workbench.util.QueryStorage;
+import org.eclipse.rdf4j.workbench.util.ServerIdentity;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -423,6 +429,47 @@ class Rdf4jServerWorkbenchApplicationTest {
 				.contains("data-workbench-view=\"summary\"")
 				.contains("/rdf4j-workbench/scripts/workbenchApp.js")
 				.doesNotContain("<?xml", ".xsl");
+	}
+
+	@Test
+	void workbenchUsesLocalServerAndKeepsPublicRepositoryUrls() throws Exception {
+		String repositoryId = registerRepository("local-default", new MemoryStoreConfig());
+		String workbench = "http://localhost:" + port + "/rdf4j-workbench/repositories";
+		String publicHost = "workbench.example.invalid:8123";
+		String publicServer = "http://" + publicHost + "/rdf4j-server";
+		HttpHeaders headers = new HttpHeaders();
+		headers.set(HttpHeaders.HOST, publicHost);
+		headers.setAccept(List.of(MediaType.parseMediaType("application/vnd.rdf4j.workbench+ndjson")));
+		HttpEntity<Void> request = new HttpEntity<>(headers);
+
+		ResponseEntity<String> summary = restTemplate.exchange(workbench + "/" + repositoryId + "/summary",
+				HttpMethod.GET, request, String.class);
+		assertThat(summary.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(summary.getBody()).contains(publicServer + "/repositories/" + repositoryId);
+		assertThat(summary.getHeaders().getFirst("X-Workbench-Server-Identity"))
+				.startsWith(ServerIdentity.of(publicServer));
+
+		ResponseEntity<String> connection = restTemplate.exchange(workbench + "/NONE/server", HttpMethod.GET, request,
+				String.class);
+		assertThat(connection.getStatusCode()).isEqualTo(HttpStatus.OK);
+		assertThat(connection.getBody()).contains("http://127.0.0.1:" + port + "/rdf4j-server");
+
+		AppConfiguration workbenchData = new AppConfiguration() {
+			@Override
+			public File getDataDir() {
+				return PlatformFactory.getPlatform().getApplicationDataDir("Workbench");
+			}
+		};
+		String queryName = "Saved against the original public URL";
+		try (QueryStorage.Lease savedQueries = QueryStorage.acquire(workbenchData)) {
+			savedQueries.storage()
+					.saveQuery(publicServer + "/repositories/" + repositoryId, queryName, "", true,
+							QueryLanguage.SPARQL, "ASK {}", false, 0, 0);
+			ResponseEntity<String> saved = restTemplate.exchange(workbench + "/" + repositoryId + "/saved-queries",
+					HttpMethod.GET, request, String.class);
+			assertThat(saved.getStatusCode()).isEqualTo(HttpStatus.OK);
+			assertThat(saved.getBody()).contains(queryName);
+		}
 	}
 
 	@Test

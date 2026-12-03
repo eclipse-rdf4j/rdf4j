@@ -146,12 +146,13 @@ public class ExploreServlet extends TupleServlet {
 
 		String requestedId = requestId(req);
 		String id = requestedId == null ? UUID.randomUUID().toString() : requestedId;
+		String upstreamRequestId = WorkbenchPageProtocol.newUpstreamRequestId(req, id);
 		AtomicBoolean remoteStarted = new AtomicBoolean();
 		SectionOperation operation = new SectionOperation();
-		Runnable forwardCancellation = remoteCancellation(id, remoteStarted);
+		Runnable forwardCancellation = remoteCancellation(upstreamRequestId, remoteStarted);
 		CancellableOperationCoordinator.Handle handle;
 		try {
-			handle = coordinator.register(repositoryScope(), id, () -> {
+			handle = coordinator.register(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id, () -> {
 				operation.cancelled();
 				if (forwardCancellation != null) {
 					forwardCancellation.run();
@@ -181,7 +182,7 @@ public class ExploreServlet extends TupleServlet {
 			Semaphore admission = admission(selection.count);
 			operation.start(() -> {
 				try {
-					executeSection(req, selection, id, builder, activeHeartbeat, handle, remoteStarted,
+					executeSection(req, selection, upstreamRequestId, builder, activeHeartbeat, handle, remoteStarted,
 							operation, admission, started);
 				} catch (Throwable failure) {
 					operation.failed(handle, failure);
@@ -230,7 +231,8 @@ public class ExploreServlet extends TupleServlet {
 		}
 	}
 
-	private void executeSection(WorkbenchRequest req, SectionRequest selection, String id, TupleResultBuilder builder,
+	private void executeSection(WorkbenchRequest req, SectionRequest selection, String upstreamRequestId,
+			TupleResultBuilder builder,
 			QueryResponseHeartbeat heartbeat, CancellableOperationCoordinator.Handle handle,
 			AtomicBoolean remoteStarted,
 			SectionOperation operation, Semaphore admission, long started) throws Exception {
@@ -257,7 +259,7 @@ public class ExploreServlet extends TupleServlet {
 				builder.metadata("explore-graph-mode", physical ? "physical" : "dataset");
 				builder.metadata("explore-section", selection.section.name);
 				builder.metadata("explore-kind", selection.count ? "count" : "rows");
-				builder.metadata(REQUEST_ID, id);
+				builder.metadata(REQUEST_ID, handle.getRequestId());
 				if (!selection.count) {
 					builder.metadata("explore-limit", selection.limit);
 				}
@@ -275,7 +277,7 @@ public class ExploreServlet extends TupleServlet {
 					return;
 				}
 				coordinator.execute(handle, connection,
-						current -> QueryRequestContext.activate(current.getRequestId())::close, () -> {
+						current -> QueryRequestContext.activate(upstreamRequestId)::close, () -> {
 							runQuery(req, selection, resource, connection, builder, handle, remoteStarted, started,
 									operation, physical);
 							return null;
@@ -521,7 +523,7 @@ public class ExploreServlet extends TupleServlet {
 			return;
 		}
 		try {
-			coordinator.cancel(repositoryScope(), id);
+			coordinator.cancel(WorkbenchPageProtocol.operationScope(req, repositoryScope()), id);
 			// Cleanup can arrive after the section has already completed or has been cancelled.
 			resp.setStatus(HttpServletResponse.SC_NO_CONTENT);
 		} catch (CancellableOperationCoordinator.CancellationException failure) {

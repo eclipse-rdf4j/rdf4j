@@ -14,6 +14,7 @@
 package org.eclipse.rdf4j.workbench.proxy.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -22,6 +23,9 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 
 import org.eclipse.rdf4j.common.app.AppConfiguration;
 import org.eclipse.rdf4j.common.app.config.Configuration;
@@ -31,9 +35,13 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.springframework.mock.web.MockServletContext;
 
 import jakarta.servlet.ServletContext;
+import jakarta.servlet.ServletException;
 
 @ResourceLock("thread-context-class-loader")
 class WorkbenchPolicyLoaderTest {
+
+	private static final String SECRET_ENV = "RDF4J_WORKBENCH_CSRF_SECRET";
+	private static final String SECRET_FILE_ENV = "RDF4J_WORKBENCH_CSRF_SECRET_FILE";
 
 	@TempDir
 	Path tempDir;
@@ -53,7 +61,8 @@ class WorkbenchPolicyLoaderTest {
 		Files.writeString(classpathFile,
 				"menu.group.explore.order=17\n"
 						+ "menu.item.query.label=Classpath query\n"
-						+ "theme.deployment-default=dark\n");
+						+ "theme.deployment-default=dark\n"
+						+ "csrf.secret=" + encode(key(1)) + "\n");
 
 		Thread thread = Thread.currentThread();
 		ClassLoader originalClassLoader = thread.getContextClassLoader();
@@ -82,6 +91,7 @@ class WorkbenchPolicyLoaderTest {
 					.map(WorkbenchPolicy.MenuGroup::getOrder)
 					.toList()).containsExactly(27);
 			assertThat(policy.getDeploymentThemeDefault()).isEqualTo("dark");
+			assertThat(WorkbenchPolicyLoader.getCsrfSecret(servletContext, Map.of())).isNotEqualTo(key(1));
 			assertThat(policy.getVisibleMenuGroups()
 					.stream()
 					.filter(group -> "repositories".equals(group.getId()))
@@ -100,6 +110,130 @@ class WorkbenchPolicyLoaderTest {
 				"latin1")).isEqualTo("Spørring");
 		assertThat(loadQueryLabel("menu.item.query.label=Sp\\u00f8rring\n".getBytes(StandardCharsets.US_ASCII),
 				"escaped")).isEqualTo("Spørring");
+	}
+
+	@Test
+	void externalSigningSecretDoesNotInvalidateThePagePolicy() throws Exception {
+		String key = encode(key(1));
+		assertThat(loadQueryLabel(
+				("menu.item.query.label=External query\ncsrf.secret=" + key + "\n").getBytes(StandardCharsets.UTF_8),
+				"csrf")).isEqualTo("External query");
+	}
+
+	@Test
+	void signingKeyUsesMountedFileBeforeEnvironmentAndExternalPolicy() throws Exception {
+		byte[] fileKey = key(1);
+		byte[] environmentKey = key(2);
+		byte[] externalKey = key(3);
+		Path mountedFile = tempDir.resolve("mounted");
+		Path dataDirectory = tempDir.resolve("data");
+		writeExternalKey(dataDirectory, encode(externalKey));
+
+		for (String lineEnding : List.of("", "\n", "\r\n")) {
+			Files.writeString(mountedFile, encode(fileKey) + lineEnding);
+			assertThat(WorkbenchPolicyLoader.getCsrfSecret(contextFor(dataDirectory),
+					Map.of(SECRET_FILE_ENV, mountedFile.toString(), SECRET_ENV, encode(environmentKey))))
+							.containsExactly(fileKey);
+		}
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(contextFor(dataDirectory),
+				Map.of(SECRET_ENV, encode(environmentKey)))).containsExactly(environmentKey);
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(contextFor(dataDirectory), Map.of()))
+				.containsExactly(externalKey);
+	}
+
+	@Test
+	void generatedAndConfiguredKeysStayFixedForOneApplicationAndAreReturnedByCopy() throws Exception {
+		Path dataDirectory = tempDir.resolve("data");
+		ServletContext beforeConfiguration = contextFor(dataDirectory);
+		byte[] generated = WorkbenchPolicyLoader.getCsrfSecret(beforeConfiguration, Map.of());
+		byte[] copy = WorkbenchPolicyLoader.getCsrfSecret(beforeConfiguration, Map.of());
+		copy[0] ^= 1;
+		assertThat(generated).hasSize(32).isNotEqualTo(copy);
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(beforeConfiguration, Map.of())).containsExactly(generated);
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(contextFor(dataDirectory), Map.of())).isNotEqualTo(generated);
+
+		writeExternalKey(dataDirectory, encode(key(1)));
+		ServletContext configured = contextFor(dataDirectory);
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(configured, Map.of())).containsExactly(key(1));
+		writeExternalKey(dataDirectory, encode(key(2)));
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(configured, Map.of())).containsExactly(key(1));
+		assertThat(WorkbenchPolicyLoader.getCsrfSecret(contextFor(dataDirectory), Map.of())).containsExactly(key(2));
+	}
+
+	@Test
+	void malformedEnvironmentKeyDoesNotFallThroughOrDiscloseItsValue() throws Exception {
+		String canonical = encode(new byte[32]);
+		String nonCanonical = canonical.substring(0, canonical.length() - 2) + "B=";
+		Path dataDirectory = tempDir.resolve("data");
+		writeExternalKey(dataDirectory, canonical);
+		for (String malformed : List.of("invalid-fixture-value", nonCanonical, canonical + "\n",
+				canonical.substring(0, canonical.length() - 1), encode(new byte[31]))) {
+			ServletContext context = contextFor(dataDirectory);
+			assertThatThrownBy(() -> WorkbenchPolicyLoader.getCsrfSecret(context, Map.of(SECRET_ENV, malformed)))
+					.isInstanceOf(ServletException.class)
+					.hasMessageContaining(SECRET_ENV)
+					.hasMessageNotContaining(malformed)
+					.hasNoCause();
+			assertThatThrownBy(() -> WorkbenchPolicyLoader.getCsrfSecret(context, Map.of(SECRET_ENV, canonical)))
+					.isInstanceOf(ServletException.class)
+					.hasMessageContaining(SECRET_ENV);
+		}
+	}
+
+	@Test
+	void invalidExternalSigningSecretRemainsASeparateRedactedConfigurationFailure() throws Exception {
+		Path dataDirectory = tempDir.resolve("data");
+		String value = "invalid-external-fixture-value";
+		writeExternalKey(dataDirectory, value);
+		ServletContext context = contextFor(dataDirectory);
+
+		assertThatThrownBy(() -> WorkbenchPolicyLoader.getCsrfSecret(context, Map.of()))
+				.isInstanceOf(ServletException.class)
+				.hasMessageContaining("csrf.secret")
+				.hasMessageNotContaining(value)
+				.hasNoCause();
+	}
+
+	@Test
+	void invalidMountedFileDoesNotFallThroughOrDiscloseItsPath() throws Exception {
+		Path dataDirectory = tempDir.resolve("data");
+		Path mountedFile = tempDir.resolve("overlong-key");
+		Files.writeString(mountedFile, encode(key(1)).repeat(3));
+		Path invalidUtf8 = tempDir.resolve("invalid-utf8");
+		Files.write(invalidUtf8, new byte[] { (byte) 0xc3, 0x28 });
+		for (Path invalid : List.of(mountedFile, invalidUtf8, tempDir.resolve("missing"))) {
+			ServletContext context = contextFor(dataDirectory);
+			assertThatThrownBy(() -> WorkbenchPolicyLoader.getCsrfSecret(context,
+					Map.of(SECRET_FILE_ENV, invalid.toString(), SECRET_ENV, encode(key(2)))))
+							.isInstanceOf(ServletException.class)
+							.hasMessageContaining(SECRET_FILE_ENV)
+							.hasMessageNotContaining(invalid.toString())
+							.hasNoCause();
+		}
+	}
+
+	private static byte[] key(int value) {
+		byte[] key = new byte[32];
+		key[0] = (byte) value;
+		return key;
+	}
+
+	private static String encode(byte[] key) {
+		return Base64.getEncoder().encodeToString(key);
+	}
+
+	private static void writeExternalKey(Path dataDirectory, String key) throws Exception {
+		Path externalFile = dataDirectory.resolve(Configuration.DIR).resolve("workbench.properties");
+		Files.createDirectories(externalFile.getParent());
+		Files.writeString(externalFile, "csrf.secret=" + key + "\n");
+	}
+
+	private static ServletContext contextFor(Path dataDirectory) throws Exception {
+		AppConfiguration appConfiguration = mock(AppConfiguration.class);
+		when(appConfiguration.getDataDir()).thenReturn(dataDirectory.toFile());
+		ServletContext context = new MockServletContext();
+		WorkbenchPolicyLoader.getPolicy(context, appConfiguration);
+		return context;
 	}
 
 	private String loadQueryLabel(byte[] contents, String name) throws Exception {

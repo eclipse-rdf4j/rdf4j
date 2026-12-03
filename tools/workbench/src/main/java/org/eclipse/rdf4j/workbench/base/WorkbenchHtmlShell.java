@@ -135,13 +135,19 @@ public final class WorkbenchHtmlShell {
 			writer.write(escape(serverIdentity));
 			writer.write('"');
 		}
-		if (request.getAttribute(WorkbenchPageProtocol.SERVER_USER_ATTRIBUTE) instanceof String serverUser) {
+		boolean credentialsEnabled = !Boolean.FALSE.equals(
+				request.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE));
+		if (credentialsEnabled
+				&& request.getAttribute(WorkbenchPageProtocol.SERVER_USER_ATTRIBUTE) instanceof String serverUser) {
 			writer.write(" data-workbench-server-user=\"");
 			writer.write(escape(serverUser));
 			writer.write('"');
 		}
 		if (Boolean.TRUE.equals(request.getAttribute(WorkbenchPageProtocol.SERVER_FIXED_ATTRIBUTE))) {
 			writer.write(" data-workbench-server-fixed=\"true\"");
+		}
+		if (!credentialsEnabled) {
+			writer.write(" data-workbench-server-credentials-enabled=\"false\"");
 		}
 		writer.write("></div><noscript>JavaScript is required to use the RDF4J Workbench.</noscript>");
 		writer.write("<script src=\"");

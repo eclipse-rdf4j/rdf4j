@@ -108,6 +108,13 @@ connection rotates the session ID. Query text is kept in the current browser tab
 paging, scoped to that session, and is not stored in cookies. On the first request after an upgrade, Workbench expires
 legacy query and credential cookies that the browser still sends.
 
+For a session-free deployment, set `server.feature.credentials.enabled=false` in the external
+`conf/workbench.properties`. All nodes serving the same public origin must use the same CSRF signing key.
+`RDF4J_WORKBENCH_CSRF_SECRET_FILE` (path to a secret file), `RDF4J_WORKBENCH_CSRF_SECRET`, and the external
+`csrf.secret` setting are checked in that order. The value is 32 random bytes encoded as Base64.
+An unconfigured installation generates a fresh in-memory key at startup. The packaged default connects to
+the co-located RDF4J Server through the local HTTP(S) listener’s loopback address.
+
 The Add page accepts browser uploads and files placed in Workbench's approved import directory. By default, that is the
 private `imports` directory under Workbench's application data directory (for example, below the directory selected by
 `org.eclipse.rdf4j.appdata.basedir`). Workbench creates this directory with owner-only permissions on POSIX systems.

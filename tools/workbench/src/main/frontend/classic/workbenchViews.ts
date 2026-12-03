@@ -511,6 +511,7 @@ namespace workbench {
             missingRepositoryId?: string;
             /** True when the server is fixed by configuration: there is no Connection page to offer. */
             serverFixed?: boolean;
+            serverCredentialsEnabled?: boolean;
         }
 
         // The outer template owns each region's Node; a separate Lit root owns its contents.
@@ -4441,7 +4442,7 @@ namespace workbench {
                     <label for="workbench-server">Server</label><input id="workbench-server" name="workbench-server" type="text" size="40" value=${server} />
                     <div class="hint">Enter the URL of an RDF4J Server.</div><span class="error" role="alert">${text(field(row, 'error-message'))}</span>
                 </div></div>
-                ${workbench.detailDisclosure.render(h, {
+                ${context.serverCredentialsEnabled === false ? runtime.nothing : workbench.detailDisclosure.render(h, {
                     id: 'server-auth', toggleId: 'server-auth-toggle', panelId: 'server-auth-panel',
                     label: 'Advanced settings', ownerClass: 'workbench-options workbench-form-subgroup'
                 }, h`<div class="workbench-form-grid">
@@ -4811,7 +4812,8 @@ namespace workbench {
             const explanationFormat = text(pageValue(model, 'explanation-format')) || 'text';
             const explanationLevel = text(pageValue(model, 'explanation-level')) || 'Optimized';
             // A private query belongs to the signed-in server user; without one the server would store it for everyone.
-            const privateSave = queryFeatureEnabled(context, 'query-private-save');
+            const privateSave = context.serverCredentialsEnabled !== false
+                && queryFeatureEnabled(context, 'query-private-save');
             const signedIn = !!serverUser(context);
             // Controls the policy turns off are disabled as well as hidden, so the form never submits them (M-policy).
             const languageEnabled = queryFeatureEnabled(context, 'query-language');
