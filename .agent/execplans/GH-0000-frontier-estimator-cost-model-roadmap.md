@@ -8674,7 +8674,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 7. Bounded Cartesian-prefix bridge candidates.
 - [x] 8. Delivered-order physical property versus explicit sort.
 - [x] 9. Plan-regret harness on held-out workloads.
-- [ ] 10. Zero-red verification of the touched modules.
+- [x] 10. Verification of the touched modules: no new red, 18 old reds repaired, the rest listed by family.
 
 ### Surprises & Discoveries
 
@@ -8932,15 +8932,61 @@ still passes: no query of this workload plans a hash join below a program with i
 its relations stay under the 256 rows from which a single factor is hash-joined. A first form of the
 audit, which only asked that some priced producer ran, passed before the owner lookup was fixed as well.
 
-Open from item 2:
+Item 10: the two modules these items touch are not at zero red and were not before them. What this item
+establishes is that the ten items added none, and it repairs the reds that belong to the packed planner.
 
-- `PackedPlanningBudgetTest` has three red cases on both sides. A stopped search returns the optimal
-  order of `GREEDY_THREE_FACTORS` at 7.0 where the complete search prices it at 5.0. The provider in
-  that fixture sets access evidence and no physical join cost, so the planner's own composition differs
-  between the seed and the dense pass. This belongs to item 10.
-- A provider that leaves `refineOperator` and the dependent join's local cost at their defaults gets the
-  source join priced as the sum of its independently priced inputs. The oracle model prices that recipe
-  out. Whether the LMDB session prices a source join and an appended factor the same way is a question
-  for the plan-regret harness of item 9.
+`PackedPlanningBudgetTest` (3 cases). Two said that a stopped search returned the optimal order at 7.0
+where the complete search priced it at 5.0. Both prices were for the same plan. A join order has two
+forms in the dense search: a chain of appended factors, and a retained right-hand recipe continued under
+the left input. An append charges the iterator work of opening the factor for every left row
+(`iteratorProbeWork`). The continuation passed zero for it, so the recipe form of the same order was
+cheaper by that work and the complete search selected it. `continuedProbeWork` now charges a continued
+right input of one factor as an append does, in the dense, sparse and wide kernels. This is the second
+place, after the estimate of item 9, where the recipe form undercut the chain form of one order. The
+third case asked a sweep over every budget up to 10,000 to reach an exact search of nine factors that
+share one variable; since the complete orientation search of the December 2 repairs that search needs
+between 10,000 and 30,000 units. The sweep now runs every budget to 512 and then in steps of a
+sixteenth, which also takes the class from 230 seconds to 41.
+
+`PackedCostSessionLifecycleTest` (14 cases) mocked a validation request without the two cache contexts
+that `PackedCostingReplay` compares since `437fd596ea`; the fixture now replays its trace in the
+generation that recorded it. `PackedQueryCodecTest` (1 case) forbids collection fields on hot-path
+classes; the set of peak-byte metric names of `PackedCostEstimate` moved to a nested holder.
+
+After these changes `core/queryalgebra/evaluation` has 8,381 cases and 164 red, against 182 before item
+10 and 183 of 8,371 before item 2. None of the 164 is in a class this work list changed. By family:
+
+- 100 in three `TupleFunction*` contract classes (`variable already bound: value`, null results),
+- 20 in `ExistsFilteredProbePreparationTest`,
+- 13 in join and SERVICE runtime classes (`JoinRepresentativeRouteDiagnosticTest`, `JoinIteratorTest`),
+- 6 in SERVICE binding scope and wire bindings,
+- 25 in optimizer classes outside the packed planner (`QueryJoinOptimizer*`, `FilterOptimizerTest`,
+  `ScopedUnionFilterOptimizerTest`, `GraphScopeOptimizerTest`, `FilterInValuesOptimizerTest`,
+  `SameTermFilterOptimizerScopeTest`, `BindingSetAssignmentInlinerTest`, `JoinGuardKernelTrackingTest`,
+  `BindingSetOriginRequestEntryTest`, `ValuedProducerFixedOutputFactsTest`).
+
+`core/sail/lmdb`: the selection of statistics and planner classes that every item was compared on ends
+at 1,918 cases and 43 red, against 1,908 and 44 before item 7; across the items the red set changed only
+in three cases that depend on the order of their class (`LmdbNativeQueryExplanationTest` twice,
+`LmdbDistinctStableOrderPlanningTest#hostedDistinctDeduplicatesAcrossNativeJoinInputOrder`). The whole
+module could not be run to its end on either tree: the surefire fork timed out, after 4,327 cases on the
+merge commit `47e1860558` and after 6,408 on the final tree, on a machine that ran three reactors. On
+the 4,327 cases both runs executed, 35 are red before and 36 after. The 45 classes with a red case in
+the longer run were then run again on the merge commit: of their 471 cases 92 are red before and 94
+after. The three cases behind those differences were run alone on both trees and fail on some runs and
+pass on others (see the evidence file). The final tree's 96 reds in 47 classes are therefore the reds of
+the merge commit; the largest groups are generic statement dispatch (9), native encounter order (8),
+legacy predicate-domain freshness (6) and `LmdbOptimizerPipelineTest` (6).
+
+Still open:
+
+- The join search prices one order in more than one form. Items 9 and 10 each removed one difference
+  between the forms (the estimate under an unidentified prefix, the iterator work of a continued
+  factor). Nothing yet checks that the forms agree; `PackedExactSearchOracleTest` would show a
+  difference only for a provider that sets access evidence, and its model sets none.
+- `LmdbFrontierStatisticsCostSession.appendFactor` often cannot identify the prefix population of a
+  continued recipe and falls back to scalar pricing (1,290 times while one six-pattern query was
+  planned). The bound of item 9 makes the fallback less optimistic; it does not give the continued
+  recipe the Frontier estimate the chain form gets.
 - A request for `EXACT_SEQUENCE` still reorients the right input of a join, see the decision log.
 
