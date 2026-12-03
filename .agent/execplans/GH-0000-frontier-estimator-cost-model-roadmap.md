@@ -8672,8 +8672,8 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 5. Honest labels for multiway estimates.
 - [x] 6. Price alternative leapfrog variable orders.
 - [x] 7. Bounded Cartesian-prefix bridge candidates.
-- [ ] 8. Delivered-order physical property versus explicit sort.
-- [ ] 9. Plan-regret harness on held-out workloads.
+- [x] 8. Delivered-order physical property versus explicit sort.
+- [x] 9. Plan-regret harness on held-out workloads.
 - [ ] 10. Zero-red verification of the touched modules.
 
 ### Surprises & Discoveries
@@ -8854,6 +8854,83 @@ the written order and returned it; AUTO stops by planning time, which this item 
 
 Not done: a product of more than two inputs, a product whose inputs are joins, and a row limit that
 depends on the fan-out the product avoids.
+
+Item 9: `LmdbPlanRegretHarnessTest` measures how far the selected join order is from the best one on
+queries the planner was never tuned on. `LmdbHeldOutWorkload` generates the data (400 people, 60
+companies, 20 cities, 150 products; skewed degrees; people mostly work and know people where they live)
+and connected queries of three to six patterns from seeds. The measure uses no clock and no cost model.
+A plan costs the rows its scans and joins produce. For the selected plan these are the rows the hosted
+evaluator reports after running it. For the best plan the harness counts the answers of every subset of
+the query's patterns with a MemoryStore and finds the cheapest pipeline order by a dynamic program.
+Regret is the first number divided by the second.
+
+The first version read the cost off the plan tree of the native engine and reported a regret of 140 for
+a triangle with a tail. The native engine ran that query as one worst-case optimal join, whatever tree
+the plan showed, in 2.1 ms against 3.2 ms for the hosted evaluator on the best pipeline. A row count
+read off a tree does not describe native work, so the harness measures the hosted evaluator.
+
+On two workloads of 58 measured queries each the selected plans were within 1.04 and 1.16 of the best
+order in the geometric mean, against 2.5 and 1.9 for the written order and 103 and 45 for the worst
+order. One query stood at 14.0: a cycle over people, their city and their employer's city, joined with
+the cities of the same country. The selected plan joined the cities of one country first and carried
+five rows per city through the cycle.
+
+The cause was an estimate, and the search then preferred it. The same join order can be priced two
+ways: as a chain of appended factors, or as a retained right-hand recipe continued under the left
+input. In the second case `LmdbFrontierStatisticsCostSession.appendFactor` often cannot identify the
+population of the prefix (1,290 appends took that path while this query was planned) and prices the factor with
+`LmdbPackedCostModel.physicalFallback`. That gives the estimator the prefix rows and no evidence about
+its variables, and `LmdbEstimationEngine.conditionOnPrefix` then took every prefix row to hold a
+different value of the join variable. A prefix of 300 rows over 20 cities joined with the 400 rows of
+`livesIn` came out at 400 rows where the join returns 15,000. The chain pricing of the same order used
+Frontier statistics and was far higher, so the search took the continued recipe.
+
+`LmdbPrefixEvidenceResolver.withValueDomainBounds` now bounds the distinct values of a shared variable
+in such a prefix: a join only removes values, so the prefix holds no more distinct values of a variable
+than the statement pattern in it with the fewest. `physicalFallback` passes the prefix factors for that
+purpose and still declares that they do not describe the prefix rows. A prefix whose rows are in fact
+distinct in the variable keeps its old estimate, because the bound is then the row count. After the
+change the cycle is selected at 1.27 of the best order, the workloads stand at geometric means of 1.06
+and 1.03 with largest regrets of 1.63 and 1.37, and the test fails above 1.12 and 2.5.
+
+What the measure does not say: it counts rows, so an independent hash join pays both inputs in full
+although its reads are sequential, and several of the remaining regrets between 1.2 and 1.6 are hash
+joins the cost model prefers for that reason. It runs the exact search; the default AUTO mode stops by
+planning time and can return the written order of a cheap query unsearched.
+
+Item 8: the review asks to compare an explicit sort with an order delivered upstream. Reading the code
+and probing it gave four answers. The packed planner enforces a caller's required order with a sort
+above the algebra and never creates a merge join; the merge flag only survives from the source
+algebra, so the merge-join case left open in item 1 has no production trigger. An LMDB index delivers
+id order, which is not the order of SPARQL `ORDER BY`, so no access path can certify a SPARQL order and
+a provider hook for one would have no production user. The ORDER owner of the native engine already
+prices its producers against each other (bounded heap, complete sort, the two factorized producers and
+the order-bearing kernels for keys that are never produced) and selects the adaptive program over
+them. `ORDER BY lmdb:indexOrder(?x)` trades the sort for an index-ordered driving scan whenever it can;
+it stays unconditional, because a cost-based choice would return index order for one LIMIT/OFFSET
+window of a query and value order for the next.
+
+What was missing was evidence that these paths agree with the plain sort and with their own plans.
+`LmdbSequenceModifierWorkloadTest` puts eight combinations of ORDER BY, LIMIT, OFFSET, DISTINCT and
+GROUP BY on 16 generated join queries and compares the hosted and the native engine with a MemoryStore:
+128 comparisons per engine, no difference. For the native engine it also audits every operator for
+which planning priced ORDER producers: execution has to bind that program, and a program that was
+priced with its own producer over the scans of its input has to offer that producer. This is the defect
+of item 1 as a rule over a workload.
+
+The audit failed for 10 of 32 operators: every complete sort whose keys are projected, `SELECT *`
+included. `OrderLimitOptimizer` runs after planning and rewrites `Projection(Order(X))` to
+`Order(Projection(X))`. The selected program stays on the projection. Execution looked for it from the
+ORDER node upward, found nothing, and priced the producers again from nothing. For 3 of the 10 it then
+ran the complete sort where the plan had been selected on the factorized producer. The answers were
+right in every case. `FilteringIteration.orderedOwner` now also accepts the projection directly below
+the ORDER when it carries the program; the existing check that the program's demand (lanes, keys,
+directions, window) matches the sort still decides whether it binds. After the change all 32 bind.
+
+The audit does not replace `LmdbBoundedOrderPlanningTest`. With the layout fix of item 1 removed it
+still passes: no query of this workload plans a hash join below a program with its own producer, because
+its relations stay under the 256 rows from which a single factor is hash-joined. A first form of the
+audit, which only asked that some priced producer ran, passed before the owner lookup was fixed as well.
 
 Open from item 2:
 

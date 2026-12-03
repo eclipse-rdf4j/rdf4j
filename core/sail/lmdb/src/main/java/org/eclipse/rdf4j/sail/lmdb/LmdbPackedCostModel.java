@@ -4851,8 +4851,10 @@ final class LmdbPackedCostModel
 				&& !(expression instanceof ZeroLengthPath)) {
 			return null;
 		}
+		// The prefix factors bound the values of the assured inputs only; they do not describe the prefix rows.
 		JoinFactorCostModel.CostContext physicalContext = JoinFactorCostModel.CostContext.forOptimization(
-				assuredInputs, context.prefixRows(), Double.NaN, true, true, Map.of(), List.of())
+				assuredInputs, context.prefixRows(), Double.NaN, true, true, Map.of(),
+				materializePrefix(query, context).factors())
 				.withPrefixFactorsDescribeCurrentRows(false)
 				.withUnrelatedPrefixRows(context.unrelatedPrefixRows());
 		JoinFactorCostModel.FactorCostEstimate estimate = factorCost(expression, physicalContext)

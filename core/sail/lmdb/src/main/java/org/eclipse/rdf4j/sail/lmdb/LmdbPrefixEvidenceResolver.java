@@ -22,10 +22,13 @@ import java.util.Set;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel.CostContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.BagEstimate;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.FiniteRelationEstimate;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cost.VariableEstimate;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /** Builds and caches query-local prefix evidence without widening the estimator runtime facade. */
@@ -52,7 +55,8 @@ final class LmdbPrefixEvidenceResolver {
 					: "transformed-prefix");
 		}
 		if (!cost.prefixFactorsDescribeCurrentRows()) {
-			return BagEstimate.heuristic(rows, "transformed-prefix");
+			return withValueDomainBounds(BagEstimate.heuristic(rows, "transformed-prefix"), expression, factors, rows,
+					cost, context, scope);
 		}
 		if (!LmdbPlanningGraphEvidence.allowsAll(factors)) {
 			return BagEstimate.heuristic(rows, "unproved-graph-prefix");
@@ -84,8 +88,63 @@ final class LmdbPrefixEvidenceResolver {
 		return estimated;
 	}
 
+	/**
+	 * Bounds the distinct values of the variables the prefix shares with {@code expression}.
+	 *
+	 * <p>
+	 * The factors of a transformed prefix say nothing about how many rows it has, but they still bound its values: a
+	 * join only removes values of a variable, so the prefix holds no more distinct values of a variable than the
+	 * statement pattern in it that has the fewest. Without the bound a prefix without variable evidence is taken to
+	 * carry a different value in every row, and a join with it is then estimated at the rows of the joined factor
+	 * however often the prefix repeats a value.
+	 */
+	private BagEstimate withValueDomainBounds(BagEstimate prefix, TupleExpr expression, List<TupleExpr> factors,
+			double rows, CostContext cost, EstimateContext context, LmdbEstimatorOptimizationScope scope) {
+		Set<String> shared = VarNameCollector.process(expression);
+		Map<String, Double> bounds = null;
+		for (TupleExpr factor : factors) {
+			if (!(factor instanceof StatementPattern pattern) || !LmdbPlanningGraphEvidence.allows(factor)) {
+				continue;
+			}
+			BagEstimate leaf = null;
+			for (Var variable : pattern.getVarList()) {
+				if (variable == null || variable.hasValue() || variable.getName() == null
+						|| !shared.contains(variable.getName())) {
+					continue;
+				}
+				if (leaf == null) {
+					leaf = rawEstimate(List.of(factor), cost, context, scope);
+					context.requireAdmittedRead();
+				}
+				VariableEstimate evidence = leaf.variable(variable.getName());
+				double distinct = evidence.boundRows() > 0.0d ? evidence.distinctRows() : Double.NaN;
+				if (Double.isFinite(distinct) && distinct >= 1.0d) {
+					if (bounds == null) {
+						bounds = new LinkedHashMap<>();
+					}
+					bounds.merge(variable.getName(), distinct, Math::min);
+				}
+			}
+		}
+		if (bounds == null) {
+			return prefix;
+		}
+		for (Map.Entry<String, Double> bound : bounds.entrySet()) {
+			prefix = prefix.withVariable(bound.getKey(),
+					VariableEstimate.bound(rows, Math.min(Math.max(1.0d, rows), bound.getValue())));
+		}
+		return prefix;
+	}
+
 	private BagEstimate computePrefix(List<TupleExpr> factors, double rows, CostContext cost,
 			EstimateContext context, LmdbEstimatorOptimizationScope scope) {
+		BagEstimate rawEstimate = rawEstimate(factors, cost, context, scope);
+		return rawEstimate.withRowsPreservingEvidence(rows, 0.0d, rawEstimate.confidence(),
+				"outer-prefix-evidence", Map.of(), false);
+	}
+
+	private BagEstimate rawEstimate(List<TupleExpr> factors, CostContext cost, EstimateContext context,
+			LmdbEstimatorOptimizationScope scope) {
 		TupleExpr prefixExpression = LmdbEstimatorExpressionSupport.join(factors);
 		EstimateContext prefixContext = rootContext.apply(prefixExpression)
 				.withAdmittedRead(context.admittedRead())
@@ -95,9 +154,7 @@ final class LmdbPrefixEvidenceResolver {
 				.withMetricsPreference(EstimateContext.MetricsPreference.NONE)
 				.withExactProbePermission(cost.getEstimationTier() != null
 						&& cost.getEstimationTier().allowsExactEstimates());
-		BagEstimate rawEstimate = engine.estimate(prefixExpression, prefixContext, scope);
-		return rawEstimate.withRowsPreservingEvidence(rows, 0.0d, rawEstimate.confidence(),
-				"outer-prefix-evidence", Map.of(), false);
+		return engine.estimate(prefixExpression, prefixContext, scope);
 	}
 
 	FiniteRelationEstimate finiteBindings(Map<String, Set<Value>> values) {
