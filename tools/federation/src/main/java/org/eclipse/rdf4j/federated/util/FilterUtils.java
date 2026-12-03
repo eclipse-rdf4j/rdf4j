@@ -168,24 +168,10 @@ public class FilterUtils {
 	}
 
 	protected static StringBuilder appendURI(StringBuilder sb, IRI uri) {
-		sb.append("<").append(uri.stringValue()).append(">");
-		return sb;
+		return QueryStringUtil.appendURI(sb, uri);
 	}
 
 	protected static StringBuilder appendLiteral(StringBuilder sb, Literal lit) {
-		sb.append('\'');
-		sb.append(lit.getLabel().replace("\"", "\\\""));
-		sb.append('\'');
-
-		if (lit.getLanguage().isPresent()) {
-			sb.append('@');
-			sb.append(lit.getLanguage().get());
-			sb.append(lit.getBaseDirection());
-		} else if (lit.getDatatype() != null) {
-			sb.append("^^<");
-			sb.append(lit.getDatatype().stringValue());
-			sb.append('>');
-		}
-		return sb;
+		return QueryStringUtil.appendLiteral(sb, lit);
 	}
 }

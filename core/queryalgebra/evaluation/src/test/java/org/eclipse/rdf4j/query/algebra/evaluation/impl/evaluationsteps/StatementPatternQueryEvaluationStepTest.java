@@ -765,7 +765,7 @@ class StatementPatternQueryEvaluationStepTest {
 	}
 
 	@Test
-	void repeatedFullyBoundEvaluateReusesDirectStatementLookup() {
+	void repeatedFullyBoundEvaluateLooksUpEachInput() {
 		InstrumentedQueryEvaluationContext context = new InstrumentedQueryEvaluationContext();
 		CountingFullyBoundTripleSource tripleSource = new CountingFullyBoundTripleSource();
 		StatementPattern statementPattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
@@ -800,11 +800,11 @@ class StatementPatternQueryEvaluationStepTest {
 			assertThat(iteration.hasNext()).isFalse();
 		}
 
-		assertThat(tripleSource.lookupCount.get()).isOne();
+		assertThat(tripleSource.lookupCount.get()).isEqualTo(2);
 	}
 
 	@Test
-	void cachedFullyBoundEvaluateDoesNotCopyUnchangedBindings() {
+	void repeatedFullyBoundEvaluateDoesNotCopyUnchangedBindings() {
 		InstrumentedQueryEvaluationContext context = new InstrumentedQueryEvaluationContext();
 		CountingFullyBoundTripleSource tripleSource = new CountingFullyBoundTripleSource();
 		StatementPattern statementPattern = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("o"));
@@ -836,7 +836,7 @@ class StatementPatternQueryEvaluationStepTest {
 		}
 
 		assertThat(context.bindingSetCopies.get()).isZero();
-		assertThat(tripleSource.lookupCount.get()).isOne();
+		assertThat(tripleSource.lookupCount.get()).isEqualTo(2);
 	}
 
 	@Test
