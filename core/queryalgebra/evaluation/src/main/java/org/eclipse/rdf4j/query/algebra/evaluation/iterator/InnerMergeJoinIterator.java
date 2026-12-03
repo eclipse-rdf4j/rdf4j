@@ -182,8 +182,9 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 				int compare = compare(currentLeftValue, rightValue);
 
 				if (compare == 0) {
-					equal();
-					return;
+					// The comparator orders the inputs; it does not decide the join. Two terms it cannot tell apart
+					// ("01" and "1" as integers) are still different terms and do not join.
+					equal(currentLeftValue == rightValue || currentLeftValue.equals(rightValue));
 				} else if (compare < 0) {
 					// leftIterator is behind, or in other words, rightIterator is ahead
 					if (leftIterator.hasNext()) {
@@ -238,9 +239,9 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 		leftPeekValue = null;
 		currentLeftValueAndPeekEquals = -1;
 
-		if (oldLeftValue.equals(currentLeftValue)) {
-			// we have duplicate keys on the leftIterator and need to reset the rightIterator (if it
-			// is resettable)
+		if (compare(oldLeftValue, currentLeftValue) == 0) {
+			// the next left row belongs to the same run of the order: every right row of that run is a candidate
+			// again, so reset the rightIterator (if it is resettable)
 			if (rightIterator.isResettable()) {
 				rightIterator.reset();
 			}
@@ -255,17 +256,27 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 		}
 	}
 
-	private void equal() {
+	/** Consumes the right row of the current run and joins it when its key is the left row's term. */
+	private void equal(boolean sameTerm) {
 		if (rightIterator.isResettable()) {
-			next = join(currentLeft, rightIterator.next(), true);
+			BindingSet right = rightIterator.next();
+			if (sameTerm) {
+				next = join(currentLeft, right, true);
+			}
 		} else {
 			doLeftPeek();
 
 			if (currentLeftValueAndPeekEquals == 0) {
 				rightIterator.mark();
-				next = join(currentLeft, rightIterator.next(), true);
+				BindingSet right = rightIterator.next();
+				if (sameTerm) {
+					next = join(currentLeft, right, true);
+				}
 			} else {
-				next = join(rightIterator.next(), currentLeft, false);
+				BindingSet right = rightIterator.next();
+				if (sameTerm) {
+					next = join(right, currentLeft, false);
+				}
 			}
 		}
 	}
@@ -278,13 +289,10 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 		}
 
 		if (currentLeftValueAndPeekEquals == -1) {
-			boolean equals = currentLeftValue.equals(leftPeekValue);
-			if (equals) {
-				currentLeftValue = leftPeekValue;
-				currentLeftValueAndPeekEquals = 0;
-			} else {
-				currentLeftValueAndPeekEquals = 1;
-			}
+			// The next left row is in the same run when the order cannot tell the two keys apart, whether or not they
+			// are the same term.
+			currentLeftValueAndPeekEquals = leftPeekValue != null && compare(currentLeftValue, leftPeekValue) == 0 ? 0
+					: 1;
 		}
 	}
 
