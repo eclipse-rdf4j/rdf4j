@@ -13,6 +13,7 @@
 import {graphNodeDisplayBoxes, graphNodeFootprint, graphNodeSize} from './graph-geometry.ts';
 import {attachedFanUnits, placeAttachedFan, treeEndFans} from './graph-layout-attached-fans.ts';
 import {branchSectors} from './graph-layout-branch-geometry.ts';
+import {arrangeCommunities} from './graph-layout-communities.ts';
 import {segmentIntersectsBounds} from './graph-curve-collision.ts';
 import {placeFan, type FanPlacement, type Side, type UnitShape} from './graph-layout-fans.ts';
 import {computeGroupedLayout, layoutNeighborhoods} from './graph-layout-groups.ts';
@@ -29,6 +30,11 @@ import type {Graph, GraphEdge, GraphNode, PointerPosition} from './graph-types.t
 
 /** A routed link that still runs under a card, in crossings: the ratio `scoreBranchCandidate` charges (24 to 3). */
 const BLOCKED_LINK_COST = 8;
+/**
+ * The mean separation (silhouette) under which a drawing shows no substantial structure: its cards are hardly nearer
+ * their own neighbourhood than another one (Kaufman and Rousseeuw read a silhouette under 0.25 so).
+ */
+const NO_STRUCTURE = 0.25;
 
 function solveNeighborhoodCenters(graph: Graph, memberships: number[][], shapes: (UnitShape[] | undefined)[],
   anchorGroup: number, options: LayoutOptions) {
@@ -105,12 +111,16 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
   const treeFans = structuralTree && detailed ? treeEndFans(graph) : [];
   const structure = structuralTree ? undefined : inferOrganizeBranches(graph, existingCutLayout);
   if (!structure && !treeFans.length && (structuralTree || !detailed)) return undefined;
-  const neighborhoods = !structure && !structuralTree ? layoutNeighborhoods(graph, options) : undefined;
+  // Ownership that puts most of the cards in one branch names no neighbourhoods: there is one, and nothing to set it
+  // apart from. How well connected the cards are among themselves can still divide such a graph.
+  const lopsided = Boolean(structure?.branches.some(branch => branch.cards.length > graph.nodes.length / 2));
+  const neighborhoods = (!structure || lopsided) && !structuralTree ? layoutNeighborhoods(graph, options) : undefined;
   const cohesive = (groups: number[][]) => {
     const clusters = groups.filter(group => group.length > 1);
     return clusters.length >= 2 && clusters.reduce((sum, group) => sum + group.length, 0) > graph.nodes.length / 2;
   };
   if (!structure && !treeFans.length && !cohesive(neighborhoods?.groups ?? [])) return undefined;
+  const communities = neighborhoods && cohesive(neighborhoods.groups) ? neighborhoods.groups : undefined;
   const geometry = layoutScoreGeometry(graph, baseline, options);
   const measure = (positions: Map<string, PointerPosition>) => {
     const nodes = geometry.nodes.map(node => ({...node, ...positions.get(node.entityId)!}));
@@ -126,25 +136,24 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
   };
   const before = measure(baseline);
   if (!structuralTree && !before.cuts && !before.nodeOverlaps) {
-    const groups = (structure?.branches.map(branch => branch.cards) ?? neighborhoods!.groups).filter(group => group.length > 1);
+    const groups = (communities ?? structure!.branches.map(branch => branch.cards)).filter(group => group.length > 1);
     // No card lies appreciably nearer another neighborhood than its own, and no line crosses a card
     // or another line. There is no visible problem for a global change of branch order to repair.
     if (groups.length < 2 || neighborhoodSeparation(groups, before.nodes).mostMisplaced <= gap.nodeGapY) return undefined;
   }
-  const owned = structure ? arrangeOwnedNeighborhoods(graph, options, solve, detailed, structure) : undefined;
   let originalRouting: ReturnType<typeof routeConflicts> | undefined;
   const select = (groups: number[][], candidates: Map<string, PointerPosition>[], allowExpansion: boolean) => {
     const clusters = groups.filter(group => group.length > 1);
     if (clusters.length < 2) return undefined;
     let best: Map<string, PointerPosition> | undefined;
     const prior = neighborhoodSeparation(clusters, before.nodes).mean;
-    // Interleaved: on average a card of the baseline is no nearer its own neighbourhood than another one. Such a
-    // drawing has no structure for its crossing count to protect, and the fewest crossings are then those of a
+    // Interleaved: on average a card of the baseline is hardly nearer its own neighbourhood than another one. Such
+    // a drawing has no structure for its crossing count to protect, and the fewest crossings are then those of a
     // knot. What makes a neighbourhood hard to read is counted there instead: a crossing that touches one of its
     // own links, and a link over a card. The long links between neighbourhoods may cross each other more, and the
     // area of the knot is no budget either: it is small because nothing in it is set apart. The score still
     // charges for area, so the most compact of the separated drawings wins.
-    const interleaved = allowExpansion && prior <= 0;
+    const interleaved = allowExpansion && prior < NO_STRUCTURE;
     const owner = new Map<number, number>();
     if (interleaved) clusters.forEach((cluster, i) => cluster.forEach(card => owner.set(card, i)));
     const between = geometry.edges.filter(([a, b]) => owner.get(a) === undefined || owner.get(a) !== owner.get(b));
@@ -179,6 +188,11 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
     }
     return best;
   };
+  if (communities && detailed) {
+    const apart = select(communities, arrangeCommunities(graph, options, neighborhoods!.groups, solve), true);
+    if (apart) return apart;
+  }
+  const owned = structure ? arrangeOwnedNeighborhoods(graph, options, solve, detailed, structure) : undefined;
   const needsSectorSearch = () => {
     if (!owned || !structure) return false;
     if (structure.bridges.length || before.edgeNodeOverlaps) return true;
