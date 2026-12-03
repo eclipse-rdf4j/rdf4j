@@ -190,14 +190,12 @@ record LmdbCyclicRowProgram(List<Leg> legs, List<String> outputs, String topolog
 				.append(LmdbNativeLeapfrogJoin.streamingFrontiersEnabled());
 		LmdbStoredUnion.encode(key, order(shape.before(), row));
 		LmdbStoredUnion.encode(key, order(shape.after(), row));
-		long free = 0L;
 		for (var pattern : shape.core()) {
-			free |= pattern.producedMask();
 			for (var term : new Term[] { pattern.s, pattern.p, pattern.o, pattern.c }) {
 				LmdbStoredUnion.encode(key, LmdbFrontierRowProgram.term(term, row.layout));
 			}
 		}
-		for (int slot : LmdbNativeLeapfrogJoin.LeapfrogCursor.chooseOrder(shape.core(), free)) {
+		for (int slot : LmdbNativeLeapfrogQuote.order(shape.core(), shape.pushed(), row, 0L)) {
 			LmdbStoredUnion.encode(key, row.layout.slotName(slot));
 		}
 		return key.toString();

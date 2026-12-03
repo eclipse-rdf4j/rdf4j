@@ -86,18 +86,92 @@ final class LmdbNativeLeapfrogQuote {
 				+ shape.after().length);
 	}
 
-	/** The core's levels, entered {@code entries} times from the chain before it. */
-	static Quote core(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask, double entries) {
-		NativeLmdbQuerySource source = row.source;
+	static final String ORDER_SEARCH_PROPERTY = "rdf4j.lmdb.wcoj.orderSearch.enabled";
+	/** Every connected order of up to this many free slots is priced: at most 120 quotes. */
+	private static final int MAXIMUM_SEARCHED_SLOTS = 5;
+
+	static boolean orderSearchEnabled() {
+		return !"false".equalsIgnoreCase(System.getProperty(ORDER_SEARCH_PROPERTY));
+	}
+
+	/**
+	 * The variable order the join runs and is priced for.
+	 *
+	 * <p>
+	 * The greedy order of {@link LmdbNativeLeapfrogJoin.LeapfrogCursor#chooseOrder} ranks slots by how many patterns
+	 * they connect and by the row counts of those patterns. What a level costs depends on other things: how many
+	 * distinct keys its frontiers hold, which frontiers the plan caches for every entry, and how many prefixes reach
+	 * it. So every order that keeps each new slot connected to an earlier one is priced with {@link #core}, and the
+	 * cheapest is taken. The greedy order stays when a price is unknown, when no order is cheaper, or when the core has
+	 * more free slots than the search covers.
+	 */
+	static int[] order(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask) {
 		long freeMask = 0L;
 		for (PatternPlan pattern : patterns) {
 			freeMask |= pattern.producedMask();
 		}
 		freeMask &= ~boundMask;
-		if (freeMask == 0L || entries == 0d) {
+		int[] greedy = LmdbNativeLeapfrogJoin.LeapfrogCursor.chooseOrder(patterns, freeMask);
+		if (greedy.length < 2 || greedy.length > MAXIMUM_SEARCHED_SLOTS || !orderSearchEnabled() || row == null
+				|| row.source == null) {
+			return greedy;
+		}
+		Quote incumbent = core(patterns, pushed, row, boundMask, 1d, greedy);
+		if (incumbent == null) {
+			return greedy;
+		}
+		int[][] best = { greedy };
+		double[] bestNanos = { LmdbNativeStaticPrior.DEFAULT.expected(incumbent.vector()) };
+		searchOrders(patterns, pushed, row, boundMask, freeMask, new int[greedy.length], 0, best, bestNanos);
+		return best[0];
+	}
+
+	private static void searchOrders(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask,
+			long remaining, int[] order, int depth, int[][] best, double[] bestNanos) {
+		if (remaining == 0L) {
+			Quote quote = core(patterns, pushed, row, boundMask, 1d, order);
+			if (quote != null) {
+				double nanos = LmdbNativeStaticPrior.DEFAULT.expected(quote.vector());
+				// a clear margin: equal prices keep the incumbent, so the choice does not depend on rounding
+				if (nanos < bestNanos[0] * 0.999d) {
+					bestNanos[0] = nanos;
+					best[0] = order.clone();
+				}
+			}
+			return;
+		}
+		long known = boundMask;
+		for (int d = 0; d < depth; d++) {
+			known |= 1L << order[d];
+		}
+		long connected = 0L;
+		for (PatternPlan pattern : patterns) {
+			if ((pattern.producedMask() & known) != 0L) {
+				connected |= pattern.producedMask() & remaining;
+			}
+		}
+		// the first slot of a core nothing binds, or a core that falls apart, may start anywhere
+		long candidates = connected == 0L ? remaining : connected;
+		for (long mask = candidates; mask != 0L; mask &= mask - 1) {
+			int slot = Long.numberOfTrailingZeros(mask);
+			order[depth] = slot;
+			searchOrders(patterns, pushed, row, boundMask, remaining & ~(1L << slot), order, depth + 1, best,
+					bestNanos);
+		}
+	}
+
+	/** The core's levels, entered {@code entries} times from the chain before it. */
+	static Quote core(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask, double entries) {
+		return core(patterns, pushed, row, boundMask, entries, order(patterns, pushed, row, boundMask));
+	}
+
+	/** The core's levels in the given variable order, entered {@code entries} times from the chain before it. */
+	static Quote core(PatternPlan[] patterns, MaskedFilter[] pushed, RowState row, long boundMask, double entries,
+			int[] order) {
+		NativeLmdbQuerySource source = row.source;
+		if (order.length == 0 || entries == 0d) {
 			return new Quote(LmdbNativeCostVector.zero(), LmdbNativeCostVector.zero(), entries, 0d);
 		}
-		int[] order = LmdbNativeLeapfrogJoin.LeapfrogCursor.chooseOrder(patterns, freeMask);
 		// prefixes[d]: distinct prefixes after level d, per entry of level 0
 		double[] prefixes = new double[order.length];
 		LmdbNativeCostVector startup = LmdbNativeCostVector.zero();

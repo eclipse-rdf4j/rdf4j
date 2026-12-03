@@ -90,6 +90,8 @@ final class LmdbNativeLeapfrogJoin {
 	static final AtomicLong FRONTIERS_STREAMED = new AtomicLong();
 	/** A level switched to exact, unbuffered probes after memory admission failed. */
 	static final AtomicLong FRONTIER_MEMORY_REFUSALS = new AtomicLong();
+	/** Values read into frontiers that were built rather than served from a cache. */
+	static final AtomicLong FRONTIER_VALUES = new AtomicLong();
 
 	private LmdbNativeLeapfrogJoin() {
 	}
@@ -118,6 +120,7 @@ final class LmdbNativeLeapfrogJoin {
 		FRONTIERS_ENUMERATED.set(0);
 		FRONTIERS_STREAMED.set(0);
 		FRONTIER_MEMORY_REFUSALS.set(0);
+		FRONTIER_VALUES.set(0);
 	}
 
 	/**
@@ -655,6 +658,8 @@ final class LmdbNativeLeapfrogJoin {
 		final long producedMask;
 		/** Concurrent: parallel workers share this cache (frontiers are immutable; duplicate computes are benign). */
 		private final java.util.concurrent.ConcurrentHashMap<FrontierKey, Frontier> frontierCache = new java.util.concurrent.ConcurrentHashMap<>();
+		/** The variable order per mask of entry-bound slots: priced once, then the same for every entry and worker. */
+		private final java.util.concurrent.ConcurrentHashMap<Long, int[]> orders = new java.util.concurrent.ConcurrentHashMap<>();
 		private final AtomicLong cachedValues = new AtomicLong();
 		private final AtomicBoolean closed = new AtomicBoolean();
 		private final boolean ownedByChain;
@@ -716,6 +721,17 @@ final class LmdbNativeLeapfrogJoin {
 			if (failure instanceof Error error) {
 				throw error;
 			}
+		}
+
+		int[] order(RowState row) {
+			long boundMask = row.boundMask();
+			int[] order = orders.get(boundMask);
+			if (order == null) {
+				order = LmdbNativeLeapfrogQuote.order(patterns, filters, row, boundMask);
+				int[] raced = orders.putIfAbsent(boundMask, order);
+				order = raced == null ? order : raced;
+			}
+			return order;
 		}
 
 		/**
@@ -1023,7 +1039,7 @@ final class LmdbNativeLeapfrogJoin {
 			if (slotCount == 0) {
 				return false;
 			}
-			int[] order = chooseOrder(freeMask, slotCount);
+			int[] order = plan.order(row);
 			levels = new Level[slotCount];
 			long boundSoFar = row.boundMask();
 			for (int d = 0; d < slotCount; d++) {
@@ -1086,14 +1102,6 @@ final class LmdbNativeLeapfrogJoin {
 				}
 			}
 			return true;
-		}
-
-		/**
-		 * Greedy order: highest pattern-connectivity first (ties: smaller summed static estimates), each subsequent
-		 * slot preferring adjacency (sharing a pattern) with the slots already chosen.
-		 */
-		private int[] chooseOrder(long freeMask, int slotCount) {
-			return chooseOrder(plan.patterns, freeMask);
 		}
 
 		/**
@@ -2079,6 +2087,7 @@ final class LmdbNativeLeapfrogJoin {
 			Frontier direct = adjacencyFrontier(pattern, patternIndex, slot, row, needCounts, leapfrog, allowView);
 			if (direct != null) {
 				FRONTIERS_ADJACENCY.incrementAndGet();
+				FRONTIER_VALUES.addAndGet(direct.sizeBound());
 				return direct;
 			}
 		}
@@ -2091,6 +2100,7 @@ final class LmdbNativeLeapfrogJoin {
 					frontier.add(quad[quadPosition]);
 				}
 			}
+			FRONTIER_VALUES.addAndGet(frontier.size);
 			if (frontier.isEmpty()) {
 				return ArrayFrontier.EMPTY;
 			}

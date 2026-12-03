@@ -8670,7 +8670,7 @@ workspace `ten`, compared per test case against a baseline worktree, and committ
 - [x] 3. Differential matrices for boolean folds, the ASK rewrite and bound leapfrog edges.
 - [x] 4. Known-answer suite for the Omni and center estimators.
 - [x] 5. Honest labels for multiway estimates.
-- [ ] 6. Price alternative leapfrog variable orders.
+- [x] 6. Price alternative leapfrog variable orders.
 - [ ] 7. Bounded Cartesian-prefix bridge candidates.
 - [ ] 8. Delivered-order physical property versus explicit sort.
 - [ ] 9. Plan-regret harness on held-out workloads.
@@ -8805,6 +8805,21 @@ the center-sample estimate, which samples whole centers and is sampled by design
 `FrontierOmniIndex.unwitnessedRows` of item 4 multiplies the miss probabilities of all lanes for the
 same reason: with independent lanes all of them miss `m` rows with probability `q^m` for the product
 `q`, and the point is `q / (1 - q)`.
+
+Item 6: the worst-case optimal join took one variable order, chosen greedily by how many patterns a
+slot connects and by the row counts of those patterns, and priced that order. `LmdbNativeLeapfrogQuote
+.order` now prices every order that keeps each new slot connected to an earlier one, for cores of up to
+five free slots, with the same quote that prices the strategy, and takes the cheapest. The greedy order
+stays when a price is unknown or no order is cheaper by a clear margin. The plan caches the order per
+mask of entry-bound slots, so entries and parallel workers do not search again, and the cyclic row
+program's identity uses the same order. `rdf4j.lmdb.wcoj.orderSearch.enabled=false` turns the search
+off. On seeded graphs whose four predicates differ in size and in distinct subjects and objects, over
+triangle, square, diamond and triangle-with-tail queries, the searched orders read 9.1 million frontier
+values where the greedy orders read 44.0 million and took 417 ms against 815 ms; 26 of 32 runs were
+better and none was worse. At a twenty-fifth of that size 29 of 56 runs were better and 5 were worse by
+at most 29 percent. Every run returned the MemoryStore's rows. `LmdbNativeLeapfrogOrderSearchTest`
+keeps both checks. The comparison of several binary and multiway boundaries for one core, which the
+review also lists, is not part of this change.
 
 Open from item 2:
 
