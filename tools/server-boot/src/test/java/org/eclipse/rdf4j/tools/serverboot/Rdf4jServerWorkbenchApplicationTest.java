@@ -260,6 +260,37 @@ class Rdf4jServerWorkbenchApplicationTest {
 				.contains("href=\"https://rdf4j.org/documentation/reference/rest-api/\"");
 	}
 
+	@ParameterizedTest
+	@MethodSource("pagesOutsideTheWorkbench")
+	void pagesOutsideTheWorkbenchFollowItsTheme(String path) {
+		ResponseEntity<String> response = restTemplate.getForEntity("http://localhost:" + port + path, String.class);
+
+		assertThat(response.getStatusCode()).as("HTTP status for " + path).isEqualTo(HttpStatus.OK);
+		assertThat(response.getBody()).as("Page at " + path)
+				// The Workbench's own script applies the theme chosen there, before the page is painted.
+				.contains("<meta name=\"color-scheme\" content=\"light dark\">")
+				.contains("<meta name=\"rdf4j-workbench-theme-default\" content=\"system\">")
+				.contains("<script src=\"/rdf4j-workbench/scripts/workbench-theme.js\"></script>")
+				.contains("html[data-theme=\"dark\"]")
+				// Without the script the page still follows the system setting.
+				.contains("@media (prefers-color-scheme: dark)");
+		assertThat(response.getBody().indexOf("workbench-theme.js")).as("Theme script before the body")
+				.isLessThan(response.getBody().indexOf("<body"));
+	}
+
+	static Stream<String> pagesOutsideTheWorkbench() {
+		return Stream.of("/", "/rdf4j-server/");
+	}
+
+	@Test
+	void workbenchThemeScriptIsServedWithoutASession() {
+		ResponseEntity<String> response = restTemplate.getForEntity(
+				"http://localhost:" + port + "/rdf4j-workbench/scripts/workbench-theme.js", String.class);
+
+		assertThat(response.getStatusCode()).as("HTTP status for the theme script").isEqualTo(HttpStatus.OK);
+		assertThat(response.getBody()).as("Theme script").contains("rdf4j-workbench-theme");
+	}
+
 	@Test
 	void workbenchContainerSessionCookieHasExplicitSameSitePolicy() throws Exception {
 		String repoId = registerRepository("session-cookie", new MemoryStoreConfig());
