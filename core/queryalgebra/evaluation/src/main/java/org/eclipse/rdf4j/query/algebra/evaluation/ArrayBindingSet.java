@@ -1015,6 +1015,21 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		return value != null && value != NULL_VALUE;
 	}
 
+	/** Sums the hashes of the ordinary bindings for an internal DISTINCT key. */
+	@InternalUseOnly
+	public int sumBindingHashes() {
+		int hash = 0;
+		for (int slot = 0; slot < values.length; slot++) {
+			Value value = values[slot];
+			if (isBoundValue(value)) {
+				String name = bindingNames[slot];
+				assert name != null : "name must not be null";
+				hash += name.hashCode() ^ value.hashCode();
+			}
+		}
+		return hash;
+	}
+
 	@Override
 	public int hashCode() {
 		if (cachedHashCode == 0) {
