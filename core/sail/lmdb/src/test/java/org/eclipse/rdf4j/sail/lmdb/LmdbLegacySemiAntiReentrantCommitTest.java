@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -62,20 +61,22 @@ class LmdbLegacySemiAntiReentrantCommitTest {
 		repository.init();
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
 			CommitFilter observed = filter();
-			observed.provider = statistics.estimatorRuntime().feedback();
 			AtomicBoolean failed = new AtomicBoolean();
-			observed.beforeFrontierRead = () -> {
-				failed.set(true);
-				throw new IllegalStateException("injected callback failure after semi/anti update");
-			};
-			assertThrows(IllegalStateException.class, () -> statistics.recordSemiAntiOutcome(observed, observation()));
-			assertTrue(failed.get(), "the callback fails after the semi/anti cell was updated");
-			assertNull(statistics.estimatorRuntime().semiAntiFeedback(filter(), "NOT_EXISTS", "memoized-correlated"),
-					"an interrupted semi/anti publication cannot expose a partial sample");
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				observed.provider = statistics.estimatorRuntime().feedback();
+				observed.beforeFrontierRead = () -> {
+					failed.set(true);
+					throw new IllegalStateException("injected callback failure after semi/anti update");
+				};
+				assertThrows(IllegalStateException.class,
+						() -> statistics.recordSemiAntiOutcome(observed, observation()));
+				assertTrue(failed.get(), "the callback fails after the semi/anti cell was updated");
+				assertNull(
+						statistics.estimatorRuntime().semiAntiFeedback(filter(), "NOT_EXISTS", "memoized-correlated"),
+						"an interrupted semi/anti publication cannot expose a partial sample");
+			}
 		} finally {
 			repository.shutDown();
 		}
@@ -89,32 +90,37 @@ class LmdbLegacySemiAntiReentrantCommitTest {
 		repository.init();
 		try {
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			long revision = statistics.estimatorRuntime().snapshotVersion();
-			statistics.bindExecutionSnapshot(OptionalLong.of(revision));
 			CommitFilter observed = filter();
 			AtomicBoolean committed = new AtomicBoolean();
-			observed.provider = statistics.estimatorRuntime().feedback();
-			if (commit) {
-				observed.beforeConditionRead = () -> {
-					try (var connection = repository.getConnection()) {
-						connection.add(VF.createIRI("urn:semi-reentrant:new"), VF.createIRI("urn:semi-reentrant:p"),
-								VF.createIRI("urn:semi-reentrant:value"));
-					}
-					committed.set(true);
-				};
+			long revision;
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				revision = statistics.estimatorRuntime().snapshotVersion();
+				observed.provider = statistics.estimatorRuntime().feedback();
+				if (commit) {
+					observed.beforeConditionRead = () -> {
+						try (var connection = repository.getConnection()) {
+							connection.add(VF.createIRI("urn:semi-reentrant:new"), VF.createIRI("urn:semi-reentrant:p"),
+									VF.createIRI("urn:semi-reentrant:value"));
+						}
+						committed.set(true);
+					};
+				}
+				statistics.recordSemiAntiOutcome(observed, observation());
 			}
-			statistics.recordSemiAntiOutcome(observed, observation());
-			LmdbEvaluationStatistics current = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			var estimate = current.estimatorRuntime().semiAntiFeedback(filter(), "NOT_EXISTS", "memoized-correlated");
-			if (commit) {
-				assertTrue(committed.get(), "the real commit occurs while the operator provider monitor is held");
-				assertNotEquals(revision, current.estimatorRuntime().snapshotVersion());
-				assertNull(estimate, "a semi/anti observation from the old snapshot cannot teach the committed store");
-			} else {
-				assertNotNull(estimate, "a current completed semi/anti observation remains learnable");
+			try (LmdbPairedPlanningRead currentRead = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics current = currentRead.statistics();
+				var estimate = current.estimatorRuntime()
+						.semiAntiFeedback(filter(), "NOT_EXISTS",
+								"memoized-correlated");
+				if (commit) {
+					assertTrue(committed.get(), "the real commit occurs while the operator provider monitor is held");
+					assertNotEquals(revision, current.estimatorRuntime().snapshotVersion());
+					assertNull(estimate,
+							"a semi/anti observation from the old snapshot cannot teach the committed store");
+				} else {
+					assertNotNull(estimate, "a current completed semi/anti observation remains learnable");
+				}
 			}
 		} finally {
 			repository.shutDown();

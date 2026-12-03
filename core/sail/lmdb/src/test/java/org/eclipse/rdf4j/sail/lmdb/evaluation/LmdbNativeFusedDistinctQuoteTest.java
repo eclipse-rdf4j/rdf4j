@@ -428,7 +428,8 @@ class LmdbNativeFusedDistinctQuoteTest {
 	private static List<LmdbNativeDecisionRecord.Entry> observe(String tag) {
 		List<LmdbNativeDecisionRecord.Entry> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
-			assertThat(id).isEqualTo(tag);
+			// The forced family "batch" is recorded under its precise variant; this fixture is a hash join.
+			assertThat(id).isEqualTo(BATCH.equals(tag) ? LmdbNativeAttemptMetrics.BATCH_HASH_JOIN : tag);
 			LmdbNativeDecisionRecord.Entry entry = record.entries()
 					.stream()
 					.filter(candidate -> candidate.id().equals(id))

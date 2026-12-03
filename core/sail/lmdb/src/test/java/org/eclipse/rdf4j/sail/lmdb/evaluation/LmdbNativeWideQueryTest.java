@@ -62,6 +62,12 @@ public class LmdbNativeWideQueryTest {
 				conn.add(vf.createIRI(EX, "x" + i), vf.createIRI(EX, "q" + i), vf.createIRI(EX, "y" + i));
 				conn.add(vf.createIRI(EX, "y" + i), vf.createIRI(EX, "r" + i), vf.createLiteral(i));
 			}
+			// One resource carrying all 64 predicates: the wide-output queries bind every projected name through a
+			// required pattern, because a name that an OPTIONAL arm may leave unbound makes the projection a semantic
+			// boundary that the ordinary evaluator runs, and then no native slot capacity is ever consumed.
+			for (int i = 0; i < 64; i++) {
+				conn.add(vf.createIRI(EX, "wide"), vf.createIRI(EX, "p" + i), vf.createLiteral("w" + i));
+			}
 			conn.commit();
 		}
 	}
@@ -106,7 +112,7 @@ public class LmdbNativeWideQueryTest {
 		return query.append("}").toString();
 	}
 
-	/** 64 projected variables bound through OPTIONAL arms: genuinely wide output. */
+	/** 64 projected variables bound through required patterns: genuinely wide output. */
 	private String genuinelyWideQuery() {
 		StringBuilder query = new StringBuilder("SELECT ?s");
 		for (int i = 0; i < 64; i++) {
@@ -114,7 +120,7 @@ public class LmdbNativeWideQueryTest {
 		}
 		query.append(" WHERE { ?s <").append(EX).append("p0> ?x0 ");
 		for (int i = 0; i < 64; i++) {
-			query.append("OPTIONAL { ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" } ");
+			query.append(". ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" ");
 		}
 		return query.append("}").toString();
 	}
@@ -127,7 +133,7 @@ public class LmdbNativeWideQueryTest {
 		}
 		query.append(" WHERE { ?s <").append(EX).append("p0> ?w0 ");
 		for (int i = 1; i < projectedNames - 1; i++) {
-			query.append("OPTIONAL { ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" } ");
+			query.append(". ?s <").append(EX).append("p").append(i).append("> ?w").append(i).append(" ");
 		}
 		return query.append("}").toString();
 	}

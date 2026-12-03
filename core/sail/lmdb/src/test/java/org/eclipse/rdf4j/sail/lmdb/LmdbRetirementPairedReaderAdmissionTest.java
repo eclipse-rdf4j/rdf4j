@@ -60,6 +60,8 @@ class LmdbRetirementPairedReaderAdmissionTest {
 
 	private void checkNativeBarrierWait(String environment, Path directory, boolean defaultFrontier) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)
@@ -314,6 +316,8 @@ class LmdbRetirementPairedReaderAdmissionTest {
 	void dictionaryPressureReleasesStatementReaderBeforeWaiting(boolean interrupt,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		var config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)

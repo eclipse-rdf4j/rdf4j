@@ -17,7 +17,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -48,24 +47,28 @@ class LmdbLegacyFeedbackReentrantCommitTest {
 		try {
 			LmdbStore store = (LmdbStore) repository.getSail();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			long revision = statistics.estimatorRuntime().snapshotVersion();
-			statistics.bindExecutionSnapshot(OptionalLong.of(revision));
 			CommitOnParentUnion observed = observed();
 			AtomicBoolean committed = new AtomicBoolean();
-			observed.provider = statistics.estimatorRuntime().feedback();
-			observed.beforeParentRead = () -> {
-				try (var connection = repository.getConnection()) {
-					connection.add(VF.createIRI("urn:legacy-race:new"), P1, VF.createIRI("urn:legacy-race:value"));
-				}
-				committed.set(true);
-			};
-			statistics.recordOperatorOutcome(observed);
+			long revision;
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				revision = statistics.estimatorRuntime().snapshotVersion();
+				observed.provider = statistics.estimatorRuntime().feedback();
+				observed.beforeParentRead = () -> {
+					try (var connection = repository.getConnection()) {
+						connection.add(VF.createIRI("urn:legacy-race:new"), P1, VF.createIRI("urn:legacy-race:value"));
+					}
+					committed.set(true);
+				};
+				statistics.recordOperatorOutcome(observed);
+			}
 			assertTrue(committed.get(), "the real commit occurs reentrantly inside the provider monitor");
-			assertNotEquals(revision, statistics.estimatorRuntime().snapshotVersion());
-			assertNull(statistics.estimatorRuntime().feedback().estimate(defaultGraphUnion(), 600, 400, 10, 100),
-					"an old observation cannot train the newly committed store");
+			try (LmdbPairedPlanningRead current = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = current.statistics();
+				assertNotEquals(revision, statistics.estimatorRuntime().snapshotVersion());
+				assertNull(statistics.estimatorRuntime().feedback().estimate(defaultGraphUnion(), 600, 400, 10, 100),
+						"an old observation cannot train the newly committed store");
+			}
 		} finally {
 			repository.shutDown();
 		}
@@ -77,12 +80,13 @@ class LmdbLegacyFeedbackReentrantCommitTest {
 		try {
 			LmdbStore store = (LmdbStore) repository.getSail();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-			statistics.recordOperatorOutcome(observed());
-			assertNotNull(statistics.estimatorRuntime().feedback().estimate(defaultGraphUnion(), 600, 400, 10, 100),
-					"the same completed current-snapshot observation remains learnable");
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				statistics.recordOperatorOutcome(observed());
+				assertNotNull(
+						statistics.estimatorRuntime().feedback().estimate(defaultGraphUnion(), 600, 400, 10, 100),
+						"the same completed current-snapshot observation remains learnable");
+			}
 		} finally {
 			repository.shutDown();
 		}

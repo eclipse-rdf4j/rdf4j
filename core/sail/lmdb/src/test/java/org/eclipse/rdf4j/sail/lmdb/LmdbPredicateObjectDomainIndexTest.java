@@ -278,7 +278,9 @@ class LmdbPredicateObjectDomainIndexTest {
 		Literal canonical = VF.createLiteral("7", XSD.INT);
 		Literal leadingZero = VF.createLiteral("007", XSD.INT);
 
-		SailRepository repository = repository(dataDir);
+		// Async value cleanup (default since 08f1369ea3) holds a publication open after the delete commit, and the
+		// non-blocking domain read then reports no proof. This test asserts the guarantee right after the delete.
+		SailRepository repository = repository(dataDir, baseConfig().setAsyncValueCleanup(false));
 		try {
 			try (RepositoryConnection connection = repository.getConnection()) {
 				connection.add(firstSubject, predicate, canonical);
@@ -322,7 +324,9 @@ class LmdbPredicateObjectDomainIndexTest {
 		IRI iriObject = VF.createIRI("http://example.com/object");
 		Resource bnodeObject = VF.createBNode("object");
 
-		SailRepository repository = repository(dataDir);
+		// Async value cleanup (default since 08f1369ea3) holds a publication open after the delete commit, and the
+		// non-blocking domain read then reports no proof. This test asserts the guarantee right after the delete.
+		SailRepository repository = repository(dataDir, baseConfig().setAsyncValueCleanup(false));
 		try {
 			try (RepositoryConnection connection = repository.getConnection()) {
 				connection.add(firstSubject, predicate, iriObject);

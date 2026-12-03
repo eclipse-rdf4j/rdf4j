@@ -38,6 +38,7 @@ import java.util.TreeSet;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQueryResult;
@@ -186,6 +187,10 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	@Test
 	void collectionPreparationsShareAllLearningKeys(@TempDir Path directory) {
 		withStore(directory, false, (store, connection) -> {
+			// The collection needs rdf:first and rdf:rest statements: with statistics that prove them absent the
+			// optimizer replaces the whole query by an empty result and no learning key exists to compare.
+			addCollection(connection);
+			assertEquals(FrontierStatisticsAvailability.READY, store.rebuildFrontierStatistics().availability());
 			Keys first = keys(explain(connection, parse(COLLECTION)));
 			drain(connection, COLLECTION);
 			Keys second = keys(explain(connection, parse(COLLECTION)));
@@ -742,6 +747,19 @@ class LmdbPhysicalLearningKeyStabilityTest {
 	private static LmdbOperatorFeedbackStats feedback(LmdbStore store) {
 		return ((LmdbEstimatorRuntimeProvider) store.getSailStore().getEvaluationStatistics()).estimatorRuntime()
 				.feedback();
+	}
+
+	private static void addCollection(SailRepositoryConnection connection) {
+		IRI q = VF.createIRI(Q);
+		IRI head = VF.createIRI("urn:keystab:list0");
+		IRI tail = VF.createIRI("urn:keystab:list1");
+		connection.begin(IsolationLevels.SNAPSHOT_READ);
+		connection.add(VF.createIRI("urn:keystab:m1-0"), q, head);
+		connection.add(head, RDF.FIRST, VF.createIRI("urn:keystab:item0"));
+		connection.add(head, RDF.REST, tail);
+		connection.add(tail, RDF.FIRST, VF.createIRI("urn:keystab:item1"));
+		connection.add(tail, RDF.REST, RDF.NIL);
+		connection.commit();
 	}
 
 	private static void load(SailRepositoryConnection connection) {

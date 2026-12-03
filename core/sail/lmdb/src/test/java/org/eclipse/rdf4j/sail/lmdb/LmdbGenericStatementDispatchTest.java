@@ -19,9 +19,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -50,7 +53,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Generic SailDataset scans retain complete bags, the actual LMDB encounter order, and source ownership. */
+/**
+ * Generic SailDataset scans retain the actual LMDB encounter order and source ownership. A repeated context request is
+ * set-valued: each distinct graph is scanned once, in order of its first occurrence.
+ */
 class LmdbGenericStatementDispatchTest {
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI S = VF.createIRI("urn:generic-dispatch:s");
@@ -70,7 +76,7 @@ class LmdbGenericStatementDispatchTest {
 	@ParameterizedTest
 	@CsvSource({ "'spoc,posc', true", "'ospc,psoc,spoc', false", "'psoc,spoc,ospc', false",
 			"'cosp,ocsp,sopc', false" })
-	void genericScansPreserveBothPlanesAllBindingMasksAndContextBags(String indexes, boolean expectedReady)
+	void genericScansPreserveBothPlanesAllBindingMasksAndDistinctContextRequests(String indexes, boolean expectedReady)
 			throws Exception {
 		try (Fixture fixture = new Fixture(indexes, false, expectedReady)) {
 			for (boolean explicit : new boolean[] { true, false }) {
@@ -113,13 +119,13 @@ class LmdbGenericStatementDispatchTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void coveredGenericContextScansReallyEngageAdjacencyAndKeepDuplicateRequests(boolean selected) throws Exception {
+	void coveredGenericContextScansReallyEngageAdjacencyAndScanRepeatedGraphOnce(boolean selected) throws Exception {
 		try (Fixture fixture = new Fixture("spoc,posc", selected)) {
 			long before = fixture.direct.snapshotMetrics().lookupHits;
 			try (SailDataset dataset = fixture.dataset(true, IsolationLevels.SNAPSHOT)) {
 				assertThat(collect(dataset.getStatements(S, P, null, G, null, G)))
 						.containsExactlyInAnyOrder(VF.createStatement(S, P, OTHER, G),
-								VF.createStatement(S, P, O), VF.createStatement(S, P, OTHER, G));
+								VF.createStatement(S, P, O));
 				long covered = fixture.direct.snapshotMetrics().lookupHits;
 				assertThat(covered).as("complete supported generic scan opened a real direct iterator")
 						.isGreaterThan(before);
@@ -135,13 +141,13 @@ class LmdbGenericStatementDispatchTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void genericCountFallbackUsesOwningCapabilityAndPreservesContextMultiplicity(boolean selected) throws Exception {
+	void genericCountFallbackUsesOwningCapabilityAndCountsRepeatedGraphOnce(boolean selected) throws Exception {
 		try (Fixture fixture = new Fixture("spoc,posc", selected)) {
 			long before = fixture.direct.snapshotMetrics().lookupHits;
 			try (SailDataset dataset = fixture.dataset(true, IsolationLevels.SNAPSHOT)) {
 				assertThat(dataset.getStatementCount(S, P, null)).isEqualTo(2L);
 				assertThat(fixture.direct.snapshotMetrics().lookupHits).isGreaterThan(before);
-				assertThat(dataset.getStatementCount(S, P, null, G, null, G)).isEqualTo(3L);
+				assertThat(dataset.getStatementCount(S, P, null, G, null, G)).isEqualTo(2L);
 				assertThat(dataset.getStatementCount(S, P, O, (Resource) null)).isEqualTo(1L);
 				assertThat(dataset.getStatementCount(S, P, O, (Resource) null)).isEqualTo(1L);
 				assertThat(dataset.getStatementCount(UNKNOWN, P, null)).isZero();
@@ -239,7 +245,7 @@ class LmdbGenericStatementDispatchTest {
 				assertTrue(fixture.store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
 				assertThat(collect(old.getStatements(S, P, null))).containsExactlyElementsOf(expectedOld);
 				assertThat(collect(old.getStatements(S, P, O, null, null)))
-						.containsExactly(VF.createStatement(S, P, O), VF.createStatement(S, P, O));
+						.containsExactly(VF.createStatement(S, P, O));
 				try (SailDataset current = fixture.dataset(true, IsolationLevels.SNAPSHOT)) {
 					assertThat(collect(current.getStatements(S, P, null)))
 							.containsExactlyInAnyOrder(VF.createStatement(S, P, OTHER, G),
@@ -262,11 +268,21 @@ class LmdbGenericStatementDispatchTest {
 		}
 	}
 
+	/** Context requests are set-valued; an empty request means any graph and is modelled by one null entry. */
+	private static Collection<Resource> distinctRequests(Resource[] contexts) {
+		Set<Resource> requests = new LinkedHashSet<>();
+		if (contexts.length == 0) {
+			requests.add(null);
+		} else {
+			requests.addAll(Arrays.asList(contexts));
+		}
+		return requests;
+	}
+
 	private static List<Statement> expected(List<Statement> seed, NativeLmdbQuerySource source,
 			LmdbSailStore backing, Resource subject, IRI predicate, Value object, Resource[] contexts) {
 		List<Statement> result = new ArrayList<>();
-		Resource[] requests = contexts.length == 0 ? new Resource[] { null } : contexts;
-		for (Resource context : requests) {
+		for (Resource context : distinctRequests(contexts)) {
 			if (context != null && (context.isTripleTerm() || source.idOf(context) < 0L)) {
 				continue;
 			}
@@ -300,8 +316,7 @@ class LmdbGenericStatementDispatchTest {
 	private static List<List<Long>> rawRows(NativeLmdbQuerySource source, Resource subject, IRI predicate,
 			Value object, Resource[] contexts) throws Exception {
 		List<List<Long>> result = new ArrayList<>();
-		Resource[] requests = contexts.length == 0 ? new Resource[] { null } : contexts;
-		for (Resource context : requests) {
+		for (Resource context : distinctRequests(contexts)) {
 			if (context != null && (context.isTripleTerm() || source.idOf(context) < 0L)) {
 				continue;
 			}
@@ -386,7 +401,7 @@ class LmdbGenericStatementDispatchTest {
 				backing = store.getBackingStore();
 				direct = backing.directAdjacencyStore();
 				assertThat(direct).isNotNull();
-				// Capacity-unavailable layouts must preserve native order and bags.
+				// Capacity-unavailable layouts must preserve native order and rows.
 				boolean ready = store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS);
 				assertThat(ready).as(store.getDirectAdjacencyReadinessDescription()).isEqualTo(expectedReady);
 			} catch (Exception | Error failure) {

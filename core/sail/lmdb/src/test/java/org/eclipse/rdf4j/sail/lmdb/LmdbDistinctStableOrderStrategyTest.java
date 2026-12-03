@@ -90,8 +90,6 @@ import org.junitpioneer.jupiter.SetSystemProperty;
  */
 class LmdbDistinctStableOrderStrategyTest {
 
-	private static final String PARTITIONED_ITERATOR = "LmdbPartitionedDistinctIteration";
-
 	private static final String HASH_ITERATOR = "DistinctIteration";
 
 	private final ValueFactory vf = SimpleValueFactory.getInstance();
@@ -106,10 +104,13 @@ class LmdbDistinctStableOrderStrategyTest {
 		assertNotNull(distinct);
 		assertEquals("LmdbEvaluationStrategy", strategy.getClass().getSimpleName());
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+		// The partitioned iteration is wrapped by the declared-output event, so it is observed where it is built.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			}
+			assertTrue(partitioned.opened() > 0, "the DISTINCT should use the partitioned iteration");
 		}
 	}
 
@@ -208,10 +209,13 @@ class LmdbDistinctStableOrderStrategyTest {
 		Distinct distinct = findNode(tupleExpr, Distinct.class);
 		assertNotNull(distinct);
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertNotEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "x"));
+		// The partitioned iteration is wrapped by the declared-output event, so it is observed where it is built.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "x"));
+			}
+			assertEquals(0, partitioned.opened(), "the DISTINCT must not use the partitioned iteration");
 		}
 	}
 
@@ -224,10 +228,13 @@ class LmdbDistinctStableOrderStrategyTest {
 		Distinct distinct = findNode(tupleExpr, Distinct.class);
 		assertNotNull(distinct);
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+		// The partitioned iteration is wrapped by the declared-output event, so it is observed where it is built.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			}
+			assertTrue(partitioned.opened() > 0, "the DISTINCT should use the partitioned iteration");
 		}
 	}
 
@@ -255,15 +262,17 @@ class LmdbDistinctStableOrderStrategyTest {
 
 		String optimizedPlan = planStructure(tupleExpr);
 
-		strategy.precompile(distinct);
-		assertEquals(optimizedPlan, planStructure(tupleExpr), "preparation must not rewrite the optimized plan");
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			strategy.precompile(distinct);
+			assertEquals(optimizedPlan, planStructure(tupleExpr), "preparation must not rewrite the optimized plan");
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		assertEquals(optimizedPlan, planStructure(tupleExpr), "preparation must not rewrite the optimized plan");
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			assertEquals(optimizedPlan, planStructure(tupleExpr), "preparation must not rewrite the optimized plan");
 
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "a"));
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:s1", "urn:s2", "urn:s3", "urn:s4"), extractValues(iteration, "a"));
+			}
+			assertTrue(partitioned.opened() > 0, "the DISTINCT should use the partitioned iteration");
 		}
 	}
 
@@ -316,10 +325,13 @@ class LmdbDistinctStableOrderStrategyTest {
 		assertNull(pattern.getStatementOrder(),
 				"the optimizer must not record an index order that a sort above the pattern would destroy");
 
-		QueryEvaluationStep prepared = strategy.precompile(tupleExpr);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertNotEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+		// The partitioned iteration is wrapped by the declared-output event, so it is observed where it is built.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(tupleExpr);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("urn:type1", "urn:type2"), extractValues(iteration, "type"));
+			}
+			assertEquals(0, partitioned.opened(), "the DISTINCT must not use the partitioned iteration");
 		}
 	}
 
@@ -439,10 +451,13 @@ class LmdbDistinctStableOrderStrategyTest {
 		assertEquals("y", ((StatementPattern) outerJoin.getLeftArg()).getSubjectVar().getName(),
 				"the DISTINCT-anchor pattern should be scheduled first even though it costs slightly more raw");
 
-		QueryEvaluationStep prepared = strategy.precompile(distinct);
-		try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
-			assertEquals(PARTITIONED_ITERATOR, iteration.getClass().getSimpleName());
-			assertEquals(List.of("Alice", "Bob"), extractValues(iteration, "name"));
+		// The partitioned iteration is wrapped by the declared-output event, so it is observed where it is built.
+		try (var partitioned = new LmdbPartitionedDistinctProbe()) {
+			QueryEvaluationStep prepared = strategy.precompile(distinct);
+			try (CloseableIteration<BindingSet> iteration = prepared.evaluate(EmptyBindingSet.getInstance())) {
+				assertEquals(List.of("Alice", "Bob"), extractValues(iteration, "name"));
+			}
+			assertTrue(partitioned.opened() > 0, "the DISTINCT should use the partitioned iteration");
 		}
 	}
 

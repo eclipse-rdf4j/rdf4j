@@ -15,7 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 import java.io.File;
-import java.util.OptionalLong;
+import java.io.IOException;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryLanguage;
@@ -52,16 +53,18 @@ class LmdbFilterReinvocableLearningTest {
 	void joinRightArgFilterOutcomeIsNotLearned(@TempDir File dataDir) {
 		LmdbStore store = initializedStore(dataDir);
 		try {
-			EvaluationStatistics statistics = committedStatistics(store);
-			Filter correlated = filter("5");
-			// The filter probes as the right arg of a join: each per-outer-binding invocation passes ~100% of the
-			// rows the outer side pre-selected.
-			asJoinRightArg(correlated);
-			statistics.recordFilterOutcome(correlated, 100L, 0L);
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				EvaluationStatistics statistics = read.statistics();
+				Filter correlated = filter("5");
+				// The filter probes as the right arg of a join: each per-outer-binding invocation passes ~100% of
+				// the rows the outer side pre-selected.
+				asJoinRightArg(correlated);
+				statistics.recordFilterOutcome(correlated, 100L, 0L);
 
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-					statistics.estimateFilterPass(filter("5")).getSource(),
-					"A correlated inner-loop pass ratio must not train the standalone use of the same filter");
+				assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+						statistics.estimateFilterPass(filter("5")).getSource(),
+						"A correlated inner-loop pass ratio must not train the standalone use of the same filter");
+			}
 		} finally {
 			store.shutDown();
 		}
@@ -71,14 +74,16 @@ class LmdbFilterReinvocableLearningTest {
 	void unionAndLeftArgFiltersStillLearn(@TempDir File dataDir) {
 		LmdbStore store = initializedStore(dataDir);
 		try {
-			EvaluationStatistics statistics = committedStatistics(store);
-			Filter leftArg = filter("5");
-			new Join(leftArg, otherPattern());
-			statistics.recordFilterOutcome(leftArg, 20L, 80L);
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				EvaluationStatistics statistics = read.statistics();
+				Filter leftArg = filter("5");
+				new Join(leftArg, otherPattern());
+				statistics.recordFilterOutcome(leftArg, 20L, 80L);
 
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-					statistics.estimateFilterPass(filter("5")).getSource(),
-					"Left-arg filters run once over their own input — their counts stay trustworthy");
+				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+						statistics.estimateFilterPass(filter("5")).getSource(),
+						"Left-arg filters run once over their own input — their counts stay trustworthy");
+			}
 		} finally {
 			store.shutDown();
 		}
@@ -91,14 +96,16 @@ class LmdbFilterReinvocableLearningTest {
 		try {
 			LmdbStore store = initializedStore(dataDir);
 			try {
-				EvaluationStatistics statistics = committedStatistics(store);
-				Filter correlated = filter("5");
-				asJoinRightArg(correlated);
-				statistics.recordFilterOutcome(correlated, 100L, 0L);
+				try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+					EvaluationStatistics statistics = read.statistics();
+					Filter correlated = filter("5");
+					asJoinRightArg(correlated);
+					statistics.recordFilterOutcome(correlated, 100L, 0L);
 
-				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-						statistics.estimateFilterPass(filter("5")).getSource(),
-						"The record policy is the pre-guard behavior");
+					assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+							statistics.estimateFilterPass(filter("5")).getSource(),
+							"The record policy is the pre-guard behavior");
+				}
 			} finally {
 				store.shutDown();
 			}
@@ -121,17 +128,16 @@ class LmdbFilterReinvocableLearningTest {
 				new Var("person"));
 	}
 
-	/** Statistics bound to a committed snapshot: these tests replay observations that committed queries produced. */
-	private static LmdbEvaluationStatistics committedStatistics(LmdbStore store) {
-		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-				.getEvaluationStatistics();
-		statistics.bindExecutionSnapshot(OptionalLong.of(0L));
-		return statistics;
-	}
-
 	private static LmdbStore initializedStore(File dataDir) {
 		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
 		store.init();
+		try {
+			// The learned-filter provider is published by the post-ready worker.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+		} catch (IOException | InterruptedException | RuntimeException failure) {
+			store.shutDown();
+			throw failure instanceof RuntimeException runtime ? runtime : new IllegalStateException(failure);
+		}
 		return store;
 	}
 

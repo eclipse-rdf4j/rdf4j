@@ -21,6 +21,7 @@ import java.io.File;
 import java.time.LocalTime;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -46,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -55,6 +57,27 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI SCHEDULED_TIME = VF.createIRI("urn:test:train:scheduledTime");
+
+	private record Estimates(BagEstimate input, BagEstimate filtered) {
+	}
+
+	/**
+	 * Frontier evidence is only read for a request that owns a paired planning read; the runtime answers from the
+	 * conventional fallbacks when no such read scope is open, exactly as for an unowned caller.
+	 */
+	private static Estimates estimateInOwnedRead(LmdbStore store, LmdbEvaluationStatistics statistics,
+			StatementPattern pattern, ListMemberOperator condition) throws Exception {
+		LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();
+		int planes = FrontierLeafProbe.EXPLICIT;
+		try (var snapshot = ((LmdbDetachedPlanningSnapshotProvider) statistics).openDetachedPlanningSnapshot(planes);
+				var pin = snapshot.pinPlanningReads(runtime);
+				var scope = runtime.beginFrontierReadScope(snapshot.tripleSource(), null, planes)) {
+			BagEstimate input = runtime.estimate(pattern, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate filtered = runtime.estimateFilter(pattern, condition, input, Set.of(), EstimationTier.STANDARD,
+					false);
+			return new Estimates(input, filtered);
+		}
+	}
 
 	@Test
 	void temporalInUsesTypedMappedUncertaintyWithoutStatementEnumeration(@TempDir File dataDir) throws Exception {
@@ -96,10 +119,9 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			BagEstimate input = statistics.estimatorRuntime()
-					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
-			BagEstimate filtered = statistics.estimatorRuntime()
-					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
+			Estimates estimates = estimateInOwnedRead(store, statistics, scheduled, selectedTimes);
+			BagEstimate input = estimates.input();
+			BagEstimate filtered = estimates.filtered();
 
 			assertTrue(input.rows() > 4.0d, "The fixture must distinguish finite evidence from the 0.5 fallback");
 			assertEquals(2.0d, filtered.rows(), 0.0d,
@@ -157,10 +179,9 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			BagEstimate input = statistics.estimatorRuntime()
-					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
-			BagEstimate filtered = statistics.estimatorRuntime()
-					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
+			Estimates estimates = estimateInOwnedRead(store, statistics, scheduled, selectedTimes);
+			BagEstimate input = estimates.input();
+			BagEstimate filtered = estimates.filtered();
 
 			assertEquals(10.0d, input.rows(), 0.0d);
 			assertEquals(2.0d, filtered.rows(), 0.0d,
@@ -216,10 +237,9 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			BagEstimate input = statistics.estimatorRuntime()
-					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
-			BagEstimate filtered = statistics.estimatorRuntime()
-					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
+			Estimates estimates = estimateInOwnedRead(store, statistics, scheduled, selectedTimes);
+			BagEstimate input = estimates.input();
+			BagEstimate filtered = estimates.filtered();
 
 			assertEquals(10.0d, input.rows(), 0.0d);
 			assertEquals(5.0d, filtered.rows(), 0.0d,
@@ -260,6 +280,7 @@ class LmdbTemporalFiniteFilterCostingTest {
 						VF.createLiteral("10:00:00", XSD.TIME));
 				connection.commit();
 			}
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30L, TimeUnit.SECONDS);
 
 			StatementPattern scheduled = new StatementPattern(Var.of("service"),
 					Var.of("scheduledTimePredicate", SCHEDULED_TIME), Var.of("time"));
@@ -334,10 +355,9 @@ class LmdbTemporalFiniteFilterCostingTest {
 
 			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
 					.getEvaluationStatistics();
-			BagEstimate input = statistics.estimatorRuntime()
-					.estimate(scheduled, Set.of(), EstimationTier.STANDARD, false);
-			BagEstimate filtered = statistics.estimatorRuntime()
-					.estimateFilter(scheduled, selectedTimes, input, Set.of(), EstimationTier.STANDARD, false);
+			Estimates estimates = estimateInOwnedRead(store, statistics, scheduled, selectedTimes);
+			BagEstimate input = estimates.input();
+			BagEstimate filtered = estimates.filtered();
 			assertEquals("frontier-v2-finite-filter-semantic-uncertain", filtered.source());
 			assertEquals(0.0d, filtered.metrics().get("optimizer.filterComplete"), 0.0d);
 

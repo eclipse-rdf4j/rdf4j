@@ -21,7 +21,6 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.HashSet;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -83,11 +82,10 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 		repository.init();
 		try {
 			assertTrue(entered.await(10, TimeUnit.SECONDS));
-			LmdbEvaluationStatistics early = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			early.bindExecutionSnapshot(OptionalLong.of(early.estimatorRuntime().snapshotVersion()));
 			Filter filter = filter();
-			early.recordFilterOutcome(filter, 20L, 80L);
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				read.statistics().recordFilterOutcome(filter, 20L, 80L);
+			}
 			release.countDown();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			var estimate = store.getBackingStore().getEvaluationStatistics().estimateFilterPass(filter);
@@ -119,15 +117,16 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 			assertTrue(entered.await(10, TimeUnit.SECONDS));
 			release.countDown();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics old = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
-			long oldRevision = old.estimatorRuntime().snapshotVersion();
-			old.bindExecutionSnapshot(OptionalLong.of(oldRevision));
 			Filter filter = filter();
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-					old.estimateFilterPass(filter).getSource());
-			commitOne(repository);
-			assertNotEquals(oldRevision, old.estimatorRuntime().snapshotVersion());
-			old.recordFilterOutcome(filter, 20L, 80L);
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics old = read.statistics();
+				long oldRevision = old.estimatorRuntime().snapshotVersion();
+				assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+						old.estimateFilterPass(filter).getSource());
+				commitOne(repository);
+				assertNotEquals(oldRevision, store.getBackingStore().dataRevision());
+				old.recordFilterOutcome(filter, 20L, 80L);
+			}
 			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
 					store.getBackingStore().getEvaluationStatistics().estimateFilterPass(filter).getSource(),
 					"a late observation from the old committed snapshot must not teach current data");
@@ -167,53 +166,53 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			}
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			long revision = statistics.estimatorRuntime().snapshotVersion();
-			statistics.bindExecutionSnapshot(OptionalLong.of(revision));
-			Filter node = filter();
-			node.setCostFeedbackTrackingEnabled(true);
-			LogicalLearningKey logical = LogicalLearningKey.of("filter", "condition", "children", "predicates",
-					"v0", "none", "bag", "default");
-			LearningApplicability applicability = new LearningApplicability(1L, 0L, "unconditional", revision,
-					revision, 1L);
-			PhysicalResidualKey physical = PhysicalResidualKey.of("filter", "statement-pattern", "spoc",
-					"single", "none", "none", "none", "bound");
-			RuntimeFeedbackContract.PredictionVector prediction = new RuntimeFeedbackContract.PredictionVector(
-					1.0d, 1.0d, 1.0d, 1.0d, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
-			RuntimeFeedbackContract contract = new RuntimeFeedbackContract(
-					new LmdbRuntimeFeedbackDescriptor(null, null, logical, applicability, physical), prediction,
-					prediction, 1.0d, 1.0d, 1.0d, Double.POSITIVE_INFINITY,
-					RuntimeFeedbackContract.SemanticKind.ORDINARY,
-					RuntimeFeedbackContract.Algorithm.STREAMING_CORRELATED,
-					RuntimeFeedbackContract.Access.EXACT_LOOKUP, physical.hashCode(), revision, revision, 1L,
-					RuntimeFeedbackContract.ADMIT_LOGICAL | RuntimeFeedbackContract.ADMIT_PHYSICAL);
-			node.setRuntimeFeedbackContract(contract);
-			assertTrue(statistics.shouldTrackCostFeedback(node),
-					"a valid typed contract is trackable for this snapshot");
-			RuntimeFeedbackTarget target = statistics.resolveRuntimeFeedbackTarget(node, contract);
-			assertTrue(target.active(), "the typed operator has an execution-local feedback target");
-			target.open();
-			if (releaseBeforeFinish) {
-				release.countDown();
-				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				long revision = statistics.estimatorRuntime().snapshotVersion();
+				Filter node = filter();
+				node.setCostFeedbackTrackingEnabled(true);
+				LogicalLearningKey logical = LogicalLearningKey.of("filter", "condition", "children", "predicates",
+						"v0", "none", "bag", "default");
+				LearningApplicability applicability = new LearningApplicability(1L, 0L, "unconditional", revision,
+						revision, 1L);
+				PhysicalResidualKey physical = PhysicalResidualKey.of("filter", "statement-pattern", "spoc",
+						"single", "none", "none", "none", "bound");
+				RuntimeFeedbackContract.PredictionVector prediction = new RuntimeFeedbackContract.PredictionVector(
+						1.0d, 1.0d, 1.0d, 1.0d, 0.0d, 1.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d, 0.0d);
+				RuntimeFeedbackContract contract = new RuntimeFeedbackContract(
+						new LmdbRuntimeFeedbackDescriptor(null, null, logical, applicability, physical), prediction,
+						prediction, 1.0d, 1.0d, 1.0d, Double.POSITIVE_INFINITY,
+						RuntimeFeedbackContract.SemanticKind.ORDINARY,
+						RuntimeFeedbackContract.Algorithm.STREAMING_CORRELATED,
+						RuntimeFeedbackContract.Access.EXACT_LOOKUP, physical.hashCode(), revision, revision, 1L,
+						RuntimeFeedbackContract.ADMIT_LOGICAL | RuntimeFeedbackContract.ADMIT_PHYSICAL);
+				node.setRuntimeFeedbackContract(contract);
+				assertTrue(statistics.shouldTrackCostFeedback(node),
+						"a valid typed contract is trackable for this snapshot");
+				RuntimeFeedbackTarget target = statistics.resolveRuntimeFeedbackTarget(node, contract);
+				assertTrue(target.active(), "the typed operator has an execution-local feedback target");
+				target.open();
+				if (releaseBeforeFinish) {
+					release.countDown();
+					LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				}
+				target.close(4L, 4.0d, 4L, 0L, 4L, 0L, 0L, 0L, 0L, 0L,
+						EvaluationStatistics.TerminationClassification.EXHAUSTED);
+				target.recordActualPhysicalImplementation(contract.physicalImplementationId());
+				statistics.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
+				if (!readyAtStart && !releaseBeforeFinish) {
+					release.countDown();
+					LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				}
+				LmdbOperatorFeedbackStats feedback = ((LmdbEvaluationStatistics) store.getBackingStore()
+						.getEvaluationStatistics()).estimatorRuntime().feedback();
+				assertNotNull(feedback, "post-ready store exposes the provider");
+				assertNotNull(feedback.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS),
+						"the exact logical destination receives the completed observation");
+				assertNotNull(feedback.physicalPosterior(logical, physical, applicability,
+						FrontierCostDimension.EXPRESSION_EVALUATIONS),
+						"the exact physical destination receives the completed observation");
 			}
-			target.close(4L, 4.0d, 4L, 0L, 4L, 0L, 0L, 0L, 0L, 0L,
-					EvaluationStatistics.TerminationClassification.EXHAUSTED);
-			target.recordActualPhysicalImplementation(contract.physicalImplementationId());
-			statistics.publishRuntimeFeedbackTargets(new RuntimeFeedbackTarget[] { target }, 1, true);
-			if (!readyAtStart && !releaseBeforeFinish) {
-				release.countDown();
-				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			}
-			LmdbOperatorFeedbackStats feedback = ((LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics()).estimatorRuntime().feedback();
-			assertNotNull(feedback, "post-ready store exposes the provider");
-			assertNotNull(feedback.logicalPosterior(logical, applicability, FrontierCostDimension.OUTPUT_ROWS),
-					"the exact logical destination receives the completed observation");
-			assertNotNull(feedback.physicalPosterior(logical, physical, applicability,
-					FrontierCostDimension.EXPRESSION_EVALUATIONS),
-					"the exact physical destination receives the completed observation");
 		} finally {
 			release.countDown();
 			repository.shutDown();
@@ -244,7 +243,10 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 					.getExplicitSailSource()
 					.dataset(IsolationLevels.SNAPSHOT_READ)) {
 				var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
-				long queryEpoch = source.getSnapshotEpoch().orElseThrow();
+				assertTrue(source.getSnapshotEpoch().isPresent(), "the query reads a committed snapshot");
+				// The contract is stamped with the data revision of the pinned snapshot; the native transaction id
+				// also advances for maintenance commits that do not change data.
+				long queryRevision = store.getBackingStore().dataRevision();
 				var stats = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
 				EvaluationStrategy strategy = store.getConnectionEvaluationStrategyFactory()
 						.createEvaluationStrategy(null, source, stats, store.getQueryExecutionPolicy());
@@ -256,12 +258,12 @@ class LmdbDeferredProviderFeedbackLifecycleTest {
 				QueryEvaluationStep step = strategy.precompile(optimized);
 				Filter typed = findFilter(optimized, true);
 				assertNotNull(typed, "the query must retain its typed filter feedback contract");
-				assertEquals(queryEpoch, typed.getRuntimeFeedbackContract().dataEpoch());
+				assertEquals(queryRevision, typed.getRuntimeFeedbackContract().dataEpoch());
 				try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
 					assertTrue(rows.hasNext(), "the query has started on its committed snapshot");
 					if (boundary != Boundary.FINISH_BEFORE_PUBLICATION) {
 						commitOne(repository);
-						assertNotEquals(queryEpoch, store.getBackingStore().dataRevision());
+						assertNotEquals(queryRevision, store.getBackingStore().dataRevision());
 						if (boundary == Boundary.COMMIT_BEFORE_PUBLICATION) {
 							release.countDown();
 							LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);

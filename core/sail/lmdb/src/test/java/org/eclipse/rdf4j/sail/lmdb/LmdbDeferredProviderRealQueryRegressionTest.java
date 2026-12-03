@@ -81,6 +81,9 @@ class LmdbDeferredProviderRealQueryRegressionTest {
 					.dataset(IsolationLevels.SNAPSHOT_READ)) {
 				var source = new SailDatasetTripleTermSource(store.getValueFactory(), dataset);
 				assertTrue(source.getSnapshotEpoch().isPresent(), "the actual paired read is a committed snapshot");
+				// The contract carries the data revision of the pinned snapshot; the native transaction id also
+				// advances for maintenance commits that do not change data.
+				long queryRevision = store.getBackingStore().dataRevision();
 				var stats = (LmdbEvaluationStatistics) store.getBackingStore().getEvaluationStatistics();
 				EvaluationStrategy strategy = store.getConnectionEvaluationStrategyFactory()
 						.createEvaluationStrategy(null, source, stats, store.getQueryExecutionPolicy());
@@ -100,7 +103,7 @@ class LmdbDeferredProviderRealQueryRegressionTest {
 					}
 				});
 				assertNotNull(found[0], "actual optimized query must contain a typed admissible filter contract");
-				assertEquals(source.getSnapshotEpoch().getAsLong(), found[0].getRuntimeFeedbackContract().dataEpoch(),
+				assertEquals(queryRevision, found[0].getRuntimeFeedbackContract().dataEpoch(),
 						"the real prebound target must belong to the query's committed snapshot");
 				try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
 					assertTrue(rows.hasNext(), "actual query opens before release and has live results");

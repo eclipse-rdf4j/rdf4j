@@ -1109,8 +1109,13 @@ class LmdbNativeQualifiedFilterFeedbackTest {
 		Filter filter = firstFilter(root);
 		QueryEvaluationStep rootStep = fixture.strategy.precompileFinalTupleResult(root);
 		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((org.eclipse.rdf4j.query.Dataset) null);
-		QueryEvaluationStep groupCandidate = fixture.strategy.precompileRuntimeSubtree(group, context);
-		NativeGroupStep groupStep = assertInstanceOf(NativeGroupStep.class, groupCandidate,
+		// Since 5e167b376c the public precompile entry wraps the compiled step in an input-admission lambda, so it no
+		// longer returns the bare NativeGroupStep. Compile the Group through the native root compiler instead, which
+		// is the admission the entry itself delegates to.
+		LmdbNativeAggregateCompiler.CompileOutcome outcome = LmdbNativeAggregateCompiler.compileRoot(group, context,
+				fixture.strategy, (NativeLmdbQuerySource) fixture.dataset);
+		assertTrue(outcome.isSupported(), "the existing Group compiler must admit the actual nested group");
+		NativeGroupStep groupStep = assertInstanceOf(NativeGroupStep.class, outcome.step(),
 				"the existing Group compiler must admit the actual nested group");
 		RecordingNativeBooleanFilter recording = recordingFilter(groupStep.arg);
 		assertNotNull(recording, "the selected Group plan must contain its naturally prepared FILTER recorder");

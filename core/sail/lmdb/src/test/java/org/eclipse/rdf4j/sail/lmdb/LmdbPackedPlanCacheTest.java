@@ -209,13 +209,19 @@ class LmdbPackedPlanCacheTest {
 	/**
 	 * A hit carries exactly the authority its decision earned: a ranked decision is served within its stability
 	 * envelope; a decision whose cost comparison was unavailable is served only as an exact replay of the identical
-	 * request.
+	 * request; and a search that the AUTO allowance stopped with a priced plan but nothing to compare it with is an
+	 * incumbent for exactly this input (see {@code LmdbPlanDecisionCache.DecisionAuthority}).
 	 */
 	private static void assertReuseAuthorityMatchesDecision(TupleExpr cold, TupleExpr hot) {
 		boolean ranked = "COMPLETE".equals(cold.getStringMetricPlanned("optimizer.cascadesCostComparisonCompleteness"));
+		boolean stoppedForEffort = "INCOMPLETE_AUTO_EFFORT"
+				.equals(hot.getStringMetricPlanned("optimizer.planCacheSearchCompletion"));
 		assertEquals("USE", hot.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
-		assertEquals(ranked ? null : "REPLAY_ONLY", hot.getStringMetricPlanned("optimizer.planCacheAuthority"));
-		assertEquals(ranked ? "confident-within-stability-envelope" : "replay-only-identical-request",
+		assertEquals(ranked ? null : stoppedForEffort ? "EXACT_INPUT_INCUMBENT" : "REPLAY_ONLY",
+				hot.getStringMetricPlanned("optimizer.planCacheAuthority"));
+		assertEquals(
+				ranked ? "confident-within-stability-envelope"
+						: stoppedForEffort ? "exact-input-incumbent" : "replay-only-identical-request",
 				hot.getStringMetricPlanned("optimizer.planCacheRefreshReason"));
 	}
 

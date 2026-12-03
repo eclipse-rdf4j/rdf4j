@@ -57,24 +57,24 @@ class LmdbDeferredLearnedFeedbackRegressionTest {
 		repository.init();
 		try {
 			assertTrue(entered.await(10, TimeUnit.SECONDS), "the real post-ready worker must be held");
-			LmdbEvaluationStatistics early = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			early.bindExecutionSnapshot(OptionalLong.of(early.estimatorRuntime().snapshotVersion()));
-			assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-					early.estimateFilterPass(filter()).getSource());
-			release.countDown();
-			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			early.recordFilterOutcome(filter(), 20L, 80L);
-			EvaluationStatistics.FilterPassEstimate oldObject = early.estimateFilterPass(filter());
-			EvaluationStatistics.FilterPassEstimate newObject = store.getBackingStore()
-					.getEvaluationStatistics()
-					.estimateFilterPass(filter());
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, oldObject.getSource(),
-					"a query-owned statistics instance must see its committed observation after publication");
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, newObject.getSource(),
-					"the store's later query must see the same observation");
-			assertEquals(0.2d, newObject.getPassRatio(), 0.000_001d);
-			assertEquals(100L, newObject.getEvidenceCount());
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics early = read.statistics();
+				assertNotEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+						early.estimateFilterPass(filter()).getSource());
+				release.countDown();
+				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
+				early.recordFilterOutcome(filter(), 20L, 80L);
+				EvaluationStatistics.FilterPassEstimate oldObject = early.estimateFilterPass(filter());
+				EvaluationStatistics.FilterPassEstimate newObject = store.getBackingStore()
+						.getEvaluationStatistics()
+						.estimateFilterPass(filter());
+				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, oldObject.getSource(),
+						"a query-owned statistics instance must see its committed observation after publication");
+				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER, newObject.getSource(),
+						"the store's later query must see the same observation");
+				assertEquals(0.2d, newObject.getPassRatio(), 0.000_001d);
+				assertEquals(100L, newObject.getEvidenceCount());
+			}
 		} finally {
 			release.countDown();
 			repository.shutDown();
@@ -92,12 +92,12 @@ class LmdbDeferredLearnedFeedbackRegressionTest {
 			assertTrue(entered.await(10, TimeUnit.SECONDS), "the real post-ready worker must be held");
 			release.countDown();
 			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
-			LmdbEvaluationStatistics fresh = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			fresh.bindExecutionSnapshot(OptionalLong.of(fresh.estimatorRuntime().snapshotVersion()));
-			fresh.recordFilterOutcome(filter(), 20L, 80L);
-			assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
-					fresh.estimateFilterPass(filter()).getSource(), "the observation and filter must be eligible");
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics fresh = read.statistics();
+				fresh.recordFilterOutcome(filter(), 20L, 80L);
+				assertEquals(EvaluationStatistics.FilterPassEstimate.Source.LEARNED_FILTER,
+						fresh.estimateFilterPass(filter()).getSource(), "the observation and filter must be eligible");
+			}
 		} finally {
 			release.countDown();
 			repository.shutDown();

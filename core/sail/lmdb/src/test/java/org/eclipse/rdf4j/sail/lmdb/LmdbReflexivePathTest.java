@@ -293,10 +293,12 @@ class LmdbReflexivePathTest {
 		var generic = new SailRepository(lmdb(dataDir.resolve("generic"), false));
 		var nativeEngine = new SailRepository(lmdb(dataDir.resolve("native"), true));
 		try {
-			// The native route still applies the request value to a join fed by VALUES. The remaining
-			// projection, graph and correlated-existence cases must agree with MemoryStore.
+			// Both LMDB engines apply the request value to a join fed by VALUES: with ?s supplied as :a, only the
+			// VALUES row for :a joins. The MemoryStore keeps the other VALUES rows (it also returns a row for :missing
+			// from VALUES ?s { :a :missing } ?s :p ?o with ?s supplied as :a, which no binding of ?s = :a can produce).
+			// The remaining projection, graph and correlated-existence cases must agree with MemoryStore.
 			String missing = "urn:ref:missing";
-			Map<String, List<String>> nativeDifferences = Map.of(
+			Map<String, List<String>> lmdbDifferences = Map.of(
 					"SELECT ?s WHERE { VALUES ?s { :a :missing \"not-on-p\" \"absent\" } ?s :p* ?s } | ?s=" + source.a,
 					List.of("{s=urn:ref:a}"));
 			Set<String> pinnedDifferencesSeen = new HashSet<>();
@@ -308,26 +310,25 @@ class LmdbReflexivePathTest {
 						assertTrue(expected.size() > 0, select);
 					}
 					String key = select + " | ?s=" + supplied;
-					List<String> actual = rows(generic, select, supplied);
-					if (!expected.equals(actual)) {
-						mismatches.add("generic | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
-					}
-					actual = rows(nativeEngine, select, supplied);
-					List<String> pinned = nativeDifferences.get(key);
-					if (pinned == null) {
-						if (!expected.equals(actual)) {
-							mismatches.add("native | " + key + "\n  memory: " + expected + "\n  lmdb:   " + actual);
-						}
-					} else {
-						pinnedDifferencesSeen.add(key);
-						if (!pinned.equals(actual) || pinned.equals(expected)) {
-							mismatches.add("native, pinned difference | " + key + "\n  memory: " + expected
-									+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
+					List<String> pinned = lmdbDifferences.get(key);
+					for (var engine : new Object[][] { { "generic", generic }, { "native", nativeEngine } }) {
+						List<String> actual = rows((SailRepository) engine[1], select, supplied);
+						if (pinned == null) {
+							if (!expected.equals(actual)) {
+								mismatches.add(engine[0] + " | " + key + "\n  memory: " + expected + "\n  lmdb:   "
+										+ actual);
+							}
+						} else {
+							pinnedDifferencesSeen.add(key);
+							if (!pinned.equals(actual) || pinned.equals(expected)) {
+								mismatches.add(engine[0] + ", pinned difference | " + key + "\n  memory: " + expected
+										+ "\n  pinned: " + pinned + "\n  lmdb:   " + actual);
+							}
 						}
 					}
 				}
 			}
-			assertEquals(nativeDifferences.keySet(), pinnedDifferencesSeen);
+			assertEquals(lmdbDifferences.keySet(), pinnedDifferencesSeen);
 			assertEquals(List.of(), mismatches);
 		} finally {
 			memory.shutDown();

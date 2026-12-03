@@ -261,6 +261,11 @@ class LmdbLegacyPreparedBulkCompatibilityTest {
 		try (var metadataInput = Files.newInputStream(directory.resolve("store.properties"))) {
 			reopenedProperties.load(metadataInput);
 		}
+		// A legacy-writer owner cannot qualify the derived predicate-domain marker on open, so every reopen withdraws
+		// it
+		// (RdfTermDomainQualification.beginPairedWriter, de7d35f97b) and the bulk path keeps it withheld
+		// (TripleStore.beginBulkOwnership). Every other property, including the identity, must survive unchanged.
+		expectedProperties.remove(StoreProperties.PREDICATE_OBJECT_DOMAINS_VERSION_KEY);
 		assertThat(reopenedProperties).as("canonical metadata keeps every protocol and capability property")
 				.isEqualTo(expectedProperties);
 		assertThat(directory.resolve("lmdbrdf.ver")).doesNotExist();

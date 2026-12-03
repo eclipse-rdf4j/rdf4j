@@ -46,6 +46,8 @@ class LmdbRetirementSingleCallDrainTest {
 		String previous = System.getProperty(key);
 		System.setProperty(key, "2");
 		var config = new LmdbStoreConfig(indexes).setForceSync(true)
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)

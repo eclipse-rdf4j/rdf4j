@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -51,6 +52,8 @@ class LmdbPostCommitLearnedStateFailureTest {
 		LmdbStore store = newStore(dataDir);
 		store.init();
 		try {
+			// The learned services are created by post-ready initialization, not by init() itself.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backingStore = store.getBackingStore();
 			LmdbOperatorFeedbackStats operatorStats = field(backingStore, "operatorFeedbackStats",
 					LmdbOperatorFeedbackStats.class);
@@ -86,6 +89,8 @@ class LmdbPostCommitLearnedStateFailureTest {
 		LmdbStore store = newStore(dataDir);
 		store.init();
 		try {
+			// The learned services are created by post-ready initialization, not by init() itself.
+			LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			LmdbSailStore backingStore = store.getBackingStore();
 			LmdbFilterSelectivityStats filterStats = field(backingStore, "filterSelectivityStats",
 					LmdbFilterSelectivityStats.class);

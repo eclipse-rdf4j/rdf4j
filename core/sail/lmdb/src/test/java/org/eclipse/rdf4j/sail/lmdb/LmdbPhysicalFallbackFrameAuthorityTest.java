@@ -309,7 +309,13 @@ class LmdbPhysicalFallbackFrameAuthorityTest {
 			assertEquals(unrelated, actual.getUnrelatedPrefixRows(), 0.0d);
 			assertTrue(actual.isNestedIteratorInvocation());
 			assertFalse(actual.prefixFactorsDescribeCurrentRows());
-			assertTrue(actual.getPrefixFactors().isEmpty(), "pre-filter lineage is withheld");
+			// Since the distinct-join-value bound (1f5ad11c98) the physical fallback passes the pre-filter factors to
+			// the
+			// estimator so that it can bound the values of the assured inputs. They are declared not to describe the
+			// prefix rows (asserted above), and they are the source relations, never the filtered prefix itself.
+			assertFalse(actual.getPrefixFactors().isEmpty(), "pre-filter factors bound the assured input values");
+			assertTrue(actual.getPrefixFactors().stream().allMatch(factor -> factor instanceof BindingSetAssignment),
+					"only pre-filter source relations are passed, not the filtered prefix");
 			assertTrue(actual.getFiniteBindingValues().isEmpty(), "pre-filter finite values are withheld");
 			assertTrue(Double.isNaN(actual.getDistinctLookupBindings()), "no inherited distribution is invented");
 			assertEquals(mappedCalls, mockingDetails(fixture.view).getInvocations().size(),

@@ -129,13 +129,11 @@ class NativeSealedProjectionFallbackTest {
 		String algorithm = referenceJoin.getAlgorithmName();
 		if (shape.equals("HASH_EMPTY"))
 			assertEquals("HashJoinIteration", algorithm);
-		else if (!experimental)
+		else {
+			// The ordinary evaluator no longer has a bound-statement-pattern join variant (removed in 26f0bc9757),
+			// so the experimental policy runs the same nested-loop join as the default one.
 			assertEquals("JoinIterator", algorithm);
-		else if (shape.equals("TRAILING_EMPTY")) {
-			// The left emitting pattern has no row/work estimate, so the budget guard declines this invocation.
-			assertEquals("JoinIterator", algorithm);
-		} else
-			assertEquals("BoundStatementPatternLeftJoinIteration", algorithm);
+		}
 		// This directly characterizes the existing private-frame proof through its owning analysis interface.
 		var context = new QueryEvaluationContext.Minimal((Dataset) null);
 		NativeBGPOrigin.ProjectionFrame frame = NativeBGPOrigin.projection(root, context);

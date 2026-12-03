@@ -52,6 +52,7 @@ import java.util.stream.StreamSupport;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
 import org.eclipse.rdf4j.collection.factory.mapdb.MapDb3CollectionFactory;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -396,9 +397,15 @@ class LmdbOptimizerPipelineTest {
 				() -> assertThat(LmdbPartitionedDistinctIteration.class.getModifiers() & accessModifiers)
 						.as("partitioned DISTINCT iteration access")
 						.isZero(),
+				// The native strategy factory lives in the evaluation package and builds this pipeline, so the
+				// constructor is public; it is marked as internal API instead of being package-private.
 				() -> assertThat(experimentalConstructor & accessModifiers)
 						.as("experimental pipeline's stable DISTINCT constructor access")
-						.isZero(),
+						.isEqualTo(Modifier.PUBLIC),
+				() -> assertThat(LmdbQueryOptimizerPipeline.class.getDeclaredConstructor(constructorParameters)
+						.isAnnotationPresent(InternalUseOnly.class))
+								.as("experimental pipeline's constructor is internal API")
+								.isTrue(),
 				() -> assertThat(standardConstructor & accessModifiers)
 						.as("standard pipeline's stable DISTINCT constructor access")
 						.isZero());
@@ -2986,8 +2993,9 @@ class LmdbOptimizerPipelineTest {
 		assertFalse(optimizers.subList(cascadesIndex + 1, optimizers.size())
 				.stream()
 				.anyMatch(IterativeEvaluationOptimizer.class::isInstance));
-		assertEquals(List.of("ReflexiveStarPathOptimizer", "FilterInValuesOptimizer", "OrderLimitOptimizer",
-				"LmdbOrderByOptimizer", "LmdbDistinctWitnessOptimizer"),
+		assertEquals(List.of("ReflexiveStarPathOptimizer", "LmdbDistinctOrderMarkingOptimizer",
+				"FilterInValuesOptimizer", "OrderLimitOptimizer", "LmdbOrderByOptimizer",
+				"LmdbDistinctWitnessOptimizer"),
 				nonCheckerOptimizerNamesAfter(optimizers, cascadesIndex));
 		assertFalse(optimizers.stream().anyMatch(QueryJoinOptimizer.class::isInstance));
 	}

@@ -55,6 +55,8 @@ class LmdbRetirementLivenessRegressionTest {
 		String previous = System.getProperty(key);
 		System.setProperty(key, "2");
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc").setForceSync(true)
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)
@@ -159,6 +161,8 @@ class LmdbRetirementLivenessRegressionTest {
 	private static void verifyConcurrentWriterExclusion(Path directory, boolean explicitRecovery) throws Exception {
 		String indexes = explicitRecovery ? "spoc,posc,ospc" : "spoc,posc";
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes).setForceSync(true)
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setInlineLiterals(false)
 				.setSketchEstimatorEnabled(false)
 				.setDirectAdjacencyEnabled(false)

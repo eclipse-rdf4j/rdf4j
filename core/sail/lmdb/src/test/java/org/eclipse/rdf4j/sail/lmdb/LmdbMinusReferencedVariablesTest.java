@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbPackedRuleDifferentialSupport.check;
 import static org.eclipse.rdf4j.sail.lmdb.LmdbPackedRuleDifferentialSupport.checkAndExplain;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.util.List;
@@ -29,7 +30,20 @@ import org.junit.jupiter.api.io.TempDir;
  */
 class LmdbMinusReferencedVariablesTest {
 
-	private static final String MINUS_HINT = "optimizer.semiAntiKind=minus-assured-shared";
+	/**
+	 * The correlated NOT EXISTS rewrite shows up as a Filter node in the plan. The kind hint alone cannot tell: a
+	 * structural Difference the planner prices as the MINUS operator is stamped with the same kind, and the executor
+	 * reads that stamp from Filters only (FilterIterator.isMinusProbeSelectionSafe).
+	 */
+	private static void assertStaysMinus(String plan, String message) {
+		List<String> operators = plan.lines()
+				.map(line -> line.replaceFirst("^[\\s║╠╚╔═│├└─]*", ""))
+				.filter(line -> line.startsWith("Difference") || line.startsWith("Filter"))
+				.map(line -> line.startsWith("Difference") ? "Difference" : "Filter")
+				.toList();
+		assertTrue(operators.contains("Difference"), message + "\n" + plan);
+		assertFalse(operators.contains("Filter"), message + "\n" + plan);
+	}
 
 	@Test
 	void minusRightFilterReferencingLeftOnlyVariable(@TempDir File dir) throws Exception {
@@ -40,7 +54,7 @@ class LmdbMinusReferencedVariablesTest {
 				""";
 		String query = "SELECT ?x ?n WHERE { ?x :p ?n MINUS { ?x :q ?m FILTER(?n = ?m) } }";
 		String plan = checkAndExplain(dir, data, query, List.of("n=1|x=urn:t:a", "n=2|x=urn:t:b"));
-		assertFalse(plan.contains(MINUS_HINT), "a body reading the left-only ?n must not carry the hint\n" + plan);
+		assertStaysMinus(plan, "a body reading the left-only ?n must keep MINUS semantics");
 	}
 
 	@Test
@@ -90,7 +104,7 @@ class LmdbMinusReferencedVariablesTest {
 		}
 		String query = "SELECT ?x ?n WHERE { VALUES ?x { :a :b } ?x :p ?n MINUS { ?x :q ?m FILTER(?n = ?m) } }";
 		String plan = checkAndExplain(dir, data.toString(), query, List.of("n=1|x=urn:t:a", "n=2|x=urn:t:b"));
-		assertFalse(plan.contains(MINUS_HINT), "a body reading the left-only ?n must not carry the hint\n" + plan);
+		assertStaysMinus(plan, "a body reading the left-only ?n must keep MINUS semantics");
 	}
 
 	@Test
@@ -101,8 +115,7 @@ class LmdbMinusReferencedVariablesTest {
 		}
 		String query = "SELECT ?x ?n WHERE { VALUES ?x { :a } ?x :p ?n MINUS { ?x :q ?m MINUS { ?x :r ?n } } }";
 		String plan = checkAndExplain(dir, data.toString(), query, List.of("n=1|x=urn:t:a"));
-		assertFalse(plan.contains(MINUS_HINT),
-				"a nested MINUS right side reading the left-only ?n must not carry the hint\n" + plan);
+		assertStaysMinus(plan, "a nested MINUS right side reading the left-only ?n must keep MINUS semantics");
 	}
 
 	/**
@@ -118,8 +131,7 @@ class LmdbMinusReferencedVariablesTest {
 		String query = "SELECT ?y ?x ?n WHERE { ?y :s ?x . "
 				+ "{ VALUES ?x { :a } ?x :p ?n MINUS { ?x :q ?m FILTER(?m = ?y) } } }";
 		String plan = checkAndExplain(dir, data.toString(), query, List.of("n=1|x=urn:t:a|y=urn:t:z"));
-		assertFalse(plan.contains(MINUS_HINT),
-				"a body reading the outer-scope ?y must not carry the hint\n" + plan);
+		assertStaysMinus(plan, "a body reading the outer-scope ?y must keep MINUS semantics");
 	}
 
 	/** A nested MINUS right side that reads only the shared name is substitution-equivalent and stays correct. */
@@ -147,7 +159,6 @@ class LmdbMinusReferencedVariablesTest {
 		}
 		String query = "SELECT ?x ?n WHERE { VALUES ?x { :a } ?x :p ?n MINUS { BIND(?x AS ?y) ?x :q ?y } }";
 		String plan = checkAndExplain(dir, data.toString(), query, List.of());
-		assertFalse(plan.contains(MINUS_HINT),
-				"a body BIND reading the shared ?x before it is bound must not carry the hint\n" + plan);
+		assertStaysMinus(plan, "a body BIND reading the shared ?x before it is bound must keep MINUS semantics");
 	}
 }

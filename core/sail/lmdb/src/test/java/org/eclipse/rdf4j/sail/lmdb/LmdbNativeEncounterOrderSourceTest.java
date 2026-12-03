@@ -19,10 +19,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -281,10 +284,13 @@ class LmdbNativeEncounterOrderSourceTest {
 			throws Exception {
 		List<Quad> oracle = new ArrayList<>();
 		Resource[] requested = contexts == null ? new Resource[0] : contexts;
+		// A repeated graph in a request is set-valued: the generic scan reads each distinct graph once, in order of
+		// its first occurrence. The raw native scan below is issued once per distinct graph for the same reason.
+		Set<Resource> distinctRequested = new LinkedHashSet<>(Arrays.asList(requested));
 		if (requested.length == 0) {
 			matching(expected, subject, predicate, object, null, false, oracle);
 		} else {
-			for (Resource context : requested) {
+			for (Resource context : distinctRequested) {
 				matching(expected, subject, predicate, object, context, true, oracle);
 			}
 		}
@@ -311,7 +317,7 @@ class LmdbNativeEncounterOrderSourceTest {
 		if (requested.length == 0) {
 			collect(nativeSource, subject, predicate, object, UNKNOWN, observer, actual);
 		} else {
-			for (Resource context : requested) {
+			for (Resource context : distinctRequested) {
 				collect(nativeSource, subject, predicate, object, context == null ? 0L : id(nativeSource, context),
 						observer, actual);
 			}

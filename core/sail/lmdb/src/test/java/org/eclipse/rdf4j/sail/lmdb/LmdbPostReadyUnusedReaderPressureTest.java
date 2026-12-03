@@ -50,6 +50,8 @@ class LmdbPostReadyUnusedReaderPressureTest {
 	void postReadyUnusedReclamationDoesNotHoldTheSinkWhileWaitingForReaders(int admission,
 			@TempDir(cleanup = CleanupMode.NEVER) Path directory) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc")
+				// Durable retirement queue contract; async cleanup (default since 08f1369ea3) spools the hints instead.
+				.setAsyncValueCleanup(false)
 				.setLegacyReferenceCountRepairEnabled(true)
 				.setSketchEstimatorEnabled(false)
 				.setValueOverlayEnabled(false)

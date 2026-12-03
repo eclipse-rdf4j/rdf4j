@@ -19,7 +19,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -68,35 +67,37 @@ class LmdbDeferredSemiAntiFeedbackTest {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			}
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-			if (!ready) {
-				assertNull(statistics.estimatorRuntime().feedback(), "the observation precedes publication");
-			}
-			statistics.recordSemiAntiOutcome(filter(), observation());
-			if (commit) {
-				try (var connection = repository.getConnection()) {
-					var values = connection.getValueFactory();
-					connection.add(values.createIRI("urn:semi-anti:new"), values.createIRI("urn:semi-anti:predicate"),
-							values.createIRI("urn:semi-anti:value"));
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				if (!ready) {
+					assertNull(statistics.estimatorRuntime().feedback(), "the observation precedes publication");
+				}
+				statistics.recordSemiAntiOutcome(filter(), observation());
+				if (commit) {
+					try (var connection = repository.getConnection()) {
+						var values = connection.getValueFactory();
+						connection.add(values.createIRI("urn:semi-anti:new"),
+								values.createIRI("urn:semi-anti:predicate"), values.createIRI("urn:semi-anti:value"));
+					}
 				}
 			}
 			if (!ready) {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			}
-			LmdbEvaluationStatistics current = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			LmdbOperatorFeedbackStats.SemiAntiEstimate estimate = current.estimatorRuntime()
-					.semiAntiFeedback(filter(), "NOT_EXISTS", "memoized-correlated");
-			if (commit) {
-				assertNull(estimate, "an observation from before a commit cannot teach the new snapshot");
-			} else {
-				assertNotNull(estimate, "a completed current-snapshot semi/anti observation reaches its provider");
-				assertEquals(1L, estimate.observationCount(), "the observation is applied once");
-				assertEquals(18L, estimate.rhsRowsExamined());
-				assertEquals(10L, estimate.cacheLookups());
+			try (LmdbPairedPlanningRead currentRead = LmdbPairedPlanningRead.open(store)) {
+				LmdbOperatorFeedbackStats.SemiAntiEstimate estimate = currentRead.statistics()
+						.estimatorRuntime()
+						.semiAntiFeedback(filter(), "NOT_EXISTS", "memoized-correlated");
+				if (commit) {
+					assertNull(estimate, "an observation from before a commit cannot teach the new snapshot");
+				} else {
+					assertNotNull(estimate,
+							"a completed current-snapshot semi/anti observation reaches its provider");
+					assertEquals(1L, estimate.observationCount(), "the observation is applied once");
+					assertEquals(18L, estimate.rhsRowsExamined());
+					assertEquals(10L, estimate.cacheLookups());
+				}
 			}
 		} finally {
 			release.countDown();

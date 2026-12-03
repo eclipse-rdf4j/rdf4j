@@ -18,7 +18,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -67,21 +66,22 @@ class LmdbDeferredLegacyFeedbackTest {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			}
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
-			statistics.bindExecutionSnapshot(OptionalLong.of(statistics.estimatorRuntime().snapshotVersion()));
-			if (!startReady) {
-				assertNull(statistics.estimatorRuntime().feedback(), "the observation precedes publication");
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbEvaluationStatistics statistics = read.statistics();
+				if (!startReady) {
+					assertNull(statistics.estimatorRuntime().feedback(), "the observation precedes publication");
+				}
+				statistics.recordOperatorOutcome(observed());
 			}
-			statistics.recordOperatorOutcome(observed());
 			if (!startReady) {
 				release.countDown();
 				LmdbTestUtil.awaitPostReadyInitialization(store, 30, TimeUnit.SECONDS);
 			}
-			LmdbOperatorFeedbackStats feedback = ((LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics()).estimatorRuntime().feedback();
-			assertNotNull(feedback.estimate(union(), 600, 400, 10, 100),
-					"a completed current-snapshot legacy observation reaches the published provider");
+			try (LmdbPairedPlanningRead read = LmdbPairedPlanningRead.open(store)) {
+				LmdbOperatorFeedbackStats feedback = read.statistics().estimatorRuntime().feedback();
+				assertNotNull(feedback.estimate(union(), 600, 400, 10, 100),
+						"a completed current-snapshot legacy observation reaches the published provider");
+			}
 		} finally {
 			release.countDown();
 			repository.shutDown();
