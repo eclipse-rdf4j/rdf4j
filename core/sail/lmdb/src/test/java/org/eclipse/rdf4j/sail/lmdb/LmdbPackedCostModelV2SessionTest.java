@@ -1502,6 +1502,11 @@ class LmdbPackedCostModelV2SessionTest {
 		when(selection.isCurrentForSharedEvidence()).thenReturn(true);
 		when(selection.snapshotEpoch()).thenReturn(SNAPSHOT_EPOCH);
 		when(selection.population()).thenReturn(LmdbFrontierReadPopulation.STORE_DEFAULTS);
+		// A fully bound SPO is bounded by the contexts the read selects; an unstubbed mock would report none.
+		when(selection.selectedContextLimit(false))
+				.thenReturn(LmdbFrontierReadPopulation.Selection.STORE.defaultContexts());
+		when(selection.selectedContextLimit(true))
+				.thenReturn(LmdbFrontierReadPopulation.Selection.STORE.namedContexts());
 		when(selection.planeMask()).thenReturn(FrontierLeafProbe.BOTH_PLANES);
 
 		ValueStore values = runtime.valueStore();

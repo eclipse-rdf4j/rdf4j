@@ -47,9 +47,11 @@ import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.CardinalityEstimate;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junitpioneer.jupiter.SetSystemProperty;
 
 /**
  * The packed cost model prices a VALUES-driven statement pattern through per-row {@code finite_binding_probe}
@@ -69,6 +71,9 @@ class LmdbFiniteProbeExactnessLabelTest {
 	private static final int SAMPLED_HUB_ROWS = 40_000;
 
 	@Test
+	// Asserts the plan of a completed search: the default mode stops by the clock and a loaded machine then returns a
+	// plan without the priced finite probe.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void sampledFiniteProbeIsNotLabelledDatabaseExact(@TempDir File dataDir) throws Exception {
 		LmdbStore store = frontierOffStore(dataDir);
 		SailRepository repository = new SailRepository(store);
@@ -106,6 +111,9 @@ class LmdbFiniteProbeExactnessLabelTest {
 	}
 
 	@Test
+	// Asserts the plan of a completed search: the default mode stops by the clock and a loaded machine then returns a
+	// plan without the priced finite probe.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void exactFiniteProbeKeepsDatabaseExact(@TempDir File dataDir) throws Exception {
 		LmdbStore store = frontierOffStore(dataDir);
 		SailRepository repository = new SailRepository(store);
@@ -139,6 +147,9 @@ class LmdbFiniteProbeExactnessLabelTest {
 	 * once the store holds inferred statements, so it must not be published as database-exact.
 	 */
 	@Test
+	// Asserts the plan of a completed search: the default mode stops by the clock and a loaded machine then returns a
+	// plan without the priced finite probe.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void exactFiniteProbeOverBothPlanesIsOnlyACertifiedBound(@TempDir File dataDir) throws Exception {
 		LmdbStore store = frontierOffStore(dataDir);
 		SailRepository repository = new SailRepository(store);
@@ -171,6 +182,9 @@ class LmdbFiniteProbeExactnessLabelTest {
 	}
 
 	@Test
+	// Asserts the plan of a completed search: the default mode stops by the clock and a loaded machine then returns a
+	// plan without the priced finite probe.
+	@SetSystemProperty(key = "rdf4j.optimizer.lmdb.cascades.mode", value = "exact")
 	void exactZeroFiniteProbeStaysDatabaseExactWithInferredRows(@TempDir File dataDir) throws Exception {
 		LmdbStore store = frontierOffStore(dataDir);
 		SailRepository repository = new SailRepository(store);
@@ -240,19 +254,36 @@ class LmdbFiniteProbeExactnessLabelTest {
 		}
 	}
 
-	private static StatementPattern planHubProbe(LmdbStore store) {
+	private static StatementPattern planHubProbe(LmdbStore store) throws Exception {
 		return planProbe(store, HUB);
 	}
 
-	private static StatementPattern planProbe(LmdbStore store, IRI subject) {
+	/**
+	 * Plans inside an owned planning read of both planes. A planner without a source of its own has no read authority,
+	 * so its statement probes are unavailable by design. The page estimator counts both planes, so its positive counts
+	 * are only usable by a read that spans both of them.
+	 */
+	private static CascadesPlan planInOwnedRead(LmdbStore store, TupleExpr input, OptimizationGoal goal)
+			throws Exception {
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
+				.getEvaluationStatistics();
+		LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();
+		int planes = FrontierLeafProbe.BOTH_PLANES;
+		try (var snapshot = ((LmdbDetachedPlanningSnapshotProvider) statistics).openDetachedPlanningSnapshot(planes);
+				var pin = snapshot.pinPlanningReads(runtime);
+				var scope = runtime.beginFrontierReadScope(snapshot.tripleSource(), null, planes)) {
+			return new LmdbCascadesOptimizer(statistics, false, false, null, snapshot.tripleSource())
+					.planPreparedInput(input, goal);
+		}
+	}
+
+	private static StatementPattern planProbe(LmdbStore store, IRI subject) throws Exception {
 		BindingSetAssignment values = bindingAssignment("s", subject);
 		StatementPattern pattern = new StatementPattern(Var.of("s"), Var.of("bigPredicate", BIG), Var.of("o"));
-		EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
 		TupleExpr input = new Join(values, pattern);
 		// loadHub and addInferred populate the default context of this complete VALUES query.
 		PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
-		CascadesPlan plan = new LmdbCascadesOptimizer(statistics, false)
-				.planPreparedInput(input, OptimizationGoal.root(input, PhysicalProperties.ANY));
+		CascadesPlan plan = planInOwnedRead(store, input, OptimizationGoal.root(input, PhysicalProperties.ANY));
 		StatementPattern planned = findStatementPattern(plan.tupleExpr(), BIG, "o");
 		assertTrue(planned != null, "expected the planned statement pattern. plan=" + plan.tupleExpr());
 		return planned;

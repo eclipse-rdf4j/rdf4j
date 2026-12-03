@@ -101,7 +101,8 @@ class LmdbFilterSamplingSafetyTest {
 
 	@Test
 	void registeredNonvolatileArgumentFunctionKeepsNativeSampling(@TempDir Path directory) throws Exception {
-		SamplingFunction function = new SamplingFunction(false);
+		// Outside a preparation phase an UNSPECIFIED function is a conservative barrier; sampling needs a declared one.
+		SamplingFunction function = new SamplingFunction(false, Function.Determinism.DETERMINISTIC);
 		FunctionRegistry registry = FunctionRegistry.getInstance();
 		SamplingStore store = new SamplingStore(directory);
 		try {
@@ -133,7 +134,8 @@ class LmdbFilterSamplingSafetyTest {
 	@EnumSource(ActiveGraphSelector.class)
 	void activeGraphConditionsNeverUseUnscopedNativeSampling(ActiveGraphSelector selector,
 			@TempDir Path directory) throws Exception {
-		SamplingFunction function = new SamplingFunction(false);
+		// Outside a preparation phase an UNSPECIFIED function is a conservative barrier; sampling needs a declared one.
+		SamplingFunction function = new SamplingFunction(false, Function.Determinism.DETERMINISTIC);
 		FunctionRegistry registry = FunctionRegistry.getInstance();
 		SamplingStore store = new SamplingStore(directory);
 		try {
@@ -166,7 +168,8 @@ class LmdbFilterSamplingSafetyTest {
 
 	@Test
 	void cachedUnscopedFilterEvidenceDoesNotCrossIntoActiveGraph(@TempDir Path directory) throws Exception {
-		SamplingFunction function = new SamplingFunction(false);
+		// Outside a preparation phase an UNSPECIFIED function is a conservative barrier; sampling needs a declared one.
+		SamplingFunction function = new SamplingFunction(false, Function.Determinism.DETERMINISTIC);
 		FunctionRegistry registry = FunctionRegistry.getInstance();
 		SamplingStore store = new SamplingStore(directory);
 		try {
@@ -196,7 +199,8 @@ class LmdbFilterSamplingSafetyTest {
 
 	@Test
 	void cachedAndQueuedEvidenceRecheckCurrentFunctionRepeatability(@TempDir Path directory) throws Exception {
-		SamplingFunction function = new SamplingFunction(false);
+		// Outside a preparation phase an UNSPECIFIED function is a conservative barrier; sampling needs a declared one.
+		SamplingFunction function = new SamplingFunction(false, Function.Determinism.DETERMINISTIC);
 		FunctionRegistry registry = FunctionRegistry.getInstance();
 		SamplingStore store = new SamplingStore(directory);
 		try {

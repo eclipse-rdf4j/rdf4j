@@ -577,6 +577,11 @@ class LmdbPackedRepeatedVariableAccessCostTest {
 			when(selection.population()).thenAnswer(invocation -> datasetUsesDefaults
 					? LmdbFrontierReadPopulation.STORE_DEFAULTS
 					: LmdbFrontierReadPopulation.UNSUPPORTED);
+			// A fully bound SPO is bounded by the contexts the read selects; an unstubbed mock would report none.
+			when(selection.selectedContextLimit(false))
+					.thenReturn(LmdbFrontierReadPopulation.Selection.STORE.defaultContexts());
+			when(selection.selectedContextLimit(true))
+					.thenReturn(LmdbFrontierReadPopulation.Selection.STORE.namedContexts());
 			ValueStore dictionary = mock(ValueStore.class);
 			when(dictionary.getId(P)).thenReturn(11L);
 			when(dictionary.getId(Q)).thenReturn(22L);

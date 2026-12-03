@@ -90,6 +90,7 @@ import org.eclipse.rdf4j.sail.base.SailSource;
 import org.eclipse.rdf4j.sail.base.SailStore;
 import org.eclipse.rdf4j.sail.lmdb.config.FrontierEstimatorMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierLeafProbe;
 import org.eclipse.rdf4j.sail.lmdb.frontier.FrontierStatisticsAvailability;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -198,6 +199,30 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 		}
 	}
 
+	@FunctionalInterface
+	private interface OwnedReadBody<T> {
+		T run(LmdbEstimatorRuntime runtime, LmdbPackedCostModel model) throws Exception;
+	}
+
+	/**
+	 * Frontier evidence is read only for a request that owns a paired planning read; a model or runtime without one
+	 * answers from the conventional fallbacks, exactly as for an unowned caller. This opens such a read for the body.
+	 */
+	private static <T> T inOwnedRead(LmdbStore store, OwnedReadBody<T> body) throws Exception {
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
+				.getEvaluationStatistics();
+		LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();
+		int planes = FrontierLeafProbe.EXPLICIT;
+		try (var snapshot = ((LmdbDetachedPlanningSnapshotProvider) statistics).openDetachedPlanningSnapshot(planes);
+				var pin = snapshot.pinPlanningReads(runtime);
+				var scope = runtime.beginFrontierReadScope(snapshot.tripleSource(), null, planes)) {
+			SailDatasetTripleTermSource tripleSource = snapshot.tripleSource();
+			LmdbPackedCostModel model = new LmdbPackedCostModel(runtime, tripleSource.getSnapshotEpoch(), true,
+					tripleSource, null);
+			return body.run(runtime, model);
+		}
+	}
+
 	private static List<String> joinMetrics(TupleExpr expression) {
 		List<String> metrics = new ArrayList<>();
 		expression.visit(new AbstractQueryModelVisitor<RuntimeException>() {
@@ -265,10 +290,7 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 			TupleExpr join = new Join(branchNames, name);
 			PlanningGraphDomains.capture(join, PlanningGraphDomain.defaultGraph());
 
-			EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
-			JoinFactorCostModel costModel = (JoinFactorCostModel) statistics;
-			CascadesPlan plan = new LmdbCascadesOptimizer(statistics, false)
-					.planPreparedInput(join, OptimizationGoal.root(join, PhysicalProperties.ANY));
+			CascadesPlan plan = planInOwnedRead(store, join, OptimizationGoal.root(join, PhysicalProperties.ANY));
 			StatementPattern plannedName = findStatementPattern(plan.tupleExpr(), LIB_NAME, "branchName");
 			assertTrue(plannedName != null, "Expected planned library name lookup. plan=" + plan.tupleExpr());
 
@@ -402,14 +424,15 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 							Compare.CompareOp.EQ),
 					new Compare(Var.of("branchName"), new ValueConstant(VF.createLiteral("Branch 1")),
 							Compare.CompareOp.EQ));
-			LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
-					.getEvaluationStatistics();
 			// This standalone input scan reads the loaded local default-graph library names.
 			PlanningGraphDomains.capture(name, PlanningGraphDomain.defaultGraph());
-			BagEstimate input = statistics.estimatorRuntime()
-					.estimate(name, Set.of(), EstimationTier.STANDARD, false);
-			BagEstimate filtered = statistics.estimatorRuntime()
-					.estimateFilter(name, selectedNames, input, Set.of(), EstimationTier.STANDARD, false);
+			BagEstimate[] estimates = inOwnedRead(store, (runtime, model) -> {
+				BagEstimate scanned = runtime.estimate(name, Set.of(), EstimationTier.STANDARD, false);
+				return new BagEstimate[] { scanned, runtime.estimateFilter(name, selectedNames, scanned, Set.of(),
+						EstimationTier.STANDARD, false) };
+			});
+			BagEstimate input = estimates[0];
+			BagEstimate filtered = estimates[1];
 
 			FiniteRelationEstimate relation = filtered
 					.relationContaining(Set.of("branchName"))
@@ -682,45 +705,45 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					baseGoal.costPolicy(), baseGoal.costBound(), baseGoal.excludedProperties(),
 					OptimizationGoal.SearchMode.AUTO, Long.MAX_VALUE, 4_096, baseGoal.rowGoal(),
 					baseGoal.estimationTier(), baseGoal.inputBindingContext());
-			LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) store.getBackingStore()
-					.getEvaluationStatistics()).estimatorRuntime();
-			PackedCostModel delegate = new LmdbPackedCostModel(runtime, OptionalLong.empty(), true);
 			List<String> finiteAlternativeCosts = new ArrayList<>();
 			List<Double> mappedConnectedFilterRows = new ArrayList<>();
-			PackedCostModel probe = new PackedCostModel() {
-				@Override
-				public double estimateRows(PackedQueryView packedQuery, int relationId) {
-					return delegate.estimateRows(packedQuery, relationId);
-				}
-
-				@Override
-				public void estimate(PackedQueryView packedQuery, int relationId, PackedCostContext context,
-						PackedCostEstimate output) {
-					delegate.estimate(packedQuery, relationId, context, output);
-				}
-
-				@Override
-				public void refineOperator(PackedQueryView packedQuery, int relationId, PackedCostContext context,
-						PackedCostEstimate output) {
-					delegate.refineOperator(packedQuery, relationId, context, output);
-					if (packedQuery.isFilter(relationId) && context.prefixRelationCount() > 1
-							&& LmdbMappedFilterEvidence.SOURCE.equals(output.estimateSource())) {
-						mappedConnectedFilterRows.add(output.outputRows());
+			// The finite-filter evidence is mapped Frontier evidence, read only inside an owned planning read.
+			PackedPlanningResult result = inOwnedRead(store, (ownedRuntime, delegate) -> {
+				PackedCostModel probe = new PackedCostModel() {
+					@Override
+					public double estimateRows(PackedQueryView packedQuery, int relationId) {
+						return delegate.estimateRows(packedQuery, relationId);
 					}
-					if (isFiniteAnchorJoin(packedQuery, relationId)) {
-						finiteAlternativeCosts.add("relation=" + relationId
-								+ ", prefixCount=" + context.prefixRelationCount()
-								+ ", leftRows=" + context.leftInputRows()
-								+ ", rightRows=" + context.rightInputRows()
-								+ ", outputRows=" + output.outputRows()
-								+ ", workRows=" + output.workRows()
-								+ ", source=" + output.estimateSource());
-					}
-				}
-			};
 
-			PackedPlanningResult result = PackedCascadesPlanner.optimize(input, autoGoal, probe,
-					new LmdbPackedPredicateRangeProvider(runtime));
+					@Override
+					public void estimate(PackedQueryView packedQuery, int relationId, PackedCostContext context,
+							PackedCostEstimate output) {
+						delegate.estimate(packedQuery, relationId, context, output);
+					}
+
+					@Override
+					public void refineOperator(PackedQueryView packedQuery, int relationId, PackedCostContext context,
+							PackedCostEstimate output) {
+						delegate.refineOperator(packedQuery, relationId, context, output);
+						if (packedQuery.isFilter(relationId) && context.prefixRelationCount() > 1
+								&& LmdbMappedFilterEvidence.SOURCE.equals(output.estimateSource())) {
+							mappedConnectedFilterRows.add(output.outputRows());
+						}
+						if (isFiniteAnchorJoin(packedQuery, relationId)) {
+							finiteAlternativeCosts.add("relation=" + relationId
+									+ ", prefixCount=" + context.prefixRelationCount()
+									+ ", leftRows=" + context.leftInputRows()
+									+ ", rightRows=" + context.rightInputRows()
+									+ ", outputRows=" + output.outputRows()
+									+ ", workRows=" + output.workRows()
+									+ ", source=" + output.estimateSource());
+						}
+					}
+				};
+
+				return PackedCascadesPlanner.optimize(input, autoGoal, probe,
+						new LmdbPackedPredicateRangeProvider(ownedRuntime));
+			});
 			List<String> selectedProofs = PackedRuleProofs.materialize(result.ruleProofMask())
 					.stream()
 					.map(proof -> proof.ruleId())
@@ -791,27 +814,28 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 							Compare.CompareOp.EQ));
 			PackedCostTestSupport.FilterPrefixCostCall call = PackedCostTestSupport
 					.connectedFilterPrefix(PlanningGraphDomain.defaultGraph(), name, locatedAt, selectedNames);
-			LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) store.getBackingStore()
-					.getEvaluationStatistics()).estimatorRuntime();
-			LmdbPackedCostModel costModel = new LmdbPackedCostModel(runtime);
-
 			PackedCostEstimate providerOnly = new PackedCostEstimate();
-			providerOnly.setRows(502.0d, 502.0d);
-			providerOnly.setEstimateProvenance("exact-provider-prefix", "test_fixture");
-			costModel.refineOperator(call.query(), call.filterRelationId(), call.providerContext(502.0d),
-					providerOnly);
+			PackedCostEstimate connectedPrefix = new PackedCostEstimate();
+			inOwnedRead(store, (runtime, costModel) -> {
+				providerOnly.setRows(502.0d, 502.0d);
+				providerOnly.setEstimateProvenance("exact-provider-prefix", "test_fixture");
+				costModel.refineOperator(call.query(), call.filterRelationId(), call.providerContext(502.0d),
+						providerOnly);
+
+				connectedPrefix.setRows(200.0d, 200.0d);
+				connectedPrefix.setEstimateProvenance("exact-connected-prefix", "test_fixture");
+				costModel.refineOperator(call.query(), call.filterRelationId(), call.connectedContext(200.0d),
+						connectedPrefix);
+				return null;
+			});
 
 			assertEquals("lmdb-pattern-local-filter", providerOnly.estimateSource(),
 					"A provider-scoped input may reuse its own filter pass ratio");
 			assertEquals(2.0d, providerOnly.outputRows(), 0.0d);
 
-			PackedCostEstimate connectedPrefix = new PackedCostEstimate();
-			connectedPrefix.setRows(200.0d, 200.0d);
-			connectedPrefix.setEstimateProvenance("exact-connected-prefix", "test_fixture");
-			costModel.refineOperator(call.query(), call.filterRelationId(), call.connectedContext(200.0d),
-					connectedPrefix);
-
-			assertEquals("exact-connected-prefix", connectedPrefix.estimateSource(),
+			// With an owned Frontier read the connected prefix is priced by the mapped Omni component ratio
+			// (refineMappedFiniteFilter), which is never the provider-local pattern ratio asserted above.
+			assertEquals("frontier-v2-omni-finite-filter", connectedPrefix.estimateSource(),
 					"A provider-local ratio cannot be lifted through a connected join fanout");
 			assertEquals(200.0d, connectedPrefix.outputRows(), 0.0d,
 					"Both selected branches retain all one hundred connected copies");
@@ -844,18 +868,8 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					Var.of("assemblyType", ENG_ASSEMBLY));
 			PackedCostTestSupport.FilteredPairCostCall call = PackedCostTestSupport
 					.filteredConnectedStatementFactors(PlanningGraphDomain.defaultGraph(), filteredName, type);
-			SailStore sailStore = store.getSailStore();
-			try (SailSource branch = sailStore.getExplicitSailSource().fork();
-					SailDataset dataset = branch.dataset(store.getDefaultIsolationLevel())) {
-				SailDatasetTripleTermSource tripleSource = new SailDatasetTripleTermSource(
-						sailStore.getValueFactory(), dataset);
-				LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) sailStore.getEvaluationStatistics())
-						.estimatorRuntime();
-				var strategy = store.getEvaluationStrategyFactory()
-						.createEvaluationStrategy(null, tripleSource, sailStore.getEvaluationStatistics());
-				LmdbPackedCostModel model = new LmdbPackedCostModel(runtime,
-						OptionalLong.of(tripleSource.getSnapshotEpoch().orElseThrow()), true, tripleSource, strategy);
-
+			// The mapped session exists only for a request that owns a paired planning read of its source.
+			inOwnedRead(store, (runtime, model) -> {
 				try (PackedCostSession session = model.openSession(call.query())) {
 					PackedCostEstimate prefix = new PackedCostEstimate();
 					session.estimateLeaf(call.prefixStatementRelationId(), call.emptyContext(), prefix);
@@ -893,7 +907,8 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 					assertNotEquals(filterKey, physicalJoinKey,
 							"Non-equivalent logical groups must never share a cardinality posterior");
 				}
-			}
+				return null;
+			});
 		} finally {
 			repository.shutDown();
 		}
@@ -933,14 +948,22 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 				condition.addArgument(new ValueConstant(VF.createIRI("urn:test:scope:v1:" + index)));
 			}
 			Filter filter = new Filter(input, condition);
-			LmdbEstimatorRuntime runtime = ((LmdbEstimatorRuntimeProvider) store.getBackingStore()
-					.getEvaluationStatistics()).estimatorRuntime();
 			PackedCostTestSupport.CostCall call = PackedCostTestSupport.disconnectedFilter(
 					PlanningGraphDomain.defaultGraph(), prefix, filter, 3.0d);
 			PackedCostEstimate estimate = new PackedCostEstimate();
+			ProjectionElemList elements = new ProjectionElemList();
+			elements.addElement(new ProjectionElem("v1"));
+			Projection projection = new Projection(input.clone(), elements);
+			PackedCostTestSupport.CostCall contextualCall = PackedCostTestSupport.disconnectedFactor(
+					PlanningGraphDomain.defaultGraph(), prefix, projection, 3.0d);
+			PackedCostEstimate projected = new PackedCostEstimate();
 
-			new LmdbPackedCostModel(runtime).estimate(call.query(), call.factorRelationId(), call.context(),
-					estimate);
+			inOwnedRead(store, (runtime, model) -> {
+				model.estimate(call.query(), call.factorRelationId(), call.context(), estimate);
+				model.estimate(contextualCall.query(), contextualCall.factorRelationId(), contextualCall.context(),
+						projected);
+				return null;
+			});
 
 			assertEquals("frontier-v2-omni-finite-filter", estimate.estimateSource());
 			assertTrue(estimate.hasContextualOutputRows());
@@ -963,30 +986,20 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 			assertEquals(222.0d, estimate.workRows(), 0.0d,
 					"The inclusive objective must contain scan, seek, open, filter, and result work");
 
-			ProjectionElemList elements = new ProjectionElemList();
-			elements.addElement(new ProjectionElem("v1"));
-			Projection projection = new Projection(input.clone(), elements);
-			PackedCostTestSupport.CostCall contextualCall = PackedCostTestSupport.disconnectedFactor(
-					PlanningGraphDomain.defaultGraph(), prefix, projection, 3.0d);
-			estimate.clear();
-
-			new LmdbPackedCostModel(runtime).estimate(contextualCall.query(), contextualCall.factorRelationId(),
-					contextualCall.context(), estimate);
-
-			assertEquals("projection", estimate.estimateSource());
-			assertTrue(estimate.hasContextualOutputRows());
-			assertFalse(estimate.hasComponentOutputRows(),
+			assertEquals("projection", projected.estimateSource());
+			assertTrue(projected.hasContextualOutputRows());
+			assertFalse(projected.hasComponentOutputRows(),
 					"A projection over repeated input already contains the unrelated three-row prefix");
-			assertEquals(69.0d, estimate.outputRows(), 0.0d,
+			assertEquals(69.0d, projected.outputRows(), 0.0d,
 					"Twenty-three local rows repeated for three outer rows form one full contextual surface");
-			assertEquals(PackedCostEstimate.CostScope.INCLUSIVE, estimate.costScope());
-			assertEquals(69.0d, estimate.sequentialRows(), 0.0d);
-			assertEquals(3.0d, estimate.randomSeeks(), 0.0d);
-			assertEquals(3.0d, estimate.iteratorOpens(), 0.0d);
-			assertEquals(0.0d, estimate.expressionEvaluations(), 0.0d);
-			assertEquals(138.0d, estimate.resultRows(), 0.0d,
+			assertEquals(PackedCostEstimate.CostScope.INCLUSIVE, projected.costScope());
+			assertEquals(69.0d, projected.sequentialRows(), 0.0d);
+			assertEquals(3.0d, projected.randomSeeks(), 0.0d);
+			assertEquals(3.0d, projected.iteratorOpens(), 0.0d);
+			assertEquals(0.0d, projected.expressionEvaluations(), 0.0d);
+			assertEquals(138.0d, projected.resultRows(), 0.0d,
 					"The inclusive vector retains statement and projected result production");
-			assertEquals(213.0d, estimate.workRows(), 0.0d,
+			assertEquals(213.0d, projected.workRows(), 0.0d,
 					"The projection factor objective must retain its complete physical subtree");
 		} finally {
 			repository.shutDown();
@@ -1449,13 +1462,35 @@ class LmdbFiniteValuesJoinSurfacePlanningTest {
 		return assignment;
 	}
 
+	/**
+	 * Plans inside an owned planning read of the committed explicit plane. A planner without a source of its own has no
+	 * read authority, so its statement probes and Frontier evidence are unavailable by design; the evidence these tests
+	 * assert is only published for an owned read.
+	 */
+	private static CascadesPlan planInOwnedRead(LmdbStore store, TupleExpr input, OptimizationGoal goal)
+			throws Exception {
+		LmdbEvaluationStatistics statistics = (LmdbEvaluationStatistics) store.getBackingStore()
+				.getEvaluationStatistics();
+		LmdbEstimatorRuntime runtime = statistics.estimatorRuntime();
+		int planes = FrontierLeafProbe.EXPLICIT;
+		try (var snapshot = ((LmdbDetachedPlanningSnapshotProvider) statistics).openDetachedPlanningSnapshot(planes);
+				var pin = snapshot.pinPlanningReads(runtime);
+				var scope = runtime.beginFrontierReadScope(snapshot.tripleSource(), null, planes)) {
+			return new LmdbCascadesOptimizer(statistics, false, false, null, snapshot.tripleSource())
+					.planPreparedInput(input, goal);
+		}
+	}
+
 	private static StatementPattern planStatementPattern(LmdbStore store, TupleExpr input, IRI predicate,
 			String objectBindingName) {
 		// All callers own complete VALUES/name queries over loadSyntheticLibraryBranches' default dataset.
 		PlanningGraphDomains.capture(input, PlanningGraphDomain.defaultGraph());
-		EvaluationStatistics statistics = store.getBackingStore().getEvaluationStatistics();
-		CascadesPlan plan = new LmdbCascadesOptimizer(statistics, false)
-				.planPreparedInput(input, OptimizationGoal.root(input, PhysicalProperties.ANY));
+		CascadesPlan plan;
+		try {
+			plan = planInOwnedRead(store, input, OptimizationGoal.root(input, PhysicalProperties.ANY));
+		} catch (Exception e) {
+			throw new AssertionError(e);
+		}
 		StatementPattern planned = findStatementPattern(plan.tupleExpr(), predicate, objectBindingName);
 		assertTrue(planned != null, "Expected planned statement pattern. plan=" + plan.tupleExpr());
 		return planned;
