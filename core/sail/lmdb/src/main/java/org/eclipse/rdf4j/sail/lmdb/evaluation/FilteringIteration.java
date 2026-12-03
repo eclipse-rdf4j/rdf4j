@@ -1190,6 +1190,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				break;
 			}
 		}
+		/*
+		 * OrderLimitOptimizer runs after planning and moves an ORDER above the projection of its keys. The projection
+		 * that owned the sort at planning time then sits directly below the ORDER and still carries the selected
+		 * program. The caller binds the program only when its demand matches this sort.
+		 */
+		if (logical instanceof org.eclipse.rdf4j.query.algebra.Order order
+				&& order.getArg() instanceof Projection projection) {
+			var choice = PackedPhysicalStrategy.selected(projection);
+			if (choice != null && LmdbNativeSortPlanning.VARIANT.equals(choice.variant())) {
+				return projection;
+			}
+		}
 		return logical instanceof Slice || logical instanceof Projection
 				|| logical instanceof org.eclipse.rdf4j.query.algebra.Order
 						? logical
