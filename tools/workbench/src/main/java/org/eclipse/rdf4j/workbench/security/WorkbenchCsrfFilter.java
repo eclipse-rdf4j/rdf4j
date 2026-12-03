@@ -55,6 +55,7 @@ public final class WorkbenchCsrfFilter implements Filter {
 	static final String TOKEN_HEADER = "X-RDF4J-CSRF-Token";
 	static final String TOKEN_PARAMETER = "_csrf";
 
+	private static final String DISABLED_PROPERTY = "org.eclipse.rdf4j.workbench.csrf.disabled";
 	private static final String BINDING_VERSION = "v1";
 	private static final String HMAC_ALGORITHM = "HmacSHA256";
 	private static final Duration BINDING_LIFETIME = Duration.ofMinutes(30);
@@ -63,6 +64,7 @@ public final class WorkbenchCsrfFilter implements Filter {
 	private static final Pattern TOKEN_PATTERN = Pattern.compile("[0-9a-f]{64}");
 	private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 	private final Clock clock;
+	private boolean csrfDisabled;
 	private byte[] secret;
 
 	public WorkbenchCsrfFilter() {
@@ -75,6 +77,7 @@ public final class WorkbenchCsrfFilter implements Filter {
 
 	@Override
 	public void init(FilterConfig filterConfig) throws ServletException {
+		csrfDisabled = Boolean.getBoolean(DISABLED_PROPERTY);
 		secret = WorkbenchPolicyLoader.getCsrfSecret(filterConfig.getServletContext());
 	}
 
@@ -96,14 +99,17 @@ public final class WorkbenchCsrfFilter implements Filter {
 		setCredentialsEnabledAttribute(request);
 		String credentialScope = WorkbenchGateway.getSessionCredentialScope(request);
 		long now = clock.instant().getEpochSecond();
-		if (SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT))) {
+		boolean safeMethod = SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT));
+		if (safeMethod || csrfDisabled) {
 			BrowserBinding binding = browserBinding(request, response, signingKey, now);
 			if (credentialScope == null) {
 				request.setAttribute(WorkbenchPageProtocol.CLIENT_SCOPE_ATTRIBUTE, binding.nonce());
 			}
-			String token = requestToken(request, signingKey, binding, credentialScope);
-			if (!constantTimeEquals(token, cookieValue(request, TOKEN_COOKIE))) {
-				response.addCookie(cookie(request, TOKEN_COOKIE, token, false));
+			if (safeMethod) {
+				String token = requestToken(request, signingKey, binding, credentialScope);
+				if (!constantTimeEquals(token, cookieValue(request, TOKEN_COOKIE))) {
+					response.addCookie(cookie(request, TOKEN_COOKIE, token, false));
+				}
 			}
 			chain.doFilter(request, response);
 			return;

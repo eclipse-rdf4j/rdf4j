@@ -460,6 +460,8 @@ RDF4J Server checks `Origin`, `Referer`, and `Sec-Fetch-Site` on state-changing 
 
 RDF4J Workbench validates a signed, HttpOnly browser cookie and a request token on state-changing requests to `/repositories` and its descendants. Its pages supply the token automatically. A custom Workbench client should first load a Workbench page, retain its cookies, and echo the readable `rdf4j-workbench-csrf` cookie value in the `X-RDF4J-CSRF-Token` header or `_csrf` form field. Workbench also checks the public origin. The signed cookie is valid for 30 minutes and can be renewed by loading a page. After a 403 caused by expiry or an upgrade, refresh the page before submitting the operation again.
 
+To disable all Workbench CSRF checks, start the Boot or servlet-container JVM with `-Dorg.eclipse.rdf4j.workbench.csrf.disabled=true`. The setting takes effect when Workbench starts. Cross-origin requests can then perform any operation that the caller's credentials allow, without supplying a CSRF token. Removing the option and restarting restores verification. In session-free deployments the signed browser cookie still identifies which browser owns a running operation, so round-robin nodes still need the same signing key for cancellation.
+
 #### Multiple Workbench nodes on one hostname
 
 For plain DNS round robin, set `server.feature.credentials.enabled=false` in each node’s `conf/workbench.properties` and configure the same CSRF signing key on all nodes. Workbench reads the first configured source in the following order.

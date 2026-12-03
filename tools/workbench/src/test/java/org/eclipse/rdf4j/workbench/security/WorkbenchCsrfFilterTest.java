@@ -33,9 +33,15 @@ import org.eclipse.rdf4j.workbench.proxy.WorkbenchGateway;
 import org.eclipse.rdf4j.workbench.proxy.config.WorkbenchPolicyLoader;
 import org.eclipse.rdf4j.workbench.support.TestServletConfig;
 import org.eclipse.rdf4j.workbench.util.WorkbenchPageProtocol;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockFilterConfig;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -45,22 +51,111 @@ import org.springframework.mock.web.MockServletContext;
 import jakarta.servlet.ServletContext;
 import jakarta.servlet.http.Cookie;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class WorkbenchCsrfFilterTest {
 
 	private static final Clock START = Clock.fixed(Instant.parse("2026-12-03T12:00:00Z"), ZoneOffset.UTC);
+	private static final String CSRF_DISABLED_PROPERTY = "org.eclipse.rdf4j.workbench.csrf.disabled";
 	private static final String TOKEN_COOKIE = WorkbenchCsrfFilter.TOKEN_COOKIE;
 	private static final String BINDING_COOKIE = WorkbenchCsrfFilter.BINDING_COOKIE;
 
 	private WorkbenchCsrfFilter filter;
 	private MockServletContext context;
+	private String originalCsrfDisabled;
 
 	@TempDir
 	Path appData;
 
 	@BeforeEach
 	void setUp() throws Exception {
+		originalCsrfDisabled = System.clearProperty(CSRF_DISABLED_PROPERTY);
 		context = context("default", key(1), true);
 		filter = filter(context, Clock.systemUTC());
+	}
+
+	@AfterEach
+	void restoreCsrfDisabledProperty() {
+		if (originalCsrfDisabled == null) {
+			System.clearProperty(CSRF_DISABLED_PROPERTY);
+		} else {
+			System.setProperty(CSRF_DISABLED_PROPERTY, originalCsrfDisabled);
+		}
+	}
+
+	@Test
+	void explicitOptOutIsReadAtInitializationAndAllowsRequestsWithoutIntegrityEvidence() throws Exception {
+		System.setProperty(CSRF_DISABLED_PROPERTY, "true");
+		WorkbenchCsrfFilter optedOut = filter(context, START);
+		assertDenied(filter, request("POST"));
+
+		System.setProperty(CSRF_DISABLED_PROPERTY, "false");
+		for (String method : new String[] { "POST", "PUT", "PATCH", "DELETE" }) {
+			MockHttpServletRequest request = request(method);
+			request.addHeader("Origin", "https://elsewhere.example");
+			request.addHeader("Referer", "https://elsewhere.example/form");
+			request.addHeader("Sec-Fetch-Site", "cross-site");
+			assertAllowed(optedOut, request);
+			assertThat(request.getAttribute(WorkbenchPageProtocol.SERVER_CREDENTIALS_ENABLED_ATTRIBUTE))
+					.isEqualTo(true);
+		}
+	}
+
+	@ParameterizedTest
+	@NullSource
+	@ValueSource(strings = { "false", "", "yes", " true " })
+	void absentFalseOrUnrecognizedOptOutValuesKeepVerificationEnabled(String configuredValue) throws Exception {
+		if (configuredValue != null) {
+			System.setProperty(CSRF_DISABLED_PROPERTY, configuredValue);
+		}
+		assertDenied(filter(context, START), request("POST"));
+	}
+
+	@Test
+	void optOutPreservesSignedStatelessBrowserOwnershipAcrossNodes() throws Exception {
+		System.setProperty(CSRF_DISABLED_PROPERTY, "true");
+		MockServletContext first = context("opt-out-first", key(2), false);
+		MockServletContext second = context("opt-out-second", key(2), false);
+		WorkbenchCsrfFilter firstNode = filter(first, START);
+		WorkbenchCsrfFilter secondNode = filter(second, START);
+
+		MockHttpServletRequest firstPost = request(first, "POST");
+		MockHttpServletResponse firstResponse = assertAllowed(firstNode, firstPost);
+		String originalScope = WorkbenchPageProtocol.statelessBrowserScope(firstPost);
+		assertThat(originalScope).isNotBlank();
+		assertThat(firstPost.getSession(false)).isNull();
+		Cookie binding = firstResponse.getCookie(BINDING_COOKIE);
+		assertThat(binding).isNotNull();
+		assertThat(binding.isHttpOnly()).isTrue();
+
+		MockHttpServletRequest sameBrowser = request(second, "POST");
+		sameBrowser.setCookies(binding);
+		assertAllowed(secondNode, sameBrowser);
+		assertThat(WorkbenchPageProtocol.statelessBrowserScope(sameBrowser)).isEqualTo(originalScope);
+		assertThat(sameBrowser.getSession(false)).isNull();
+
+		MockHttpServletRequest otherBrowser = request(second, "POST");
+		assertAllowed(secondNode, otherBrowser);
+		String independentScope = WorkbenchPageProtocol.statelessBrowserScope(otherBrowser);
+		assertThat(independentScope).isNotBlank().isNotEqualTo(originalScope);
+
+		String signedBinding = binding.getValue();
+		int signature = signedBinding.lastIndexOf('.') + 1;
+		String invalidBinding = signedBinding.substring(0, signature)
+				+ (signedBinding.charAt(signature) == 'a' ? 'b' : 'a') + signedBinding.substring(signature + 1);
+		MockHttpServletRequest invalid = request(second, "POST");
+		invalid.setCookies(new Cookie(BINDING_COOKIE, invalidBinding));
+		MockHttpServletResponse recovered = assertAllowed(secondNode, invalid);
+		assertThat(WorkbenchPageProtocol.statelessBrowserScope(invalid)).isNotBlank()
+				.isNotEqualTo(originalScope)
+				.isNotEqualTo(independentScope);
+		assertThat(recovered.getCookie(BINDING_COOKIE)).isNotNull();
+		assertThat(invalid.getSession(false)).isNull();
+
+		MockHttpServletRequest page = request(second, "GET");
+		page.setCookies(binding);
+		MockHttpServletResponse bootstrap = assertAllowed(secondNode, page);
+		assertThat(bootstrap.getCookie(TOKEN_COOKIE)).isNotNull();
+		assertThat(WorkbenchPageProtocol.statelessBrowserScope(page)).isEqualTo(originalScope);
 	}
 
 	@Test
@@ -538,12 +633,14 @@ class WorkbenchCsrfFilterTest {
 		assertAllowed(filter, request);
 	}
 
-	private void assertAllowed(WorkbenchCsrfFilter node, MockHttpServletRequest request) throws Exception {
+	private MockHttpServletResponse assertAllowed(WorkbenchCsrfFilter node, MockHttpServletRequest request)
+			throws Exception {
 		MockHttpServletResponse response = new MockHttpServletResponse();
 		AtomicBoolean invoked = new AtomicBoolean();
 		node.doFilter(request, response, (req, resp) -> invoked.set(true));
-		assertThat(invoked).isTrue();
 		assertThat(response.getStatus()).isEqualTo(200);
+		assertThat(invoked).isTrue();
+		return response;
 	}
 
 	private void assertDenied(MockHttpServletRequest request) throws Exception {

@@ -115,6 +115,11 @@ For a session-free deployment, set `server.feature.credentials.enabled=false` in
 An unconfigured installation generates a fresh in-memory key at startup. The packaged default connects to
 the co-located RDF4J Server through the local HTTP(S) listener’s loopback address.
 
+Workbench verifies CSRF tokens and request origins by default. To turn off both checks, start the JVM hosting
+Workbench with `-Dorg.eclipse.rdf4j.workbench.csrf.disabled=true`. Workbench then accepts requests without a CSRF
+token, including cross-origin requests. The signed browser cookie still identifies the owner of queries in a
+session-free deployment, so configure the same signing key on every node.
+
 Set `cancellation.max-attempts` in the same properties file to limit how many times Workbench sends a query,
 explanation or Explore cancellation while the page is open. The default is 50 total attempts. A value of 1 sends
 the cancellation once. Browser connection reuse can direct multiple attempts to the same node.
