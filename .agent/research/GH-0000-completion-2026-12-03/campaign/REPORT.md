@@ -53,7 +53,8 @@ Every arm returned the same bag of rows for every query it finished (about 2,000
 Reading the table:
 
 - **No arm of the branch finishes more queries than stock.** At the larger size stock times out on 22 or 23 of
-  120; the branch's default on 22, 23 and 28.
+  120; the branch's default on 22, 23 and 28. On the ordinary engine the branch finishes one query that stock does
+  not and loses six that stock finishes.
 - **Planning.** Stock plans in about 1 ms. The branch's default takes 20 ms on the small graph and 110 to 120 ms
   on the larger one at the median, 0.3 to 1 s at the 95th percentile, and up to 2.2 s: a query that returns 5 rows
   in 4 ms on stock was planned for 2.2 s. Without any search the branch still takes 11 to 34 ms.
@@ -64,7 +65,8 @@ Reading the table:
 - **A ceiling on planning time** takes the tail away (2.2 s to 0.17 s) and makes repeats worse (planning 57 ms
   instead of 2.7): a search that was stopped is taken up again by every later execution.
 - **More search does not pay here.** Exact search is slower than the default at first execution by its planning
-  time and no faster on repeats (5.9 against 6.8 on the larger ordinary arm, 10.9 against 4.3 on the small one).
+  time; on repeats it is slightly better on the larger ordinary arm (5.9 against 6.8 times stock) and much worse
+  on the small one (10.9 against 4.3).
 
 ## Where the time goes
 
@@ -92,9 +94,9 @@ Queries whose plan no optimizer can change (a scan, a lookup, a count), repeats,
 
 ## What it means for the default
 
-On this workload the branch's planner is not a better default than stock's on any engine or size: it finds no plan
-that finishes a query stock does not finish, and it charges 20 to 120 ms of planning to queries that stock plans in
-one. The comparison says nothing about the query shapes it does not contain.
+On this workload the branch's planner is not a better default than stock's on any engine or size: it does not
+finish more queries, and it charges 20 to 120 ms of planning to queries that stock plans in one. One thing it does
+better here: the count on the adjacency engine (1.9 ms against 4.2). The comparison says nothing about the query shapes it does not contain.
 
 What would have to change before the question is worth asking again, in the order the numbers suggest:
 

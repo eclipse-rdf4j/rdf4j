@@ -9371,9 +9371,9 @@ or loosened. Workspace `ten`, 4 GB heap, Sonnet subagents on narrow clusters und
       OPTIONAL), the guard-less graph slot, IR aggregate route counters and FILTER feedback,
       feedback before provider publication, format-6 fixtures, golden digests, legacy predicate
       domain, flaky cases.
-- [ ] M6. One record per physical candidate: offered, priced, retained, bound, opened, with the
+- [x] M6. One record per physical candidate: offered, priced, retained, bound, opened, with the
       reason at the step where it stopped, readable from the explanation.
-- [ ] M7. Attributed comparison (review, piece 2): stock RDF4J, a matched greedy search, the bounded
+- [x] M7. Attributed comparison (review, piece 2): stock RDF4J, a matched greedy search, the bounded
       search and exact search over the same candidates; estimates, enumeration and cost varied one
       at a time; planning, first row and full drain timed separately; rows checked independently.
 - [ ] M8. The three join-search remainders: the Frontier estimate for continued recipes (44% of
@@ -9510,7 +9510,31 @@ query. Against upstream main (`fcef900358`):
   execution, not planning: either the plan differs or a row costs more. Not attributed yet.
 
 These are numbers from a shared machine and a tiny store, and the ordinary engine is not what the
-branch was built for. The native engines and a store 25 times the size are running.
+branch was built for.
+
+M7 and M9, the whole campaign: three engines, two sizes (4 and 106 thousand statements), stock and
+four arms of the branch; report with the table in
+`.agent/research/GH-0000-completion-2026-12-03/campaign/REPORT.md`. The first numbers hold everywhere:
+
+- Every arm returns the same bags (about 2,000 executions compared).
+- No arm of the branch finishes more queries than stock (22 or 23 timeouts of 120 at the larger
+  size for stock; 22, 23 and 28 for the branch's default).
+- The default mode is slower at first execution on 86 to 117 of 120 queries and faster on at most 2:
+  5.5 to 12 times in the geometric mean. Planning is 20 to 120 ms at the median where stock needs
+  one, and reached 2.2 s for a query that runs 4 ms: the allowance follows the incumbent's estimate.
+- Repeats are 1.8 to 2.7 times slower on the native engines and 4.3 to 6.8 times on the ordinary one.
+- Queries with one possible plan separate planner from evaluator: the ordinary evaluator of this
+  branch spends 2.2 to 2.6 times stock's time per row; the native engines scan on par and lose 1 to
+  1.5 ms per query on the plan cache path.
+- A 20 ms ceiling on planning removes the tail and makes repeats worse (57 ms of planning instead
+  of 2.7), because every repeat continues the stopped search.
+
+M9's recommendation follows from it: on basic graph patterns the branch's planner should not be
+the default as it stands, on any of the three engines. The report lists what has to change first
+(planning cost by one to two orders of magnitude, an allowance that does not follow the estimate, a
+stopped search that repeats do not continue, the per-row cost of the ordinary evaluator) and what
+the campaign does not cover (OPTIONAL, paths, aggregates, ORDER BY with LIMIT, a real graph, a
+quiet machine). The second half of M9, the qualification on those shapes, was not run.
 
 (more as the milestones land)
 
