@@ -26,6 +26,13 @@ export class IndexedGraphGl {
   private hasColors = false;
   private count = 0;
   private edgeCount = 0;
+  /** How many of the element indices, from the start, are links drawn at full strength; the rest are drawn faint. */
+  private strongEdges = 0;
+  /** Bundled links: straight pieces, two vertices each, the strong ones first. */
+  private curvePosition: WebGLBuffer;
+  private curveOrigin: WebGLBuffer;
+  private curveVertices = 0;
+  private strongCurveVertices = 0;
   private elementType: number;
   readonly stats = { uploads: 0, uploadedBytes: 0, draws: 0 };
   constructor(gl: WebGLRenderingContext) {
@@ -60,12 +67,15 @@ export class IndexedGraphGl {
     this.origin = gl.createBuffer()!;
     this.elements = gl.createBuffer()!;
     this.colors = gl.createBuffer()!;
+    this.curvePosition = gl.createBuffer()!;
+    this.curveOrigin = gl.createBuffer()!;
     this.elementType = gl.UNSIGNED_SHORT;
   }
   upload(scene: GraphScene, origins: Float32Array = scene.positions) {
     const gl = this.gl;
     this.count = scene.graph.nodes.length;
-    this.edgeCount = scene.solidEdges.length;
+    this.edgeCount = this.strongEdges = scene.solidEdges.length;
+    this.curveVertices = this.strongCurveVertices = 0;
     let elements: Uint16Array | Uint32Array;
     if (this.count <= 65535) {
       elements = new Uint16Array(scene.solidEdges);
@@ -88,6 +98,32 @@ export class IndexedGraphGl {
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.STATIC_DRAW);
     this.stats.uploadedBytes += elements.byteLength;
     this.stats.uploads++;
+  }
+  /**
+   * Replaces the links drawn straight (node pairs, after `upload`): the first `strong` indices at full strength, the
+   * rest faint.
+   */
+  links(pairs: Uint32Array, strong: number) {
+    const gl = this.gl, elements = this.elementType === gl.UNSIGNED_SHORT ? new Uint16Array(pairs) : pairs;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.elements);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, elements, gl.STATIC_DRAW);
+    this.edgeCount = pairs.length;
+    this.strongEdges = strong;
+    this.stats.uploadedBytes += elements.byteLength;
+  }
+  /**
+   * Sets the links drawn as curves: straight pieces of two points each (x, y, x, y), where they end and where they
+   * start a transition from, the first `strong` points at full strength.
+   */
+  curves(position: Float32Array, origin: Float32Array, strong: number) {
+    const gl = this.gl;
+    for (const [buffer, data] of [[this.curvePosition, position], [this.curveOrigin, origin]] as const) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+      this.stats.uploadedBytes += data.byteLength;
+    }
+    this.curveVertices = position.length / 2;
+    this.strongCurveVertices = strong;
   }
   /** Sets the node colours (four floats per node, in node order); an empty array goes back to the uniform colour. */
   colorize(colors: Float32Array) {
@@ -113,7 +149,7 @@ export class IndexedGraphGl {
     height: number,
     dpr: number,
     progress = 1,
-    colors: { edge: [number, number, number, number]; node: [number, number, number, number] } = {
+    colors: { edge: [number, number, number, number]; faint?: [number, number, number, number]; node: [number, number, number, number] } = {
       edge: [0.32, 0.57, 0.65, 0.26],
       node: [0.48, 0.87, 0.8, 0.85],
     },
@@ -124,15 +160,15 @@ export class IndexedGraphGl {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.program);
-    for (const [buffer, name] of [
-      [this.position, "position"],
-      [this.origin, "origin"],
-    ] as const) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-      const location = gl.getAttribLocation(this.program, name);
-      gl.enableVertexAttribArray(location);
-      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
-    }
+    const points = (position: WebGLBuffer, origin: WebGLBuffer) => {
+      for (const [buffer, name] of [[position, "position"], [origin, "origin"]] as const) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        const location = gl.getAttribLocation(this.program, name);
+        gl.enableVertexAttribArray(location);
+        gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+      }
+    };
+    points(this.position, this.origin);
     const colorLocation = gl.getAttribLocation(this.program, "vertexColor");
     if (this.hasColors && colorLocation >= 0) {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.colors);
@@ -151,9 +187,26 @@ export class IndexedGraphGl {
     // Straight shader colours produce a premultiplied canvas; opacity must not be multiplied by itself.
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.uniform1f(u("points"), 0);
+    const faint = colors.faint ?? colors.edge;
     gl.uniform4f(u("color"), ...colors.edge);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.elements);
-    gl.drawElements(gl.LINES, this.edgeCount, this.elementType, 0);
+    gl.drawElements(gl.LINES, this.strongEdges, this.elementType, 0);
+    if (this.edgeCount > this.strongEdges) {
+      gl.uniform4f(u("color"), ...faint);
+      gl.drawElements(gl.LINES, this.edgeCount - this.strongEdges, this.elementType,
+        this.strongEdges * (this.elementType === gl.UNSIGNED_SHORT ? 2 : 4));
+    }
+    if (this.curveVertices) {
+      // The node colours are one per node: there are more curve points than that, and lines take the uniform colour.
+      if (colorLocation >= 0) gl.disableVertexAttribArray(colorLocation);
+      points(this.curvePosition, this.curveOrigin);
+      gl.uniform4f(u("color"), ...colors.edge);
+      gl.drawArrays(gl.LINES, 0, this.strongCurveVertices);
+      gl.uniform4f(u("color"), ...faint);
+      gl.drawArrays(gl.LINES, this.strongCurveVertices, this.curveVertices - this.strongCurveVertices);
+      points(this.position, this.origin);
+      if (this.hasColors && colorLocation >= 0) gl.enableVertexAttribArray(colorLocation);
+    }
     gl.uniform1f(u("points"), 1);
     gl.uniform4f(u("color"), ...colors.node);
     gl.drawArrays(gl.POINTS, 0, this.count);
@@ -165,6 +218,8 @@ export class IndexedGraphGl {
     gl.deleteBuffer(this.origin);
     gl.deleteBuffer(this.elements);
     gl.deleteBuffer(this.colors);
+    gl.deleteBuffer(this.curvePosition);
+    gl.deleteBuffer(this.curveOrigin);
     gl.deleteProgram(this.program);
   }
   /** Dispose, and give the context back to the browser. For a canvas that will not be drawn on again. */

@@ -74,20 +74,13 @@ test.afterAll(async () => {
 
 const id = index => NS + 'card/' + index;
 
-/** A map of `size` cards in rows of a hundred, a link from each card to the next, opened at 75 % zoom on card 0. */
-async function openMap(page, repositoryId, size) {
+/** Opens a saved workspace of these cards and links, viewed through `transform`. */
+async function openWorkspace(page, repositoryId, nodes, edges, transform) {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto(base + '/zoom.html?repository=' + repositoryId);
-    const nodes = Array.from({ length: size }, (_, index) => ({
-        id: id(index), kind: 'iri', label: 'Card ' + index, x: (index % 100) * 248, y: Math.floor(index / 100) * 132
-    }));
-    const edges = Array.from({ length: size - 1 }, (_, index) => ({
-        id: JSON.stringify([id(index), NS + 'next', id(index + 1)]),
-        source: id(index), target: id(index + 1), predicate: NS + 'next', label: 'next'
-    }));
     const workspace = JSON.stringify({
-        version: 1, graph: { revision: 1, nodes, edges }, transform: { x: 390, y: 285, k: 0.75 },
+        version: 1, graph: { revision: 1, nodes, edges }, transform,
         query: DEFAULT_QUERY, endpointId: 'rdf4j:' + repositoryId, customUrl: '', provenanceBatches: [],
         namedGroups: [], selectedNodeIds: [], focusedNodeId: null, scope: 'default', savedAt: null
     });
@@ -99,8 +92,21 @@ async function openMap(page, repositoryId, size) {
     });
     await page.getByRole('checkbox', { name: 'I understand and want to open this graph here.' }).check();
     await page.getByRole('button', { name: 'Open without saving' }).click();
-    await expect(page.locator('.graph-stats')).toHaveText(new RegExp('^' + size.toLocaleString('en') + ' nodes'));
+    await expect(page.locator('.graph-stats')).toHaveText(new RegExp('^' + nodes.length.toLocaleString('en') + ' nodes'));
     if (await tools.evaluate(element => element.parentElement.open)) await tools.press('Enter');
+}
+
+const link = (source, target) => ({
+    id: JSON.stringify([id(source), NS + 'next', id(target)]), source: id(source), target: id(target), predicate: NS + 'next', label: 'next'
+});
+
+/** A map of `size` cards in rows of a hundred, a link from each card to the next, opened at 75 % zoom on card 0. */
+async function openMap(page, repositoryId, size) {
+    const nodes = Array.from({ length: size }, (_, index) => ({
+        id: id(index), kind: 'iri', label: 'Card ' + index, x: (index % 100) * 248, y: Math.floor(index / 100) * 132
+    }));
+    await openWorkspace(page, repositoryId, nodes, Array.from({ length: size - 1 }, (_, index) => link(index, index + 1)),
+        { x: 390, y: 285, k: 0.75 });
 }
 
 const card = (page, index) => page.locator('.graph-node[data-node-id="' + id(index) + '"]');
@@ -115,10 +121,10 @@ test('a small graph zoomed far out is dots with labels, and cards again when zoo
     await card(page, 3).click();
     await expect(card(page, 3)).toHaveAttribute('aria-pressed', 'true');
 
-    // 75 % down in steps of 18 %: six presses reach 23 %, still cards; the seventh passes 20 %.
+    // 75 % down in steps of 18 %: thirteen presses reach 5.7 %, still cards; the fourteenth passes 5 %.
     const zoomOut = page.getByRole('button', { name: 'Zoom out', exact: true });
     const zoomIn = page.getByRole('button', { name: 'Zoom in', exact: true });
-    for (let press = 0; press < 6; press++) await zoomOut.click();
+    for (let press = 0; press < 13; press++) await zoomOut.click();
     await expect(page.locator('.graph-node')).toHaveCount(9);
     await zoomOut.click();
     await expect(dots(page)).toBeVisible();
@@ -126,13 +132,13 @@ test('a small graph zoomed far out is dots with labels, and cards again when zoo
     await expect(page.locator('.large-graph-hint')).toHaveText('9 nodes · Zoom in for cards');
     await expect(dots(page)).toHaveAttribute('data-renderer', 'webgl');
 
-    // Back to 23 %: between the two thresholds the view stays as it is. One more step and the cards return.
+    // Back to 5.7 %: between the two thresholds the view stays as it is. One more step and the cards return.
     await zoomIn.click();
     await expect(dots(page)).toBeVisible();
     await zoomIn.click();
     await expect(page.locator('.graph-node')).toHaveCount(9);
     await expect(dots(page)).toHaveCount(0);
-    expect(await zoom(page)).toBeGreaterThanOrEqual(0.25);
+    expect(await zoom(page)).toBeGreaterThanOrEqual(0.065);
     // What was selected still is, and its card is still open.
     await expect(card(page, 3)).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.node-details-header h3')).toHaveText('Card 3');
@@ -207,7 +213,7 @@ test('going between dots and cards many times keeps the WebGL renderer', async (
     await openMap(page, 'zoom-round-trips', 9);
     const zoomOut = page.getByRole('button', { name: 'Zoom out', exact: true });
     const zoomIn = page.getByRole('button', { name: 'Zoom in', exact: true });
-    for (let press = 0; press < 7; press++) await zoomOut.click();
+    for (let press = 0; press < 14; press++) await zoomOut.click();
     await expect(dots(page)).toBeVisible();
     for (let trip = 0; trip < 20; trip++) {
         await zoomIn.click();
@@ -217,4 +223,123 @@ test('going between dots and cards many times keeps the WebGL renderer', async (
         await zoomOut.click();
         await expect(dots(page)).toHaveAttribute('data-renderer', 'webgl');
     }
+});
+
+// Three communities: eight cards each, seven of them in a ring round the eighth, which is linked to all of them and
+// to the middle cards of the other two.
+const COMMUNITY_CENTRES = [[0, 0], [16000, 0], [8000, 12800]];
+// Far enough out for dots, and for cards.
+const COMMUNITY_VIEW = { x: 250, y: 150, k: 0.0375 };
+const COMMUNITY_CARD_VIEW = { x: 250, y: 150, k: 0.15 };
+function communities(place) {
+    const nodes = [], edges = [];
+    COMMUNITY_CENTRES.forEach((centre, group) => {
+        for (let i = 0; i < 8; i++) {
+            nodes.push({ id: id(group * 8 + i), kind: 'iri', label: 'Card ' + (group * 8 + i), ...place(centre, group, i) });
+            if (i) edges.push(link(group * 8, group * 8 + i), link(group * 8 + i, group * 8 + 1 + (i % 7)));
+        }
+        edges.push(link(group * 8, ((group + 1) % 3) * 8));
+    });
+    return { nodes, edges };
+}
+const layoutMenu = page => page.locator('.graph-explorer [aria-label="Choose graph layout"]');
+const communityToggle = page => page.locator('.graph-explorer .layout-menu').getByRole('button', { name: 'Show communities', exact: true });
+/** Communities are off until asked for: Layout, Show communities. */
+async function showCommunities(page) {
+    await layoutMenu(page).click();
+    await expect(communityToggle(page)).toHaveAttribute('aria-pressed', 'false');
+    await communityToggle(page).click();
+}
+/** Where a point of the graph is on the page, for a view through `COMMUNITY_VIEW`. */
+async function pagePoint(page, x, y) {
+    const box = await dots(page).boundingBox();
+    const scale = Math.min(box.width / 1280, box.height / 780);
+    return {
+        x: box.x + (box.width - 1280 * scale) / 2 + (x * COMMUNITY_VIEW.k + COMMUNITY_VIEW.x) * scale,
+        y: box.y + (box.height - 780 * scale) / 2 + (y * COMMUNITY_VIEW.k + COMMUNITY_VIEW.y) * scale
+    };
+}
+
+test('among the dots a community is a named region, its links to the others faint until it is pointed at', async ({ page }) => {
+    test.skip(!bundleReady(), 'build the Workbench front end first');
+    const ring = ([cx, cy], _group, i) => ({
+        x: cx + (i ? 2400 * Math.cos((i - 1) * 2 * Math.PI / 7) : 0), y: cy + (i ? 2400 * Math.sin((i - 1) * 2 * Math.PI / 7) : 0)
+    });
+    const { nodes, edges } = communities(ring);
+    await openWorkspace(page, 'zoom-communities', nodes, edges, COMMUNITY_VIEW);
+    await expect(dots(page)).toBeVisible();
+    // Not shown until asked for.
+    await expect(dots(page)).toHaveAttribute('data-communities', '0');
+    await expect(dots(page)).toHaveAttribute('data-community-regions', '0');
+    await showCommunities(page);
+    await expect(dots(page)).toHaveAttribute('data-communities', '3');
+    await expect(dots(page)).toHaveAttribute('data-community-regions', '3');
+    // Each region is named after its card with the most links: the one in the middle.
+    await expect(dots(page)).toHaveAttribute('data-community-names', 'Card 0 | Card 8 | Card 16');
+    // The three links between the middle cards are the faint ones, and the longest of them is drawn over the third.
+    await expect(dots(page)).toHaveAttribute('data-faint-links', '3');
+    await expect(dots(page)).toHaveAttribute('data-bundled-links', '1');
+
+    // Between the middle card and the ring of the second community there is no card: the pointer is in the region.
+    const inside = await pagePoint(page, 16000 + 1200 * Math.cos(Math.PI / 7), 1200 * Math.sin(Math.PI / 7));
+    await page.mouse.move(inside.x, inside.y);
+    await expect(dots(page)).toHaveAttribute('data-pointed-community', 'Card 8');
+    // Between the communities it is in none.
+    const outside = await pagePoint(page, 8000, 4800);
+    await page.mouse.move(outside.x, outside.y);
+    await expect(dots(page)).toHaveAttribute('data-pointed-community', '');
+});
+
+test('communities that the drawing mixes are not outlined', async ({ page }) => {
+    test.skip(!bundleReady(), 'build the Workbench front end first');
+    // The same cards and links, every card placed on one grid without regard to its community.
+    const mixed = (_centre, group, i) => ({ x: ((group * 8 + i) * 7 % 24 % 6) * 2800, y: Math.floor((group * 8 + i) * 7 % 24 / 6) * 2800 });
+    const { nodes, edges } = communities(mixed);
+    await openWorkspace(page, 'zoom-mixed', nodes, edges, COMMUNITY_VIEW);
+    await expect(dots(page)).toBeVisible();
+    await showCommunities(page);
+    await expect(dots(page)).toHaveAttribute('data-communities', '3');
+    await expect(dots(page)).toHaveAttribute('data-community-regions', '0');
+});
+
+test('behind cards a community is a named region too, once the Layout menu turns communities on', async ({ page }) => {
+    test.skip(!bundleReady(), 'build the Workbench front end first');
+    // The communities a quarter of the size, so that they fit the window as cards.
+    const ring = ([cx, cy], _group, i) => ({
+        x: cx / 4 + (i ? 600 * Math.cos((i - 1) * 2 * Math.PI / 7) : 0), y: cy / 4 + (i ? 600 * Math.sin((i - 1) * 2 * Math.PI / 7) : 0)
+    });
+    const { nodes, edges } = communities(ring);
+    await openWorkspace(page, 'zoom-card-communities', nodes, edges, COMMUNITY_CARD_VIEW);
+    await expect(page.locator('.graph-node')).toHaveCount(24);
+    const regions = page.locator('.community-region');
+    await expect(regions).toHaveCount(0);
+    await showCommunities(page);
+    await expect(regions).toHaveCount(3);
+    await expect(regions.locator('text')).toHaveText(['Card 0', 'Card 8', 'Card 16']);
+    // Every card of a community is within its region.
+    const outline = await regions.nth(1).locator('path').boundingBox();
+    for (let index = 8; index < 16; index++) {
+        const box = await card(page, index).boundingBox();
+        expect(box.x).toBeGreaterThanOrEqual(outline.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(outline.x + outline.width);
+        expect(box.y).toBeGreaterThanOrEqual(outline.y);
+        expect(box.y + box.height).toBeLessThanOrEqual(outline.y + outline.height);
+    }
+
+    const menu = layoutMenu(page), toggle = communityToggle(page);
+    await menu.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await toggle.click();
+    await expect(regions).toHaveCount(0);
+    // Among the dots as well: no regions, and no link is told apart by community.
+    const zoomOut = page.getByRole('button', { name: 'Zoom out', exact: true });
+    for (let press = 0; press < 7; press++) await zoomOut.click();
+    await expect(dots(page)).toBeVisible();
+    await expect(dots(page)).toHaveAttribute('data-communities', '0');
+    await expect(dots(page)).toHaveAttribute('data-faint-links', '0');
+    await menu.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await toggle.click();
+    await expect(dots(page)).toHaveAttribute('data-communities', '3');
+    await expect(dots(page)).toHaveAttribute('data-faint-links', '3');
 });

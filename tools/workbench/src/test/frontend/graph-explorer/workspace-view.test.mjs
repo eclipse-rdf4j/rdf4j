@@ -16,7 +16,7 @@ import test from "node:test";
 import { encodeWorkspace } from "../../../main/frontend/graph-explorer/workspace-format.ts";
 import { parseWorkspacePayload, recoverWorkspacePayload } from "../../../main/frontend/graph-explorer/workspace.ts";
 import { VIEW_MODES } from "../../../main/frontend/graph-explorer/explorer-types.ts";
-import { readDisplayPreferences, SHOW_LABELS_STORAGE_KEY, SHOW_VALUES_STORAGE_KEY } from "../../../main/frontend/graph-explorer/explorer-config.ts";
+import { readDisplayPreferences, SHOW_LABELS_STORAGE_KEY,SHOW_COMMUNITIES_STORAGE_KEY, SHOW_VALUES_STORAGE_KEY } from "../../../main/frontend/graph-explorer/explorer-config.ts";
 
 const view=()=>({version:1,showValues:false,showAllEdgeLabels:true,viewMode:"table",selectedFacetValues:[["urn:p",["urn:a"]]],
   facetModes:[["urn:p","all"]],rangeDrafts:[["urn:p",{from:"1",to:"2"}]],
@@ -97,7 +97,10 @@ test("a named group none of whose nodes is in the graph is dropped when opened; 
 
 test("old workspaces show the stored display preferences",()=>{
   const stored=new Map([[SHOW_VALUES_STORAGE_KEY,"true"],[SHOW_LABELS_STORAGE_KEY,"false"]]);
-  assert.deepEqual(readDisplayPreferences({getItem:key=>stored.get(key)??null}),{showValues:true,showAllEdgeLabels:false});
-  assert.deepEqual(readDisplayPreferences({getItem(){throw new Error("blocked");}}),{showValues:false,showAllEdgeLabels:false});
-  assert.deepEqual(readDisplayPreferences(undefined),{showValues:false,showAllEdgeLabels:false});
+  // Communities are shown once someone has turned them on.
+  assert.deepEqual(readDisplayPreferences({getItem:key=>stored.get(key)??null}),{showValues:true,showAllEdgeLabels:false,showCommunities:false});
+  assert.deepEqual(readDisplayPreferences({getItem(){throw new Error("blocked");}}),{showValues:false,showAllEdgeLabels:false,showCommunities:false});
+  assert.deepEqual(readDisplayPreferences(undefined),{showValues:false,showAllEdgeLabels:false,showCommunities:false});
+  stored.set(SHOW_COMMUNITIES_STORAGE_KEY,"true");
+  assert.equal(readDisplayPreferences({getItem:key=>stored.get(key)??null}).showCommunities,true);
 });

@@ -22,7 +22,7 @@ import { CollectionDetails } from "./collection-details.tsx";
 import { collectionContinuationQuery, COLLECTION_CONTINUATION_LIMIT } from "./collection-query.ts";
 import { collectionCanvasId, collectionSelectionInView } from "./collection-selection.ts";
 import type { RangeDraft, FilterFacet, PredicateOption, ContextMenu, ViewMode, LoadBatch, NamedGroup, GraphHistorySnapshot, LayoutIntent } from "./explorer-types.ts";
-import { INCREMENTAL_LAYOUT_DURATION, PROGRAMMATIC_NODE_MOTION_DURATION, DOUBLE_TAP_DELAY, DOUBLE_TAP_DISTANCE, TAP_MOVE_TOLERANCE, DOUBLE_TAP_ZOOM_SENSITIVITY, HISTORY_LIMIT, INTERACTIVE_TRANSFORM_COMMIT_DELAY, DEFAULT_QUERY, SHOW_VALUES_STORAGE_KEY, SHOW_LABELS_STORAGE_KEY, readDisplayPreferences, DETAILS_ITEM_LIMIT, LEGEND_TYPE_LIMIT, LABEL_WAIT_MS, FACET_LIST_LIMIT, MORE_BADGE_NODE_LIMIT, EDGE_HIT_PIXELS, QUEUED_QUERY_ROW_LIMIT, SHADOW_NODE_LIMIT, LARGE_GRAPH_NODES } from "./explorer-config.ts";
+import { INCREMENTAL_LAYOUT_DURATION, PROGRAMMATIC_NODE_MOTION_DURATION, DOUBLE_TAP_DELAY, DOUBLE_TAP_DISTANCE, TAP_MOVE_TOLERANCE, DOUBLE_TAP_ZOOM_SENSITIVITY, HISTORY_LIMIT, INTERACTIVE_TRANSFORM_COMMIT_DELAY, DEFAULT_QUERY, SHOW_VALUES_STORAGE_KEY, SHOW_LABELS_STORAGE_KEY, SHOW_COMMUNITIES_STORAGE_KEY, readDisplayPreferences, DETAILS_ITEM_LIMIT, LEGEND_TYPE_LIMIT, LABEL_WAIT_MS, FACET_LIST_LIMIT, MORE_BADGE_NODE_LIMIT, EDGE_HIT_PIXELS, QUEUED_QUERY_ROW_LIMIT, SHADOW_NODE_LIMIT, LARGE_GRAPH_NODES } from "./explorer-config.ts";
 import { ARROW_MARKER, UNTYPED_IRI_TYPE, TYPE_PALETTE, LITERAL_VISUAL, BLANK_VISUAL, LOADING_IRI_VISUAL, typeVisual, facetValueVisual, primaryNodeType, nodeVisual, nodeTypeIds } from "./graph-visuals.ts";
 import { compactTerm, setNamespaces, isSafeSparqlIri, predicateLabel, findBindingValue, bindingsToTriples, tripleEdgeId } from "./graph-terms.ts";
 import { leafClusterForNode, directNeighborIds, seedIncrementalNodes, mergeTriples, mergeResourceNodes, cloneGraph, preserveSharedNodePositions, removeGraphNodes, groupsInGraph, shortestPathInGraph, commonNeighborIds, newEdgesOf } from "./graph-operations.ts";
@@ -111,7 +111,8 @@ import {
   wheelTransform,
   isApplePlatform,
 } from "./graph-viewport";
-import { DOT_VIEW_BELOW_ZOOM, canvasDotView } from "./graph-canvas-mode.ts";
+import { canvasDotView, dotViewBelowZoom } from "./graph-canvas-mode.ts";
+import { COMMUNITY_REGION_MARGIN, cachedCommunities, communityRegions, placeRegionNames, regionOutline, type CommunityCache } from "./graph-community-regions.ts";
 import { CARD_CULL_NODES, boxInWindow, linkInWindow, rectContains, viewWorldRect } from "./graph-card-window.ts";
 import {
   sparqlNodeId,
@@ -185,6 +186,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [graph, setGraph] = useState<Graph>(() => ({ nodes: [], edges: [], revision: 0 }));
   const [showValues, setShowValues] = useState(() => readDisplayPreferences(browserStorage()).showValues);
+  const [showCommunities, setShowCommunities] = useState(() => readDisplayPreferences(browserStorage()).showCommunities);
+  const communityCacheRef = useRef<CommunityCache | null>(null);
   const [expandedCollections, setExpandedCollections] = useState<ReadonlySet<string>>(() => new Set());
   const [connectedCollections, setConnectedCollections] = useState<ReadonlySet<string>>(() => new Set());
   const collectionSettingsRef = useRef({ expandedHeads: expandedCollections, connectedHeads: connectedCollections });
@@ -1441,6 +1444,16 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     !dotView && webglAvailable && layoutIntentRef.current?.mode !== "expansion" &&
     viewMode === "graph" &&
     drawnGraph.nodes.length >= WEBGL_NODE_THRESHOLD;
+  // Behind the cards, as among the dots: a region for each community the drawing sets apart, round its cards.
+  const communityAreas = useMemo(() => {
+    if (!showCommunities || dotView || viewMode !== "graph") return [];
+    const found = (communityCacheRef.current = cachedCommunities(drawnGraph, communityCacheRef.current)).found;
+    if (!found) return [];
+    const nodes = drawnGraph.nodes;
+    return communityRegions(found, (i) => nodes[i].x ?? 0, (i) => nodes[i].y ?? 0, (i) => graphNodeSize(nodes[i]))
+      .map((region) => ({ ...region, name: nodes[found.hubs[region.community]].label }));
+  }, [showCommunities, dotView, viewMode, drawnGraph]);
+  const communityNames = useMemo(() => placeRegionNames(communityAreas, COMMUNITY_REGION_MARGIN, transform.k), [communityAreas, transform.k]);
   const namedGroupBounds = useMemo(
     () =>
       namedGroups.flatMap((group) => {
@@ -1697,7 +1710,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           return n && at ? [{...graphNodeSize(n), ...at}] : [];
         });
         const reveal = anchorAt && boxes.length ? revealBoxesIncrementally(view, anchorAt,
-          targets.get(intent.anchorId) ?? anchorAt, boxes, detailsCardInset(), dotViewRef.current ? 0 : DOT_VIEW_BELOW_ZOOM) : view;
+          targets.get(intent.anchorId) ?? anchorAt, boxes, detailsCardInset(), dotViewRef.current ? 0 : dotViewBelowZoom(drawnGraphRef.current.nodes.length)) : view;
         const moveView = view.x !== reveal.x || view.y !== reveal.y || view.k !== reveal.k;
         setIsLayoutAnimating(true);
         stopMotion = animateExpansion(origins, targets, (positions, t) => {
@@ -1879,7 +1892,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
                   revealBoxes,
                   detailsCardInset(),
                   // Showing what an expansion added never turns the cards into dots; the person's own zoom does.
-                  dotViewRef.current ? 0 : DOT_VIEW_BELOW_ZOOM,
+                  dotViewRef.current ? 0 : dotViewBelowZoom(drawnGraphRef.current.nodes.length),
                 )
               : startTransform;
           animationRunId = animateProgrammaticGraph(
@@ -4517,6 +4530,19 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 disabled: !focusedNodeId && !selectedNodeIds.size,
                 onSelect: focusReadableNode,
               },
+              {
+                label: "Show communities",
+                description: "A tinted region round nodes with many links among themselves, named after the one with the most",
+                pressed: showCommunities,
+                onSelect: () => {
+                  setShowCommunities((current) => {
+                    try {
+                      localStorage.setItem(SHOW_COMMUNITIES_STORAGE_KEY, String(!current));
+                    } catch {}
+                    return !current;
+                  });
+                },
+              },
             ]}
             toolItems={[
               {
@@ -4807,6 +4833,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
               expansionRevision={layoutIntentRef.current?.mode === "expansion" ? layoutIntentRef.current.revision : lastExpansionRef.current?.revision}
               graph={drawnGraph} transform={transform} selected={selectedNodeIds} focused={focusedNodeId}
               showLabels={showAllEdgeLabels} groups={namedGroups} arranging={isLayoutComputing} zoomOnScroll={zoomOnScroll}
+              showCommunities={showCommunities}
               onTransform={next => { transformRef.current = next; setTransform(next); }}
               onInterrupt={() => { viewportTouchedAtRef.current = performance.now(); }}
               onDragStart={() => {stopLayoutForDrag(); setIsLargeGraphDragging(true); pushHistory();}}
@@ -5158,6 +5185,15 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 </filter>
               </defs>
               <g ref={graphLayerRef} transform={`translate(${transform.x} ${transform.y}) scale(${transform.k})`}>
+                {communityAreas.map((region, i) => (
+                  <g className="community-region" key={region.community} data-community={region.name}>
+                    <path d={regionOutline(region.hull, COMMUNITY_REGION_MARGIN)} />
+                    {/* The name keeps its size on the screen whatever the zoom. */}
+                    {communityNames[i] ? (
+                      <text x={communityNames[i]!.x} y={communityNames[i]!.y} fontSize={13 / transform.k}>{communityNames[i]!.text}</text>
+                    ) : null}
+                  </g>
+                ))}
                 {namedGroupBounds.map((group) => (
                     <g className="named-group-hull" key={group.id} data-group-id={group.id}>
                       <rect

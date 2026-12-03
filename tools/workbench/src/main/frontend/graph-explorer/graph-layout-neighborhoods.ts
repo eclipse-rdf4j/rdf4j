@@ -13,7 +13,8 @@
 import {graphNodeDisplayBoxes, graphNodeFootprint, graphNodeSize} from './graph-geometry.ts';
 import {attachedFanUnits, placeAttachedFan, treeEndFans} from './graph-layout-attached-fans.ts';
 import {branchSectors} from './graph-layout-branch-geometry.ts';
-import {arrangeCommunities, refineCommunities} from './graph-layout-communities.ts';
+import {graphCommunities} from './graph-communities.ts';
+import {arrangeCommunities} from './graph-layout-communities.ts';
 import {segmentIntersectsBounds} from './graph-curve-collision.ts';
 import {placeFan, type FanPlacement, type Side, type UnitShape} from './graph-layout-fans.ts';
 import {computeGroupedLayout, layoutNeighborhoods} from './graph-layout-groups.ts';
@@ -114,13 +115,13 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
   // Ownership that puts most of the cards in one branch names no neighbourhoods: there is one, and nothing to set it
   // apart from. How well connected the cards are among themselves can still divide such a graph.
   const lopsided = Boolean(structure?.branches.some(branch => branch.cards.length > graph.nodes.length / 2));
-  const neighborhoods = (!structure || lopsided) && !structuralTree ? layoutNeighborhoods(graph, options) : undefined;
   const cohesive = (groups: number[][]) => {
     const clusters = groups.filter(group => group.length > 1);
     return clusters.length >= 2 && clusters.reduce((sum, group) => sum + group.length, 0) > graph.nodes.length / 2;
   };
-  if (!structure && !treeFans.length && !cohesive(neighborhoods?.groups ?? [])) return undefined;
-  const communities = neighborhoods && cohesive(neighborhoods.groups) ? refineCommunities(graph, neighborhoods.groups, options) : undefined;
+  const found = (!structure || lopsided) && !structuralTree ? graphCommunities(graph, options.groups) : undefined;
+  const communities = found && cohesive(found) ? found : undefined;
+  if (!structure && !treeFans.length && !communities) return undefined;
   const geometry = layoutScoreGeometry(graph, baseline, options);
   const measure = (positions: Map<string, PointerPosition>) => {
     const nodes = geometry.nodes.map(node => ({...node, ...positions.get(node.entityId)!}));
@@ -246,7 +247,7 @@ export function organizeNeighborhoods(graph: Graph, baseline: Map<string, Pointe
 
   // Cyclic and non-hierarchical graphs can still have cohesive communities. Preserve the ordinary force layout
   // when the community proposal does not provide both visible separation and a usable drawing.
-  const community = neighborhoods ?? layoutNeighborhoods(graph, options);
+  const community = layoutNeighborhoods(graph, options);
   if (!cohesive(community.groups)) return undefined;
   const grouped = computeGroupedLayout(graph, options, community);
   return grouped && select(community.groups, [grouped.positions], false);

@@ -15,21 +15,37 @@
  */
 import { LARGE_GRAPH_NODES } from "./explorer-config.ts";
 
-/** Below this zoom the nodes are dots: a card's 12-unit text is then under two and a half pixels of a 1280-wide canvas. */
-export const DOT_VIEW_BELOW_ZOOM = 0.2;
+/**
+ * Below this zoom the nodes are dots. A card is then a mark some ten pixels wide on a 1280-wide canvas: its text has
+ * been too small to read for a while, but down to here its shape and colour still say what it is and what it is next
+ * to, and a graph of a few hundred cards fits the window as cards.
+ */
+export const DOT_VIEW_BELOW_ZOOM = 0.05;
 /** From this zoom the nodes are cards again. Between the two the view stays as it is, so it does not flicker. */
-export const CARD_VIEW_FROM_ZOOM = 0.25;
+export const CARD_VIEW_FROM_ZOOM = 0.065;
+/**
+ * A graph of more than this many drawn nodes becomes dots sooner, below `MANY_CARDS_DOT_VIEW_BELOW_ZOOM`: far out all
+ * of its cards are in view at once, and with 1,000 to 2,000 of them in the document a pan took 60 to 220 ms for each
+ * move of the pointer. At 20 % zoom about 900 cards are in the document at most, which is this number.
+ */
+export const FAR_CARD_NODE_LIMIT = 900;
+export const MANY_CARDS_DOT_VIEW_BELOW_ZOOM = 0.2;
+export const MANY_CARDS_CARD_VIEW_FROM_ZOOM = 0.25;
 /**
  * Above this many drawn nodes the canvas shows dots at every zoom: the geometry of the links (lanes, ports, curves,
  * label places) is still computed for the whole graph on each change, which a drag makes on every pointer move.
  */
 export const CARD_VIEW_NODE_LIMIT = 2000;
 
-/** Dots (true) or cards for a zoom, given what is shown now. */
-export function dotViewFor(previous: boolean, zoom: number): boolean {
+/** The zoom below which a graph of `drawnNodes` nodes is dots. */
+export const dotViewBelowZoom = (drawnNodes: number) =>
+  drawnNodes > FAR_CARD_NODE_LIMIT ? MANY_CARDS_DOT_VIEW_BELOW_ZOOM : DOT_VIEW_BELOW_ZOOM;
+
+/** Dots (true) or cards for a zoom, given what is shown now and how many nodes are drawn. */
+export function dotViewFor(previous: boolean, zoom: number, drawnNodes = 0): boolean {
   if (!Number.isFinite(zoom)) return previous;
-  if (zoom < DOT_VIEW_BELOW_ZOOM) return true;
-  if (zoom >= CARD_VIEW_FROM_ZOOM) return false;
+  if (zoom < dotViewBelowZoom(drawnNodes)) return true;
+  if (zoom >= (drawnNodes > FAR_CARD_NODE_LIMIT ? MANY_CARDS_CARD_VIEW_FROM_ZOOM : CARD_VIEW_FROM_ZOOM)) return false;
   return previous;
 }
 
@@ -51,5 +67,5 @@ export type CanvasView = {
 export function canvasDotView({ previous, zoom, drawnNodes, hold, awaitingLayout }: CanvasView): boolean {
   if (drawnNodes > CARD_VIEW_NODE_LIMIT) return true;
   if (awaitingLayout && drawnNodes >= LARGE_GRAPH_NODES) return true;
-  return hold ? previous : dotViewFor(previous, zoom);
+  return hold ? previous : dotViewFor(previous, zoom, drawnNodes);
 }

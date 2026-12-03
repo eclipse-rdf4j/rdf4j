@@ -19,7 +19,7 @@ test('a local expansion frame moves only its changed indexed canvas cards and th
   const graph = {revision: 3, nodes, edges: [{id: 'edge', source: '7', target: '9', label: 'p', predicate: 'p'}]};
   const scene = new GraphScene(graph), moved = [];
   const view = Object.assign(Object.create(CanvasGraph.prototype), {scene, origins: null, frame: 0, draw: () => {},
-    gl: {move: index => moved.push(index)}});
+    bundled: [], gl: {move: index => moved.push(index)}});
   view.expansionFrame(3, new Map([['7', {x: 102.5, y: 17}]]));
   assert.equal(scene.positions[14], 102.5, 'renderer did not show the interpolated expansion position');
   assert.equal(scene.positions[18], 90);

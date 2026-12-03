@@ -72,6 +72,9 @@
   --graph-explorer-canvas-label-plate: rgba(255, 255, 255, 0.92);
   --graph-explorer-canvas-group: #a98426aa;
   --graph-explorer-canvas-group-label: #7a5e12;
+  --graph-explorer-canvas-community: rgba(90, 139, 146, 0.09);
+  --graph-explorer-canvas-community-outline: rgba(90, 139, 146, 0.45);
+  --graph-explorer-canvas-community-label: #2f5b62;
   --graph-explorer-canvas-edge-detail: #5a8b92;
   --graph-explorer-canvas-literal: #a98426;
   --graph-explorer-canvas-iri: #1f8f86;
@@ -121,6 +124,9 @@ html[data-theme="dark"] .graph-explorer {
   --graph-explorer-canvas-label-plate: rgba(17, 26, 29, 0.92);
   --graph-explorer-canvas-group: #cfb78688;
   --graph-explorer-canvas-group-label: #dfc693;
+  --graph-explorer-canvas-community: rgba(135, 185, 190, 0.09);
+  --graph-explorer-canvas-community-outline: rgba(135, 185, 190, 0.4);
+  --graph-explorer-canvas-community-label: #a9d3d7;
   --graph-explorer-canvas-edge-detail: #87b9be;
   --graph-explorer-canvas-literal: #d9b875;
   --graph-explorer-canvas-iri: #87d9c9;
@@ -3208,6 +3214,23 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 .graph-explorer .graph-canvas .edge.collection-membership path {
   stroke-dasharray: 4 3;
   marker-end: none;
+}
+
+.graph-explorer .community-region {
+  pointer-events: none;
+}
+
+.graph-explorer .community-region path {
+  fill: var(--graph-explorer-canvas-community);
+  stroke: var(--graph-explorer-canvas-community-outline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.graph-explorer .community-region text {
+  fill: var(--graph-explorer-canvas-community-label);
+  font-weight: 600;
+  text-anchor: middle;
 }
 
 .graph-explorer .named-group-hull rect {

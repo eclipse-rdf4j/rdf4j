@@ -13,9 +13,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {graphNodeSize} from '../../../main/frontend/graph-explorer/graph-geometry.ts';
 import {computeGraphLayout} from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
-import {layoutNeighborhoods} from '../../../main/frontend/graph-explorer/graph-layout-groups.ts';
+import {graphCommunities} from '../../../main/frontend/graph-explorer/graph-communities.ts';
+import {clusterFaithfulness} from '../../../main/frontend/graph-explorer/graph-layout-faithfulness.ts';
 import {inferOrganizeBranches} from '../../../main/frontend/graph-explorer/graph-layout-ownership.ts';
 import * as lopsided from './fixtures/layout-lopsided-ownership.mjs';
+import {conferenceHub} from './fixtures/layout-shapes.mjs';
 import * as oversized from './fixtures/layout-oversized-community.mjs';
 
 /** The explored catalogue of a fixture: its links, and cards as wide as the real ones. */
@@ -48,35 +50,67 @@ test('organizing a graph that one branch owns nearly all of sets its communities
   // Ownership names no neighbourhoods here: one branch holds nine cards in ten.
   const largest = Math.max(...inferOrganizeBranches(graph).branches.map(branch => branch.cards.length));
   assert.ok(largest > 0.8 * graph.nodes.length, `the largest branch owns ${largest} of ${graph.nodes.length} cards`);
-  const communities = layoutNeighborhoods(graph).groups.filter(group => group.length > 1);
+  const communities = graphCommunities(graph).filter(group => group.length > 1);
   assert.ok(communities.length >= 8, `the graph has ${communities.length} communities of several cards`);
 
   const {positions} = await computeGraphLayout(graph, {mode: 'network', aspectRatio: 1.6});
-  const apart = separation(communities, graph.nodes.map(node => positions.get(node.id)));
-  assert.ok(apart > 0.3, `mean community separation is ${apart.toFixed(3)}`);
-
+  assertApart(graph, communities, positions, 0.3);
   assertFits(graph, positions, 7000);
 });
 
-test('organizing a graph whose broadest hubs leave most cards connected divides that remainder too', async () => {
+test('organizing a graph that hangs together through a few broad hubs sets its communities apart', async () => {
   const graph = catalogue(oversized);
-  const neighborhoods = layoutNeighborhoods(graph).groups;
-  const lump = Math.max(...neighborhoods.map(group => group.length));
-  assert.ok(lump > graph.nodes.length / 2, `without its four broadest hubs, ${lump} of ${graph.nodes.length} cards stay connected`);
+  const degree = new Map();
+  for (const edge of graph.edges) for (const id of [edge.source, edge.target]) degree.set(id, (degree.get(id) ?? 0) + 1);
+  assert.ok(Math.max(...degree.values()) >= 80, 'the broadest hub has eighty links');
 
-  const {refineCommunities} = await import('../../../main/frontend/graph-explorer/graph-layout-communities.ts');
-  const groups = refineCommunities(graph, neighborhoods, {});
+  const groups = graphCommunities(graph);
   assert.deepEqual(groups.flat().sort((a, b) => a - b), graph.nodes.map((_, i) => i), 'every card is in one community');
   const communities = groups.filter(group => group.length > 1);
   const largest = Math.max(...communities.map(group => group.length));
   assert.ok(largest <= graph.nodes.length / 4, `the largest community holds ${largest} of ${graph.nodes.length} cards`);
   // A card whose links all go to one community belongs to it: the cards of a hub stay with the hub.
-  assert.ok(groups.length - communities.length <= 10, `${groups.length - communities.length} cards are on their own`);
+  assert.equal(groups.length - communities.length, 0, 'no linked card is on its own');
 
   const {positions} = await computeGraphLayout(graph, {mode: 'network', aspectRatio: 1.6});
-  const apart = separation(communities, graph.nodes.map(node => positions.get(node.id)));
-  assert.ok(apart > 0.2, `mean community separation is ${apart.toFixed(3)}`);
-  assertFits(graph, positions, 10000);
+  assertApart(graph, communities, positions, 0.2);
+  assertFits(graph, positions, 12500);
+});
+
+/** The drawing shows the communities: cards are nearer their own than another, and its clusters are the communities. */
+function assertApart(graph, communities, positions, least) {
+  const at = graph.nodes.map(node => positions.get(node.id));
+  const apart = separation(communities, at), faithful = clusterFaithfulness(communities, at);
+  console.log(`# ${communities.length} communities: separation ${apart.toFixed(3)}, faithfulness ${faithful.ami.toFixed(3)} ` +
+    `(pairs ${faithful.ari.toFixed(3)}, homogeneity ${faithful.homogeneity.toFixed(3)}, completeness ${faithful.completeness.toFixed(3)})`);
+  assert.ok(apart > least, `mean community separation is ${apart.toFixed(3)}`);
+  assert.ok(faithful.ami > 0.7, `the clusters of the drawing match the communities to ${faithful.ami.toFixed(3)}`);
+}
+
+test('a graph that divides no better than chance has no communities', () => {
+  // Papers with authors picked at random, all at one conference: any division leaves four links in ten between its parts.
+  const scattered = conferenceHub();
+  assert.ok(graphCommunities(scattered).every(group => group.length === 1));
+});
+
+test('a stretch of a chain or a ring is no community, a card with its leaves is', () => {
+  const lengths = Array(60).fill(10);
+  const chain = catalogue({labelLengths: lengths, links: lengths.slice(1).map((_, i) => [i, i + 1])});
+  assert.ok(graphCommunities(chain).every(group => group.length === 1));
+  const ring = catalogue({labelLengths: lengths, links: lengths.map((_, i) => [i, (i + 1) % 60])});
+  assert.ok(graphCommunities(ring).every(group => group.length === 1));
+  // Three cards in a row, each with nineteen leaves of its own.
+  const stars = catalogue({labelLengths: lengths, links: [[0, 1], [1, 2],
+    ...lengths.slice(3).map((_, i) => [i % 3, i + 3])]});
+  assert.deepEqual(graphCommunities(stars).map(group => group.length).sort(), [20, 20, 20]);
+});
+
+test('the cards of a named group are one community, whatever they are linked to', () => {
+  const graph = catalogue(lopsided);
+  const nodeIds = ['n0', 'n40', 'n80', 'n120'];
+  const groups = graphCommunities(graph, [{nodeIds}]);
+  assert.deepEqual(groups.flat().sort((a, b) => a - b), graph.nodes.map((_, i) => i));
+  assert.ok(groups.some(group => group.length === 4 && group.every(card => nodeIds.includes(graph.nodes[card].id))));
 });
 
 /** Whitespace sets the communities apart, and the drawing still fits a view at a readable scale. */

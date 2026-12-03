@@ -17,7 +17,6 @@
  */
 import {graphNodeFootprint} from './graph-geometry.ts';
 import {computeGroupCenters, orientLayoutGroups} from './graph-layout-group-centers.ts';
-import {layoutNeighborhoods} from './graph-layout-groups.ts';
 import {separateLayoutRectangles} from './graph-layout-overlap.ts';
 import {layoutScoreGeometry} from './graph-layout-score.ts';
 import {LAYOUT_SPACING as gap} from './graph-layout-spacing.ts';
@@ -36,60 +35,6 @@ const SCALES = [0.7, 0.5, 0.35, 0.25];
 const STRETCHES = [1, 1.3, 1.7];
 /** How many arrangements are handed on, the best fitting first. */
 const KEPT = 3;
-/** A group of more than this share of the cards is not one neighbourhood: set apart, it would still be most of the knot. */
-const LARGEST_SHARE = 0.25;
-/** A group of no more cards than this can be taken in at a glance, and stays whole whatever its share of a small graph. */
-const SMALLEST_DIVIDED = 40;
-
-/**
- * The communities to set apart, from the neighbourhoods of the graph (`groups`: card indices, a card on its own a group
- * of one). Those are what stays connected without the broadest hubs of the whole graph, and in a large graph that can
- * be most of it: the hubs of such a group are narrower than the limit the whole graph sets, and it has neighbourhoods
- * of its own. A group over a quarter of the cards is therefore divided the same way, by its own measure, for as long
- * as that finds at least two groups in it. A card left on its own whose links all go to the cards of one community
- * then joins it, so the cards that hang from a hub stay with the hub and are drawn as its fan.
- */
-export function refineCommunities(graph: Graph, groups: number[][], options: LayoutOptions): number[][] {
-  const limit = Math.max(SMALLEST_DIVIDED, graph.nodes.length * LARGEST_SHARE);
-  const communities: number[][] = [];
-  const divide = (members: number[]) => {
-    if (members.length > limit) {
-      const ids = new Set(members.map(card => graph.nodes[card].id));
-      const part: Graph = {nodes: members.map(card => graph.nodes[card]),
-        edges: graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)), revision: graph.revision};
-      const inner = layoutNeighborhoods(part, options).groups;
-      if (inner.filter(group => group.length > 1).length >= 2) {
-        for (const group of inner) divide(group.map(card => members[card]));
-        return;
-      }
-    }
-    communities.push(members);
-  };
-  groups.forEach(divide);
-
-  const index = new Map(graph.nodes.map((node, card) => [node.id, card]));
-  const linked: number[][] = graph.nodes.map(() => []);
-  for (const edge of graph.edges) {
-    const a = index.get(edge.source)!, b = index.get(edge.target)!;
-    if (a !== b) { linked[a].push(b); linked[b].push(a); }
-  }
-  const owner = new Int32Array(graph.nodes.length);
-  communities.forEach((members, community) => members.forEach(card => { owner[card] = community; }));
-  // Repeated, because a hub that has gathered its own cards may itself hang from one community.
-  for (let joined = true; joined;) {
-    joined = false;
-    communities.forEach((members, community) => {
-      if (members.length !== 1) return;
-      const card = members[0], host = linked[card].length ? owner[linked[card][0]] : community;
-      if (host === community || linked[card].some(other => owner[other] !== host)) return;
-      communities[host].push(card);
-      owner[card] = host;
-      members.length = 0;
-      joined = true;
-    });
-  }
-  return communities.filter(members => members.length);
-}
 
 /**
  * Arrangements of `groups` (card indices; a card on its own is a group of one), each a position for every card of

@@ -28,7 +28,7 @@ function rendererModules() {
 		const output = ts.transpileModule(fs.readFileSync(path.join(SOURCE, name), 'utf8'), {
 			compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 }
 		}).outputText;
-		const code = output.replace(/from "\.\/([^"/]+)\.ts"/g, (_match, dependency) => {
+		const code = output.replace(/from ["']\.\/([^"'/]+)\.ts["']/g, (_match, dependency) => {
 			pending.push(`${dependency}.ts`);
 			return `from "./${dependency}.js"`;
 		});

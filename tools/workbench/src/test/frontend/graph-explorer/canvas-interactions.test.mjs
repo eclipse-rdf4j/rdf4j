@@ -342,3 +342,27 @@ test("hovering a node reports it to the tooltip sink with the pointer position, 
   assert.deepEqual(seen.at(-1), [null, 100, 100]);
   view.dispose();
 });
+
+test("with communities shown, the links of the dot view are told apart by community, and a long one follows a short way round", () => {
+  // Three groups of eight nodes round a centre node each, far apart; the centres are linked in a triangle.
+  const nodes = [], edges = [];
+  const link = (a, b) => edges.push(edge("e" + edges.length, "n" + a, "n" + b));
+  [[0, 0], [4000, 0], [2000, 3200]].forEach(([cx, cy], group) => {
+    for (let i = 0; i < 8; i++) {
+      const angle = (i - 1) * 2 * Math.PI / 7, radius = i ? 600 : 0;
+      nodes.push({ id: "n" + (group * 8 + i), kind: "iri", label: "Node " + (group * 8 + i), x: cx + radius * Math.cos(angle), y: cy + radius * Math.sin(angle) });
+      if (i) link(group * 8, group * 8 + i);
+      if (i) link(group * 8 + i, group * 8 + 1 + (i % 7));
+    }
+    link(group * 8, ((group + 1) % 3) * 8);
+  });
+  // Not unless asked for: every link is then drawn alike, and straight.
+  const plain = makeView({ nodes, edges, revision: 1 }).view.overlay.dataset;
+  assert.deepEqual([plain.communities, plain.faintLinks, plain.bundledLinks], ["0", "0", "0"]);
+  const { view } = makeView({ nodes, edges, revision: 1 }, { showCommunities: true });
+  const data = view.overlay.dataset;
+  assert.equal(data.communities, "3");
+  assert.equal(data.faintLinks, "3", "the three links between the centres");
+  // The longest side of the triangle of centres is drawn over the third centre.
+  assert.equal(data.bundledLinks, "1");
+});
