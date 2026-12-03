@@ -14,8 +14,11 @@ package org.eclipse.rdf4j.sail.base;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -36,10 +39,57 @@ import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.sail.SailException;
 import org.junit.jupiter.api.Test;
 
 class UnionSailDatasetTest {
+
+	@Test
+	void streamsMatchesFromBothBranchesIncludingRepeatedRows() {
+		SailDataset first = mock(SailDataset.class);
+		SailDataset second = mock(SailDataset.class);
+		doReturn(new CloseableIteratorIteration<>(List.of(true, true).iterator()))
+				.when(first)
+				.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		doReturn(new CloseableIteratorIteration<>(List.of(true).iterator()))
+				.when(second)
+				.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		try (SailDataset union = UnionSailDataset.getInstance(first, second);
+				var matches = union.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS)) {
+			assertEquals(List.of(true, true, true), matches.stream().toList());
+		}
+	}
+
+	@Test
+	void closesFirstCursorWhenSecondBranchDeclines() {
+		SailDataset first = mock(SailDataset.class);
+		SailDataset second = mock(SailDataset.class);
+		var cursor = mock(CloseableIteration.class);
+		doReturn(cursor).when(first).tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		try (SailDataset union = UnionSailDataset.getInstance(first, second)) {
+			assertNull(union.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS));
+			verify(cursor).close();
+		}
+	}
+
+	@Test
+	void preservesSecondBranchFailureWhenFirstCursorCloseFails() {
+		SailDataset first = mock(SailDataset.class);
+		SailDataset second = mock(SailDataset.class);
+		var cursor = mock(CloseableIteration.class);
+		var openFailure = new SailException("open");
+		var closeFailure = new SailException("close");
+		doReturn(cursor).when(first).tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		doThrow(openFailure).when(second).tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS);
+		doThrow(closeFailure).when(cursor).close();
+		try (SailDataset union = UnionSailDataset.getInstance(first, second)) {
+			assertSame(openFailure, assertThrows(SailException.class,
+					() -> union.tryGetStatementMatches(RDFS.CLASS, RDF.TYPE, RDFS.CLASS)));
+			assertEquals(List.of(closeFailure), List.of(openFailure.getSuppressed()));
+		}
+	}
 
 	@Test
 	void overlappingContextIdsAreReturnedOnce() {
