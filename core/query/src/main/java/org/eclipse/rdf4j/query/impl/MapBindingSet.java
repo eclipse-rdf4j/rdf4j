@@ -13,10 +13,12 @@
 package org.eclipse.rdf4j.query.impl;
 
 import java.io.Serializable;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -33,6 +35,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 public class MapBindingSet extends AbstractBindingSet implements MutableBindingSet {
 
 	private static final long serialVersionUID = -8857324525220429607L;
+	private static final Binding[] EXPANDED_WITH_NEW_KEY = new Binding[0];
 
 	/**
 	 * The bindings of an ordinary binding set. Null for a compact snapshot made by a {@link CompactLayout}, which
@@ -48,6 +51,7 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	private final int projectedSize;
 	// Clearing this field publishes the individually owned, expanded map to other readers.
 	private volatile Value[] values;
+	// Cache while compact. After expansion, records that an insertion invalidated compact iterators.
 	private transient Binding[] projectedBindings;
 	private LinkedHashMap<String, Binding> expanded;
 
@@ -206,7 +210,7 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	public void addBinding(Binding binding) {
 		Map<String, Binding> map = map();
 		assert !map.containsKey(binding.getName()) : "variable already bound: " + binding.getName();
-		map.put(binding.getName(), binding);
+		putBinding(map, binding.getName(), binding);
 	}
 
 	/**
@@ -244,7 +248,88 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 
 	@Override
 	public Iterator<Binding> iterator() {
+		// Keep empty rows on the map path: even clearing an empty key-set view invalidates an iterator.
+		if (bindings == null && projectedSize != 0 && values != null) {
+			return compactIterator();
+		}
 		return map().values().iterator();
+	}
+
+	private synchronized Iterator<Binding> compactIterator() {
+		Value[] projected = values;
+		if (projected == null) {
+			return expanded.values().iterator();
+		}
+		if (projectedBindings == null) {
+			projectedBindings = new Binding[projected.length];
+		}
+		for (int i = 0; i < projected.length; i++) {
+			if (projected[i] != null && projectedBindings[i] == null) {
+				projectedBindings[i] = new SimpleBinding(layout.names[i], projected[i]);
+			}
+		}
+		return new CompactIterator(projectedBindings);
+	}
+
+	private final class CompactIterator implements Iterator<Binding> {
+		private Binding[] compactBindings;
+		private int slot;
+		private int returned;
+		private Iterator<Binding> expandedIterator;
+
+		private CompactIterator(Binding[] compactBindings) {
+			this.compactBindings = compactBindings;
+		}
+
+		@Override
+		public boolean hasNext() {
+			return expandedIterator == null ? returned < projectedSize : expandedIterator.hasNext();
+		}
+
+		@Override
+		public Binding next() {
+			if (expandedIterator != null) {
+				return expandedIterator.next();
+			}
+			if (values == null) {
+				return attachExpandedIterator().next();
+			}
+			if (returned == projectedSize) {
+				throw new NoSuchElementException();
+			}
+			Binding next;
+			do {
+				next = compactBindings[slot++];
+			} while (next == null);
+			returned++;
+			return next;
+		}
+
+		@Override
+		public void remove() {
+			if (expandedIterator == null) {
+				if (returned == 0) {
+					throw new IllegalStateException();
+				}
+				expand();
+				attachExpandedIterator();
+			}
+			expandedIterator.remove();
+		}
+
+		private Iterator<Binding> attachExpandedIterator() {
+			// A removal changes the size unless a new key was added. Replacements preserve position.
+			if (projectedBindings == EXPANDED_WITH_NEW_KEY || expanded.size() != projectedSize) {
+				throw new ConcurrentModificationException();
+			}
+			Iterator<Binding> iterator = expanded.values().iterator();
+			for (int i = 0; i < returned; i++) {
+				iterator.next();
+			}
+			compactBindings = null;
+			expandedIterator = iterator;
+			return iterator;
+		}
 	}
 
 	@Override
@@ -324,11 +409,17 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 
 	@Override
 	public void setBinding(String name, Value value) {
-		map().put(name, new SimpleBinding(name, value));
+		putBinding(map(), name, new SimpleBinding(name, value));
 	}
 
 	@Override
 	public void setBinding(Binding binding) {
-		map().put(binding.getName(), binding);
+		putBinding(map(), binding.getName(), binding);
+	}
+
+	private void putBinding(Map<String, Binding> map, String name, Binding binding) {
+		if (map.put(name, binding) == null && bindings == null) {
+			projectedBindings = EXPANDED_WITH_NEW_KEY;
+		}
 	}
 }
