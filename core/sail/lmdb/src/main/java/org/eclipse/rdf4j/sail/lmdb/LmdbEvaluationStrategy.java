@@ -94,6 +94,11 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	}
 
 	@Override
+	protected boolean supportsUnexposedTermFilterRows() {
+		return true;
+	}
+
+	@Override
 	protected Runnable fixedGraphBodyReuseValidator() {
 		return pinnedStatementSource ? statementSource.stableGraphRestrictionValidator() : null;
 	}

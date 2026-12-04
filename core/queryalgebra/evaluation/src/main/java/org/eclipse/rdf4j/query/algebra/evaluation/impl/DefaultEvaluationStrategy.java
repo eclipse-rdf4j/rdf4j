@@ -1294,8 +1294,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryEvaluationStep prepare(Filter node, QueryEvaluationContext context) throws QueryEvaluationException {
 
-		return FilterIterator.supply(node, DefaultEvaluationStrategy.this, context, evaluationStatistics,
-				node.getClass() == Filter.class && canSelectGroupMemberFields(node, context));
+		boolean standardMembers = node.getClass() == Filter.class && canSelectGroupMemberFields(node, context);
+		return FilterIterator.supply(node, this, context, evaluationStatistics, standardMembers,
+				standardMembers && supportsUnexposedTermFilterRows());
 
 	}
 
@@ -1489,6 +1490,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	@InternalUseOnly
 	protected boolean usesStandardGroupMemberCallbacks() {
 		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
+	/** Certifies that stock term tests do not expose their input rows to extension callbacks. */
+	@InternalUseOnly
+	protected boolean supportsUnexposedTermFilterRows() {
+		return false;
 	}
 
 	/**

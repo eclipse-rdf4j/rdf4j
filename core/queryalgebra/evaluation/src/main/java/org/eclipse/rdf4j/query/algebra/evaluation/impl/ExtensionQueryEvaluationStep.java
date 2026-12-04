@@ -26,20 +26,24 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ExtensionIterator;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.FilterIterator;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 public final class ExtensionQueryEvaluationStep implements QueryEvaluationStep {
 	private final QueryEvaluationStep arg;
 	private final Extension extension;
 	private final Function<BindingSet, Consumer<MutableBindingSet>> consumer;
 	private final QueryEvaluationContext context;
+	private final QueryEvaluationContext freshBindingSetFactory;
 
 	private ExtensionQueryEvaluationStep(QueryEvaluationStep arg, Extension extension,
 			Function<BindingSet, Consumer<MutableBindingSet>> consumer,
-			QueryEvaluationContext context) {
+			QueryEvaluationContext context, QueryEvaluationContext freshBindingSetFactory) {
 		this.arg = arg;
 		this.extension = extension;
 		this.consumer = consumer;
 		this.context = context;
+		this.freshBindingSetFactory = freshBindingSetFactory;
 	}
 
 	/** Compiles the assignments independently of the physical argument step. */
@@ -48,8 +52,12 @@ public final class ExtensionQueryEvaluationStep implements QueryEvaluationStep {
 		var consumer = ExtensionIterator.prepareAssignments(extension,
 				strategy,
 				context, selectGroupMemberFields);
-		return new PreparedExtension(BlankNodeEffects.of(consumer), ExtensionIterator.knownBindingReads(consumer),
-				arg -> new ExtensionQueryEvaluationStep(arg, extension, consumer, context));
+		var effects = BlankNodeEffects.of(consumer);
+		var bindingReads = ExtensionIterator.knownBindingReads(consumer);
+		var factory = effects.isEmpty() && bindingReads != null && context.getActiveGraph() == null
+				&& context.getSubstitutionBindingNames().isEmpty() ? context.freshBindingSetFactory() : null;
+		return new PreparedExtension(effects, bindingReads,
+				arg -> new ExtensionQueryEvaluationStep(arg, extension, consumer, context, factory));
 	}
 
 	record PreparedExtension(BlankNodeEffects effects, Set<String> bindingReads,
@@ -72,6 +80,12 @@ public final class ExtensionQueryEvaluationStep implements QueryEvaluationStep {
 			// result in zero bindings.
 			result = QueryEvaluationStep.EMPTY_ITERATION;
 		}
-		return new ExtensionIterator(result, consumer.apply(bs), context);
+		var setter = consumer.apply(bs);
+		if (freshBindingSetFactory != null && bs == EmptyBindingSet.getInstance()
+				&& !ScopedUnionInput.tracksClearedSiblingInputs()
+				&& FilterIterator.freshBindingSetFactory(result) == freshBindingSetFactory) {
+			return ExtensionIterator.usingOwnedRows(result, setter, context);
+		}
+		return new ExtensionIterator(result, setter, context);
 	}
 }

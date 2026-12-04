@@ -217,6 +217,25 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 		removeBinding.accept(targetBindings);
 	}
 
+	/** The ordinary compiler has proved that every delivered row is fresh and has no other observers. */
+	@InternalUseOnly
+	public static ExtensionIterator usingOwnedRows(CloseableIteration<BindingSet> rows,
+			Consumer<MutableBindingSet> setter, QueryEvaluationContext context) {
+		return new OwnedExtensionIterator(rows, setter, context);
+	}
+
+	private static final class OwnedExtensionIterator extends ExtensionIterator {
+		private OwnedExtensionIterator(CloseableIteration<BindingSet> rows, Consumer<MutableBindingSet> setter,
+				QueryEvaluationContext context) {
+			super(rows, setter, context);
+		}
+
+		@Override
+		public BindingSet convert(BindingSet sourceBindings) {
+			return super.assign((MutableBindingSet) sourceBindings);
+		}
+	}
+
 	@Override
 	public BindingSet convert(BindingSet sourceBindings) throws QueryEvaluationException {
 		MutableBindingSet targetBindings = context.createBindingSet(sourceBindings);
@@ -224,6 +243,10 @@ public class ExtensionIterator extends ConvertingIteration<BindingSet, BindingSe
 			targetBindings = GraphFrameBindings.trackClearedSiblingInputs(
 					GraphFrameBindings.preserveClearedSiblingInputs(sourceBindings, targetBindings));
 		}
+		return assign(targetBindings);
+	}
+
+	private BindingSet assign(MutableBindingSet targetBindings) {
 		setter.accept(targetBindings);
 		return targetBindings;
 	}

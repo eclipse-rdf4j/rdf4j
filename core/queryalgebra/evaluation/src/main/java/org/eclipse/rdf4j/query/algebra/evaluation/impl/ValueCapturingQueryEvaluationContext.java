@@ -157,6 +157,12 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return capturer instanceof OwnedValueCapturer owned && owned.preservesRdfTerms()
+				&& owned.canOmitUnusedStatementBindings() ? delegate.freshBindingSetFactory() : null;
+	}
+
+	@Override
 	public boolean hasTransparentBinding(String name) {
 		return delegate.hasTransparentBinding(name)
 				&& capturer instanceof OwnedValueCapturer owned && owned.preservesRdfTerms();

@@ -711,6 +711,14 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				|| iteration instanceof DirectLookupBindingSetIteration directLookup && directLookup.converter != null;
 	}
 
+	/** The stock empty-input statement converter neither retains nor reuses the row it returns. */
+	@InternalUseOnly
+	public static QueryEvaluationContext freshBindingSetFactory(CloseableIteration<BindingSet> iteration) {
+		return iteration instanceof ConvertStatementToBindingSetIterator converter
+				? converter.context.freshBindingSetFactory()
+				: null;
+	}
+
 	private CloseableIteration<BindingSet> getIteration(BindingSet bindings) {
 		final Value contextValue = getContextVar != null ? getContextVar.apply(bindings) : null;
 
