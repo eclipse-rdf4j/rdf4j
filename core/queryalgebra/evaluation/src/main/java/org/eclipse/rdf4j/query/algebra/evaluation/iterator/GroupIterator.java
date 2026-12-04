@@ -85,6 +85,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.RebindableQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil.NumericSubtotal;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
@@ -235,11 +236,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 	@Override
 	protected Iterator<BindingSet> getIterator() throws QueryEvaluationException {
 		// Custom prepared accessors can read member bindings beyond the variable named in the algebra.
-		StatementPatternQueryEvaluationStep directScan = reusableAggregateArguments != null
+		boolean selectFields = reusableAggregateArguments != null
 				&& context.allowsDirectVariableReads() && !group.isRuntimeTelemetryEnabled()
 				&& cf.getClass() == DefaultCollectionFactory.class
-				&& arguments instanceof StatementPatternQueryEvaluationStep scan ? scan : null;
-		MemberRequirements members = directScan == null ? null : new MemberRequirements();
+				&& (arguments instanceof StatementPatternQueryEvaluationStep
+						|| group.getClass() == Group.class
+								&& RebindableQueryEvaluationStep.canSelectGroupMemberFields(group.getArg(), arguments));
+		MemberRequirements members = selectFields ? new MemberRequirements() : null;
 		try (var preparation = PreparedBlankNodeExecution.prepare()) {
 			var aggregates = makeAggregates(members);
 			var keys = prepareGroupKeys();
@@ -250,7 +253,14 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			QueryEvaluationStep selectedMembers;
 			if (members != null && members.known) {
 				members.bindings.addAll(group.getGroupBindingNames());
-				selectedMembers = directScan.forGroup(group, members.bindings, parentBindings);
+				if (arguments instanceof StatementPatternQueryEvaluationStep directScan) {
+					selectedMembers = directScan.forGroup(group, members.bindings, parentBindings);
+				} else {
+					selectedMembers = members.bindings.stream().allMatch(context::hasTransparentBinding)
+							? RebindableQueryEvaluationStep.selectGroupMemberFields(group.getArg(), arguments,
+									members.bindings, parentBindings)
+							: arguments;
+				}
 			} else {
 				selectedMembers = arguments;
 			}

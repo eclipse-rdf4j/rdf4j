@@ -23,6 +23,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
@@ -80,6 +81,13 @@ public class FilterIterator extends FilterIteration<BindingSet> implements Index
 
 	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
 			QueryEvaluationContext context, EvaluationStatistics evaluationStatistics) {
+		return supply(filter, strategy, context, evaluationStatistics, false);
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
+			QueryEvaluationContext context, EvaluationStatistics evaluationStatistics,
+			boolean selectGroupMemberFields) {
 		QueryEvaluationStep fusedAssignmentJoin = supplyFilteredBindingSetAssignmentJoin(filter, strategy, context,
 				evaluationStatistics);
 		if (fusedAssignmentJoin != null) {
@@ -111,8 +119,10 @@ public class FilterIterator extends FilterIteration<BindingSet> implements Index
 				rows) -> new FilterIterator(filter, rows, ves, strategy,
 						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics,
 						allocation);
+		Set<String> bindingReads = selectGroupMemberFields ? QueryValueEvaluationStep.knownBindingReads(ves) : null;
 		QueryEvaluationStep standard = RebindableQueryEvaluationStep.unary(filter, arg,
-				child -> input -> filterRows.apply(input, child.evaluate(ScopedUnionInput.argument(filter, input))));
+				child -> input -> filterRows.apply(input, child.evaluate(ScopedUnionInput.argument(filter, input))),
+				bindingReads);
 		var restriction = effects.isEmpty() && RestrictionCompiler.enabled(strategy, context)
 				&& RestrictionCompiler.movable(condition)
 						? RestrictionCompiler.unary("filter/original-condition-input", filter, context, arg,

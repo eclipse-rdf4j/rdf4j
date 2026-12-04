@@ -11228,6 +11228,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			@Override
+			public boolean preservesRdfTerms() {
+				return true;
+			}
+
+			@Override
 			public Object replayOwnershipToken() {
 				return ValuePreparer.this.replayOwnershipToken();
 			}

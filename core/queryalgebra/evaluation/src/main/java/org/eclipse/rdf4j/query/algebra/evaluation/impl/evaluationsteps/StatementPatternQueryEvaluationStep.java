@@ -621,6 +621,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				&& canSelectFields(group.getArg()) ? selectFields(required) : this;
 	}
 
+	/** Prepare a group's private scan with the certified requirements at this statement pattern. */
+	QueryEvaluationStep forGroupMembers(TupleExpr input, Set<String> required, BindingSet bindings) {
+		return bindings == EmptyBindingSet.getInstance() && !ScopedUnionInput.tracksClearedSiblingInputs()
+				&& canSelectFields(input) ? selectFields(required) : this;
+	}
+
 	private QueryEvaluationStep selectFields(Set<String> sources) {
 		boolean omitSubject = canOmit(normalizedSubjectVar, sources);
 		boolean omitPredicate = canOmit(normalizedPredicateVar, sources);

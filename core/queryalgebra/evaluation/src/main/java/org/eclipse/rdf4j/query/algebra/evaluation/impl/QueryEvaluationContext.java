@@ -199,6 +199,11 @@ public interface QueryEvaluationContext {
 		}
 
 		@Override
+		public boolean hasTransparentBinding(String name) {
+			return getClass() == Minimal.class;
+		}
+
+		@Override
 		public Comparator<Value> getComparator() {
 			return comparator;
 		}
@@ -328,6 +333,16 @@ public interface QueryEvaluationContext {
 	 */
 	@InternalUseOnly
 	default boolean canOmitUnusedStatementBindings() {
+		return false;
+	}
+
+	/**
+	 * Certifies direct reads and writes of this binding. Writes preserve the RDF term and boundness, and omitting
+	 * intermediate writes has no observable side effects. Contexts with custom binding policy remain on the ordinary
+	 * path unless they can make the same guarantee for this name.
+	 */
+	@InternalUseOnly
+	default boolean hasTransparentBinding(String name) {
 		return false;
 	}
 
