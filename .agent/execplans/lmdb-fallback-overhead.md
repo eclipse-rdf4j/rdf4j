@@ -6,9 +6,9 @@ Large SPARQL reports should take less CPU time and allocate fewer objects when b
 
 - [x] Preserve physical algorithms on separate branch.
 - [x] Extract measured same-plan overhead changes.
-- [ ] in_progress — Verify original and extracted plans match.
-- [ ] Measure full consumption on split branch.
-- [ ] Reprofile and validate subsequent overhead fixes.
+- [x] Verify original and extracted plans match.
+- [x] Measure full consumption on split branch.
+- [ ] in_progress — Reprofile and validate subsequent overhead fixes.
 
 ## Context and orientation
 
@@ -39,6 +39,10 @@ Use the repository `mvnf` runner for the smallest relevant test and then for the
 
 ## Outcomes and recovery
 
-The original measured branch and its per-fix history remain reachable. Individual overhead commits can be compared by building adjacent revisions in separate directories. Baseline and exact split verification, profiles and before/after results will be recorded here as they finish.
+Two balanced pairs of fresh JVMs compared `fcef900358` directly to the overhead core `2a3ccc1b31`. Both returned 21,600,000 rows on the 200,000-award procurement report. Counting those rows took 14.946 versus 12.021 seconds in the median, a 19.54% paired improvement. Query-thread CPU fell 19.44% and allocation fell from 20.104 to 15.286 GB. Reading all 537,393,216 bound terms took 22.514 versus 20.563 seconds, a paired improvement of 8.66%. CPU fell 8.69% and allocation fell from 52.807 to 27.860 GB. The term checksum was 4195924284927206724 for every full read.
+
+The separate physical trace on the 4,096-award fixture matched both plan fingerprints and every measured access counter. Its 181-node plan contains 18 left joins, 10 inner joins and 30 statement patterns. Each version opened 45,330 logical statement cursors and performed 54,601 range seeks and 56,374 next operations. The optimized plan and join-plan fingerprints also matched on the full 200,000-award fixture. The comparisons and per-fork timing logs are in `physical-comparison.txt`, `full-plan-comparison.txt`, `branch-match-count` and `branch-match-terms` under `/private/tmp/rdf4j-procurement-079.nSpQZD/plan-probe`.
+
+The original measured branch and its per-fix history remain reachable. Individual overhead commits can be compared by building adjacent revisions in separate directories. Record the full module verification at its exact split revision once complete.
 
 This plan was created at the branch split to measure same-plan improvements independently from physical query planning.
