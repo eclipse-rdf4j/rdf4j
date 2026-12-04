@@ -43,8 +43,10 @@ import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
+import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
 import org.eclipse.rdf4j.query.algebra.AggregateOperator;
 import org.eclipse.rdf4j.query.algebra.And;
@@ -167,6 +169,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedLongCast;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.xsd.UnsignedShortCast;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
@@ -278,6 +281,45 @@ public class QueryEvaluationUtility {
 	private static QueryExecutionPolicy activePolicy() {
 		SafetyPhase active = ACTIVE_SAFETY_PHASE.get();
 		return active == null ? CONSERVATIVE_POLICY : active.policy;
+	}
+
+	/** Whether an expression in this query can read a language tag's spelling. */
+	@InternalUseOnly
+	public static boolean observesPreservedLanguageTags(QueryModelNode root) {
+		if (activePolicy().langTagCase() != LangTagCase.PRESERVE) {
+			return false;
+		}
+		class Observer extends AbstractQueryModelVisitor<RuntimeException> {
+			private boolean found;
+
+			@Override
+			public void meet(Lang node) {
+				found = true;
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				if (!found) {
+					super.meetNode(node);
+				}
+			}
+		}
+		Observer observer = new Observer();
+		root.visit(observer);
+		return observer.found;
+	}
+
+	/** Checks the rows of a finite, optimizer-owned VALUES assignment. */
+	@InternalUseOnly
+	public static boolean containsLanguageTaggedLiteral(BindingSetAssignment assignment) {
+		for (BindingSet row : assignment.getBindingSets()) {
+			for (var binding : row) {
+				if (QueryAlgebraBindingAnalysis.containsLanguageTaggedLiteral(binding.getValue())) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**

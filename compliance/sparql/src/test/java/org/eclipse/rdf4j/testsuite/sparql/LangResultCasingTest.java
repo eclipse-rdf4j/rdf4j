@@ -61,12 +61,12 @@ class LangResultCasingTest {
 				addUppercaseLiteral(connection);
 				assertThat(select(connection, "SELECT (LANG(?v) AS ?tag) WHERE { ex:s ex:p ?v }"))
 						.singleElement()
-						.satisfies(row -> assertTag(row, "tag", "en"));
+						.satisfies(row -> assertTag(row, "tag", "EN"));
 				assertThat(select(connection, """
 						SELECT (LANG(?v) AS ?tag) WHERE {
 						  ex:s ex:p ?v FILTER(sameTerm(?v, "x"@eN))
 						}
-						""")).singleElement().satisfies(row -> assertTag(row, "tag", "en"));
+						""")).singleElement().satisfies(row -> assertTag(row, "tag", "EN"));
 			} finally {
 				repository.shutDown();
 			}
@@ -84,11 +84,11 @@ class LangResultCasingTest {
 						    ex:s ex:p ?v FILTER(sameTerm(?v, "x"@eN))
 						  } LIMIT 1 }
 						""";
-				assertThat(select(connection, "SELECT ?tag WHERE { " + constrained + " FILTER(?tag = \"EN\") }"))
-						.isEmpty();
 				assertThat(select(connection, "SELECT ?tag WHERE { " + constrained + " FILTER(?tag = \"en\") }"))
+						.isEmpty();
+				assertThat(select(connection, "SELECT ?tag WHERE { " + constrained + " FILTER(?tag = \"EN\") }"))
 						.singleElement()
-						.satisfies(row -> assertTag(row, "tag", "en"));
+						.satisfies(row -> assertTag(row, "tag", "EN"));
 				assertThat(select(connection, """
 						SELECT (COUNT(DISTINCT ?tag) AS ?count) WHERE {
 						  { SELECT (LANG(?v) AS ?tag) WHERE { ex:s ex:p ?v } }
@@ -117,11 +117,11 @@ class LangResultCasingTest {
 						""");
 				query.setBinding("api", VF.createLiteral("e", "En-Us"));
 				assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(row -> {
-					assertTag(row, "direct", "en-us");
-					assertTag(row, "constructed", "en-us");
-					assertTag(row, "bound", "en-us");
-					assertTag(row, "value", "en-us");
-					assertTag(row, "directional", "zh-hant-tw");
+					assertTag(row, "direct", "en-US");
+					assertTag(row, "constructed", "EN-us");
+					assertTag(row, "bound", "En-Us");
+					assertTag(row, "value", "eN-uS");
+					assertTag(row, "directional", "zh-Hant-TW");
 					assertTag(row, "direction", "rtl");
 				});
 			} finally {
@@ -141,7 +141,7 @@ class LangResultCasingTest {
 						SELECT (LANG(?v) AS ?tag) WHERE {
 						  GRAPH ex:graph { ex:s ex:p ?v FILTER(LANGMATCHES(LANG(?v), "EN-gb")) }
 						}
-						""")).singleElement().satisfies(row -> assertTag(row, "tag", "en-gb"));
+						""")).singleElement().satisfies(row -> assertTag(row, "tag", "en-GB"));
 			} finally {
 				repository.shutDown();
 			}
@@ -174,7 +174,7 @@ class LangResultCasingTest {
 	@ResourceLock(Resources.LOCALE)
 	Stream<DynamicTest> lowercasingIgnoresTheDefaultLocale() {
 		return eachStore(store -> {
-			var repository = repository(store);
+			var repository = repository(store, "LOWERCASE");
 			Locale previous = Locale.getDefault();
 			try (var connection = repository.getConnection()) {
 				Locale.setDefault(Locale.forLanguageTag("tr-TR"));
@@ -221,8 +221,11 @@ class LangResultCasingTest {
 		return eachStore(store -> {
 			var bcp47Repository = repository(store, "BCP47");
 			var defaultRepository = repository(store);
-			try (var bcp47 = bcp47Repository.getConnection(); var defaults = defaultRepository.getConnection()) {
-				for (var connection : List.of(bcp47, defaults)) {
+			var lowercaseRepository = repository(store, "LOWERCASE");
+			try (var bcp47 = bcp47Repository.getConnection();
+					var defaults = defaultRepository.getConnection();
+					var lowercase = lowercaseRepository.getConnection()) {
+				for (var connection : List.of(bcp47, defaults, lowercase)) {
 					connection.add(VF.createIRI("urn:lang-test:s"), VF.createIRI("urn:lang-test:p"),
 							VF.createLiteral("x", "FR-ca"));
 				}
@@ -237,13 +240,18 @@ class LangResultCasingTest {
 						.singleElement()
 						.satisfies(row -> assertTag(row, "tag", "fr-CA"));
 				assertThat(select(bcp47, projection.formatted("fr-ca"))).isEmpty();
-				assertThat(select(defaults, projection.formatted("fr-ca")))
+				assertThat(select(defaults, projection.formatted("FR-ca")))
+						.singleElement()
+						.satisfies(row -> assertTag(row, "tag", "FR-ca"));
+				assertThat(select(defaults, projection.formatted("fr-ca"))).isEmpty();
+				assertThat(select(lowercase, projection.formatted("fr-ca")))
 						.singleElement()
 						.satisfies(row -> assertTag(row, "tag", "fr-ca"));
-				assertThat(select(defaults, projection.formatted("fr-CA"))).isEmpty();
+				assertThat(select(lowercase, projection.formatted("FR-ca"))).isEmpty();
 			} finally {
 				bcp47Repository.shutDown();
 				defaultRepository.shutDown();
+				lowercaseRepository.shutDown();
 			}
 		});
 	}
@@ -258,6 +266,10 @@ class LangResultCasingTest {
 			try (var bcp47 = bcp47Repository.getConnection(); var defaults = defaultRepository.getConnection()) {
 				String query = "SELECT (LANG(?v) AS ?tag) WHERE { VALUES ?v { \"x\"@FR-ca } FILTER(LANG(?v) = \"%s\") }";
 				for (var connection : List.of(bcp47, defaults)) {
+					System.setProperty(LANG_TAG_CASE_PROPERTY, "PRESERVE");
+					assertThat(select(connection, query.formatted("FR-ca")))
+							.singleElement()
+							.satisfies(row -> assertTag(row, "tag", "FR-ca"));
 					System.setProperty(LANG_TAG_CASE_PROPERTY, "BCP47");
 					assertThat(select(connection, query.formatted("fr-CA")))
 							.singleElement()

@@ -85,8 +85,8 @@ import org.eclipse.rdf4j.sail.helpers.SlowQuerySupport;
 								"http://www.openrdf.org/config/sail/base#graphRestrictionMode" }
 )
 @ConfigProperty(
-		predicate = "tag:rdf4j.org,2023:config/sail.langTagCase", description = "Spelling returned by SPARQL LANG. LOWERCASE (default) returns fr-ca and zh-hans. BCP47 returns fr-CA and zh-Hans. The system property org.eclipse.rdf4j.query.langTagCase overrides this setting for every repository.", examples = {
-				"\"LOWERCASE\"", "\"BCP47\"" }
+		predicate = "tag:rdf4j.org,2023:config/sail.langTagCase", description = "Spelling returned by SPARQL LANG. PRESERVE (default) returns the literal's spelling, such as fr-CA or zh-hans. LOWERCASE returns fr-ca and zh-hans. BCP47 returns fr-CA and zh-Hans. The system property org.eclipse.rdf4j.query.langTagCase overrides this setting for every repository.", examples = {
+				"\"PRESERVE\"", "\"LOWERCASE\"", "\"BCP47\"" }
 )
 public abstract class BaseSailConfig extends AbstractSailImplConfig {
 
@@ -98,7 +98,7 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 	private String slowQueryLogFile;
 	private boolean experimentalQueryOptimizations;
 	private GraphJoinOptimization graphJoinOptimization = GraphJoinOptimization.AUTO;
-	private LangTagCase langTagCase = LangTagCase.LOWERCASE;
+	private LangTagCase langTagCase = LangTagCase.PRESERVE;
 
 	public LangTagCase getLangTagCase() {
 		return langTagCase;
@@ -176,7 +176,7 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 	@Override
 	public Resource export(Model graph) {
 		Resource implNode = super.export(graph);
-		if (langTagCase != LangTagCase.LOWERCASE) {
+		if (langTagCase != LangTagCase.PRESERVE) {
 			graph.add(implNode, CONFIG.Sail.langTagCase, literal(langTagCase.name()));
 		}
 		if (Configurations.useLegacyConfig()) {
@@ -247,7 +247,7 @@ public abstract class BaseSailConfig extends AbstractSailImplConfig {
 		try {
 			setLangTagCase(Configurations.getLiteralValue(graph, implNode, CONFIG.Sail.langTagCase)
 					.map(value -> LangTagCase.valueOf(value.getLabel()))
-					.orElse(LangTagCase.LOWERCASE));
+					.orElse(LangTagCase.PRESERVE));
 			Configurations.getLiteralValue(graph, implNode, CONFIG.Sail.experimentalQueryOptimizations,
 					EXPERIMENTAL_QUERY_OPTIMIZATIONS)
 					.ifPresent(value -> setExperimentalQueryOptimizations(value.booleanValue()));

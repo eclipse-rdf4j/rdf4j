@@ -175,7 +175,7 @@ public class QueryValueEvaluationStepSupplier {
 	}
 
 	public static QueryValueEvaluationStep prepareLang(QueryValueEvaluationStep arg, ValueFactory vf) {
-		return prepareLang(arg, vf, LangTagCase.LOWERCASE);
+		return prepareLang(arg, vf, LangTagCase.PRESERVE);
 	}
 
 	public static QueryValueEvaluationStep prepareLang(QueryValueEvaluationStep arg, ValueFactory vf,

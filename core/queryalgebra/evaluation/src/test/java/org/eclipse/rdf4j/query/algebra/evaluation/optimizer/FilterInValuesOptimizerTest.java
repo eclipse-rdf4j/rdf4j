@@ -33,15 +33,19 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Exists;
+import org.eclipse.rdf4j.query.algebra.Extension;
+import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TripleComponent;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
@@ -50,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
@@ -63,6 +68,9 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class FilterInValuesOptimizerTest {
 
@@ -72,6 +80,134 @@ class FilterInValuesOptimizerTest {
 	private static final IRI ENCOUNTER = VF.createIRI("urn:encounter");
 	private static final IRI OBSERVATION = VF.createIRI("urn:observation");
 	private static final IRI TYPE = VF.createIRI("urn:type");
+
+	@ParameterizedTest
+	@ValueSource(strings = { "sameTerm", "equals", "in" })
+	void filterAnchorKeepsSpellingObservedThroughAnAlias(String operation) throws Exception {
+		CountingSource source = new CountingSource();
+		source.add(VF.createIRI("urn:patient"), FLAGS, VF.createLiteral("x", "EN"));
+		Value filterValue = VF.createLiteral("x", "eN");
+		ValueExpr condition = switch (operation) {
+		case "sameTerm" -> new SameTerm(Var.of("code"), new ValueConstant(filterValue));
+		case "equals" -> new Compare(Var.of("code"), new ValueConstant(filterValue), Compare.CompareOp.EQ);
+		case "in" -> in("code", filterValue, VF.createLiteral("y", "en"));
+		default -> throw new AssertionError(operation);
+		};
+		Filter filter = new Filter(pattern("patient", FLAGS, "code"), condition);
+		Extension alias = new Extension(filter, new ExtensionElem(Var.of("code"), "aliasedCode"));
+		QueryRoot root = new QueryRoot(new Extension(alias, new ExtensionElem(new Lang(Var.of("aliasedCode")), "tag")));
+		BindingSet empty = EmptyBindingSet.getInstance();
+		assertThat(evaluate(root.clone(), empty, source)).extracting(row -> row.getValue("tag"))
+				.containsExactly(VF.createLiteral("EN"));
+
+		QueryRoot optimized = root.clone();
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(source, null);
+		strategy.optimize(optimized, new EvaluationStatistics(), empty);
+		assertThat(evaluate(optimized, empty, source)).extracting(row -> row.getValue("tag"))
+				.containsExactly(VF.createLiteral("EN"));
+
+		new FilterInValuesOptimizer().optimize(root, null, empty);
+
+		assertThat(evaluate(root, empty, source)).extracting(row -> row.getValue("tag"))
+				.containsExactly(VF.createLiteral("EN"));
+	}
+
+	@Test
+	void sameTermAliasesWithDifferentSpellingsKeepBothObservedTags() throws Exception {
+		CountingSource source = new CountingSource();
+		IRI patient = VF.createIRI("urn:patient");
+		source.add(patient, FLAGS, VF.createLiteral("x", "EN"));
+		source.add(patient, MEDICATION, VF.createLiteral("x", "eN"));
+		Join matched = new Join(pattern("patient", FLAGS, "code"), pattern("patient", MEDICATION, "medicine"));
+		Filter filter = new Filter(matched, new SameTerm(Var.of("code"), Var.of("medicine")));
+		QueryRoot root = new QueryRoot(new Extension(filter, new ExtensionElem(new Lang(Var.of("code")), "codeTag"),
+				new ExtensionElem(new Lang(Var.of("medicine")), "medicineTag")));
+		BindingSet empty = EmptyBindingSet.getInstance();
+		List<BindingSet> expected = evaluate(root.clone(), empty, source);
+		assertThat(expected).singleElement().satisfies(row -> {
+			assertThat(row.getValue("codeTag")).isEqualTo(VF.createLiteral("EN"));
+			assertThat(row.getValue("medicineTag")).isEqualTo(VF.createLiteral("eN"));
+		});
+
+		new SameTermFilterOptimizer().optimize(root, null, empty);
+
+		assertThat(evaluate(root, empty, source)).containsExactlyElementsOf(expected);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+	void fixedRdfTermCanVaryInLanguageSpelling(boolean foldConstants, boolean union) throws Exception {
+		Value first = VF.createLiteral("x", "EN");
+		Value second = VF.createLiteral("x", "eN");
+		TupleExpr rows = union ? new Union(immutableValues("code", first), immutableValues("code", second))
+				: immutableValues("code", first, second);
+		QueryRoot root = new QueryRoot(new Extension(rows, new ExtensionElem(new Lang(Var.of("code")), "tag")));
+		BindingSet empty = EmptyBindingSet.getInstance();
+		List<Value> expected = List.of(VF.createLiteral("EN"), VF.createLiteral("eN"));
+		assertThat(evaluate(root.clone(), empty)).extracting(row -> row.getValue("tag"))
+				.containsExactlyInAnyOrderElementsOf(expected);
+		QueryOptimizer optimizer = foldConstants ? new ConstantOptimizer(new DefaultEvaluationStrategy(
+				new EmptyTripleSource(), null)) : new BindingSetAssignmentInlinerOptimizer();
+
+		optimizer.optimize(root, null, empty);
+
+		assertThat(evaluate(root, empty)).extracting(row -> row.getValue("tag"))
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+	void sharedJoinBindingKeepsTheTagOfTheEmittedTerm(boolean nested, boolean fixedOnLeft) throws Exception {
+		Value first = VF.createLiteral("x", "EN");
+		Value second = VF.createLiteral("x", "eN");
+		Value other = VF.createLiteral("y", "en");
+		ValueExpr label = Var.of("code");
+		if (nested) {
+			IRI subject = VF.createIRI("urn:subject");
+			first = VF.createTripleTerm(subject, FLAGS, first);
+			second = VF.createTripleTerm(subject, FLAGS, second);
+			other = VF.createTripleTerm(subject, FLAGS, other);
+			label = new TripleComponent(label, TripleComponent.Role.OBJECT);
+		}
+		BindingSetAssignment varying = immutableValues("code", first, other);
+		BindingSetAssignment fixed = immutableValues("code", second);
+		Join join = fixedOnLeft ? new Join(fixed, varying) : new Join(varying, fixed);
+		QueryRoot root = new QueryRoot(new Extension(join, new ExtensionElem(new Lang(label), "tag")));
+		BindingSet empty = EmptyBindingSet.getInstance();
+		Value expected = VF.createLiteral(fixedOnLeft ? "eN" : "EN");
+		assertThat(evaluate(root.clone(), empty)).extracting(row -> row.getValue("tag")).containsExactly(expected);
+
+		for (QueryOptimizer optimizer : List.of(new BindingSetAssignmentInlinerOptimizer(),
+				new ConstantOptimizer(new DefaultEvaluationStrategy(new EmptyTripleSource(), null)))) {
+			QueryRoot optimized = root.clone();
+			optimizer.optimize(optimized, null, empty);
+			assertThat(evaluate(optimized, empty)).extracting(row -> row.getValue("tag"))
+					.as("%s", optimizer.getClass().getSimpleName())
+					.containsExactly(expected);
+		}
+	}
+
+	@Test
+	void nestedTripleTermsKeepDistinctObservedLanguageSpellings() throws Exception {
+		IRI subject = VF.createIRI("urn:subject");
+		Value first = VF.createTripleTerm(subject, FLAGS,
+				VF.createTripleTerm(subject, TYPE, VF.createLiteral("x", "EN")));
+		Value second = VF.createTripleTerm(subject, FLAGS,
+				VF.createTripleTerm(subject, TYPE, VF.createLiteral("x", "eN")));
+		ValueExpr nestedObject = new TripleComponent(new TripleComponent(Var.of("quoted"), TripleComponent.Role.OBJECT),
+				TripleComponent.Role.OBJECT);
+		QueryRoot root = new QueryRoot(new Extension(immutableValues("quoted", first, second),
+				new ExtensionElem(new Lang(nestedObject), "tag")));
+		BindingSet empty = EmptyBindingSet.getInstance();
+		List<Value> expected = List.of(VF.createLiteral("EN"), VF.createLiteral("eN"));
+		assertThat(evaluate(root.clone(), empty)).extracting(row -> row.getValue("tag"))
+				.containsExactlyInAnyOrderElementsOf(expected);
+
+		new BindingSetAssignmentInlinerOptimizer().optimize(root, null, empty);
+
+		assertThat(evaluate(root, empty)).extracting(row -> row.getValue("tag"))
+				.containsExactlyInAnyOrderElementsOf(expected);
+	}
 
 	@Test
 	void generatedFiniteAnchorsHaveARepeatabilityProof() {

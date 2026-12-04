@@ -43,6 +43,18 @@ import org.junit.jupiter.params.provider.EnumSource;
 class QueryExecutionPolicyTest {
 
 	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void defaultLangTagCasePreservesLiteralSpelling() {
+		withLangTagCaseProperty("", () -> {
+			String literalTag = "ZH-hANS-x-Private";
+			var casing = QueryExecutionPolicy.DEFAULT.langTagCase();
+			assertEquals("PRESERVE", casing.name());
+			assertEquals(literalTag, casing.format(literalTag));
+			assertEquals("PRESERVE", QueryExecutionPolicy.EXPERIMENTAL.langTagCase().name());
+		});
+	}
+
+	@Test
 	void langTagCaseIsIndependentOfTheOptimizationProfile() {
 		for (QueryExecutionPolicy profile : List.of(QueryExecutionPolicy.DEFAULT, QueryExecutionPolicy.EXPERIMENTAL)) {
 			var bcp47 = profile.withLangTagCase(LangTagCase.BCP47);
@@ -51,7 +63,8 @@ class QueryExecutionPolicyTest {
 					.withLangTagCase(LangTagCase.BCP47);
 			assertSame(GraphJoinOptimization.FORCE_INDEPENDENT, independent.graphJoinOptimization());
 			assertEquals(profile.experimentalQueryOptimizations(), independent.experimentalQueryOptimizations());
-			assertSame(profile, bcp47.withLangTagCase(LangTagCase.LOWERCASE));
+			assertSame(profile, bcp47.withLangTagCase(LangTagCase.PRESERVE));
+			assertSame(LangTagCase.LOWERCASE, bcp47.withLangTagCase(LangTagCase.LOWERCASE).langTagCase());
 		}
 	}
 
@@ -64,9 +77,10 @@ class QueryExecutionPolicyTest {
 			assertSame(LangTagCase.BCP47, QueryExecutionPolicy.EXPERIMENTAL.langTagCase());
 		});
 		withLangTagCaseProperty(" lowercase ", () -> assertSame(LangTagCase.LOWERCASE, bcp47.langTagCase()));
+		withLangTagCaseProperty("preserve", () -> assertSame(LangTagCase.PRESERVE, bcp47.langTagCase()));
 		withLangTagCaseProperty("", () -> assertSame(LangTagCase.BCP47, bcp47.langTagCase()));
 		// the override is not stored in the policy
-		assertSame(LangTagCase.LOWERCASE, QueryExecutionPolicy.DEFAULT.langTagCase());
+		assertSame(LangTagCase.PRESERVE, QueryExecutionPolicy.DEFAULT.langTagCase());
 		assertSame(LangTagCase.BCP47, bcp47.langTagCase());
 	}
 

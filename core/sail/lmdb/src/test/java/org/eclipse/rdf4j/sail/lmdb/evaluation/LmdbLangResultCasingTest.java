@@ -99,9 +99,85 @@ class LmdbLangResultCasingTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void langPreservesTheStoredTagRepresentationByDefault(boolean nativeEnabled, @TempDir Path dataDir) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEnabled);
+		var repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
+		try (var connection = repository.getConnection()) {
+			var vf = SimpleValueFactory.getInstance();
+			connection.add(vf.createIRI("urn:test:s"), vf.createIRI("urn:test:p"),
+					vf.createLiteral("match", "ZH-HANS"));
+			var query = connection.prepareTupleQuery("""
+					SELECT ?v (LANG(?v) AS ?tag) WHERE {
+					  ?s <urn:test:p> ?v
+					  FILTER(LANG(?v) = "zh-hans")
+					}
+					""");
+			if (nativeEnabled) {
+				assertThat(query.explain(Explanation.Level.Timed).toString())
+						.contains("plannedExecutionEngine=lmdb-native", "nativeExecutionPath=batch");
+			}
+			assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(row -> {
+				Literal stored = (Literal) row.getValue("v");
+				assertThat(stored.getLanguage()).contains("zh-hans");
+				assertThat(row.getValue("tag")).isEqualTo(vf.createLiteral(stored.getLanguage().orElseThrow()));
+			});
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, false", "true, false", "false, true", "true, true" })
+	void langKeepsTheStoredTagThroughSameTermAndIn(boolean nativeEnabled, boolean experimental,
+			@TempDir Path dataDir) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEnabled);
+		config.setExperimentalQueryOptimizations(experimental);
+		var repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
+		try (var connection = repository.getConnection()) {
+			var vf = SimpleValueFactory.getInstance();
+			var name = vf.createIRI("http://example.com/name");
+			var first = vf.createIRI("http://example.com/s1");
+			var second = vf.createIRI("http://example.com/s2");
+			connection.add(first, name, vf.createLiteral("x", "EN"));
+			connection.add(second, name, vf.createLiteral("y", "en"));
+
+			var sameTerm = connection.prepareTupleQuery("""
+					SELECT ?s (LANG(?v) AS ?tag) WHERE {
+					  ?s <http://example.com/name> ?v
+					  FILTER(sameTerm(?v, "x"@eN))
+					}
+					""");
+			var in = connection.prepareTupleQuery("""
+					SELECT ?s (LANG(?v) AS ?tag) WHERE {
+					  ?s <http://example.com/name> ?v
+					  FILTER(?v IN ("x"@eN, "y"@en))
+					}
+					""");
+			if (nativeEnabled) {
+				assertThat(sameTerm.explain(Explanation.Level.Timed).toString())
+						.contains("plannedExecutionEngine=lmdb-native", "nativeExecutionPath=batch");
+				assertThat(in.explain(Explanation.Level.Timed).toString())
+						.contains("plannedExecutionEngine=lmdb-native", "nativeExecutionPath=batch");
+			}
+			assertThat(QueryResults.asList(sameTerm.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("s")).isEqualTo(first);
+				assertThat(row.getValue("tag")).isEqualTo(vf.createLiteral("en"));
+			});
+			assertThat(QueryResults.asList(in.evaluate()))
+					.extracting(row -> row.getValue("tag"))
+					.containsExactlyInAnyOrder(vf.createLiteral("en"), vf.createLiteral("en"));
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@CsvSource({
 			"false, BCP47, LOWERCASE, zh-Hans",
 			"true, BCP47, LOWERCASE, zh-Hans",
+			"false, preserve, LOWERCASE, zh-hans",
+			"true, preserve, LOWERCASE, zh-hans",
 			"false, lowercase, BCP47, zh-hans",
 			"true, lowercase, BCP47, zh-hans" })
 	@ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -141,7 +217,7 @@ class LmdbLangResultCasingTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void langProjectsLowercaseForMixedCaseValues(boolean nativeEnabled, @TempDir Path dataDir) {
+	void langProjectsPreservedCaseByDefault(boolean nativeEnabled, @TempDir Path dataDir) {
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEnabled);
 		var repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
 		try (var connection = repository.getConnection()) {
@@ -157,14 +233,38 @@ class LmdbLangResultCasingTest {
 			var vf = SimpleValueFactory.getInstance();
 			assertThat(QueryResults.asList(query.evaluate()))
 					.extracting(row -> row.getValue("tag"))
-					.containsExactlyInAnyOrder(vf.createLiteral("zh-hant-tw"), vf.createLiteral("en-us"));
+					.containsExactlyInAnyOrder(vf.createLiteral("zh-Hant-TW"), vf.createLiteral("en-US"));
 		} finally {
 			repository.shutDown();
 		}
 	}
 
 	@ParameterizedTest
-	@CsvSource({ "LOWERCASE, zh-hant-tw", "BCP47, zh-Hant-TW" })
+	@ValueSource(booleans = { false, true })
+	void langStillLowercasesWhenExplicitlyConfigured(boolean nativeEnabled, @TempDir Path dataDir) {
+		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(nativeEnabled);
+		config.setLangTagCase(LangTagCase.LOWERCASE);
+		var repository = new SailRepository(new LmdbStore(dataDir.toFile(), config));
+		try (var connection = repository.getConnection()) {
+			var query = connection.prepareTupleQuery("""
+					SELECT (LANG("a"@zh-Hant-TW) AS ?script) (LANG("b"@en-US) AS ?region) WHERE {}
+					""");
+			if (nativeEnabled) {
+				assertThat(query.explain(Explanation.Level.Timed).toString())
+						.contains("plannedExecutionEngine=lmdb-native");
+			}
+			var vf = SimpleValueFactory.getInstance();
+			assertThat(QueryResults.asList(query.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("script")).isEqualTo(vf.createLiteral("zh-hant-tw"));
+				assertThat(row.getValue("region")).isEqualTo(vf.createLiteral("en-us"));
+			});
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "PRESERVE, zh-Hant-TW", "LOWERCASE, zh-hant-tw", "BCP47, zh-Hant-TW" })
 	void nativeLangUsesPolicyForDynamicSyntheticValues(LangTagCase casing, String expected) {
 		var input = SimpleValueFactory.getInstance().createLiteral("value", "zh-Hant-TW", Literal.BaseDirection.RTL);
 		var policy = QueryExecutionPolicy.DEFAULT.withLangTagCase(casing);

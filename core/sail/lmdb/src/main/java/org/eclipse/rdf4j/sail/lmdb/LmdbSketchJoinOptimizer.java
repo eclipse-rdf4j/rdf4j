@@ -136,7 +136,8 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 			ScopeJoinOrdering scopeOrdering = ScopeJoinOrdering.classify(tupleExpr, tripleSource, scopeJoinMode);
 			QueryAlgebraBindingAnalysis scopeBindings = scopeOrdering == null ? null
 					: QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, bindings, dataset);
-			tupleExpr.visit(new JoinVisitor(initiallyBoundVars, dataset, scopeOrdering, scopeBindings));
+			tupleExpr.visit(new JoinVisitor(initiallyBoundVars, dataset, scopeOrdering, scopeBindings,
+					QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr)));
 			new LmdbTupleExprEstimateAnnotator(statistics).annotate(tupleExpr);
 		}
 	}
@@ -153,6 +154,7 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 		private final Dataset dataset;
 		private final ScopeJoinOrdering scopeOrdering;
 		private final QueryAlgebraBindingAnalysis scopeBindings;
+		private final boolean preserveLanguageSpelling;
 		private Set<String> boundVars;
 		private List<Filter> contextualCostingFilters = List.of();
 		private double repeatedSubplanInvocations = 1.0d;
@@ -162,11 +164,12 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 		private Map<String, Double> selectedPlanSummaryDoubleMetrics = Map.of();
 
 		private JoinVisitor(Set<String> initiallyBoundVars, Dataset dataset, ScopeJoinOrdering scopeOrdering,
-				QueryAlgebraBindingAnalysis scopeBindings) {
+				QueryAlgebraBindingAnalysis scopeBindings, boolean preserveLanguageSpelling) {
 			super(trackResultSize);
 			this.dataset = dataset;
 			this.scopeOrdering = scopeOrdering;
 			this.scopeBindings = scopeBindings;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 			this.boundVars = new HashSet<>(initiallyBoundVars);
 		}
 
@@ -2155,7 +2158,7 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 			if (distributedUnion != null) {
 				return distributedUnion;
 			}
-			LmdbSmallLiteralFilterAnchors.add(collected.joinArgs, filters, outerBoundVars);
+			LmdbSmallLiteralFilterAnchors.add(collected.joinArgs, filters, outerBoundVars, preserveLanguageSpelling);
 			deduplicateEquivalentBindingSetAssignments(collected.joinArgs);
 			splitCartesianBindingSetAssignments(collected.joinArgs);
 			moveUnionIndependentFiniteSuffixAfterScopedUnion(collected.joinArgs, outerBoundVars);
@@ -2371,7 +2374,8 @@ final class LmdbSketchJoinOptimizer implements QueryOptimizer {
 				}
 				List<ValueExpr> remainingConditions = new ArrayList<>();
 				for (ValueExpr condition : LmdbJoinPlanSupport.splitConjuncts(filter.getCondition())) {
-					BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition);
+					BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition,
+							preserveLanguageSpelling);
 					if (LmdbJoinPlanSupport.isSelectiveSmallLiteralFilterAnchor(statistics, filter, condition)
 							&& LmdbJoinPlanSupport.canMaterializeSmallLiteralFilterAnchor(filter, condition, anchor)) {
 						insertSmallLiteralFilterAnchor(collected.joinArgs, filter.getArg(), anchor);

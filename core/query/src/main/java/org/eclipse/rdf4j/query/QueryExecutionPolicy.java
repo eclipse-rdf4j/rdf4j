@@ -24,8 +24,8 @@ public final class QueryExecutionPolicy {
 
 	/**
 	 * System property that overrides the configured {@link LangTagCase} of every repository in this JVM. Accepts
-	 * {@code LOWERCASE} or {@code BCP47}, ignoring case. Set it at JVM startup: queries that are already prepared keep
-	 * the spelling they were prepared with.
+	 * {@code PRESERVE}, {@code LOWERCASE}, or {@code BCP47}, ignoring case. Set it at JVM startup: queries that are
+	 * already prepared keep the spelling they were prepared with.
 	 */
 	public static final String LANG_TAG_CASE_PROPERTY = "org.eclipse.rdf4j.query.langTagCase";
 
@@ -38,11 +38,17 @@ public final class QueryExecutionPolicy {
 		/** Lowercase every subtag, e.g. {@code zh-hans} and {@code fr-ca}. */
 		LOWERCASE,
 		/** Use the BCP 47 capitalization conventions, e.g. {@code zh-Hans} and {@code fr-CA}. */
-		BCP47;
+		BCP47,
+		/** Preserve the language tag spelling from the literal, e.g. {@code zh-hans} and {@code fr-CA}. */
+		PRESERVE;
 
 		/** Formats the language tag or the empty string returned for an untagged literal. */
 		public String format(String tag) {
-			return this == BCP47 ? Literals.normalizeLanguageTagCase(tag) : tag.toLowerCase(Locale.ROOT);
+			return switch (this) {
+			case PRESERVE -> tag;
+			case LOWERCASE -> tag.toLowerCase(Locale.ROOT);
+			case BCP47 -> Literals.normalizeLanguageTagCase(tag);
+			};
 		}
 
 		/** The casing selected by {@link #LANG_TAG_CASE_PROPERTY}, or {@code null} when the property is not set. */
@@ -57,7 +63,7 @@ public final class QueryExecutionPolicy {
 				}
 			}
 			throw new IllegalArgumentException("System property " + LANG_TAG_CASE_PROPERTY
-					+ " must be LOWERCASE or BCP47, but was '" + value + "'");
+					+ " must be PRESERVE, LOWERCASE, or BCP47, but was '" + value + "'");
 		}
 	}
 
@@ -88,9 +94,9 @@ public final class QueryExecutionPolicy {
 
 	/** Standard query optimizations with automatic GRAPH join optimization. */
 	public static final QueryExecutionPolicy DEFAULT = new QueryExecutionPolicy(false, GraphJoinOptimization.AUTO,
-			LangTagCase.LOWERCASE);
+			LangTagCase.PRESERVE);
 	public static final QueryExecutionPolicy EXPERIMENTAL = new QueryExecutionPolicy(true, GraphJoinOptimization.AUTO,
-			LangTagCase.LOWERCASE);
+			LangTagCase.PRESERVE);
 
 	private final boolean experimentalQueryOptimizations;
 	private final GraphJoinOptimization graphJoinOptimization;
