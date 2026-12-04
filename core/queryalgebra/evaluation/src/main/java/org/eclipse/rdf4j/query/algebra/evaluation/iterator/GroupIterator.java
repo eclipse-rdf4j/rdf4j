@@ -483,8 +483,11 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 			var getValues = keys.getValues();
 			ToIntFunction<BindingSet> hashMaker = cf.hashOfBindingSetFuntion(getValues);
-			Function<BindingSet, Value> singleKeyAccessor = cf.getClass() == DefaultCollectionFactory.class
-					&& getValues.size() == 1 ? getValues.getFirst() : null;
+			boolean defaultFactory = cf.getClass() == DefaultCollectionFactory.class;
+			Function<BindingSet, Value> singleKeyAccessor = defaultFactory && getValues.size() == 1
+					? getValues.getFirst()
+					: null;
+			var singleAggregate = defaultFactory && aggregates.size() == 1 ? aggregates.getFirst() : null;
 			QueryExecutionContext.ReplayCheckpoint checkpoint = QueryExecutionContext.replayCheckpoint();
 			Consumer<BindingSet> addMember = row -> {
 				BindingSet keyInput = keys.groupKeyInput().apply(row);
@@ -493,10 +496,17 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 						: new SingleValueGroupKey(singleKeyAccessor.apply(keyInput), hashMaker.applyAsInt(keyInput));
 				Entry entry = entries.get(key);
 				if (entry == null) {
-					List<AggregateCollector> collectors = makeCollectors(aggregates);
-					List<Predicate<?>> predicates = new ArrayList<>(aggregates.size());
-					for (AggregatePredicateCollectorSupplier<?, ?> aggregate : aggregates) {
-						predicates.add(aggregate.makePotentialDistinctTest.get());
+					List<AggregateCollector> collectors;
+					List<Predicate<?>> predicates;
+					if (singleAggregate != null) {
+						collectors = Collections.singletonList(singleAggregate.makeAggregateCollector.get());
+						predicates = Collections.singletonList(singleAggregate.makePotentialDistinctTest.get());
+					} else {
+						collectors = makeCollectors(aggregates);
+						predicates = new ArrayList<>(aggregates.size());
+						for (AggregatePredicateCollectorSupplier<?, ?> aggregate : aggregates) {
+							predicates.add(aggregate.makePotentialDistinctTest.get());
+						}
 					}
 					entry = new Entry(keyInput, collectors, predicates);
 					entries.put(key, entry);

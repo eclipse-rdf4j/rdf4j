@@ -614,6 +614,89 @@ public class GroupIteratorTest {
 	}
 
 	@Test
+	void singleCountKeepsSeparateCollectorsAndDistinctState() {
+		IRI left = VF.createIRI("urn:count-group:left");
+		IRI right = VF.createIRI("urn:count-group:right");
+		IRI first = VF.createIRI("urn:count-value:first");
+		IRI second = VF.createIRI("urn:count-value:second");
+		List<String> names = List.of("key", "value");
+		BindingSet firstLeft = new ListBindingSet(names, left, first);
+		List<BindingSet> members = List.of(firstLeft, firstLeft, new ListBindingSet(List.of("key"), left),
+				new ListBindingSet(names, right, first), new ListBindingSet(names, right, second),
+				new ListBindingSet(List.of("key"), right));
+		assertSingleCount(members, new Count(null), left, right, "3", "3");
+		assertSingleCount(members, new Count(Var.of("value")), left, right, "2", "2");
+		assertSingleCount(members, new Count(Var.of("value"), true), left, right, "1", "2");
+		assertSingleCount(members, new Count(null, true), left, right, "2", "3");
+	}
+
+	private static void assertSingleCount(List<BindingSet> members, Count count, Value left, Value right,
+			String leftCount, String rightCount) {
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(members);
+		Group group = new Group(assignment, List.of("key"));
+		group.addGroupElement(new GroupElem("n", count));
+		List<BindingSet> output = new ArrayList<>();
+		try (var results = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF,
+				new DefaultCollectionFactory())) {
+			results.forEachRemaining(output::add);
+		}
+		var names = List.of("key", "n");
+		assertThat(output).containsExactlyInAnyOrder(
+				new ListBindingSet(names, left, VF.createLiteral(leftCount, XSD.INTEGER)),
+				new ListBindingSet(names, right, VF.createLiteral(rightCount, XSD.INTEGER)));
+	}
+
+	@Test
+	void singleCustomAggregateCreatesOneCollectorPerGroup() {
+		var collectorCount = new AtomicInteger();
+		var delegate = new FakeAggregateFunctionFactory();
+		var factory = new AggregateFunctionFactory() {
+			@Override
+			public String getIri() {
+				return "urn:test:aggregate:single-collector";
+			}
+
+			@Override
+			public AggregateFunction<SumCollector, Value> buildFunction(Function<BindingSet, Value> evaluationStep) {
+				return delegate.buildFunction(evaluationStep);
+			}
+
+			@Override
+			public SumCollector getCollector() {
+				collectorCount.incrementAndGet();
+				return delegate.getCollector();
+			}
+		};
+		CustomAggregateFunctionRegistry.getInstance().add(factory);
+		try {
+			IRI left = VF.createIRI("urn:aggregate-group:left");
+			IRI right = VF.createIRI("urn:aggregate-group:right");
+			var names = List.of("key", "value");
+			BindingSetAssignment assignment = new BindingSetAssignment();
+			assignment.setBindingSets(List.of(
+					new ListBindingSet(names, left, VF.createLiteral("2", XSD.INTEGER)),
+					new ListBindingSet(names, right, VF.createLiteral("9", XSD.INTEGER)),
+					new ListBindingSet(names, left, VF.createLiteral("3", XSD.INTEGER))));
+			Group group = new Group(assignment, List.of("key"));
+			group.addGroupElement(new GroupElem("sum",
+					new AggregateFunctionCall(List.of(Var.of("value")), factory.getIri(), false)));
+			List<BindingSet> output = new ArrayList<>();
+			try (var results = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF,
+					new DefaultCollectionFactory())) {
+				results.forEachRemaining(output::add);
+			}
+			var resultNames = List.of("key", "sum");
+			assertThat(output).containsExactlyInAnyOrder(
+					new ListBindingSet(resultNames, left, VF.createLiteral("5", XSD.INTEGER)),
+					new ListBindingSet(resultNames, right, VF.createLiteral("9", XSD.INTEGER)));
+			assertThat(collectorCount).hasValue(2);
+		} finally {
+			CustomAggregateFunctionRegistry.getInstance().remove(factory);
+		}
+	}
+
+	@Test
 	void aSingleGroupingKeyStillUsesTheCustomFactory() {
 		var createdKeys = new AtomicInteger();
 		var factory = new DefaultCollectionFactory() {
