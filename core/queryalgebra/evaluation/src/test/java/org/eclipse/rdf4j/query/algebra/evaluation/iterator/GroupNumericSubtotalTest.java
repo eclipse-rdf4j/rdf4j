@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.impl.IntegerLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil.NumericSubtotal;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
 import org.junit.jupiter.api.Test;
@@ -57,11 +59,7 @@ class GroupNumericSubtotalTest {
 
 	@Test
 	void formatsLongDecimalLabelsOncePerResult() {
-		var managementBean = ManagementFactory.getThreadMXBean();
-		assumeTrue(managementBean instanceof ThreadMXBean);
-		var allocationBean = (ThreadMXBean) managementBean;
-		assumeTrue(
-				allocationBean.isThreadAllocatedMemorySupported() && allocationBean.isThreadAllocatedMemoryEnabled());
+		var allocationBean = allocationBean();
 
 		// The number stays compact during addition. A large scale makes formatting it for each member visible in
 		// the allocation count without relying on timing, compiler inlining, or a per-object measurement.
@@ -83,6 +81,79 @@ class GroupNumericSubtotalTest {
 	}
 
 	@Test
+	void formatsLargeIntegerLabelsOncePerResult() {
+		var allocationBean = allocationBean();
+		// Long labels make eager formatting visible while the magnitude of the running integer barely grows.
+		BigInteger amount = BigInteger.TEN.pow(4096).add(BigInteger.ONE);
+		int memberCount = 256;
+		List<BindingSet> members = Collections.nCopies(memberCount, member(VALUES.createLiteral(amount)));
+		for (int warmup = 0; warmup < 3; warmup++) {
+			aggregate(VALUES, members, false);
+		}
+		long before = allocationBean.getCurrentThreadAllocatedBytes();
+		BindingSet result = aggregate(VALUES, members, false);
+		long allocated = allocationBean.getCurrentThreadAllocatedBytes() - before;
+
+		assertThat(result.getValue("sum"))
+				.isEqualTo(VALUES.createLiteral(amount.multiply(BigInteger.valueOf(memberCount))));
+		assertThat(result.getValue("avg")).isEqualTo(VALUES.createLiteral(new BigDecimal(amount)));
+		assertThat(allocated).as("allocated bytes for two integer aggregate results").isLessThan(2L * 1024 * 1024);
+	}
+
+	@Test
+	void keepsIntegerResultIdentityAndStateAcrossSumDivideAndFailedAdd() {
+		NumericSubtotal subtotal = new NumericSubtotal(VALUES);
+		subtotal.add(VALUES.createLiteral(1));
+		subtotal.add(VALUES.createLiteral(2));
+		Literal first = subtotal.sum();
+		assertThat(first).isInstanceOf(IntegerLiteral.class).isEqualTo(VALUES.createLiteral(BigInteger.valueOf(3)));
+		assertThat(first.getCoreDatatype()).isSameAs(CoreDatatype.XSD.INTEGER);
+		assertThat(subtotal.sum()).isSameAs(first);
+
+		subtotal.add(VALUES.createLiteral(4));
+		assertThatExceptionOfType(ValueExprEvaluationException.class)
+				.isThrownBy(() -> subtotal.add(VALUES.createLiteral("malformed", XSD.INTEGER)));
+		Literal average = subtotal.divide(2);
+		assertThat(average).isEqualTo(VALUES.createLiteral(new BigDecimal("3.5")));
+		assertThat(average.getCoreDatatype()).isSameAs(CoreDatatype.XSD.DECIMAL);
+		Literal sum = subtotal.sum();
+		assertThat(sum).isEqualTo(VALUES.createLiteral(BigInteger.valueOf(7)));
+		assertThat(sum.getCoreDatatype()).isSameAs(CoreDatatype.XSD.INTEGER);
+		assertThat(subtotal.sum()).isSameAs(sum);
+		assertThat(first).isEqualTo(VALUES.createLiteral(BigInteger.valueOf(3)));
+	}
+
+	@Test
+	void retainsCallbacksFromAnIntermediateBigIntegerSubclass() {
+		List<String> calls = new ArrayList<>();
+		BigInteger subclass = new BigInteger("7") {
+			@Override
+			public String toString() {
+				calls.add("format");
+				return super.toString();
+			}
+
+			@Override
+			public BigInteger add(BigInteger value) {
+				calls.add("add " + value);
+				return super.add(value);
+			}
+		};
+		Literal observed = new SimpleLiteral("7", XSD.INTEGER) {
+			@Override
+			public BigInteger integerValue() {
+				calls.add("integer");
+				return subclass;
+			}
+		};
+		List<BindingSet> members = List.of(member(observed), member(VALUES.createLiteral(2)));
+		BindingSet result = aggregate(VALUES, members, false);
+		assertThat(result.getValue("sum")).isEqualTo(VALUES.createLiteral(BigInteger.valueOf(9)));
+		assertThat(result.getValue("avg")).isEqualTo(VALUES.createLiteral(new BigDecimal("4.5")));
+		assertThat(calls).containsExactly("integer", "format", "integer", "format", "add 2", "add 2");
+	}
+
+	@Test
 	void preservesNumericTypesLexicalFormsAndArithmeticOrder() {
 		assertMatchesEager(List.of(decimal("+001.200"), decimal("-0.000"), decimal("1.20")), false);
 		assertMatchesEager(List.of(decimal("+001.200"), decimal("+001.200"), decimal("1.20"), decimal("-0.000")), true);
@@ -91,6 +162,13 @@ class GroupNumericSubtotalTest {
 		assertMatchesEager(List.of(decimal("16777217.0"), VALUES.createLiteral(-0.0f), VALUES.createLiteral(0.25d)),
 				false);
 		assertMatchesEager(List.of(VALUES.createLiteral(-0.0f), VALUES.createLiteral(-0.0d)), false);
+		BigInteger huge = BigInteger.ONE.shiftLeft(160);
+		assertMatchesEager(List.of(VALUES.createLiteral(huge), VALUES.createLiteral(huge),
+				VALUES.createLiteral(huge.negate()), VALUES.createLiteral(-3), decimal("+001.250")), true);
+		assertMatchesEager(List.of(VALUES.createLiteral(huge), VALUES.createLiteral(Long.MAX_VALUE),
+				VALUES.createLiteral(huge.negate()), VALUES.createLiteral(0.5f)), false);
+		assertMatchesEager(List.of(VALUES.createLiteral(huge), VALUES.createLiteral(huge.negate()),
+				VALUES.createLiteral(-0.0d)), false);
 		assertMatchesEager(List.of(decimal("1.000"), decimal("0.000"), decimal("0")), false);
 		assertMatchesEager(List.of(decimal("1.25"), VALUES.createLiteral(Double.POSITIVE_INFINITY),
 				VALUES.createLiteral(Float.NEGATIVE_INFINITY)), false);
@@ -161,6 +239,15 @@ class GroupNumericSubtotalTest {
 		assertThat(laterConversions).hasValue(0);
 		assertThatExceptionOfType(ValueExprEvaluationException.class)
 				.isThrownBy(() -> aggregate(VALUES, List.of(member(decimal("malformed"))), false));
+	}
+
+	private static ThreadMXBean allocationBean() {
+		var managementBean = ManagementFactory.getThreadMXBean();
+		assumeTrue(managementBean instanceof ThreadMXBean);
+		var allocationBean = (ThreadMXBean) managementBean;
+		assumeTrue(
+				allocationBean.isThreadAllocatedMemorySupported() && allocationBean.isThreadAllocatedMemoryEnabled());
+		return allocationBean;
 	}
 
 	private static void assertMatchesEager(List<Literal> inputs, boolean distinct) {

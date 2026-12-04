@@ -215,58 +215,95 @@ public class MathUtil {
 		return commonDatatype;
 	}
 
-	/** Holds a decimal aggregate subtotal without formatting an RDF literal after each addition. */
+	/** Holds integer and decimal subtotals without formatting an RDF literal after each addition. */
 	@InternalUseOnly
 	public static final class NumericSubtotal {
-		private final boolean deferDecimalFormatting;
+		private final boolean deferFormatting;
 		private Literal value;
-		private BigDecimal decimal;
+		private Number subtotal;
 
 		public NumericSubtotal(ValueFactory valueFactory) {
-			deferDecimalFormatting = valueFactory == VALUES;
+			deferFormatting = valueFactory == VALUES;
 			value = valueFactory.createLiteral("0", CoreDatatype.XSD.INTEGER);
 		}
 
 		public void add(Literal addend) {
-			if (!deferDecimalFormatting) {
+			if (!deferFormatting) {
 				value = compute(value, addend, MathOp.PLUS);
 				return;
 			}
-			CoreDatatype.XSD datatype = decimal == null ? commonDatatype(value, addend, MathOp.PLUS)
-					: determineCommonDatatype(MathOp.PLUS, CoreDatatype.XSD.DECIMAL,
-							validateNumericArgument(addend, addend.getCoreDatatype()));
-			if (datatype != CoreDatatype.XSD.DECIMAL) {
+			CoreDatatype.XSD datatype = subtotal == null ? commonDatatype(value, addend, MathOp.PLUS)
+					: determineCommonDatatype(MathOp.PLUS, subtotal instanceof BigDecimal ? CoreDatatype.XSD.DECIMAL
+							: CoreDatatype.XSD.INTEGER, validateNumericArgument(addend, addend.getCoreDatatype()));
+			if (datatype != CoreDatatype.XSD.INTEGER && datatype != CoreDatatype.XSD.DECIMAL) {
 				value = compute(sum(), addend, MathOp.PLUS, VALUES, datatype);
-				decimal = null;
+				subtotal = null;
 				return;
 			}
 			try {
-				BigDecimal left = decimal == null ? value.decimalValue() : decimal;
-				BigDecimal next = left.add(addend.decimalValue());
-				// Keep custom formatting callbacks and scale limits on the eager path.
-				if (next.getClass() == BigDecimal.class && next.scale() >= 0
-						&& (long) next.scale() + 3 <= Integer.MAX_VALUE) {
-					decimal = next;
-					value = null;
+				if (datatype == CoreDatatype.XSD.INTEGER) {
+					addInteger(addend);
 				} else {
-					value = VALUES.createLiteral(next);
-					decimal = null;
+					addDecimal(addend);
 				}
 			} catch (NumberFormatException | ArithmeticException e) {
 				throw new ValueExprEvaluationException(e);
 			}
 		}
 
+		private void addInteger(Literal addend) {
+			BigInteger left = subtotal instanceof BigInteger integer ? integer : value.integerValue();
+			BigInteger next = left.add(addend.integerValue());
+			// Adding to zero can return an operand whose formatting is an observable callback.
+			if (next != null && next.getClass() == BigInteger.class) {
+				subtotal = next;
+				value = null;
+			} else {
+				value = VALUES.createLiteral(next);
+				subtotal = null;
+			}
+		}
+
+		private void addDecimal(Literal addend) {
+			BigDecimal next = decimalValue().add(addend.decimalValue());
+			// Keep custom formatting callbacks and scale limits on the eager path.
+			if (next.getClass() == BigDecimal.class && next.scale() >= 0
+					&& (long) next.scale() + 3 <= Integer.MAX_VALUE) {
+				subtotal = next;
+				value = null;
+			} else {
+				value = VALUES.createLiteral(next);
+				subtotal = null;
+			}
+		}
+
+		private BigDecimal decimalValue() {
+			if (subtotal instanceof BigDecimal decimal) {
+				return decimal;
+			}
+			if (subtotal instanceof BigInteger integer) {
+				return new BigDecimal(integer);
+			}
+			return value.decimalValue();
+		}
+
 		public Literal sum() {
-			return decimal == null ? value : VALUES.createLiteral(decimal);
+			if (subtotal instanceof BigInteger integer) {
+				value = VALUES.createLiteral(integer);
+				subtotal = null;
+			}
+			if (subtotal instanceof BigDecimal decimal) {
+				return VALUES.createLiteral(decimal);
+			}
+			return value;
 		}
 
 		public Literal divide(long count) {
-			if (decimal == null) {
+			if (subtotal == null) {
 				return compute(value, VALUES.createLiteral(count), MathOp.DIVIDE);
 			}
 			try {
-				return computeForXsdDecimal(decimal, BigDecimal.valueOf(count), MathOp.DIVIDE, VALUES);
+				return computeForXsdDecimal(decimalValue(), BigDecimal.valueOf(count), MathOp.DIVIDE, VALUES);
 			} catch (NumberFormatException | ArithmeticException e) {
 				throw new ValueExprEvaluationException(e);
 			}
