@@ -538,7 +538,12 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 	private void recordGroupMetrics(long inputRows, Collection<Entry> entries, long aggregateEvalCount) {
 		long groupsCreated = entries == null ? 0 : entries.size();
-		long maxGroupSize = entries == null ? 0 : entries.stream().mapToLong(Entry::getSize).max().orElse(0);
+		long maxGroupSize = 0;
+		// Standard groups store the maximum with runtime telemetry. Preserve custom metric and map observations.
+		if (entries != null && (group.getClass() != Group.class || cf.getClass() != DefaultCollectionFactory.class
+				|| group.isRuntimeTelemetryEnabled())) {
+			maxGroupSize = entries.stream().mapToLong(Entry::getSize).max().orElse(0);
+		}
 
 		group.setLongMetricActual(TelemetryMetricNames.GROUPS_CREATED_ACTUAL, groupsCreated);
 		group.setLongMetricActual(TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL, maxGroupSize);

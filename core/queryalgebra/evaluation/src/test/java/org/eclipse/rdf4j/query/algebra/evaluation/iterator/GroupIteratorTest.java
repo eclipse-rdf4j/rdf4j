@@ -21,10 +21,14 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,6 +44,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
+import java.util.stream.Stream;
 
 import org.assertj.core.api.SoftAssertions;
 import org.eclipse.rdf4j.collection.factory.api.BindingSetKey;
@@ -103,6 +108,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
@@ -180,6 +186,82 @@ public class GroupIteratorTest {
 	@AfterAll
 	public static void cleanUp() {
 		CustomAggregateFunctionRegistry.getInstance().remove(AGGREGATE_FUNCTION_FACTORY);
+	}
+
+	@Test
+	void executionSummaryOnlyLeavesGroupMetricsAbsent() {
+		for (boolean telemetry : new boolean[] { false, true }) {
+			Group group = new Group(NONEMPTY_ASSIGNMENT);
+			group.setExecutionSummaryEnabled(true);
+			group.setRuntimeTelemetryEnabled(telemetry);
+			assertOrdinaryCount(group, new DefaultCollectionFactory());
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.GROUPS_CREATED_ACTUAL))
+					.isEqualTo(telemetry ? 1 : -1);
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL))
+					.isEqualTo(telemetry ? 9 : -1);
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.AGGREGATE_EVAL_COUNT_ACTUAL))
+					.isEqualTo(telemetry ? 9 : -1);
+			assertThat(group.getDoubleMetricActual(TelemetryMetricNames.AVG_GROUP_SIZE_ACTUAL))
+					.isEqualTo(telemetry ? 9.0 : -1.0);
+		}
+	}
+
+	@Test
+	void groupSubclassObservesMaximumWithTelemetryDisabled() {
+		AtomicLong maximum = new AtomicLong(-1);
+		Group group = new Group(NONEMPTY_ASSIGNMENT) {
+			@Override
+			public void setLongMetricActual(String name, long value) {
+				if (TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL.equals(name)) {
+					maximum.set(value);
+				}
+				super.setLongMetricActual(name, value);
+			}
+		};
+		assertOrdinaryCount(group, new DefaultCollectionFactory());
+		assertThat(maximum.get()).isEqualTo(9);
+	}
+
+	@Test
+	void customGroupMapObservesMetricTraversalWithTelemetryDisabled() {
+		AtomicInteger visited = new AtomicInteger();
+		var factory = new DefaultCollectionFactory() {
+			@Override
+			public <T> Map<BindingSetKey, T> createGroupByMap() {
+				return new LinkedHashMap<>() {
+					@Override
+					public Collection<T> values() {
+						Collection<T> values = super.values();
+						return new AbstractCollection<>() {
+							@Override
+							public Iterator<T> iterator() {
+								return values.iterator();
+							}
+
+							@Override
+							public int size() {
+								return values.size();
+							}
+
+							@Override
+							public Stream<T> stream() {
+								return values.stream().peek(ignored -> visited.incrementAndGet());
+							}
+						};
+					}
+				};
+			}
+		};
+		assertOrdinaryCount(new Group(NONEMPTY_ASSIGNMENT), factory);
+		assertThat(visited.get()).isEqualTo(1);
+	}
+
+	private static void assertOrdinaryCount(Group group, DefaultCollectionFactory factory) {
+		group.addGroupElement(new GroupElem("count", new Count(Var.of("a"))));
+		try (var groups = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF, factory)) {
+			assertThat(((Literal) groups.next().getValue("count")).intValue()).isEqualTo(9);
+			assertThat(groups.hasNext()).isFalse();
+		}
 	}
 
 	@Test
