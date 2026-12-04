@@ -61,26 +61,36 @@ export function seedIncrementalNodes(
   anchorIds: string[],
 ) {
   const newNodes = graph.nodes.filter((node) => !previousNodeIds.has(node.id));
-  const usableAnchorIds = [...new Set(anchorIds)].filter((anchorId) => {
-    const anchor = graph.nodes.find((node) => node.id === anchorId);
-    return anchor?.x !== undefined && anchor.y !== undefined;
-  });
-  if (!usableAnchorIds.length || !newNodes.length) {
-    return graph;
-  }
+  if (!newNodes.length || !anchorIds.length) return graph;
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
+  const usableAnchorIds = [...new Set(anchorIds)].filter(id => {
+    const node = nodeById.get(id);
+    return node?.x !== undefined && node.y !== undefined;
+  });
+  if (!usableAnchorIds.length) return graph;
   const newNodeIds = new Set(newNodes.map((node) => node.id));
-  const anchorGroups = new Map(
-    usableAnchorIds.map((anchorId) => [anchorId, [] as GraphNode[]]),
-  );
+  const anchorGroups = new Map(usableAnchorIds.map(id => [id, [] as GraphNode[]]));
+  const attachments = new Map<string, Set<string>>();
+  const angles = new Map(usableAnchorIds.map(id => [id, [] as number[]]));
+  const attach = (anchor: string, child: string) => {
+    if (!anchorGroups.has(anchor)) return;
+    if (!newNodeIds.has(child)) {
+      const a = nodeById.get(anchor)!, b = nodeById.get(child);
+      if (b?.x !== undefined && b.y !== undefined && previousNodeIds.has(child)) {
+        angles.get(anchor)!.push(Math.atan2(b.y - a.y!, b.x - a.x!));
+      }
+      return;
+    }
+    let owners = attachments.get(child);
+    if (!owners) attachments.set(child, (owners = new Set()));
+    owners.add(anchor);
+  };
+  for (const {source, target} of graph.edges) {
+    attach(source, target);
+    attach(target, source);
+  }
   newNodes.forEach((node) => {
-    const connectedAnchors = usableAnchorIds.filter((anchorId) =>
-      graph.edges.some(
-        (edge) =>
-          (edge.source === anchorId && edge.target === node.id) ||
-          (edge.target === anchorId && edge.source === node.id),
-      ),
-    );
+    const connectedAnchors = [...(attachments.get(node.id) ?? [])];
     const anchorId = (connectedAnchors.length ? connectedAnchors : usableAnchorIds)
       .slice()
       .sort(
@@ -103,26 +113,7 @@ export function seedIncrementalNodes(
     ) {
       return;
     }
-    const existingNeighborAngles = graph.edges
-      .flatMap((edge) => {
-        const neighborId =
-          edge.source === anchorId
-            ? edge.target
-            : edge.target === anchorId
-              ? edge.source
-              : null;
-        if (
-          !neighborId ||
-          newNodeIds.has(neighborId) ||
-          !previousNodeIds.has(neighborId)
-        ) {
-          return [];
-        }
-        const neighbor = nodeById.get(neighborId);
-        if (neighbor?.x === undefined || neighbor.y === undefined) return [];
-        return [Math.atan2(neighbor.y - anchor.y!, neighbor.x - anchor.x!)];
-      })
-      .sort((left, right) => left - right);
+    const existingNeighborAngles = angles.get(anchorId)!.sort((left, right) => left - right);
 
     let gapStart = -Math.PI;
     let gapSize = Math.PI * 2;
@@ -162,10 +153,10 @@ export function seedIncrementalNodes(
 
   return {
     ...graph,
-    nodes: graph.nodes.map((node) => ({
-      ...node,
-      ...seededById.get(node.id),
-    })),
+    nodes: graph.nodes.map(node => {
+      const position = seededById.get(node.id);
+      return position ? {...node, ...position} : node;
+    }),
   };
 }
 
@@ -175,30 +166,21 @@ export function mergeTriples(
   replace = false,
   batchId?: string,
 ): Graph {
-  const baseNodes: GraphNode[] = replace
-    ? []
-    : graph.nodes.map((node) => ({
-        ...node,
-        types: node.types?.map((type) => ({ ...type })),
-      }));
-  const baseEdges = replace ? [] : graph.edges;
-  const nodeById = new Map(baseNodes.map((node) => [node.id, node]));
-  const edgeIds = new Set(
-    baseEdges.flatMap((edge) => [
-      edge.id,
-      tripleEdgeId(edge.source, edge.predicate, edge.target),
-    ]),
-  );
-  const nodes = [...baseNodes];
-  const edges = baseEdges.map((edge) => ({ ...edge }));
-  const edgeById = new Map(edges.map((edge) => [edge.id, edge]));
-  edges.forEach((edge) => {
-    edgeById.set(tripleEdgeId(edge.source, edge.predicate, edge.target), edge);
-  });
+  // The renderer and spatial index retain geometry for unchanged objects. Copy a card or arrow only
+  // when its metadata changes, so undo still owns the original object and the next render can reuse it.
+  const nodes = replace ? [] : graph.nodes.slice();
+  const edges = replace ? [] : graph.edges.slice();
+  const nodeIndex = new Map(nodes.map((node, i) => [node.id, i]));
+  const edgeIndex = new Map<string, number>();
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    edgeIndex.set(edge.id, i);
+    edgeIndex.set(tripleEdgeId(edge.source, edge.predicate, edge.target), i);
+  }
 
   for (const triple of triples) {
-    const source = nodeById.get(triple.source);
-    if (!source) {
+    const sourceSlot = nodeIndex.get(triple.source);
+    if (sourceSlot === undefined) {
       const next = {
         id: triple.source,
         termValue: triple.sourceValue,
@@ -211,18 +193,17 @@ export function mergeTriples(
         x: 180 + (nodes.length % 4) * 180,
         y: 170 + Math.floor(nodes.length / 4) * 120,
       } satisfies GraphNode;
-      nodeById.set(next.id, next);
+      nodeIndex.set(next.id, nodes.length);
       nodes.push(next);
-    } else if (
-      source.label === compactTerm(source.termValue ?? source.id) &&
-      triple.sourceLabel !== source.label
-    ) {
-      source.label = triple.sourceLabel;
-      source.labelInput = triple.sourceLabelInput;
+    } else {
+      const source = nodes[sourceSlot];
+      if (source.label !== triple.sourceLabel && source.label === compactTerm(source.termValue ?? source.id)) {
+        nodes[sourceSlot] = {...source, label: triple.sourceLabel, labelInput: triple.sourceLabelInput};
+      }
     }
 
-    const target = nodeById.get(triple.target);
-    if (!target) {
+    const targetSlot = nodeIndex.get(triple.target);
+    if (targetSlot === undefined) {
       const next = {
         id: triple.target,
         termValue: triple.targetValue,
@@ -235,19 +216,18 @@ export function mergeTriples(
         x: 180 + (nodes.length % 4) * 180,
         y: 170 + Math.floor(nodes.length / 4) * 120,
       } satisfies GraphNode;
-      nodeById.set(next.id, next);
+      nodeIndex.set(next.id, nodes.length);
       nodes.push(next);
-    } else if (
-      target.label === compactTerm(target.termValue ?? target.id) &&
-      triple.targetLabel !== target.label
-    ) {
-      target.label = triple.targetLabel;
-      target.labelInput = triple.targetLabelInput;
+    } else {
+      const target = nodes[targetSlot];
+      if (target.label !== triple.targetLabel && target.label === compactTerm(target.termValue ?? target.id)) {
+        nodes[targetSlot] = {...target, label: triple.targetLabel, labelInput: triple.targetLabelInput};
+      }
     }
 
     const id = tripleEdgeId(triple.source, triple.predicate, triple.target);
-    if (!edgeIds.has(id)) {
-      edgeIds.add(id);
+    const slot = edgeIndex.get(id);
+    if (slot === undefined) {
       const next = {
         id,
         source: triple.source,
@@ -257,13 +237,13 @@ export function mergeTriples(
         target: triple.target,
         batchId,
       };
+      edgeIndex.set(id, edges.length);
       edges.push(next);
-      edgeById.set(id, next);
     } else {
-      const edge = edgeById.get(id);
-      if (edge && edge.label === predicateLabel(edge.predicate)) {
-        edge.label = triple.predicateLabel;
-        edge.labelInput = triple.predicateLabelInput;
+      const edge = edges[slot];
+      if ((edge.label !== triple.predicateLabel || edge.labelInput !== triple.predicateLabelInput) &&
+        edge.label === predicateLabel(edge.predicate)) {
+        edges[slot] = {...edge, label: triple.predicateLabel, labelInput: triple.predicateLabelInput};
       }
     }
   }
@@ -340,16 +320,23 @@ export function preserveSharedNodePositions(next: Graph, current: Graph): Graph 
 
 const RDF_TYPE_PREDICATE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-export function removeGraphNodes(graph: Graph, nodeIds: Set<string>): Graph {
-  const edges = graph.edges.filter(
-    (edge) => !nodeIds.has(edge.source) && !nodeIds.has(edge.target),
-  );
+/**
+ * `listItems` are items of folded lists that stay (see collectionHidePlan): their nodes remain in the graph with
+ * only the rdf:first statements (`edgeIds`) that make them items; every other statement of theirs goes.
+ */
+export function removeGraphNodes(
+  graph: Graph, nodeIds: Set<string>, listItems?: { ids: ReadonlySet<string>; edgeIds: ReadonlySet<string> },
+): Graph {
+  const hidden = (id: string) => nodeIds.has(id) || Boolean(listItems?.ids.has(id));
+  const edges = graph.edges.filter((edge) => listItems?.edgeIds.has(edge.id)
+    ? !nodeIds.has(edge.source) && !nodeIds.has(edge.target)
+    : !hidden(edge.source) && !hidden(edge.target));
   // A literal value belongs to the resources that state it; once none is left, it goes too. So does a class that was
   // only there as the type of removed resources: the canvas leaves a class out while rdf:type links reach it, and would
   // otherwise draw it on its own once they are gone.
   const referenced = new Set(edges.flatMap((edge) => [edge.source, edge.target]));
   const typeOfRemoved = new Set(
-    graph.edges.flatMap((edge) => (edge.predicate === RDF_TYPE_PREDICATE && nodeIds.has(edge.source) ? [edge.target] : [])),
+    graph.edges.flatMap((edge) => (edge.predicate === RDF_TYPE_PREDICATE && hidden(edge.source) ? [edge.target] : [])),
   );
   return {
     nodes: graph.nodes.filter(
@@ -360,7 +347,7 @@ export function removeGraphNodes(graph: Graph, nodeIds: Set<string>): Graph {
     ),
     edges,
     revision: graph.revision + 1,
-    ...(graph.statementLinks ? { statementLinks: graph.statementLinks.filter((link) => !nodeIds.has(link.source)) } : {}),
+    ...(graph.statementLinks ? { statementLinks: graph.statementLinks.filter((link) => !hidden(link.source)) } : {}),
   };
 }
 
