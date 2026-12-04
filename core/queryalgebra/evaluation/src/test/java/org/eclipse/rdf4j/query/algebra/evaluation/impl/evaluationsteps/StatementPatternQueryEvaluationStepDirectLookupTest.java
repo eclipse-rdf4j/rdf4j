@@ -152,6 +152,11 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			IndexReportingIterator metrics = (IndexReportingIterator) iteration;
 			assertThat(metrics.getIndexName()).isEqualTo("spoc");
 			assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
+			assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME))
+					.isEqualTo("spoc");
+			assertThat(lookup.statementPattern
+					.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
+							.isEqualTo(3L);
 			assertThat(lookup.statementPattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL))
 					.isOne();
 			assertThat(metrics.getSourceRowsScannedActual()).isZero();
@@ -174,6 +179,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 
 		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
 			assertThat(lookup.statementPattern.getIndexName()).isEmpty();
+			assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isNull();
 			assertThat(iteration.next()).isSameAs(lookup.bindings);
 			if (drain) {
 				while (iteration.hasNext()) {
@@ -182,6 +188,75 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			}
 		}
 		assertThat(lookup.statementPattern.getIndexName()).isEqualTo("spoc");
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("spoc");
+		assertThat(lookup.statementPattern
+				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
+						.isEqualTo(3L);
+	}
+
+	@Test
+	void telemetryRetainsAllExecutedIndexesAndIncludesUnboundScans() {
+		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
+		lookup.statementPattern.setIndexName("cspo");
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isNull();
+
+		lookup.assertFullResult();
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME)).isEqualTo("spoc");
+
+		lookup.tripleSource.indexName = "posc";
+		lookup.assertFullResult();
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
+				.isEqualTo("spoc, posc");
+		assertThat(lookup.statementPattern
+				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL))
+						.isEqualTo(3L);
+
+		lookup.tripleSource.indexName = "spoc";
+		lookup.bindings.removeBinding("s");
+		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
+			assertThat(iteration.next().hasBinding("s")).isTrue();
+		}
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
+				.isEqualTo("spoc, posc");
+		assertThat(lookup.statementPattern
+				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL)).isZero();
+
+		lookup.tripleSource.indexName = "";
+		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
+			assertThat(iteration.next().hasBinding("s")).isTrue();
+		}
+		assertThat(lookup.statementPattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES))
+				.isEqualTo("spoc, posc");
+		assertThat(lookup.statementPattern
+				.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL)).isZero();
+	}
+
+	@Test
+	void telemetryCountsOnlyLookupsWhoseIndexWasObserved() {
+		String witnessed = TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL;
+		String attempted = TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL;
+		NamedGraphLookup lookup = new NamedGraphLookup(3);
+		lookup.statementPattern.setRuntimeTelemetryEnabled(true);
+
+		lookup.assertFullResult();
+		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isOne();
+
+		lookup.tripleSource.useStatementMatches = true;
+		lookup.assertFullResult();
+		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(2L);
+
+		lookup.tripleSource.lazyMatchIndexName = true;
+		try (CloseableIteration<BindingSet> iteration = lookup.evaluate()) {
+			assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(2L);
+			assertThat(iteration.next()).isSameAs(lookup.bindings);
+		}
+		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(3L);
+
+		lookup.tripleSource.indexName = "";
+		lookup.assertFullResult();
+		assertThat(lookup.statementPattern.getLongMetricActual(witnessed)).isEqualTo(3L);
+		assertThat(lookup.statementPattern.getLongMetricActual(attempted)).isEqualTo(4L);
 	}
 
 	@Test
@@ -387,6 +462,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 		private int matchLookups;
 		private boolean useStatementMatches;
 		private boolean lazyMatchIndexName;
+		private String indexName = "spoc";
 		private Resource[] lastContexts;
 		private StatementOrder lastOrder;
 		private TrackingIteration<Statement> lastIteration;
@@ -408,7 +484,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 				Resource... contexts) throws QueryEvaluationException {
 			statementLookups++;
 			lastContexts = contexts;
-			lastIteration = new TrackingIteration<>(statements);
+			lastIteration = new TrackingIteration<>(statements, indexName);
 			return lastIteration;
 		}
 
@@ -427,7 +503,8 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			}
 			matchLookups++;
 			lastContexts = contexts;
-			lastMatchIteration = new TrackingIteration<>(Collections.nCopies(statements.size(), Boolean.TRUE));
+			lastMatchIteration = new TrackingIteration<>(Collections.nCopies(statements.size(), Boolean.TRUE),
+					indexName);
 			lastMatchIteration.lazyIndexName = lazyMatchIndexName;
 			return lastMatchIteration;
 		}
@@ -457,12 +534,14 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 			implements CooperativeCancellation, IndexReportingIterator {
 
 		private final Iterator<T> iterator;
+		private final String indexName;
 		private int consumed;
 		private boolean cancelled;
 		private boolean lazyIndexName;
 
-		private TrackingIteration(List<T> rows) {
+		private TrackingIteration(List<T> rows, String indexName) {
 			iterator = rows.iterator();
+			this.indexName = indexName;
 		}
 
 		@Override
@@ -490,7 +569,7 @@ class StatementPatternQueryEvaluationStepDirectLookupTest {
 
 		@Override
 		public String getIndexName() {
-			return lazyIndexName && consumed == 0 ? "" : "spoc";
+			return lazyIndexName && consumed == 0 ? "" : indexName;
 		}
 
 		@Override

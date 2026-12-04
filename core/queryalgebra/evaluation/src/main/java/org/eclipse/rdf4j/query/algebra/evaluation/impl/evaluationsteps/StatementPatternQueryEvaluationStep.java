@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -560,7 +561,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			statements = tripleSource.getStatements(subject, predicate, object, contexts);
 		}
 		try {
-			recordIndexName(statements);
+			recordIndexName(statements, subject, predicate, object, contexts);
 			return statements;
 		} catch (Throwable failure) {
 			ExternalValuePreparation.closeWithSuppressed(statements, failure);
@@ -568,15 +569,89 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		}
 	}
 
-	private void recordIndexName(CloseableIteration<?> source) {
+	private boolean recordIndexName(CloseableIteration<?> source, Value subject, Value predicate, Value object,
+			Resource[] contexts) {
 		if (source instanceof IndexReportingIterator reporting) {
-			setIndexName(reporting.getIndexName());
+			String indexName = reporting.getIndexName();
+			setIndexName(indexName);
+			if (reportsLookupTelemetry() && indexName != null && !indexName.isBlank()) {
+				recordActualIndex(indexName, lookupFields(subject, predicate, object, contexts), true);
+				return true;
+			}
 		}
+		return false;
 	}
 
 	private void setIndexName(String indexName) {
 		statementPattern.setIndexName(indexName);
 		statementPatternForMetrics.setIndexName(indexName);
+	}
+
+	private void recordActualIndex(String indexName, int lookupFields, boolean firstObservation) {
+		String[] names = indexName.split(",", -1);
+		int boundPrefixLength = 4;
+		for (String name : names) {
+			boundPrefixLength = Math.min(boundPrefixLength, boundPrefixLength(name.strip(), lookupFields));
+		}
+		recordActualIndex(statementPatternForMetrics, indexName, names, boundPrefixLength, firstObservation);
+		if (statementPattern != statementPatternForMetrics) {
+			recordActualIndex(statementPattern, indexName, names, boundPrefixLength, firstObservation);
+		}
+	}
+
+	private static void recordActualIndex(StatementPattern pattern, String indexName, String[] names,
+			int boundPrefixLength, boolean firstObservation) {
+		if (firstObservation) {
+			pattern.incrementLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL);
+		}
+		String first = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME);
+		String observed = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES);
+		if (first == null && observed == null && names.length == 1) {
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAME, indexName);
+		} else if (!indexName.equals(first) && !indexName.equals(observed)) {
+			Set<String> used = new LinkedHashSet<>();
+			if (observed != null) {
+				Collections.addAll(used, observed.split(", "));
+			} else if (first != null) {
+				used.add(first);
+			}
+			for (String name : names) {
+				used.add(name.strip());
+			}
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAMES, String.join(", ", used));
+		}
+
+		String metric = TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL;
+		long previous = pattern.getLongMetricActual(metric);
+		if (previous < 0 || boundPrefixLength < previous) {
+			pattern.setLongMetricActual(metric, boundPrefixLength);
+		}
+	}
+
+	private static int lookupFields(Value subject, Value predicate, Value object, Resource[] contexts) {
+		return (subject != null ? 1 : 0) | (predicate != null ? 2 : 0) | (object != null ? 4 : 0)
+				| (contexts.length == 1 ? 8 : 0);
+	}
+
+	private static int boundPrefixLength(String indexName, int lookupFields) {
+		int start = indexName.lastIndexOf('-') + 1;
+		if (indexName.length() - start != 4) {
+			return 0;
+		}
+		int prefix = 0;
+		int seen = 0;
+		for (int i = 0; i < 4; i++) {
+			int component = "spoc".indexOf(Character.toLowerCase(indexName.charAt(start + i)));
+			if (component < 0 || (seen & (1 << component)) != 0) {
+				return 0;
+			}
+			int field = 1 << component;
+			seen |= field;
+			if (prefix == i && (lookupFields & field) != 0) {
+				prefix++;
+			}
+		}
+		return prefix;
 	}
 
 	@Override
@@ -740,11 +815,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				if (matches != null) {
 					iteration = matches;
 					incrementIndexLookupCount();
-					recordIndexName(matches);
+					boolean indexObserved = recordIndexName(matches, subject, predicate, object, contexts);
 					if (matches instanceof EmptyIteration) {
 						return null;
 					}
-					return new DirectLookupBindingSetIteration(matches, bindings);
+					return new DirectLookupBindingSetIteration(matches, bindings,
+							lookupFields(subject, predicate, object, contexts), indexObserved);
 				}
 			}
 
@@ -1196,6 +1272,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					+ 1L;
 		}
 		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+		if (next == 1L) {
+			statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL,
+					0L);
+			if (statementPattern != statementPatternForMetrics) {
+				statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL, 0L);
+			}
+		}
 	}
 
 	private boolean reportsLookupTelemetry() {
@@ -1421,24 +1504,28 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		private final IndexReportingIterator indexReporter;
 		private final BindingSet bindings;
 		private final BiConsumer<MutableBindingSet, Statement> converter;
-		private final boolean matchesOnly;
+		private final int deferredLookupFields;
+		private final boolean indexObservedAtOpen;
 
 		private DirectLookupBindingSetIteration(CloseableIteration<? extends Statement> source,
 				BindingSet bindings, BiConsumer<MutableBindingSet, Statement> converter) {
-			this(source, bindings, converter, false);
+			this(source, bindings, converter, -1, false);
 		}
 
-		private DirectLookupBindingSetIteration(CloseableIteration<Boolean> source, BindingSet bindings) {
-			this(source, bindings, null, true);
+		private DirectLookupBindingSetIteration(CloseableIteration<Boolean> source, BindingSet bindings,
+				int lookupFields, boolean indexObservedAtOpen) {
+			this(source, bindings, null, lookupFields, indexObservedAtOpen);
 		}
 
 		private DirectLookupBindingSetIteration(CloseableIteration<?> source, BindingSet bindings,
-				BiConsumer<MutableBindingSet, Statement> converter, boolean matchesOnly) {
+				BiConsumer<MutableBindingSet, Statement> converter, int deferredLookupFields,
+				boolean indexObservedAtOpen) {
 			this.source = source;
 			indexReporter = source instanceof IndexReportingIterator reporter ? reporter : null;
 			this.bindings = bindings;
 			this.converter = converter;
-			this.matchesOnly = matchesOnly;
+			this.deferredLookupFields = deferredLookupFields;
+			this.indexObservedAtOpen = indexObservedAtOpen;
 		}
 
 		@Override
@@ -1481,12 +1568,15 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		protected void handleClose() {
 			try (source) {
 				// A match cursor can choose a physical index only when a selected graph is probed.
-				if (matchesOnly && indexReporter != null && (reportsLookupTelemetry()
+				if (deferredLookupFields >= 0 && indexReporter != null && (reportsLookupTelemetry()
 						|| statementPatternForMetrics.isExecutionSummaryEnabled()
 						|| statementPattern.isExecutionSummaryEnabled())) {
 					String indexName = indexReporter.getIndexName();
 					if (indexName != null && !indexName.isEmpty()) {
 						setIndexName(indexName);
+						if (reportsLookupTelemetry() && !indexName.isBlank()) {
+							recordActualIndex(indexName, deferredLookupFields, !indexObservedAtOpen);
+						}
 					}
 				}
 			}

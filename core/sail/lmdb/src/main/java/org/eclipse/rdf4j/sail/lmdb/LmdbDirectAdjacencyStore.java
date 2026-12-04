@@ -2390,7 +2390,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			LmdbDirectAdjacencyIterator iterator = reusableIterator == null ? new LmdbDirectAdjacencyIterator()
 					: reusableIterator;
 			iterator.init(view, row.catalog, state.contextCatalog(), row.handle, key, predicate, context, direction,
-					"direct", cancellation);
+					boundRowIndexName(subjectBound), cancellation);
 			return observeOpened(iterator, observer, "BOUND_ROW", order, subject, predicate, object, context);
 		}
 
@@ -2802,13 +2802,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		LmdbDirectAdjacencyIterator iterator = new LmdbDirectAdjacencyIterator();
 		if (boundNeighbor > 0) {
 			iterator.initBoundNeighbor(view, row.catalog, view.state().contextCatalog(), row.handle, key, predicate,
-					boundNeighbor, context, LmdbDirectAdjacencyIterator.BY_SUBJECT, "direct", cancellation);
+					boundNeighbor, context, LmdbDirectAdjacencyIterator.BY_SUBJECT, boundRowIndexName(true),
+					cancellation);
 		} else {
 			iterator.init(view, row.catalog, view.state().contextCatalog(), row.handle, key, predicate, context,
 					bySubject ? LmdbDirectAdjacencyIterator.BY_SUBJECT : LmdbDirectAdjacencyIterator.BY_OBJECT,
-					"direct", cancellation);
+					boundRowIndexName(bySubject), cancellation);
 		}
 		return iterator;
+	}
+
+	private static String boundRowIndexName(boolean bySubject) {
+		return bySubject ? LmdbDirectAdjacencyRootIterator.INDEX_NAME
+				: LmdbDirectAdjacencyRootIterator.INCOMING_INDEX_NAME;
 	}
 
 	private RecordIterator openBoundProbe(LmdbAdjacencyReadView view, long subject, long predicate, long object,
@@ -2839,7 +2845,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		LmdbDirectAdjacencyIterator iterator = reusableIterator == null ? new LmdbDirectAdjacencyIterator()
 				: reusableIterator;
 		iterator.initBoundNeighbor(view, row.catalog, view.state().contextCatalog(), row.handle, subject, predicate,
-				object, context, LmdbDirectAdjacencyIterator.BY_SUBJECT, "direct", cancellation);
+				object, context, LmdbDirectAdjacencyIterator.BY_SUBJECT, boundRowIndexName(true), cancellation);
 		return observeOpened(iterator, observer, "DOUBLY_BOUND_PROBE", requestedOrder, subject, predicate, object,
 				context);
 	}
@@ -2953,7 +2959,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			ResolvedRow row = resolveRow(view, subject, plane(true, explicit), predicate);
 			return row.handle == LmdbInMemoryAdjacencyIndex.NOT_COVERED ? null
-					: directOrderWitness(order, "direct-spoc", subject, predicate, object, context);
+					: directOrderWitness(order, boundRowIndexName(true), subject, predicate, object, context);
 		}
 		if (predicateBound && subjectBound != objectBound) {
 			if (order != null && !orderCompatible(order, subjectBound)) {
@@ -2964,7 +2970,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_COVERED) {
 				return null;
 			}
-			return directOrderWitness(order, subjectBound ? "direct-spoc" : "direct-ospc", subject, predicate,
+			return directOrderWitness(order, boundRowIndexName(subjectBound), subject, predicate,
 					object, context);
 		}
 		if (!predicateBound && subjectBound != objectBound) {

@@ -15422,8 +15422,6 @@ class LmdbSailStore implements SailStore {
 			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver {
 
 		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
-		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
-		private static final ExactStatementMatch DIRECT_STATEMENT_MISS = new ExactStatementMatch("direct", false);
 
 		private final boolean explicit;
 		private final ReadView readView;
@@ -17313,7 +17311,7 @@ class LmdbSailStore implements SailStore {
 				boolean result;
 				double actualWork = 1D;
 				if (direct >= 0) {
-					result = direct == 1;
+					result = directPointResult(direct == 1, pointMatches);
 				} else {
 					try (RecordIterator iterator = tryDirect(null, subj, pred, obj, context, null, null, null,
 							cancellation)) {
@@ -17326,6 +17324,9 @@ class LmdbSailStore implements SailStore {
 									pointMatches);
 						}
 						result = iterator.next() != null;
+						if (pointMatches != null) {
+							pointMatches.recordPointMatch(iterator.getIndexName(), result);
+						}
 						long scanned = iterator.getSourceRowsScannedActual();
 						actualWork = scanned >= 0L ? Math.max(1L, scanned)
 								: result ? 1D : Math.max(1D, adjacencyWork);
@@ -17334,7 +17335,7 @@ class LmdbSailStore implements SailStore {
 				statementAccessEvidence.completed(regime, adjacencyKey, System.nanoTime() - started, actualWork);
 				observeOutranked(observer, "LMDB", winner, null, subj, pred, obj, context);
 				observeSelected(observer, winner, adjacencyKey, null, subj, pred, obj, context);
-				return directPointResult(result, pointMatches);
+				return result;
 			}
 			observeOutranked(observer, "ADJACENCY", winner, null, subj, pred, obj, context);
 			return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation, pointMatches);
@@ -17354,7 +17355,7 @@ class LmdbSailStore implements SailStore {
 
 		private boolean directPointResult(boolean matched, StatementMatchIteration pointMatches) {
 			return pointMatches == null ? matched
-					: pointMatches.recordPointMatch(matched ? DIRECT_STATEMENT_HIT : DIRECT_STATEMENT_MISS);
+					: pointMatches.recordPointMatch(LmdbDirectAdjacencyRootIterator.INDEX_NAME, matched);
 		}
 
 		private boolean lmdbMembership(long subj, long pred, long obj, long context, CursorCancellation cancellation,
@@ -18519,17 +18520,21 @@ class LmdbSailStore implements SailStore {
 			}
 
 			final boolean recordPointMatch(ExactStatementMatch match) {
+				return recordPointMatch(match.indexName(), match.matched());
+			}
+
+			final boolean recordPointMatch(String indexName, boolean matched) {
 				if (pointIndex == null) {
-					pointIndex = match.indexName();
+					pointIndex = indexName;
 					exactRowsMatched = 0;
-				} else if (!pointIndex.equals(match.indexName())) {
+				} else if (!pointIndex.equals(indexName)) {
 					// Point probes use either direct adjacency or this snapshot's primary triple index.
-					additionalPointIndex = match.indexName();
+					additionalPointIndex = indexName;
 				}
-				if (match.matched()) {
+				if (matched) {
 					exactRowsMatched++;
 				}
-				return match.matched();
+				return matched;
 			}
 
 			private void checkLocalCancellation() {

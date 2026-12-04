@@ -168,8 +168,8 @@ class LmdbStatementMatchesTest {
 				assertMatches(dataset, OBJECT, 0, MISSING);
 				assertNull(dataset.tryGetStatementMatches(SUBJECT, PREDICATE, null));
 				assertEquals(0, fixture.materializations.get());
-				assertPointMetrics(dataset, OBJECT, 1, direct ? "direct" : "spoc");
-				assertPointMetrics(dataset, OTHER_OBJECT, 0, direct ? "direct" : "spoc");
+				assertPointMetrics(dataset, OBJECT, 1, direct ? "direct-spoc" : "spoc");
+				assertPointMetrics(dataset, OTHER_OBJECT, 0, direct ? "direct-spoc" : "spoc");
 			}
 		}
 	}
@@ -312,10 +312,10 @@ class LmdbStatementMatchesTest {
 				try (var point = original.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT)) {
 					assertNotNull(point);
 					var reporting = (IndexReportingIterator) point;
-					assertEquals("direct", reporting.getIndexName());
+					assertEquals("direct-spoc", reporting.getIndexName());
 					assertSame(Boolean.TRUE, point.next());
 					assertFalse(point.hasNext());
-					assertEquals("direct", reporting.getIndexName());
+					assertEquals("direct-spoc", reporting.getIndexName());
 					assertEquals(1, reporting.getSourceRowsScannedActual());
 					assertEquals(1, reporting.getSourceRowsMatchedActual());
 					assertEquals(0, reporting.getSourceRowsFilteredActual());
