@@ -2620,7 +2620,7 @@ namespace workbench {
                 return h`<td class="workbench-count-cell" data-label=${list.countLabel} aria-busy="true"><span
                     title="Counting…">…</span></td>`;
             }
-            const reason = counts.state === 'timed-out' ? 'Counting took longer than five minutes' : 'No count is available';
+            const reason = counts.state === 'timed-out' ? 'Counting timed out' : 'No count is available';
             return h`<td class="workbench-count-cell" data-label=${list.countLabel}><span title=${reason}>—</span></td>`;
         }
 
