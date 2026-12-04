@@ -42,6 +42,16 @@ public interface StatementRestrictionSourceProvider {
 	}
 
 	/**
+	 * Certifies that a lookup across contexts yields exactly the union of the corresponding per-context statement bags,
+	 * with the same context identities as the graph catalog. This includes blank-node identity and provenance. In the
+	 * certified read view the access may replace graph enumeration, applying any query dataset mask to the returned
+	 * quads, when every output requires a named quad.
+	 */
+	default boolean supportsNamedQuadGraphAccess() {
+		return false;
+	}
+
+	/**
 	 * Certifies standard paths over this view's finite materialized relation and its top-level subject/object nodes.
 	 */
 	default StatementRestrictionSourcePlan preparePathRestriction(OriginalPathDescriptor syntax,

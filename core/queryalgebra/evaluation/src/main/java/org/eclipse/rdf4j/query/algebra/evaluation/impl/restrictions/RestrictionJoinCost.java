@@ -20,6 +20,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment.RepeatableBindingSetSource;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -29,6 +30,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
@@ -44,6 +46,19 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		double innerRows = innerRows(inner, graph, leaf, stats, usesStoreCatalog);
 		if (outer instanceof BindingSetAssignment values
 				&& values.getBindingSets() instanceof Collection<?> collection) {
+			if (usesStoreCatalog && graph != null && GraphQueryEvaluationStep.hasLocalNamedQuadAccess(candidate)) {
+				var exact = NamedGraphCosting.compareValues(graph, candidate, values, stats);
+				if (exact != null) {
+					return namedQuadCost(exact, inner, innerRows, collection.size(), 1);
+				}
+				if (values.getClass() == BindingSetAssignment.class && collection instanceof RepeatableBindingSetSource
+						&& !values.getPossibleBindingNames().contains(graph.getGraphName().getName())) {
+					var average = NamedGraphCosting.compare(graph, candidate, values.getAssuredBindingNames(), stats);
+					if (average != null) {
+						return namedQuadCost(average, inner, innerRows, collection.size(), collection.size());
+					}
+				}
+			}
 			return priceValues(values, collection.size(), candidate, leaf, graph, innerRows, stats, inner);
 		}
 		double outerRows = rows(outer, stats, usesStoreCatalog);
@@ -67,19 +82,38 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		}
 		// A possible output name does not imply a bound key on every row (notably after OPTIONAL).
 		// Without an assured seek, price each probe as an unrestricted read of the original relation.
-		boolean assuredSeek = !Collections.disjoint(outer.getAssuredBindingNames(), candidate.seekNames());
+		Set<String> assured = outer.getAssuredBindingNames();
+		boolean assuredSeek = !Collections.disjoint(assured, candidate.seekNames());
 		if (!assuredSeek) {
 			// TupleExpr's structural assurance deliberately omits BIND targets. Use the scoped expression analysis
 			// only when the structural check cannot prove a key; unknown or error-prone expressions stay nullable.
 			// Each physical orientation starts from the join-entry frame. The original right child's context can
 			// include left-row bindings, which are not available when that child becomes the probe's outer side.
 			var facts = bindingAnalysis.outputFacts(outer, bindingAnalysis.rootContext());
-			assuredSeek = facts.guaranteedOutputsKnown()
-					&& !Collections.disjoint(facts.guaranteedOutputs(), candidate.seekNames());
+			if (facts.guaranteedOutputsKnown()) {
+				assured = facts.guaranteedOutputs();
+				assuredSeek = !Collections.disjoint(assured, candidate.seekNames());
+			}
+		}
+		if (usesStoreCatalog && assuredSeek && graph != null && !graph.getGraphName().hasValue()
+				&& !outer.getBindingNames().contains(graph.getGraphName().getName())) {
+			var access = NamedGraphCosting.compare(graph, candidate, assured, stats);
+			if (access != null) {
+				return namedQuadCost(access, inner, innerRows, outerRows, outerRows);
+			}
 		}
 		double workPerProbe = 1 + (assuredSeek ? Math.sqrt(innerRows) : innerRows);
 		double probe = outerRows * workPerProbe;
 		return choose(assuredSeek, false, outerRows, probe, independent, workPerProbe, innerRows, inner);
+	}
+
+	private static RestrictionJoinCost namedQuadCost(NamedGraphCosting.Work access, TupleExpr inner, double innerRows,
+			double outerRows, double probeInvocations) {
+		// Independent evaluation can also use cross-graph quad access when local VALUES supply a key. Add the
+		// join work to the physical cost of reading one copy of that relation.
+		double independent = access.independentWork() + innerRows + outerRows;
+		return choose(true, false, probeInvocations * access.opens(), probeInvocations * access.quadWork(), independent,
+				1 + Math.min(1, access.quadWork()), innerRows, inner);
 	}
 
 	private static BindingSet uniformFrame(RestrictionLayout layout, QueryAlgebraBindingAnalysis.OutputFacts facts) {
@@ -232,7 +266,8 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 	}
 
 	private static double rows(TupleExpr expression, EvaluationStatistics stats, boolean usesStoreCatalog) {
-		// Apply the VALUES graph scopes before pricing an operand as a store-wide product.
+		// The generic statistics do not apply the graph scopes assigned by explicit VALUES, and a join of
+		// subselects sharing assured output keys is cheaper than the product of store-wide statement counts.
 		if (usesStoreCatalog) {
 			double scoped = NamedGraphCosting.scopedRows(expression, stats);
 			if (Double.isFinite(scoped)) {

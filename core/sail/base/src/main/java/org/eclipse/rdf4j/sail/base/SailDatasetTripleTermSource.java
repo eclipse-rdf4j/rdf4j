@@ -106,6 +106,11 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	}
 
 	@Override
+	public boolean supportsNamedQuadGraphAccess() {
+		return hasStableStatementRelation();
+	}
+
+	@Override
 	public SailDatasetTripleTermSource scopeJoinOrderingOwner() {
 		return hasStableStatementRelation() ? this : null;
 	}

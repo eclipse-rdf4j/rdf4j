@@ -91,6 +91,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private final TripleSource tripleSource;
 	private final boolean emptyGraph;
 	private final Function<Value, Resource[]> contextSup;
+	private final Predicate<Statement> namedQuadReadFilter;
 	private BiConsumer<MutableBindingSet, Statement> converter;
 	private BiConsumer<MutableBindingSet, Statement> convertStatementConverter;
 	/** Every statement field resolves on its first read, so a field no converter or filter reads is never created. */
@@ -137,19 +138,44 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	public StatementPatternQueryEvaluationStep(StatementPattern statementPattern, QueryEvaluationContext context,
 			TripleSource tripleSource, StatementRestrictionSourceProvider restrictionProvider,
 			Supplier<CollectionFactory> collections) {
+		this(statementPattern, context, tripleSource, restrictionProvider, collections, null);
+	}
+
+	static StatementPatternQueryEvaluationStep namedQuad(StatementPattern physical, StatementPattern original,
+			QueryEvaluationContext context, TripleSource source, Set<Resource> namedGraphs) {
+		return new StatementPatternQueryEvaluationStep(physical, context, source, null, null,
+				new NamedQuadContext(original, namedGraphs));
+	}
+
+	private record NamedQuadContext(StatementPattern original, Set<Resource> namedGraphs) {
+	}
+
+	private StatementPatternQueryEvaluationStep(StatementPattern statementPattern, QueryEvaluationContext context,
+			TripleSource tripleSource, StatementRestrictionSourceProvider restrictionProvider,
+			Supplier<CollectionFactory> collections, NamedQuadContext namedQuad) {
 		super();
-		this.statementPatternForMetrics = statementPattern;
+		this.statementPatternForMetrics = namedQuad == null ? statementPattern : namedQuad.original();
 		this.order = statementPattern.getStatementOrder();
 		this.context = context;
 		this.tripleSource = tripleSource;
 		this.valuePreparer = tripleSource.getValuePreparer();
+		Set<Resource> namedReadSet = namedQuad == null ? null : namedQuad.namedGraphs();
+		// A multi-context lookup may open one physical cursor per context. Seek the quad range once and check the
+		// declared read set on stored contexts before converting any row.
+		this.namedQuadReadFilter = namedReadSet != null && namedReadSet.size() > 1 ? statement -> {
+			Resource graph = statement.getContext();
+			return graph != null && namedReadSet.contains(graph);
+		} : null;
 		Set<Resource> graphs = null;
 		// If the graph part is empty we do not need to check this
 		// in the conversion etc.
 		Dataset dataset = context.getDataset();
 		QueryEvaluationContext.ActiveGraph activeGraph = context.getActiveGraph();
 		boolean activeDefault = activeGraph != null && statementPattern.getScope() == Scope.DEFAULT_CONTEXTS;
-		if (activeDefault) {
+		if (namedQuad != null) {
+			graphs = namedQuadReadFilter == null ? namedReadSet : null;
+			emptyGraph = namedReadSet != null && namedReadSet.isEmpty();
+		} else if (activeDefault) {
 			emptyGraph = false;
 		} else if (dataset != null) {
 			if (statementPattern.getScope() == Scope.DEFAULT_CONTEXTS) {
@@ -203,7 +229,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		// JoinStatementWithBindingSetIterator. If there are duplicate vars, for instance ?v1 as both subject and
 		// context then we still need to bind the value from ?v1 in the subject and context arguments of
 		// getStatement(...).
-		getContextVar = makeGetVarValue(conVar, context);
+		// A quad probe enumerates its context. A bound GRAPH selector retains the original GRAPH preparation.
+		getContextVar = namedQuad == null ? makeGetVarValue(conVar, context) : null;
 		getSubjectVar = makeGetVarValue(subjVar, context);
 		getPredicateVar = makeGetVarValue(predVar, context);
 		getObjectVar = makeGetVarValue(objVar, context);
@@ -248,7 +275,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		getContextBinding = directBindingReads ? makeGetValuedVarBinding(conVar, context) : null;
 
 		unboundTest = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar, normalizedObjectVar,
-				normalizedContextVar);
+				namedQuad == null ? normalizedContextVar : null);
 		if (valuePreparer == null) {
 			preparedBindingAccess = null;
 		} else {
@@ -476,7 +503,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		return variable == null || variable.hasValue() ? -1 : layout.slot(variable.getName());
 	}
 
-	private CloseableIteration<BindingSet> evaluateRestricted(BindingSet bindings, RestrictionFrame frame,
+	CloseableIteration<BindingSet> evaluateRestricted(BindingSet bindings, RestrictionFrame frame,
 			int subjectSlot, int predicateSlot, int objectSlot) {
 		if (frame.isUnrestricted()) {
 			return evaluate(bindings);
@@ -844,7 +871,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		CloseableIteration<?> iteration = null;
 		try {
 			if (reuseBindings && getClass() == StatementPatternQueryEvaluationStep.class
-					&& filterContextOrEqualVariables(statementPattern, subject, predicate, object, contexts) == null) {
+					&& lookupFilter(contexts, subject, predicate, object) == null) {
 				CloseableIteration<Boolean> matches = tripleSource.tryGetStatementMatches((Resource) subject,
 						(IRI) predicate, object, contexts);
 				if (matches != null) {
@@ -913,8 +940,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		Value object = getObjectVar != null ? getObjectVar.apply(bindings) : null;
 		try {
 			incrementIndexLookupCount();
-			Predicate<Statement> filter = filterContextOrEqualVariables(statementPattern, (Resource) subject,
-					(IRI) predicate, object, contexts);
+			Predicate<Statement> filter = lookupFilter(contexts, subject, predicate, object);
 			if (filter == null) {
 				return tripleSource.hasStatements((Resource) subject, (IRI) predicate, object, contexts);
 			}
@@ -1113,8 +1139,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			Resource subject, IRI predicate, Value object,
 			CloseableIteration<? extends Statement> iteration) {
 
-		Predicate<Statement> filter = filterContextOrEqualVariables(statementPattern, subject, predicate, object,
-				contexts);
+		Predicate<Statement> filter = lookupFilter(contexts, subject, predicate, object);
 
 		if (filter != null) {
 			// Only if there is filter code to execute do we make this filter iteration.
@@ -1122,6 +1147,11 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		} else {
 			return iteration;
 		}
+	}
+
+	private Predicate<Statement> lookupFilter(Resource[] contexts, Value subject, Value predicate, Value object) {
+		return namedQuadReadFilter == null ? filterContextOrEqualVariables(statementPattern, subject, predicate, object,
+				contexts) : filterSameVariable(statementPattern, subject, predicate, object, namedQuadReadFilter);
 	}
 
 	/**

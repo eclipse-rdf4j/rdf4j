@@ -29,6 +29,7 @@ import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -49,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Reproduces a join-cost problem in GRAPH algebra mode. Two {@code SELECT DISTINCT} subselects, each restricted to a
@@ -161,6 +163,121 @@ class LmdbGraphSubselectJoinCostTest {
 	}
 
 	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void derivesNamedGraphsFromSubjectAndKindWithoutEnumeratingTheCatalog(boolean valuesFirst,
+			@TempDir Path storePath) {
+		String supplier = "VALUES ?s { ex:focus ex:focus ex:other ex:missing }";
+		String receiver = """
+				GRAPH ?g {
+				  VALUES ?k { ex:k0 ex:k0 ex:k1 }
+				  ?s ex:kind ?k
+				}
+				""";
+		String sparql = "PREFIX ex: <" + VOCAB + ">\nSELECT ?s ?g ?k {\n"
+				+ (valuesFirst ? supplier + "\n" + receiver : receiver + "\n" + supplier) + "\n}";
+		var store = new SailRepository(new LmdbStore(storePath.toFile(),
+				new LmdbStoreConfig().setNativeEvaluationEnabled(false).setDirectAdjacencyEnabled(false)));
+		try (var connection = store.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI focus = vf.createIRI(VOCAB, "focus");
+			IRI other = vf.createIRI(VOCAB, "other");
+			IRI kind = vf.createIRI(KIND);
+			IRI k0 = vf.createIRI(VOCAB, "k0");
+			IRI k1 = vf.createIRI(VOCAB, "k1");
+			IRI first = vf.createIRI(NS, "graph/0");
+			IRI second = vf.createIRI(NS, "graph/1");
+			IRI decoy = vf.createIRI(VOCAB, "decoy");
+			connection.begin();
+			for (int i = 0; i < 64; i++) {
+				connection.add(decoy, kind, k0, vf.createIRI(NS, "graph/" + i));
+			}
+			connection.add(focus, kind, k0, first);
+			connection.add(focus, kind, k0, second);
+			connection.add(focus, kind, k1, second);
+			connection.add(other, kind, k1, first);
+			connection.add(focus, kind, vf.createIRI(VOCAB, "k2"), first);
+			connection.add(focus, kind, k0); // Default graph triples must not produce a named GRAPH mapping.
+			connection.commit();
+
+			List<List<Value>> expected = new ArrayList<>();
+			for (int i = 0; i < 4; i++) {
+				expected.add(List.of(focus, first, k0));
+				expected.add(List.of(focus, second, k0));
+			}
+			expected.add(List.of(focus, second, k1));
+			expected.add(List.of(focus, second, k1));
+			expected.add(List.of(other, first, k1));
+			var query = prepare(connection, sparql, GraphAlgebraMode.GRAPH);
+			assertThat(namedQuadRows(query)).containsExactlyInAnyOrderElementsOf(expected);
+
+			Explanation explanation = query.explain(Explanation.Level.Telemetry);
+			List<GenericPlanNode> patterns = new ArrayList<>();
+			collectPlanNodes(explanation.toGenericPlanNode(), "StatementPattern", patterns);
+			long opens = openCount(patterns, KIND);
+			assertThat(opens).as("Statement opens in%n%s", explanation).isBetween(1L, 12L);
+			assertThat(patterns).singleElement().satisfies(pattern -> {
+				assertThat(pattern.getSourceRowsMatchedActual()).isEqualTo((long) expected.size());
+				// The index iterator counts the first key beyond the seek range as a physical visit.
+				assertThat(pattern.getSourceRowsScannedActual()).as("Quad rows scanned in%n%s", explanation)
+						.isBetween((long) expected.size(), expected.size() + opens);
+			});
+			List<GenericPlanNode> graphs = new ArrayList<>();
+			collectPlanNodes(explanation.toGenericPlanNode(), "Graph", graphs);
+			assertThat(graphs).singleElement()
+					.satisfies(graph -> assertThat(graph.getLongMetricActual("graphNamedQuadProbes"))
+							.as("Cross-graph quad probes in%n%s", explanation)
+							.isBetween(1L, 4L));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@Test
+	void readsLocalValuesOnceForRepeatedHighFanoutAndUnboundSubjects(@TempDir Path storePath) {
+		String sparql = "PREFIX ex: <" + VOCAB + ">\n" + """
+				SELECT ?s ?g ?k {
+				  VALUES ?s { ex:focus ex:focus ex:focus UNDEF }
+				  GRAPH ?g { VALUES ?k { ex:k0 ex:k1 } ?s ex:kind ?k }
+				}
+				""";
+		var store = new SailRepository(new LmdbStore(storePath.toFile(),
+				new LmdbStoreConfig().setNativeEvaluationEnabled(false).setDirectAdjacencyEnabled(false)));
+		try (var connection = store.getConnection()) {
+			ValueFactory vf = connection.getValueFactory();
+			IRI subject = vf.createIRI(VOCAB, "focus");
+			IRI predicate = vf.createIRI(KIND);
+			List<IRI> kinds = List.of(vf.createIRI(VOCAB, "k0"), vf.createIRI(VOCAB, "k1"));
+			List<List<Value>> expected = new ArrayList<>();
+			int graphCount = 16;
+			connection.begin();
+			for (int i = 0; i < graphCount; i++) {
+				IRI graph = vf.createIRI(NS, "graph/" + i);
+				for (IRI kind : kinds) {
+					connection.add(subject, predicate, kind, graph);
+					for (int occurrence = 0; occurrence < 4; occurrence++) {
+						expected.add(List.of(subject, graph, kind));
+					}
+				}
+			}
+			connection.commit();
+			var query = prepare(connection, sparql, GraphAlgebraMode.GRAPH);
+			assertThat(namedQuadRows(query)).containsExactlyInAnyOrderElementsOf(expected);
+
+			Explanation explanation = query.explain(Explanation.Level.Telemetry);
+			List<GenericPlanNode> patterns = new ArrayList<>();
+			collectPlanNodes(explanation.toGenericPlanNode(), "StatementPattern", patterns);
+			assertThat(openCount(patterns, KIND)).as("One lookup per local kind in%n%s", explanation)
+					.isEqualTo(kinds.size());
+			assertThat(patterns).singleElement()
+					.satisfies(pattern -> assertThat(pattern.getSourceRowsScannedActual())
+							.as("One scan per local kind in%n%s", explanation)
+							.isBetween((long) graphCount * kinds.size(), (long) (graphCount + 1) * kinds.size()));
+		} finally {
+			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
 	@EnumSource(Form.class)
 	void subselectsAreNotReevaluatedPerSiblingRow(Form form) {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
@@ -229,9 +346,12 @@ class LmdbGraphSubselectJoinCostTest {
 	}
 
 	private static SailTupleQuery prepare(SailRepositoryConnection connection, Form form, GraphAlgebraMode mode) {
+		return prepare(connection, data.fill(form.template), mode);
+	}
+
+	private static SailTupleQuery prepare(SailRepositoryConnection connection, String sparql, GraphAlgebraMode mode) {
 		connection.setQueryParseOptions(QueryParseOptions.DEFAULT.withGraphAlgebraMode(mode));
-		SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL,
-				data.fill(form.template));
+		SailTupleQuery query = (SailTupleQuery) connection.prepareTupleQuery(QueryLanguage.SPARQL, sparql);
 		assertThat(query.getParsedQuery().getParseOptions().graphAlgebraMode()).isEqualTo(mode);
 		query.setMaxExecutionTime(MAX_EXECUTION_SECONDS);
 		return query;
@@ -247,6 +367,17 @@ class LmdbGraphSubselectJoinCostTest {
 			}
 		}
 		return result;
+	}
+
+	private static List<List<Value>> namedQuadRows(TupleQuery query) {
+		List<List<Value>> rows = new ArrayList<>();
+		try (var result = query.evaluate()) {
+			while (result.hasNext()) {
+				BindingSet row = result.next();
+				rows.add(List.of(row.getValue("s"), row.getValue("g"), row.getValue("k")));
+			}
+		}
+		return rows;
 	}
 
 	private static void collectPlanNodes(GenericPlanNode node, String type, List<GenericPlanNode> found) {

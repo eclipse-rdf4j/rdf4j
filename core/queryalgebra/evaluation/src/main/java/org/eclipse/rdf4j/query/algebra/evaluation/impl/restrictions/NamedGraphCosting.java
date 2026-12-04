@@ -14,6 +14,9 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
@@ -30,9 +33,11 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.GraphScopeOptimizer;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Optional physical read estimates for GRAPH restriction joins. */
 @InternalUseOnly
@@ -40,11 +45,12 @@ public final class NamedGraphCosting {
 	// Keep optimization bounded when a query supplies an arbitrarily large inline table.
 	private static final int MAX_VALUE_ROWS_FOR_EXACT_COSTING = 64;
 
-	/**
-	 * Certifies that statement estimates can account for the supplied named context through
-	 * {@link EvaluationStatistics#getCardinality(TupleExpr)}.
-	 */
+	/** A source can price prefix visits separately from the number of rows surviving statement matching. */
 	public interface IndexStatistics {
+		double namedGraphCount();
+
+		/** Estimates one statement cursor. Names in {@code assured} are bound at runtime to unknown values. */
+		double namedGraphScanRows(StatementPattern pattern, Set<String> assured, double graphCount);
 	}
 
 	private NamedGraphCosting() {
@@ -121,6 +127,157 @@ public final class NamedGraphCosting {
 		return rows;
 	}
 
+	static Work compare(Graph graph, PreparedRestrictionPlan plan, Set<String> assured, EvaluationStatistics stats) {
+		if (!(stats instanceof IndexStatistics source) || !GraphQueryEvaluationStep.hasNamedQuadAccess(plan)) {
+			return null;
+		}
+		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph);
+		if (shape == null) {
+			return null;
+		}
+		StatementPattern statement = shape.statement();
+		if (statement.getVarList().stream().noneMatch(var -> !var.hasValue() && assured.contains(var.getName()))) {
+			return null;
+		}
+		BindingSetAssignment localValues = shape.localValues();
+		Iterable<BindingSet> values = localValues == null ? List.of(EmptyBindingSet.getInstance())
+				: boundedRows(localValues);
+		if (values == null) {
+			return null;
+		}
+		boolean localQuadAccess = GraphQueryEvaluationStep.hasLocalNamedQuadAccess(plan);
+		double graphCount = localQuadAccess ? 1 : source.namedGraphCount();
+		if (graphCount < 1 || !Double.isFinite(graphCount)) {
+			return null;
+		}
+		Set<String> independentKeys = localQuadAccess ? Set.of() : Set.of(graph.getGraphName().getName());
+		boolean catalogScansBeforeValues = !localQuadAccess && localValues != null
+				&& ((Join) graph.getArg()).getRightArg() == localValues;
+		double catalogPass = 0;
+		if (catalogScansBeforeValues) {
+			StatementPattern unfiltered = bind(statement, graph.getGraphName(), EmptyBindingSet.getInstance());
+			if (unfiltered == null) {
+				return null;
+			}
+			catalogPass = graphCount * (1 + source.namedGraphScanRows(unfiltered, independentKeys, graphCount));
+		}
+		Map<StatementPattern, Work> estimates = new HashMap<>();
+		double opens = 0;
+		double probe = 0;
+		double independent = catalogPass;
+		for (BindingSet row : values) {
+			if (!stockRow(row)) {
+				return null;
+			}
+			StatementPattern pattern = bind(statement, graph.getGraphName(), row);
+			if (pattern == null) {
+				return null;
+			}
+			Work costs = estimates.computeIfAbsent(pattern, key -> new Work(1,
+					1 + source.namedGraphScanRows(key, assured, graphCount),
+					catalogScansBeforeValues ? 0
+							: graphCount * (1 + source.namedGraphScanRows(key, independentKeys, graphCount))));
+			opens += costs.opens();
+			probe += costs.quadWork();
+			independent += costs.independentWork();
+		}
+		return Double.isFinite(probe) && Double.isFinite(independent) ? new Work(opens, probe, independent) : null;
+	}
+
+	/** Prices the actual local and supplier occurrences in a small body-keyed VALUES join. */
+	static Work compareValues(Graph graph, PreparedRestrictionPlan plan, BindingSetAssignment supplier,
+			EvaluationStatistics stats) {
+		if (!(stats instanceof IndexStatistics source) || !GraphQueryEvaluationStep.hasLocalNamedQuadAccess(plan)
+				|| supplier.getClass() != BindingSetAssignment.class) {
+			return null;
+		}
+		var shape = GraphQueryEvaluationStep.namedQuadAccessShape(graph);
+		if (shape == null || shape.localValues() == null) {
+			return null;
+		}
+		Iterable<BindingSet> driverRows = boundedRows(supplier);
+		Iterable<BindingSet> localRows = boundedRows(shape.localValues());
+		if (!(driverRows instanceof Collection<?> drivers) || !(localRows instanceof Collection<?> locals)
+				|| drivers.size() * locals.size() > MAX_VALUE_ROWS_FOR_EXACT_COSTING) {
+			return null;
+		}
+		Set<String> seeks = plan.seekNames();
+		String selector = graph.getGraphName().getName();
+		boolean selective = false;
+		for (BindingSet driver : driverRows) {
+			// A selector supplied by VALUES follows the existing graph-selection and reuse rules.
+			if (!stockRow(driver) || driver.getValue(selector) != null) {
+				return null;
+			}
+			selective |= shape.statement()
+					.getVarList()
+					.stream()
+					.anyMatch(var -> driverKey(var, driver, seeks) != null);
+		}
+		if (!selective) {
+			return null;
+		}
+		Map<StatementPattern, Double> scanWork = new HashMap<>();
+		double opens = 0;
+		double probe = 0;
+		double independent = 0;
+		for (BindingSet local : localRows) {
+			if (!stockRow(local)) {
+				return null;
+			}
+			StatementPattern original = bind(shape.statement(), graph.getGraphName(), local);
+			if (original == null) {
+				return null;
+			}
+			independent += scanWork.computeIfAbsent(original, key -> 1 + source.namedGraphScanRows(key, Set.of(), 1));
+			for (BindingSet driver : driverRows) {
+				StatementPattern restricted = restrict(original, driver, seeks);
+				if (restricted != null) {
+					opens++;
+					probe += scanWork.computeIfAbsent(restricted,
+							key -> 1 + source.namedGraphScanRows(key, Set.of(), 1));
+				}
+			}
+		}
+		return Double.isFinite(probe) && Double.isFinite(independent) ? new Work(opens, probe, independent) : null;
+	}
+
+	private static StatementPattern restrict(StatementPattern original, BindingSet driver, Set<String> seeks) {
+		Var subject = restrict(original.getSubjectVar(), driver, seeks);
+		Var predicate = restrict(original.getPredicateVar(), driver, seeks);
+		Var object = restrict(original.getObjectVar(), driver, seeks);
+		if (subject == null || predicate == null || object == null
+				|| subject.hasValue() && !(subject.getValue() instanceof Resource)
+				|| predicate.hasValue() && !(predicate.getValue() instanceof IRI)) {
+			return null;
+		}
+		if (subject == original.getSubjectVar() && predicate == original.getPredicateVar()
+				&& object == original.getObjectVar()) {
+			return original;
+		}
+		return new StatementPattern(original.getScope(), subject.clone(), predicate.clone(), object.clone(),
+				original.getContextVar().clone());
+	}
+
+	private static Var restrict(Var operand, BindingSet driver, Set<String> seeks) {
+		Value supplied = driverKey(operand, driver, seeks);
+		if (supplied == null) {
+			return operand;
+		}
+		if (!operand.hasValue()) {
+			return Var.of(operand.getName(), supplied);
+		}
+		return RestrictionFrame.sameTerm(operand.getValue(), supplied) ? operand : null;
+	}
+
+	private static Value driverKey(Var operand, BindingSet driver, Set<String> seeks) {
+		if (operand.isConstant() || !seeks.contains(operand.getName())) {
+			return null;
+		}
+		Value supplied = driver.getValue(operand.getName());
+		return RemoteBNode.containsRemoteIdentity(supplied) ? null : supplied;
+	}
+
 	private static Iterable<BindingSet> boundedRows(BindingSetAssignment assignment) {
 		Iterable<BindingSet> rows = assignment.getBindingSets();
 		return rows instanceof RepeatableBindingSetSource && rows instanceof Collection<?> collection
@@ -148,5 +305,8 @@ public final class NamedGraphCosting {
 	private static Var bound(Var var, BindingSet row) {
 		Value value = var.hasValue() ? null : row.getValue(var.getName());
 		return value == null ? var.clone() : Var.of(var.getName(), value);
+	}
+
+	record Work(double opens, double quadWork, double independentWork) {
 	}
 }

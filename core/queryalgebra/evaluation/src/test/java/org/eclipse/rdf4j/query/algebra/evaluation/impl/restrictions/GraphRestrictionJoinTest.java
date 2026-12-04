@@ -116,6 +116,236 @@ class GraphRestrictionJoinTest {
 	private static final String CONTROLLED_SERVICE_FAILURE = "failure in the original GRAPH operand";
 
 	@Test
+	void subjectRestrictionReadsMatchingNamedQuadsWithoutCatalog() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI decoy = iri("decoy");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other, decoy), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other),
+				VF.createStatement(selected, PREDICATE, object),
+				VF.createStatement(decoy, PREDICATE, object, decoy)), true);
+
+		assertThat(evaluate(source, parse("?s ?g ?o", "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }")))
+				.containsExactlyInAnyOrder(row(Map.of("s", selected, "g", GRAPH, "o", object)),
+						row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void standaloneGraphSeeksNamedQuadsFromLocalValues() {
+		IRI subject = iri("subject");
+		IRI other = iri("other");
+		IRI first = iri("first");
+		IRI second = iri("second");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(subject, PREDICATE, first, GRAPH),
+				VF.createStatement(subject, PREDICATE, second, other),
+				VF.createStatement(subject, PREDICATE, first)), true);
+		String body = "GRAPH ?g { VALUES ?o { :first :second } ?s :p ?o }";
+
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.AUTO)).containsExactlyInAnyOrder(
+						row(Map.of("s", subject, "g", GRAPH, "o", first)),
+						row(Map.of("s", subject, "g", other, "o", second)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(null, PREDICATE, first, List.of()),
+				new Access(null, PREDICATE, second, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeUsesLocalKeyWhenTheSupplierLeavesSubjectUnbound() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(other, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected UNDEF } GRAPH ?g { VALUES ?o { :object } ?s :p ?o }";
+		var selectedRow = row(Map.of("s", selected, "g", GRAPH, "o", object));
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(selectedRow, selectedRow,
+				row(Map.of("s", other, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(selected, PREDICATE, object, List.of()),
+				new Access(null, PREDICATE, object, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeRetainsLocalValuesAndRepeatedVariables() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI q = iri("q");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, selected, GRAPH),
+				VF.createStatement(selected, PREDICATE, other, GRAPH),
+				VF.createStatement(selected, q, selected, other),
+				VF.createStatement(selected, PREDICATE, selected)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { VALUES ?k { :p :p :q UNDEF } ?s ?k ?s . }";
+		var pRow = row(Map.of("s", selected, "g", GRAPH, "k", PREDICATE));
+		var qRow = row(Map.of("s", selected, "g", other, "k", q));
+		assertThat(evaluate(source, parse("?s ?g ?k", body)))
+				.containsExactlyInAnyOrder(pRow, pRow, pRow, qRow, qRow);
+		assertThat(source.accesses).containsExactlyInAnyOrder(
+				new Access(selected, PREDICATE, selected, List.of()),
+				new Access(selected, PREDICATE, selected, List.of()),
+				new Access(selected, q, selected, List.of()),
+				new Access(selected, null, selected, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadEnumerationRetainsPhysicalBlankAndAliasContexts() {
+		IRI selected = iri("selected");
+		IRI object = iri("object");
+		Resource blank = VF.createBNode("namedQuadGraph");
+		RecordingTripleSource source = witnessedSource(List.of(blank, RDF4J.NIL, SESAME.NIL), List.of(
+				VF.createStatement(selected, PREDICATE, object, blank),
+				VF.createStatement(selected, PREDICATE, object, RDF4J.NIL),
+				VF.createStatement(selected, PREDICATE, object, SESAME.NIL),
+				VF.createStatement(selected, PREDICATE, iri("defaultObject"))), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(
+				row(Map.of("s", selected, "g", blank, "o", object)),
+				row(Map.of("s", selected, "g", RDF4J.NIL, "o", object)),
+				row(Map.of("s", selected, "g", SESAME.NIL, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeRespectsDeclaredNamedAndEmptyReadSets() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		SimpleDataset named = new SimpleDataset();
+		named.addNamedGraph(GRAPH);
+		var input = EmptyBindingSet.getInstance();
+		var mode = GraphJoinOptimization.REQUIRE_RESTRICTED;
+		assertThat(evaluate(source, parse("?s ?g ?o", body), named, input, mode))
+				.containsExactly(row(Map.of("s", selected, "g", GRAPH, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of(GRAPH)));
+		SimpleDataset defaults = new SimpleDataset();
+		defaults.addDefaultGraph(GRAPH);
+		SimpleDataset empty = new SimpleDataset();
+		empty.setExplicitReadDataset(true);
+		for (Dataset dataset : List.of(defaults, empty)) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, input, mode)).isEmpty();
+			assertThat(source.accesses).isEmpty();
+			assertThat(source.catalogOpens).isZero();
+		}
+	}
+
+	@Test
+	void namedQuadProbeFiltersAnExplicitMultipleGraphReadSetWithOneLookup() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI excluded = iri("excluded");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other, excluded), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other),
+				VF.createStatement(selected, PREDICATE, object, excluded),
+				VF.createStatement(selected, PREDICATE, object)), true);
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(GRAPH);
+		dataset.addNamedGraph(other);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).containsExactlyInAnyOrder(
+						row(Map.of("s", selected, "g", GRAPH, "o", object)),
+						row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeLeavesExplicitAliasAndNullSelectorsToGraphEvaluation() {
+		IRI selected = iri("selected");
+		IRI physical = iri("physical");
+		IRI defaults = iri("defaults");
+		RecordingTripleSource source = witnessedSource(List.of(RDF4J.NIL), List.of(
+				VF.createStatement(selected, PREDICATE, physical, RDF4J.NIL),
+				VF.createStatement(selected, PREDICATE, defaults)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(RDF4J.NIL);
+		var mode = GraphJoinOptimization.REQUIRE_RESTRICTED;
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, EmptyBindingSet.getInstance(), mode))
+				.containsExactly(row(Map.of("s", selected, "g", RDF4J.NIL, "o", defaults)));
+		assertThat(source.accesses)
+				.containsExactly(new Access(selected, PREDICATE, null, Arrays.asList((Resource) null)));
+		source.resetObservations();
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, row(Map.of("g", RDF4J.NIL)), mode))
+				.containsExactly(row(Map.of("s", selected, "g", RDF4J.NIL, "o", physical)));
+		source.resetObservations();
+		var presentNull = new QueryBindingSet();
+		presentNull.setBinding("g", null);
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, presentNull, mode)).isEmpty();
+		assertThat(source.accesses).isEmpty();
+	}
+
+	@Test
+	void namedQuadProbeRetainsGraphEncounterOrderForSlice() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(other, GRAPH), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body, "LIMIT 1")))
+				.containsExactly(row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of(other)));
+	}
+
+	@Test
+	void namedQuadProbeRetainsCatalogWhenTheReadViewDoesNotMatch() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other))) {
+			@Override
+			public RecordingTripleSource scopeJoinOrderingOwner() {
+				return this;
+			}
+
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			public boolean supportsNamedQuadGraphAccess() {
+				return true;
+			}
+
+			@Override
+			public StatementRestrictionSourcePlan prepareStatementRestriction(StatementPattern pattern,
+					QueryEvaluationContext context, RestrictionLayout scope) {
+				return pattern.getScope() == StatementPattern.Scope.NAMED_CONTEXTS
+						? owner -> new StatementRestrictionSourceView(this, new Object())
+						: super.prepareStatementRestriction(pattern, context, scope);
+			}
+		};
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(
+				row(Map.of("s", selected, "g", GRAPH, "o", object)),
+				row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(selected, PREDICATE, null, List.of(GRAPH)),
+				new Access(selected, PREDICATE, null, List.of(other)));
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
 	void scopedSubselectProbesExportedKeyWhileKeepingHiddenBindingLocal() {
 		IRI selected = iri("selected");
 		IRI outside = iri("outside");
@@ -1719,6 +1949,11 @@ class GraphRestrictionJoinTest {
 	}
 
 	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {
+		return witnessedSource(contexts, statements, false);
+	}
+
+	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements,
+			boolean namedQuadGraphAccess) {
 		return new RecordingTripleSource(contexts, statements) {
 			@Override
 			public RecordingTripleSource scopeJoinOrderingOwner() {
@@ -1728,6 +1963,11 @@ class GraphRestrictionJoinTest {
 			@Override
 			public boolean statementContextsWitnessGraphMembership() {
 				return true;
+			}
+
+			@Override
+			public boolean supportsNamedQuadGraphAccess() {
+				return namedQuadGraphAccess;
 			}
 		};
 	}
