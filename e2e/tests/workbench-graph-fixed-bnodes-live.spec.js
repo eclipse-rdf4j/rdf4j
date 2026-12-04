@@ -502,9 +502,19 @@ test('mixed blank and IRI selections query together and paged expansion yields e
 			throw error;
 		}
 	}
-	const labels = await graph.locator('.graph-node > title').allTextContents();
-	const outgoing = labels.filter(label => label.startsWith('Outgoing '));
-	const incoming = labels.filter(label => label.startsWith('Incoming '));
+	// Every neighbor is a node once the badge is gone; the labels of the last page are looked up after it is drawn.
+	const neighborLabels = async () => {
+		const labels = await graph.locator('.graph-node > title').allTextContents();
+		return {
+			outgoing: labels.filter(label => label.startsWith('Outgoing ')),
+			incoming: labels.filter(label => label.startsWith('Incoming '))
+		};
+	};
+	await expect.poll(async () => {
+		const { outgoing, incoming } = await neighborLabels();
+		return [outgoing.length, incoming.length];
+	}, { timeout: 30000 }).toEqual([90, 90]);
+	const { outgoing, incoming } = await neighborLabels();
 	const duplicates = values => Object.entries(values.reduce((counts, value) => {
 		counts[value] = (counts[value] || 0) + 1;
 		return counts;

@@ -193,6 +193,8 @@ export function revealBoxesIncrementally(
   boxes: GraphBox[],
   // Viewport units covered on the right, by the details card.
   rightInset = 0,
+  // The view is not zoomed out past this scale to show the boxes (and never zoomed in to reach it).
+  minimumScale = 0,
 ) {
   if (!boxes.length) return current;
   const padding = 58;
@@ -205,7 +207,7 @@ export function revealBoxesIncrementally(
   );
   const k = Math.min(
     current.k,
-    Math.max(current.k * MAX_INCREMENTAL_ZOOM_OUT, fitScale),
+    Math.max(current.k * MAX_INCREMENTAL_ZOOM_OUT, fitScale, minimumScale),
   );
   const anchorScreen = {
     x: current.x + startAnchor.x * current.k,
