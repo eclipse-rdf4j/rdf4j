@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -42,7 +43,12 @@ import org.junit.jupiter.api.Test;
 
 class GraphJoinPriorityTest {
 
-	private static final EmptyTripleSource SOURCE = new EmptyTripleSource();
+	private static final TripleSource SOURCE = new EmptyTripleSource() {
+		@Override
+		public TripleSource scopeJoinOrderingOwner() {
+			return this;
+		}
+	};
 	private static final BindingSet INPUT = EmptyBindingSet.getInstance();
 
 	@Test
@@ -63,6 +69,22 @@ class GraphJoinPriorityTest {
 		supplier.setBindingSets(List.of(INPUT));
 		supplier.setDeclaredBindingNames(Set.of("s"));
 		assertThat(ordinary(root, group)).isEmpty();
+	}
+
+	@Test
+	void planningViewCanForwardTheSourceOrderingContract() {
+		var planningView = new EmptyTripleSource() {
+			@Override
+			public TripleSource scopeJoinOrderingOwner() {
+				return SOURCE.scopeJoinOrderingOwner();
+			}
+		};
+		Graph graph = graph();
+		Join join = new Join(graph, values("s"));
+		QueryRoot root = new QueryRoot(join);
+
+		assertThat(ordinary(root, join, new EmptyTripleSource())).isEmpty();
+		assertThat(ordinary(root, join, planningView)).containsExactly(graph);
 	}
 
 	@Test
@@ -112,7 +134,11 @@ class GraphJoinPriorityTest {
 	}
 
 	private static Set<TupleExpr> ordinary(QueryRoot root, Join group) {
-		var hints = GraphJoinPriority.classify(root, SOURCE, GraphJoinOptimization.AUTO);
+		return ordinary(root, group, SOURCE);
+	}
+
+	private static Set<TupleExpr> ordinary(QueryRoot root, Join group, TripleSource source) {
+		var hints = GraphJoinPriority.classify(root, source, GraphJoinOptimization.AUTO);
 		return hints == null ? Set.of()
 				: hints.ordinaryGraphs(group, List.of(group.getLeftArg(), group.getRightArg()),
 						QueryAlgebraBindingAnalysis.withBindingValues(root, INPUT));

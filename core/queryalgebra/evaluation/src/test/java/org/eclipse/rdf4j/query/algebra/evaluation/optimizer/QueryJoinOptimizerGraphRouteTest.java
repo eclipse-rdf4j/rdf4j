@@ -191,6 +191,32 @@ class QueryJoinOptimizerGraphRouteTest {
 				.hasMessageContaining("statement source failed");
 	}
 
+	@ParameterizedTest
+	@EnumSource(value = GraphJoinOptimization.class, names = { "AUTO", "FORCE_INDEPENDENT" })
+	void bareGraphRetainsStatementFailureBeforeEmptySupplier(GraphJoinOptimization mode) {
+		var source = new EmptyTripleSource() {
+			@Override
+			public CloseableIteration<? extends Resource> getContextIDs() {
+				return new CloseableIteratorIteration<>(List.of(iri("g")).iterator());
+			}
+
+			@Override
+			public CloseableIteration<? extends Statement> getStatements(Resource subject, IRI predicate, Value object,
+					Resource... contexts) {
+				if (iri("bad").equals(predicate)) {
+					throw new QueryEvaluationException("statement unavailable");
+				}
+				return super.getStatements(subject, predicate, object, contexts);
+			}
+		};
+		assertThatThrownBy(() -> evaluateQuery("""
+				PREFIX : <urn:>
+				SELECT * WHERE { GRAPH ?g { ?s :bad ?o } ?s :none :object }
+				""", source, GraphAlgebraMode.GRAPH, mode, 1))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("statement unavailable");
+	}
+
 	@Test
 	void directionalPlacementRetainsDirectInvocationSemanticsAfterOutermostProjection() {
 		var source = new RecordingSource(List.of(
@@ -332,7 +358,7 @@ class QueryJoinOptimizerGraphRouteTest {
 				source, graphAlgebraMode, policy, catalogRows);
 	}
 
-	private static List<BindingSet> evaluateQuery(String query, RecordingSource source,
+	private static List<BindingSet> evaluateQuery(String query, TripleSource source,
 			GraphAlgebraMode graphAlgebraMode, GraphJoinOptimization policy, double catalogRows) {
 		var parsed = new SPARQLParser().parseQuery(query, null,
 				QueryParseOptions.DEFAULT.withGraphAlgebraMode(graphAlgebraMode));
@@ -384,8 +410,11 @@ class QueryJoinOptimizerGraphRouteTest {
 				@Override
 				protected double getCardinality(StatementPattern pattern) {
 					Value predicate = pattern.getPredicateVar().getValue();
-					if (iri("catalog").equals(predicate)) {
+					if (iri("catalog").equals(predicate) || iri("none").equals(predicate)) {
 						return catalogRows;
+					}
+					if (iri("bad").equals(predicate)) {
+						return 10_000;
 					}
 					if (iri("next").equals(predicate) || iri("label").equals(predicate)) {
 						return 400;

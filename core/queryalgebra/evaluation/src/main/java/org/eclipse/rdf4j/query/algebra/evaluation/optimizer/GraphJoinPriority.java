@@ -81,7 +81,10 @@ final class GraphJoinPriority {
 		var discovery = new Discovery();
 		root.visit(discovery);
 		boolean certifiedReceiver = ScopeChangeOptimizer.hasRestrictionAccess(root, source);
-		if (discovery.observable || discovery.graphs.isEmpty() && !certifiedReceiver) {
+		// Moving a GRAPH behind an empty supplier can suppress a failing statement or catalog read.
+		// Scoped receivers already have the current source's ordering contract.
+		if (discovery.observable || !certifiedReceiver
+				&& (discovery.graphs.isEmpty() || source.scopeJoinOrderingOwner() == null)) {
 			return null;
 		}
 		var safety = QueryEvaluationUtility.querySafetySnapshot(root, QueryExecutionPolicy.EXPERIMENTAL);
