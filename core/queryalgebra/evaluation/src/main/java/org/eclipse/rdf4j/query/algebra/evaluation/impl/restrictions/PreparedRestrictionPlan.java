@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -70,6 +71,12 @@ public final class PreparedRestrictionPlan {
 
 	public Set<String> seekNames() {
 		return seekNames;
+	}
+
+	boolean usesStoreGraphCatalog() {
+		Dataset dataset = context.getDataset();
+		return dataset == null || !dataset.isExplicitReadDataset() && dataset.getNamedGraphResources().isEmpty()
+				&& dataset.getDefaultGraphResources().isEmpty();
 	}
 
 	/** A probe whose rows follow the original operand's encounter order for every frame. */

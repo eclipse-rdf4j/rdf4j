@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.NamedGraphCosting;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterSelectivityKeys;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinFactorCostModel;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.JoinOrderPlanner;
@@ -49,7 +50,8 @@ import org.slf4j.LoggerFactory;
  */
 class LmdbEvaluationStatistics
 		extends EvaluationStatistics
-		implements JoinOrderPlanner, JoinFactorCostModel, QueryOptimizationScopeProvider {
+		implements JoinOrderPlanner, JoinFactorCostModel, QueryOptimizationScopeProvider,
+		NamedGraphCosting.IndexStatistics {
 
 	private static final Logger log = LoggerFactory.getLogger(LmdbEvaluationStatistics.class);
 	private static final double DIRECT_LOOKUP_WORK_ROW_FLOOR = 1.0d;

@@ -39,12 +39,14 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 			EvaluationStatistics stats, QueryAlgebraBindingAnalysis bindingAnalysis) {
 		Graph graph = inner instanceof Graph g ? g : null;
 		StatementPattern leaf = graphLeaf(graph);
-		double innerRows = innerRows(inner, graph, leaf, stats);
+		boolean usesStoreCatalog = stats instanceof NamedGraphCosting.IndexStatistics
+				&& candidate.usesStoreGraphCatalog();
+		double innerRows = innerRows(inner, graph, leaf, stats, usesStoreCatalog);
 		if (outer instanceof BindingSetAssignment values
 				&& values.getBindingSets() instanceof Collection<?> collection) {
 			return priceValues(values, collection.size(), candidate, leaf, graph, innerRows, stats, inner);
 		}
-		double outerRows = rows(outer, stats);
+		double outerRows = rows(outer, stats, usesStoreCatalog);
 		double independent = independentWork(innerRows, outerRows);
 		if (graph != null && !graph.getGraphName().hasValue() && outerRows > 1
 				&& outer.getBindingNames().contains(graph.getGraphName().getName())) {
@@ -111,7 +113,7 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 				|| firstOnly(graph)) {
 			return false;
 		}
-		double innerRows = innerRows(graph, graph, graphLeaf(graph), stats);
+		double innerRows = innerRows(graph, graph, graphLeaf(graph), stats, false);
 		Set<String> outputNames = graph.getBindingNames();
 		// A cache key must distinguish a broad frame from any frame that has a bound seek name.
 		if (!Double.isFinite(innerRows) || !outputNames.containsAll(seekNames)
@@ -223,11 +225,20 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 				: null;
 	}
 
-	private static double innerRows(TupleExpr inner, Graph graph, StatementPattern leaf, EvaluationStatistics stats) {
-		return leaf == null ? rows(inner, stats) : cardinality(stats, leaf, graph.getGraphName(), null);
+	private static double innerRows(TupleExpr inner, Graph graph, StatementPattern leaf, EvaluationStatistics stats,
+			boolean usesStoreCatalog) {
+		return leaf == null ? rows(inner, stats, usesStoreCatalog)
+				: cardinality(stats, leaf, graph.getGraphName(), null);
 	}
 
-	private static double rows(TupleExpr expression, EvaluationStatistics stats) {
+	private static double rows(TupleExpr expression, EvaluationStatistics stats, boolean usesStoreCatalog) {
+		// Apply the VALUES graph scopes before pricing an operand as a store-wide product.
+		if (usesStoreCatalog) {
+			double scoped = NamedGraphCosting.scopedRows(expression, stats);
+			if (Double.isFinite(scoped)) {
+				return Math.max(1, scoped);
+			}
+		}
 		double estimate = expression.getResultSizeEstimate();
 		if (estimate < 0 || !Double.isFinite(estimate)) {
 			estimate = stats.getCardinality(expression instanceof Graph graph ? graph.getArg() : expression);
