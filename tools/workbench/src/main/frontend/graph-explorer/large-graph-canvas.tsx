@@ -14,6 +14,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import {
   CanvasGraph,
   largeGraphHint,
+  largeGraphZoomInstruction,
   type LargeGraphProps,
 } from "./graph-canvas-controller.ts";
 import { selectionKeys } from "./graph-selection.ts";
@@ -35,6 +36,8 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
       overlay.current!,
       () => latest.current,
     );
+    const expansionFrame = props.expansionFrameRef;
+    if (expansionFrame) expansionFrame.current = (revision, positions, transform) => view.current?.expansionFrame(revision, positions, transform);
     // The tooltip is moved with the DOM, not React state: a pointer move must not render the graph's component.
     view.current.onHover = (node, at) => {
       const box = tooltip.current;
@@ -57,6 +60,7 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
       box.style.top = `${place.top}px`;
     };
     return () => {
+      if (expansionFrame) expansionFrame.current = null;
       view.current?.dispose();
       view.current = null;
     };
@@ -70,6 +74,7 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
     props.focused,
     props.showLabels,
     props.groups,
+    props.showCommunities,
   ]);
   const contact = (e: React.PointerEvent) => ({
     x: e.clientX,
@@ -91,7 +96,7 @@ export function LargeGraphCanvas(props: LargeGraphProps) {
         className="large-graph-interactive"
         tabIndex={0}
         role="img"
-        aria-label={`Interactive RDF graph with ${props.graph.nodes.length} nodes and ${props.graph.edges.length} edges. Click a node or its label to show its details, double-click it to load its neighbours. Drag to pan or move a node; double-click a node and keep dragging to move its leaf neighbours with it. ${selectionKeys(!props.zoomOnScroll)}click or drag to select nodes. ${props.zoomOnScroll ? "Scroll" : "Pinch"} to zoom. Right-click or long-press a node for actions. Arrow keys move from the shown node (or the middle of the view) to the next node in that direction; Enter shows its details again and the menu key or Shift+F10 opens its actions; Delete hides it. Escape closes the details, then clears the selection; ${props.zoomOnScroll ? "Ctrl+A" : "⌘A"} selects all drawn nodes.`}
+        aria-label={`Interactive RDF graph with ${props.graph.nodes.length} nodes and ${props.graph.edges.length} edges. Click a node or its label to show its details, double-click it to load its neighbours. Drag to pan or move a node; double-click a node and keep dragging to move its leaf neighbours with it. ${selectionKeys(!props.zoomOnScroll)}click or drag to select nodes. ${largeGraphZoomInstruction(props.graph.nodes.length, props.zoomOnScroll)}${props.showCommunities ? " A tinted region marks a community of nodes with many links among themselves, named after the one with the most." : ""} Right-click or long-press a node for actions. Arrow keys move from the shown node (or the middle of the view) to the next node in that direction; Enter shows its details again and the menu key or Shift+F10 opens its actions; Delete hides it. Escape closes the details, then clears the selection; ${props.zoomOnScroll ? "Ctrl+A" : "⌘A"} selects all drawn nodes.`}
         onPointerDown={(e) => {
           // A secondary press, or a Ctrl-press where that is the context-menu click, is the menu's.
           if (e.button !== 0 || (!props.zoomOnScroll && e.ctrlKey && !e.shiftKey && !e.metaKey && e.pointerType === "mouse")) return;

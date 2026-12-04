@@ -263,3 +263,63 @@ test("explicit prewarm remains idempotent and release prevents a replacement aft
     assert.equal(created[0].terminated, 1);
   });
 });
+
+test("edge-only expansion leases the router alone and merges sparse route invalidations", async () => {
+  const {ExpansionScene} = await import("../../../main/frontend/graph-explorer/graph-expansion-scene.ts");
+  const {startExpansionLayout} = await import("../../../main/frontend/graph-explorer/graph-layout-client.ts");
+  const scene = new ExpansionScene();
+  const nodes = ['a', 'b'].map((id, i) => ({id, x: i * 300, y: 0, label: id, kind: 'iri'}));
+  const edges = [{id:'e',source:'a',target:'b',predicate:'p',label:'p'}];
+  const request = scene.prepare({nodes,edges,revision:2},
+    {anchorIds:['a'], newNodeIds:new Set(), changedEdgeIds:new Set(['e'])});
+  await withWorkers(async ({created, retain}) => {
+    retain();
+    const job = startExpansionLayout(scene, request, {});
+    await Promise.resolve();
+    assert.equal(created[0].posted.length, 1);
+    assert.equal(created[0].posted[0].expansion.kind, 'route');
+    created[0].finish({positions:new Map(), bends:new Map([['e',0]]), routes:new Map()});
+    const updated = await job.promise;
+    assert.equal(updated.positions.size, 0);
+    assert.deepEqual([...updated.routePatch], ['e']);
+  });
+});
+
+test("placement can paint while its separate route lease is outstanding and cancellation drops the late reply", async () => {
+  const {ExpansionScene} = await import("../../../main/frontend/graph-explorer/graph-expansion-scene.ts");
+  const {startExpansionLayout} = await import("../../../main/frontend/graph-explorer/graph-layout-client.ts");
+  const scene = new ExpansionScene();
+  const nodes = ['parent', 'child'].map((id, i) => ({id, label: id, kind: 'iri', x: i * 100, y: 0}));
+  const edges = [{id: 'arrow', source: 'parent', target: 'child', predicate: 'p', label: 'p'}];
+  const request = scene.prepare({nodes, edges, revision: 2}, {anchorIds: ['parent'], newNodeIds: new Set(['child'])});
+  await withWorkers(async ({created, retain}) => {
+    retain();
+    let painted;
+    const job = startExpansionLayout(scene, request, {}, positions => { painted = positions; });
+    const positions = new Map([['child', {x: 250, y: 0}]]);
+    created[0].finish({positions, bends: new Map()});
+    await Promise.resolve();
+    assert.deepEqual(painted, positions);
+    assert.equal(created[0].posted.at(-1).expansion.kind, 'route');
+    const rejected = assert.rejects(job.promise, {name: 'AbortError'});
+    job.cancel();
+    await rejected;
+  });
+});
+
+test("placement transfers movement restrictions only for cards in this expansion's neighborhood", async () => {
+  const {ExpansionScene} = await import("../../../main/frontend/graph-explorer/graph-expansion-scene.ts");
+  const {startExpansionLayout} = await import("../../../main/frontend/graph-explorer/graph-layout-client.ts");
+  const scene = new ExpansionScene();
+  const nodes = ['a', 'b', 'remote'].map((id, i) => ({id, label: id, kind: 'iri', x: [0, 75, 9000][i], y: 0}));
+  const edges = [{id: 'e', source: 'a', target: 'b', predicate: 'p', label: 'p'}];
+  const request = scene.prepare({nodes, edges, revision: 2}, {anchorIds: ['a'], newNodeIds: new Set(['b'])});
+  await withWorkers(async ({created, retain}) => {
+    retain();
+    const job = startExpansionLayout(scene, request, {movableNodeIds: new Set(['b', 'remote']), includeRoutes: false});
+    const placed = created[0].posted[0];
+    assert.deepEqual(placed.options.movableNodeIds, new Set(['b']));
+    created[0].finish();
+    await job.promise;
+  });
+});
