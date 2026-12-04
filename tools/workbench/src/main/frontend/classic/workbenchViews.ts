@@ -2620,7 +2620,7 @@ namespace workbench {
                 return h`<td class="workbench-count-cell" data-label=${list.countLabel} aria-busy="true"><span
                     title="Counting…">…</span></td>`;
             }
-            const reason = counts.state === 'timed-out' ? 'Counting took longer than five minutes' : 'No count is available';
+            const reason = counts.state === 'timed-out' ? 'Counting timed out' : 'No count is available';
             return h`<td class="workbench-count-cell" data-label=${list.countLabel}><span title=${reason}>—</span></td>`;
         }
 
@@ -2915,18 +2915,26 @@ namespace workbench {
             const summary = { label: scalar('label'), comment: scalar('comment') };
             const resource = text(pageValue(model, 'resource')) || exploreResourceKey(model);
             const mode = text(pageValue(model, 'explore-graph-mode'));
-            const listing = exploreGroups.concat(exploreRoles).map((definition: any) => sections[definition.key]);
+            const visibility = (model as any).exploreVisibility || {};
+            const visibleGroups = exploreGroups.filter((definition: any) => {
+                const section = sections[definition.key];
+                // A late probe must not hide results already seen in the normal section requests.
+                return visibility[definition.key] !== false || section && (section.totalRows > 0
+                    || section.countStatus === 'ready' && section.count !== '0');
+            });
+            const listing = visibleGroups.concat(exploreRoles).map((definition: any) => sections[definition.key]);
             const empty = listing.every((section: any) => section && section.status === 'ready'
                 && section.totalRows === 0 && section.countStatus === 'ready' && section.count === '0');
             return h`${exploreResourceCard(runtime, model, summary, resource, context)}
                 ${scalarError('label')}${scalarError('comment')}
                 ${mode === 'dataset' ? h`<p class="workbench-page-meta">Results reflect the repository's query dataset.</p>` : ''}
                 <section id="explore-results" class="workbench-island">
-                    ${empty ? h`<p class="workbench-empty" role="status">No results to display.</p>` : ''}
-                    <div class="workbench-explore-groups">${exploreGroups.map((definition: any) =>
-                        exploreSection(runtime, model, context, definition, sections[definition.key], false))}</div>
-                    ${exploreRoles.map((definition: any) =>
-                        exploreSection(runtime, model, context, definition, sections[definition.key], true))}
+                    ${(model as any).exploreVisibilityPending ? h`<p role="status">Loading sections…</p>` : h`
+                        ${empty ? h`<p class="workbench-empty" role="status">No results to display.</p>` : ''}
+                        <div class="workbench-explore-groups">${visibleGroups.map((definition: any) =>
+                            exploreSection(runtime, model, context, definition, sections[definition.key], false))}</div>
+                        ${exploreRoles.map((definition: any) =>
+                            exploreSection(runtime, model, context, definition, sections[definition.key], true))}`}
                 </section>`;
         }
 
