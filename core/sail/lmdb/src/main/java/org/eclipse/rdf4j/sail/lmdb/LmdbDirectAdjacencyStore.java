@@ -2384,7 +2384,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
 				metrics.recordExactMiss();
 				observe(observer, true, "EXACT_EMPTY", order, subject, predicate, object, context);
-				return EmptyRecordIterator.INSTANCE;
+				return EmptyRecordIterator.directRowMiss(subjectBound);
 			}
 			metrics.recordHit();
 			LmdbDirectAdjacencyIterator iterator = reusableIterator == null ? new LmdbDirectAdjacencyIterator()
@@ -2797,7 +2797,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			throw new IllegalStateException("exact FULL predicate sweep observed an uncovered row: " + predicate);
 		}
 		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
-			return EmptyRecordIterator.INSTANCE;
+			return EmptyRecordIterator.directRowMiss(bySubject);
 		}
 		LmdbDirectAdjacencyIterator iterator = new LmdbDirectAdjacencyIterator();
 		if (boundNeighbor > 0) {
@@ -2839,7 +2839,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
 			metrics.recordExactMiss();
 			observe(observer, true, "EXACT_EMPTY", requestedOrder, subject, predicate, object, context);
-			return EmptyRecordIterator.INSTANCE;
+			return EmptyRecordIterator.directRowMiss(true);
 		}
 		metrics.recordHit();
 		LmdbDirectAdjacencyIterator iterator = reusableIterator == null ? new LmdbDirectAdjacencyIterator()
@@ -3984,7 +3984,19 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	int tryHas(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
 			boolean explicit, CursorCancellation cancellation) {
-		long count = countOrCheck(view, subject, predicate, object, context, explicit, true, cancellation);
+		return tryHas(view, subject, predicate, object, context, explicit, cancellation, null);
+	}
+
+	@FunctionalInterface
+	interface BoundPointObserver {
+		void observedDirectPoint(boolean matched, int prefix);
+	}
+
+	int tryHas(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
+			boolean explicit, CursorCancellation cancellation, BoundPointObserver pointObserver) {
+		assert pointObserver == null || subject > 0 && predicate > 0 && object > 0 && context >= 0;
+		long count = countOrCheck(view, subject, predicate, object, context, explicit, true, cancellation,
+				pointObserver);
 		return count < 0 ? -1 : count > 0 ? 1 : 0;
 	}
 
@@ -3996,17 +4008,20 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
 	long tryCount(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
 			boolean explicit, CursorCancellation cancellation) {
-		return countOrCheck(view, subject, predicate, object, context, explicit, false, cancellation);
+		return countOrCheck(view, subject, predicate, object, context, explicit, false, cancellation, null);
 	}
 
 	private long countOrCheck(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
-			boolean explicit, boolean existenceOnly, CursorCancellation cancellation) {
+			boolean explicit, boolean existenceOnly, CursorCancellation cancellation,
+			BoundPointObserver pointObserver) {
 		if (cancellation == null) {
-			return tryCountInternal(view, subject, predicate, object, context, explicit, existenceOnly, null);
+			return tryCountInternal(view, subject, predicate, object, context, explicit, existenceOnly, null,
+					pointObserver);
 		}
 		CursorCancellation current = cancellation.forWorker();
 		current.checkpoint();
-		long count = tryCountInternal(view, subject, predicate, object, context, explicit, existenceOnly, current);
+		long count = tryCountInternal(view, subject, predicate, object, context, explicit, existenceOnly, current,
+				pointObserver);
 		current.checkpoint();
 		return count;
 	}
@@ -4015,7 +4030,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (predicate <= 0L) {
 			return OptionalLong.empty();
 		}
-		long count = tryCountInternal(view, -1L, predicate, -1L, -1L, explicit, false, null);
+		long count = tryCountInternal(view, -1L, predicate, -1L, -1L, explicit, false, null, null);
 		return count < 0L ? OptionalLong.empty() : OptionalLong.of(count);
 	}
 
@@ -4027,7 +4042,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	private long tryCountInternal(LmdbAdjacencyReadView view, long subject, long predicate, long object, long context,
-			boolean explicit, boolean existenceOnly, CursorCancellation cancellation) {
+			boolean explicit, boolean existenceOnly, CursorCancellation cancellation,
+			BoundPointObserver pointObserver) {
 		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
 				|| writeTransactionBlocksAdjacency()) {
 			return -1;
@@ -4076,7 +4092,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		if (row.handle == LmdbInMemoryAdjacencyIndex.NOT_FOUND) {
 			metrics.recordExactMiss();
-			return 0;
+			return boundPointResult(false, 2, pointObserver);
 		}
 		LmdbAdjacencyArenaCatalog catalog = row.catalog;
 		ContextCatalog contexts = view.state().contextCatalog();
@@ -4095,7 +4111,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		if (context > 0 && contexts.ordinalForRaw(context) < 0) {
 			metrics.recordExactMiss();
-			return 0;
+			return boundPointResult(false, 2, pointObserver);
 		}
 		long from = 0;
 		if (boundNeighbor > 0) {
@@ -4105,7 +4121,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			boolean matched = from < edges && LmdbAdjacencyRunCodec.neighborAt(cursor, from) == boundNeighbor
 					&& LmdbAdjacencyRunCodec.contextAt(contexts, cursor, from) == context;
 			metrics.recordHit();
-			return matched ? 1 : 0;
+			return boundPointResult(matched, 4, pointObserver);
 		}
 		long matches = 0;
 		long candidateEnd = from;
@@ -4135,6 +4151,13 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		metrics.recordHit();
 		return matches;
+	}
+
+	private static long boundPointResult(boolean matched, int prefix, BoundPointObserver observer) {
+		if (observer != null) {
+			observer.observedDirectPoint(matched, prefix);
+		}
+		return matched ? 1 : 0;
 	}
 
 	/**

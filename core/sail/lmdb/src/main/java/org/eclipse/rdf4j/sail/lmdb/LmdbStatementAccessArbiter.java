@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
 
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.AdjacencyAccessObserver;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -309,6 +310,9 @@ final class LmdbStatementAccessArbiter {
 		private boolean exhausted;
 		private AdjacencyAccessObserver observer;
 		private boolean adjacency;
+		private String closedIndexName = "";
+		private String closedActualIndexName = "";
+		private int closedIndexPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
 
 		private MeasuredRecordIterator() {
 		}
@@ -333,6 +337,9 @@ final class LmdbStatementAccessArbiter {
 			this.observer = observer;
 			this.adjacency = adjacency;
 			this.delegateGeneration = delegate.cancellationGeneration();
+			this.closedIndexName = "";
+			this.closedActualIndexName = "";
+			this.closedIndexPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
 			this.delegate = delegate;
 			selection.open();
 		}
@@ -446,7 +453,17 @@ final class LmdbStatementAccessArbiter {
 
 		@Override
 		public String getIndexName() {
-			return delegate == null ? "" : delegate.getIndexName();
+			return delegate == null ? closedIndexName : delegate.getIndexName();
+		}
+
+		@Override
+		public String getIndexNameActual() {
+			return delegate == null ? closedActualIndexName : delegate.getIndexNameActual();
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return delegate == null ? closedIndexPrefix : delegate.getMinIndexLookupBoundPrefixLengthActual();
 		}
 
 		@Override
@@ -478,6 +495,9 @@ final class LmdbStatementAccessArbiter {
 			long matched;
 			long filtered;
 			try {
+				closedIndexName = owned.getIndexName();
+				closedActualIndexName = owned.getIndexNameActual();
+				closedIndexPrefix = owned.getMinIndexLookupBoundPrefixLengthActual();
 				scanned = owned.getSourceRowsScannedActual();
 				matched = owned.getSourceRowsMatchedActual();
 				filtered = owned.getSourceRowsFilteredActual();
