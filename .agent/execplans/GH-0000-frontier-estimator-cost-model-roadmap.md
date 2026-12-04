@@ -9589,9 +9589,21 @@ ran after M2.
 
 Zero red was not reached. Counts on the last commit (`77c8f0eea9`), whole modules:
 
-- evaluation: FINAL_EVAL.
-- MemoryStore: FINAL_MEM.
-- LMDB: FINAL_LMDB.
+- evaluation: 8,392 cases, 4 red (165 when the plan started). Two wait for the SPARQL 1.2 context
+  solution (`ScopedUnionFilterOptimizerTest`), two for the merge-key certificate and the raw
+  representative (`JoinRepresentativeRouteDiagnosticTest`).
+- MemoryStore: 1,904 cases, 6 red (32 when the plan started): three `QueryPlanRetrievalTest` plan
+  texts, one SPARQL 1.2 context-solution case, one initial-binding parity case, one tuple-function
+  API-input case.
+- LMDB: 22,447 cases in eight chunks, 444 red (702 on `77ac7aee85`, 503 on `bf3dad9a22`, 465 on
+  `ca46adcf4a`). Twelve of the 444 were green in the run before. Their classes were rerun alone on
+  the same commit: ten are green there (forced parallel aggregate declined with
+  `snapshot-unavailable`, a writer-overlap wait, a store-properties write interrupted, a generated
+  query interrupted: all load), and the other two classes (`LmdbDeferredDelegateCloseTest`,
+  `LmdbNativeQueryExplanationTest`) rotate which cases are red and have the same cases red on the
+  baseline list. No case is red because of a commit of this plan. Three cases that agent d's
+  withdrawn production change had turned green are red again, as expected
+  (`LmdbProvider*Regression/BehaviorTest`).
 
 What is left is no longer a list of unexamined failures. The largest group is still the projection
 boundary: about 130 cases assert a native route for queries the sealed proof refuses, a third of
@@ -9634,4 +9646,4 @@ aggregates and ORDER BY and with estimates and cost varied separately (M7, M9).
 
 ### Outcomes & Retrospective
 
-(filled in at the end)
+See "Outcomes & Retrospective (completion plan)" above.
