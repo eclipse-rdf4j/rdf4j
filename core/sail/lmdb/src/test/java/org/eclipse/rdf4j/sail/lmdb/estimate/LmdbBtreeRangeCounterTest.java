@@ -336,6 +336,26 @@ class LmdbBtreeRangeCounterTest {
 	}
 
 	@Test
+	void mixedWidthRunsStayIntactWhenTheyCrossLeaves(@TempDir Path directory) throws Exception {
+		TreeFile tree = writeSingleBranchTree(directory.resolve("data.mdb"), 4, 4,
+				ordinal -> varintKey(ordinal < 4 ? 240L : ordinal < 10 ? 241L : 2288L, ordinal, 0, 0));
+		try (LmdbDataFile file = new LmdbDataFile(tree.path.toFile(), tree.meta.byteOrder(), PAGE_SIZE);
+				var cursor = new LmdbBtreeRangeCounter(file, tree.meta).prefixRunsExact(tree.db,
+						null, 0, true, null, 0, true, 1, () -> false)) {
+			var destination = new PrefixRunBuffer();
+			long[][] expected = { { 240L, 0L, 4L }, { 241L, 4L, 6L }, { 2288L, 10L, 6L } };
+			for (long[] run : expected) {
+				assertTrue(cursor.nextInto(destination));
+				byte[] representative = new byte[destination.key().remaining()];
+				destination.key().get(representative);
+				assertArrayEquals(varintKey(run[0], run[1], 0, 0), representative);
+				assertEquals(run[2], destination.entries());
+			}
+			assertFalse(cursor.nextInto(destination));
+		}
+	}
+
+	@Test
 	void representativeKeysStayDetachedFromEachOtherAndTheCursor(@TempDir Path directory) throws Exception {
 		TreeFile tree = writeSingleBranchTree(directory.resolve("data.mdb"), 3, 2,
 				ordinal -> varintKey(240 + ordinal / 2, ordinal, 0, 0));
