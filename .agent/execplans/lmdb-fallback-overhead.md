@@ -59,6 +59,20 @@ Full verification at `4aba004e6c` ran 4,733 evaluator tests, 13,787 LMDB unit te
 
 On the graph report that groups literal lengths, profiling found the ordinary AVG formatting each running integer subtotal as an RDF literal. The numeric accumulator now holds an exact stock BigInteger directly until RDF output or promotion requires it. SUM and AVG keep their existing collectors. Custom value factories and BigInteger subclasses retain their observable calls. Across opposite-order pairs, the full 3,682,061-member query allocated 12.041 versus 11.717 GB, a 323 MB saving (2.68%). Wall time changed by −0.73% and +0.05%. Both versions produced the same plan and 61 typed rows. A smaller named-graph control independently matched all measured physical access counters. The decimal-only control retained the same median allocation. The allocation regression measured 44.57 MB against a 2.10 MB ceiling on stock code, and the final 73 focused tests passed. See `/private/tmp/rdf4j-exploration-scalar-4aba.wFeHz8/final-summary.txt` and the test evidence under the same directory.
 
+## Cumulative catalog measurements
+
+The following measurements compare the original `fcef900358` with `4aba004e6c`. Each query ran in four fresh Java 27 JVMs in alternating order, two forks per revision, with two full warmups and two measured executions per fork. Native evaluation and direct adjacency were disabled. Elapsed time covers all result rows. Allocation and CPU were measured on the consuming thread. Both fork orders agreed on the direction of each change.
+
+| Analytical query | Original elapsed | New elapsed | CPU change | Allocation per execution |
+| --- | ---: | ---: | ---: | ---: |
+| Q5 literal datatype histogram | 2.049 s | 1.568 s | −23.44% | 6.074 → 4.172 GB |
+| Q8 class linkage | 8.554 s | 8.405 s | −1.76% | 15.298 → 13.929 GB |
+| Q9 high in-degree objects | 7.447 s | 6.354 s | −12.96% | 7.758 → 6.477 GB |
+
+The optimized plans, ordered typed rows, cursor counts and cursor operation sequences matched for all three queries. The physical traces are in `physical.txt` and individual fork results are in `timing.txt`, both under `/private/tmp/rdf4j-cumulative-overhead.xA7uPs/matched-fcef-4aba`.
+
+Binding each scope callback once per iterator reduced allocation on the procurement count, but full term consumption took 2.5% and 5.6% longer in the paired runs. Reordering variable-width integer decoding improved uniform five-byte input by 12.3%, but slowed the measured Q8 and Q9 width mixes. Replacing the width table with arithmetic gave no measurable improvement on replay of real matched and filtered keys. These experiments are preserved under `/private/tmp/rdf4j-adaptive-scope-57cf.sFhPAr` and `/private/tmp/rdf4j-varint-native-payload.KaOBzL`.
+
 The original measured branch and its per-fix history remain reachable. Individual overhead commits can be compared by building adjacent revisions in separate directories.
 
 This plan was created at the branch split to measure same-plan improvements independently from physical query planning.
