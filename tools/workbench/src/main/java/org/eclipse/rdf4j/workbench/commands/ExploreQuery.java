@@ -18,6 +18,8 @@ import java.util.Map;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
+import org.eclipse.rdf4j.query.BooleanQuery;
+import org.eclipse.rdf4j.query.Query;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 
@@ -85,6 +87,15 @@ final class ExploreQuery {
 
 	static ExploreQuery create(Section section, boolean count, String scope, int limit, boolean physical,
 			Value resource, String[] languages, ValueFactory factory) {
+		return create(section, count, scope, limit, physical, resource, languages, factory, false);
+	}
+
+	static ExploreQuery visibility(Section section, boolean physical, Value resource, ValueFactory factory) {
+		return create(section, false, null, 1, physical, resource, null, factory, true);
+	}
+
+	private static ExploreQuery create(Section section, boolean count, String scope, int limit, boolean physical,
+			Value resource, String[] languages, ValueFactory factory, boolean visibility) {
 		Map<String, Value> bindings = new LinkedHashMap<>();
 		String pattern;
 		if (section.role()) {
@@ -117,6 +128,10 @@ final class ExploreQuery {
 			} else {
 				graphPattern += " FILTER(!sameTerm(?value, ?exploreResource))";
 			}
+		}
+
+		if (visibility) {
+			return new ExploreQuery("ASK WHERE { " + graphPattern + " }", bindings);
 		}
 
 		String projection = count ? section.role() ? "(COUNT(DISTINCT *) AS ?total)"
@@ -158,7 +173,15 @@ final class ExploreQuery {
 	}
 
 	TupleQuery prepare(RepositoryConnection connection, int timeoutSeconds) {
-		TupleQuery query = connection.prepareTupleQuery(text);
+		return configure(connection.prepareTupleQuery(text), timeoutSeconds);
+	}
+
+	boolean exists(RepositoryConnection connection, int timeoutSeconds) {
+		BooleanQuery query = configure(connection.prepareBooleanQuery(text), timeoutSeconds);
+		return query.evaluate();
+	}
+
+	private <Q extends Query> Q configure(Q query, int timeoutSeconds) {
 		bindings.forEach(query::setBinding);
 		query.setIncludeInferred(true);
 		query.setMaxExecutionTime(timeoutSeconds);

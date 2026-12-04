@@ -301,6 +301,17 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 	await page.setViewportSize({ width: 1440, height: 1000 });
 	const health = monitorPage(page);
 	const seen = [];
+	const isSectionQuery = url => ['rows', 'count'].includes(url.searchParams.get('kind'));
+	const optional = ['types', 'superClasses', 'subClasses', 'properties', 'superProperties', 'subProperties', 'domain', 'range'];
+	const roles = ['outgoing', 'incoming', 'predicate', 'graph'];
+	const key = (section, kind, scope = '') => `${section}:${kind}:${scope}`;
+	const required = [
+		...['label', 'comment', ...roles].map(section => key(section, 'rows')),
+		...roles.slice(0, 3).flatMap(section => ['default', 'named'].map(scope => key(section, 'count', scope))),
+		key('graph', 'count')
+	];
+	const fallback = [...required, ...optional.flatMap(section => ['rows', 'count'].map(kind => key(section, kind)))];
+	const requestKey = ({ url }) => key(url.searchParams.get('section'), url.searchParams.get('kind'), url.searchParams.get('scope') || '');
 	const http = new Map();
 	if (browserName === 'chromium') {
 		// Only Chromium exposes CDP's common monotonic clock for actual HTTP start/end intervals. All browsers
@@ -309,7 +320,7 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 		await cdp.send('Network.enable');
 		cdp.on('Network.requestWillBeSent', event => {
 			const url = new URL(event.request.url);
-			if (event.request.method === 'GET' && url.pathname.endsWith('/explore') && url.searchParams.has('section')) {
+			if (event.request.method === 'GET' && url.pathname.endsWith('/explore') && isSectionQuery(url)) {
 				http.set(event.requestId, { url, start: event.timestamp, end: null });
 			}
 		});
@@ -327,7 +338,7 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 	const peak = { rows: 0, count: 0 };
 	page.on('request', request => {
 		const url = new URL(request.url());
-		if (request.method() !== 'GET' || !url.pathname.endsWith('/explore') || !url.searchParams.has('section')) return;
+		if (request.method() !== 'GET' || !url.pathname.endsWith('/explore') || !isSectionQuery(url)) return;
 		const kind = url.searchParams.get('kind');
 		const event = { url, request, done: false, failure: null };
 		seen.push(event);
@@ -350,6 +361,11 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 	url.searchParams.set('resource', typedResource);
 	url.searchParams.set('limit_explore', '0');
 	url.searchParams.set('offset', '500');
+	const visibility = page.waitForResponse(response => {
+		const probeUrl = new URL(response.url());
+		return response.request().method() === 'GET' && probeUrl.pathname.endsWith('/explore')
+			&& probeUrl.searchParams.get('section') === 'visibility';
+	});
 	await page.goto(url.toString(), { waitUntil: 'domcontentloaded' });
 	await waitForRoute(page, 'explore');
 	await expect(page.locator('#resource')).toHaveValue(typedResource);
@@ -359,9 +375,19 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 	await expect(rows.first()).toBeVisible({ timeout: 30000 });
 	await expect(outgoing.locator('.workbench-window-controls [role="status"]')).toHaveText(/Showing 1–100\s+of 10.?000 cached/);
 	expect(await rows.count()).toBeLessThanOrEqual(100);
-	await expect.poll(() => seen.filter(event => event.done).length, { timeout: 30000 }).toBe(29);
+	const probe = await visibility;
+	expect(probe.ok()).toBe(true);
+	expect(await probe.json()).toEqual(Object.fromEntries(optional.map(section => [section, false])));
+	// A slow CI browser can cross the reveal deadline. Either the probe suppressed all empty optional queries,
+	// or the fallback started them. The visibility request itself is neither a row request nor a count request.
+	await expect.poll(() => required.every(request => seen.some(event => event.done && requestKey(event) === request)),
+		{ timeout: 30000 }).toBe(true);
+	const initialRequests = seen.some(event => optional.includes(event.url.searchParams.get('section'))) ? fallback : required;
+	await expect.poll(() => seen.filter(event => event.done).map(requestKey).sort(), { timeout: 30000 })
+		.toEqual(initialRequests.slice().sort());
 	if (browserName === 'chromium') {
-		await expect.poll(() => [...http.values()].filter(event => event.end !== null).length, { timeout: 30000 }).toBe(29);
+		await expect.poll(() => [...http.values()].filter(event => event.end !== null).map(requestKey).sort(), { timeout: 30000 })
+			.toEqual(initialRequests.slice().sort());
 	}
 	const httpEvents = [...http.values()];
 	const httpById = new Map(httpEvents.map(event => [event.url.searchParams.get('query-request-id'), event]));
@@ -392,9 +418,9 @@ test('10,005-row listing uses independent requests, local pages, and one explici
 		expect(peakHttp.rows).toBeLessThanOrEqual(4);
 		expect(peakHttp.count).toBeLessThanOrEqual(4);
 	}
-	expect(seen.filter(event => event.url.searchParams.get('kind') === 'rows')).toHaveLength(14);
-	expect(seen.filter(event => event.url.searchParams.get('kind') === 'count')).toHaveLength(15);
-	expect(new Set(seen.map(event => event.url.searchParams.get('query-request-id'))).size).toBe(29);
+	const requestIds = seen.map(event => event.url.searchParams.get('query-request-id'));
+	expect(requestIds.every(Boolean)).toBe(true);
+	expect(new Set(requestIds).size).toBe(initialRequests.length);
 	for (const { url: requestUrl } of seen) {
 		expect(requestUrl.searchParams.get('resource')).toBe(`<${LARGE_RESOURCE_IRI}>`);
 		expect(requestUrl.searchParams.has('offset')).toBe(false);
