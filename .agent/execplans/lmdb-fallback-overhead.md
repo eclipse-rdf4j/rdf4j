@@ -45,7 +45,7 @@ On Q8 the ordinary nested-loop join created 10,879,221 unordered LMDB statement 
 
 Two balanced pairs of fresh JVMs compared `fcef900358` directly to the overhead core `2a3ccc1b31`. Both returned 21,600,000 rows on the 200,000-award procurement report. Counting those rows took 14.946 versus 12.021 seconds in the median, a 19.54% paired improvement. Query-thread CPU fell 19.44% and allocation fell from 20.104 to 15.286 GB. Reading all 537,393,216 bound terms took 22.514 versus 20.563 seconds, a paired improvement of 8.66%. CPU fell 8.69% and allocation fell from 52.807 to 27.860 GB. The term checksum was 4195924284927206724 for every full read.
 
-The separate physical trace on the 4,096-award fixture matched both plan fingerprints and every measured access counter. Its 181-node plan contains 18 left joins, 10 inner joins and 30 statement patterns. Each version opened 45,330 logical statement cursors and performed 54,601 range seeks and 56,374 next operations. The optimized plan and join-plan fingerprints also matched on the full 200,000-award fixture. The comparisons and per-fork timing logs are in `physical-comparison.txt`, `full-plan-comparison.txt`, `branch-match-count` and `branch-match-terms` under `/private/tmp/rdf4j-procurement-079.nSpQZD/plan-probe`.
+The separate physical trace on the 4,096-award fixture matched both plan fingerprints and every measured access counter. Its 181-node plan contains 18 left joins, 10 inner joins and 30 statement patterns. Each version made 45,330 requests to the read cursor pool, which includes requests served by cached handles. The native cursor performed 54,601 range seeks and 56,374 next operations. The optimized plan and join-plan fingerprints also matched on the full 200,000-award fixture. The comparisons and per-fork timing logs are in `physical-comparison.txt`, `full-plan-comparison.txt`, `branch-match-count` and `branch-match-terms` under `/private/tmp/rdf4j-procurement-079.nSpQZD/plan-probe`.
 
 An isolated full verification at `57cfddcd2f` passed 4,731 evaluator tests (two skipped), 13,778 LMDB unit tests (42 skipped), and 162 LMDB integration tests (107 skipped), all with zero failures and errors. The compact binding suite passed 15 tests, the legacy MapDB checks passed two, and the MapDB3 checks passed 15. Reports and Maven commands are under `/private/tmp/rdf4j-analytics-integrated-verification.JMUBwg`.
 
@@ -91,7 +91,26 @@ Full verification at `213f8947ee` passed on the original invocation. The evaluat
 
 The next profile attributed 39 Java samples to turning primitive slot numbers into the restriction metadata for a binary operator. The compiler now builds the same nested immutable lists by walking the slot arrays directly, avoiding nested stream pipelines. Preparing a wide join still assigns each binding to the same child slot, including absent slots and indices above 127. All 126 focused tests passed before and after. On top of `213f8947ee` the TRAIN reachability count took 296.3 versus 279.9 ms (5.51% less elapsed), with 5.40% less CPU and 15.5 MB less allocation. Three of four paired comparisons were faster. The fourth used 0.60% more CPU. All four allocated less. Endpoint order, prepared expressions, visited candidates and cursors matched. Wide-join preparation used 2.02% less allocation. See `/private/tmp/rdf4j-restriction-slots-213f.598Gpy/slot-clocks.log` and its adjacent physical audit.
 
+The complete evaluator suite at `1b18b7bd69` reported 4,747 tests with two unchanged skips and zero failures or errors. The timed and installed evaluator jars matched in all 1,014 class files. The preceding `213f8947ee` verification covers the full LMDB suites. See `/private/tmp/rdf4j-slot-maps-evaluator-1b18.DJjq8q/report-ledger.txt`.
+
+## Cumulative procurement measurements
+
+A fresh full comparison of `fcef900358` and `213f8947ee` on the 200,000-award report returned all 21,600,000 rows in both fork pairs. Counting them took 15.221 → 12.733 seconds and allocated 20.292 → 15.468 GB. Reading all 537,393,216 bound terms took 22.558 → 21.344 seconds and allocated 52.809 → 27.708 GB. CPU was 15.077 → 12.608 seconds for count and 22.416 → 21.188 seconds for terms. Every pair improved for both consumers. The timed term consumer checks the binding names and lexical values. A separate full check also matched RDF term kinds, datatypes, languages and row boundaries. The optimized plan matched at both data sizes. The 4,096-award audit matched 54,601 statement iterator constructions and closes, 54,601 native seeks and 56,374 native next operations. All these runs used private data copies.
+
+A direct comparison of `2a3ccc1b31` and `213f8947ee` separated the effect of later changes from the gains over the original. Count-only allocation increased from 15.279 to 15.483 GB and full-term allocation decreased from 27.517 to 27.007 GB. Both allocation differences held in each pair, while CPU and elapsed differences changed direction between pairs. This comparison does not attribute the allocation difference to a specific fix. The measured data and observer definitions are in `/private/tmp/rdf4j-procurement-cumulative-213f.lnPMuY/Result.md`.
+
 ## Cumulative catalog measurements
+
+The latest four-query comparison measures the original `fcef900358` against `213f8947ee`. Each query ran in four fresh JVMs, with two warmups and two measured full reads per fork. Both feature switches were off. Times are seconds and allocations are decimal GB per complete query. The final column shows the wall-time change in each fork pair.
+
+| Query | Typed rows | Full-result time | Query-thread CPU | Allocated GB | Wall change per pair |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q5 literal datatype histogram | 7 | 2.257 → 1.635 | 2.247 → 1.621 | 6.074 → 4.172 | −27.40%, −25.49% |
+| Q8 class linkage matrix | 56 | 9.895 → 9.988 | 9.845 → 9.686 | 15.298 → 13.929 | −2.70%, +9.13% |
+| Q9 high in-degree objects | 114 | 8.471 → 8.431 | 7.519 → 6.853 | 7.768 → 6.201 | −17.07%, +14.99% |
+| Q11 predicate selectivity | 116 | 11.962 → 11.183 | 10.976 → 10.275 | 6.903 → 5.767 | −12.84%, −0.81% |
+
+The raw traces matched ordered terms, optimized operators, cursor operations and seek keys. Q8 performed 10,879,221 identical seeks. The other three each used one ordinary spoc cursor over 14,561,110 statements. The shared reference dictionary file's modification time advanced during these reads. File lengths and inodes stayed fixed, and the RDF results and physical-work digests matched. First-result times, per-pair CPU and allocation, timing logs and the physical audit are in `/private/tmp/rdf4j-catalog-cumulative-213f.3UigKb/Result.md`.
 
 Against the original `fcef900358`, the TRAIN reachability count at `213f8947ee` took 288.0 instead of 371.7 ms. Query-thread CPU fell from 367.4 to 284.3 ms (22.61%) and allocation from 1,028.3 to 771.6 MB (24.96%). All four matched fork pairs were faster. Both revisions performed the same 29,899 generic preparations, queue operations and physical seeks and produced the same ordered endpoint terms. See `/private/tmp/rdf4j-train-cumulative-213f.Ca0acf/timing.log`.
 
