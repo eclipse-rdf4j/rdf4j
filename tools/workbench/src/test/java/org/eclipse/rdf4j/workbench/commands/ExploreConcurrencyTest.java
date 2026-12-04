@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.BooleanQuery;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
@@ -59,6 +60,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import com.sun.net.httpserver.HttpServer;
 
@@ -611,6 +613,77 @@ class ExploreConcurrencyTest {
 				.path("values");
 		assertThat(metadata.path("explore-count").asText()).isEqualTo("1");
 		assertThat(records.getLast().path("type").asText()).isEqualTo("end");
+	}
+
+	@Test
+	void visibilityReturnsPartialAnswersAndReleasesAdmissionOnlyAfterBlockedProbeExits() throws Exception {
+		CountDownLatch entered = new CountDownLatch(1);
+		CountDownLatch interrupted = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		AtomicReference<Thread> worker = new AtomicReference<>();
+		AtomicInteger probes = new AtomicInteger();
+		AtomicBoolean connectionClosed = new AtomicBoolean();
+		Repository blocking = new RepositoryWrapper(store) {
+			@Override
+			public RepositoryConnection getConnection() {
+				return new RepositoryConnectionWrapper(this, super.getConnection()) {
+					@Override
+					public BooleanQuery prepareBooleanQuery(QueryLanguage language, String text, String base) {
+						BooleanQuery actual = super.prepareBooleanQuery(language, text, base);
+						BooleanQuery gated = mock(BooleanQuery.class, delegatesTo(actual));
+						doAnswer(invocation -> {
+							if (probes.incrementAndGet() == 2) {
+								worker.set(Thread.currentThread());
+								entered.countDown();
+								try {
+									release.await();
+								} catch (InterruptedException ignored) {
+									interrupted.countDown();
+									awaitIgnoringInterrupts(release);
+									Thread.currentThread().interrupt();
+								}
+								return false;
+							}
+							return actual.evaluate();
+						}).when(gated).evaluate();
+						return gated;
+					}
+
+					@Override
+					public void close() {
+						super.close();
+						connectionClosed.set(true);
+					}
+				};
+			}
+		};
+		replaceServlet(blocking, mock(RepositoryManager.class), 30_000);
+		Semaphore admission = ReflectionTestUtils.invokeMethod(servlet, "admission", false);
+		int available = admission.availablePermits();
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/explore");
+		request.addHeader("Accept", "application/json");
+		request.addParameter("resource", "<urn:test:resource>");
+		request.addParameter("section", "visibility");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		Future<?> task = threads.submit(() -> service(request, response));
+
+		try {
+			assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+			task.get(5, TimeUnit.SECONDS);
+			assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+			assertThat(response.getStatus()).isEqualTo(200);
+			assertThat(JSON.readTree(response.getContentAsString())).isEqualTo(JSON.readTree("{\"types\":false}"));
+			assertThat(connectionClosed).isFalse();
+			assertThat(admission.availablePermits()).isEqualTo(available - 1);
+		} finally {
+			release.countDown();
+		}
+
+		worker.get().join(TimeUnit.SECONDS.toMillis(5));
+		assertThat(worker.get().isAlive()).isFalse();
+		assertThat(connectionClosed).isTrue();
+		assertThat(admission.availablePermits()).isEqualTo(available);
+		assertThat(probes).hasValue(2);
 	}
 
 	@Test
