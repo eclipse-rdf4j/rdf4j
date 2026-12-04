@@ -368,10 +368,10 @@ step_confirm_start() {
 
 step_verify_prereqs() {
   require_command git "git command not found"
+  require_command python3 "python3 is required to build the Workbench third-party notices."
   require_command mvn "mvn command not found. See https://maven.apache.org/"
   require_command gh "gh command not found. See https://github.com/cli/cli"
   require_command xmllint "xmllint command not found. See http://xmlsoft.org/xmllint.html"
-  require_command python3 "python3 command not found. It builds the third-party license notices."
   [[ -f pom.xml ]] || die "pom.xml not found in ${REPO_ROOT}"
   run_cmd "Check GitHub CLI authentication" gh auth status
 }
@@ -457,11 +457,18 @@ step_build_source_snapshot() {
   run_cmd "mvn install -DskipTests -DskipITs" mvn install -DskipTests -DskipITs
 }
 
+refresh_workbench_notices() {
+  run_cmd "Collect supplemental Workbench license evidence" python3 scripts/build-third-party-licenses.py
+  run_cmd "Generate Workbench notices for the current Maven version" \
+    mvn -pl tools/workbench -am -Pquick,generate-third-party-notices package
+}
+
 step_set_release_version_on_worktree() {
   require_release_context
   ensure_on_branch "${SOURCE_BRANCH}"
   run_cmd "Set maven version to ${MVN_VERSION_RELEASE}" mvn versions:set -DnewVersion="${MVN_VERSION_RELEASE}"
   run_cmd "Commit maven version metadata" mvn versions:commit
+  refresh_workbench_notices
   MVN_VERSION_RELEASE="$(read_maven_version)"
   save_var MVN_VERSION_RELEASE "${MVN_VERSION_RELEASE}"
 }
@@ -554,7 +561,6 @@ step_checkout_release_tag() {
 step_build_release_artifacts() {
   require_release_context
   run_cmd "mvn clean" mvn clean
-  run_cmd "Build third-party license evidence" python3 "${REPO_SCRIPT_DIR}/build-third-party-licenses.py"
   run_cmd "mvn install -DskipTests -DskipITs -Djapicmp.skip" mvn install -DskipTests -DskipITs -Djapicmp.skip
   run_cmd "mvn package -Passembly -DskipTests -Djapicmp.skip" mvn package -Passembly -DskipTests -Djapicmp.skip
 }

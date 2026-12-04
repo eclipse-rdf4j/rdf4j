@@ -123,12 +123,15 @@ class LegalMetadataTest(unittest.TestCase):
 
     def test_workbench_generates_notices_from_runtime_closure(self):
         pom = ET.parse(ROOT / "tools/workbench/pom.xml").getroot()
-        copy = pom.find(".//m:execution[m:id='resolve-notice-dependencies']", NS)
+        profile = pom.find("m:profiles/m:profile[m:id='generate-third-party-notices']", NS)
+        self.assertIsNotNone(profile)
+        self.assertIsNone(profile.find("m:activation", NS))
+        copy = profile.find(".//m:execution[m:id='resolve-notice-dependencies']", NS)
         self.assertIsNotNone(copy)
         # Different phases make ordering independent of plugin declaration order.
         self.assertEqual(copy.findtext("m:phase", namespaces=NS), "test")
         self.assertEqual(copy.findtext("m:configuration/m:includeScope", namespaces=NS), "runtime")
-        generate = pom.find(".//m:execution[m:id='generate-third-party-notices']", NS)
+        generate = profile.find(".//m:execution[m:id='generate-third-party-notices']", NS)
         self.assertIsNotNone(generate)
         self.assertEqual(generate.findtext("m:phase", namespaces=NS), "prepare-package")
         arguments = [node.text for node in generate.findall("m:configuration/m:arguments/m:argument", NS)]
@@ -138,9 +141,29 @@ class LegalMetadataTest(unittest.TestCase):
         self.assertEqual(len(executors), 1, "Maven must not coalesce duplicate exec plugin declarations")
         executions = {node.findtext("m:id", namespaces=NS)
                       for node in executors[0].findall("m:executions/m:execution", NS)}
-        self.assertTrue({"npm-ci", "npm-build", "generate-third-party-notices"} <= executions)
-        strict = pom.find("m:profiles/m:profile[m:id='strict-notices']", NS)
-        self.assertEqual(strict.findtext("m:properties/m:notices.completeness", namespaces=NS), "--strict")
+        self.assertTrue({"npm-ci", "npm-build"} <= executions)
+        self.assertNotIn("generate-third-party-notices", executions)
+        self.assertIsNone(pom.find("m:build//m:execution[m:id='resolve-notice-dependencies']", NS))
+        inventory = profile.find(".//m:execution[m:id='npm-build']/m:configuration/"
+                                 "m:environmentVariables/m:RDF4J_NPM_NOTICE_INVENTORY", NS)
+        self.assertEqual(inventory.text, "${project.build.directory}/licensing/npm-modules.json")
+        self.assertEqual(arguments[arguments.index("--output-dir") + 1],
+                         "${notices.outputDirectory}")
+        self.assertEqual(profile.findtext("m:properties/m:notices.outputDirectory", namespaces=NS),
+                         "${project.basedir}/src/main/webapp/legal")
+
+    def test_workbench_packages_the_checked_in_notice_snapshot(self):
+        workbench = ROOT / "tools/workbench"
+        reports = {"third-party-notices.html", "third-party-inventory.json", "third-party-review-template.json"}
+        for report in reports:
+            self.assertGreater((workbench / "src/main/webapp/legal" / report).stat().st_size, 0)
+        pom = ET.parse(workbench / "pom.xml").getroot()
+        resources = pom.findall("m:build/m:plugins/m:plugin[m:artifactId='maven-war-plugin']"
+                                "/m:configuration/m:webResources/m:resource", NS)
+        frontend = next(node for node in resources if node.findtext("m:directory", namespaces=NS)
+                        == "${project.build.directory}/frontend")
+        self.assertEqual({node.text for node in frontend.findall("m:excludes/m:exclude", NS)},
+                         {"legal/" + report for report in reports})
 
     def test_workbench_serves_markdown_notices_as_text(self):
         root = ET.parse(ROOT / "tools/workbench/src/main/webapp/WEB-INF/web.xml").getroot()

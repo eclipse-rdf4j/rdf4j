@@ -7,44 +7,42 @@ sufficient. License collection and Eclipse Dash approval are separate checks.
 
 ## Build and verify
 
-From the repository root, with the project's JDK/Maven prerequisites and Python
-3.10+ available, the normal developer build generates version-specific notices:
+The Workbench WAR ships the checked-in reports in
+`tools/workbench/src/main/webapp/legal/`. Ordinary Maven builds package that
+snapshot without collecting license evidence or regenerating the reports.
+
+The regular and milestone release scripts rebuild the evidence and refresh these
+reports after Maven has set the release version and before committing or tagging
+it. The regular release script also refreshes them when moving back to a snapshot
+or syncing the develop version. Ordinary snapshot builds still skip regeneration.
+
+When shipped dependencies or license evidence change outside a release, refresh
+the reports explicitly. From the repository root, run:
 
 ```sh
-mvn -Dmaven.repo.local=.m2_repo -Pquick clean install
+python3 scripts/build-third-party-licenses.py
+mvn -Dmaven.repo.local=.m2_repo -pl tools/workbench -am -Pquick,generate-third-party-notices package
 ```
 
-Developer builds explicitly allow incomplete evidence, but the resulting report
-visibly lists everything still requiring review. The supplemental license
-evidence under `scripts/third-party-licenses/` is generated, not committed: until
-`python3 scripts/build-third-party-licenses.py` has been run, each of its
-documents is reported as a missing manual evidence file and its text is absent
-from the report (see "Supplemental license evidence" below). Release builds must
-run that script first; `scripts/release.sh` and `scripts/milestone-release.sh` do. For strict notice verification
-before publication or release, run:
-
-```sh
-mvn -Dmaven.repo.local=.m2_repo -Pquick,strict-notices clean install
-```
-
-The current missing evidence blocks strict verification until it is resolved.
-`quick` is a build convenience, not a substitute for the project's normal release
-tests: use the corresponding non-quick release build with `strict-notices` when
-performing the complete release checks. Neither a successful build nor strict
-notice verification is a legal compliance certification or authorization to
-publish.
+Review and commit all three refreshed reports. The profile allows incomplete
+evidence and lists each unresolved item in the reports. Add
+`-Dnotices.completeness=--strict` to the refresh command to fail on unresolved
+evidence. Add `-Dnotices.outputDirectory=/path/to/report` to write a comparison
+copy outside the checked-in directory. The Workbench third-party notices
+workflow uses this option to compare a fresh snapshot on relevant pull requests.
 
 ## Inputs and integration
 
-Maven installs/builds the frontend; the Vite collector emits actual bundled
-module paths from both main and worker bundles into
+With the `generate-third-party-notices` profile, Maven installs and builds the
+frontend. The Vite collector emits actual bundled module paths from both main
+and worker bundles into
 `tools/workbench/target/licensing/npm-modules.json`. In the `test` phase,
 `maven-dependency-plugin:build-classpath` resolves runtime JARs including
 transitive dependencies, excludes the project's own `org.eclipse.rdf4j` group,
 and writes `tools/workbench/target/licensing/java-classpath.txt`. This step also
 runs with `-DskipTests`. At `prepare-package` the generator consumes these exact
-inputs and writes the files bundled in the WAR under
-`tools/workbench/target/frontend/legal`.
+inputs and writes the snapshot under `tools/workbench/src/main/webapp/legal`
+by default.
 
 To rerun collection directly after those build inputs exist:
 
@@ -56,7 +54,7 @@ python3 scripts/generate-third-party-notices.py \
   --java-classpath "$PWD/tools/workbench/target/licensing/java-classpath.txt" \
   --maven-repo "$PWD/.m2_repo" \
   --extra-content-dir "$PWD/tools/workbench/src/main/webapp" \
-  --output-dir "$PWD/tools/workbench/target/frontend/legal"
+  --output-dir "$PWD/tools/workbench/src/main/webapp/legal"
 ```
 
 Use the actual installed project version rather than the example version above.
@@ -96,6 +94,8 @@ Eclipse RDF4J/Aduna headers; it is not a general copyright-classification engine
 - `third-party-inventory.json`: versioned component/source/license mapping,
   per-component attribution, license/notice document references, SHA-256 keyed
   exact-text deduplication, and unresolved evidence.
+- `third-party-review-template.json`: a starting point for reviewing and
+  resolving the outstanding evidence gaps.
 
 Deduplication uses **exact source bytes**, never just a license identifier. Each
 component retains its own attribution, source, declared expression, and document
@@ -281,13 +281,11 @@ manual source slices, and extra loose JavaScript discovery.
 
 ### Maven build modes and project-owned exceptions
 
-The normal Workbench build explicitly uses `--allow-incomplete` so developers
-receive a usable, visibly flagged report even when local evidence is missing.
-Use Maven profile `-Pstrict-notices` for release verification; it passes `--strict`
-and fails unresolved evidence. The bare script is strict by default. `--strict`
-and `--allow-incomplete` cannot be combined. Neither mode approves IP or publishes
-anything. The HTML links to sibling `NOTICE.md` and `edl-v1.0.txt`; the packaging
-integration must copy those canonical project documents alongside it.
+The explicit refresh profile passes `--allow-incomplete` by default so the
+snapshot records outstanding evidence. Use `-Dnotices.completeness=--strict`
+with that profile for strict verification. The bare script is strict by default.
+The HTML links to sibling `NOTICE.md` and `edl-v1.0.txt`; the build packages the
+canonical project documents alongside it.
 
 The manual inventory can also contain an `ownedFiles` array, solely for explicit
 project-owned files that lack a recognizable header. Each entry requires `path`,

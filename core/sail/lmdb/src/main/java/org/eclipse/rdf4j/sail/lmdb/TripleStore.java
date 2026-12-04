@@ -80,7 +80,6 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -283,6 +282,8 @@ class TripleStore implements Closeable {
 		final List<TripleIndex> indexes;
 		final TripleIndex[] best = new TripleIndex[16];
 		final boolean[] range = new boolean[16];
+		/** Prefix masks per statement order and binding mask; a function of the indexes alone, computed once. */
+		private volatile int[][] accessPrefixes;
 
 		IndexGeneration(List<TripleIndex> indexes) {
 			this.indexes = List.copyOf(indexes);
@@ -331,7 +332,6 @@ class TripleStore implements Closeable {
 		spoExistenceCursors.add(cursor);
 		return cursor;
 	});
-	private final CursorPool cursorPool = new CursorPool();
 	/**
 	 * Precomputed best index and range-search decision per pattern boundness mask (bit 0..3 = subj/pred/obj/context
 	 * bound). getPatternScore depends only on which fields are bound, so the per-probe scoring loop over all indexes
@@ -3455,11 +3455,6 @@ class TripleStore implements Closeable {
 			} catch (Throwable e) {
 				failure = appendCloseFailure(failure, e);
 			}
-			try {
-				cursorPool.close();
-			} catch (Throwable e) {
-				failure = appendCloseFailure(failure, e);
-			}
 			long environment = env;
 			try {
 				endTransaction(false);
@@ -3711,41 +3706,52 @@ class TripleStore implements Closeable {
 	NativeLmdbQuerySource.IndexAccessProfile indexAccessProfile(Txn txn, boolean explicit, boolean adjacencyPossible,
 			long adjacencyPredicateWork, long outgoingAdjacencyWork, long incomingAdjacencyWork) {
 		return selectGeneration(txn, generation -> {
-			int[][] prefixes = new int[StatementOrder.values().length + 1][16];
-			for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
-				StatementOrder order = orderIndex == 0 ? null : StatementOrder.values()[orderIndex - 1];
-				for (int mask = 0; mask < 16; mask++) {
-					long subj = (mask & 1) != 0 ? 1L : -1L;
-					long pred = (mask & 2) != 0 ? 1L : -1L;
-					long obj = (mask & 4) != 0 ? 1L : -1L;
-					long context = (mask & 8) != 0 ? 1L : -1L;
-					TripleIndex index = order == null ? generation.best[mask]
-							: TripleIndex.getBestCompatibleOrderedIndex(generation.indexes, order, subj, pred, obj,
-									context);
-					if (index == null) {
-						prefixes[orderIndex][mask] = -1;
-						continue;
-					}
-					int prefix = 0;
-					for (char field : index.getFieldSeq()) {
-						int bit = switch (field) {
-						case 's' -> 1;
-						case 'p' -> 2;
-						case 'o' -> 4;
-						case 'c' -> 8;
-						default -> throw new IllegalStateException("Unknown index field " + field);
-						};
-						if ((mask & bit) == 0) {
-							break;
-						}
-						prefix |= bit;
-					}
-					prefixes[orderIndex][mask] = prefix;
-				}
+			int[][] prefixes = generation.accessPrefixes;
+			if (prefixes == null) {
+				// The profile copies the table, so every query shares this one.
+				prefixes = accessPrefixes(generation);
+				generation.accessPrefixes = prefixes;
 			}
 			return new NativeLmdbQuerySource.IndexAccessProfile(statTripleCount(txn, explicit), 1, prefixes,
 					adjacencyPossible, adjacencyPredicateWork, outgoingAdjacencyWork, incomingAdjacencyWork);
 		});
+	}
+
+	private static int[][] accessPrefixes(IndexGeneration generation) {
+		StatementOrder[] orders = StatementOrder.values();
+		int[][] prefixes = new int[orders.length + 1][16];
+		for (int orderIndex = 0; orderIndex < prefixes.length; orderIndex++) {
+			StatementOrder order = orderIndex == 0 ? null : orders[orderIndex - 1];
+			for (int mask = 0; mask < 16; mask++) {
+				long subj = (mask & 1) != 0 ? 1L : -1L;
+				long pred = (mask & 2) != 0 ? 1L : -1L;
+				long obj = (mask & 4) != 0 ? 1L : -1L;
+				long context = (mask & 8) != 0 ? 1L : -1L;
+				TripleIndex index = order == null ? generation.best[mask]
+						: TripleIndex.getBestCompatibleOrderedIndex(generation.indexes, order, subj, pred, obj,
+								context);
+				if (index == null) {
+					prefixes[orderIndex][mask] = -1;
+					continue;
+				}
+				int prefix = 0;
+				for (char field : index.getFieldSeq()) {
+					int bit = switch (field) {
+					case 's' -> 1;
+					case 'p' -> 2;
+					case 'o' -> 4;
+					case 'c' -> 8;
+					default -> throw new IllegalStateException("Unknown index field " + field);
+					};
+					if ((mask & bit) == 0) {
+						break;
+					}
+					prefix |= bit;
+				}
+				prefixes[orderIndex][mask] = prefix;
+			}
+		}
+		return prefixes;
 	}
 
 	private static String orderedIndexName(IndexGeneration generation, StatementOrder order, long subj, long pred,
@@ -4104,6 +4110,19 @@ class TripleStore implements Closeable {
 		return hasTriples(txn, subj, pred, obj, context, explicit, null);
 	}
 
+	record ExactStatementMatch(String indexName, boolean matched) {
+	}
+
+	/** Checks one physical quad key and identifies the index used. */
+	ExactStatementMatch exactStatementMatch(Txn txn, long subj, long pred, long obj, long context, boolean explicit)
+			throws IOException {
+		return withGeneration(txn, generation -> {
+			TripleIndex index = generation.indexes.getFirst();
+			boolean matched = exactTripleExists(txn, index, subj, pred, obj, context, explicit);
+			return new ExactStatementMatch(index.toString(), matched);
+		});
+	}
+
 	boolean hasTriples(Txn txn, long subj, long pred, long obj, long context, boolean explicit,
 			CursorCancellation cancellation) throws IOException {
 		CursorCancellation scanCancellation = cancellation == null ? null : cancellation.forWorker();
@@ -4409,148 +4428,6 @@ class TripleStore implements Closeable {
 		spoExistenceCursor.remove();
 	}
 
-	/**
-	 * Per-thread pool of LMDB cursor handles keyed by dbi, so index-nested-loop probes reposition a retained cursor
-	 * (via {@code mdb_cursor_renew} when the snapshot changed, or plain re-seek within the same snapshot) instead of
-	 * paying an {@code mdb_cursor_open}/{@code mdb_cursor_close} JNI round-trip per probe. Only cursors of
-	 * manager-owned read-only transactions are pooled ({@link TxnManager.Txn#isReadOnly()}); write-transaction cursors
-	 * keep the open/close lifecycle. Freshness is detected exactly like {@link SpoExistenceCursor}: the owning Txn
-	 * wrapper identity, the raw handle and the per-Txn version must all match, otherwise the cursor is renewed onto the
-	 * current snapshot. Entries checked out by an iterator are owned by that iterator; only parked entries are tracked
-	 * for shutdown, mirroring the existing existence-cursor posture.
-	 */
-	static final class CursorPool implements Closeable {
-		private static final int MAX_POOLED_PER_DBI = 4;
-
-		private final ConcurrentLinkedQueue<PooledCursor> parked = new ConcurrentLinkedQueue<>();
-		private final ThreadLocal<ThreadCursors> perThread = ThreadLocal.withInitial(ThreadCursors::new);
-		/**
-		 * The cursors of the thread that asked last. An index-nested-loop join asks twice per probe from one thread, so
-		 * the thread-local lookup is kept for the first ask and for a change of thread.
-		 */
-		private ThreadCursors last;
-		private volatile boolean closed;
-
-		/** One thread's parked cursors by dbi handle. Only the owning thread reads or writes the queues. */
-		private static final class ThreadCursors {
-			private final Thread owner = Thread.currentThread();
-			@SuppressWarnings("unchecked")
-			private ArrayDeque<PooledCursor>[] byDbi = new ArrayDeque[8];
-
-			ArrayDeque<PooledCursor> parkedFor(int dbi) {
-				return dbi >= 0 && dbi < byDbi.length ? byDbi[dbi] : null;
-			}
-
-			ArrayDeque<PooledCursor> parkingFor(int dbi) {
-				if (dbi >= byDbi.length) {
-					byDbi = Arrays.copyOf(byDbi, Math.max(dbi + 1, byDbi.length * 2));
-				}
-				ArrayDeque<PooledCursor> entries = byDbi[dbi];
-				if (entries == null) {
-					entries = new ArrayDeque<>(MAX_POOLED_PER_DBI);
-					byDbi[dbi] = entries;
-				}
-				return entries;
-			}
-		}
-
-		private ThreadCursors cursorsOfThisThread() {
-			ThreadCursors cursors = last;
-			// The owner is final, so a value another thread just stored is recognised as not ours.
-			if (cursors == null || cursors.owner != Thread.currentThread()) {
-				cursors = perThread.get();
-				last = cursors;
-			}
-			return cursors;
-		}
-
-		static final class PooledCursor {
-			long cursor;
-			Txn owner;
-			long txn;
-			long txnVersion;
-		}
-
-		/**
-		 * Returns a cursor bound to the given transaction snapshot or {@code null} when none is pooled for the dbi;
-		 * must be called under the transaction read lock.
-		 */
-		PooledCursor acquire(int dbi, Txn owner, long txn, long txnVersion) {
-			if (closed) {
-				return null;
-			}
-			ArrayDeque<PooledCursor> entries = cursorsOfThisThread().parkedFor(dbi);
-			if (entries == null) {
-				return null;
-			}
-			PooledCursor entry = entries.pollLast();
-			if (entry == null) {
-				return null;
-			}
-			parked.remove(entry);
-			if (entry.cursor == 0) {
-				return null;
-			}
-			if (entry.owner != owner || entry.txn != txn || entry.txnVersion != txnVersion) {
-				// pooled handles routinely outlive their snapshot: rebind instead of reopening
-				int rc = mdb_cursor_renew(txn, entry.cursor);
-				if (rc != MDB_SUCCESS) {
-					mdb_cursor_close(entry.cursor);
-					entry.cursor = 0;
-					return null;
-				}
-				entry.owner = owner;
-				entry.txn = txn;
-				entry.txnVersion = txnVersion;
-			}
-			return entry;
-		}
-
-		/**
-		 * Parks the cursor for reuse by this thread, or closes it when the per-dbi capacity is reached or the store is
-		 * shutting down. Must be called under the transaction read lock.
-		 */
-		void release(PooledCursor entry, long cursor, int dbi, Txn owner, long txn, long txnVersion) {
-			if (entry == null) {
-				entry = new PooledCursor();
-			}
-			entry.cursor = cursor;
-			entry.owner = owner;
-			entry.txn = txn;
-			entry.txnVersion = txnVersion;
-			if (closed) {
-				mdb_cursor_close(cursor);
-				entry.cursor = 0;
-				return;
-			}
-			if (dbi < 0) {
-				mdb_cursor_close(cursor);
-				entry.cursor = 0;
-				return;
-			}
-			ArrayDeque<PooledCursor> entries = cursorsOfThisThread().parkingFor(dbi);
-			if (entries.size() >= MAX_POOLED_PER_DBI) {
-				mdb_cursor_close(cursor);
-				entry.cursor = 0;
-				return;
-			}
-			entries.addLast(entry);
-			parked.add(entry);
-		}
-
-		@Override
-		public void close() {
-			closed = true;
-			PooledCursor entry;
-			while ((entry = parked.poll()) != null) {
-				if (entry.cursor != 0) {
-					mdb_cursor_close(entry.cursor);
-					entry.cursor = 0;
-				}
-			}
-		}
-	}
-
 	private static final class SpoExistenceCursor implements Closeable {
 		long cursor;
 		Txn owner;
@@ -4818,8 +4695,8 @@ class TripleStore implements Closeable {
 	private RecordIterator getTriplesUsingIndex(Txn txn, long subj, long pred, long obj, long context,
 			boolean explicit, TripleIndex index, boolean rangeSearch, CursorCancellation cancellation)
 			throws IOException {
-		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, cursorPool, false,
-				null, null, cancellation);
+		return new LmdbRecordIterator(index, rangeSearch, subj, pred, obj, context, explicit, txn, txn.recordCursors,
+				false, null, null, cancellation);
 	}
 
 	/**
@@ -4839,7 +4716,7 @@ class TripleStore implements Closeable {
 						+ " but the pattern resolves to index " + index);
 			}
 			return new LmdbRecordIterator(index, selectedGeneration.range[mask], subj, pred, obj, context, explicit,
-					txn, cursorPool, false, range, null, null);
+					txn, txn.recordCursors, false, range, null, null);
 
 		});
 	}
@@ -4868,8 +4745,8 @@ class TripleStore implements Closeable {
 				throw new IllegalStateException("Key range names an unconfigured index: " + range.indexFieldSeq());
 			}
 			boolean rangeSearch = selected.getPatternScore(subj, pred, obj, context) > 0;
-			return new LmdbRecordIterator(selected, rangeSearch, subj, pred, obj, context, explicit, txn, cursorPool,
-					false, range, null, cancellation);
+			return new LmdbRecordIterator(selected, rangeSearch, subj, pred, obj, context, explicit, txn,
+					txn.recordCursors, false, range, null, cancellation);
 
 		});
 	}
@@ -4888,8 +4765,7 @@ class TripleStore implements Closeable {
 		return withGeneration(txn, selectedGeneration -> {
 			int mask = boundMask(subj, pred, obj, context);
 			return new LmdbRecordIterator(selectedGeneration.best[mask], selectedGeneration.range[mask], subj, pred,
-					obj,
-					context, explicit, txn, cursorPool, true, null, null, cancellation);
+					obj, context, explicit, txn, txn.recordCursors, true, null, null, cancellation);
 
 		});
 	}
