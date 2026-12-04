@@ -53,6 +53,7 @@ import org.slf4j.LoggerFactory;
 class LmdbRecordIterator implements RecordIterator {
 	private static final Logger log = LoggerFactory.getLogger(LmdbRecordIterator.class);
 	private static final VarHandle CANCELLATION_STATE;
+	private static final long[] EMPTY_STAGING_BATCH = new long[0];
 
 	/**
 	 * Skip-scan (leapfrog step): after this many consecutive KEY_FILTERED keys, seek past the non-matching run with
@@ -440,16 +441,20 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
-	/** Whether an earlier use of this cursor left its staging buffers behind, so staging rows allocates nothing. */
-	boolean hasStagingBuffers() {
-		return stagingBatch != null;
+	/** Null until the first batched pull. An empty batch records that staging began without allocating row space. */
+	long[] stagingBatch() {
+		return stagingBatch;
 	}
 
-	/** A buffer for at least {@code rows} staged rows; only the wrapper that currently reads this cursor may use it. */
+	/** Reserves space for a staged batch while preserving the rows already collected. */
 	long[] stagingBatch(int rows) {
 		long[] buffer = stagingBatch;
 		if (buffer == null || buffer.length < rows * 4) {
+			long[] previous = buffer;
 			stagingBatch = buffer = new long[rows * 4];
+			if (previous != null && previous.length != 0) {
+				System.arraycopy(previous, 0, buffer, 0, previous.length);
+			}
 		}
 		return buffer;
 	}
@@ -463,13 +468,22 @@ class LmdbRecordIterator implements RecordIterator {
 		return row;
 	}
 
+	/** Uses the cursor's own buffer, allocating space only for rows that the scan actually finds. */
+	int fillStagingBatch(int maxRows) {
+		long[] buffer = stagingBatch;
+		if (buffer == null) {
+			stagingBatch = buffer = EMPTY_STAGING_BATCH;
+		}
+		return fillAt(buffer, 0, maxRows, maxRows, null, buffer.length / 4);
+	}
+
 	@Override
 	public int fill(long[] buffer, int maxRows) {
-		return fillAt(buffer, 0, maxRows, maxRows, null);
+		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
 	}
 
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
-		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null);
+		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null, -1);
 	}
 
 	/** A read boundary that must not run user callbacks while the transaction is locked. */
@@ -479,10 +493,11 @@ class LmdbRecordIterator implements RecordIterator {
 
 	static int fillWithCheckpoints(LmdbRecordIterator iterator, long[] buffer, int maxRows, int interval,
 			ReadCheckpoint checkpoint) {
-		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint);
+		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint, -1);
 	}
 
-	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint) {
+	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint,
+			int stagedCapacity) {
 		long readStamp;
 		try {
 			readStamp = txnLockManager.readLock();
@@ -502,18 +517,21 @@ class LmdbRecordIterator implements RecordIterator {
 						finish();
 						return 0;
 					}
+					if (stagedCapacity == 0) {
+						buffer = stagingBatch(maxRows);
+					}
 					System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
 					return 1;
 				}
 
 				if (checkpoint == null) {
-					return fillQuads(buffer, rowOffset, maxRows);
+					return fillQuads(buffer, rowOffset, maxRows, stagedCapacity);
 				}
 
 				int rows = 0;
 				while (rows < maxRows) {
 					int demand = Math.min(interval, maxRows - rows);
-					int count = fillQuads(buffer, rowOffset + rows, demand);
+					int count = fillQuads(buffer, rowOffset + rows, demand, -1);
 					rows += count;
 					if (count < demand || (rows < maxRows && !checkpoint.mayContinueDuringRead())) {
 						break;
@@ -535,7 +553,8 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
-	private int fillQuads(long[] buffer, int rowOffset, int maxRows) throws IOException {
+	/** Staging tracks its capacity so the caller-supplied buffer is never replaced. */
+	private int fillQuads(long[] buffer, int rowOffset, int maxRows, int stagedCapacity) throws IOException {
 		int lastResult;
 		if (txnRefVersion != txnRef.version()) {
 			// a pinned SNAPSHOT transaction must fail here instead of silently rebinding to a newer snapshot
@@ -599,6 +618,10 @@ class LmdbRecordIterator implements RecordIterator {
 				resumeExclusive = null;
 				sourceRowsMatchedActual++;
 				consecutiveFiltered = 0;
+				if (rows == stagedCapacity) {
+					buffer = stagingBatch(maxRows);
+					stagedCapacity = maxRows;
+				}
 				System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				rows++;
 				if (rows == maxRows) {
