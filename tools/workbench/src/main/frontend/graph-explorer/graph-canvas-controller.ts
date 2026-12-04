@@ -16,6 +16,10 @@ import { nodeVisual } from "./graph-visuals.ts";
 import { IndexedGraphGl } from "./graph-indexed-gl.ts";
 import { GRAPH_WIDTH, GRAPH_HEIGHT } from "./graph-config.ts";
 import { DOUBLE_TAP_DELAY } from "./explorer-config.ts";
+import { CARD_VIEW_NODE_LIMIT, cardsWhenZoomedIn } from "./graph-canvas-mode.ts";
+import { collectionSummary } from "./collection-presentation.ts";
+import { cachedCommunities, communityRegions, withinHull, type CommunityCache, type CommunityRegion, type DrawnCommunities } from "./graph-community-regions.ts";
+import { BUNDLE_SEGMENTS, edgePathBundles, writeBundleCurve } from "./graph-edge-path-bundling.ts";
 import {
   pinchPanTransform,
   zoomTransformAt,
@@ -29,6 +33,8 @@ import type {
 } from "./graph-types.ts";
 
 export type LargeGraphProps = {
+  expansionRevision?: number;
+  expansionFrameRef?: {current: import("./graph-expansion-motion.ts").CanvasExpansionFrame | null};
   graph: Graph;
   transform: GraphTransform;
   selected: Set<string>;
@@ -48,12 +54,33 @@ export type LargeGraphProps = {
   arranging?: boolean;
   /** The wheel zooms (Windows, Linux) instead of panning (macOS, where a pinch zooms). */
   zoomOnScroll?: boolean;
+  /** Communities are shown: regions with names, and links between them fainter and bundled. Off unless asked for. */
+  showCommunities?: boolean;
 };
 
 /** The note in the corner of the large canvas. */
 export function largeGraphHint(nodes: number, arranging: boolean) {
-  return `${nodes.toLocaleString()} nodes · ${arranging ? "Arranging…" : "Zoom in or select a node for labels"}`;
+  const hint = arranging ? "Arranging…" : cardsWhenZoomedIn(nodes) ? "Zoom in for cards" : "Zoom in or select a node for labels";
+  return `${nodes.toLocaleString()} nodes · ${hint}`;
 }
+/** What zooming does, for the canvas's accessible name. A graph too large for cards (graph-canvas-mode.ts) says so. */
+export function largeGraphZoomInstruction(nodes: number, zoomOnScroll?: boolean) {
+  return `${zoomOnScroll ? "Scroll" : "Pinch"} to zoom; ${cardsWhenZoomedIn(nodes)
+    ? "zoomed in, the nodes are cards"
+    : `a graph of more than ${CARD_VIEW_NODE_LIMIT.toLocaleString()} nodes stays dots at every zoom`}.`;
+}
+/**
+ * Up to this many links, a link between two communities is drawn along a path of other links where it has a short
+ * one. The search runs once per such link, on the page's own thread, whenever the nodes have been placed anew: about
+ * 10 ms for 2,000 links, 100 ms and more for 5,000.
+ */
+export const BUNDLE_LINK_LIMIT = 2000;
+/** A link between two communities is drawn at this share of a link's strength, until its community is pointed at. */
+const FAINT_LINK = 0.3;
+/** Room between the outermost dots of a community and the outline of its region, in pixels. */
+const REGION_MARGIN = 14;
+/** The links to other communities drawn for the community under the pointer, at most. */
+const REGION_LINKS_SHOWN = 600;
 type Point = { x: number; y: number };
 type Contact = Point & {
   pointerId: number;
@@ -74,6 +101,9 @@ export type CanvasPalette = {
   labelPlate: string;
   group: string;
   groupLabel: string;
+  community: string;
+  communityOutline: string;
+  communityLabel: string;
   edgeDetail: string;
   literal: string;
   iri: string;
@@ -88,6 +118,9 @@ const DEFAULT_PALETTE: CanvasPalette = {
   labelPlate: "rgba(10,24,29,.92)",
   group: "#cfb78688",
   groupLabel: "#dfc693",
+  community: "rgba(135,185,190,.09)",
+  communityOutline: "rgba(135,185,190,.4)",
+  communityLabel: "#a9d3d7",
   edgeDetail: "#87b9be",
   literal: "#d9b875",
   iri: "#87d9c9",
@@ -102,6 +135,9 @@ const PALETTE_TOKENS: Record<keyof CanvasPalette, string> = {
   labelPlate: "--graph-explorer-canvas-label-plate",
   group: "--graph-explorer-canvas-group",
   groupLabel: "--graph-explorer-canvas-group-label",
+  community: "--graph-explorer-canvas-community",
+  communityOutline: "--graph-explorer-canvas-community-outline",
+  communityLabel: "--graph-explorer-canvas-community-label",
   edgeDetail: "--graph-explorer-canvas-edge-detail",
   literal: "--graph-explorer-canvas-literal",
   iri: "--graph-explorer-canvas-iri",
@@ -143,6 +179,7 @@ export class CanvasGraph {
   scene: GraphScene;
   transform: GraphTransform;
   private targetTransform: GraphTransform;
+  private lastViewProp: GraphTransform;
   private gl: IndexedGraphGl | null = null;
   private ctx: CanvasRenderingContext2D;
   private frame = 0;
@@ -183,6 +220,22 @@ export class CanvasGraph {
   private hold: ReturnType<typeof setTimeout> | undefined;
   private wheelTimer: ReturnType<typeof setTimeout> | undefined;
   private hover = -1;
+  /** The communities of the drawn graph, and what they were found for: they change with its links only. */
+  private communities: DrawnCommunities | null = null;
+  private communitiesOf: CommunityCache | null = null;
+  private communitiesShown = false;
+  /** The links drawn straight, as node pairs: `strongStraight` indices of links inside a community, then the rest. */
+  private straight = new Uint32Array(0);
+  private strongStraight = 0;
+  /** The links drawn along a path of other links, as the nodes of that path: `strongBundled` inside a community first. */
+  private bundled: Int32Array[] = [];
+  private strongBundled = 0;
+  /** Per community, its links to other communities, as node pairs. */
+  private outward: number[][] = [];
+  /** The regions of the nodes where they stand, in graph coordinates; null while they move. */
+  private regions: CommunityRegion[] | null = null;
+  /** The community whose region the pointer is in, when it is on no node. */
+  private hoverRegion = -1;
   /** The tooltip sink: the hovered node with the pointer position, or null to hide it. Set by LargeGraphCanvas. */
   onHover?: (node: GraphNode | null, at: Point) => void;
   /** The node labels of the last frame, in canvas pixels: a press on a label is a press on its node. */
@@ -201,8 +254,10 @@ export class CanvasGraph {
     this.scene = new GraphScene(props().graph);
     this.transform = { ...props().transform };
     this.targetTransform = { ...this.transform };
+    this.lastViewProp = props().transform;
     this.fromTransform = { ...this.transform };
     this.ctx = overlay.getContext("2d")!;
+    this.styleLinks();
     try {
       const gl = canvas.getContext("webgl", {
         alpha: true,
@@ -212,6 +267,7 @@ export class CanvasGraph {
       if (gl) {
         this.gl = new IndexedGraphGl(gl);
         this.gl.upload(this.scene);
+        this.uploadLinks();
         this.colorize();
       }
     } catch {
@@ -307,6 +363,26 @@ export class CanvasGraph {
       ? ease((performance.now() - this.animationStart) / 450)
       : 1;
   }
+  /** Update just these coordinates in the spatial index and attached GPU vertex buffer. */
+  expansionFrame(revision: number, positions: ReadonlyMap<string, PointerPosition>, view?: GraphTransform) {
+    if (this.scene.graph.revision !== revision || this.drag?.moved) return;
+    this.origins = null;
+    for (const [id, p] of positions) {
+      const index = this.scene.index.get(id);
+      if (index === undefined) continue;
+      this.scene.move(index, p.x, p.y);
+      this.gl?.move(index, this.scene.positions);
+    }
+    this.moveCurves();
+    if (view) {
+      this.transform = {...view};
+      this.targetTransform = {...view};
+    }
+    // The expansion clock is already inside requestAnimationFrame. Scheduling another frame here would leave
+    // a fresh vertex on its attachment for one extra refresh and keep every later motion frame a refresh behind.
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.draw();
+  }
   update() {
     const props = this.props(),
       old = this.scene;
@@ -320,10 +396,11 @@ export class CanvasGraph {
           if (j !== undefined)
             target.move(j, old.positions[2 * i], old.positions[2 * i + 1]);
         }
+      const localExpansion = props.expansionRevision === props.graph.revision;
       let changed = target.positions.length !== old.positions.length;
       const t = this.progress(),
-        origins = target.positions.slice();
-      props.graph.nodes.forEach((node, i) => {
+        origins = localExpansion ? null : target.positions.slice();
+      if (origins) props.graph.nodes.forEach((node, i) => {
         const j = old.index.get(node.id);
         if (j === undefined) {
           changed = true;
@@ -340,13 +417,15 @@ export class CanvasGraph {
         }
       });
       this.scene = target;
-      if (changed && !this.drag) {
+      if (changed && !this.drag && origins) {
         this.origins = origins;
         this.fromTransform = { ...this.transform };
         this.animationStart = performance.now();
       } else this.origins = null;
+      this.styleLinks();
       try {
         this.gl?.upload(target, this.origins ?? target.positions);
+        this.uploadLinks();
         this.colorize(target);
       } catch {
         this.gl?.dispose();
@@ -354,15 +433,22 @@ export class CanvasGraph {
         this.overlay.dataset.renderer = "canvas2d";
       }
     }
-    if (
+    else if ((props.showCommunities === true) !== this.communitiesShown) {
+      this.styleLinks();
+      this.uploadLinks();
+    }
+    const previousView = this.lastViewProp;
+    this.lastViewProp = props.transform;
+    if ((props.transform.x !== previousView.x || props.transform.y !== previousView.y || props.transform.k !== previousView.k) && (
       props.transform.x !== this.targetTransform.x ||
       props.transform.y !== this.targetTransform.y ||
       props.transform.k !== this.targetTransform.k
-    ) {
+    )) {
       this.targetTransform = { ...props.transform };
       if (!this.origins) {
         this.origins = this.scene.positions.slice();
         this.gl?.upload(this.scene, this.origins);
+        this.uploadLinks();
         this.fromTransform = { ...this.transform };
         this.animationStart = performance.now();
       }
@@ -399,6 +485,66 @@ export class CanvasGraph {
     this.gl.colorize(colors);
     this.colorTheme = readCanvasPalette(this.overlay).node;
   }
+  /**
+   * Sorts the links of the scene by how they are drawn: at full strength inside a community and faint between two,
+   * straight or, for a long link with a short way round, along that way.
+   */
+  private styleLinks() {
+    const scene = this.scene;
+    this.communitiesShown = this.props().showCommunities === true;
+    if (this.communitiesShown) this.communitiesOf = cachedCommunities(scene.graph, this.communitiesOf);
+    this.communities = this.communitiesShown ? this.communitiesOf!.found : null;
+    const of = this.communities?.of, links = scene.solidEdges, count = links.length / 2;
+    const joins = (link: number) => of !== undefined && of[links[2 * link]] >= 0 && of[links[2 * link + 1]] >= 0 &&
+      of[links[2 * link]] !== of[links[2 * link + 1]];
+    // Only the links between communities are bundled: inside one, a straight link says plainly what it joins.
+    const paths = of && count <= BUNDLE_LINK_LIMIT ? edgePathBundles(scene.positions, links, joins) : [];
+    const straight: number[][] = [[], []], bundled: Int32Array[][] = [[], []];
+    this.outward = (this.communities?.members ?? []).map(() => []);
+    for (let link = 0; link < count; link++) {
+      const a = links[2 * link], b = links[2 * link + 1];
+      const between = joins(link);
+      if (between) {
+        this.outward[of![a]].push(a, b);
+        this.outward[of![b]].push(a, b);
+      }
+      const path = paths[link];
+      if (path) bundled[Number(between)].push(path);
+      else straight[Number(between)].push(a, b);
+    }
+    this.straight = new Uint32Array(straight[0].length + straight[1].length);
+    this.straight.set(straight[0]);
+    this.straight.set(straight[1], straight[0].length);
+    this.strongStraight = straight[0].length;
+    this.bundled = bundled[0].concat(bundled[1]);
+    this.strongBundled = bundled[0].length;
+    this.regions = null;
+    this.hoverRegion = -1;
+    this.overlay.dataset.communities = String(this.communities?.members.length ?? 0);
+    this.overlay.dataset.bundledLinks = String(this.bundled.length);
+    this.overlay.dataset.faintLinks = String(straight[1].length / 2 + bundled[1].length);
+  }
+  /** The pieces of every bundled link for nodes at `positions`. */
+  private curvePoints(positions: Float32Array) {
+    const out = new Float32Array(this.bundled.length * 4 * BUNDLE_SEGMENTS);
+    let offset = 0;
+    for (const path of this.bundled) offset = writeBundleCurve(path, positions, out, offset);
+    return out;
+  }
+  /** Hands the styled links to the GPU, after the scene itself. */
+  private uploadLinks() {
+    if (!this.gl) return;
+    this.gl.links(this.straight, this.strongStraight);
+    const to = this.curvePoints(this.scene.positions);
+    this.gl.curves(to, this.origins ? this.curvePoints(this.origins) : to, this.strongBundled * 2 * BUNDLE_SEGMENTS);
+  }
+  /** Nodes have been moved in place: the curves through them follow, and the regions are outlined anew. */
+  private moveCurves() {
+    this.regions = null;
+    if (!this.gl || !this.bundled.length) return;
+    const to = this.curvePoints(this.scene.positions);
+    this.gl.curves(to, to, this.strongBundled * 2 * BUNDLE_SEGMENTS);
+  }
   private freeze() {
     if (this.origins) {
       const t = this.progress();
@@ -408,6 +554,8 @@ export class CanvasGraph {
       this.origins = null;
       this.scene.rebuildIndex();
       this.gl?.upload(this.scene);
+      this.uploadLinks();
+      this.regions = null;
       this.props().onPositions(this.scene.changes(this.scene.index.keys()));
     }
     this.targetTransform = { ...this.transform };
@@ -435,6 +583,7 @@ export class CanvasGraph {
     if (palette.node !== this.colorTheme) this.colorize(); // the theme changed
     this.gl?.draw(this.transform, this.width, this.height, this.dpr, t, {
       edge: colorToRgba(ctx, palette.edge, [0.32, 0.57, 0.65, 1]).map((c, i) => (i === 3 ? c * 0.26 : c)) as [number, number, number, number],
+      faint: colorToRgba(ctx, palette.edge, [0.32, 0.57, 0.65, 1]).map((c, i) => (i === 3 ? c * 0.26 * FAINT_LINK : c)) as [number, number, number, number],
       node: colorToRgba(ctx, palette.node, [0.48, 0.87, 0.8, 1]).map((c, i) => (i === 3 ? c * 0.85 : c)) as [number, number, number, number],
     });
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -464,15 +613,37 @@ export class CanvasGraph {
       ctx.beginPath();
       const step =
         this.transform.k < 0.06
-          ? Math.max(1, Math.ceil(this.scene.edges.length / 16000))
+          ? Math.max(1, Math.ceil(this.scene.solidEdges.length / 16000))
           : 1;
-      for (let e = 0; e < this.scene.edges.length / 2; e += step) {
-        const a = this.scene.edges[2 * e],
-          b = this.scene.edges[2 * e + 1];
+      for (let e = 0; e < this.strongStraight / 2; e += step) {
+        const a = this.straight[2 * e],
+          b = this.straight[2 * e + 1];
         ctx.moveTo(x(a), y(a));
         ctx.lineTo(x(b), y(b));
       }
+      // Bundled links, as the pieces the GPU would draw; where they come from and where they go when nodes move.
+      const to = this.bundled.length ? this.curvePoints(positions) : null,
+        from = to && origin ? this.curvePoints(origin) : to;
+      const piece = (i: number) => (from![i] + (to![i] - from![i]) * t) * s + (i % 2 ? oy : ox);
+      const pieces = (first: number, last: number) => {
+        for (let i = first * 4 * BUNDLE_SEGMENTS; i < last * 4 * BUNDLE_SEGMENTS; i += 4) {
+          ctx.moveTo(piece(i), piece(i + 1));
+          ctx.lineTo(piece(i + 2), piece(i + 3));
+        }
+      };
+      pieces(0, this.strongBundled);
       ctx.stroke();
+      ctx.globalAlpha = FAINT_LINK;
+      ctx.beginPath();
+      for (let e = this.strongStraight / 2; e < this.straight.length / 2; e += step) {
+        const a = this.straight[2 * e],
+          b = this.straight[2 * e + 1];
+        ctx.moveTo(x(a), y(a));
+        ctx.lineTo(x(b), y(b));
+      }
+      pieces(this.strongBundled, this.bundled.length);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
       ctx.fillStyle = palette.node;
       const size = Math.max(1.5, Math.min(5, 3 * Math.sqrt(this.transform.k)));
       for (let i = 0; i < positions.length / 2; i++) {
@@ -486,6 +657,23 @@ export class CanvasGraph {
         )
           ctx.fillRect(px - size / 2, py - size / 2, size, size);
       }
+    }
+    // Membership summaries never enter the solid RDF layer, including when WebGL is active.
+    if (this.scene.collectionEdges.length) {
+      ctx.strokeStyle = palette.edge;
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      for (const e of this.scene.collectionEdges) {
+        const a = this.scene.edges[2 * e], b = this.scene.edges[2 * e + 1];
+        const ax = x(a), ay = y(a), bx = x(b), by = y(b);
+        if ((ax < 0 && bx < 0) || (ax > this.width && bx > this.width) ||
+          (ay < 0 && by < 0) || (ay > this.height && by > this.height)) continue;
+        ctx.moveTo(ax, ay);
+        ctx.lineTo(bx, by);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
     const focused = props.focused
         ? this.scene.index.get(props.focused)
@@ -554,6 +742,55 @@ export class CanvasGraph {
       ctx.fillText(shown, px, py);
       return {left: px - w / 2, right: px + w / 2, top: py - 8, bottom: py + 8};
     };
+    // Communities, as on a map: a tinted region behind the dots of each, named after its node with the most links.
+    let regions = this.regions;
+    if (!regions) {
+      const at = (axis: number) => (i: number) => origin
+        ? origin[2 * i + axis] + (positions[2 * i + axis] - origin[2 * i + axis]) * t : positions[2 * i + axis];
+      regions = this.communities ? communityRegions(this.communities, at(0), at(1)) : [];
+      this.regions = origin ? null : regions;
+    }
+    const regionNames: string[] = [];
+    ctx.font = "600 13px system-ui";
+    for (const region of regions) {
+      const hull = region.hull.map((point) => ({ x: point.x * s + ox, y: point.y * s + oy }));
+      // The outline keeps a margin round the outermost dots: an arc round each corner, joined by straight sides.
+      ctx.beginPath();
+      hull.forEach((corner, i) => {
+        const before = hull[(i + hull.length - 1) % hull.length], after = hull[(i + 1) % hull.length];
+        ctx.arc(corner.x, corner.y, REGION_MARGIN,
+          Math.atan2(before.x - corner.x, corner.y - before.y), Math.atan2(corner.x - after.x, after.y - corner.y));
+      });
+      ctx.closePath();
+      ctx.fillStyle = palette.community;
+      ctx.fill();
+      ctx.strokeStyle = palette.communityOutline;
+      ctx.lineWidth = region.community === this.hoverRegion && active === undefined ? 2 : 1;
+      ctx.stroke();
+      const name = this.scene.node(this.communities!.hubs[region.community]).label;
+      regionNames.push(name);
+      const left = region.minX * s + ox, right = region.maxX * s + ox;
+      if (right - left >= 48) text(name, (left + right) / 2, region.minY * s + oy - REGION_MARGIN - 10, palette.communityLabel);
+    }
+    ctx.font = "12px system-ui";
+    ctx.lineWidth = 1;
+    this.overlay.dataset.communityRegions = String(regions.length);
+    this.overlay.dataset.communityNames = regionNames.join(" | ");
+    const pointed = active === undefined && regions.some((region) => region.community === this.hoverRegion);
+    this.overlay.dataset.pointedCommunity = pointed ? this.scene.node(this.communities!.hubs[this.hoverRegion]).label : "";
+    if (pointed) {
+      // The links of the community under the pointer to the others, at full strength while it is pointed at.
+      const pairs = this.outward[this.hoverRegion] ?? [];
+      ctx.strokeStyle = palette.edgeDetail;
+      ctx.globalAlpha = 0.75;
+      ctx.beginPath();
+      for (let i = 0; i < pairs.length && i < 2 * REGION_LINKS_SHOWN; i += 2) {
+        ctx.moveTo(x(pairs[i]), y(pairs[i]));
+        ctx.lineTo(x(pairs[i + 1]), y(pairs[i + 1]));
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
     for (const group of props.groups) {
       let minX = Infinity,
         minY = Infinity,
@@ -573,6 +810,7 @@ export class CanvasGraph {
       text(group.name, (minX + maxX) / 2, minY - 28, palette.groupLabel);
     }
     for (const e of edgeDetails) {
+      const membership = Boolean(this.scene.graph.edges[e].collection);
       const a = this.scene.edges[2 * e],
         b = this.scene.edges[2 * e + 1],
         ax = x(a),
@@ -582,6 +820,7 @@ export class CanvasGraph {
         self = a === b;
       ctx.strokeStyle = palette.edgeDetail;
       ctx.lineWidth = 1;
+      ctx.setLineDash(membership ? [4, 3] : []);
       ctx.beginPath();
       if (self) ctx.arc(ax, ay - 14, 14, 0, Math.PI * 2);
       else {
@@ -589,7 +828,8 @@ export class CanvasGraph {
         ctx.lineTo(bx, by);
       }
       ctx.stroke();
-      if (!self) {
+      ctx.setLineDash([]);
+      if (!self && !membership) {
         const angle = Math.atan2(by - ay, bx - ax),
           tx = bx - Math.cos(angle) * 7,
           ty = by - Math.sin(angle) * 7;
@@ -615,7 +855,7 @@ export class CanvasGraph {
       ctx.beginPath();
       ctx.arc(px, py, i === active ? 6 : 4, 0, 2 * Math.PI);
       ctx.fill();
-      const plate = text(node.label, px, py + 16, palette.label, i === active);
+      const plate = text(node.collection ? collectionSummary(node.collection) : node.label, px, py + 16, palette.label, i === active);
       if (plate) labels.push({node: i, ...plate});
     }
     this.labels = labels;
@@ -697,8 +937,9 @@ export class CanvasGraph {
   private gestureChange = (event: Event) => {
     event.preventDefault();
     const gesture = event as Event & { scale?: number; clientX?: number; clientY?: number };
+    // A gesture that began over the cards continues from where it is, not from its start.
     const scale = gesture.scale ?? 1,
-      previous = this.gestureScale ?? 1;
+      previous = this.gestureScale ?? scale;
     this.gestureScale = scale;
     const r = this.overlay.getBoundingClientRect();
     this.viewportMoved(
@@ -819,8 +1060,11 @@ export class CanvasGraph {
   moveAt(e: Contact) {
     if (!this.contacts.has(e.pointerId)) {
       const hit = this.hit(e);
-      if (hit !== this.hover) {
+      const at = this.world(e);
+      const region = hit >= 0 ? -1 : (this.regions?.find(({ hull }) => withinHull(hull, at.x, at.y))?.community ?? -1);
+      if (hit !== this.hover || region !== this.hoverRegion) {
         this.hover = hit;
+        this.hoverRegion = region;
         this.overlay.style.cursor = hit >= 0 ? "grab" : "default";
         this.request();
       }
@@ -872,6 +1116,10 @@ export class CanvasGraph {
       )
         return;
       if (!drag.moved) {
+        // The pointer may have rested over a card while a sparse expansion was still moving it.
+        for (const index of drag.origins.keys()) drag.origins.set(index, {
+          x: this.scene.positions[index * 2], y: this.scene.positions[index * 2 + 1],
+        });
         this.props().onDragStart();
         drag.moved = true;
         clearTimeout(this.hold);
@@ -885,6 +1133,7 @@ export class CanvasGraph {
         );
         this.gl?.move(i, this.scene.positions);
       }
+      this.moveCurves();
       this.request();
     } else if (this.pan) {
       const p = this.point(e);
@@ -961,6 +1210,8 @@ export class CanvasGraph {
     this.overlay.removeEventListener("gesturechange", this.gestureChange);
     this.overlay.removeEventListener("gestureend", this.gestureEnd);
     this.canvas.removeEventListener("webglcontextlost", this.contextLost);
-    this.gl?.dispose();
+    // The canvas leaves the document for good: every change between dots and cards would otherwise leave a context
+    // behind until the browser collects it, and a browser allows only a few.
+    this.gl?.release();
   }
 }

@@ -72,6 +72,9 @@
   --graph-explorer-canvas-label-plate: rgba(255, 255, 255, 0.92);
   --graph-explorer-canvas-group: #a98426aa;
   --graph-explorer-canvas-group-label: #7a5e12;
+  --graph-explorer-canvas-community: rgba(90, 139, 146, 0.09);
+  --graph-explorer-canvas-community-outline: rgba(90, 139, 146, 0.45);
+  --graph-explorer-canvas-community-label: #2f5b62;
   --graph-explorer-canvas-edge-detail: #5a8b92;
   --graph-explorer-canvas-literal: #a98426;
   --graph-explorer-canvas-iri: #1f8f86;
@@ -121,6 +124,9 @@ html[data-theme="dark"] .graph-explorer {
   --graph-explorer-canvas-label-plate: rgba(17, 26, 29, 0.92);
   --graph-explorer-canvas-group: #cfb78688;
   --graph-explorer-canvas-group-label: #dfc693;
+  --graph-explorer-canvas-community: rgba(135, 185, 190, 0.09);
+  --graph-explorer-canvas-community-outline: rgba(135, 185, 190, 0.4);
+  --graph-explorer-canvas-community-label: #a9d3d7;
   --graph-explorer-canvas-edge-detail: #87b9be;
   --graph-explorer-canvas-literal: #d9b875;
   --graph-explorer-canvas-iri: #87d9c9;
@@ -2951,6 +2957,8 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
   opacity: 0.08;
 }
 
+.graph-explorer .graph-canvas.webgl-active .edge.collection-membership path,
+.graph-explorer .graph-canvas.webgl-active .edge.collection-row-edge path,
 .graph-explorer .graph-canvas.webgl-active .edge.is-self-loop path,
 .graph-explorer .graph-canvas.webgl-active.has-active .edge.touches-active path,
 .graph-explorer .graph-canvas.webgl-active.has-selection .edge.touches-selection path,
@@ -3149,6 +3157,80 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 
 .graph-explorer .graph-node .node-more:hover text {
   fill: var(--on-accent);
+}
+
+.graph-explorer .graph-node .collection-divider {
+  stroke: var(--node-color, var(--line));
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+.graph-explorer .graph-node .collection-member {
+  outline: none;
+}
+
+.graph-explorer .graph-node .collection-member .collection-member-hit {
+  fill: transparent;
+  stroke: none;
+  filter: none;
+  animation: none;
+}
+
+.graph-explorer .graph-node .collection-member:hover .collection-member-hit,
+.graph-explorer .graph-node .collection-member[aria-pressed="true"] .collection-member-hit,
+.graph-explorer .graph-node .collection-member:focus-visible .collection-member-hit {
+  fill: color-mix(in srgb, var(--accent) 13%, transparent);
+}
+
+.graph-explorer .graph-node .collection-member:focus-visible .collection-member-hit {
+  stroke: var(--workbench-focus);
+  stroke-width: 1px;
+}
+
+.graph-explorer .graph-node .collection-index {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.65;
+}
+
+.graph-explorer .graph-node .collection-value {
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.graph-explorer .collection-port {
+  fill: var(--panel-strong);
+  stroke: var(--graph-explorer-edge);
+  stroke-width: 1.4px;
+  pointer-events: none;
+}
+
+.graph-explorer .graph-node .collection-footer {
+  font-size: 10.5px;
+  font-weight: 400;
+  opacity: 0.7;
+}
+
+.graph-explorer .graph-canvas .edge.collection-membership path {
+  stroke-dasharray: 4 3;
+  marker-end: none;
+}
+
+.graph-explorer .community-region {
+  pointer-events: none;
+}
+
+.graph-explorer .community-region path {
+  fill: var(--graph-explorer-canvas-community);
+  stroke: var(--graph-explorer-canvas-community-outline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.graph-explorer .community-region text {
+  fill: var(--graph-explorer-canvas-community-label);
+  font-weight: 600;
+  text-anchor: middle;
 }
 
 .graph-explorer .named-group-hull rect {
