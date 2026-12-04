@@ -701,12 +701,21 @@ class LmdbRecordIterator implements RecordIterator {
 			return readCandidate(MDB_NEXT);
 		}
 		if (skipKeyBuf == null) {
-			skipKeyValues = new long[4];
 			skipTargetQuad = new long[4];
 			skipKeyBuf = txnRef.takeKeyBuffer();
 		}
-		int action = index.skipTarget(keyAddress, rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
-				skipKeyValues, skipTargetQuad);
+		int action;
+		if (index.getClass() == TripleIndex.class) {
+			action = index.skipTargetFromDecoded(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
+					quad, skipTargetQuad);
+		} else {
+			// An overriding matcher can reject a key without leaving the stock matcher's decoded prefix.
+			if (skipKeyValues == null) {
+				skipKeyValues = new long[4];
+			}
+			action = index.skipTarget(keyAddress, rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
+					skipKeyValues, skipTargetQuad);
+		}
 		if (action == TripleIndex.SKIP_EXHAUSTED) {
 			return MDB_NOTFOUND;
 		}
