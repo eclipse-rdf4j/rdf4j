@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -316,6 +317,19 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			BlankNodeEffects effects) {
 	}
 
+	/** Used only within the private in-memory group map with one prepared key accessor. */
+	private record SingleValueGroupKey(Value value, int hash) implements BindingSetKey {
+		@Override
+		public int hashCode() {
+			return hash;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			return other instanceof SingleValueGroupKey key && hash == key.hash && Objects.equals(value, key.value);
+		}
+	}
+
 	private GroupKeys prepareGroupKeys() {
 		List<String> names = new ArrayList<>();
 		List<Function<BindingSet, Value>> getValues = new ArrayList<>();
@@ -469,10 +483,14 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 			var getValues = keys.getValues();
 			ToIntFunction<BindingSet> hashMaker = cf.hashOfBindingSetFuntion(getValues);
+			Function<BindingSet, Value> singleKeyAccessor = cf.getClass() == DefaultCollectionFactory.class
+					&& getValues.size() == 1 ? getValues.getFirst() : null;
 			QueryExecutionContext.ReplayCheckpoint checkpoint = QueryExecutionContext.replayCheckpoint();
 			Consumer<BindingSet> addMember = row -> {
 				BindingSet keyInput = keys.groupKeyInput().apply(row);
-				BindingSetKey key = cf.createBindingSetKey(keyInput, getValues, hashMaker);
+				// Prepare the stored value before the independent hash read, as in the factory path.
+				BindingSetKey key = singleKeyAccessor == null ? cf.createBindingSetKey(keyInput, getValues, hashMaker)
+						: new SingleValueGroupKey(singleKeyAccessor.apply(keyInput), hashMaker.applyAsInt(keyInput));
 				Entry entry = entries.get(key);
 				if (entry == null) {
 					List<AggregateCollector> collectors = makeCollectors(aggregates);

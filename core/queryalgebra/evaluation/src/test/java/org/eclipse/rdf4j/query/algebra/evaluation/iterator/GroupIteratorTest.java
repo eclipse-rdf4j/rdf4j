@@ -39,8 +39,10 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.collection.factory.api.BindingSetKey;
 import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -449,6 +451,104 @@ public class GroupIteratorTest {
 				assertThat(it.hasNext()).isFalse();
 			}
 		}
+	}
+
+	@Test
+	void aSingleGroupingKeyPreservesAccessorHashAndEqualityCalls() {
+		var trace = new ArrayList<String>();
+		var first = new ObservedGroupValue("first", trace);
+		var equivalent = new ObservedGroupValue("equivalent", trace);
+		var alternateHash = new ObservedGroupValue("urn:group:hash-operand", "alternate", trace);
+		var unbound = new QueryBindingSet();
+		unbound.setBinding("k", null);
+		List<BindingSet> inputs = List.of(
+				observedGroupInput("one", first, equivalent, trace),
+				observedGroupInput("two", first, equivalent, trace),
+				observedGroupInput("three", equivalent, first, trace),
+				observedGroupInput("four", first, alternateHash, trace),
+				unbound, EmptyBindingSet.getInstance());
+		Group group = new Group(new SingletonSet(), List.of("k"));
+		group.addGroupElement(new GroupElem("count", new Count(null)));
+
+		var output = new ArrayList<BindingSet>();
+		try (var it = GroupIterator.withMembers(EVALUATOR, group, EmptyBindingSet.getInstance(), CONTEXT,
+				new CloseableIteratorIteration<>(inputs.iterator()))) {
+			it.forEachRemaining(output::add);
+		}
+		assertThat(trace).startsWith("one:read", "one:read", "equivalent:hash", "two:read", "two:read",
+				"equivalent:hash", "three:read", "three:read", "first:hash", "equivalent:equals",
+				"four:read", "four:read", "alternate:hash");
+		assertThat(output).containsExactlyInAnyOrder(
+				new ListBindingSet(List.of("k", "count"), VF.createIRI("urn:group:key"),
+						VF.createLiteral("3", XSD.INTEGER)),
+				new ListBindingSet(List.of("k", "count"), VF.createIRI("urn:group:key"),
+						VF.createLiteral("1", XSD.INTEGER)),
+				new ListBindingSet(List.of("count"), VF.createLiteral("2", XSD.INTEGER)));
+	}
+
+	private static QueryBindingSet observedGroupInput(String tag, Value firstRead, Value secondRead,
+			List<String> trace) {
+		return new QueryBindingSet() {
+			private static final long serialVersionUID = 1L;
+			private int reads;
+
+			@Override
+			public Value getValue(String name) {
+				if (!"k".equals(name)) {
+					return super.getValue(name);
+				}
+				trace.add(tag + ":read");
+				return ++reads == 2 ? secondRead : firstRead;
+			}
+		};
+	}
+
+	private static final class ObservedGroupValue extends SimpleIRI {
+		private static final long serialVersionUID = 1L;
+		private final String tag;
+		private final List<String> trace;
+
+		private ObservedGroupValue(String tag, List<String> trace) {
+			this("urn:group:key", tag, trace);
+		}
+
+		private ObservedGroupValue(String iri, String tag, List<String> trace) {
+			super(iri);
+			this.tag = tag;
+			this.trace = trace;
+		}
+
+		@Override
+		public int hashCode() {
+			trace.add(tag + ":hash");
+			return super.hashCode();
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			trace.add(tag + ":equals");
+			return super.equals(other);
+		}
+	}
+
+	@Test
+	void aSingleGroupingKeyStillUsesTheCustomFactory() {
+		var createdKeys = new AtomicInteger();
+		var factory = new DefaultCollectionFactory() {
+			@Override
+			public BindingSetKey createBindingSetKey(BindingSet row, List<Function<BindingSet, Value>> accessors,
+					ToIntFunction<BindingSet> hash) {
+				createdKeys.incrementAndGet();
+				return super.createBindingSetKey(row, accessors, hash);
+			}
+		};
+		Group group = new Group(NONEMPTY_ASSIGNMENT, List.of("a"));
+		var output = new ArrayList<BindingSet>();
+		try (var it = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF, factory)) {
+			it.forEachRemaining(output::add);
+		}
+		assertThat(output).hasSize(9);
+		assertThat(createdKeys).hasValue(9);
 	}
 
 	@Test
