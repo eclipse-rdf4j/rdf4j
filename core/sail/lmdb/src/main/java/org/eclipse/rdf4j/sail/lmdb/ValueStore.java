@@ -1274,6 +1274,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean writerCapture;
 		// The thread's LWJGL stack, looked up once per borrowed context and reused by nested native reads.
 		MemoryStack stack;
+		ByteBuffer idKeyBuffer;
 	}
 
 	private final ThreadLocal<ReadContext> readContext = ThreadLocal.withInitial(ReadContext::new);
@@ -4877,7 +4878,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected ByteBuffer id2data(ByteBuffer bb, long id) {
-		bb.put(ValueStoreRecordCodec.idKey(id));
+		ReadContext context = readContext.get();
+		ByteBuffer key = context.idKeyBuffer;
+		if (key == null) {
+			key = ByteBuffer.allocate(2 + Long.BYTES);
+			key.put(0, ID_KEY);
+			context.idKeyBuffer = key;
+		}
+		key.position(1);
+		Varint.writeUnsigned(key, id);
+		bb.put(key.array(), 0, key.position());
 		return bb;
 	}
 
