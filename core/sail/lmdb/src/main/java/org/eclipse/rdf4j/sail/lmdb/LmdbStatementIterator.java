@@ -46,6 +46,8 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	private static final int SEEK_MIN_CALLS = 4;
 
 	private static final String SEEK_ENABLED_PROPERTY = "rdf4j.lmdb.statementSeek.enabled";
+	private static final int DEFER_CONTEXT = 1 << 3;
+	private static final int DEFER_QUAD = SUBJECT | PREDICATE | OBJECT | DEFER_CONTEXT;
 
 	/*-----------*
 	 * Variables *
@@ -333,7 +335,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 
 	@Override
 	public void deferStatementFields(StatementFieldSelection.Demand demand) {
-		deferStatementFields(demand.deferredFields());
+		deferStatementFields(demand.deferredFields() | (demand.defersContext() ? DEFER_CONTEXT : 0));
 		if (ordering == null) {
 			sameTermFields = demand.sameTermFields();
 		}
@@ -356,6 +358,9 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 
 	private Statement deferredStatement(long[] quad, ValueStoreRevision revision, ValueResolutionScope exposure)
 			throws IOException {
+		if (deferredStatementFields == DEFER_QUAD) {
+			return new DeferredQuadStatement(this, quad, revision, exposure);
+		}
 		long subjectId = quad[TripleIndex.SUBJ_IDX];
 		Resource subject = (deferredStatementFields & SUBJECT) != 0 ? null
 				: (Resource) subjectValue(subjectId, revision, exposure);
@@ -412,14 +417,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 		}
 
 		private IRI resolvePredicate() {
-			if (!exposure.isOpen()) {
-				throw new SailException("The private statement read scope is closed");
-			}
-			try {
-				return (IRI) scan.cachedPredicate(predicateId, revision, exposure);
-			} catch (IOException failure) {
-				throw new SailException(failure);
-			}
+			return scan.resolveDeferredPredicate(predicateId, revision, exposure);
 		}
 
 		@Override
@@ -433,18 +431,97 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 		}
 
 		private Value resolve(long id) {
-			if (!exposure.isOpen()) {
-				throw new SailException("The private statement read scope is closed");
-			}
-			try {
-				return revision.getValueStore().getLazyValue(id, revision, exposure, null, LmdbValue.UNKNOWN_ID);
-			} catch (IOException failure) {
-				throw new SailException(failure);
-			}
+			return resolveDeferredValue(id, revision, exposure);
 		}
 
 		private Object writeReplace() {
 			return revision.getValueStore().createStatement(getSubject(), getPredicate(), getObject(), context);
+		}
+	}
+
+	/** The private default-graph consumer starts with all four fields deferred. */
+	private static final class DeferredQuadStatement extends AbstractStatement {
+		private static final long serialVersionUID = 1L;
+		private final transient LmdbStatementIterator scan;
+		private final ValueStoreRevision revision;
+		private final ValueResolutionScope exposure;
+		private final long subjectId;
+		private final long predicateId;
+		private final long objectId;
+		private final long contextId;
+		private Resource context;
+
+		private DeferredQuadStatement(LmdbStatementIterator scan, long[] quad, ValueStoreRevision revision,
+				ValueResolutionScope exposure) {
+			this.scan = scan;
+			this.revision = revision;
+			this.exposure = exposure;
+			this.subjectId = quad[TripleIndex.SUBJ_IDX];
+			this.predicateId = quad[TripleIndex.PRED_IDX];
+			this.objectId = quad[TripleIndex.OBJ_IDX];
+			this.contextId = quad[TripleIndex.CONTEXT_IDX];
+		}
+
+		@Override
+		public Resource getSubject() {
+			return (Resource) resolveDeferredValue(subjectId, revision, exposure);
+		}
+
+		@Override
+		public IRI getPredicate() {
+			return scan.resolveDeferredPredicate(predicateId, revision, exposure);
+		}
+
+		@Override
+		public Value getObject() {
+			return resolveDeferredValue(objectId, revision, exposure);
+		}
+
+		@Override
+		public Resource getContext() {
+			Resource current = context;
+			if (current == null && contextId != 0) {
+				current = scan.resolveDeferredContext(contextId, revision, exposure);
+				context = current;
+			}
+			return current;
+		}
+
+		private Object writeReplace() {
+			return revision.getValueStore().createStatement(getSubject(), getPredicate(), getObject(), getContext());
+		}
+	}
+
+	private static Value resolveDeferredValue(long id, ValueStoreRevision revision, ValueResolutionScope exposure) {
+		requireOpenExposure(exposure);
+		try {
+			return revision.getValueStore().getLazyValue(id, revision, exposure, null, LmdbValue.UNKNOWN_ID);
+		} catch (IOException failure) {
+			throw new SailException(failure);
+		}
+	}
+
+	private IRI resolveDeferredPredicate(long id, ValueStoreRevision revision, ValueResolutionScope exposure) {
+		requireOpenExposure(exposure);
+		try {
+			return (IRI) cachedPredicate(id, revision, exposure);
+		} catch (IOException failure) {
+			throw new SailException(failure);
+		}
+	}
+
+	private Resource resolveDeferredContext(long id, ValueStoreRevision revision, ValueResolutionScope exposure) {
+		requireOpenExposure(exposure);
+		try {
+			return (Resource) contextValue(id, revision, exposure);
+		} catch (IOException failure) {
+			throw new SailException(failure);
+		}
+	}
+
+	private static void requireOpenExposure(ValueResolutionScope exposure) {
+		if (!exposure.isOpen()) {
+			throw new SailException("The private statement read scope is closed");
 		}
 	}
 
