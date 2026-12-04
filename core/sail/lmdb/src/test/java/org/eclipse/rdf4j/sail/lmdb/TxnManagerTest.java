@@ -28,6 +28,7 @@ import static org.lwjgl.util.lmdb.LMDB.MDB_NOMETASYNC;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOSYNC;
 import static org.lwjgl.util.lmdb.LMDB.MDB_NOTLS;
 import static org.lwjgl.util.lmdb.LMDB.MDB_RDONLY;
+import static org.lwjgl.util.lmdb.LMDB.mdb_dbi_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
@@ -39,6 +40,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -843,6 +845,81 @@ public class TxnManagerTest {
 			} finally {
 				second.close();
 			}
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = TxnManager.Mode.class, names = { "RESET", "ABORT" })
+	void readerOwnsParkedAndOutstandingCursors(TxnManager.Mode mode, @TempDir Path dataDir) throws Exception {
+		try (ReaderFixture fixture = new ReaderFixture(dataDir, mode);
+				var txn = fixture.manager.createReadTxn();
+				var worker = Executors.newSingleThreadExecutor()) {
+			ReadCursorPool pool = txn.recordCursors;
+			int dbi;
+			ReadCursorPool.Cursor first;
+			synchronized (txn) {
+				dbi = mainDatabase(txn);
+				first = pool.acquire(dbi);
+				var overlapping = pool.acquire(dbi);
+				assertNotEquals(first.handle, overlapping.handle);
+				pool.release(first, true);
+				pool.release(overlapping, true);
+				assertEquals(0L, overlapping.handle);
+			}
+			var borrowed = worker.submit(() -> {
+				synchronized (txn) {
+					return pool.acquire(dbi);
+				}
+			}).get();
+			assertSame(first, borrowed);
+
+			synchronized (txn) {
+				var parked = pool.acquire(dbi);
+				pool.release(parked, true);
+				txn.reset();
+				assertEquals(0L, parked.handle);
+				assertNotEquals(0L, borrowed.handle);
+				pool.release(borrowed, false);
+				assertEquals(0L, borrowed.handle);
+
+				var outstanding = pool.acquire(dbi);
+				parked = pool.acquire(dbi);
+				pool.release(parked, true);
+				txn.close();
+				assertEquals(0L, outstanding.handle);
+				assertEquals(0L, parked.handle);
+				pool.release(outstanding, true);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@EnumSource(value = TxnManager.Mode.class, names = { "RESET", "ABORT" })
+	void managerShutdownClosesParkedAndOutstandingCursors(TxnManager.Mode mode, @TempDir Path dataDir)
+			throws Exception {
+		try (ReaderFixture fixture = new ReaderFixture(dataDir, mode); var txn = fixture.manager.createReadTxn()) {
+			ReadCursorPool.Cursor borrowed;
+			ReadCursorPool.Cursor parked;
+			synchronized (txn) {
+				int dbi = mainDatabase(txn);
+				borrowed = txn.recordCursors.acquire(dbi);
+				parked = txn.recordCursors.acquire(dbi);
+				txn.recordCursors.release(parked, true);
+			}
+			fixture.closeManager();
+			synchronized (txn) {
+				assertEquals(0L, borrowed.handle);
+				assertEquals(0L, parked.handle);
+				txn.recordCursors.release(borrowed, true);
+			}
+		}
+	}
+
+	private static int mainDatabase(TxnManager.Txn txn) throws IOException {
+		try (MemoryStack stack = stackPush()) {
+			var handle = stack.mallocInt(1);
+			E(mdb_dbi_open(txn.get(), (ByteBuffer) null, 0, handle));
+			return handle.get(0);
 		}
 	}
 

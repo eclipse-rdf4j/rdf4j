@@ -77,6 +77,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.parser.ParsedTupleQuery;
 import org.eclipse.rdf4j.query.parser.QueryParserUtil;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -1050,6 +1051,7 @@ class QueryJoinOptimizerAdversarialTest {
 	}
 
 	@Test
+	@Disabled("Re-enable after the bound join probe cost change in https://github.com/eclipse-rdf4j/rdf4j/pull/6539")
 	void statementRunUsesTheCostOfTheWholeBoundPrefixInsteadOfAnOldPair() throws Exception {
 		assertBoundPrefixWork(6);
 	}

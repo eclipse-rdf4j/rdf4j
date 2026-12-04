@@ -129,8 +129,8 @@ class LmdbRecordIterator implements RecordIterator {
 	private ByteBuffer skipKeyBuf;
 
 	/** Non-null when this iterator's cursor handle may be parked for reuse instead of closed. */
-	private final TripleStore.CursorPool cursorPool;
-	private TripleStore.CursorPool.PooledCursor pooledCursor;
+	private final ReadCursorPool cursorPool;
+	private ReadCursorPool.Cursor pooledCursor;
 
 	/**
 	 * When true, close() only marks the iterator exhausted; buffers and the LMDB cursor stay alive so the owner can
@@ -157,14 +157,14 @@ class LmdbRecordIterator implements RecordIterator {
 	}
 
 	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
-			long context, boolean explicit, Txn txnRef, TripleStore.CursorPool cursorPool, boolean retainOnClose)
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose)
 			throws IOException {
 		this(index, rangeSearch, subj, pred, obj, context, explicit, txnRef, cursorPool, retainOnClose, null, null,
 				null);
 	}
 
 	LmdbRecordIterator(TripleIndex index, boolean rangeSearch, long subj, long pred, long obj,
-			long context, boolean explicit, Txn txnRef, TripleStore.CursorPool cursorPool, boolean retainOnClose,
+			long context, boolean explicit, Txn txnRef, ReadCursorPool cursorPool, boolean retainOnClose,
 			LmdbKeyRange range, ValueStore.ReadSnapshot readSnapshot, CursorCancellation cancellation)
 			throws IOException {
 		this.cancellation = cancellation == null ? null : cancellation.forWorker();
@@ -177,6 +177,8 @@ class LmdbRecordIterator implements RecordIterator {
 		this.index = index;
 		this.dbi = index.getDB(explicit);
 		this.txnRef = txnRef;
+		assert cursorPool == null || cursorPool == txnRef.recordCursors;
+		this.cursorPool = cursorPool;
 		this.readSnapshot = readSnapshot;
 		this.txnLockManager = txnRef.lockManager();
 		long readStamp;
@@ -248,7 +250,6 @@ class LmdbRecordIterator implements RecordIterator {
 
 				if (exactKeySearch) {
 					cursor = 0;
-					this.cursorPool = null;
 					// all four fields are bound, so the single mdb_get can run right here under the lock we
 					// already hold; a successful lookup means the key equals the probe and quad already holds
 					// the matching values, making next() JNI-free after snapshot validation
@@ -262,25 +263,13 @@ class LmdbRecordIterator implements RecordIterator {
 						E(rc);
 					}
 				} else {
-					this.cursorPool = cursorPool != null && txnRef.isReadOnly() ? cursorPool : null;
-					if (this.cursorPool != null) {
-						pooledCursor = this.cursorPool.acquire(dbi, txnRef, txn, txnRefVersion);
-					}
-					if (pooledCursor != null) {
-						cursor = pooledCursor.cursor;
-					} else {
-						try (MemoryStack stack = MemoryStack.stackPush()) {
-							PointerBuffer pp = stack.mallocPointer(1);
-							E(mdb_cursor_open(txn, dbi, pp));
-							cursor = pp.get(0);
-						}
-					}
+					openCursor();
 				}
 			}
 		} catch (IOException | RuntimeException | Error failure) {
 			synchronized (txnRef) {
 				if (cursor != 0) {
-					mdb_cursor_close(cursor);
+					releaseCursor(false);
 				}
 				if (key != null) {
 					txnRef.giveVal(key);
@@ -736,18 +725,39 @@ class LmdbRecordIterator implements RecordIterator {
 		return upperExclusive ? keyLength >= maxLength : keyLength > maxLength;
 	}
 
+	/** Called with the transaction monitor held and the snapshot validated. */
+	private void openCursor() throws IOException {
+		if (cursorPool != null) {
+			pooledCursor = cursorPool.acquire(dbi);
+			cursor = pooledCursor.handle;
+		} else {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				PointerBuffer pointer = stack.mallocPointer(1);
+				E(mdb_cursor_open(txn, dbi, pointer));
+				cursor = pointer.get(0);
+			}
+		}
+		txnRefVersion = txnRef.version();
+	}
+
+	/** Called with the transaction monitor held. A retired pool may already have closed this handle. */
+	private void releaseCursor(boolean reusable) {
+		if (pooledCursor != null) {
+			cursorPool.release(pooledCursor, reusable && txnRef.isNativeActive() && txnRefVersion == txnRef.version());
+			pooledCursor = null;
+		} else {
+			mdb_cursor_close(cursor);
+		}
+		cursor = 0;
+	}
+
 	private void freeResources() {
 		if (resourcesFreed) {
 			return;
 		}
 		resourcesFreed = true;
 		if (cursor != 0) {
-			if (cursorPool != null && txnRef.lease() == txnLease) {
-				cursorPool.release(pooledCursor, cursor, dbi, txnRef, txn, txnRefVersion);
-			} else {
-				mdb_cursor_close(cursor);
-			}
-			cursor = 0;
+			releaseCursor(true);
 		}
 		txnRef.giveVal(keyData);
 		txnRef.giveVal(valueData);
@@ -873,13 +883,7 @@ class LmdbRecordIterator implements RecordIterator {
 
 				if (newDbi != this.dbi && cursor != 0) {
 					// the retained cursor is bound to the previous dbi; park it there and start fresh
-					if (cursorPool != null) {
-						cursorPool.release(pooledCursor, cursor, this.dbi, txnRef, txn, txnRefVersion);
-						pooledCursor = null;
-					} else {
-						mdb_cursor_close(cursor);
-					}
-					cursor = 0;
+					releaseCursor(true);
 				}
 				this.dbi = newDbi;
 				if (exactKeySearch) {
@@ -893,18 +897,7 @@ class LmdbRecordIterator implements RecordIterator {
 						E(rc);
 					}
 				} else if (cursor == 0) {
-					if (cursorPool != null) {
-						pooledCursor = cursorPool.acquire(dbi, txnRef, txn, txnRefVersion);
-					}
-					if (pooledCursor != null) {
-						cursor = pooledCursor.cursor;
-					} else {
-						try (MemoryStack stack = MemoryStack.stackPush()) {
-							PointerBuffer pp = stack.mallocPointer(1);
-							E(mdb_cursor_open(txn, dbi, pp));
-							cursor = pp.get(0);
-						}
-					}
+					openCursor();
 				}
 				cancellationState = (cancellationState & ~STATE_MASK) + STATE_MASK + 1L + ACTIVE;
 				closed = false;

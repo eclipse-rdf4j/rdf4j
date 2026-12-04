@@ -33,7 +33,7 @@ import jakarta.servlet.http.HttpServletResponse;
 
 /**
  * Lists the types in name order. With {@code counts=true} it answers {@code type, instances} by instance count (most
- * first, then name), or {@code counts-timed-out} when counting takes longer than five minutes. Both queries ask an LMDB
+ * first, then name), or {@code counts-timed-out} when counting takes longer than 60 seconds. Both queries ask an LMDB
  * store to cache their results until its next write, and requests for the same counts at the same time share one count.
  */
 public class TypesServlet extends TupleServlet {

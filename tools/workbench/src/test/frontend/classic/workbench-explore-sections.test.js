@@ -97,6 +97,36 @@ function harness(overrides = {}) {
     return { controller, requests, stores, initial, changes: () => changes };
 }
 
+test('visibility reveals immediately on a fast answer and exactly once on timeout', async () => {
+    const events = [];
+    explore.waitForVisibility(Promise.resolve({ types: false }), answer => events.push(answer.types),
+        () => events.push('reveal'));
+    await until(() => events.length === 2);
+    assert.deepEqual(events, [false, 'reveal']);
+
+    events.length = 0;
+    let resolve;
+    const delayed = new Promise(done => { resolve = done; });
+    const stop = explore.waitForVisibility(delayed, answer => events.push(answer.range),
+        () => events.push('reveal'), 0);
+    await new Promise(done => setTimeout(done, 10));
+    assert.deepEqual(events, ['reveal']);
+    resolve({ range: false });
+    await until(() => events.length === 2);
+    assert.deepEqual(events, ['reveal', false]);
+    stop();
+});
+
+test('visibility skips only explicitly empty optional sections', async () => {
+    const h = harness();
+    h.controller.start({ types: false, domain: true, outgoing: false });
+    await until(() => h.controller.sections.range.countStatus === 'ready'
+        && h.controller.sections.domain.status === 'ready' && h.controller.sections.outgoing.status === 'ready');
+    assert.ok(!h.requests.some(url => url.searchParams.get('section') === 'types'));
+    assert.ok(h.requests.some(url => url.searchParams.get('section') === 'outgoing'));
+    h.controller.dispose();
+});
+
 test('independent sections use local pagination, exact role counts, and one explicit expansion', async () => {
     const h = harness();
     h.controller.start();
