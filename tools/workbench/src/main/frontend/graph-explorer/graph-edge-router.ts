@@ -23,7 +23,7 @@
  * (`EdgeRoute`), which the canvas honours while both cards keep the centres they were computed for.
  */
 import {
-  computeEdgeLanes, computeEdgePorts, edgeBendForLane, edgePortKey, graphNodeSize, nodeBoundaryPoint, nodeCornerRadius, nodePortAtParameter,
+  computeEdgeLanes, computeEdgePorts, edgeBendForLane, edgePortKey, graphNodeDisplayBoxes, graphNodeSize, nodeBoundaryPoint, nodeCornerRadius, nodePortAtParameter,
   roundedRectBoundaryLocal, roundedRectPerimeterLength, roundedRectPerimeterParameter, segmentDistance,
 } from './graph-geometry.ts';
 import {segmentBoxApart, segmentHitsBox} from './graph-layout-stress.ts';
@@ -36,6 +36,7 @@ const CLEARANCE = 4;
 const DETOUR_PADDING = 14;
 /** Arrows with more cards than this skip detours (a straight line or a moved port still applies). */
 const DETOUR_EDGE_LIMIT = 1600;
+export const detourCorridor = (length: number) => 160 + length * 0.2;
 /** Detours are searched among at most this many cards near the arrow. */
 const DETOUR_OBSTACLE_LIMIT = 80;
 /** Cards with this many arrows or more are hubs: a blocked arrow's end stays in its port's slot (see slotPoints). */
@@ -43,7 +44,7 @@ const HUB_ARROWS = 3;
 /** How far along the border a hub's arrow may move from its port, at most. */
 const SLOT_REACH = 40;
 /** Spacing between the arrows of one card that go round the same corner. */
-const NUDGE = 6;
+export const ROUTE_LANE_SPACING = 6;
 
 /**
  * Extra cost of a detour leg for every card it passes within `ROOM` of, as a function of the leg and its length. The
@@ -147,15 +148,17 @@ function lanesOf(boxes: readonly Box[]): Lanes | undefined {
   return {left, top, right, bottom, size, columns, rows, cells, stamp: new Uint32Array(count), epoch: 0, minX, minY, maxX, maxY};
 }
 
-function obstaclesOf(nodes: readonly GraphNode[]): Obstacles {
+function obstaclesOf(nodes: readonly GraphNode[], badges?: ReadonlyMap<string, number>): Obstacles {
   const grid = new SpatialGrid(192), boxes: Box[] = [], bounds: Bounds[] = [];
   for (const node of nodes) {
-    const {width, height} = graphNodeSize(node);
-    const box = {id: node.id, x: node.x ?? 0, y: node.y ?? 0, halfWidth: width / 2, halfHeight: height / 2};
-    boxes.push(box);
-    const b = {minX: box.x - box.halfWidth, maxX: box.x + box.halfWidth, minY: box.y - box.halfHeight, maxY: box.y + box.halfHeight};
-    bounds.push(b);
-    grid.insert(b);
+    const x = node.x ?? 0, y = node.y ?? 0;
+    for (const r of graphNodeDisplayBoxes(node, badges?.get(node.id))) {
+      const b = {minX: x + r.minX, minY: y + r.minY, maxX: x + r.maxX, maxY: y + r.maxY};
+      boxes.push({id: node.id, x: x + (r.minX + r.maxX) / 2, y: y + (r.minY + r.maxY) / 2,
+        halfWidth: (r.maxX - r.minX) / 2, halfHeight: (r.maxY - r.minY) / 2});
+      bounds.push(b);
+      grid.insert(b);
+    }
   }
   return {boxes, bounds, grid, lanes: lanesOf(boxes)};
 }
@@ -276,7 +279,7 @@ function cardAtPaddedCorner(o: Obstacles, point: PointerPosition): Box | null {
 /**
  * Arrows of one card that go round the same padded corner are moved apart there, each a multiple of the spacing
  * further from the card than the next, in the order they arrive (the one farthest from the card on the way in stays
- * farthest), so none cross; as far as the cards around allow, up to NUDGE apart. At the first corner an arrow that
+ * farthest), so none cross; as far as the cards around allow, up to ROUTE_LANE_SPACING apart. At the first corner an arrow that
  * cannot move at all goes innermost instead, since the card's ports are spread again afterwards in the order the
  * arrows leave. Points are oriented from the card outward.
  */
@@ -319,7 +322,7 @@ function nudgeSharedCorners(arrows: HubArrow[], o: Obstacles) {
         return !blocked(o, arrow.points[m - 1], candidate, arrow.except, CLEARANCE) &&
           !blocked(o, candidate, arrow.points[m + 1], arrow.except, CLEARANCE);
       };
-      const most = (outerFirst.length - 1) * NUDGE;
+      const most = (outerFirst.length - 1) * ROUTE_LANE_SPACING;
       const limit = new Map<HubArrow, number>();
       for (const arrow of outerFirst) {
         let offset = most;
@@ -327,11 +330,11 @@ function nudgeSharedCorners(arrows: HubArrow[], o: Obstacles) {
         limit.set(arrow, offset);
       }
       const order = m === 1
-        ? [...outerFirst.filter(arrow => limit.get(arrow)! >= NUDGE), ...outerFirst.filter(arrow => limit.get(arrow)! < NUDGE)]
+        ? [...outerFirst.filter(arrow => limit.get(arrow)! >= ROUTE_LANE_SPACING), ...outerFirst.filter(arrow => limit.get(arrow)! < ROUTE_LANE_SPACING)]
         : outerFirst;
       // The outermost goes as far out as the cards allow; the others share that evenly, each inside the one before.
       const top = limit.get(order[0])!;
-      const spacing = Math.min(NUDGE, top / (order.length - 1));
+      const spacing = Math.min(ROUTE_LANE_SPACING, top / (order.length - 1));
       let room = top;
       order.forEach((arrow, i) => {
         const offset = Math.max(0, Math.min((order.length - 1 - i) * spacing, limit.get(arrow)!, room));
@@ -524,7 +527,7 @@ function detour(source: GraphNode, target: GraphNode, o: Obstacles, except: Read
   const sc = {x: source.x ?? 0, y: source.y ?? 0}, tc = {x: target.x ?? 0, y: target.y ?? 0};
   const straight = Math.hypot(tc.x - sc.x, tc.y - sc.y);
   // Cards in a corridor around the straight line: a detour that is not much longer than the line stays inside it.
-  const corridor = 160 + straight * 0.2;
+  const corridor = detourCorridor(straight);
   const found: number[] = [];
   o.grid.search(Math.min(sc.x, tc.x) - corridor, Math.min(sc.y, tc.y) - corridor, Math.max(sc.x, tc.x) + corridor, Math.max(sc.y, tc.y) + corridor, found);
   const near: Box[] = [];
@@ -622,13 +625,14 @@ function detour(source: GraphNode, target: GraphNode, o: Obstacles, except: Read
  * Bends (parallel lanes) and routes for the drawn arrows of placed cards. Arrows the canvas already draws cleanly get
  * neither.
  */
-export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdge[]) {
+export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdge[],
+  ports = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[]),
+  {totalEdges = edges.length, badgeWidths}: {totalEdges?: number; badgeWidths?: ReadonlyMap<string, number>} = {}) {
   const bends = new Map<string, number>(), routes = new Map<string, EdgeRoute>();
   const byId = new Map(nodes.map(node => [node.id, node]));
   const lanes = computeEdgeLanes(edges as GraphEdge[]);
-  const ports = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[]);
-  const o = obstaclesOf(nodes);
-  const detours = edges.length <= DETOUR_EDGE_LIMIT;
+  const o = obstaclesOf(nodes, badgeWidths);
+  const detours = totalEdges <= DETOUR_EDGE_LIMIT;
   // How many arrows each card has: a blocked arrow keeps the port of the busier card.
   const degrees = new Map<string, number>(), arrowsOf = new Map<string, GraphEdge[]>();
   for (const edge of edges) for (const id of [edge.source, edge.target]) {
@@ -720,16 +724,13 @@ export function routeEdges(nodes: readonly GraphNode[], edges: readonly GraphEdg
     aims.set(edgePortKey(edgeId, edge.source), route.points[1]);
     aims.set(edgePortKey(edgeId, edge.target), route.points[route.points.length - 2]);
   }
-  /** Whether an arrow can leave the card from this point towards where it heads. */
-  const leaves = (edgeId: string, nodeId: string, point: PointerPosition) => {
-    const edge = edgeById.get(edgeId)!, node = byId.get(nodeId)!, except = excepts.get(edgeId);
-    if (!except) return true;
-    const other = byId.get(nodeId === edge.source ? edge.target : edge.source)!;
-    const aim = aims.get(edgePortKey(edgeId, nodeId)) ?? {x: other.x ?? 0, y: other.y ?? 0};
-    const {width, height} = graphNodeSize(node);
-    return leavesCard(width, height, node.x ?? 0, node.y ?? 0, point, aim) && !blocked(o, point, aim, except, CLEARANCE);
-  };
-  const aimedPorts = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[], aims, leaves);
+  // Each sampled point on an endpoint's perimeter uses the same aim and card dimensions.
+  const aimedPorts = computeEdgePorts(nodes as GraphNode[], edges as GraphEdge[], aims,
+    (edgeId, nodeId, point, {toward, width, height}) => {
+      const node = byId.get(nodeId)!, except = excepts.get(edgeId);
+      if (!except) return true;
+      return leavesCard(width, height, node.x ?? 0, node.y ?? 0, point, toward) && !blocked(o, point, toward, except, CLEARANCE);
+    });
   for (const edge of edges) {
     const except = excepts.get(edge.id);
     if (!except) continue;
