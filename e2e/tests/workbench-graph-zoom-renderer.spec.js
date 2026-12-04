@@ -316,14 +316,19 @@ test('behind cards a community is a named region too, once the Layout menu turns
     await showCommunities(page);
     await expect(regions).toHaveCount(3);
     await expect(regions.locator('text')).toHaveText(['Card 0', 'Card 8', 'Card 16']);
-    // Every card of a community is within its region.
-    const outline = await regions.nth(1).locator('path').boundingBox();
+    // Every card of a community is within its region. Measured as the page lays them out: WebKit's content quads,
+    // which boundingBox() reads, also cover the room a card's shadow filter reserves beside it.
+    const laidOut = locator => locator.evaluate(element => {
+        const { left, right, top, bottom } = element.getBoundingClientRect();
+        return { left, right, top, bottom };
+    });
+    const outline = await laidOut(regions.nth(1).locator('path'));
     for (let index = 8; index < 16; index++) {
-        const box = await card(page, index).boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(outline.x);
-        expect(box.x + box.width).toBeLessThanOrEqual(outline.x + outline.width);
-        expect(box.y).toBeGreaterThanOrEqual(outline.y);
-        expect(box.y + box.height).toBeLessThanOrEqual(outline.y + outline.height);
+        const box = await laidOut(card(page, index));
+        expect(box.left).toBeGreaterThanOrEqual(outline.left);
+        expect(box.right).toBeLessThanOrEqual(outline.right);
+        expect(box.top).toBeGreaterThanOrEqual(outline.top);
+        expect(box.bottom).toBeLessThanOrEqual(outline.bottom);
     }
 
     const menu = layoutMenu(page), toggle = communityToggle(page);
