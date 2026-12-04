@@ -839,6 +839,7 @@ public class QueryEvaluationUtility {
 			boolean containsExtension = node instanceof Extension;
 			boolean hasUnpinnedFunctions = node instanceof FunctionCall && !(node instanceof PinnedFunctionCall);
 			boolean hasScopedExtensionFunctions = false;
+			boolean childMayConstrainBindingInjection = false;
 			NodeSafetySummary[] capturedChildren = children.isEmpty() ? NO_CHILDREN
 					: new NodeSafetySummary[children.size()];
 
@@ -857,6 +858,7 @@ public class QueryEvaluationUtility {
 					hasUnpinnedFunctions |= childSummary.hasUnpinnedFunctions;
 					hasScopedExtensionFunctions |= childSummary.hasScopedExtensionFunctions;
 				}
+				childMayConstrainBindingInjection |= childSummary.nameInputs.mayConstrainBindingInjection;
 			}
 
 			if (node instanceof FunctionCall functionCall) {
@@ -879,10 +881,11 @@ public class QueryEvaluationUtility {
 			return new NodeSafetySummary(repeatable, fatal, mappingParameterized, containsLateral,
 					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions,
 					isBindingInjectionShape(node, capturedChildren),
-					captureNameInputs(node, capturedChildren));
+					captureNameInputs(node, capturedChildren, childMayConstrainBindingInjection));
 		}
 
-		private NameFactInputs captureNameInputs(QueryModelNode node, NodeSafetySummary[] children) {
+		private NameFactInputs captureNameInputs(QueryModelNode node, NodeSafetySummary[] children,
+				boolean childMayConstrainBindingInjection) {
 			NameOperation operation = NameOperation.OTHER;
 			String localName = null;
 			Set<String> assuredNames = null;
@@ -930,7 +933,7 @@ public class QueryEvaluationUtility {
 				}
 			}
 			return new NameFactInputs(operation, tupleExpression, localName, assuredNames,
-					children, argument, condition, extensionElements);
+					children, argument, condition, extensionElements, childMayConstrainBindingInjection);
 		}
 
 		private static List<QueryModelNode> childrenOf(QueryModelNode node) {
@@ -1117,7 +1120,9 @@ public class QueryEvaluationUtility {
 				return false;
 			}
 			synchronized (nameSets) {
-				BindingNameFacts facts = nameFacts(summary.nameInputs);
+				NameFactInputs inputs = summary.nameInputs;
+				BindingNameFacts facts = inputs.mayConstrainBindingInjection ? nameFacts(inputs)
+						: BindingNameFacts.EMPTY;
 				return !nameSets.intersects(facts.unsafeInjectionNames, injectedNames)
 						&& !nameSets.intersects(facts.injectionTargets, injectedNames);
 			}
@@ -1381,6 +1386,7 @@ public class QueryEvaluationUtility {
 		private static final NameFactInputs EMPTY_TUPLE = empty(true);
 		private final NameOperation operation;
 		private final boolean tupleExpression;
+		private final boolean mayConstrainBindingInjection;
 		private final String localName;
 		private final Set<String> assuredNames;
 		private final NodeSafetySummary[] children;
@@ -1393,16 +1399,20 @@ public class QueryEvaluationUtility {
 		private static NameFactInputs empty(boolean tupleExpression) {
 			NameFactInputs result = new NameFactInputs(tupleExpression ? NameOperation.LEAF : NameOperation.OTHER,
 					tupleExpression, null, tupleExpression ? Set.of() : null, QuerySafetySnapshot.NO_CHILDREN,
-					null, null, ExtensionNameInput.NONE);
+					null, null, ExtensionNameInput.NONE, false);
 			result.materialized = BindingNameFacts.EMPTY;
 			return result;
 		}
 
 		private NameFactInputs(NameOperation operation, boolean tupleExpression, String localName,
 				Set<String> assuredNames, NodeSafetySummary[] children, NodeSafetySummary argument,
-				NodeSafetySummary condition, ExtensionNameInput[] extensionElements) {
+				NodeSafetySummary condition, ExtensionNameInput[] extensionElements,
+				boolean childMayConstrainBindingInjection) {
 			this.operation = operation;
 			this.tupleExpression = tupleExpression;
+			// Each condition or extension can add constraints. Only tuple children pass constraints to a parent.
+			this.mayConstrainBindingInjection = tupleExpression
+					&& (condition != null || extensionElements.length != 0 || childMayConstrainBindingInjection);
 			this.localName = localName;
 			this.assuredNames = assuredNames;
 			this.children = children;
