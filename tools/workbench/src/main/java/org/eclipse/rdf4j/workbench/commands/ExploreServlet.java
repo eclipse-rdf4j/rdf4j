@@ -24,7 +24,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -61,11 +63,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import jakarta.servlet.http.HttpServletResponse;
+import tools.jackson.databind.ObjectMapper;
 
 /** Loads resource metadata and independently streams each Explore listing and count through SPARQL. */
 public class ExploreServlet extends TupleServlet {
 
 	private static final Logger LOGGER = LoggerFactory.getLogger(ExploreServlet.class);
+	private static final ObjectMapper JSON = new ObjectMapper();
+	private static final long VISIBILITY_BUDGET_MILLIS = 2_000;
 	protected static final String LIMIT = "limit_explore";
 	private static final String REQUEST_ID = "query-request-id";
 	private static final String[] ROLE_VARIABLES = { "subject", "predicate", "object", "context" };
@@ -105,6 +110,10 @@ public class ExploreServlet extends TupleServlet {
 
 	@Override
 	protected void service(WorkbenchRequest req, HttpServletResponse resp) throws Exception {
+		if ("GET".equalsIgnoreCase(req.getMethod()) && "visibility".equals(req.getParameter("section"))) {
+			visibility(req, resp);
+			return;
+		}
 		if (hasRequestParameter(req, "section")) {
 			section(req, resp);
 			return;
@@ -129,6 +138,51 @@ public class ExploreServlet extends TupleServlet {
 		} catch (BadRequestException failure) {
 			writeFailure(req, resp, null, HttpServletResponse.SC_BAD_REQUEST, failure.getMessage());
 		}
+	}
+
+	/** Probe only optional cards. An omitted key is unknown, never proof that the card is empty. */
+	private void visibility(WorkbenchRequest req, HttpServletResponse resp) throws Exception {
+		Map<String, Boolean> answers = new ConcurrentHashMap<>();
+		Semaphore admission = admission(false);
+		FutureTask<Void> probes = new FutureTask<>(() -> {
+			if (!admission.tryAcquire()) {
+				return null;
+			}
+			try {
+				Value resource = req.getValue("resource");
+				if (resource != null) {
+					boolean physical = physical(null);
+					try (RepositoryConnection connection = repository.getConnection()) {
+						for (Section section : Section.values()) {
+							if (Thread.currentThread().isInterrupted()) {
+								break;
+							}
+							if (!section.role() && !section.scalar()) {
+								ExploreQuery query = ExploreQuery.visibility(section, physical, resource,
+										connection.getValueFactory());
+								answers.put(section.name, query.exists(connection, 1));
+							}
+						}
+					}
+				}
+			} finally {
+				admission.release();
+			}
+			return null;
+		});
+		Thread.ofVirtual().name("rdf4j-explore-visibility").start(probes);
+		try {
+			probes.get(VISIBILITY_BUDGET_MILLIS, TimeUnit.MILLISECONDS);
+		} catch (TimeoutException ignored) {
+			// Return only the probes that completed within the budget.
+		} catch (ExecutionException failure) {
+			LOGGER.debug("Explore visibility probe did not finish", failure.getCause());
+		} finally {
+			probes.cancel(true);
+		}
+		WorkbenchPageProtocol.configureDynamicPageResponse(resp);
+		resp.setContentType("application/json");
+		JSON.writeValue(resp.getOutputStream(), Map.copyOf(answers));
 	}
 
 	private void section(WorkbenchRequest req, HttpServletResponse resp) throws Exception {
