@@ -76,6 +76,11 @@ public final class RestrictionModifierRules {
 		return hasBagConsumers(first, null, false);
 	}
 
+	/** Bag consumers whose scalar reads and sibling evaluations can be reordered. */
+	public static boolean hasStableBagConsumers(QueryModelNode first) {
+		return hasBagConsumers(first, null, true);
+	}
+
 	/** A scoped OPTIONAL visits compatible hash buckets. Probing its right side only preserves the joined bag. */
 	public static boolean canProbeIndependentOptional(LeftJoin optional) {
 		return hasBagConsumers(optional, null, true);

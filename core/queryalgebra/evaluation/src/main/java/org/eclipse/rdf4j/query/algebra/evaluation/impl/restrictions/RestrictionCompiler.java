@@ -96,7 +96,8 @@ public final class RestrictionCompiler {
 	}
 
 	public static boolean enabled(EvaluationStrategy strategy, QueryEvaluationContext context) {
-		return enabled(strategy) && AdaptiveFilterEvaluationStep.includesGraphRestrictionRegion(context);
+		return enabled(strategy) && (AdaptiveFilterEvaluationStep.includesGraphRestrictionRegion(context)
+				|| AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context));
 	}
 
 	/** A built-in step that can retain its physical rebinding contract when a restriction is attached. */
@@ -355,6 +356,11 @@ public final class RestrictionCompiler {
 			QueryEvaluationStep standard, QueryEvaluationStep left, QueryEvaluationStep right,
 			EvaluationStatistics statistics,
 			GraphJoinOptimization policy, Function<Value, Value> capturer, QueryValueEvaluationStep condition) {
+		if (!AdaptiveFilterEvaluationStep.includesGraphRestrictionRegion(context)) {
+			// A scope candidate authorizes restricting the output of this operand at its enclosing join.
+			// Its own OPTIONAL or MINUS witness still runs with the original input.
+			return standard;
+		}
 		PreparedRestrictionPlan plan = RestrictionPlanProvider.find(right);
 		PreparedRestrictionPlan ordered = plan == null ? null : plan.orderedVariant();
 		if (ordered == null || !hasPotentialSeekFrom(ordered.seekNames(), node.getLeftArg())

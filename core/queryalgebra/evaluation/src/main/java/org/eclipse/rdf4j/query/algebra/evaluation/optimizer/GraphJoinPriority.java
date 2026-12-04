@@ -47,6 +47,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.OutputFacts;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Planning hints for ordinary inner joins. Only prepared restriction plans authorize physical probes. */
@@ -56,12 +57,21 @@ final class GraphJoinPriority {
 	// A cloned or reused node can carry metadata from another optimization.
 	private final Object pass = new Object();
 	private final QueryEvaluationUtility.QuerySafetySnapshot safety;
+	private final ScopeJoinOrdering scopeOrdering;
 
 	private record Candidate(Object pass, Set<String> names) {
 	}
 
-	private GraphJoinPriority(QueryEvaluationUtility.QuerySafetySnapshot safety) {
+	record Region(Map<TupleExpr, OutputFacts> outputs, Set<String> names, Set<String> shared) {
+	}
+
+	private GraphJoinPriority(QueryEvaluationUtility.QuerySafetySnapshot safety, ScopeJoinOrdering scopeOrdering) {
 		this.safety = safety;
+		this.scopeOrdering = scopeOrdering;
+	}
+
+	ScopeJoinOrdering scopeOrdering() {
+		return scopeOrdering;
 	}
 
 	static GraphJoinPriority classify(TupleExpr root, TripleSource source, GraphJoinOptimization mode) {
@@ -70,7 +80,8 @@ final class GraphJoinPriority {
 		}
 		var discovery = new Discovery();
 		root.visit(discovery);
-		if (discovery.graphs.isEmpty() || discovery.observable) {
+		boolean certifiedReceiver = ScopeChangeOptimizer.hasRestrictionAccess(root, source);
+		if (discovery.observable || discovery.graphs.isEmpty() && !certifiedReceiver) {
 			return null;
 		}
 		var safety = QueryEvaluationUtility.querySafetySnapshot(root, QueryExecutionPolicy.EXPERIMENTAL);
@@ -82,7 +93,10 @@ final class GraphJoinPriority {
 		if (!trustedFactory && safety.mayUseSourceValueFactory(root)) {
 			return null;
 		}
-		var analysis = new GraphJoinPriority(safety);
+		var analysis = new GraphJoinPriority(safety,
+				certifiedReceiver
+						? new ScopeJoinOrdering(safety, ScopeChangeOptimizer.hasEmptyRestrictionRootInput(root))
+						: null);
 		for (Graph graph : discovery.graphs) {
 			if (GraphBodyMembership.of(graph.getArg(), preparation) != GraphBodyMembership.UNSUPPORTED) {
 				Set<String> names = RestrictionCompiler.potentialGraphSeeks(graph);
@@ -138,52 +152,68 @@ final class GraphJoinPriority {
 	}
 
 	Set<TupleExpr> ordinaryGraphs(Join join, List<TupleExpr> operands, QueryAlgebraBindingAnalysis bindings) {
-		if (operands.stream().noneMatch(this::hasCandidate) || !RestrictionModifierRules.hasBagConsumers(join)) {
+		if (operands.stream().noneMatch(this::hasCandidate)) {
 			return Set.of();
 		}
+		Region region = reorderableRegion(join, operands, bindings, safety);
+		if (region == null) {
+			return Set.of();
+		}
+		Set<TupleExpr> ordinary = Collections.newSetFromMap(new IdentityHashMap<>());
+		for (TupleExpr operand : operands) {
+			if (hasCandidate(operand)) {
+				var candidate = (Candidate) operand.getQueryModelMetadata(SEEK_NAMES);
+				if (candidate.names()
+						.stream()
+						.anyMatch(key -> region.shared().contains(key)
+								|| region.names().contains(key) && !region.outputs()
+										.get(operand)
+										.possibleOutputs()
+										.contains(key))) {
+					ordinary.add(operand);
+				}
+			}
+		}
+		return ordinary;
+	}
 
+	static Region reorderableRegion(Join join, List<TupleExpr> operands, QueryAlgebraBindingAnalysis bindings,
+			QueryEvaluationUtility.QuerySafetySnapshot safety) {
+		if (!RestrictionModifierRules.hasBagConsumers(join)) {
+			return null;
+		}
 		// Check the joint set of sibling names at the original join entry. Any permutation chosen by the cost
 		// model must retain each operand's independent input or implement an equivalent compatible join.
 		var entry = bindings.contextAt(join);
-		Map<TupleExpr, Set<String>> outputs = new IdentityHashMap<>();
+		Map<TupleExpr, OutputFacts> outputs = new IdentityHashMap<>();
 		Set<String> names = new HashSet<>();
 		Set<String> shared = new HashSet<>();
 		for (TupleExpr operand : operands) {
 			var facts = bindings.outputFacts(operand, entry);
 			if (!facts.possibleOutputsKnown() || OrderedEvaluation.isRequired(operand)) {
-				return Set.of();
+				return null;
 			}
-			outputs.put(operand, facts.possibleOutputs());
+			outputs.put(operand, facts);
 			for (String name : facts.possibleOutputs()) {
 				if (!names.add(name)) {
 					shared.add(name);
 				}
 			}
 		}
-		Set<TupleExpr> ordinary = Collections.newSetFromMap(new IdentityHashMap<>());
 		for (TupleExpr operand : operands) {
 			if (GraphFrameMapping.forSubqueries(operand, names).length != 0) {
-				return Set.of();
+				return null;
 			}
 			if (!TupleExprs.requiresIndependentEvaluation(operand) && !safety.permitsBindingInjection(operand, names)) {
 				Set<String> siblingNames = new HashSet<>(names);
-				siblingNames.removeAll(outputs.get(operand));
+				siblingNames.removeAll(outputs.get(operand).possibleOutputs());
 				siblingNames.addAll(shared);
 				if (!safety.permitsBindingInjection(operand, siblingNames)) {
-					return Set.of();
-				}
-			}
-			if (hasCandidate(operand)) {
-				var candidate = (Candidate) operand.getQueryModelMetadata(SEEK_NAMES);
-				if (candidate.names()
-						.stream()
-						.anyMatch(key -> shared.contains(key)
-								|| names.contains(key) && !outputs.get(operand).contains(key))) {
-					ordinary.add(operand);
+					return null;
 				}
 			}
 		}
-		return ordinary;
+		return new Region(outputs, names, shared);
 	}
 
 	private boolean hasCandidate(TupleExpr operand) {

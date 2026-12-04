@@ -255,10 +255,20 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 	}
 
 	public void explain(BinaryTupleOperator join) {
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedOpens", opens);
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedFullWork", fullProbeWork);
-		join.setDoubleMetricPlanned("graphIndependentEstimatedFullWork", independentWork);
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedStartupWork", firstProbeWork);
-		join.setDoubleMetricPlanned("graphIndependentEstimatedStartupWork", independentStartupWork);
+		explain(join, true);
+	}
+
+	public void explain(BinaryTupleOperator join, boolean graph) {
+		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedOpens" : "scopeRestrictionEstimatedOpens", opens);
+		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedFullWork" : "scopeRestrictionEstimatedFullWork",
+				fullProbeWork);
+		join.setDoubleMetricPlanned(graph ? "graphIndependentEstimatedFullWork" : "scopeIndependentEstimatedFullWork",
+				independentWork);
+		join.setDoubleMetricPlanned(
+				graph ? "graphRestrictionEstimatedStartupWork" : "scopeRestrictionEstimatedStartupWork",
+				firstProbeWork);
+		join.setDoubleMetricPlanned(
+				graph ? "graphIndependentEstimatedStartupWork" : "scopeIndependentEstimatedStartupWork",
+				independentStartupWork);
 	}
 }

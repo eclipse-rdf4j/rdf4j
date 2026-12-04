@@ -149,7 +149,9 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			optimizers.add(new LmdbSubqueryGroupPushdownOptimizer());
 		}
 		optimizers.add(new LmdbFilterSimplifierOptimizer(evaluationStatistics));
-		optimizers.add(new LmdbSketchJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize()));
+		optimizers.add(LmdbStandardQueryOptimizerPipeline.scopeOptimizer(strategy, tripleSource));
+		optimizers.add(new LmdbSketchJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(), tripleSource,
+				strategy.getQueryExecutionPolicy().graphJoinOptimization()));
 		// directly after the last join reordering, which must not see its rewrite, and before anything reads the plan
 		optimizers.add(REFLEXIVE_STAR_PATH_OPTIMIZER);
 		if (stableOrderDistinct) {

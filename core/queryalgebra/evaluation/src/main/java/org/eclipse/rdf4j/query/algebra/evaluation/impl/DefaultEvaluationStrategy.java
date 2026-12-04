@@ -880,7 +880,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (capturer != null) {
 				context = new ValueCapturingQueryEvaluationContext(context, capturer);
 			}
-			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context, tripleSource);
+			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context, tripleSource,
+					this);
 			return AdaptiveFilterEvaluationStep.scope(precompilePlanned(expr, planning, generic), planning);
 		}
 		return precompilePlanned(expr, context, generic);

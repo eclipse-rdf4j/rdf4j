@@ -295,6 +295,14 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			this(QueryAlgebraBindingAnalysis.withBindingValues(null, EmptyBindingSet.getInstance()), null, null);
 		}
 
+		/**
+		 * Allows a certified restriction to choose an alternative to priority-subselect ordering. Custom visitors
+		 * retain their ordering policy unless they explicitly opt into this alternative.
+		 */
+		protected boolean supportsScopeAwareJoinOrdering() {
+			return getClass() == JoinVisitor.class;
+		}
+
 		private JoinVisitor(boolean estimateOnly) {
 			super(trackResultSize);
 			this.estimateOnly = estimateOnly;
@@ -530,14 +538,29 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 					return;
 				}
 
+				ScopeJoinOrdering scopeOrdering = graphPriority == null ? null : graphPriority.scopeOrdering();
+				if (scopeOrdering != null && supportsScopeAwareJoinOrdering()
+						&& !scopeOrdering.order(node, joinArgs, bindingAnalysis, statistics).isEmpty()) {
+					optimizeInNewScope(joinArgs);
+					// Child optimizations may replace an operand or invalidate its seek evidence. Price the actual
+					// operands again while the original enclosing join tree is still available.
+					joinArgs = getJoinArgs(node, new ArrayList<>());
+					List<TupleExpr> order = scopeOrdering.order(node, joinArgs, bindingAnalysis, statistics);
+					if (!order.isEmpty()) {
+						replacePreservingScope(node, ScopeJoinOrdering.build(node, order, bindingAnalysis, statistics));
+						bindingAnalysis.invalidate();
+						return;
+					}
+					ordinaryGraphs = graphPriority.ordinaryGraphs(node, joinArgs, bindingAnalysis);
+				}
+
 				// get all extensions (BIND clause)
 				List<TupleExpr> orderedExtensions = getExtensionTupleExprs(joinArgs);
 				optimizeInNewScope(orderedExtensions);
 				joinArgs.removeAll(orderedExtensions);
 
 				// get all subselects and order them
-				List<TupleExpr> subSelects = getSubSelects(joinArgs);
-				optimizeInNewScope(subSelects);
+				List<TupleExpr> subSelects = optimizePriorityOperands(getSubSelects(joinArgs), joinArgs);
 				List<TupleExpr> orderedSubselects = reorderSubselects(subSelects);
 				joinArgs.removeAll(orderedSubselects);
 
@@ -1523,6 +1546,34 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 			for (TupleExpr subSelect : subSelects) {
 				optimizeInNewScope(subSelect, Set.of());
 			}
+		}
+
+		private List<TupleExpr> optimizePriorityOperands(List<TupleExpr> priority, List<TupleExpr> joinArgs) {
+			List<TupleExpr> optimized = priority;
+			for (int i = 0; i < priority.size(); i++) {
+				TupleExpr operand = priority.get(i);
+				QueryModelNode parent = operand.getParentNode();
+				boolean left = parent instanceof Join join && join.getLeftArg() == operand;
+				optimizeInNewScope(operand, Set.of());
+				if (parent instanceof Join join) {
+					TupleExpr replacement = left ? join.getLeftArg() : join.getRightArg();
+					if (replacement != operand) {
+						// A scoped join can be rebuilt in its own frame. Both lists must refer to the retained
+						// replacement, since the detached original's children already belong to the new tree.
+						if (optimized == priority) {
+							optimized = new ArrayList<>(priority);
+						}
+						optimized.set(i, replacement);
+						for (int j = 0; j < joinArgs.size(); j++) {
+							if (joinArgs.get(j) == operand) {
+								joinArgs.set(j, replacement);
+								break;
+							}
+						}
+					}
+				}
+			}
+			return optimized;
 		}
 
 		private void optimizeInNewScope(TupleExpr operand, Set<String> probeKeys) {

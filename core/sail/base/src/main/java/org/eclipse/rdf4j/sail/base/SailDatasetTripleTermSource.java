@@ -104,6 +104,11 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 		return hasStableStatementRelation();
 	}
 
+	@Override
+	public SailDatasetTripleTermSource scopeJoinOrderingOwner() {
+		return hasStableStatementRelation() ? this : null;
+	}
+
 	/** Whether this adapter certifies a stable statement relation and graph catalog for its whole dataset. */
 	@InternalUseOnly
 	public final boolean hasStableStatementRelation() {

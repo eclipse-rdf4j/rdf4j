@@ -69,6 +69,7 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
@@ -82,6 +83,7 @@ import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
@@ -93,6 +95,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
@@ -111,6 +114,126 @@ class GraphRestrictionJoinTest {
 	private static final IRI PREDICATE = iri("p");
 	private static final String FAILING_SERVICE = "SERVICE <urn:gbj:remote> { ?s :p ?o }";
 	private static final String CONTROLLED_SERVICE_FAILURE = "failure in the original GRAPH operand";
+
+	@Test
+	void scopedSubselectProbesExportedKeyWhileKeepingHiddenBindingLocal() {
+		IRI selected = iri("selected");
+		IRI outside = iri("outside");
+		RecordingTripleSource source = witnessedSource(List.of(), IntStream.range(0, 100)
+				.mapToObj(i -> VF.createStatement(i == 0 ? selected : iri("decoy" + i), PREDICATE, iri("inside")))
+				.toList());
+		String driver = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) }";
+		String receiver = "{ SELECT DISTINCT ?s WHERE { ?s :p ?hidden } }";
+		BindingSet expected = row(Map.of("s", selected, "hidden", outside));
+		for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO))
+					.containsExactly(expected, expected);
+			assertThat(source.accesses).isNotEmpty().allMatch(access -> selected.equals(access.subject()));
+			assertThat(source.statementRows).isBetween(1L, 2L);
+		}
+	}
+
+	@Test
+	void reversingAPreparedJoinPreservesTheInvocationSeenByItsDependentArm() {
+		IRI a = iri("a");
+		IRI inside = iri("inside");
+		IRI q = iri("q");
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(a, PREDICATE, iri("hidden")), VF.createStatement(a, q, inside)));
+		var parsed = (QueryRoot) parse("*", "{ SELECT DISTINCT ?s { ?s :p ?hidden } } ?s :q ?z");
+		// A public algebra caller may prepare this join without the enclosing SELECT projection.
+		var root = new QueryRoot(((Projection) parsed.getArg()).getArg().clone());
+		var join = (Join) root.getArg();
+		join.getLeftArg().setResultSizeEstimate(128);
+		join.getRightArg().setResultSizeEstimate(1);
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		var empty = EmptyBindingSet.getInstance();
+		var presentNull = new QueryBindingSet();
+		presentNull.setBinding("z", null);
+		var expected = row(Map.of("s", a, "z", inside));
+		new ScopeChangeOptimizer(strategy, source).optimize(root, null, empty);
+		var prepared = strategy.precompile(root);
+		for (BindingSet invocation : List.of(empty, row(Map.of("z", iri("outside"))), presentNull, empty)) {
+			source.resetObservations();
+			try (var rows = prepared.evaluate(invocation)) {
+				assertThat(QueryResults.asList(rows)).containsExactly(expected);
+			}
+			assertThat(source.accesses.getFirst().predicate()).isEqualTo(invocation == empty ? q : PREDICATE);
+			// The projection drops caller-only z. Its dependent arm must obtain z from the original statement.
+			assertThat(source.accesses).filteredOn(access -> q.equals(access.predicate()))
+					.isNotEmpty()
+					.allMatch(access -> access.object() == null);
+		}
+	}
+
+	@Test
+	void mostlyUnboundDriversReadTheScopedRelationOnce() {
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(iri("selected"), PREDICATE, iri("one")),
+				VF.createStatement(iri("decoy"), PREDICATE, iri("two"))));
+		String driver = "VALUES ?s { UNDEF UNDEF UNDEF :selected }";
+		String receiver = "{ SELECT DISTINCT ?s { ?s :p ?o } }";
+		for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+			source.resetObservations();
+			var rows = optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO);
+			assertThat(rows).hasSize(7);
+			assertThat(rows.stream().filter(row -> iri("selected").equals(row.getValue("s")))).hasSize(4);
+			assertThat(source.accesses).containsExactly(new Access(null, PREDICATE, null, List.of()));
+		}
+	}
+
+	@Test
+	void receivingEvaluatorMustOwnTheScopeCertificate() {
+		IRI selected = iri("selected");
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(selected, PREDICATE, iri("one")),
+				VF.createStatement(iri("decoy"), PREDICATE, iri("two"))));
+		var stats = new EvaluationStatistics();
+		var owner = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		var other = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		String body = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) } "
+				+ "{ SELECT DISTINCT ?s { ?s :p ?hidden } }";
+		var expression = owner.optimize(parse("*", body), stats, EmptyBindingSet.getInstance());
+		var expected = row(Map.of("s", selected, "hidden", iri("outside")));
+		assertThat(evaluate(other, expression, EmptyBindingSet.getInstance())).containsExactly(expected, expected);
+		assertThat(source.accesses).containsExactly(new Access(null, PREDICATE, null, List.of()));
+	}
+
+	@Test
+	void scopedUnionAndOptionalUseTheExportedSubjectInBothOrders() {
+		IRI selected = iri("selected");
+		IRI otherPredicate = iri("other");
+		List<Statement> statements = new ArrayList<>();
+		for (int i = 0; i < 100; i++) {
+			IRI subject = i == 0 ? selected : iri("decoy" + i);
+			statements.add(VF.createStatement(subject, PREDICATE, iri("inside")));
+			statements.add(VF.createStatement(subject, otherPredicate, iri("extra")));
+		}
+		RecordingTripleSource source = witnessedSource(List.of(), statements);
+		String driver = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) }";
+		BindingSet expected = row(Map.of("s", selected, "hidden", iri("outside")));
+		var receivers = Map.of(
+				"{ SELECT ?s { { ?s :p ?hidden } UNION { ?s :other ?hidden } } }", 4,
+				"{ SELECT ?s { ?s :p ?hidden OPTIONAL { ?s :other ?extra } } }", 2,
+				"{ { ?s :p :inside } UNION { ?s :other :extra } }", 4,
+				"{ ?s :p :inside OPTIONAL { ?s :other :extra } }", 2);
+		receivers.forEach((receiver, expectedSize) -> {
+			for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+				source.resetObservations();
+				var statistics = new EvaluationStatistics();
+				var strategy = new DefaultEvaluationStrategy(source, null, null, 0, statistics);
+				var empty = EmptyBindingSet.getInstance();
+				var plan = ScopeChangeOptimizer.optimizeForEmptyInput(strategy, parse("*", query), statistics, empty,
+						source, () -> true);
+				assertThat(evaluate(strategy, plan, empty)).as(query).containsOnly(expected).hasSize(expectedSize);
+				assertThat(source.accesses).as(query)
+						.isNotEmpty()
+						.allMatch(access -> selected.equals(access.subject()));
+				assertThat(source.statementRows).as(query).isBetween(2L, 4L);
+			}
+		});
+	}
 
 	@Test
 	void fixedGraphJoinBindsActualSubjectAtStatementAccess() {
@@ -1597,6 +1720,11 @@ class GraphRestrictionJoinTest {
 
 	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {
 		return new RecordingTripleSource(contexts, statements) {
+			@Override
+			public RecordingTripleSource scopeJoinOrderingOwner() {
+				return this;
+			}
+
 			@Override
 			public boolean statementContextsWitnessGraphMembership() {
 				return true;
