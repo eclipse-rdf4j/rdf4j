@@ -42,8 +42,7 @@ import jakarta.servlet.http.HttpServletResponse;
 /**
  * Lists the named graphs in name order. With {@code counts=true} it answers {@code context, statements} for each graph
  * and, last and without a context, the default graph; or {@code counts-timed-out} when counting takes longer than 60
- * seconds. Listing the graphs has the same limit, and requests for the same counts at the same time share
- * one count.
+ * seconds. Listing the graphs has the same limit, and requests for the same counts at the same time share one count.
  * <p>
  * An LMDB repository counts every graph with two queries that ask the store to cache their results until its next
  * write, so that showing the page again is answered from the cache. Any other repository counts the size of each
