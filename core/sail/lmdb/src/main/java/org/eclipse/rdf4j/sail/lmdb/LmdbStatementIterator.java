@@ -85,20 +85,8 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	private Value cachedPredicate1;
 	private Value cachedPredicate2;
 
-	// Ordered-scan state used to honor advisory seek hints; order == null means hints are ignored.
-	private final StatementOrder order;
-	private final int orderIdx;
-	private final long matchSubj;
-	private final long matchPred;
-	private final long matchObj;
-	private final long matchContext;
-	private final boolean seekEnabled;
-	private long lastFetchedOrderId = LmdbValue.UNKNOWN_ID;
-	private Value lastSeekTarget;
-	private int seekCalls;
-	private boolean hasMaxId;
-	private long maxId;
-	private boolean maxIdInclusive;
+	// Unordered statement lookups never use advisory seek bounds.
+	private final OrderedScan ordering;
 
 	private ValueStoreRevision cachedRevision;
 	private ValueResolutionScope cachedExposure;
@@ -156,13 +144,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	LmdbStatementIterator(RecordIterator recordIt, ValueStore valueStore, ValueStore.ReadSnapshot readSnapshot,
 			Resource subj, IRI pred, Value obj, Resource context, StatementOrder order,
 			long matchSubj, long matchPred, long matchObj, long matchContext) {
-		this.order = order;
-		this.orderIdx = orderIdx(order);
-		this.matchSubj = matchSubj;
-		this.matchPred = matchPred;
-		this.matchObj = matchObj;
-		this.matchContext = matchContext;
-		this.seekEnabled = order != null && Boolean.parseBoolean(System.getProperty(SEEK_ENABLED_PROPERTY, "true"));
+		this.ordering = order == null ? null : new OrderedScan(order, matchSubj, matchPred, matchObj, matchContext);
 		this.recordIt = recordIt;
 		this.recordGeneration = recordIt.cancellationGeneration();
 		this.valueStore = valueStore;
@@ -185,21 +167,42 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 		this.contextVersion = semanticVersion(this.context);
 	}
 
-	private static int orderIdx(StatementOrder order) {
-		if (order == null) {
-			return -1;
+	private static final class OrderedScan {
+		private final int orderIndex;
+		private final long matchSubj;
+		private final long matchPred;
+		private final long matchObj;
+		private final long matchContext;
+		private final boolean seekEnabled;
+		private long lastFetchedOrderId = LmdbValue.UNKNOWN_ID;
+		private Value lastSeekTarget;
+		private int seekCalls;
+		private boolean hasMaxId;
+		private long maxId;
+		private boolean maxIdInclusive;
+
+		private OrderedScan(StatementOrder order, long matchSubj, long matchPred, long matchObj, long matchContext) {
+			this.orderIndex = orderIndex(order);
+			this.matchSubj = matchSubj;
+			this.matchPred = matchPred;
+			this.matchObj = matchObj;
+			this.matchContext = matchContext;
+			this.seekEnabled = Boolean.parseBoolean(System.getProperty(SEEK_ENABLED_PROPERTY, "true"));
 		}
-		switch (order) {
-		case S:
-			return TripleIndex.SUBJ_IDX;
-		case P:
-			return TripleIndex.PRED_IDX;
-		case O:
-			return TripleIndex.OBJ_IDX;
-		case C:
-			return TripleIndex.CONTEXT_IDX;
-		default:
-			throw new IllegalArgumentException("Unknown statement order: " + order);
+
+		private static int orderIndex(StatementOrder order) {
+			switch (order) {
+			case S:
+				return TripleIndex.SUBJ_IDX;
+			case P:
+				return TripleIndex.PRED_IDX;
+			case O:
+				return TripleIndex.OBJ_IDX;
+			case C:
+				return TripleIndex.CONTEXT_IDX;
+			default:
+				throw new IllegalArgumentException("Unknown statement order: " + order);
+			}
 		}
 	}
 
@@ -227,7 +230,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 
 	@Override
 	public IntSupplier bufferedRowsSource() {
-		if (getClass() != LmdbStatementIterator.class || order != null || !stableIds) {
+		if (getClass() != LmdbStatementIterator.class || ordering != null || !stableIds) {
 			return null;
 		}
 		return recordIt::bufferedRows;
@@ -258,17 +261,17 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 					}
 				}
 			}
-			if (order != null) {
+			if (ordering != null) {
 				// the quad array is a reused buffer, so the order component must be copied out
-				long orderId = quad[orderIdx];
-				if (hasMaxId) {
-					int compareToMax = Long.compareUnsigned(orderId, maxId);
-					if (compareToMax > 0 || (compareToMax == 0 && !maxIdInclusive)) {
+				long orderId = quad[ordering.orderIndex];
+				if (ordering.hasMaxId) {
+					int compareToMax = Long.compareUnsigned(orderId, ordering.maxId);
+					if (compareToMax > 0 || (compareToMax == 0 && !ordering.maxIdInclusive)) {
 						// the caller declared elements beyond the max bound unusable: report exhaustion
 						return null;
 					}
 				}
-				lastFetchedOrderId = orderId;
+				ordering.lastFetchedOrderId = orderId;
 			}
 
 			if (stableIds) {
@@ -331,7 +334,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	@Override
 	public void deferStatementFields(StatementFieldSelection.Demand demand) {
 		deferStatementFields(demand.deferredFields());
-		if (order == null) {
+		if (ordering == null) {
 			sameTermFields = demand.sameTermFields();
 		}
 	}
@@ -346,7 +349,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	}
 
 	void deferStatementFields(int fields) {
-		if (order == null) {
+		if (ordering == null) {
 			deferredStatementFields = fields;
 		}
 	}
@@ -629,7 +632,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 			return;
 		}
 		checkCancellation();
-		if (!seekEnabled) {
+		if (ordering == null || !ordering.seekEnabled) {
 			return;
 		}
 
@@ -637,9 +640,9 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 			try {
 				long id = readSnapshot == null ? valueStore.getId(maxValue) : valueStore.getId(readSnapshot, maxValue);
 				if (id != LmdbValue.UNKNOWN_ID) {
-					hasMaxId = true;
-					maxId = id;
-					maxIdInclusive = maxInclusive;
+					ordering.hasMaxId = true;
+					ordering.maxId = id;
+					ordering.maxIdInclusive = maxInclusive;
 				}
 			} catch (IOException e) {
 				// advisory hint: an unresolvable max bound is simply not applied
@@ -653,14 +656,14 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 
 		// LMDB decides whether an actual cursor seek is worth it: only after the same minimum bound has been
 		// hinted SEEK_MIN_CALLS times does the lag justify a MDB_SET_RANGE plus target resolution.
-		if (minValue == lastSeekTarget || minValue.equals(lastSeekTarget)) {
-			seekCalls++;
-			if (seekCalls < SEEK_MIN_CALLS) {
+		if (minValue == ordering.lastSeekTarget || minValue.equals(ordering.lastSeekTarget)) {
+			ordering.seekCalls++;
+			if (ordering.seekCalls < SEEK_MIN_CALLS) {
 				return;
 			}
 		} else {
-			lastSeekTarget = minValue;
-			seekCalls = 1;
+			ordering.lastSeekTarget = minValue;
+			ordering.seekCalls = 1;
 			return;
 		}
 
@@ -675,23 +678,24 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 				// incrementing cannot wrap
 				targetId++;
 			}
-			if (lastFetchedOrderId != LmdbValue.UNKNOWN_ID
-					&& Long.compareUnsigned(lastFetchedOrderId, targetId) >= 0) {
+			if (ordering.lastFetchedOrderId != LmdbValue.UNKNOWN_ID
+					&& Long.compareUnsigned(ordering.lastFetchedOrderId, targetId) >= 0) {
 				// seekForward requires targets that do not precede the current position
 				return;
 			}
 
 			// bound match ids (which may be negative as signed longs for inlined values) are kept verbatim;
 			// only unbound fields become 0, the minimal key component
-			long subj = orderIdx == TripleIndex.SUBJ_IDX ? targetId : boundOrZero(matchSubj);
-			long pred = orderIdx == TripleIndex.PRED_IDX ? targetId : boundOrZero(matchPred);
-			long obj = orderIdx == TripleIndex.OBJ_IDX ? targetId : boundOrZero(matchObj);
-			long context = orderIdx == TripleIndex.CONTEXT_IDX ? targetId : boundOrZero(matchContext);
+			long subj = ordering.orderIndex == TripleIndex.SUBJ_IDX ? targetId : boundOrZero(ordering.matchSubj);
+			long pred = ordering.orderIndex == TripleIndex.PRED_IDX ? targetId : boundOrZero(ordering.matchPred);
+			long obj = ordering.orderIndex == TripleIndex.OBJ_IDX ? targetId : boundOrZero(ordering.matchObj);
+			long context = ordering.orderIndex == TripleIndex.CONTEXT_IDX ? targetId
+					: boundOrZero(ordering.matchContext);
 
 			if (recordIt.seekForward(subj, pred, obj, context)) {
 				// require a fresh miss run before the next seek
-				lastSeekTarget = null;
-				seekCalls = 0;
+				ordering.lastSeekTarget = null;
+				ordering.seekCalls = 0;
 			}
 			checkCancellation();
 		} catch (IOException e) {
@@ -708,7 +712,7 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 
 	@Override
 	public boolean supportsSeek() {
-		return seekEnabled && !isClosed();
+		return ordering != null && ordering.seekEnabled && !isClosed();
 	}
 
 	@Override
