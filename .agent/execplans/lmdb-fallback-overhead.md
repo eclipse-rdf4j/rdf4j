@@ -47,6 +47,10 @@ Two balanced pairs of fresh JVMs compared `fcef900358` directly to the overhead 
 
 The separate physical trace on the 4,096-award fixture matched both plan fingerprints and every measured access counter. Its 181-node plan contains 18 left joins, 10 inner joins and 30 statement patterns. Each version opened 45,330 logical statement cursors and performed 54,601 range seeks and 56,374 next operations. The optimized plan and join-plan fingerprints also matched on the full 200,000-award fixture. The comparisons and per-fork timing logs are in `physical-comparison.txt`, `full-plan-comparison.txt`, `branch-match-count` and `branch-match-terms` under `/private/tmp/rdf4j-procurement-079.nSpQZD/plan-probe`.
 
-The original measured branch and its per-fix history remain reachable. Individual overhead commits can be compared by building adjacent revisions in separate directories. Record the full module verification at its exact split revision once complete.
+An isolated full verification at `57cfddcd2f` passed 4,731 evaluator tests (two skipped), 13,778 LMDB unit tests (42 skipped), and 162 LMDB integration tests (107 skipped), all with zero failures and errors. The compact binding suite passed 15 tests, the legacy MapDB checks passed two, and the MapDB3 checks passed 15. Reports and Maven commands are under `/private/tmp/rdf4j-analytics-integrated-verification.JMUBwg`.
+
+The integrated `0e094ac332` to `57cfddcd2f` Q8 and selective checks also matched on optimized plan, typed rows and physical work. The warmed post-commit Q8 recording attributed about 2.07 GB of sampled allocations to staging arrays for raw statement records, compared with about 23 MB for a temporary heap byte buffer in key encoding. The physical audit found 3,057,508 fresh raw cursors and 582,226 expansions to a 64-row staging buffer. Investigate whether the first or last refill needs that space before changing the storage. The recording and controls are under `/private/tmp/rdf4j-q8-bound-overhead.v2BsFo/exact`.
+
+The original measured branch and its per-fix history remain reachable. Individual overhead commits can be compared by building adjacent revisions in separate directories.
 
 This plan was created at the branch split to measure same-plan improvements independently from physical query planning.
