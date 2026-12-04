@@ -1421,7 +1421,9 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 	}
 
 	private static class StringBuilderCollector implements AggregateCollector {
-		private StringBuilder concatenated;
+		private CharSequence concatenated;
+		private String second;
+		private String pendingSeparator;
 		private final ValueFactory vf;
 
 		public StringBuilderCollector(ValueFactory vf) {
@@ -1429,12 +1431,40 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			this.vf = vf;
 		}
 
+		private void append(String separator, Value value) {
+			CharSequence contents = concatenated;
+			if (contents instanceof StringBuilder builder) {
+				builder.append(separator).append(value.stringValue());
+			} else if (contents == null) {
+				concatenated = String.valueOf(value.stringValue());
+			} else if (second == null) {
+				second = String.valueOf(value.stringValue());
+				pendingSeparator = separator;
+			} else {
+				// Groups with a third term resume incremental appends with the default builder capacity.
+				StringBuilder builder = new StringBuilder().append((String) contents)
+						.append(pendingSeparator)
+						.append(second);
+				concatenated = builder;
+				second = null;
+				pendingSeparator = null;
+				builder.append(separator).append(value.stringValue());
+			}
+		}
+
 		@Override
 		public Value getFinalValue() throws ValueExprEvaluationException {
-			if (concatenated == null || concatenated.length() == 0) {
-				return vf.createLiteral("");
+			CharSequence contents = concatenated;
+			if (contents instanceof String first) {
+				if (second == null) {
+					return vf.createLiteral(first.isEmpty() ? "" : new String(first));
+				}
+				if (first.isEmpty() && second.isEmpty() && "".equals(pendingSeparator)) {
+					return vf.createLiteral("");
+				}
+				return vf.createLiteral(first + pendingSeparator + second);
 			}
-			return vf.createLiteral(concatenated.toString());
+			return vf.createLiteral(contents == null || contents.isEmpty() ? "" : contents.toString());
 		}
 	}
 
@@ -1458,12 +1488,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				throws QueryEvaluationException {
 			Value v = evaluate(s);
 			if (v != null && distinctValue.test(v)) {
-				if (collector.concatenated == null) {
-					collector.concatenated = new StringBuilder();
-				} else {
-					collector.concatenated.append(separator);
-				}
-				collector.concatenated.append(v.stringValue());
+				collector.append(separator, v);
 			}
 		}
 	}
