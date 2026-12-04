@@ -37,6 +37,9 @@ export const MANY_CARDS_CARD_VIEW_FROM_ZOOM = 0.25;
  */
 export const CARD_VIEW_NODE_LIMIT = 2000;
 
+/** Whether a graph of `drawnNodes` nodes shows cards once zoomed in. */
+export const cardsWhenZoomedIn = (drawnNodes: number) => drawnNodes <= CARD_VIEW_NODE_LIMIT;
+
 /** The zoom below which a graph of `drawnNodes` nodes is dots. */
 export const dotViewBelowZoom = (drawnNodes: number) =>
   drawnNodes > FAR_CARD_NODE_LIMIT ? MANY_CARDS_DOT_VIEW_BELOW_ZOOM : DOT_VIEW_BELOW_ZOOM;
@@ -65,7 +68,7 @@ export type CanvasView = {
  * its nodes stand in a temporary strip, and thousands of cards would be mounted only to be moved.
  */
 export function canvasDotView({ previous, zoom, drawnNodes, hold, awaitingLayout }: CanvasView): boolean {
-  if (drawnNodes > CARD_VIEW_NODE_LIMIT) return true;
+  if (!cardsWhenZoomedIn(drawnNodes)) return true;
   if (awaitingLayout && drawnNodes >= LARGE_GRAPH_NODES) return true;
   return hold ? previous : dotViewFor(previous, zoom, drawnNodes);
 }

@@ -113,7 +113,7 @@ import {
 } from "./graph-viewport";
 import { canvasDotView, dotViewBelowZoom } from "./graph-canvas-mode.ts";
 import { COMMUNITY_REGION_MARGIN, cachedCommunities, communityRegions, placeRegionNames, regionOutline, type CommunityCache } from "./graph-community-regions.ts";
-import { CARD_CULL_NODES, boxInWindow, linkInWindow, rectContains, viewWorldRect } from "./graph-card-window.ts";
+import { CARD_CULL_NODES, boxInWindow, curveInWindow, rectContains, viewWorldRect } from "./graph-card-window.ts";
 import {
   sparqlNodeId,
   sparqlTermFromNodeId,
@@ -5228,11 +5228,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                 {shownGraph.edges.map((edge) => {
                   const curve = edgeCurves.get(edge.id);
                   if (!curve) return null;
-                  if (cardWindow) {
-                    const source = drawnNodeById.get(edge.source), target = drawnNodeById.get(edge.target);
-                    if (source && target && !linkInWindow({ x: source.x ?? 0, y: source.y ?? 0 },
-                      { x: target.x ?? 0, y: target.y ?? 0 }, cardWindow)) return null;
-                  }
+                  if (cardWindow && !curveInWindow(curve, cardWindow)) return null;
                   const touchesActive = edgeTouchesResource(edge, activeNodeId);
                   const touchesSelection = hasSelectionCriteria && (selectedNodeIds.has(edge.sourceRow?.memberId ?? edge.source) || selectedNodeIds.has(edge.targetRow?.memberId ?? edge.target));
                   const onPath = Boolean(pathHighlight?.edgeIds.has(edge.id));

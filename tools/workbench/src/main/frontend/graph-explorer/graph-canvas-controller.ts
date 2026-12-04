@@ -16,6 +16,7 @@ import { nodeVisual } from "./graph-visuals.ts";
 import { IndexedGraphGl } from "./graph-indexed-gl.ts";
 import { GRAPH_WIDTH, GRAPH_HEIGHT } from "./graph-config.ts";
 import { DOUBLE_TAP_DELAY } from "./explorer-config.ts";
+import { CARD_VIEW_NODE_LIMIT, cardsWhenZoomedIn } from "./graph-canvas-mode.ts";
 import { collectionSummary } from "./collection-presentation.ts";
 import { cachedCommunities, communityRegions, withinHull, type CommunityCache, type CommunityRegion, type DrawnCommunities } from "./graph-community-regions.ts";
 import { BUNDLE_SEGMENTS, edgePathBundles, writeBundleCurve } from "./graph-edge-path-bundling.ts";
@@ -59,7 +60,14 @@ export type LargeGraphProps = {
 
 /** The note in the corner of the large canvas. */
 export function largeGraphHint(nodes: number, arranging: boolean) {
-  return `${nodes.toLocaleString()} nodes · ${arranging ? "Arranging…" : "Zoom in for cards"}`;
+  const hint = arranging ? "Arranging…" : cardsWhenZoomedIn(nodes) ? "Zoom in for cards" : "Zoom in or select a node for labels";
+  return `${nodes.toLocaleString()} nodes · ${hint}`;
+}
+/** What zooming does, for the canvas's accessible name. A graph too large for cards (graph-canvas-mode.ts) says so. */
+export function largeGraphZoomInstruction(nodes: number, zoomOnScroll?: boolean) {
+  return `${zoomOnScroll ? "Scroll" : "Pinch"} to zoom; ${cardsWhenZoomedIn(nodes)
+    ? "zoomed in, the nodes are cards"
+    : `a graph of more than ${CARD_VIEW_NODE_LIMIT.toLocaleString()} nodes stays dots at every zoom`}.`;
 }
 /**
  * Up to this many links, a link between two communities is drawn along a path of other links where it has a short

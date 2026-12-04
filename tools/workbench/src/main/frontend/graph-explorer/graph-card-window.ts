@@ -15,7 +15,7 @@
  * at any zoom that shows cards.
  */
 import { GRAPH_HEIGHT, GRAPH_WIDTH } from "./graph-config.ts";
-import type { GraphBox, GraphTransform, PointerPosition } from "./graph-types.ts";
+import type { EdgeCurve, GraphBox, GraphTransform } from "./graph-types.ts";
 
 /** From this many drawn nodes the cards outside the window are left out. Below it every card is in the document. */
 export const CARD_CULL_NODES = 500;
@@ -48,12 +48,21 @@ export function boxInWindow(box: GraphBox, window: WorldRect) {
 }
 
 /**
- * Whether a link between two points can show in the window: the box of its ends meets it. A link that only passes
- * the window's corner is kept too, which costs one path and never drops a link that is visible.
+ * Whether a link as it is drawn can show in the window: the box of its ends, its control point and the corners of its
+ * route meets it. A curve lies within that box, so no link that is visible is dropped: not a self-loop beside a card
+ * that is itself out of view, nor a link bent into the view between two cards outside it. A link that only passes
+ * the window's corner is kept too, which costs one path.
  */
-export function linkInWindow(a: PointerPosition, b: PointerPosition, window: WorldRect) {
-  return Math.max(a.x, b.x) >= window.minX && Math.min(a.x, b.x) <= window.maxX &&
-    Math.max(a.y, b.y) >= window.minY && Math.min(a.y, b.y) <= window.maxY;
+export function curveInWindow(curve: EdgeCurve, window: WorldRect) {
+  let minX = Math.min(curve.start.x, curve.control.x, curve.end.x), maxX = Math.max(curve.start.x, curve.control.x, curve.end.x);
+  let minY = Math.min(curve.start.y, curve.control.y, curve.end.y), maxY = Math.max(curve.start.y, curve.control.y, curve.end.y);
+  for (const point of curve.points ?? []) {
+    minX = Math.min(minX, point.x);
+    maxX = Math.max(maxX, point.x);
+    minY = Math.min(minY, point.y);
+    maxY = Math.max(maxY, point.y);
+  }
+  return maxX >= window.minX && minX <= window.maxX && maxY >= window.minY && minY <= window.maxY;
 }
 
 /** Whether `inner` lies within `outer`: a view still inside the window that was drawn needs no new one. */
