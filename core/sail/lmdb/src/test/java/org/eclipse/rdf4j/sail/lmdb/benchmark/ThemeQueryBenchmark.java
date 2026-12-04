@@ -321,14 +321,7 @@ public class ThemeQueryBenchmark {
 //				}
 //				System.out.println(connection.size() + " statements in store after setup");
 //			}
-			try (SailRepositoryConnection connection = repository.getConnection()) {
-				System.out.println("### Optimized Query ###");
-				Explanation explain = prepareBenchmarkQuery(connection).explain(Explanation.Level.Optimized);
-				System.out.println(explain);
-				TupleExpr tupleExpr = (TupleExpr) explain.tupleExpr();
-				System.out.println(new TupleExprIRRenderer().render(tupleExpr));
-				System.out.println();
-			}
+
 		} catch (IOException | RuntimeException | Error e) {
 			try {
 				if (repository != null) {
