@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -158,6 +159,11 @@ public class LmdbNativeLegacyLanguageTagStoreTest {
 
 	@Test
 	public void langProjectsLowercaseForBothLegacySpellings() {
+		repository.shutDown();
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc").setTripleTermIndexes("spoc,cspo")
+				.setNativeEvaluationEnabled(true);
+		config.setLangTagCase(LangTagCase.LOWERCASE);
+		repository = new SailRepository(new LmdbStore(dataDir, config));
 		String query = "PREFIX ex: <" + EX + ">\n"
 				+ "SELECT ?label (LANG(?label) AS ?tag) WHERE { ?s ex:label ?label }";
 		assertAll(() -> assertLangProjection(query, false), () -> assertLangProjection(query, true));
