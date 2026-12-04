@@ -199,6 +199,11 @@ public interface QueryEvaluationContext {
 		}
 
 		@Override
+		public boolean hasTransparentBinding(String name) {
+			return getClass() == Minimal.class;
+		}
+
+		@Override
 		public Comparator<Value> getComparator() {
 			return comparator;
 		}
@@ -328,6 +333,26 @@ public interface QueryEvaluationContext {
 	 */
 	@InternalUseOnly
 	default boolean canOmitUnusedStatementBindings() {
+		return false;
+	}
+
+	/**
+	 * Identifies a factory that creates independent mutable rows and copies its own rows without changing their
+	 * bindings. The factory and its prepared accessors must neither expose nor retain the row. Consuming a row in place
+	 * also requires a producer that hands off an unexposed row from this factory.
+	 */
+	@InternalUseOnly
+	default QueryEvaluationContext freshBindingSetFactory() {
+		return null;
+	}
+
+	/**
+	 * Certifies direct reads and writes of this binding. Writes preserve the RDF term and boundness, and omitting
+	 * intermediate writes has no observable side effects. Contexts with custom binding policy remain on the ordinary
+	 * path unless they can make the same guarantee for this name.
+	 */
+	@InternalUseOnly
+	default boolean hasTransparentBinding(String name) {
 		return false;
 	}
 

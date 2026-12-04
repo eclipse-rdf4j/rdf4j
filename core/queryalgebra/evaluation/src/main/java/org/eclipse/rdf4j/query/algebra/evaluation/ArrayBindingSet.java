@@ -198,7 +198,8 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 			}
 		}
 		if (sharedSortedBindingNamesCache != null) {
-			this.activeBindingMask = toCopy.bindingNames == names ? toCopy.activeBindingMask
+			this.activeBindingMask = toCopy.bindingNames == names && toCopy.sharedSortedBindingNamesCache != null
+					? toCopy.activeBindingMask
 					: calculateActiveBindingMask();
 		}
 		assert !this.empty || size() == 0;
@@ -413,24 +414,35 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 	/** Bulk row construction using the exact layout and write policy of an evaluation context. */
 	@InternalUseOnly
 	public static final class IndexedLayout {
+		private static final int[] NO_DISCARDED_SLOTS = new int[0];
+
 		private final ArrayBindingSet template;
 		private final UnaryOperator<Value> capture;
 		private final Supplier<Object> replayOwnership;
+		private final boolean callbackFreeOwnership;
 
 		public IndexedLayout(ArrayBindingSet template) {
-			this(template, null, null);
+			this(template, null, null, false);
 		}
 
 		private IndexedLayout(ArrayBindingSet template, UnaryOperator<Value> capture,
-				Supplier<Object> replayOwnership) {
+				Supplier<Object> replayOwnership, boolean callbackFreeOwnership) {
 			this.template = template;
 			this.capture = capture;
 			this.replayOwnership = replayOwnership;
+			this.callbackFreeOwnership = callbackFreeOwnership;
 		}
 
 		/** A second capture layer must use the normal context setters to retain their composition. */
 		public IndexedLayout withCapture(UnaryOperator<Value> capture, Supplier<Object> replayOwnership) {
-			return this.capture == null ? new IndexedLayout(template, capture, replayOwnership) : null;
+			return this.capture == null ? new IndexedLayout(template, capture, replayOwnership, false) : null;
+		}
+
+		/** Uses the typed provider's callback-free replay token without changing the capture policy. */
+		@InternalUseOnly
+		public IndexedLayout withOwnedCapture(UnaryOperator<Value> capture, OwnedValueCapturer owner) {
+			return this.capture == null ? new IndexedLayout(template, capture, owner::replayOwnershipToken, true)
+					: null;
 		}
 
 		private boolean recognizesReplayOwner(Object owner) {
@@ -484,7 +496,7 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 
 		/** Maps slots in projection order to distinct target slots, or returns null for an incompatible input row. */
 		public ArrayBindingSet project(BindingSet row, int[] sources, int[] targets) {
-			return project(row, sources, targets, false);
+			return project(row, sources, targets, null);
 		}
 
 		/**
@@ -492,16 +504,78 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		 * the ordinary capture function remains necessary even when the existing container can be reused.
 		 */
 		public ArrayBindingSet projectOwnedIdentity(BindingSet row, int[] sources) {
-			return project(row, sources, sources, true);
+			return project(row, sources, sources, NO_DISCARDED_SLOTS);
 		}
 
-		private ArrayBindingSet project(BindingSet row, int[] sources, int[] targets, boolean ownsIdentityRow) {
+		/**
+		 * Prepares an identity projection that takes ownership of its input and removes any unselected slots. The
+		 * compiled projection supplies distinct valid layout indices in projection order.
+		 */
+		public Function<BindingSet, ArrayBindingSet> prepareOwnedIdentityProjection(int[] sources) {
+			boolean[] selected = new boolean[template.values.length];
+			for (int slot : sources) {
+				selected[slot] = true;
+			}
+			int[] discardedSlots = new int[selected.length - sources.length];
+			int discarded = 0;
+			for (int slot = 0; slot < selected.length; slot++) {
+				if (!selected[slot]) {
+					discardedSlots[discarded++] = slot;
+				}
+			}
+			if (callbackFreeOwnership && capture != null && template.sharedSortedBindingNamesCache != null
+					&& selected.length <= Long.SIZE) {
+				long projectionMask = 0;
+				for (int slot : sources) {
+					projectionMask |= 1L << slot;
+				}
+				long selectedSlots = projectionMask;
+				long layoutSlots = selected.length == Long.SIZE ? -1L : (1L << selected.length) - 1;
+				return row -> projectCertifiedIdentity(row, sources, discardedSlots, selectedSlots, layoutSlots);
+			}
+			return row -> project(row, sources, sources, discardedSlots);
+		}
+
+		private ArrayBindingSet projectCertifiedIdentity(BindingSet row, int[] sources, int[] discardedSlots,
+				long selectedSlots, long layoutSlots) {
 			if (!matches(row)) {
 				return null;
 			}
 			ArrayBindingSet source = (ArrayBindingSet) row;
+			long selectedBound = source.activeBindingMask & selectedSlots;
+			if ((selectedBound & ~source.replayOwnedSlots) != 0 || !recognizesReplayOwner(source.replayOwner)) {
+				return projectCompatible(source, sources, sources, discardedSlots);
+			}
+
+			// This exclusive row needs no capture callbacks or assignments to its certified slots. Normalize all
+			// remaining slots, including explicitly unbound ones selected by the projection.
+			Value[] values = source.values;
+			for (long clear = layoutSlots & ~selectedBound; clear != 0; clear &= clear - 1) {
+				int slot = Long.numberOfTrailingZeros(clear);
+				if (values[slot] != null) {
+					if (source.valuesShared) {
+						values = source.writableValues();
+					}
+					values[slot] = null;
+				}
+			}
+			source.clearCache();
+			source.activeBindingMask = selectedBound;
+			source.cachedSize = Long.bitCount(selectedBound);
+			source.empty = selectedBound == 0;
+			source.replayOwnedSlots = 0;
+			source.replayOwner = null;
+			return source;
+		}
+
+		private ArrayBindingSet project(BindingSet row, int[] sources, int[] targets, int[] discardedSlots) {
+			return matches(row) ? projectCompatible((ArrayBindingSet) row, sources, targets, discardedSlots) : null;
+		}
+
+		private ArrayBindingSet projectCompatible(ArrayBindingSet source, int[] sources, int[] targets,
+				int[] discardedSlots) {
 			// A reused container leaves this method as a new row would: with no certified slots.
-			boolean reuse = ownsIdentityRow;
+			boolean reuse = discardedSlots != null;
 			ArrayBindingSet result = reuse ? source
 					: new ArrayBindingSet(template.bindingNames, template.sharedSortedBindingNamesCache);
 			if (reuse) {
@@ -535,6 +609,9 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 				result.activeBindingMask = mask;
 			}
 			if (reuse) {
+				for (int slot : discardedSlots) {
+					result.writableValues()[slot] = null;
+				}
 				result.replayOwnedSlots = 0;
 				result.replayOwner = null;
 			}
@@ -936,6 +1013,21 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 
 	private static boolean isBoundValue(Value value) {
 		return value != null && value != NULL_VALUE;
+	}
+
+	/** Sums the hashes of the ordinary bindings for an internal DISTINCT key. */
+	@InternalUseOnly
+	public int sumBindingHashes() {
+		int hash = 0;
+		for (int slot = 0; slot < values.length; slot++) {
+			Value value = values[slot];
+			if (isBoundValue(value)) {
+				String name = bindingNames[slot];
+				assert name != null : "name must not be null";
+				hash += name.hashCode() ^ value.hashCode();
+			}
+		}
+		return hash;
 	}
 
 	@Override

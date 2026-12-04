@@ -27,6 +27,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -111,9 +112,50 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 	public record PrefixRun(byte[] representativeKey, long entries) {
 	}
 
+	/** Caller-owned storage for a prefix run that will be consumed before the next write to this holder. */
+	@InternalUseOnly
+	public static final class PrefixRunBuffer {
+		private ByteBuffer key;
+		private long entries;
+
+		byte[] storage(int keyLength) {
+			if (key == null || keyLength > key.capacity()) {
+				key = ByteBuffer.allocate(keyLength);
+			}
+			return key.array();
+		}
+
+		void complete(int keyLength, long entries) {
+			key.clear().limit(keyLength);
+			this.entries = entries;
+		}
+
+		/** Readable from position zero to the exact key length after a successful pull. */
+		public ByteBuffer key() {
+			return key;
+		}
+
+		public long entries() {
+			return entries;
+		}
+	}
+
 	/** Thread-confined monotone cursor borrowing its creating ReadView's pinned snapshot. */
 	public interface ExactPrefixCursor extends AutoCloseable {
 		PrefixRun next() throws IOException;
+
+		/** Reads a run into scratch storage. The caller may consume the contents when this method returns true. */
+		@InternalUseOnly
+		default boolean nextInto(PrefixRunBuffer destination) throws IOException {
+			PrefixRun run = next();
+			if (run == null) {
+				return false;
+			}
+			byte[] key = run.representativeKey();
+			System.arraycopy(key, 0, destination.storage(key.length), 0, key.length);
+			destination.complete(key.length, run.entries());
+			return true;
+		}
 
 		ExactWork work();
 
@@ -343,6 +385,12 @@ public final class LmdbPageCardinalityEstimator implements Closeable {
 				public PrefixRun next() throws IOException {
 					openSnapshot();
 					return cursor.next();
+				}
+
+				@Override
+				public boolean nextInto(PrefixRunBuffer destination) throws IOException {
+					openSnapshot();
+					return cursor.nextInto(destination);
 				}
 
 				@Override
