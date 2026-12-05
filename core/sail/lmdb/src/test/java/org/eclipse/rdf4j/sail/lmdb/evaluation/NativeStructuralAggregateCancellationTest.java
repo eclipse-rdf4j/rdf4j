@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -608,7 +609,7 @@ class NativeStructuralAggregateCancellationTest {
 							new LmdbNativePredicatePlaneGroups.Channel("count",
 									LmdbNativePredicatePlaneGroups.ChannelKind.ROWS) },
 					LmdbNativePredicatePlaneGroups.NAMESPACE_CLASSIFIER, 1 << TripleIndex.PRED_IDX, strategy, null,
-					null);
+					new QueryEvaluationContext.Minimal(null));
 		}
 
 		LmdbPrefixRunCursor cursor() throws IOException {

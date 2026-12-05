@@ -498,6 +498,19 @@ public class QueryEvaluationUtility {
 		return FunctionRegistry.getInstance().get(node.getURI());
 	}
 
+	/**
+	 * Certifies an already pinned, exact built-in function for reuse on equal RDF inputs. This proof neither resolves
+	 * an unpinned registry entry nor consults a custom function's effect or determinism callbacks.
+	 */
+	@InternalUseOnly
+	public static boolean isPinnedDeterministicBuiltin(FunctionCall node) {
+		if (!(node instanceof PinnedFunctionCall pinned)) {
+			return false;
+		}
+		Function function = pinned.function;
+		return function != null && DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass());
+	}
+
 	/** The declaration and the implementation used for preparation must come from the same registry lookup. */
 	public static BlankNodeEffects functionEffects(FunctionCall call, Function function) {
 		if (call instanceof PinnedFunctionCall pinned && pinned.function == function && pinned.effects != null) {

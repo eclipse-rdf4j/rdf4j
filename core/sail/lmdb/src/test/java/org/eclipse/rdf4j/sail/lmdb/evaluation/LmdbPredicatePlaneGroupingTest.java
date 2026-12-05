@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -28,6 +29,7 @@ import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlanTestAccess;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.AfterEach;
@@ -140,10 +142,178 @@ public class LmdbPredicatePlaneGroupingTest {
 		}
 	}
 
+	@Test
+	public void ordinaryPredicateRunsWinWithNormalSelection() {
+		LmdbStore store = openRepository(false, "spoc,posc,ospc");
+		assertThat(store.isNativeQueryEngineEnabled()).isTrue();
+		assertThat(store.getDirectAdjacencyReadinessDescription()).isEqualTo("disabled");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI first = factory.createIRI(EX + "a/p1");
+			IRI second = factory.createIRI(EX + "b#p3");
+			IRI graph = factory.createIRI(EX + "graph");
+			Literal object = factory.createLiteral("payload");
+			connection.begin();
+			for (int i = 0; i < 8192; i++) {
+				connection.add(factory.createIRI(EX + "batch/" + i), (i & 1) == 0 ? first : second, object, graph);
+			}
+			connection.commit();
+
+			long opens = LmdbPrefixRunPlanTestAccess.opened();
+			connection.prepareTupleQuery(NAMESPACE_COUNTS).explain(Explanation.Level.Optimized);
+			assertThat(LmdbPrefixRunPlanTestAccess.opened()).as("optimizer-only explanation opens no prefix cursor")
+					.isEqualTo(opens);
+			assertThat(namespaceCounts(connection, NAMESPACE_COUNTS)).containsExactly(EX + "a/=4100=2",
+					EX + "b#=4098=1", EX + "end/=1=1");
+			var plan = connection.prepareTupleQuery(NAMESPACE_COUNTS).explain(Explanation.Level.Telemetry);
+			GenericPlanNode root = plan.toGenericPlanNode();
+			assertThat(findExecutionPath(root))
+					.as("normal native execution of the ordinary predicate runs in %s", plan)
+					.isEqualTo(LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS);
+			assertThat(plan.toString()).contains("strategy: predicatePlaneGroups")
+					.contains("nativePredicateGroupSourceActual=PREDICATE_INDEX_RUNS")
+					.contains("nativePredicateGroupIndexActual=posc")
+					.doesNotContain("PREDICATE_PLANE_METADATA");
+			assertThat(findLongMetric(root, "nativePredicateGroupRunsActual")).isEqualTo(4L);
+			assertThat(findLongMetric(root, "nativePredicateGroupStatementsCountedActual")).isEqualTo(8199L);
+			assertThat(findLongMetric(root, "nativePredicateGroupCostProbeRunsActual")).isEqualTo(4L);
+			assertThat(findLongMetric(root, "nativePredicateGroupCostProbeKeysActual")).isBetween(4L, 8198L);
+		}
+	}
+
+	@Test
+	public void nativeDisabledNamespaceGroupPreservesTypedCounts() {
+		LmdbStore store = openRepository(false, "spoc,posc,ospc", false);
+		assertThat(store.isNativeQueryEngineEnabled()).isFalse();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			long opened = LmdbPrefixRunPlanTestAccess.opened();
+			assertThat(namespaceCounts(connection, NAMESPACE_COUNTS)).containsExactly(EX + "a/=4=2",
+					EX + "b#=2=1", EX + "end/=1=1");
+			assertThat(LmdbPrefixRunPlanTestAccess.opened()).isEqualTo(opened);
+		}
+	}
+
+	@Test
+	public void pricingProbeStopsBeforeConsumingADensePredicateDomain() {
+		openRepository(false, "spoc,posc");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory factory = connection.getValueFactory();
+			IRI subject = factory.createIRI(EX + "dense");
+			Literal object = factory.createLiteral("payload");
+			connection.begin();
+			for (int index = 0; index < 1024; index++) {
+				connection.add(subject, factory.createIRI(EX + "dense/" + index), object);
+			}
+			connection.commit();
+			assertThat(namespaceCounts(connection, NAMESPACE_COUNTS)).containsExactly(EX + "dense/=1024=1024",
+					EX + "a/=4=2", EX + "b#=2=1", EX + "end/=1=1");
+			GenericPlanNode plan = connection.prepareTupleQuery(NAMESPACE_COUNTS)
+					.explain(Explanation.Level.Telemetry)
+					.toGenericPlanNode();
+			assertThat(findLongMetric(plan, "nativePredicateGroupCostProbeRunsActual")).isEqualTo(256L);
+			assertThat(findLongMetric(plan, "nativePredicateGroupCostProbeKeysActual")).isBetween(256L, 1027L);
+		}
+	}
+
+	@Test
+	public void invalidRegexAndReplacementLiteralsNeverPlanTheClassifier() throws InterruptedException {
+		LmdbStore store = openRepository();
+		assertThat(store.awaitDirectAdjacencyReady(60, TimeUnit.SECONDS)).isTrue();
+		assertInvalidRegexAndReplacementLiterals();
+	}
+
+	@Test
+	public void ordinaryIndexRejectsInvalidRegexAndReplacementLiterals() {
+		openRepository(false, "spoc,posc");
+		assertInvalidRegexAndReplacementLiterals();
+	}
+
+	private void assertInvalidRegexAndReplacementLiterals() {
+		List<String> arguments = List.of("\"[^/#]+$\"@en, \"\"", "\"[^/#]+$\", \"\"@en",
+				"\"[^/#]+$\"^^<urn:non-string>, \"\"", "\"[^/#]+$\", \"\"^^<urn:non-string>");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			for (String pair : arguments) {
+				String query = NAMESPACE_COUNTS.replace("\"[^/#]+$\", \"\"", pair);
+				long planningBefore = LmdbNativePredicatePlaneGroups.PLANNED.get();
+				List<BindingSet> rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				assertThat(LmdbNativePredicatePlaneGroups.PLANNED.get() - planningBefore)
+						.as("ill-typed REPLACE arguments %s", pair)
+						.isZero();
+				assertThat(rows).singleElement().satisfies(row -> {
+					assertThat(row.hasBinding("ns")).isFalse();
+					assertThat(longValue(row, "statements")).isEqualTo(7L);
+					assertThat(longValue(row, "predicates")).isEqualTo(4L);
+				});
+			}
+		}
+	}
+
+	@Test
+	public void noPredicateLeadingIndexPreservesTheGenericResult() {
+		openRepository(false, "spoc,ospc");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertThat(namespaceCounts(connection, NAMESPACE_COUNTS)).containsExactly(EX + "a/=4=2", EX + "b#=2=1",
+					EX + "end/=1=1");
+			assertThat(executionPath(connection, NAMESPACE_COUNTS))
+					.isNotEqualTo(LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS);
+		}
+	}
+
+	@Test
+	public void predicateGroupingRespectsApiBindingsAndUncorrelatedNestedProjection() {
+		openRepository(false, "spoc,posc");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery bound = (SailTupleQuery) connection.prepareTupleQuery(NAMESPACE_COUNTS);
+			bound.setBinding("p", connection.getValueFactory().createIRI(EX + "a/p1"));
+			assertThat(QueryResults.asList(bound.evaluate())).singleElement().satisfies(row -> {
+				assertThat(row.getValue("ns").stringValue()).isEqualTo(EX + "a/");
+				assertThat(longValue(row, "statements")).isEqualTo(3L);
+				assertThat(longValue(row, "predicates")).isEqualTo(1L);
+			});
+			String nested = "SELECT ?ns ?statements ?predicates WHERE { VALUES ?p { <urn:outside> } { "
+					+ NAMESPACE_COUNTS + " } } ORDER BY DESC(?statements) ?ns";
+			assertThat(namespaceCounts(connection, nested)).containsExactly(EX + "a/=4=2", EX + "b#=2=1",
+					EX + "end/=1=1");
+		}
+	}
+
+	@Test
+	public void predicateGroupingDoesNotReplaceVolatileExpressions() {
+		openRepository(false, "spoc,posc");
+		String volatileQuery = NAMESPACE_COUNTS.replace("REPLACE(STR(?p), \"[^/#]+$\", \"\")",
+				"IF(RAND() >= 0, REPLACE(STR(?p), \"[^/#]+$\", \"\"), \"\")");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			assertThat(namespaceCounts(connection, volatileQuery)).containsExactly(EX + "a/=4=2", EX + "b#=2=1",
+					EX + "end/=1=1");
+			assertThat(executionPath(connection, volatileQuery))
+					.isNotEqualTo(LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS);
+		}
+	}
+
+	private static List<String> namespaceCounts(SailRepositoryConnection connection, String query) {
+		List<String> result = new ArrayList<>();
+		for (BindingSet row : QueryResults.asList(connection.prepareTupleQuery(query).evaluate())) {
+			assertThat(((Literal) row.getValue("ns")).getDatatype()).isEqualTo(XSD.STRING);
+			assertThat(((Literal) row.getValue("statements")).getDatatype()).isEqualTo(XSD.INTEGER);
+			assertThat(((Literal) row.getValue("predicates")).getDatatype()).isEqualTo(XSD.INTEGER);
+			result.add(row.getValue("ns").stringValue() + "=" + longValue(row, "statements") + "="
+					+ longValue(row, "predicates"));
+		}
+		return result;
+	}
+
 	private LmdbStore openRepository() {
+		return openRepository(true, "spoc,posc,ospc");
+	}
+
+	private LmdbStore openRepository(boolean adjacency, String indexes) {
+		return openRepository(adjacency, indexes, true);
+	}
+
+	private LmdbStore openRepository(boolean adjacency, String indexes, boolean nativeEnabled) {
 		LmdbStore store = new LmdbStore(dataDir,
-				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
-						.setDirectAdjacencyEnabled(true));
+				new LmdbStoreConfig(indexes).setNativeEvaluationEnabled(nativeEnabled)
+						.setDirectAdjacencyEnabled(adjacency));
 		repository = new SailRepository(store);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory vf = connection.getValueFactory();
@@ -194,6 +364,22 @@ public class LmdbPredicatePlaneGroupingTest {
 				String childPath = findExecutionPath(child);
 				if (childPath != null) {
 					return childPath;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static Long findLongMetric(GenericPlanNode node, String metric) {
+		Long value = node.getLongMetricActual(metric);
+		if (value != null) {
+			return value;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				Long childValue = findLongMetric(child, metric);
+				if (childValue != null) {
+					return childValue;
 				}
 			}
 		}

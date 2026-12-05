@@ -31,9 +31,7 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -71,7 +69,6 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
-import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -1131,92 +1128,33 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 	/**
 	 * Recognizes a single unrestricted pattern grouped by the ANALYTICS predicate-namespace expression. Every supported
-	 * aggregate channel is reducible from one authoritative predicate-plane row, so no statement or fiber is decoded.
+	 * aggregate channel is reducible from one counted predicate run, either from adjacency metadata or a leading
+	 * predicate index. The reducer needs only the predicate identity and its exact statement multiplicity.
 	 */
 	private QueryEvaluationStep tryPredicatePlaneGroups(Group group, TupleExpr originalExpr) {
-		if (group.getGroupBindingNames().size() != 1 || group.getGroupElements().isEmpty()
-				|| !(group.getArg() instanceof Extension)) {
+		LmdbPredicateNamespaceGroup shape = LmdbPredicateNamespaceGroup.match(group);
+		if (shape == null
+				|| compileContextConstraint(shape.pattern(), context.getDataset()) != ContextConstraint.UNRESTRICTED) {
 			return null;
 		}
-		String keyName = group.getGroupBindingNames().iterator().next();
-		Extension extension = (Extension) group.getArg();
-		if (extension.getElements().size() != 1 || !extension.getElements().get(0).getName().equals(keyName)
-				|| !(extension.getArg() instanceof StatementPattern)) {
+		LmdbPrefixRunPlan plan = LmdbNativePredicatePlaneGroups.plan(source);
+		if (plan == null) {
 			return null;
 		}
-		StatementPattern pattern = (StatementPattern) extension.getArg();
-		if (pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
-				|| compileContextConstraint(pattern, context.getDataset()) != ContextConstraint.UNRESTRICTED) {
-			return null;
+		var elements = group.getGroupElements();
+		var channels = new LmdbNativePredicatePlaneGroups.Channel[elements.size()];
+		for (int index = 0; index < channels.length; index++) {
+			GroupElem element = elements.get(index);
+			var kind = element.getOperator().isDistinct()
+					? LmdbNativePredicatePlaneGroups.ChannelKind.DISTINCT_PREDICATES
+					: LmdbNativePredicatePlaneGroups.ChannelKind.ROWS;
+			channels[index] = new LmdbNativePredicatePlaneGroups.Channel(element.getName(), kind);
 		}
-		Var subject = pattern.getSubjectVar();
-		Var predicate = pattern.getPredicateVar();
-		Var object = pattern.getObjectVar();
-		if (subject.hasValue() || predicate.hasValue() || object.hasValue()
-				|| subject.getName().equals(predicate.getName()) || subject.getName().equals(object.getName())
-				|| predicate.getName().equals(object.getName())
-				|| !isPredicateNamespaceExpression(extension.getElements().get(0).getExpr(), predicate.getName())) {
-			return null;
-		}
-
-		java.util.HashSet<String> patternNames = new java.util.HashSet<>();
-		patternNames.add(subject.getName());
-		patternNames.add(predicate.getName());
-		patternNames.add(object.getName());
-		LmdbNativePredicatePlaneGroups.Channel[] channels = new LmdbNativePredicatePlaneGroups.Channel[group
-				.getGroupElements()
-				.size()];
-		for (int i = 0; i < channels.length; i++) {
-			GroupElem elem = group.getGroupElements().get(i);
-			if (!(elem.getOperator() instanceof Count)) {
-				return null;
-			}
-			Count count = (Count) elem.getOperator();
-			LmdbNativePredicatePlaneGroups.ChannelKind kind;
-			if (count.isDistinct()) {
-				if (!(count.getArg() instanceof Var)
-						|| !((Var) count.getArg()).getName().equals(predicate.getName())) {
-					return null;
-				}
-				kind = LmdbNativePredicatePlaneGroups.ChannelKind.DISTINCT_PREDICATES;
-			} else {
-				if (count.getArg() != null && (!(count.getArg() instanceof Var)
-						|| !patternNames.contains(((Var) count.getArg()).getName()))) {
-					return null;
-				}
-				kind = LmdbNativePredicatePlaneGroups.ChannelKind.ROWS;
-			}
-			channels[i] = new LmdbNativePredicatePlaneGroups.Channel(elem.getName(), kind);
-		}
-		LmdbPrefixRunPlan plan = source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN, UNKNOWN, UNKNOWN,
-				UNKNOWN);
-		if (plan == null || !plan.usesAdjacency()) {
-			return null;
-		}
-		return new LmdbNativePredicatePlaneGroups(source, plan, keyName, channels,
+		StatementPattern pattern = shape.pattern();
+		return new LmdbNativePredicatePlaneGroups(source, plan, shape.keyName(), channels,
 				LmdbNativePredicatePlaneGroups.NAMESPACE_CLASSIFIER,
-				strategy.valuePositionMasks(pattern).getOrDefault(predicate.getName(), 0), strategy, originalExpr,
-				context);
-	}
-
-	private static boolean isPredicateNamespaceExpression(ValueExpr expression, String predicateName) {
-		if (!(expression instanceof FunctionCall)) {
-			return false;
-		}
-		FunctionCall call = (FunctionCall) expression;
-		if (LmdbNativeFunctionLibrary.entry(call) == null || !FN.REPLACE.stringValue().equals(call.getURI())
-				|| call.getArgs().size() != 3
-				|| !(call.getArgs().get(0) instanceof Str)
-				|| !(((Str) call.getArgs().get(0)).getArg() instanceof Var)
-				|| !((Var) ((Str) call.getArgs().get(0)).getArg()).getName().equals(predicateName)) {
-			return false;
-		}
-		return literalLabel(call.getArgs().get(1), "[^/#]+$") && literalLabel(call.getArgs().get(2), "");
-	}
-
-	private static boolean literalLabel(ValueExpr expression, String expected) {
-		return expression instanceof ValueConstant && ((ValueConstant) expression).getValue() instanceof Literal
-				&& ((Literal) ((ValueConstant) expression).getValue()).getLabel().equals(expected);
+				strategy.valuePositionMasks(pattern).getOrDefault(pattern.getPredicateVar().getName(), 0),
+				strategy, originalExpr, context);
 	}
 
 	/**

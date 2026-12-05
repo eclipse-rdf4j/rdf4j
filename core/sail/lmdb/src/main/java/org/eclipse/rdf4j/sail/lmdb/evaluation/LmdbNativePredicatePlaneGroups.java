@@ -12,6 +12,9 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.DECODED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INTERPRETED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -26,6 +29,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
@@ -34,13 +38,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * Plane-grain grouping for a deterministic predicate classifier. One authoritative predicate-plane row supplies its
- * predicate id and bag cardinality; the predicate is decoded and classified once regardless of the number of quads in
- * that plane. Output-group state is the only cardinality-dependent scratch.
+ * Grouping over exact predicate multiplicities for a deterministic predicate classifier. Adjacency plane metadata or a
+ * leading predicate index supplies the predicate id and its bag cardinality. The predicate is decoded and classified
+ * once per run. Output-group state is the only cardinality-dependent scratch.
  */
 @Experimental
 final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative {
 	private static final int PLANE_BATCH_CAPACITY = 256;
+	private static final int COST_PROBE_KEY_BUDGET = 32 * 1024;
 
 	static final AtomicLong PLANNED = new AtomicLong();
 	static final AtomicLong RUNS = new AtomicLong();
@@ -80,6 +85,7 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 	private final NativeValuePositionAnalysis valuePositions;
 	private final TupleExpr originalExpr;
 	private final QueryEvaluationContext context;
+	private final LmdbNativeRuntimePlan.Invocation runtimePlan;
 	private QueryEvaluationStep genericStep;
 
 	LmdbNativePredicatePlaneGroups(NativeLmdbQuerySource source, LmdbPrefixRunPlan plan, String groupBindingName,
@@ -96,13 +102,15 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 		this.valuePositions = strategy.valuePositionSnapshot();
 		this.originalExpr = originalExpr;
 		this.context = context;
+		runtimePlan = null;
 		PLANNED.incrementAndGet();
 	}
 
-	private LmdbNativePredicatePlaneGroups(LmdbNativePredicatePlaneGroups original, NativeLmdbQuerySource source) {
-		this.source = source;
+	private LmdbNativePredicatePlaneGroups(LmdbNativePredicatePlaneGroups original, RowState row,
+			LmdbPrefixRunPlan plan) {
+		source = row.source;
 		predicatePositionMask = original.predicatePositionMask;
-		plan = original.plan;
+		this.plan = plan;
 		groupBindingName = original.groupBindingName;
 		channels = original.channels;
 		classifier = original.classifier;
@@ -110,14 +118,127 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 		valuePositions = original.valuePositions;
 		originalExpr = original.originalExpr;
 		context = original.context;
+		runtimePlan = row.runtimePlan;
+	}
+
+	static LmdbPrefixRunPlan plan(NativeLmdbQuerySource source) {
+		return LmdbAdjacencyRootCounter.hasCanonicalBacking(source)
+				? source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN)
+				: null;
 	}
 
 	@Override
 	public Prepared prepare(RowState row) throws IOException {
-		LmdbNativePredicatePlaneGroups bound = new LmdbNativePredicatePlaneGroups(this, row.source);
+		row.cancellation.check();
+		LmdbPrefixRunPlan runPlan = null;
+		if (row.boundMask() == 0L && acceptsBindings(row.base)) {
+			runPlan = row.source == source ? plan : plan(row.source);
+		}
+		if (runPlan == null) {
+			return NativeAggregateAlternative.unpriced(row, LmdbNativeWork.UNKNOWN, originalExpr,
+					LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS,
+					(bindings, owner) -> NativeAggregateAlternative.decline(originalExpr,
+							LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS,
+							"predicate run scope or source unavailable"));
+		}
+		LmdbNativePredicatePlaneGroups bound = new LmdbNativePredicatePlaneGroups(this, row, runPlan);
+		if (!runPlan.usesAdjacency()) {
+			return bound.new PreparedIndexRuns(row);
+		}
 		return NativeAggregateAlternative.unpriced(row, bound.estimateWork(row.source), originalExpr,
 				LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS,
 				(bindings, owner) -> bound.evaluate(bindings, owner, true));
+	}
+
+	private final class PreparedIndexRuns implements Prepared {
+		private final long evaluationId;
+		private final NativeAggregatePhysicalPlan.Work work;
+
+		PreparedIndexRuns(RowState row) throws IOException {
+			evaluationId = row.cancellation.evaluationId();
+			var profile = source.pinnedLmdbSweepProfile();
+			row.cancellation.check();
+			if (profile == null) {
+				work = null;
+				return;
+			}
+			long entries = profile.entries();
+			long knownRuns = entries > PLANE_BATCH_CAPACITY && !LmdbNativeStrategyPreview.active()
+					? countSmallPredicateDomain(row.cancellation)
+					: -1L;
+			// Without a complete domain witness, the full statement count still bounds the reducer's input.
+			double runs = knownRuns >= 0L ? knownRuns : entries;
+			double minimum = knownRuns >= 0L ? knownRuns : entries > 0L ? 1D : 0D;
+			var indexWork = LmdbNativeCostVector.builder()
+					// The counted cursor can visit only headers and boundaries, or count a pinned ordinary sweep.
+					// Charge one sequential key visit per statement as the estimate without asserting a page total.
+					.add(SCANNED_ROW, minimum, entries, Double.POSITIVE_INFINITY)
+					.add(DECODED_ROW, minimum, runs, runs)
+					.add(INTERPRETED_ROW, minimum, runs, runs)
+					.build();
+			var input = new NativeAggregateCostQuotes.Input(runs, 0D, 0D, 0D, 0D, minimum, runs, indexWork);
+			work = new NativeAggregatePhysicalPlan.Work(input, LmdbNativeCostVector.zero());
+		}
+
+		@Override
+		public LmdbNativeWork estimateWork() {
+			return LmdbNativeWork.UNKNOWN;
+		}
+
+		@Override
+		public NativeAggregatePhysicalPlan.Retention retention() {
+			return NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS;
+		}
+
+		@Override
+		public NativeAggregatePhysicalPlan.Work quote(RowState row) {
+			return row.source == source && row.cancellation.evaluationId() == evaluationId ? work : null;
+		}
+
+		@Override
+		public String properties() {
+			return "PREDICATE_INDEX_RUNS[index=" + plan.index() + "]";
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
+			owner.check();
+			if (owner.evaluationId() != evaluationId) {
+				return NativeAggregateAlternative.decline(originalExpr,
+						LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS, "native lexical invocation changed");
+			}
+			return LmdbNativePredicatePlaneGroups.this.evaluate(bindings, owner, true);
+		}
+	}
+
+	/** Prices the reducer with a complete domain only if one batch of skipped runs reaches the snapshot's end. */
+	private long countSmallPredicateDomain(NativeCancellationToken cancellation) throws IOException {
+		long visited = 0L;
+		long examined = 0L;
+		boolean complete = false;
+		try (LmdbPrefixRunCursor cursor = source.prefixRuns(plan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, false, null,
+				NativeLmdbQuerySource.captureCursorCancellation(cancellation))) {
+			if (cursor != null) {
+				// A distinct ordinary advance examines at most two fixed-size raw batches per member index before
+				// seeking beyond a long run. Cap cumulative raw keys as well as the number of advances.
+				while (visited < PLANE_BATCH_CAPACITY && examined >= 0L && examined < COST_PROBE_KEY_BUDGET) {
+					cancellation.check();
+					boolean next = cursor.next();
+					examined = cursor.getSourceRowsScannedActual();
+					if (!next) {
+						complete = true;
+						break;
+					}
+					visited++;
+				}
+			}
+		}
+		cancellation.check();
+		LmdbNativeExplain.addRuntimeMetric(originalExpr, "nativePredicateGroupCostProbeRunsActual", visited);
+		if (examined >= 0L) {
+			LmdbNativeExplain.addRuntimeMetric(originalExpr, "nativePredicateGroupCostProbeKeysActual", examined);
+		}
+		return complete ? visited : -1L;
 	}
 
 	@Override
@@ -142,10 +263,15 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 		return evaluate(bindings, owner, false);
 	}
 
+	private boolean acceptsBindings(BindingSet bindings) {
+		return bindings.isEmpty() && GraphFrameBindings.from(bindings) == GraphFrameBindings.EMPTY
+				&& context.getActiveGraph() == null;
+	}
+
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner, boolean exact) {
 		NativeCancellationToken cancellation = new NativeCancellationToken(owner);
 		cancellation.check();
-		if (!bindings.isEmpty()) {
+		if (!acceptsBindings(bindings)) {
 			return exact ? NativeAggregateAlternative.decline(originalExpr,
 					LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS, "native predicate-plane input is correlated")
 					: NativeExecutionContextCarrier.forEvaluation(genericStep().evaluate(bindings), source);
@@ -162,15 +288,21 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 
 	private CloseableIteration<BindingSet> evaluateUnmeasured(BindingSet bindings,
 			NativeCancellationToken cancellation, boolean exact) {
-		LmdbAdjacencyOptimizationTelemetry telemetry = LmdbAdjacencyOptimizationTelemetry.create(originalExpr,
-				LmdbAdjacencyOptimizationTelemetry.Grain.PLANE,
-				LmdbAdjacencyOptimizationTelemetry.Direction.BOTH);
+		LmdbAdjacencyOptimizationTelemetry telemetry = plan.usesAdjacency()
+				? LmdbAdjacencyOptimizationTelemetry.create(originalExpr,
+						LmdbAdjacencyOptimizationTelemetry.Grain.PLANE,
+						LmdbAdjacencyOptimizationTelemetry.Direction.BOTH)
+				: null;
 		if (telemetry != null) {
 			telemetry.trackPayloadDecodes();
 		}
+		IndexRunTelemetry indexTelemetry = !plan.usesAdjacency()
+				&& LmdbNativeExplain.runtimeTelemetryEnabled(originalExpr)
+						? new IndexRunTelemetry()
+						: null;
 		NativeStructuralCounts groups;
 		try {
-			groups = collectGroups(telemetry, cancellation);
+			groups = collectGroups(telemetry, indexTelemetry, cancellation);
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
 		}
@@ -193,6 +325,12 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 			if (telemetry != null) {
 				telemetry.publish(originalExpr);
 			}
+			if (indexTelemetry != null) {
+				indexTelemetry.publish(originalExpr, plan.index().toString());
+			}
+			if (runtimePlan != null) {
+				runtimePlan.activate(LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS, new SlotPlan[0]);
+			}
 			LmdbNativeExplain.recordExecutionPath(originalExpr, LmdbNativeAttemptMetrics.PATH_PREDICATE_PLANE_GROUPS);
 			return NativeResultSteps.rdf(rows);
 		} catch (Throwable failure) {
@@ -202,14 +340,19 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 	}
 
 	private NativeStructuralCounts collectGroups(LmdbAdjacencyOptimizationTelemetry telemetry,
+			IndexRunTelemetry indexTelemetry,
 			NativeCancellationToken cancellation) throws IOException {
 		cancellation.check();
 		NativeStructuralCounts groups = new NativeStructuralCounts(source, cancellation, channels.length, false);
 		boolean transferred = false;
 		Throwable primary = null;
+		boolean adjacency = plan.usesAdjacency();
+		NativeLmdbQuerySource.AdjacencyAccessObserver observer = runtimePlan == null ? null
+				: runtimePlan.adjacencyAccessAt("Predicate namespace grouping");
 		try {
 			try (KernelRuntime.AggregateMemory workspace = KernelRuntime.AggregateMemory.forLedger(groups.ledger());
-					LmdbPrefixRunCursor cursor = source.prefixRuns(plan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, true, null,
+					LmdbPrefixRunCursor cursor = source.prefixRuns(plan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, true,
+							observer,
 							NativeLmdbQuerySource.captureCursorCancellation(cancellation))) {
 				if (cursor == null) {
 					return null;
@@ -219,9 +362,15 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 				PlaneBatch batch = new PlaneBatch(PLANE_BATCH_CAPACITY);
 				long[] contributions = new long[channels.length];
 				while (fill(cursor, batch, cancellation)) {
+					if (adjacency) {
+						PLANES.addAndGet(batch.size());
+					}
 					if (telemetry != null) {
 						telemetry.planesVisited(batch.size());
 						telemetry.planeMetadataReads(batch.size());
+					}
+					if (indexTelemetry != null) {
+						indexTelemetry.count(batch);
 					}
 					consume(batch, groups, contributions, cancellation);
 				}
@@ -245,6 +394,25 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 		}
 	}
 
+	private static final class IndexRunTelemetry {
+		private long runs;
+		private long statements;
+
+		void count(PlaneBatch batch) {
+			runs += batch.size();
+			for (int lane = 0; lane < batch.size(); lane++) {
+				statements += batch.quadCounts()[lane];
+			}
+		}
+
+		void publish(TupleExpr target, String index) {
+			LmdbNativeExplain.setRuntimeMetric(target, "nativePredicateGroupSourceActual", "PREDICATE_INDEX_RUNS");
+			LmdbNativeExplain.setRuntimeMetric(target, "nativePredicateGroupIndexActual", index);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativePredicateGroupRunsActual", runs);
+			LmdbNativeExplain.addRuntimeMetric(target, "nativePredicateGroupStatementsCountedActual", statements);
+		}
+	}
+
 	private static boolean fill(LmdbPrefixRunCursor cursor, PlaneBatch batch, NativeCancellationToken cancellation)
 			throws IOException {
 		batch.clear();
@@ -255,7 +423,6 @@ final class LmdbNativePredicatePlaneGroups implements NativeAggregateAlternative
 		cancellation.check();
 		if (batch.size() != 0) {
 			BATCHES.incrementAndGet();
-			PLANES.addAndGet(batch.size());
 			return true;
 		}
 		return false;
