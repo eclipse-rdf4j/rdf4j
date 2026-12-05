@@ -339,7 +339,7 @@ Format-2 metadata cannot guarantee one stored ID per RDF term. ID-keyed native e
 fallback for these repositories, even when native evaluation is enabled.
 
 Batched RDF additions to existing format-2 repositories continue to use their original encodings and native batch
-writes. The standalone bulk loader publishes a new format-6 repository and requires an empty target; it does not
+writes. The standalone bulk loader publishes a new format-7 repository and requires an empty target; it does not
 replace or upgrade an existing repository in place. These write paths do not depend on the experimental query profile.
 
 A successful standalone bulk load also publishes `config.ttl`, using the final target directory name as its repository
@@ -407,12 +407,12 @@ native database files must not be modified by the callback. Resuming a current l
 publishes configuration with the completed native generation. Older interrupted workspaces without required integrity
 metadata must be restarted from their inputs using a new workspace.
 
-A genuinely new, empty repository uses format 6. It records an older-reader rejection marker and cannot be opened by
-the format-2 implementation, even when optional query optimizations and all three accelerators are disabled. To move
-format-6 data to an older release, export RDF with a format-6-capable reader, then import it into a fresh repository created
-by the older code. A backup of the format-6 directory remains format 6 and cannot be opened by the older reader.
+A new, empty repository uses format 7. Earlier format-2 implementations such as RDF4J 6.1.0 cannot open it, even
+when optional query optimizations and accelerators are disabled. To move the data back to 6.1.0, export RDF using
+RDF4J 6.2 and import it into a fresh repository created with 6.1.0. A native backup preserves the store format and
+cannot be used to downgrade.
 
-Experimental branch formats 3, 4 and 5 are not supported. Export those repositories using the code that created them,
+Experimental branch formats 3 through 6 are not supported. Export those repositories using the code that created them,
 then import into a new repository. Unsupported versions and inconsistent format metadata are rejected before storage
 writers open. Removing or changing format metadata is not a supported conversion.
 
