@@ -957,19 +957,53 @@ public final class BindingSetOrigin implements Serializable {
 	}
 
 	/**
-	 * Whether two origins answer every question alike because they are built alike: the same root object below layers
-	 * that hold the same name set object each. A producer gives every row it emits the one immutable set of its names,
-	 * so the rows of a pipeline meet this without any set being compared by content.
+	 * Whether two origins answer every question alike because they are built alike: layer by layer the same produced
+	 * names, on roots with the same request names, local names and parameter map. A producer gives every row it emits
+	 * the one immutable set of its names and a memo hands out one object per input, so the rows of a pipeline mostly
+	 * meet this by identity; the small name sets are compared by content only where the objects differ.
 	 */
 	private static boolean sameLayers(BindingSetOrigin first, BindingSetOrigin second) {
 		while (first != second) {
-			if (first.parent == null || second.parent == null || first.produced != second.produced) {
+			if (first.parent == null || second.parent == null) {
+				return first.parent == null && second.parent == null && first.parameters == second.parameters
+						&& first.requests.equals(second.requests) && first.locals.equals(second.locals);
+			}
+			if (first.produced != second.produced && !first.produced.equals(second.produced)) {
 				return false;
 			}
 			first = first.parent;
 			second = second.parent;
 		}
 		return true;
+	}
+
+	/**
+	 * The last overlay one operator computed. A join merges rows whose origins are built alike over and over, writing
+	 * the same names, and the overlaid origin is a function of those three; the operator keeps its last answer instead
+	 * of flattening both origins into new name sets for every row it emits. One immutable entry, as in
+	 * {@link ProjectionMemo}.
+	 */
+	public static final class OverlayMemo {
+		private Entry last;
+
+		private record Entry(BindingSetOrigin base, BindingSetOrigin added, Set<String> names,
+				BindingSetOrigin overlaid) {
+		}
+	}
+
+	/** As {@link #overlay(BindingSetOrigin, BindingSetOrigin, Collection)}; {@code memo} belongs to one operator. */
+	public static BindingSetOrigin overlay(BindingSetOrigin base, BindingSetOrigin added, Collection<String> names,
+			OverlayMemo memo) {
+		if (memo == null || names.isEmpty() || !(names instanceof Set<?>)) {
+			return overlay(base, added, names);
+		}
+		OverlayMemo.Entry last = memo.last;
+		if (last == null || !sameLayers(last.base, base) || !sameLayers(last.added, added)
+				|| !last.names.equals(names)) {
+			last = new OverlayMemo.Entry(base, added, Set.copyOf(names), overlay(base, added, names));
+			memo.last = last;
+		}
+		return last.overlaid;
 	}
 
 	/** The emitted mapping decides whether a projection actually bound a parameter name. */

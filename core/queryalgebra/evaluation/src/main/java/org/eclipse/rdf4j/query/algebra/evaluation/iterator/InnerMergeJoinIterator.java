@@ -113,6 +113,8 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 		return rightIter;
 	}
 
+	private final BindingSetOrigin.OverlayMemo originMemo = new BindingSetOrigin.OverlayMemo();
+
 	private BindingSet join(BindingSet left, BindingSet right, boolean createNewBindingSet) {
 		MutableBindingSet joined;
 		if (!createNewBindingSet && left instanceof MutableBindingSet) {
@@ -126,7 +128,7 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 					.addAllAndGetWrittenNames((ArrayBindingSet) unwrappedRight);
 			if (!writtenNames.isEmpty()) {
 				BindingSetOrigin.set(joined, BindingSetOrigin.overlay(BindingSetOrigin.of(left),
-						BindingSetOrigin.of(right), writtenNames));
+						BindingSetOrigin.of(right), writtenNames, originMemo));
 			}
 			return GraphFrameBindings.overlayWrittenMappings(joined, right, writtenNames);
 		}
@@ -140,7 +142,7 @@ public class InnerMergeJoinIterator implements CooperativeCancellation, Closeabl
 		}
 		if (!writtenNames.isEmpty()) {
 			BindingSetOrigin.set(joined, BindingSetOrigin.overlay(BindingSetOrigin.of(left),
-					BindingSetOrigin.of(right), writtenNames));
+					BindingSetOrigin.of(right), writtenNames, originMemo));
 		}
 		return GraphFrameBindings.overlayWrittenMappings(joined, right, writtenNames);
 	}

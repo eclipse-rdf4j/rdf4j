@@ -46,7 +46,7 @@ import com.sun.management.ThreadMXBean;
  * <p>
  * With {@code rdf4j.lmdb.rowprofile.asprof} set to a file prefix, async-profiler samples each query. The class uses
  * only what an LmdbStore of upstream main also has. It runs only when {@code rdf4j.lmdb.rowprofile.out} names the file
- * to append to.
+ * to append to. {@code rdf4j.lmdb.rowprofile.queryFile} names a file with one query text to run instead of the four.
  */
 @EnabledIfSystemProperty(named = "rdf4j.lmdb.rowprofile.out", matches = ".+")
 class LmdbRowCostProfileTest {
@@ -89,7 +89,14 @@ class LmdbRowCostProfileTest {
 			connection.commit();
 			settle(store);
 
-			for (Map.Entry<String, String> query : QUERIES.entrySet()) {
+			Map<String, String> queries = new LinkedHashMap<>(QUERIES);
+			String only = System.getProperty("rdf4j.lmdb.rowprofile.queryFile");
+			if (only != null) {
+				// One query of a campaign table instead of the fixed four.
+				queries.clear();
+				queries.put(Path.of(only).getFileName().toString(), Files.readString(Path.of(only)).trim());
+			}
+			for (Map.Entry<String, String> query : queries.entrySet()) {
 				long resultRows = 0;
 				long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(warmSeconds);
 				while (System.nanoTime() < until) {

@@ -137,6 +137,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 
 	private final IntFunction<List<BindingSet>> mapValueMaker;
 	private final Function<BindingSet, MutableBindingSet> bsMaker;
+	private final BindingSetOrigin.OverlayMemo originMemo = new BindingSetOrigin.OverlayMemo();
 
 	/*--------------*
 	 * Constructors *
@@ -376,7 +377,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 	private MutableBindingSet merge(BindingSet probe, BindingSet buildRow) {
 		boolean hasInheritedBindings = rightBindings != null && !rightBindings.isEmpty();
 		if (!hasInheritedBindings && !buildIsLeft) {
-			return merge(bsMaker.apply(probe), buildRow);
+			return merge(bsMaker.apply(probe), buildRow, originMemo);
 		}
 		MutableBindingSet result = bsMaker.apply(probe);
 		Set<String> addedNames = new HashSet<>();
@@ -399,12 +400,17 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 		}
 		if (!addedNames.isEmpty()) {
 			BindingSetOrigin.set(result, BindingSetOrigin.overlay(BindingSetOrigin.of(probe),
-					BindingSetOrigin.of(buildRow), addedNames));
+					BindingSetOrigin.of(buildRow), addedNames, originMemo));
 		}
 		return GraphFrameBindings.overlayWrittenMappings(result, buildRow, addedNames);
 	}
 
 	static MutableBindingSet merge(MutableBindingSet result, BindingSet candidate) {
+		return merge(result, candidate, null);
+	}
+
+	private static MutableBindingSet merge(MutableBindingSet result, BindingSet candidate,
+			BindingSetOrigin.OverlayMemo originMemo) {
 		Set<String> addedNames = new HashSet<>();
 		for (String name : candidate.getBindingNames()) {
 			if (result.getValue(name) == null) {
@@ -421,7 +427,7 @@ public class HashJoinIteration extends LookAheadIteration<BindingSet> {
 		}
 		if (!addedNames.isEmpty()) {
 			BindingSetOrigin.set(result, BindingSetOrigin.overlay(BindingSetOrigin.of(result),
-					BindingSetOrigin.of(candidate), addedNames));
+					BindingSetOrigin.of(candidate), addedNames, originMemo));
 		}
 		return GraphFrameBindings.overlayWrittenMappings(result, candidate, addedNames);
 	}
