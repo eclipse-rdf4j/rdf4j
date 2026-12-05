@@ -1111,12 +1111,19 @@ public final class PackedPlanCache {
 			removePlan(target);
 			if (entry.query.semanticsCodec().ownsCacheValues()) {
 				PlanEntry admitted = admitEvidence(entry, target);
-				return retainPlan(target, admitted, (byte) 1) ? admitted : entry;
+				while (!retainPlan(target, admitted, (byte) 1)) {
+					if (!makeRoomForPlan(admitted, target)) {
+						return entry;
+					}
+				}
+				return admitted;
 			}
 
-			if (!providerIdentities.tryRetain(entry.retainedIdentity, retainedEvidenceBytes)) {
-				plans[target] = null;
-				return entry;
+			while (!providerIdentities.tryRetain(entry.retainedIdentity, retainedEvidenceBytes)) {
+				if (!makeRoomForPlan(entry, target)) {
+					plans[target] = null;
+					return entry;
+				}
 			}
 			try {
 				PlanEntry admitted = admitEvidence(entry, target);
@@ -1128,6 +1135,64 @@ public final class PackedPlanCache {
 				providerIdentities.release(entry.retainedIdentity);
 				throw failure;
 			}
+		}
+
+		/**
+		 * Frees room for a plan that fits the cache on its own. A query template goes first, which only saves an
+		 * encoding. Then a plan for another revision of the incoming plan's own context: the incoming plan is of the
+		 * revision that requests now carry, so such a plan can only be reached again by a reader of an old snapshot or
+		 * by revalidation, and while it stays it holds the room its successors need. Then the plan asked for least. A
+		 * plan that does not fit an empty cache evicts nothing.
+		 *
+		 * @return false when nothing was evicted
+		 */
+		private boolean makeRoomForPlan(PlanEntry entry, int target) {
+			if (!providerIdentities.fitsAlone(entry.retainedIdentity, entry.evidenceBytes())) {
+				return false;
+			}
+			int coldest = -1;
+			for (int index = 0; index < queries.length; index++) {
+				QueryEntry query = queries[index];
+				if (query != null && query.retainedIdentity != null && (coldest < 0 || Byte
+						.toUnsignedInt(queryFrequencies[index]) < Byte.toUnsignedInt(queryFrequencies[coldest]))) {
+					coldest = index;
+				}
+			}
+			if (coldest >= 0) {
+				providerIdentities.release(queries[coldest].retainedIdentity);
+				queries[coldest] = null;
+				queryFrequencies[coldest] = 0;
+				return true;
+			}
+			coldest = coldestPlan(target, entry.context);
+			if (coldest < 0) {
+				coldest = coldestPlan(target, null);
+			}
+			if (coldest < 0) {
+				return false;
+			}
+			removePlan(coldest);
+			return true;
+		}
+
+		/** The least asked-for plan other than the target slot's; with a context, among its other revisions only. */
+		private int coldestPlan(int target, Context otherRevisionsOf) {
+			int coldest = -1;
+			for (int index = 0; index < plans.length; index++) {
+				PlanEntry retained = plans[index];
+				if (index == target || retained == null) {
+					continue;
+				}
+				if (otherRevisionsOf != null && (retained.context.equals(otherRevisionsOf)
+						|| !retained.context.structurallyMatches(otherRevisionsOf))) {
+					continue;
+				}
+				if (coldest < 0 || Byte.toUnsignedInt(planFrequencies[index]) < Byte
+						.toUnsignedInt(planFrequencies[coldest])) {
+					coldest = index;
+				}
+			}
+			return coldest;
 		}
 
 		private PlanEntry admitEvidence(PlanEntry entry, int target) {

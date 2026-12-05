@@ -86,6 +86,28 @@ public final class PackedProviderIdentityBudget {
 		return true;
 	}
 
+	/**
+	 * Whether the identity would fit this budget if nothing else were retained, beside the given bytes that the same
+	 * cache charges separately. Evicting other owners can make room only for such an identity.
+	 */
+	public synchronized boolean fitsAlone(PackedProviderCacheIdentity identity, long reservedBytes) {
+		if (reservedBytes < 0L || reservedBytes > limit) {
+			return false;
+		}
+		if (identity == null) {
+			return true;
+		}
+		Graph graph = new Graph();
+		if (!identity.accountRetainedMemory(graph)) {
+			return false;
+		}
+		long alone = add(ROOT_BYTES, multiply(16L, graph.objects.size()));
+		for (long objectBytes : graph.objects.values()) {
+			alone = add(alone, add(NODE_BYTES, objectBytes));
+		}
+		return alone <= limit - reservedBytes;
+	}
+
 	public synchronized void release(PackedProviderCacheIdentity identity) {
 		if (identity == null) {
 			return;
