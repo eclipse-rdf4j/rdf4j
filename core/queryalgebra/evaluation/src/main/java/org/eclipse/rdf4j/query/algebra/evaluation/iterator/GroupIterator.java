@@ -719,7 +719,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			}
 			if (nAryFactory.isPresent()) {
 				validateNAryAggregateArity(aggOperator, nAryFactory.get(), argumentCount);
-				return createNAryCustomAggregate(ge, operator, aggOperator, nAryFactory.get());
+				return createNAryCustomAggregate(ge, operator, aggOperator, nAryFactory.get(), argumentCount);
 			}
 			if (unaryFactory.isPresent()) {
 				if (argumentCount != 1) {
@@ -786,7 +786,8 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 	private AggregatePredicateCollectorSupplier<?, ?> createNAryCustomAggregate(GroupElem ge,
 			AggregateOperator operator,
-			AggregateFunctionCall aggOperator, AggregateNAryFunctionFactory factory) {
+			AggregateFunctionCall aggOperator, AggregateNAryFunctionFactory factory,
+			int arity) {
 		Supplier<Predicate<List<Value>>> predicate = createDistinctTupleValueTest(operator);
 		BlankNodeEffects declared = BlankNodeEffects.of(factory);
 		ForeignAggregateInputs foreignInputs = declared.importsForeign() ? new ForeignAggregateInputs() : null;
@@ -796,10 +797,10 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				: (index, bindings) -> foreignInputs.record(
 						QueryExecutionContext.initializeExternalValue(evaluator.apply(index, bindings)));
 		ValueFactory callbackFactory = declared.isEmpty() ? vf : context.blankNodeValueFactory(vf, declared);
-		var function = declared.isEmpty() ? factory.buildFunction(initialize)
-				: factory.buildFunction(initialize, callbackFactory);
-		Supplier<AggregateCollector> collector = declared.isEmpty() ? factory::getCollector
-				: () -> factory.getCollector(callbackFactory);
+		var function = declared.isEmpty() ? factory.buildFunction(arity, initialize)
+				: factory.buildFunction(arity, initialize, callbackFactory);
+		Supplier<AggregateCollector> collector = declared.isEmpty() ? () -> factory.getCollector(arity)
+				: () -> factory.getCollector(arity, callbackFactory);
 		Consumer<BindingSet> prepareInput = foreignInputs == null ? QueryExecutionContext::initializeExternalBindings
 				: foreignInputs::recordBindings;
 		return new AggregatePredicateCollectorSupplier<>((bindings, distinct, state) -> {
