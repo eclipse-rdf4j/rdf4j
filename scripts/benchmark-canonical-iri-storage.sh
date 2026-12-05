@@ -18,7 +18,7 @@ usage() {
 Usage: scripts/benchmark-canonical-iri-storage.sh [options]
 
 By default, builds and verifies the actual 6.1.0 release, the pinned pre-change binary, and the
-current implementation. Measures supported current formats 2/7, then the old format-6 binary
+current implementation. Measures supported current formats 2/7/8, then the old format-6 binary
 in a separate process for dictionary and import comparisons. Current code does not support 6.
 To reuse already built, independent runtimes, supply BOTH classpath files:
 
@@ -65,8 +65,8 @@ if [[ -z ${output_directory} ]]; then
 fi
 mkdir -p "${output_directory}"
 output_directory="$(cd -- "${output_directory}" && pwd)"
-for artifact in environment.json dictionary-current-formats-2-7.csv dictionary-prechange-format-6.csv \
-    imports-prechange-format-6.csv imports-canonical-format-7.csv; do
+for artifact in environment.json dictionary-current-formats-2-7-8.csv dictionary-prechange-format-6.csv \
+    imports-prechange-format-6.csv imports-canonical-format-8.csv; do
     if [[ -e ${output_directory}/${artifact} ]]; then
         echo "Refusing to replace existing benchmark evidence: ${output_directory}/${artifact}" >&2
         exit 2
@@ -175,7 +175,7 @@ metadata = {
     "case_order_seed": "0x43414e4f4e + iteration",
     "force_sync": False, "inline_literals": False, "value_overlay": False,
     "prechange_source_commit": "db572a45a401d9e7284b321efba0adbd6d577e6c",
-    "supported_current_formats": [2, 7],
+    "supported_current_formats": [2, 7, 8],
     "unsupported_prechange_format": 6,
     "matrix_order": ["current dictionary", "format6 dictionary", "format6 imports", "current imports"],
     "producer_source_verification": verification,
@@ -204,9 +204,9 @@ run_matrix() {
         | tee "${run_root}/${filename}.log"
 }
 
-run_matrix current dictionary dictionary-current-formats-2-7
+run_matrix current dictionary dictionary-current-formats-2-7-8
 run_matrix format6 dictionary dictionary-prechange-format-6
 run_matrix format6 imports imports-prechange-format-6
-run_matrix current imports imports-canonical-format-7
+run_matrix current imports imports-canonical-format-8
 echo "Raw measurements: ${output_directory}"
 echo "Immutable runtime jars, separately compiled harnesses, and logs: ${run_root}"

@@ -624,6 +624,7 @@ class LmdbPhysicalWorkPricingRegressionTest {
 				int valuesVisited;
 				try (RowCursor leftCursor = left.open(observedRow)) {
 					assertThat(leftCursor.next()).isTrue();
+					long firstObjectId = observedRow.id(2);
 					assertThat(observedRow.id(0)).isEqualTo(subjectId);
 					assertThat(observedRow.id(3)).isEqualTo(subjectId);
 					leftRows++;
@@ -633,7 +634,8 @@ class LmdbPhysicalWorkPricingRegressionTest {
 						valuesVisited = ((ValuesCursor) valuesCursor).index;
 					}
 					assertThat(leftCursor.next()).isTrue();
-					assertThat(observedRow.id(2)).isEqualTo(otherObjectId);
+					assertThat(List.of(firstObjectId, observedRow.id(2)))
+							.containsExactlyInAnyOrder(matchingObjectId, otherObjectId);
 					assertThat(observedRow.id(3)).isEqualTo(subjectId);
 					leftRows++;
 					assertThat(leftCursor.next()).isFalse();

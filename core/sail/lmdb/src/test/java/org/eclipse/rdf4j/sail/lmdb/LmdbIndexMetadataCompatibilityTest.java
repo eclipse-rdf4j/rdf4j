@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Set;
@@ -83,7 +84,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		}
 		boolean add = true;
 		for (String indexes : new String[] { "posc", "ospc", "cpos,posc", null }) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(indexes));
+			LmdbStore store = openFormatStore(config(indexes));
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -123,7 +124,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		}
 		boolean add = true;
 		for (String indexes : new String[] { "spoc,posc,ospc", "cspo,psoc,spoc", "ospc,posc,spoc" }) {
-			LmdbStore store = new LmdbStore(directory.toFile(), config(null).setTripleIndexes(indexes));
+			LmdbStore store = openFormatStore(config(null).setTripleIndexes(indexes));
 			SailRepository repository = new SailRepository(store);
 			repository.init();
 			try (var connection = repository.getConnection()) {
@@ -168,7 +169,7 @@ class LmdbIndexMetadataCompatibilityTest {
 		var term = factory.createTripleTerm(factory.createIRI("urn:retired-reindex:inner"), predicate,
 				factory.createLiteral("retired triple term"));
 		// Seed a durable retirement record explicitly; ordinary stores retain the async default.
-		LmdbStore store = new LmdbStore(directory.toFile(), config("cspo").setAsyncValueCleanup(false));
+		LmdbStore store = openFormatStore(config("cspo").setAsyncValueCleanup(false));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		// Post-ready maintenance drains retirement records no pinned reader still needs. Let it finish first, or a
@@ -246,7 +247,7 @@ class LmdbIndexMetadataCompatibilityTest {
 	}
 
 	private void writeAndClose(String termIndexes, boolean add) throws Exception {
-		LmdbStore store = new LmdbStore(directory.toFile(), config(termIndexes));
+		LmdbStore store = openFormatStore(config(termIndexes));
 		SailRepository repository = new SailRepository(store);
 		repository.init();
 		var vf = SimpleValueFactory.getInstance();
@@ -266,6 +267,14 @@ class LmdbIndexMetadataCompatibilityTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	private LmdbStore openFormatStore(LmdbStoreConfig config) throws Exception {
+		if (persistedVersion == LmdbStoreFormat.CANONICAL_IRI_VERSION
+				&& !Files.exists(directory.resolve(StoreProperties.FILE_NAME))) {
+			LmdbCompatibilityFixtures.createEmptyOwningGeneration(directory, persistedVersion, config);
+		}
+		return new LmdbStore(directory.toFile(), config);
 	}
 
 	private static void assertTerms(ValueStore values, Set<TripleTerm> expected, String context) throws Exception {

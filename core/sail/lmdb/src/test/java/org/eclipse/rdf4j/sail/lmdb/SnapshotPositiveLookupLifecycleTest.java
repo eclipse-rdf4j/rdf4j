@@ -399,7 +399,7 @@ class SnapshotPositiveLookupLifecycleTest {
 		InspectingStore store = new InspectingStore(directory.toFile(), "spoc,posc,ospc");
 		store.init();
 		try {
-			assertEquals(LmdbStoreFormat.CANONICAL_IRI_VERSION, store.getFormat().getVersion());
+			assertEquals(LmdbStoreFormat.CURRENT_VERSION, store.getFormat().getVersion());
 			LmdbGcTestMaintenance.awaitTrustedReclamationSetup(store);
 			commitStatement(store, SUBJECT, OBJECT);
 			long originalTripleMap = store.triples.mapSizeBytes();
@@ -475,7 +475,7 @@ class SnapshotPositiveLookupLifecycleTest {
 		InspectingStore store = new InspectingStore(directory.toFile());
 		store.init();
 		try {
-			assertEquals(LmdbStoreFormat.CANONICAL_IRI_VERSION, store.getFormat().getVersion());
+			assertEquals(LmdbStoreFormat.CURRENT_VERSION, store.getFormat().getVersion());
 			commitStatement(store, SUBJECT, OBJECT);
 			long originalMap = store.values.mapSizeBytes();
 			try (DirectView view = new DirectView(store.values)) {

@@ -50,7 +50,9 @@ final class BulkLoadWorkspace implements AutoCloseable {
 	 * Version 3 records the persisted store format so older loaders cannot resume canonical-IRI workspaces while
 	 * ignoring their encoding policy. Earlier workspaces produced unsupported stores and cannot be resumed.
 	 */
-	private static final String STATE_VERSION = "3";
+	private static final String CANONICAL_IRI_STATE_VERSION = "3";
+	// Typed namespace IDs change the staged dictionary runs even though the store format remains 8.
+	private static final String STATE_VERSION = "4";
 	private static final String STORE_FORMAT_VERSION_KEY = "store.format.version";
 	private static final String COMPRESSION_KEY = "compression";
 	/**
@@ -217,6 +219,12 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		}
 		if (!Integer.toString(version).equals(encoded) || !LmdbStoreFormat.isSupportedModernVersion(version)) {
 			throw new IOException("Unsupported LMDB bulk-load store format: " + encoded);
+		}
+		String expectedSchema = version == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION
+				? STATE_VERSION
+				: CANONICAL_IRI_STATE_VERSION;
+		if (!expectedSchema.equals(properties.getProperty("version"))) {
+			throw new IOException("Unsupported LMDB bulk-load namespace ID encoding for store format " + version);
 		}
 		return version;
 	}
@@ -689,7 +697,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 			// another state revision: staged records must never be reinterpreted as canonical format-7 output.
 			throw new IOException("Unsupported LMDB bulk-load store format 6 workspace: " + path.getParent());
 		}
-		if (version != null && !STATE_VERSION.equals(version)) {
+		if (version != null && !STATE_VERSION.equals(version) && !CANONICAL_IRI_STATE_VERSION.equals(version)) {
 			throw new IOException("LMDB bulk-load workspace " + path.getParent() + " was created by an incompatible "
 					+ "loader version (state version " + version + ", expected " + STATE_VERSION
 					+ "); discard it with UnfinishedBulkLoad.discard() or delete the directory and load again");

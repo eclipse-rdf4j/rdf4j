@@ -385,7 +385,7 @@ class ValueStoreCheckpointAtomicityTest {
 		// This is the layout emitted by an older writer: two live literals share the datatype, but its durable count is
 		// only one. The namespace count is complete; the deferred constructor exercises the public bulk append contract
 		// directly.
-		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir), config, true);
+		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir).setVersion("7"), config, true);
 		try {
 			bulkStore.appendBulkRecords(bulkRecords(mainRecords), 32, 1L << 20);
 			bulkStore.completeBulkInitialization(config);
@@ -612,7 +612,7 @@ class ValueStoreCheckpointAtomicityTest {
 		ValueStore.BulkRecord[] mainRecords = completeMainRecords(
 				new long[] { namespaceId, datatypeId, valueId }, valueData);
 
-		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir), config, true);
+		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir).setVersion("7"), config, true);
 		try {
 			bulkStore.appendBulkRecords(bulkRecords(mainRecords), 32, 1L << 20);
 			bulkStore.completeBulkInitialization(config);
@@ -663,7 +663,7 @@ class ValueStoreCheckpointAtomicityTest {
 		records.add(new ValueStore.BulkRecord(ValueStoreRecordCodec.idKey(retiredId), retiredData));
 		records.sort((left, right) -> Arrays.compareUnsigned(left.key(), right.key()));
 
-		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir), config, true);
+		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir).setVersion("7"), config, true);
 		try {
 			bulkStore.appendBulkRecords(bulkRecords(records.toArray(ValueStore.BulkRecord[]::new)), 32, 1L << 20);
 			bulkStore.completeBulkInitialization(config);
@@ -730,7 +730,7 @@ class ValueStoreCheckpointAtomicityTest {
 		removeForwardMappings(records, valueData[1], datatypeId);
 		records.sort((left, right) -> Arrays.compareUnsigned(left.key(), right.key()));
 
-		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir), config, true);
+		ValueStore bulkStore = new ValueStore(valuesDir, new StoreProperties(valuesDir).setVersion("7"), config, true);
 		try {
 			bulkStore.appendBulkRecords(bulkRecords(records.toArray(ValueStore.BulkRecord[]::new)), 32, 1L << 20);
 			bulkStore.completeBulkInitialization(config);

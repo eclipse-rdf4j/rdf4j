@@ -23,6 +23,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
@@ -34,16 +35,18 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Actual 6.1.0 assets, not newly created stores relabeled with an old version. The two process tests additionally run
- * the original release when scripts/verify-canonical-iri-compatibility.sh supplies its independently compiled
- * classpath.
+ * Exercises generations created by the original writers. The process tests use the isolated binary classpaths supplied
+ * by scripts/verify-canonical-iri-compatibility.sh.
  */
 class LmdbCanonicalIriCompatibilityTest {
 
 	static final String RELEASE_610_COMMIT = "46a2d41ab16fead609884ee655e26e6baa1ce325";
-	private static final String CLASSPATH_PROPERTY = "rdf4j.lmdb.canonical.compat.classpath.format2";
+	private static final String RELEASE_620_M4_COMMIT = "efe3fa31a79788f50e90f1cba2c54884630e68d4";
+	private static final String CLASSPATH_PROPERTY_PREFIX = "rdf4j.lmdb.canonical.compat.classpath.format";
 
 	@Test
 	void authenticReleaseFixtureRetainsIdsSplitsAndPropertiesAcrossReadWriteReopen(
@@ -73,10 +76,25 @@ class LmdbCanonicalIriCompatibilityTest {
 	@Test
 	void originalReleaseReopensCurrentWritesAndClearWithoutAnyUpgrade(@TempDir Path temporaryDirectory)
 			throws Exception {
-		String classpath = System.getProperty(CLASSPATH_PROPERTY);
-		assumeTrue(classpath != null && !classpath.isBlank(), "Run the pinned-binary compatibility script");
+		String classpath = originalClasspath(2);
 		Path directory = extract(temporaryDirectory);
 		Path manifest = temporaryDirectory.resolve("manifest.properties");
+		verifyAlternatingWriters(classpath, directory, manifest);
+	}
+
+	@Test
+	void formatSevenMilestoneReadsCurrentWritesAndClear(@TempDir Path temporaryDirectory) throws Exception {
+		String classpath = originalClasspath(7);
+		Path directory = temporaryDirectory.resolve("store");
+		Path manifest = temporaryDirectory.resolve("manifest.properties");
+		runOriginal(classpath, "create", directory, manifest, RELEASE_620_M4_COMMIT);
+		Properties metadata = CanonicalIriCompatibilityProcess.load(manifest);
+		assertEquals(RELEASE_620_M4_COMMIT, metadata.getProperty("producer.commit"));
+		assertEquals("7", metadata.getProperty("store.version"));
+		verifyAlternatingWriters(classpath, directory, manifest);
+	}
+
+	private static void verifyAlternatingWriters(String classpath, Path directory, Path manifest) throws Exception {
 		Properties metadata = CanonicalIriCompatibilityProcess.load(manifest);
 		byte[] originalProperties = Files.readAllBytes(directory.resolve("store.properties"));
 		writeWithCurrent(directory, metadata);
@@ -108,11 +126,11 @@ class LmdbCanonicalIriCompatibilityTest {
 		assertArrayEquals(originalProperties, Files.readAllBytes(directory.resolve("store.properties")));
 	}
 
-	@Test
-	void originalReleaseRejectsNewAndInterruptedCanonicalStoresWithoutModifyingThem(
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 7 })
+	void originalWriterRejectsNewAndInterruptedFormatEightWithoutModifyingThem(int originalFormat,
 			@TempDir Path temporaryDirectory) throws Exception {
-		String classpath = System.getProperty(CLASSPATH_PROPERTY);
-		assumeTrue(classpath != null && !classpath.isBlank(), "Run the pinned-binary compatibility script");
+		String classpath = originalClasspath(originalFormat);
 		for (boolean interrupted : List.of(false, true)) {
 			Path directory = temporaryDirectory.resolve(interrupted ? "interrupted" : "completed");
 			SailRepository repository = CanonicalIriCompatibilityProcess.repository(directory, true);
@@ -122,11 +140,10 @@ class LmdbCanonicalIriCompatibilityTest {
 			} finally {
 				repository.shutDown();
 			}
-			assertEquals("7", CanonicalIriCompatibilityProcess.load(directory.resolve("store.properties"))
+			assertEquals("8", CanonicalIriCompatibilityProcess.load(directory.resolve("store.properties"))
 					.getProperty("version"));
 			if (interrupted) {
-				// The distinct marker also protects interrupted canonical generations from historical startup paths.
-				Files.createFile(directory.resolve(".lmdb-initial-import-v7.incomplete"));
+				Files.createFile(directory.resolve(".lmdb-initial-import-v8.incomplete"));
 			}
 			var before = LmdbCompatibilityFixtures.snapshot(directory);
 			runOriginal(classpath, "reject", directory, temporaryDirectory.resolve("unused.properties"));
@@ -171,13 +188,22 @@ class LmdbCanonicalIriCompatibilityTest {
 		}
 	}
 
-	private static void runOriginal(String classpath, String action, Path directory, Path manifest) throws Exception {
+	private static String originalClasspath(int format) {
+		String classpath = System.getProperty(CLASSPATH_PROPERTY_PREFIX + format);
+		assumeTrue(classpath != null && !classpath.isBlank(), "Run the pinned-binary compatibility script for format "
+				+ format);
+		return classpath;
+	}
+
+	private static void runOriginal(String classpath, String action, Path directory, Path manifest, String... extra)
+			throws Exception {
 		Path output = Files.createTempFile(directory.getParent(), "original-" + action + "-", ".log");
-		Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+		List<String> command = new ArrayList<>(List.of(
+				Path.of(System.getProperty("java.home"), "bin", "java").toString(),
 				"-ea", "-cp", classpath, CanonicalIriCompatibilityProcess.class.getName(), action,
-				directory.toString(), manifest.toString()).redirectErrorStream(true)
-						.redirectOutput(output.toFile())
-						.start();
+				directory.toString(), manifest.toString()));
+		command.addAll(List.of(extra));
+		Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
 		try {
 			assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Pinned binary process did not finish: " + output);
 			assertEquals(0, process.exitValue(), () -> readOutput(output));

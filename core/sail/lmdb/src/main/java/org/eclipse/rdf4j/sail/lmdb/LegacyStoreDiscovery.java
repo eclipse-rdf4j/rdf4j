@@ -208,6 +208,11 @@ final class LegacyStoreDiscovery {
 		for (String name : MODERN_VALUE_METADATA_DBS) {
 			openKnownDatabase(stack, valuesTxn, name, valueDatabases, true);
 		}
+		int expectedVersion = parseVersion(properties.getVersion());
+		if (expectedVersion == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION) {
+			// The dictionary owns catalogue recovery, including the case where the derived database is missing.
+			openKnownDatabase(stack, valuesTxn, NamespaceCatalogue.DATABASE_NAME, valueDatabases, false);
+		}
 		openKnownDatabase(stack, valuesTxn, ValueStore.TERM_INDEX_MANIFEST_DATABASE, valueDatabases, true);
 		openKnownDatabase(stack, triplesTxn, "contexts", tripleDatabases, true);
 		openKnownDatabase(stack, triplesTxn, TripleStore.NAMESPACE_DATABASE_NAME, tripleDatabases, true);
@@ -229,9 +234,9 @@ final class LegacyStoreDiscovery {
 		if (schema[0] != 1) {
 			throw new IOException("Unsupported ValueStore retirement metadata schema");
 		}
-		byte[] format = getBoundedValue(valuesTxn, metadata, new byte[] { 3 }, 1, 1);
-		int expectedVersion = parseVersion(properties.getVersion());
-		if (!LmdbStoreFormat.isSupportedModernVersion(expectedVersion) || format[0] != expectedVersion) {
+		byte[] format = getBoundedValue(valuesTxn, metadata, new byte[] { 3 }, 1, 2);
+		if (!LmdbStoreFormat.isSupportedModernVersion(expectedVersion)
+				|| !Arrays.equals(format, RetiredValueIdStore.formatFence(expectedVersion))) {
 			throw new IOException("ValueStore native format fence disagrees with persisted LmdbStore format");
 		}
 		ByteBuffer epoch = ByteBuffer.wrap(getBoundedValue(valuesTxn, metadata, new byte[] { 1 }, 1, 9));
@@ -620,7 +625,8 @@ final class LegacyStoreDiscovery {
 		}
 
 		Set<String> expectedValues = new LinkedHashSet<>(VALUE_METADATA_DBS);
-		if (!legacy && LmdbStoreFormat.isSupportedModernVersion(parseVersion(properties.getVersion()))) {
+		int version = parseVersion(properties.getVersion());
+		if (!legacy && LmdbStoreFormat.isSupportedModernVersion(version)) {
 			expectedValues = new LinkedHashSet<>(MODERN_VALUE_METADATA_DBS);
 		} else if (legacy && retirementQueue != LegacyRetirementQueue.ABSENT) {
 			expectedValues.add("retired_ids");
@@ -628,6 +634,10 @@ final class LegacyStoreDiscovery {
 		}
 		if (valueDatabases.containsKey(ValueStore.TERM_INDEX_MANIFEST_DATABASE)) {
 			expectedValues.add(ValueStore.TERM_INDEX_MANIFEST_DATABASE);
+		}
+		if (version == LmdbStoreFormat.TYPED_NAMESPACE_IDS_VERSION
+				&& valueDatabases.containsKey(NamespaceCatalogue.DATABASE_NAME)) {
+			expectedValues.add(NamespaceCatalogue.DATABASE_NAME);
 		}
 		for (String spec : termIndexes) {
 			expectedValues.add(TripleIndex.nativeDatabaseName("term-" + spec, true));
@@ -795,13 +805,13 @@ final class LegacyStoreDiscovery {
 		byte[] schema = metadataDatabase == null ? null
 				: getOptionalBoundedValue(transaction, metadataDatabase, new byte[] { 2 }, 1);
 		byte[] nativeFormat = metadataDatabase == null ? null
-				: getOptionalBoundedValue(transaction, metadataDatabase, new byte[] { 3 }, 1);
+				: getOptionalBoundedValue(transaction, metadataDatabase, new byte[] { 3 }, 2);
 		if (legacy && nativeFormat != null) {
 			throw new IOException("ValueStore native format fence disagrees with LmdbStore format 2");
 		}
 		int expectedVersion = parseVersion(properties.getVersion());
 		if (!legacy && (!LmdbStoreFormat.isSupportedModernVersion(expectedVersion)
-				|| !Arrays.equals(nativeFormat, new byte[] { (byte) expectedVersion }))) {
+				|| !Arrays.equals(nativeFormat, RetiredValueIdStore.formatFence(expectedVersion)))) {
 			throw new IOException("ValueStore native format fence disagrees with the persisted LmdbStore format");
 		}
 		if (!legacy && !exhaustive) {
@@ -1066,16 +1076,27 @@ final class LegacyStoreDiscovery {
 			case ID_KEY -> validateIdEntry(stack, transaction, mainDatabase, key, value);
 			case HASH_KEY -> validateHashEntry(stack, transaction, mainDatabase, key, value);
 			case HASH_ID_KEY -> validateHashIdEntry(stack, transaction, mainDatabase, key, value);
-			case NEXT_ID_KEY -> {
-				if (format.isLegacy()) {
-					throw new IOException("Format-6 allocation metadata is present in a legacy ValueStore");
-				}
-				ByteBuffer allocation = ByteBuffer.wrap(value);
-				if (key.length != 1 || readCanonicalUnsigned(allocation) <= 0 || allocation.hasRemaining()) {
-					throw new IOException("Malformed ValueStore allocation metadata");
-				}
-			}
+			case NEXT_ID_KEY -> validateAllocationMetadata(key, value);
 			default -> throw new IOException("Unrecognized record in ValueStore main database");
+			}
+		}
+
+		private void validateAllocationMetadata(byte[] key, byte[] value) throws IOException {
+			if (format.isLegacy()) {
+				throw new IOException("Allocation metadata is present in a legacy ValueStore");
+			}
+			if (key.length != 1) {
+				throw new IOException("Malformed ValueStore allocation metadata key");
+			}
+			ByteBuffer allocation = ByteBuffer.wrap(value);
+			if (format.usesTypedNamespaceIds()) {
+				try {
+					NamespaceIdLayout.readAllocationCounters(allocation);
+				} catch (IllegalArgumentException invalid) {
+					throw new IOException("Malformed ValueStore allocation metadata", invalid);
+				}
+			} else if (readCanonicalUnsigned(allocation) <= 0 || allocation.hasRemaining()) {
+				throw new IOException("Malformed ValueStore allocation metadata");
 			}
 		}
 
@@ -1122,7 +1143,7 @@ final class LegacyStoreDiscovery {
 			if (!encoded.hasRemaining() || encoded.get() != ID_KEY) {
 				throw new IOException("Malformed ValueStore collision key");
 			}
-			long id = readCanonicalUnsigned(encoded);
+			long id = decodeIdPayload(encoded);
 			if (encoded.hasRemaining() || value.length != 0) {
 				throw new IOException("Malformed ValueStore collision key");
 			}
@@ -1137,12 +1158,15 @@ final class LegacyStoreDiscovery {
 				byte[] data, boolean requireLive) throws IOException {
 			int idType = ValueIds.getIdType(id);
 			if (id <= 0 || ValueIds.referenceOrdinal(id) <= 0
+					|| idType == ValueIds.T_PTR && format.usesTypedNamespaceIds()
+					|| idType == ValueIds.T_NAMESPACE && (!format.usesTypedNamespaceIds()
+							|| ValueIds.referenceOrdinal(id) > Integer.MAX_VALUE)
 					|| idType == ValueIds.T_CORE_LITERAL && (!format.usesCoreDatatypeLiteralReferences()
 							|| ValueIds.coreDatatypeOfCoreLiteral(id) == CoreDatatype.NONE)) {
 				throw new IOException("Unsupported ValueStore owner ID " + id);
 			}
 			byte expectedType = switch (idType) {
-			case ValueIds.T_PTR -> NAMESPACE_VALUE;
+			case ValueIds.T_PTR, ValueIds.T_NAMESPACE -> NAMESPACE_VALUE;
 			case ValueIds.T_URI -> URI_VALUE;
 			case ValueIds.T_LITERAL, ValueIds.T_CORE_LITERAL -> LITERAL_VALUE;
 			case ValueIds.T_BNODE -> BNODE_VALUE;
@@ -1158,7 +1182,7 @@ final class LegacyStoreDiscovery {
 			switch (expectedType) {
 			case URI_VALUE -> {
 				dependency = readCanonicalUnsigned(payload);
-				dependencyType = ValueIds.T_PTR;
+				dependencyType = format.namespaceIdType();
 				validateUtf8(payload, "URI local name");
 			}
 			case LITERAL_VALUE -> {
@@ -1475,12 +1499,12 @@ final class LegacyStoreDiscovery {
 					if (revision < 0 || !composite.hasRemaining() || composite.get() != ID_KEY) {
 						throw new IOException("Malformed ValueStore unused-ID marker");
 					}
-					long id = readCanonicalUnsigned(composite);
+					long id = decodeIdPayload(composite);
 					if (id <= 0 || composite.hasRemaining()) {
 						throw new IOException("Malformed ValueStore unused-ID marker");
 					}
 					int type = ValueIds.getIdType(id);
-					if (type == ValueIds.T_PTR || type == ValueIds.T_URI || type == ValueIds.T_LITERAL
+					if (type == format.namespaceIdType() || type == ValueIds.T_URI || type == ValueIds.T_LITERAL
 							|| type == ValueIds.T_BNODE || type == ValueIds.T_TRIPLE) {
 						retirementHints.add(id);
 					}
@@ -1560,7 +1584,7 @@ final class LegacyStoreDiscovery {
 			}
 			if (dependency != 0) {
 				int dependencyType = switch (ValueIds.getIdType(id)) {
-				case ValueIds.T_URI -> ValueIds.T_PTR;
+				case ValueIds.T_URI -> format.namespaceIdType();
 				case ValueIds.T_LITERAL, ValueIds.T_CORE_LITERAL -> ValueIds.T_URI;
 				default -> throw new IOException("Unexpected retained ValueStore dependency");
 				};
@@ -1762,8 +1786,17 @@ final class LegacyStoreDiscovery {
 			throw new IOException("Malformed ValueStore ID key");
 		}
 		ByteBuffer encoded = ByteBuffer.wrap(key, 1, key.length - 1).slice();
+		long id = decodeIdPayload(encoded);
+		if (encoded.hasRemaining()) {
+			throw new IOException("Noncanonical ValueStore ID key");
+		}
+		return id;
+	}
+
+	private static long decodeIdPayload(ByteBuffer encoded) throws IOException {
+		boolean namespaceKey = ValueStoreRecordCodec.skipNamespaceIdPrefix(encoded);
 		long id = readCanonicalUnsigned(encoded);
-		if (encoded.hasRemaining() || !Arrays.equals(key, encodeId(id))) {
+		if (namespaceKey != (ValueIds.getIdType(id) == ValueIds.T_NAMESPACE)) {
 			throw new IOException("Noncanonical ValueStore ID key");
 		}
 		return id;
@@ -1794,10 +1827,7 @@ final class LegacyStoreDiscovery {
 	}
 
 	private static byte[] encodeId(long id) {
-		ByteBuffer encoded = ByteBuffer.allocate(1 + 9);
-		encoded.put(ID_KEY);
-		Varint.writeUnsigned(encoded, id);
-		return Arrays.copyOf(encoded.array(), encoded.position());
+		return ValueStoreRecordCodec.idKey(id);
 	}
 
 	private static byte[] encodeUnsigned(long value) {

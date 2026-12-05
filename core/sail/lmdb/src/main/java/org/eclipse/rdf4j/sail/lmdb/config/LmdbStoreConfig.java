@@ -95,7 +95,11 @@ import org.eclipse.rdf4j.sail.config.SailConfigException;
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#namespaceCacheSize", description = "Requested namespace cache capacity. Positive sizes round up to a power of two, minimum four; "
 				+ "zero is unbounded for LOSSY_CONCURRENT/CONCURRENT, disabled for BOUNDED_CONCURRENT, invalid for slot backends.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
-						"\"128\"^^<http://www.w3.org/2001/XMLSchema#int>" }
+						"\"16384\"^^<http://www.w3.org/2001/XMLSchema#int>" }
+)
+@ConfigProperty(
+		predicate = "http://rdf4j.org/config/sail/lmdb#residentNamespaceMaxBlocks", description = "Maximum number of 1024-namespace blocks held by a format-8 store's resident index. Zero disables residency. A heap budget also applies.", datatype = "http://www.w3.org/2001/XMLSchema#int", examples = {
+				"\"1024\"^^<http://www.w3.org/2001/XMLSchema#int>" }
 )
 @ConfigProperty(
 		predicate = "http://rdf4j.org/config/sail/lmdb#namespaceIDCacheSize", description = "Requested namespace-ID cache capacity. Positive sizes round up to a power of two, minimum four; "
@@ -304,7 +308,8 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	/**
 	 * The default namespace cache size.
 	 */
-	public static final int NAMESPACE_CACHE_SIZE = 128;
+	public static final int NAMESPACE_CACHE_SIZE = 16_384;
+	public static final int DEFAULT_RESIDENT_NAMESPACE_MAX_BLOCKS = 1024;
 
 	/**
 	 * The default marker that enables adaptive aligned bulk write batches.
@@ -395,6 +400,7 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	private int bulkOperationSize = -1;
 
 	private int namespaceCacheSize = -1;
+	private int residentNamespaceMaxBlocks = -1;
 
 	private int namespaceIDCacheSize = -1;
 
@@ -694,6 +700,18 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 
 	public LmdbStoreConfig setNamespaceCacheSize(int namespaceCacheSize) {
 		this.namespaceCacheSize = namespaceCacheSize;
+		return this;
+	}
+
+	public int getResidentNamespaceMaxBlocks() {
+		return residentNamespaceMaxBlocks >= 0 ? residentNamespaceMaxBlocks : DEFAULT_RESIDENT_NAMESPACE_MAX_BLOCKS;
+	}
+
+	public LmdbStoreConfig setResidentNamespaceMaxBlocks(int residentNamespaceMaxBlocks) {
+		if (residentNamespaceMaxBlocks < 0) {
+			throw new IllegalArgumentException("residentNamespaceMaxBlocks must be non-negative");
+		}
+		this.residentNamespaceMaxBlocks = residentNamespaceMaxBlocks;
 		return this;
 	}
 
@@ -1270,6 +1288,10 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 		if (namespaceCacheSize >= 0) {
 			m.add(implNode, LmdbStoreSchema.NAMESPACE_CACHE_SIZE, vf.createLiteral(namespaceCacheSize));
 		}
+		if (residentNamespaceMaxBlocks >= 0) {
+			m.add(implNode, LmdbStoreSchema.RESIDENT_NAMESPACE_MAX_BLOCKS,
+					vf.createLiteral(residentNamespaceMaxBlocks));
+		}
 		if (namespaceIDCacheSize >= 0) {
 			m.add(implNode, LmdbStoreSchema.NAMESPACE_ID_CACHE_SIZE, vf.createLiteral(namespaceIDCacheSize));
 		}
@@ -1577,6 +1599,18 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 							throw new SailConfigException(
 									"Integer value required for " + LmdbStoreSchema.NAMESPACE_CACHE_SIZE
 											+ " property, found " + lit);
+						}
+					});
+
+			Models.objectLiteral(m.getStatements(implNode, LmdbStoreSchema.RESIDENT_NAMESPACE_MAX_BLOCKS, null))
+					.ifPresent(lit -> {
+						try {
+							setResidentNamespaceMaxBlocks(lit.intValue());
+						} catch (IllegalArgumentException e) {
+							throw new SailConfigException(
+									"Non-negative integer required for " + LmdbStoreSchema.RESIDENT_NAMESPACE_MAX_BLOCKS
+											+ " property, found " + lit,
+									e);
 						}
 					});
 

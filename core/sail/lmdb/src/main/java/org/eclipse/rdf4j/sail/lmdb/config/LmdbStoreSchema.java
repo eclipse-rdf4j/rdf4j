@@ -85,6 +85,7 @@ public class LmdbStoreSchema {
 	 * <tt>http://rdf4j.org/config/sail/lmdb#namespaceCacheSize</tt>
 	 */
 	public final static IRI NAMESPACE_CACHE_SIZE;
+	public final static IRI RESIDENT_NAMESPACE_MAX_BLOCKS;
 
 	/**
 	 * <tt>http://rdf4j.org/config/sail/lmdb#namespaceIDCacheSize</tt>
@@ -241,6 +242,7 @@ public class LmdbStoreSchema {
 		CACHE_IMPLEMENTATION = factory.createIRI(NAMESPACE, "cacheImplementation");
 		BULK_OPERATION_SIZE = factory.createIRI(NAMESPACE, "bulkOperationSize");
 		NAMESPACE_CACHE_SIZE = factory.createIRI(NAMESPACE, "namespaceCacheSize");
+		RESIDENT_NAMESPACE_MAX_BLOCKS = factory.createIRI(NAMESPACE, "residentNamespaceMaxBlocks");
 		NAMESPACE_ID_CACHE_SIZE = factory.createIRI(NAMESPACE, "namespaceIDCacheSize");
 		AUTO_GROW = factory.createIRI(NAMESPACE, "autoGrow");
 		PAGE_CARDINALITY_ESTIMATOR = factory.createIRI(NAMESPACE, "pageCardinalityEstimator");
