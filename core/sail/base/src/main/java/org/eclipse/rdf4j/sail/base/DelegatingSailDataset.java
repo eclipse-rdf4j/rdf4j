@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
@@ -32,10 +33,11 @@ import org.eclipse.rdf4j.sail.SailException;
  *
  * @author James Leigh
  */
+@InternalUseOnly
 @Experimental
 public abstract class DelegatingSailDataset implements SailDataset, TreeOwnedDataset {
 
-	public final SailDataset delegate;
+	private final SailDataset delegate;
 
 	/**
 	 * Wraps an {@link SailDataset} delegating all calls to it.

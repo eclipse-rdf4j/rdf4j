@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -30,6 +31,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.NativeTripleTermSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 
 /** A triple source for extension code whose returned values must survive the owning store access scope. */
+@InternalUseOnly
 public class ExternalValueTripleSource implements TripleSource {
 
 	private final TripleSource delegate;

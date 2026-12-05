@@ -12,11 +12,13 @@
 package org.eclipse.rdf4j.query.algebra;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Internal sentinel for ORDER BY STABLE_INDEX(?var).
  */
 @Experimental
+@InternalUseOnly
 public final class LmdbIndexOrder {
 
 	public static final String FUNCTION_URI = "urn:rdf4j:stable:index-order";

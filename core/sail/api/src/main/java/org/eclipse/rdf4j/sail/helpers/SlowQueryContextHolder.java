@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.Query;
 
 public final class SlowQueryContextHolder {
@@ -50,6 +51,7 @@ public final class SlowQueryContextHolder {
 		}
 
 		/** Execution metadata captured while the repository and request contexts are active. */
+		@InternalUseOnly
 		public Map<String, String> getMetadata() {
 			return metadata;
 		}
@@ -58,6 +60,7 @@ public final class SlowQueryContextHolder {
 		 * Reuses the repository-boundary snapshot for its underlying store. Direct Sail calls and other stores capture
 		 * their own configuration at evaluation time.
 		 */
+		@InternalUseOnly
 		public SlowQuerySupport.Configuration getLoggingConfiguration(AbstractSail sail) {
 			return sail == configurationOwner && loggingConfiguration != null ? loggingConfiguration
 					: SlowQuerySupport.snapshot(sail);
@@ -107,11 +110,13 @@ public final class SlowQueryContextHolder {
 		return set(rawQueryText, queryType, forcedExecutionStrategy, resultCacheRequested, Map.of());
 	}
 
+	@InternalUseOnly
 	public static SlowQueryContext set(String rawQueryText, Query.QueryType queryType, String forcedExecutionStrategy,
 			boolean resultCacheRequested, Map<String, String> metadata) {
 		return set(rawQueryText, queryType, forcedExecutionStrategy, resultCacheRequested, metadata, null, null);
 	}
 
+	@InternalUseOnly
 	public static SlowQueryContext set(String rawQueryText, Query.QueryType queryType, String forcedExecutionStrategy,
 			boolean resultCacheRequested, Map<String, String> metadata, AbstractSail configurationOwner,
 			SlowQuerySupport.Configuration loggingConfiguration) {

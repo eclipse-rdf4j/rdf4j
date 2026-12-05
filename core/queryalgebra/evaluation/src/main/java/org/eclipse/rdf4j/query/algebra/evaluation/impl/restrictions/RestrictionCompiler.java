@@ -72,6 +72,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Compiles explicit rules at the known prepared steps, with residuals at their original output boundaries. */
+@InternalUseOnly
 public final class RestrictionCompiler {
 
 	private RestrictionCompiler() {

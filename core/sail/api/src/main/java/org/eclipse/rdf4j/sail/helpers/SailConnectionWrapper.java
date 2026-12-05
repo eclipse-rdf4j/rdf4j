@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
@@ -88,6 +89,7 @@ public class SailConnectionWrapper
 		return wrappedCon;
 	}
 
+	@InternalUseOnly
 	@Override
 	public <T> CloseableIteration<? extends T> exposeIteration(CloseableIteration<? extends T> source,
 			SailResultValueExtractor<T> extractor) {
@@ -96,6 +98,7 @@ public class SailConnectionWrapper
 				: source;
 	}
 
+	@InternalUseOnly
 	@Override
 	public <T> T exposeValue(T result, SailResultValueExtractor<? super T> extractor) {
 		return extractor.hasValues() && wrappedCon instanceof SailResultValueExposure exposure

@@ -19,6 +19,7 @@ import java.util.Comparator;
 import java.util.NoSuchElementException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Provides a bag union of the two provided iterations.
@@ -54,6 +55,7 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 		this.indexReporter2 = iteration2 instanceof IndexReportingIterator reporter ? reporter : null;
 	}
 
+	@InternalUseOnly
 	@Override
 	public String getIndexName() {
 		String first = indexReporter1 == null ? null : indexReporter1.getIndexName();
@@ -67,18 +69,21 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 		return first + ", " + second;
 	}
 
+	@InternalUseOnly
 	@Override
 	public long getSourceRowsScannedActual() {
 		return aggregateMetric(indexReporter1 == null ? -1 : indexReporter1.getSourceRowsScannedActual(),
 				indexReporter2 == null ? -1 : indexReporter2.getSourceRowsScannedActual());
 	}
 
+	@InternalUseOnly
 	@Override
 	public long getSourceRowsMatchedActual() {
 		return aggregateMetric(indexReporter1 == null ? -1 : indexReporter1.getSourceRowsMatchedActual(),
 				indexReporter2 == null ? -1 : indexReporter2.getSourceRowsMatchedActual());
 	}
 
+	@InternalUseOnly
 	@Override
 	public long getSourceRowsFilteredActual() {
 		return aggregateMetric(indexReporter1 == null ? -1 : indexReporter1.getSourceRowsFilteredActual(),
@@ -279,6 +284,7 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 		}
 	}
 
+	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

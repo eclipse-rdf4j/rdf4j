@@ -17,6 +17,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * An iteration that delays the creation of the underlying iteration until it is being accessed. This is mainly useful
@@ -130,6 +131,7 @@ public abstract class DelayedIteration<E> extends AbstractCloseableIteration<E> 
 	}
 
 	/** Forwards to the underlying iteration once it has been created. */
+	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

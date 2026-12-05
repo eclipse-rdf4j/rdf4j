@@ -23,6 +23,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -52,6 +53,7 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 		this(node, context, null);
 	}
 
+	@InternalUseOnly
 	public BindingSetAssignmentQueryEvaluationStep(BindingSetAssignment node, QueryEvaluationContext context,
 			Function<Value, Value> valueCapturer) {
 		this.node = node;
