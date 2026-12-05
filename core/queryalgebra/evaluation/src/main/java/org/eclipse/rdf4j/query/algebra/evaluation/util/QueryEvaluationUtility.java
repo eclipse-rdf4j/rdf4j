@@ -44,9 +44,11 @@ import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.AggregateFunctionCall;
+import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BNodeGenerator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Coalesce;
 import org.eclipse.rdf4j.query.algebra.Compare.CompareOp;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
@@ -54,10 +56,13 @@ import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Graph;
+import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
+import org.eclipse.rdf4j.query.algebra.Or;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.Sample;
@@ -623,6 +628,34 @@ public class QueryEvaluationUtility {
 		}
 		return DETERMINISTIC_FUNCTION_CLASSES.contains(function.getClass())
 				|| isDeclaredRepeatable(function, policy);
+	}
+
+	/** An otherwise foldable callback can still fail. Keep it at the point where its operands are demanded. */
+	@InternalUseOnly
+	public static boolean canFoldFunctionCall(FunctionCall call, Function function, QueryExecutionPolicy policy,
+			BlankNodeEffects effects) {
+		return isSafeForPlanConstantFolding(function, policy, effects) && !hasDeferredOperandAncestor(call);
+	}
+
+	/** Whether a surrounding expression or extension call may defer evaluation of this operand. */
+	@InternalUseOnly
+	public static boolean hasDeferredOperandAncestor(QueryModelNode node) {
+		QueryModelNode child = node;
+		for (QueryModelNode parent = child.getParentNode(); parent != null; parent = parent.getParentNode()) {
+			// Extension aggregates choose which arguments to read. Unregistered scalar invocations
+			// demand their arguments only for actual input solutions.
+			if (parent instanceof AggregateFunctionCall
+					|| parent instanceof FunctionCall enclosing && resolveFunction(enclosing).isEmpty()
+					|| parent instanceof If conditional && child != conditional.getCondition()
+					|| parent instanceof Coalesce coalesce && child != coalesce.getArguments().getFirst()
+					|| parent instanceof And and && child == and.getRightArg()
+					|| parent instanceof Or or && child == or.getRightArg()
+					|| parent instanceof ListMemberOperator list && child != list.getArguments().getFirst()) {
+				return true;
+			}
+			child = parent;
+		}
+		return false;
 	}
 
 	private static boolean isDeclaredRepeatable(Function function, QueryExecutionPolicy policy) {
