@@ -424,6 +424,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				prefixRun == null ? 0L : prefixRun.minRunCount, existsIntersection, havingCondition);
 		groupStep.adjacencyAggregate = adjacencyAggregate;
 		groupStep.typeMatrix = typeMatrix;
+		if (!serialOnlyAggregates && havingCondition == null && stockAlignedPrefixGroup(group)) {
+			groupStep.alignedPrefixGroups = LmdbNativeAlignedPrefixGroups.tryCreate(arg, groupSlots, aggregates);
+		}
 		groupStep.alternatives = List.copyOf(alternatives);
 		groupStep.rootEvaluationScoped = rootEvaluationScoped;
 		NativeValuePositionAnalysis positions = strategy.valuePositionSnapshot();
@@ -821,6 +824,35 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	private boolean supportedOrder(List<OrderElem> orderElems) {
 		for (OrderElem elem : orderElems) {
 			if (!(elem.getExpr() instanceof Var) || ((Var) elem.getExpr()).hasValue()) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean stockAlignedPrefixGroup(Group group) {
+		if (group.getClass() != Group.class || group.isVariableScopeChange()
+				|| group.getArg().getClass() != StatementPattern.class) {
+			return false;
+		}
+		StatementPattern pattern = (StatementPattern) group.getArg();
+		if (pattern.isVariableScopeChange() || pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+				|| pattern.getContextVar() != null) {
+			return false;
+		}
+		for (Var var : pattern.getVarList()) {
+			if (var.getClass() != Var.class || var.hasApiInputOrigin() || var.isVariableScopeChange()
+					|| var.getGraphContextDepth() != 0) {
+				return false;
+			}
+		}
+		for (GroupElem element : group.getGroupElements()) {
+			if (element.getClass() != GroupElem.class || element.getOperator().getClass() != Count.class
+					|| group.getGroupBindingNames().contains(element.getName())) {
+				return false;
+			}
+			ValueExpr argument = ((Count) element.getOperator()).getArg();
+			if (argument != null && argument.getClass() != Var.class) {
 				return false;
 			}
 		}

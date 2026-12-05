@@ -138,6 +138,8 @@ public final class LmdbNativeForceableStrategies {
 		d.put(LmdbNativeAttemptMetrics.PATH_EXISTS_INTERSECTION,
 				"Aggregation answered structurally from an EXISTS-style set intersection.");
 		d.put(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS, "GROUP BY answered via prefix-run enumeration.");
+		d.put(LmdbNativeAttemptMetrics.PATH_ALIGNED_PREFIX_RUN_GROUPS,
+				"Grouped COUNT and DISTINCT counts from two aligned ordinary LMDB prefix indexes.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS,
 				"GROUP BY answered using an order-aware DISTINCT plan.");
 		d.put(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,

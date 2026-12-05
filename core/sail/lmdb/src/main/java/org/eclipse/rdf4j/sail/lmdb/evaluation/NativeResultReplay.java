@@ -46,6 +46,7 @@ final class NativeResultReplay implements AutoCloseable {
 	private final NativeCancellationToken cancellation;
 	private final KernelRuntime.AggregateMemory memory;
 	private final long maxBytes;
+	private final boolean residentOnly;
 	private NativeSpillValueCodec writerCodec;
 	private CompactSpillScope blankNodeOrigins;
 	/** Dictionary authority for spilling store-backed terms as IDs; null keeps the exact lexical codec only. */
@@ -73,6 +74,12 @@ final class NativeResultReplay implements AutoCloseable {
 	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
 			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
 			boolean retainContext) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, false);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean residentOnly) {
 		if (maxBytes < WORKSPACE_BYTES) {
 			throw new IllegalArgumentException(
 					"Result replay budget must include " + WORKSPACE_BYTES + " bytes of workspace");
@@ -81,11 +88,15 @@ final class NativeResultReplay implements AutoCloseable {
 		this.context = context;
 		this.cancellation = cancellation;
 		this.maxBytes = maxBytes;
+		this.residentOnly = residentOnly;
 		this.lease = context == null || !retainContext ? null : context.retainLease();
 		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
 		if (!memory.tryReserve(OWNER_BYTES)) {
 			if (lease != null) {
 				lease.close();
+			}
+			if (residentOnly) {
+				throw new KernelRuntime.AllocationDeniedException();
 			}
 			throw new QueryEvaluationException("Result replay owner refused by query memory ledger");
 		}
@@ -127,10 +138,13 @@ final class NativeResultReplay implements AutoCloseable {
 			long retained = retainedBytes(row);
 			// Keep room for the writer while resident rows are still being encoded. The runway belongs to the
 			// operator's bound but is charged to the shared ledger only if a spill actually opens.
-			if (path == null && retained <= maxBytes - OWNER_BYTES - WRITER_BYTES - residentBytes
-					&& memory.tryReserve(retained)) {
+			long workspace = OWNER_BYTES + (residentOnly ? 0L : WRITER_BYTES);
+			if (path == null && retained <= maxBytes - workspace - residentBytes && memory.tryReserve(retained)) {
 				resident.add(row);
 				residentBytes += retained;
+			} else if (residentOnly) {
+				// Optional physical recipes may decline before transferring any output rows.
+				throw new KernelRuntime.AllocationDeniedException();
 			} else {
 				ensureSpill();
 				write(row);
@@ -256,8 +270,16 @@ final class NativeResultReplay implements AutoCloseable {
 		}
 	}
 
+	static long maxResidentRows(int width, long maxBytes) {
+		return (maxBytes - OWNER_BYTES) / rowOverhead(width);
+	}
+
+	private static long rowOverhead(int width) {
+		return 128L + 64L * width;
+	}
+
 	private static long retainedBytes(NativeResultRow row) {
-		long bytes = Math.addExact(128L, Math.multiplyExact(64L, row.schema().size()));
+		long bytes = rowOverhead(row.schema().size());
 		for (int index = 0; index < row.schema().size(); index++) {
 			NativeResultCell cell = row.cell(index);
 			if (cell.kind() == NativeResultCell.Kind.RDF_TERM && cell.state() == NativeResultCell.State.BOUND) {

@@ -21,6 +21,11 @@ public final class LmdbPrefixRunPlanTestAccess {
 		return LmdbPrefixRunPlan.OPENED.get() + LmdbPrefixRunPlan.ADJACENCY_OPENED.get();
 	}
 
+	public static boolean isAdvancingExactPrefix(StackWalker walker) {
+		return walker.walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+				.equals(LmdbExactPrefixRunCursor.class.getName()) && frame.getMethodName().equals("advance")));
+	}
+
 	public static LmdbPrefixRunPlan adjacencyPredicate(int[] prefixFields) {
 		return LmdbPrefixRunPlan.adjacencyPredicate(prefixFields);
 	}

@@ -88,6 +88,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	final LmdbNativeExistsIntersection existsIntersection;
 	LmdbAdjacencyAggregatePlan adjacencyAggregate;
 	LmdbNativeTypeMatrix typeMatrix;
+	LmdbNativeAlignedPrefixGroups alignedPrefixGroups;
 	/** Complete structural algorithms remain alternatives to the general compiler, rather than early returns. */
 	List<Alternative> alternatives = List.of();
 
@@ -227,6 +228,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate,
 				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
 		if (fixedPlan != null) {
@@ -456,6 +458,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				originalExpr, forcedExecutionStrategyName(), evaluationContext);
 		nativeIteration.typeMatrix = typeMatrix;
+		nativeIteration.alignedPrefixGroups = alignedPrefixGroups;
 		nativeIteration.alternatives = alternatives;
 		CloseableIteration<BindingSet> iteration = nativeIteration;
 		return applyScopedHaving(withContextLifetime(iteration, evalSource), evalSource, havingDescriptor);
@@ -468,6 +471,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection,
 				adjacencyAggregate, havingCondition, originalExpr, forcedExecutionStrategyName());
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		RowState row = new RowState(source, layout, QueryExplanationContext.bindings(), originalExpr);
 		if (iteration.initialize(row)) {
@@ -718,6 +722,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	final LmdbNativeExistsIntersection existsIntersection;
 	final LmdbAdjacencyAggregatePlan adjacencyAggregate;
 	LmdbNativeTypeMatrix typeMatrix;
+	LmdbNativeAlignedPrefixGroups alignedPrefixGroups;
 	List<NativeGroupStep.Alternative> alternatives = List.of();
 	/** The externally enforced HAVING condition, offered to the aggregate kernel as a sinkable pre-filter. */
 	final ValueExpr havingCondition;
@@ -1240,6 +1245,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				explainTarget,
 				cancellation, forcedExecutionStrategy, evaluationContext);
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
 		return iteration;
@@ -1408,6 +1414,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			}, LmdbNativeAttemptMetrics.PATH_EXISTS_INTERSECTION,
 					arg.estimateWork(row, row.boundMask()))
 							.withPlanningWork(LmdbNativeWork.planning(arg, row, row.boundMask())));
+		}
+		if (alignedPrefixGroups != null && replaySafe && !opaque) {
+			arbiter.offer(() -> {
+				var recipe = alignedPrefixGroups.prepare(row, explainTarget);
+				return recipe == null ? null
+						: estimatedProposal(() -> recipe.evaluate(this),
+								LmdbNativeAttemptMetrics.PATH_ALIGNED_PREFIX_RUN_GROUPS, recipe.estimateWork())
+										.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(arg,
+												NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, recipe));
+			});
 		}
 		if (prefixRunHandlesRow(row)) {
 			arbiter.offer(() -> estimatedProposal(() -> {
