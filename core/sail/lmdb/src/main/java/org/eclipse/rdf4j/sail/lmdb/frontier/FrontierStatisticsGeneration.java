@@ -46,10 +46,12 @@ final class FrontierStatisticsGeneration {
 	// An estimate is a function of its probe and of this generation's mapped statistics, which never change, and a
 	// lease starts every estimate with the full work allowance. Planning asks for the same patterns and pattern
 	// pairs again and again (the search, the root certificate, the next query over the same predicates), so the
-	// answers are kept for as long as the generation lives.
+	// answers are kept for as long as the generation lives. The same holds for the estimate of a whole pattern
+	// subgraph, the most expensive of them, which every planning of a query over those patterns asks for again.
 	private final Map<FrontierLeafProbe, FrontierLeafEstimate> leafEstimates = new ConcurrentHashMap<>();
 	private final Map<FrontierJoinProbe, FrontierJoinEstimate> joinEstimates = new ConcurrentHashMap<>();
 	private final Map<ConditionalJoin, FrontierJoinEstimate> conditionalJoinEstimates = new ConcurrentHashMap<>();
+	private final Map<FrontierJoinProgram, FrontierJoinEstimate> subgraphEstimates = new ConcurrentHashMap<>();
 
 	private record ConditionalJoin(FrontierJoinProbe probe, double upperRowsPerLeft) {
 	}
@@ -290,7 +292,11 @@ final class FrontierStatisticsGeneration {
 
 	FrontierJoinEstimate estimateSubgraph(FrontierJoinProgram program, FrontierOmniIndex.Scratch scratch)
 			throws IOException {
-		return mappedStatistics.estimateSubgraph(program, scratch);
+		FrontierJoinEstimate retained = subgraphEstimates.get(program);
+		if (retained != null) {
+			return retained;
+		}
+		return retain(subgraphEstimates, program, mappedStatistics.estimateSubgraph(program, scratch));
 	}
 
 	double deleteDebt() {
