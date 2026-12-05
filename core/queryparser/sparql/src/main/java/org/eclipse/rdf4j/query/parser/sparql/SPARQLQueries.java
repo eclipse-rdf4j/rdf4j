@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Literals;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
@@ -494,6 +495,10 @@ public class SPARQLQueries {
 	}
 
 	static void appendBindingValue(Value value, StringBuilder result) {
+		appendBindingValue(value, result, false);
+	}
+
+	static void appendBindingValue(Value value, StringBuilder result, boolean omitStringDatatype) {
 		if (value instanceof RemoteBNode) {
 			throw unsupportedBindings("remote blank node requires a verified canonical mapping");
 		} else if (value instanceof BNode blank) {
@@ -511,7 +516,7 @@ public class SPARQLQueries {
 				if (literal.getBaseDirection() != Literal.BaseDirection.NONE) {
 					result.append("--").append(literal.getBaseDirection().name().toLowerCase(Locale.ROOT));
 				}
-			} else {
+			} else if (!omitStringDatatype || !XSD.STRING.equals(literal.getDatatype())) {
 				result.append("^^");
 				appendBindingIRI(literal.getDatatype(), result);
 			}
