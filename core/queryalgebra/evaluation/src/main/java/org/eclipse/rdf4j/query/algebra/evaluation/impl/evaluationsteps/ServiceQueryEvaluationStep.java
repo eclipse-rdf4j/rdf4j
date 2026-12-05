@@ -37,6 +37,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceIdentity;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedServiceResolver;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.ServiceEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
@@ -52,6 +53,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	private final FederatedServiceResolver serviceResolver;
 	private final BlankNodeAllocationScope allocation;
 	private final ValueFactory localFactory;
+	private final ServiceEvaluationContext serviceContext;
 
 	public ServiceQueryEvaluationStep(Service service, Var serviceRef, FederatedServiceResolver serviceResolver) {
 		this(service, serviceRef, serviceResolver, new QueryEvaluationContext.Minimal(null),
@@ -62,6 +64,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 			QueryEvaluationContext context, ValueFactory localFactory) {
 		this.allocation = context.getBlankNodeAllocationScope();
 		this.localFactory = localFactory;
+		this.serviceContext = ServiceEvaluationContext.of(context.getDataset());
 		this.service = service;
 		this.serviceRef = serviceRef;
 		this.serviceResolver = serviceResolver;
@@ -129,7 +132,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				boolean exists;
 				try (var allocationActivation = allocation.activate();
 						QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
-					exists = fs.ask(service, bindings, baseUri);
+					exists = fs.ask(service, bindings, baseUri, serviceContext);
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				if (runtimeTelemetryEnabled) {
@@ -153,7 +156,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 			try {
 				try (var allocationActivation = allocation.activate();
 						QueryExecutionContext.Activation ignored = QueryExecutionContext.deferReplaySafepoints()) {
-					results = fs.select(service, freeVars, bindings, baseUri);
+					results = fs.select(service, freeVars, bindings, baseUri, serviceContext);
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				boolean admitted = results instanceof FederatedServiceIdentity.AdmittedResults;
