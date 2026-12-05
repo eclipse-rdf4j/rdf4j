@@ -229,18 +229,52 @@ After you have done this, you can query the SPARQL endpoint just as you would an
 ##### Compatibility with legacy SERVICE bindings
 
 By default, RDF4J preserves the scope of bindings supplied with `Query.setBinding`.
-Some endpoints with custom `SERVICE` operators require a constant in the
-query rather than a variable supplied through `VALUES`. Start the client JVM
-with `-Drdf4j.sparql.service.legacyBindingSubstitution=true` to opt in to
-6.1.0-style substitution for these inputs.
+For custom `SERVICE` operators that need a constant at a particular input
+position, `SPARQLRepository` can opt in to 6.1.0-style binding substitution
+inside `SERVICE`. Start the client JVM with:
 
-This option applies to `SELECT` queries and to IRI or literal bindings used
-exclusively as triple objects in mandatory, fixed, non-`SILENT` `SERVICE`
-blocks with ordinary triple patterns. It does not replace variable names in
-quoted text, expressions, projections or declarations, and it does not
-change selector, path or nested-scope handling. As in 6.1.0, an inlined variable
-no longer appears in a `SELECT *` result. The setting is read once when the
-query binding rewriter is initialized; leave it unset to use the default.
+```text
+-Drdf4j.sparql.service.legacyBindingSubstitution=true
+```
+
+The setting is read once when the query binding rewriter is initialized;
+leave it unset to retain the default. It supports `SELECT`, `ASK`, `CONSTRUCT`
+and `DESCRIBE`. IRI and literal inputs are substituted at every nested
+`SERVICE` depth, including inside `OPTIONAL`, `SILENT`, `UNION`, expressions
+and property paths. Subjects, predicates, graph names and SERVICE selectors
+require IRI inputs. A variable can be substituted inside SERVICE even when
+the caller also uses it.
+
+The option deliberately restores observable aspects of the historical behavior:
+
+- A bound variable used only inside SERVICE disappears from `SELECT *` results.
+  An explicit projection of that variable returns the supplied constant, including
+  when an `OPTIONAL` does not match or a `SERVICE SILENT` invocation fails.
+- Caller-produced or declared variables retain their current scoped handling and
+  result columns. Related scalar reads of a SERVICE-only input are specialized
+  to the same constant when its SERVICE occurrence is removed. This includes
+  `FILTER`, `BIND`, projection expressions, `GROUP BY`, `HAVING`, `ORDER BY`
+  and references in `CONSTRUCT` templates or `DESCRIBE` headers.
+- A bound SERVICE selector becomes a fixed IRI. A fixed invocation can differ
+  from a variable invocation in request count and in how returned blank-node
+  identities are shared across input rows. Substituting a property-path endpoint
+  can also change matching behavior, as it did in 6.1.0.
+
+This compatibility option retains current serialization and validation protections.
+Only variable tokens are rewritten; quoted strings, comments and IRI text remain
+intact. Values retain escaping, datatype and language-tag handling, and IRI and
+language-tag validation. Blank-node bindings are not treated as portable remote
+identities. `VALUES` columns, `BIND` targets and aliases remain declarations;
+conflicting or undefined local `VALUES` bindings still fail validation. A bound
+`BOUND(?input)` becomes `true`, avoiding the invalid `BOUND("value")` emitted
+by historical textual replacement.
+
+The option does not restore 6.1.0's global replacement outside SERVICE or change
+unrelated caller-side rewrites. Remaining caller-side uses still undergo scoped
+validation: for example, a binding also used only in a caller `OPTIONAL` may be
+rejected when its producer cannot be assured. Unsupported combinations are not
+made executable by disabling validation. Test the actual vendor endpoint when
+enabling this option; a captured request alone does not establish vendor behavior.
 
 #### Configuring the HTTP client
 
