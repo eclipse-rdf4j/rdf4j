@@ -13,8 +13,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CanvasGraph, largeGraphHint, largeGraphZoomInstruction } from "../../../main/frontend/graph-explorer/graph-canvas-controller.ts";
-const makeView = (graphOverride, extraProps = {}) => {
+const makeView = (graphOverride, extraProps = {}, {
+  bounds = { left: 0, top: 0, width: 1280, height: 780 },
+  deferResize = false,
+} = {}) => {
   let frames = 0;
+  let resize;
   globalThis.requestAnimationFrame = () => ++frames;
   globalThis.cancelAnimationFrame = () => {};
   globalThis.window = {
@@ -23,10 +27,10 @@ const makeView = (graphOverride, extraProps = {}) => {
   };
   globalThis.ResizeObserver = class {
     constructor(callback) {
-      this.callback = callback;
+      resize = callback;
     }
     observe() {
-      this.callback();
+      if (!deferResize) resize();
     }
     disconnect() {}
   };
@@ -45,12 +49,7 @@ const makeView = (graphOverride, extraProps = {}) => {
     },
     dataset: {},
     style: {},
-    getBoundingClientRect: () => ({
-      left: 0,
-      top: 0,
-      width: 1280,
-      height: 780,
-    }),
+    getBoundingClientRect: () => bounds,
     getContext: () => ({}),
   };
   const commits = [],
@@ -92,7 +91,7 @@ const makeView = (graphOverride, extraProps = {}) => {
   };
   const boxes = [];
   const view = new CanvasGraph(canvas, overlay, () => props);
-  return { view, props, commits, transforms, boxes, listeners, histories: () => histories };
+  return { view, props, commits, transforms, boxes, listeners, resize, histories: () => histories };
 };
 const touch = (id, x, y, timeStamp = performance.now()) => ({ pointerId: id, pointerType: "touch", x, y, timeStamp });
 test("a second finger takes over node dragging and midpoint motion pans during a pinch", () => {
@@ -249,6 +248,46 @@ test("the wheel zooms where scrolling zooms and pans where pinching zooms", () =
   assert.deepEqual(pinching.view.transform, { x: 0, y: 100, k: 1 });
   pinching.view.dispose();
 });
+
+for (const firstResize of [true, false]) {
+  test(`a continuing trackpad pinch keeps its anchor before ${firstResize ? "the first" : "a later"} canvas resize notification`, () => {
+    // The dot canvas is narrower than the viewBox and letterboxed vertically. The pointer is over urn:a.
+    const resized = { left: 120, top: 60, width: 640, height: 460 };
+    const bounds = firstResize ? { ...resized } : { left: 0, top: 0, width: 1280, height: 780 };
+    const transform = { x: 560 - 100 * 0.047, y: 430 - 100 * 0.047, k: 0.047 };
+    const pointer = { x: 400, y: 310 };
+    const selections = [];
+    const { view, listeners, resize } = makeView(undefined, {
+      transform,
+      zoomOnScroll: false,
+      onSelect: id => selections.push(id),
+    }, { bounds, deferResize: firstResize });
+    const pinch = deltaY => listeners.wheel({
+      preventDefault() {}, ctrlKey: true, deltaX: 0, deltaY, deltaMode: 0, clientX: pointer.x, clientY: pointer.y,
+    });
+    const assertAnchor = () => {
+      const actual = view.screenPoint("urn:a");
+      assert.ok(Math.hypot(actual.x - pointer.x, actual.y - pointer.y) < 1e-8,
+        `expected node at ${JSON.stringify(pointer)}, received ${JSON.stringify(actual)}`);
+    };
+    try {
+      Object.assign(bounds, resized);
+      pinch(30);
+      assert.ok(view.transform.k < transform.k);
+      resize();
+      assertAnchor();
+
+      pinch(-30);
+      assert.ok(Math.abs(view.transform.k - transform.k) < 1e-8);
+      assertAnchor();
+      view.downAt(mouse(pointer.x, pointer.y));
+      view.upAt(mouse(pointer.x, pointer.y));
+      assert.deepEqual(selections, ["urn:a"]);
+    } finally {
+      view.dispose();
+    }
+  });
+}
 
 test("a queued short press uses its input timestamps and forwards timestamp zero", (t) => {
   let handlerTime = 0;
