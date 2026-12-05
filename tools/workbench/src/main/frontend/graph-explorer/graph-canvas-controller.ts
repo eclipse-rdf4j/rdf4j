@@ -188,8 +188,8 @@ export class CanvasGraph {
   private fromTransform: GraphTransform;
   private frames = 0;
   private totalDrawMs = 0;
-  private width = 1;
-  private height = 1;
+  private width = 0;
+  private height = 0;
   private dpr = 1;
   private resize: ResizeObserver;
   private contacts = new Map<number, Contact>();
@@ -275,24 +275,15 @@ export class CanvasGraph {
       this.gl = null;
     }
     overlay.dataset.renderer = this.gl ? "webgl" : "canvas2d";
-    this.resize = new ResizeObserver(() => {
-      const rect = overlay.getBoundingClientRect();
-      this.width = Math.max(1, rect.width);
-      this.height = Math.max(1, rect.height);
-      this.dpr = Math.min(2, window.devicePixelRatio || 1);
-      for (const c of [canvas, overlay]) {
-        c.width = Math.round(this.width * this.dpr);
-        c.height = Math.round(this.height * this.dpr);
-      }
-      this.request();
-    });
+    // A pinch can continue on this canvas as soon as it replaces the cards, before ResizeObserver runs.
+    this.measureViewport();
+    this.resize = new ResizeObserver(this.measureViewport);
     this.resize.observe(overlay);
     overlay.addEventListener("wheel", this.wheel, { passive: false });
     overlay.addEventListener("gesturestart", this.gestureStart, { passive: false });
     overlay.addEventListener("gesturechange", this.gestureChange, { passive: false });
     overlay.addEventListener("gestureend", this.gestureEnd);
     canvas.addEventListener("webglcontextlost", this.contextLost);
-    this.request();
   }
   private contextLost = (e: Event) => {
     e.preventDefault();
@@ -300,16 +291,31 @@ export class CanvasGraph {
     this.overlay.dataset.renderer = "canvas2d";
     this.request();
   };
-  private point(client: Point): Point {
-    const r = this.overlay.getBoundingClientRect(),
-      s = Math.min(this.width / GRAPH_WIDTH, this.height / GRAPH_HEIGHT);
+  private measureViewport = () => {
+    const rect = this.overlay.getBoundingClientRect();
+    const width = Math.max(1, rect.width), height = Math.max(1, rect.height);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (width === this.width && height === this.height && dpr === this.dpr) return rect;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+    const bufferWidth = Math.max(1, Math.round(width * dpr)), bufferHeight = Math.max(1, Math.round(height * dpr));
+    for (const canvas of [this.canvas, this.overlay]) {
+      if (canvas.width !== bufferWidth) canvas.width = bufferWidth;
+      if (canvas.height !== bufferHeight) canvas.height = bufferHeight;
+    }
+    this.request();
+    return rect;
+  };
+  private point(client: Point, rect = this.measureViewport()): Point {
+    const s = Math.min(this.width / GRAPH_WIDTH, this.height / GRAPH_HEIGHT);
     return {
-      x: (client.x - r.left - (this.width - GRAPH_WIDTH * s) / 2) / s,
-      y: (client.y - r.top - (this.height - GRAPH_HEIGHT * s) / 2) / s,
+      x: (client.x - rect.left - (this.width - GRAPH_WIDTH * s) / 2) / s,
+      y: (client.y - rect.top - (this.height - GRAPH_HEIGHT * s) / 2) / s,
     };
   }
-  private world(client: Point): Point {
-    const p = this.point(client);
+  private world(client: Point, rect?: DOMRect): Point {
+    const p = this.point(client, rect);
     return {
       x: (p.x - this.transform.x) / this.transform.k,
       y: (p.y - this.transform.y) / this.transform.k,
@@ -322,18 +328,16 @@ export class CanvasGraph {
     );
   }
   private hit(client: Point) {
-    const p = this.world(client);
+    const rect = this.measureViewport(), p = this.world(client, rect);
     const node = this.scene.pick(p.x, p.y, Math.min(120, 12 / this.pixelScale()));
     if (node >= 0) return node;
-    const r = this.overlay.getBoundingClientRect(),
-      x = client.x - r.left,
-      y = client.y - r.top;
+    const x = client.x - rect.left, y = client.y - rect.top;
     return this.labels.find((l) => x >= l.left && x <= l.right && y >= l.top && y <= l.bottom)?.node ?? -1;
   }
   /** The node nearest the middle of the view (where the arrow keys start when no node is shown); null without nodes. */
   centreNode(): string | null {
-    const r = this.overlay.getBoundingClientRect(),
-      centre = this.world({ x: r.left + this.width / 2, y: r.top + this.height / 2 }),
+    const r = this.measureViewport(),
+      centre = this.world({ x: r.left + this.width / 2, y: r.top + this.height / 2 }, r),
       positions = this.scene.positions;
     let best = -1,
       bestDistance = Infinity;
@@ -350,7 +354,7 @@ export class CanvasGraph {
   screenPoint(id: string): Point | null {
     const i = this.scene.index.get(id);
     if (i === undefined) return null;
-    const r = this.overlay.getBoundingClientRect(),
+    const r = this.measureViewport(),
       v = Math.min(this.width / GRAPH_WIDTH, this.height / GRAPH_HEIGHT),
       s = this.pixelScale();
     return {
@@ -941,12 +945,12 @@ export class CanvasGraph {
     const scale = gesture.scale ?? 1,
       previous = this.gestureScale ?? scale;
     this.gestureScale = scale;
-    const r = this.overlay.getBoundingClientRect();
+    const r = this.measureViewport();
     this.viewportMoved(
       zoomTransformAt(
         this.transform,
         scale / previous,
-        this.point({ x: gesture.clientX ?? r.left + r.width / 2, y: gesture.clientY ?? r.top + r.height / 2 }),
+        this.point({ x: gesture.clientX ?? r.left + r.width / 2, y: gesture.clientY ?? r.top + r.height / 2 }, r),
         0.001,
       ),
     );
@@ -1050,8 +1054,8 @@ export class CanvasGraph {
   }
   private pinchState() {
     const [a, b] = [...this.contacts.values()];
-    const aa = this.point(a),
-      bb = this.point(b);
+    const rect = this.measureViewport();
+    const aa = this.point(a, rect), bb = this.point(b, rect);
     return {
       distance: Math.hypot(aa.x - bb.x, aa.y - bb.y),
       midpoint: { x: (aa.x + bb.x) / 2, y: (aa.y + bb.y) / 2 },
