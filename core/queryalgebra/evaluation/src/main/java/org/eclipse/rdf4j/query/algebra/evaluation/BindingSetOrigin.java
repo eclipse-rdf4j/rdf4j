@@ -922,10 +922,47 @@ public final class BindingSetOrigin implements Serializable {
 		return projected(sourceOrigin, sources, targets, inheritParent ? of(parent) : UNKNOWN);
 	}
 
+	/**
+	 * The last origin one projection computed. The rows of a producer carry the same origin object, and the projected
+	 * origin is a function of that object and of the origin the projection inherits, so a projection keeps its last
+	 * answer instead of building the name sets again for every row. The entry is one immutable object: a projection
+	 * read from two threads computes an origin twice at worst.
+	 */
+	public static final class ProjectionMemo {
+		private Entry last;
+
+		private record Entry(BindingSetOrigin source, BindingSetOrigin inherited, BindingSetOrigin projected) {
+		}
+	}
+
+	/** As the projection without a memo; {@code memo} belongs to the one projection that passes these names. */
+	public static BindingSetOrigin projected(BindingSet source, String[] sources, String[] targets,
+			BindingSet parent, boolean inheritParent, BindingSet output, ProjectionMemo memo) {
+		BindingSetOrigin sourceOrigin = of(source);
+		for (String name : sources) {
+			if (parent.hasBinding(name) && !sourceOrigin.isLocal(name) && !source.hasBinding(name)) {
+				// A name the row takes from the parent: the origin depends on the row, not only on its origin object.
+				return projected(source, sources, targets, parent, inheritParent, output);
+			}
+		}
+		BindingSetOrigin inherited = inheritParent ? of(parent) : UNKNOWN;
+		ProjectionMemo.Entry last = memo.last;
+		if (last == null || last.source != sourceOrigin || last.inherited != inherited) {
+			last = new ProjectionMemo.Entry(sourceOrigin, inherited,
+					projected(sourceOrigin, sources, targets, inherited));
+			memo.last = last;
+		}
+		return withoutAbsentParameters(last.projected, targets, output);
+	}
+
 	/** The emitted mapping decides whether a projection actually bound a parameter name. */
 	public static BindingSetOrigin projected(BindingSet source, String[] sources, String[] targets,
 			BindingSet parent, boolean inheritParent, BindingSet output) {
-		BindingSetOrigin origin = projected(source, sources, targets, parent, inheritParent);
+		return withoutAbsentParameters(projected(source, sources, targets, parent, inheritParent), targets, output);
+	}
+
+	private static BindingSetOrigin withoutAbsentParameters(BindingSetOrigin origin, String[] targets,
+			BindingSet output) {
 		if (!origin.hasParameters()) {
 			return origin;
 		}

@@ -66,6 +66,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 	private final boolean includeParentBindings;
 	private final String[] sourceNames;
 	private final String[] targetNames;
+	private final BindingSetOrigin.ProjectionMemo originMemo = new BindingSetOrigin.ProjectionMemo();
 
 	/*--------------*
 	 * Constructors *
@@ -340,7 +341,7 @@ public class ProjectionIterator extends ConvertingIteration<BindingSet, BindingS
 			inherited = projectBindings(qbs, sourceBindings);
 		}
 		BindingSetOrigin origin = BindingSetOrigin.projected(sourceBindings, sourceNames, targetNames,
-				parentBindings, includeParentBindings, qbs);
+				parentBindings, includeParentBindings, qbs, originMemo);
 		if (inherited != null) {
 			origin = BindingSetOrigin.overlay(origin, BindingSetOrigin.of(parentBindings), inherited);
 		}
