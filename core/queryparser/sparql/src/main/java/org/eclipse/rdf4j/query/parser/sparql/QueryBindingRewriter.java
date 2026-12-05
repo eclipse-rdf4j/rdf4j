@@ -62,13 +62,20 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
 import org.eclipse.rdf4j.query.parser.sparql.ast.TokenMgrError;
 import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 
-/** Selects whole binding names that can be removed without removing an observable variable or changing its scope. */
+/** Selects whole binding names for scoped transport or deliberate legacy substitution. */
 final class QueryBindingRewriter {
+
+	private static final boolean LEGACY_SERVICE_BINDINGS = Boolean
+			.getBoolean("rdf4j.sparql.service.legacyBindingSubstitution");
 
 	private QueryBindingRewriter() {
 	}
 
 	static String rewrite(String source, BindingSet bindings) {
+		return rewrite(source, bindings, LEGACY_SERVICE_BINDINGS);
+	}
+
+	static String rewrite(String source, BindingSet bindings, boolean legacyServiceBindings) {
 		Objects.requireNonNull(source);
 		Objects.requireNonNull(bindings);
 		if (bindings.isEmpty()) {
@@ -90,6 +97,9 @@ final class QueryBindingRewriter {
 			if (!locallyOwned.isEmpty()) {
 				checkLocalValues(syntax, bindings, locallyOwned);
 			}
+			var legacy = legacyServiceBindings
+					? LegacyServiceBindingRewriter.rewrite(source, syntax, bindings)
+					: new LegacyServiceBindingRewriter.Result(source, Set.of());
 			Map<String, String> substitutions = new LinkedHashMap<>();
 			MapBindingSet remaining = new MapBindingSet();
 			for (var binding : bindings) {
@@ -97,14 +107,14 @@ final class QueryBindingRewriter {
 					StringBuilder value = new StringBuilder();
 					SPARQLQueries.appendBindingValue(binding.getValue(), value);
 					substitutions.put(binding.getName(), value.toString());
-				} else {
+				} else if (!legacy.completed().contains(binding.getName())) {
 					remaining.addBinding(binding);
 				}
 			}
 			boolean observesMappingDomains = mentioned.stream().anyMatch(remaining::hasBinding)
 					&& containsDistinctWildcardCount(syntax)
 					&& (root.getBindingsClause() != null || !fixedBindingDomain(root.getWhereClause()));
-			String rewritten = SPARQLVariableSubstitution.substitute(source, substitutions);
+			String rewritten = SPARQLVariableSubstitution.substitute(legacy.source(), substitutions);
 			return SPARQLQueries.withInitialBindings(rewritten, remaining, true, observesMappingDomains);
 		} catch (ParseException | TokenMgrError | VisitorException failure) {
 			throw new MalformedQueryException(failure.getMessage(), failure);
@@ -120,7 +130,8 @@ final class QueryBindingRewriter {
 			if (values) {
 				locallyOwned.add(name);
 			}
-			if (!safeOccurrence(variable, root, bindings.getValue(name))) {
+			Value value = bindings.getValue(name);
+			if (!safeOccurrence(variable, root, value)) {
 				candidates.remove(name);
 			}
 		}
