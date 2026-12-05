@@ -34,6 +34,17 @@ class LegacyServiceBindingSubstitutionTest {
 			}""";
 
 	@Test
+	void substitutesAtEveryNestedServiceDepth() {
+		String body = "?s <urn:p> ?input";
+		for (int depth = 1; depth <= 3; depth++) {
+			body = "SERVICE <urn:service" + depth + "> { " + body + " }";
+			String query = "SELECT ?s WHERE { " + body + " }";
+			assertEquals(query.replace("?input", "\"Germany\""),
+					QueryBindingRewriter.rewrite(query, bindings("Germany"), true));
+		}
+	}
+
+	@Test
 	void usesAnOrdinaryStringLiteralOnlyWhenOptedIn() {
 		var bindings = bindings("((+(Germany OR Germany*)))");
 		String legacy = QueryBindingRewriter.rewrite(STARDOG, bindings, true);
@@ -66,24 +77,6 @@ class LegacyServiceBindingSubstitutionTest {
 				.contains("\"17\"^^<http://www.w3.org/2001/XMLSchema#int>"));
 		bindings.setBinding("input", factory.createLiteral("Grüße", "de"));
 		assertTrue(QueryBindingRewriter.rewrite(query, bindings, true).contains("\"Grüße\"@de"));
-	}
-
-	@Test
-	void retainsModernHandlingForOtherScopes() {
-		for (String query : new String[] {
-				"SELECT ?input WHERE { SERVICE <urn:service> { ?s <urn:p> ?input } }",
-				"SELECT * WHERE { ?r <urn:r> ?input . SERVICE <urn:service> { ?s <urn:p> ?input } }",
-				"SELECT * WHERE { SERVICE SILENT <urn:service> { ?s <urn:p> ?input } }",
-				"SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p>* ?input } }",
-				"SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p> ?input FILTER(BOUND(?input)) } }",
-				"SELECT * WHERE { SERVICE <urn:service> { SERVICE <urn:other> { ?s <urn:p> ?input } } }",
-				"SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?input } } }",
-				"SELECT * WHERE { SERVICE <urn:service> { VALUES ?input { \"Germany\" } ?s <urn:p> ?input } }"
-		}) {
-			var bindings = bindings("Germany");
-			assertEquals(QueryBindingRewriter.rewrite(query, bindings, false),
-					QueryBindingRewriter.rewrite(query, bindings, true), query);
-		}
 	}
 
 	private static MapBindingSet bindings(String value) {
