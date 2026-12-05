@@ -1874,9 +1874,10 @@ html[data-theme="dark"] .graph-explorer {
   align-items: center;
   gap: 6px;
   margin: 0;
-  padding: 0 8px 0 6px;
+  padding: 3px 8px 3px 6px;
   border: 1px solid var(--line-soft);
-  border-radius: 999px;
+  /* Half the compact badge height so the curve does not grow into wrapped text. */
+  border-radius: 12px;
   color: var(--ink);
   background: var(--panel);
   font: 400 12px/1.3 var(--sans);
