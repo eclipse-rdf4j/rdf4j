@@ -130,6 +130,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.BNodeIdResolver;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.StoredBNodeIdResolver;
@@ -142,6 +143,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -182,6 +184,7 @@ import org.slf4j.LoggerFactory;
  */
 @Experimental
 @InternalUseOnly
+@PureValueFactoryTermConstruction
 public class ValueStore extends AbstractValueFactory implements BNodeIdResolver, StoredBNodeIdResolver {
 	@Override
 	public boolean hasStoredBNodeId(String id) {
@@ -11199,7 +11202,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** One dictionary view's preparation service; models retain only its metadata-only owner and generation. */
-	private final class ValuePreparer implements Function<Value, Value> {
+	private final class ValuePreparer implements StatementInputLookup {
 		private volatile ReadSnapshot snapshot;
 		private final OwnedValueCapturer capturer = new OwnedValueCapturer() {
 			@Override
@@ -11209,6 +11212,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			@Override
 			public boolean canOmitUnusedStatementBindings() {
+				return true;
+			}
+
+			@Override
+			public boolean allowsGraphBodySpeculation() {
 				return true;
 			}
 

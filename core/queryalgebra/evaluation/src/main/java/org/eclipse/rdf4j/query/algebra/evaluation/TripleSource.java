@@ -42,6 +42,16 @@ public interface TripleSource extends AvailableStatementOrder {
 	EmptyIteration<? extends Statement> EMPTY_ITERATION = new EmptyIteration<>();
 
 	/**
+	 * Identifies the read view that permits scoped join planning to vary statement and graph-catalog demand. It
+	 * certifies a stable relation whose reads have no source-specific effects or failures that depend on which
+	 * compatible operand runs first. An order-only planning view returns the same identity as its delegate.
+	 */
+	@InternalUseOnly
+	default TripleSource scopeJoinOrderingOwner() {
+		return null;
+	}
+
+	/**
 	 * Gets all statements that have a specific subject, predicate and/or object. All three parameters may be null to
 	 * indicate wildcards. Optionally a (set of) context(s) may be specified in which case the result will be restricted
 	 * to statements matching one or more of the specified contexts.
@@ -236,10 +246,22 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * equal store-native value and retain a lookup result for the current read view, including a missing identifier. It
 	 * must not mutate caller values or retain the closed read view through returned values. A null preparer leaves
 	 * ordinary values and factory conversion unchanged. When a capturer is also supplied, both functions belong to this
-	 * same captured read view and must accept one another's owned representations.
+	 * same captured read view and must accept one another's owned representations. Sources may return a
+	 * {@link StatementInputLookup} when preparation is part of a physical statement lookup.
 	 */
 	default Function<Value, Value> getValuePreparer() {
 		return null;
+	}
+
+	/**
+	 * A store-owned lookup that may be omitted together with a statement access in a certified restricted plan. It only
+	 * resolves an equal representation in the current read view. Validation, application callbacks and errors that must
+	 * be observed independently of the physical access belong in an ordinary value preparer. Failures of lookups
+	 * actually performed still propagate.
+	 */
+	@FunctionalInterface
+	@InternalUseOnly
+	interface StatementInputLookup extends Function<Value, Value> {
 	}
 
 	/**

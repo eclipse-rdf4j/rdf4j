@@ -1659,30 +1659,19 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 */
 	private SlotPlan compileKeyedSubqueryJoin(Join join, TupleExpr leftArg, TupleExpr rightArg, SlotPlan left,
 			SlotPlan right, boolean usesGraphFrame) {
-		if (usesGraphFrame || forceInteriorIslands || join.isMergeJoin()
-				|| "false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"))) {
+		KeyedSubqueryJoinShape shape = keyedSubqueryJoinShape(join, leftArg, rightArg, usesGraphFrame,
+				forceInteriorIslands);
+		if (shape == null) {
 			return null;
 		}
-		String leftKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(leftArg);
-		String rightKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(rightArg);
-		if ((leftKey == null) == (rightKey == null)) {
-			// neither operand is keyed, or both are and the shape is ambiguous
-			return null;
-		}
-		boolean subIsLeft = leftKey != null;
-		String key = subIsLeft ? leftKey : rightKey;
+		boolean subIsLeft = shape.subIsLeft();
+		String key = shape.key();
 		TupleExpr subArg = subIsLeft ? leftArg : rightArg;
-		TupleExpr probeArg = subIsLeft ? rightArg : leftArg;
 		SlotPlan compiledSub = subIsLeft ? left : right;
 		SlotPlan compiledProbe = subIsLeft ? right : left;
 		if (!(compiledSub instanceof NativeSubqueryPlan subPlan) || !subPlan.independentOfOuterRow()
 				|| compiledProbe == EmptyPlan.INSTANCE || compiledProbe == SingletonPlan.INSTANCE
 				|| SlotPlan.requiresPhysicalCells(compiledSub) || SlotPlan.requiresPhysicalCells(compiledProbe)) {
-			return null;
-		}
-		Set<String> shared = new HashSet<>(subArg.getBindingNames());
-		shared.retainAll(probeArg.getBindingNames());
-		if (shared.size() != 1 || !shared.contains(key) || !probeArg.getAssuredBindingNames().contains(key)) {
 			return null;
 		}
 		long assured = SlotPlan.assuredMask(compiledProbe);
@@ -1691,6 +1680,41 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, keyedProvider(subArg, key, subPlan), slot(key),
 				assured, join, subIsLeft);
+	}
+
+	/** Lets the native compiler validate the physical operands of an eligible keyed join before choosing a host. */
+	static boolean mayCompileKeyedSubqueryJoin(Join join) {
+		TupleExpr left = join.getLeftArg();
+		TupleExpr right = join.getRightArg();
+		boolean usesGraphFrame = GraphFrameMapping.forSubqueries(right, left).length > 0
+				|| GraphFrameMapping.forSubqueries(left, right).length > 0;
+		return keyedSubqueryJoinShape(join, left, right, usesGraphFrame,
+				Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands")) != null;
+	}
+
+	private static KeyedSubqueryJoinShape keyedSubqueryJoinShape(Join join, TupleExpr left, TupleExpr right,
+			boolean usesGraphFrame, boolean forceIslands) {
+		if (usesGraphFrame || forceIslands || join.isMergeJoin()
+				|| "false".equalsIgnoreCase(System.getProperty("rdf4j.lmdb.keyedSubqueryJoin.enabled"))) {
+			return null;
+		}
+		String leftKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(left);
+		String rightKey = LmdbSubqueryKeyShapes.oneRowPerKeyVariable(right);
+		if ((leftKey == null) == (rightKey == null)) {
+			return null;
+		}
+		boolean subIsLeft = leftKey != null;
+		String key = subIsLeft ? leftKey : rightKey;
+		TupleExpr subquery = subIsLeft ? left : right;
+		TupleExpr probe = subIsLeft ? right : left;
+		Set<String> shared = new HashSet<>(subquery.getBindingNames());
+		shared.retainAll(probe.getBindingNames());
+		return shared.size() == 1 && shared.contains(key) && probe.getAssuredBindingNames().contains(key)
+				? new KeyedSubqueryJoinShape(key, subIsLeft)
+				: null;
+	}
+
+	private record KeyedSubqueryJoinShape(String key, boolean subIsLeft) {
 	}
 
 	/**

@@ -33,6 +33,25 @@ public interface StatementRestrictionSourceProvider {
 	}
 
 	/**
+	 * An absent ordinary IRI context can be scanned successfully and yields no statements. A matching statement
+	 * witnesses its context's membership in the same read view's catalog. The catalog may include empty graphs. Sources
+	 * that synthesize statements or fail lookups in uncatalogued contexts retain the membership lookup.
+	 */
+	default boolean statementContextsWitnessGraphMembership() {
+		return false;
+	}
+
+	/**
+	 * Certifies that a lookup across contexts yields exactly the union of the corresponding per-context statement bags,
+	 * with the same context identities as the graph catalog. This includes blank-node identity and provenance. In the
+	 * certified read view the access may replace graph enumeration, applying any query dataset mask to the returned
+	 * quads, when every output requires a named quad.
+	 */
+	default boolean supportsNamedQuadGraphAccess() {
+		return false;
+	}
+
+	/**
 	 * Certifies standard paths over this view's finite materialized relation and its top-level subject/object nodes.
 	 */
 	default StatementRestrictionSourcePlan preparePathRestriction(OriginalPathDescriptor syntax,

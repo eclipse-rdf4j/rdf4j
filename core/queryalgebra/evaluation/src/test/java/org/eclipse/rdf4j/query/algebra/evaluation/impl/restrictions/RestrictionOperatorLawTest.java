@@ -78,7 +78,10 @@ class RestrictionOperatorLawTest {
 						row(Map.of("s", SUBJECT, "x", ONE, "y", ZERO))),
 				rightFrames, null);
 		assertThat(plan.seekNames()).containsExactly("s");
-		assertThat(plan.blueprint().childSlotTransfers().get(1)).allMatch(slot -> slot == -1);
+		var rightSlots = plan.blueprint().childSlotTransfers().get(1);
+		assertThat(rightSlots.get(plan.layout().slot("s"))).isGreaterThanOrEqualTo(0);
+		assertThat(rightSlots.get(plan.layout().slot("x"))).isEqualTo(-1);
+		assertThat(rightSlots.get(plan.layout().slot("y"))).isEqualTo(-1);
 		assertThat(rows(plan, Map.of("x", ZERO, "y", ZERO))).isEmpty();
 		assertThat(rightFrames).singleElement().satisfies(frame -> {
 			assertThat(frame.value(frame.layout().slot("s"))).isEqualTo(SUBJECT);
@@ -126,6 +129,49 @@ class RestrictionOperatorLawTest {
 		assertThat(rightFrames.getFirst().value(rightFrames.getFirst().layout().slot("s"))).isEqualTo(SUBJECT);
 		assertThat(rightFrames.getFirst().value(rightFrames.getFirst().layout().slot("x"))).isNull();
 		assertThat(rightFrames.getLast().isUnrestricted()).isTrue();
+	}
+
+	@Test
+	void absorbedExternalKeyReusesOneRightWitnessFrame() {
+		for (var mode : List.of(RestrictionBindJoinIteration.Mode.OPTIONAL, RestrictionBindJoinIteration.Mode.MINUS)) {
+			var left = assignment("s");
+			var right = assignment("s");
+			List<BindingSet> leftRows = List.of(row(Map.of("s", SUBJECT)), row(Map.of("s", SUBJECT)));
+			List<BindingSet> rightRows = List.of(row(Map.of("s", SUBJECT)));
+			left.setBindingSets(leftRows);
+			right.setBindingSets(rightRows);
+			BinaryTupleOperator operator = mode == RestrictionBindJoinIteration.Mode.OPTIONAL
+					? new LeftJoin(left, right)
+					: new Difference(left, right);
+			List<RestrictionFrame> probes = new ArrayList<>();
+			var plan = compile(operator, mode, leftRows, rightRows, probes, null);
+			assertThat(rows(plan, Map.of("s", SUBJECT))).containsExactlyElementsOf(
+					mode == RestrictionBindJoinIteration.Mode.OPTIONAL ? leftRows : List.of());
+			assertThat(probes).hasSize(2);
+			assertThat(probes.getLast()).as("%s absorbed frame", mode).isSameAs(probes.getFirst());
+		}
+	}
+
+	@Test
+	void aPreparedAbsorptionEstimateNeverCreatesAKeyOnAnUnboundLeftRow() {
+		var leftRows = new ArrayList<BindingSet>(List.of(row(Map.of("s", SUBJECT))));
+		var left = assignment("s");
+		left.setBindingSets(leftRows);
+		var right = assignment("s");
+		List<BindingSet> rightRows = List.of(row(Map.of("s", ONE)));
+		right.setBindingSets(rightRows);
+		for (var mode : List.of(RestrictionBindJoinIteration.Mode.OPTIONAL, RestrictionBindJoinIteration.Mode.MINUS)) {
+			leftRows.set(0, row(Map.of("s", SUBJECT)));
+			BinaryTupleOperator op = mode == RestrictionBindJoinIteration.Mode.OPTIONAL
+					? new LeftJoin(left.clone(), right.clone())
+					: new Difference(left.clone(), right.clone());
+			List<RestrictionFrame> probes = new ArrayList<>();
+			var plan = compile(op, mode, leftRows, rightRows, probes, null);
+			leftRows.set(0, row(Map.of()));
+			assertThat(rows(plan, Map.of("s", SUBJECT))).containsExactlyElementsOf(
+					mode == RestrictionBindJoinIteration.Mode.OPTIONAL ? List.of() : leftRows);
+			assertThat(probes).singleElement().satisfies(probe -> assertThat(probe.isUnrestricted()).isTrue());
+		}
 	}
 
 	private PreparedRestrictionPlan compile(BinaryTupleOperator node, RestrictionBindJoinIteration.Mode mode,

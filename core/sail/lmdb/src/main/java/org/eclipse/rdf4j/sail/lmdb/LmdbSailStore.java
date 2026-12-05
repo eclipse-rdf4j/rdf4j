@@ -7208,6 +7208,7 @@ class LmdbSailStore implements SailStore {
 						config.getOptimizerSamplingEnabled(), config.getOptimizerSamplingMaxMillis(),
 						config.getOptimizerSamplingMaxRows(), config.getBackgroundRawSamplingEnabled());
 				loaded.setSamplingViewSupplier(() -> beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
+				loaded.setSamplingLangTagCase(queryExecutionPolicy.langTagCase());
 				sketchBasedJoinEstimator.setRebuildAllowedSupplier(() -> !storeTxnStarted.get());
 				sketchBasedJoinEstimator.configurePersistence(estimatorPath, snapshotExists);
 				beforeSketchProviderPublicationForTest();
@@ -9658,13 +9659,13 @@ class LmdbSailStore implements SailStore {
 			LmdbSailDataset source, Resource subj, IRI pred, Value obj, Resource... contexts) throws IOException {
 		if (!source.explicit && !mayHaveInferred) {
 			// there are no inferred statements and the iterator should only return inferred statements
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 		long subjID = LmdbValue.UNKNOWN_ID;
 		if (subj != null) {
 			subjID = valueStore.getStatementId(source.readView.valueSnapshot(), subj, ValuePosition.SUBJECT);
 			if (subjID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -9672,7 +9673,7 @@ class LmdbSailStore implements SailStore {
 		if (pred != null) {
 			predID = valueStore.getStatementId(source.readView.valueSnapshot(), pred, ValuePosition.PREDICATE);
 			if (predID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -9681,7 +9682,7 @@ class LmdbSailStore implements SailStore {
 			objID = valueStore.getStatementId(source.readView.valueSnapshot(), obj, ValuePosition.OBJECT);
 
 			if (objID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -9692,7 +9693,7 @@ class LmdbSailStore implements SailStore {
 			if (contexts.length == 1) {
 				contextID = statementContextId(source, context);
 				if (contextID == LmdbValue.UNKNOWN_ID) {
-					return IterationConstants.EMPTY_STATEMENT_ITERATION;
+					return EmptyIteration.withoutIndexLookups();
 				}
 			}
 			RecordIterator records = source.statementRecords(subjID, predID, objID, contextID,
@@ -9714,7 +9715,7 @@ class LmdbSailStore implements SailStore {
 			}
 
 			if (perContextIterList.isEmpty()) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 			if (perContextIterList.size() == 1) {
 				return semanticStatements(source, perContextIterList.getFirst(), subj, pred, obj, cancellation);
@@ -9793,20 +9794,20 @@ class LmdbSailStore implements SailStore {
 			throw new IllegalArgumentException("Legacy semantic statement scans do not support physical ID ordering");
 		}
 		if (!source.explicit && !mayHaveInferred) {
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 
 		long subjID = subj == null ? LmdbValue.UNKNOWN_ID : source.idOf(subj, ValuePosition.SUBJECT);
 		if (subj != null && subjID == LmdbValue.UNKNOWN_ID) {
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 		long predID = pred == null ? LmdbValue.UNKNOWN_ID : source.idOf(pred, ValuePosition.PREDICATE);
 		if (pred != null && predID == LmdbValue.UNKNOWN_ID) {
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 		long objID = obj == null ? LmdbValue.UNKNOWN_ID : source.idOf(obj, ValuePosition.OBJECT);
 		if (obj != null && objID == LmdbValue.UNKNOWN_ID) {
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 
 		CursorCancellation cancellation = NativeLmdbQuerySource.captureCursorCancellation();
@@ -9814,12 +9815,12 @@ class LmdbSailStore implements SailStore {
 			long contextID = orderedContextId(contexts);
 			if (contexts.length == 1 && contexts[0] != null) {
 				if (contexts[0].isTripleTerm()) {
-					return IterationConstants.EMPTY_STATEMENT_ITERATION;
+					return EmptyIteration.withoutIndexLookups();
 				}
 				contextID = valueStore.getStatementId(source.readView.valueSnapshot(), contexts[0],
 						ValuePosition.CONTEXT);
 				if (contextID == LmdbValue.UNKNOWN_ID) {
-					return IterationConstants.EMPTY_STATEMENT_ITERATION;
+					return EmptyIteration.withoutIndexLookups();
 				}
 			}
 			return new LmdbStatementIterator(
@@ -9827,7 +9828,7 @@ class LmdbSailStore implements SailStore {
 					valueStore, source.readView.valueSnapshot(), statementOrder, subjID, predID, objID, contextID);
 		}
 
-		CloseableIteration<? extends Statement> iterator = IterationConstants.EMPTY_STATEMENT_ITERATION;
+		CloseableIteration<? extends Statement> iterator = EmptyIteration.withoutIndexLookups();
 		Comparator<Statement> statementComparator = statementOrder.getComparator(comparator);
 		try {
 			for (Resource context : contexts) {
@@ -10152,13 +10153,13 @@ class LmdbSailStore implements SailStore {
 		ValueStore.ReadSnapshot valueSnapshot = readView.valueSnapshot();
 		if (!explicit && !mayHaveInferred) {
 			// there are no inferred statements and the iterator should only return inferred statements
-			return IterationConstants.EMPTY_STATEMENT_ITERATION;
+			return EmptyIteration.withoutIndexLookups();
 		}
 		long subjID = LmdbValue.UNKNOWN_ID;
 		if (subj != null) {
 			subjID = valueStore.getStatementId(valueSnapshot, subj);
 			if (subjID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -10166,7 +10167,7 @@ class LmdbSailStore implements SailStore {
 		if (pred != null) {
 			predID = valueStore.getStatementId(valueSnapshot, pred);
 			if (predID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -10175,7 +10176,7 @@ class LmdbSailStore implements SailStore {
 			objID = valueStore.getStatementId(valueSnapshot, obj);
 
 			if (objID == LmdbValue.UNKNOWN_ID) {
-				return IterationConstants.EMPTY_STATEMENT_ITERATION;
+				return EmptyIteration.withoutIndexLookups();
 			}
 		}
 
@@ -10190,11 +10191,11 @@ class LmdbSailStore implements SailStore {
 				return new LmdbStatementIterator(records, valueStore, valueSnapshot, subj, pred, obj, null);
 			} else {
 				if (contexts[0].isTripleTerm()) {
-					return IterationConstants.EMPTY_STATEMENT_ITERATION;
+					return EmptyIteration.withoutIndexLookups();
 				}
 				long contextID = valueStore.getStatementId(valueSnapshot, contexts[0]);
 				if (contextID == LmdbValue.UNKNOWN_ID) {
-					return IterationConstants.EMPTY_STATEMENT_ITERATION;
+					return EmptyIteration.withoutIndexLookups();
 				}
 
 				RecordIterator records = tripleStore.getTriples(txn, subjID, predID, objID, contextID, explicit);
@@ -14336,6 +14337,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public QueryExecutionPolicy queryExecutionPolicy() {
+			return queryExecutionPolicy;
+		}
+
+		@Override
 		public LmdbNativeCostModelContext costModelContext() {
 			return costModelContext;
 		}
@@ -15409,15 +15415,13 @@ class LmdbSailStore implements SailStore {
 		if (cancellation != null) {
 			cancellation.forWorker().poll();
 		}
-		return EmptyRecordIterator.INSTANCE;
+		return EmptyRecordIterator.NO_INDEX_LOOKUP;
 	}
 
 	final class LmdbSailDataset
 			implements SailDataset, NativeLmdbQuerySource, StableStatementSailDataset, BNodeIdResolver {
 
-		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = new EmptyIteration<>();
-		private static final ExactStatementMatch DIRECT_STATEMENT_HIT = new ExactStatementMatch("direct", true);
-		private static final ExactStatementMatch DIRECT_STATEMENT_MISS = new ExactStatementMatch("direct", false);
+		private static final EmptyIteration<Boolean> NO_STATEMENT_MATCHES = EmptyIteration.withoutIndexLookups();
 
 		private final boolean explicit;
 		private final ReadView readView;
@@ -15926,6 +15930,16 @@ class LmdbSailStore implements SailStore {
 			}
 
 			@Override
+			public String getIndexNameActual() {
+				return reporting.getIndexNameActual();
+			}
+
+			@Override
+			public int getMinIndexLookupBoundPrefixLengthActual() {
+				return reporting.getMinIndexLookupBoundPrefixLengthActual();
+			}
+
+			@Override
 			public long getSourceRowsScannedActual() {
 				return reporting.getSourceRowsScannedActual();
 			}
@@ -16229,6 +16243,11 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public Object idSpace() {
 			return valueStore;
+		}
+
+		@Override
+		public QueryExecutionPolicy queryExecutionPolicy() {
+			return queryExecutionPolicy;
 		}
 
 		@Override
@@ -17263,9 +17282,9 @@ class LmdbSailStore implements SailStore {
 				}
 				if (directEligible()) {
 					int direct = directAdjacency.tryHas(adjacencyView, subj, pred, obj, context, explicit,
-							cancellation);
+							cancellation, pointMatches);
 					if (direct >= 0) {
-						return directPointResult(direct == 1, pointMatches);
+						return direct == 1;
 					}
 				}
 				return lmdbMembership(subj, pred, obj, context, cancellation, pointMatches);
@@ -17298,7 +17317,8 @@ class LmdbSailStore implements SailStore {
 					adjacencyHigh, adjacencyKey, adjacencyWork, lmdbLow, lmdbHigh, lmdbKey, lmdbWork);
 			if (winner == LmdbStatementAccessArbiter.Source.ADJACENCY) {
 				long started = System.nanoTime();
-				int direct = directAdjacency.tryHas(adjacencyView, subj, pred, obj, context, explicit, cancellation);
+				int direct = directAdjacency.tryHas(adjacencyView, subj, pred, obj, context, explicit, cancellation,
+						pointMatches);
 				boolean result;
 				double actualWork = 1D;
 				if (direct >= 0) {
@@ -17315,6 +17335,10 @@ class LmdbSailStore implements SailStore {
 									pointMatches);
 						}
 						result = iterator.next() != null;
+						if (pointMatches != null) {
+							pointMatches.recordPointMatch(iterator.getIndexNameActual(), result,
+									iterator.getMinIndexLookupBoundPrefixLengthActual());
+						}
 						long scanned = iterator.getSourceRowsScannedActual();
 						actualWork = scanned >= 0L ? Math.max(1L, scanned)
 								: result ? 1D : Math.max(1D, adjacencyWork);
@@ -17323,7 +17347,7 @@ class LmdbSailStore implements SailStore {
 				statementAccessEvidence.completed(regime, adjacencyKey, System.nanoTime() - started, actualWork);
 				observeOutranked(observer, "LMDB", winner, null, subj, pred, obj, context);
 				observeSelected(observer, winner, adjacencyKey, null, subj, pred, obj, context);
-				return directPointResult(result, pointMatches);
+				return result;
 			}
 			observeOutranked(observer, "ADJACENCY", winner, null, subj, pred, obj, context);
 			return hasLmdb(subj, pred, obj, context, observer, regime, lmdbKey, lmdbWork, cancellation, pointMatches);
@@ -17339,11 +17363,6 @@ class LmdbSailStore implements SailStore {
 			observeSelected(observer, LmdbStatementAccessArbiter.Source.LMDB, lmdbKey, null, subj, pred, obj,
 					context);
 			return result;
-		}
-
-		private boolean directPointResult(boolean matched, StatementMatchIteration pointMatches) {
-			return pointMatches == null ? matched
-					: pointMatches.recordPointMatch(matched ? DIRECT_STATEMENT_HIT : DIRECT_STATEMENT_MISS);
 		}
 
 		private boolean lmdbMembership(long subj, long pred, long obj, long context, CursorCancellation cancellation,
@@ -18218,6 +18237,16 @@ class LmdbSailStore implements SailStore {
 			}
 
 			@Override
+			public int getMinIndexLookupBoundPrefixLengthActual() {
+				return delegate.getMinIndexLookupBoundPrefixLengthActual();
+			}
+
+			@Override
+			public String getIndexNameActual() {
+				return delegate.getIndexNameActual();
+			}
+
+			@Override
 			public long getSourceRowsScannedActual() {
 				return delegate.getSourceRowsScannedActual();
 			}
@@ -18253,6 +18282,7 @@ class LmdbSailStore implements SailStore {
 		/** Only eligible ordinary scans need to retain or snapshot reporting for a resettable delegate. */
 		private final class RetainedStatementRecordIterator extends NativeSourceReadLockedRecordIterator {
 			private String closedIndexName;
+			private int closedIndexPrefix;
 			private long closedRowsScanned;
 			private long closedRowsMatched;
 			private long closedRowsFiltered;
@@ -18264,6 +18294,19 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public synchronized String getIndexName() {
 				return super.closed ? closedIndexName : super.getIndexName();
+			}
+
+			@Override
+			public synchronized String getIndexNameActual() {
+				if (super.closed) {
+					return closedIndexPrefix == IndexReportingIterator.NO_INDEX_LOOKUPS ? "" : closedIndexName;
+				}
+				return super.getIndexNameActual();
+			}
+
+			@Override
+			public synchronized int getMinIndexLookupBoundPrefixLengthActual() {
+				return super.closed ? closedIndexPrefix : super.getMinIndexLookupBoundPrefixLengthActual();
 			}
 
 			@Override
@@ -18300,6 +18343,7 @@ class LmdbSailStore implements SailStore {
 					try {
 						super.delegate.close();
 						closedIndexName = super.delegate.getIndexName();
+						closedIndexPrefix = super.delegate.getMinIndexLookupBoundPrefixLengthActual();
 						closedRowsScanned = super.delegate.getSourceRowsScannedActual();
 						closedRowsMatched = super.delegate.getSourceRowsMatchedActual();
 						closedRowsFiltered = super.delegate.getSourceRowsFilteredActual();
@@ -18473,7 +18517,8 @@ class LmdbSailStore implements SailStore {
 		}
 
 		private class StatementMatchIteration extends AbstractCloseableIteration<Boolean>
-				implements CooperativeCancellation, IndexReportingIterator {
+				implements CooperativeCancellation, IndexReportingIterator,
+				LmdbDirectAdjacencyStore.BoundPointObserver {
 			private final RecordIterator records;
 			private final RecordIterator physicalRecords;
 			private CursorCancellation cancellation;
@@ -18482,6 +18527,7 @@ class LmdbSailStore implements SailStore {
 			private long exactRowsMatched = -1;
 			private String pointIndex;
 			private String additionalPointIndex;
+			private int pointPrefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
 			private boolean buffered;
 
 			StatementMatchIteration(RecordIterator records, CursorCancellation cancellation) {
@@ -18508,17 +18554,27 @@ class LmdbSailStore implements SailStore {
 			}
 
 			final boolean recordPointMatch(ExactStatementMatch match) {
+				return recordPointMatch(match.indexName(), match.matched(), 4);
+			}
+
+			@Override
+			public void observedDirectPoint(boolean matched, int prefix) {
+				recordPointMatch(LmdbDirectAdjacencyRootIterator.INDEX_NAME, matched, prefix);
+			}
+
+			final boolean recordPointMatch(String indexName, boolean matched, int prefix) {
+				pointPrefix = IndexReportingIterator.mergeIndexLookupPrefixes(pointPrefix, prefix);
 				if (pointIndex == null) {
-					pointIndex = match.indexName();
+					pointIndex = indexName;
 					exactRowsMatched = 0;
-				} else if (!pointIndex.equals(match.indexName())) {
+				} else if (!pointIndex.equals(indexName)) {
 					// Point probes use either direct adjacency or this snapshot's primary triple index.
-					additionalPointIndex = match.indexName();
+					additionalPointIndex = indexName;
 				}
-				if (match.matched()) {
+				if (matched) {
 					exactRowsMatched++;
 				}
-				return match.matched();
+				return matched;
 			}
 
 			private void checkLocalCancellation() {
@@ -18604,6 +18660,17 @@ class LmdbSailStore implements SailStore {
 				}
 				return additionalPointIndex == null ? Objects.toString(pointIndex, "")
 						: pointIndex + ", " + additionalPointIndex;
+			}
+
+			@Override
+			public int getMinIndexLookupBoundPrefixLengthActual() {
+				return physicalRecords == null ? pointPrefix
+						: physicalRecords.getMinIndexLookupBoundPrefixLengthActual();
+			}
+
+			@Override
+			public String getIndexNameActual() {
+				return physicalRecords == null ? getIndexName() : physicalRecords.getIndexNameActual();
 			}
 
 			@Override
@@ -18781,6 +18848,16 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public String getIndexName() {
 				return indexReporter.getIndexName();
+			}
+
+			@Override
+			public String getIndexNameActual() {
+				return indexReporter.getIndexNameActual();
+			}
+
+			@Override
+			public int getMinIndexLookupBoundPrefixLengthActual() {
+				return indexReporter.getMinIndexLookupBoundPrefixLengthActual();
 			}
 
 			@Override

@@ -35,6 +35,11 @@ public interface OwnedValueCapturer extends Function<Value, Value> {
 		return false;
 	}
 
+	/** Whether a GRAPH body may capture earlier or skip a capture without observable effects or failures. */
+	default boolean allowsGraphBodySpeculation() {
+		return false;
+	}
+
 	/**
 	 * Identity of an active capture owner, or null when no replay ownership can be shared. Values the replay provider
 	 * certified with the same token must still satisfy {@link #owns(Value)}. The token may outlive the query on a row

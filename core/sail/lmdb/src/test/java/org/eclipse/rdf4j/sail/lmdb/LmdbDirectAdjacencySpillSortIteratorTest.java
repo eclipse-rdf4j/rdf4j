@@ -13,8 +13,11 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbDirectAdjacencySpillSortIteratorTest {
 
@@ -40,9 +43,39 @@ class LmdbDirectAdjacencySpillSortIteratorTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void preservesPhysicalLookupWhenSortingByContext(boolean consume) {
+		var sorted = new LmdbDirectAdjacencySpillSortIterator(rows(4), StatementOrder.C);
+		try (sorted) {
+			assertThat(sorted.getIndexName()).isEqualTo("direct-cspo");
+			assertThat(sorted.getIndexNameActual()).isEmpty();
+			assertThat(sorted.getMinIndexLookupBoundPrefixLengthActual())
+					.isEqualTo(IndexReportingIterator.NO_INDEX_LOOKUPS);
+			if (consume) {
+				assertThat(sorted.next()).isNotNull();
+				assertThat(sorted.getIndexNameActual()).isEqualTo("direct-spoc");
+				assertThat(sorted.getMinIndexLookupBoundPrefixLengthActual()).isEqualTo(2);
+			}
+		}
+		assertThat(sorted.getIndexNameActual()).isEqualTo(consume ? "direct-spoc" : "");
+		assertThat(sorted.getMinIndexLookupBoundPrefixLengthActual())
+				.isEqualTo(consume ? 2 : IndexReportingIterator.NO_INDEX_LOOKUPS);
+	}
+
 	private static RecordIterator rows(int count) {
 		return new RecordIterator() {
 			private int next;
+
+			@Override
+			public int getMinIndexLookupBoundPrefixLengthActual() {
+				return next > 0 ? 2 : IndexReportingIterator.NO_INDEX_LOOKUPS;
+			}
+
+			@Override
+			public String getIndexName() {
+				return "direct-spoc";
+			}
 
 			@Override
 			public long[] next() {

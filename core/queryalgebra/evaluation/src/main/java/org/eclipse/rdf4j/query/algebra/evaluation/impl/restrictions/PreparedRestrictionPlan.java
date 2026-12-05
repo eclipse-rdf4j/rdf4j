@@ -21,6 +21,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -41,9 +42,17 @@ public final class PreparedRestrictionPlan {
 	private final Object executionIdentity;
 	private final Set<String> seekNames;
 	private final Opener opener;
+	private final PreparedRestrictionPlan orderedVariant;
 
 	public PreparedRestrictionPlan(RestrictionBlueprint blueprint, RestrictionLayout layout,
 			QueryEvaluationContext context, Set<String> seekNames, Opener opener) {
+		this(blueprint, layout, context, seekNames, opener, null);
+	}
+
+	private PreparedRestrictionPlan(RestrictionBlueprint blueprint, RestrictionLayout layout,
+			QueryEvaluationContext context, Set<String> seekNames, Opener opener,
+			PreparedRestrictionPlan orderedVariant) {
+		this.orderedVariant = orderedVariant;
 		this.blueprint = Objects.requireNonNull(blueprint);
 		this.layout = Objects.requireNonNull(layout);
 		this.context = Objects.requireNonNull(context);
@@ -62,6 +71,22 @@ public final class PreparedRestrictionPlan {
 
 	public Set<String> seekNames() {
 		return seekNames;
+	}
+
+	boolean usesStoreGraphCatalog() {
+		Dataset dataset = context.getDataset();
+		return dataset == null || !dataset.isExplicitReadDataset() && dataset.getNamedGraphResources().isEmpty()
+				&& dataset.getDefaultGraphResources().isEmpty();
+	}
+
+	/** A probe whose rows follow the original operand's encounter order for every frame. */
+	public PreparedRestrictionPlan orderedVariant() {
+		return orderedVariant;
+	}
+
+	public PreparedRestrictionPlan withOrderedVariant(PreparedRestrictionPlan ordered) {
+		return ordered == null ? this
+				: new PreparedRestrictionPlan(blueprint, layout, context, seekNames, opener, ordered);
 	}
 
 	public PreparedRestrictionPlan withOpener(Opener specialized) {

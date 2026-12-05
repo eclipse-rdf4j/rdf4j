@@ -106,6 +106,16 @@ final class LegacySemanticScope<E> extends LookAheadIteration<E> implements Inde
 	}
 
 	@Override
+	public String getIndexNameActual() {
+		return IndexReportingIterator.observedIndexName(source);
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return IndexReportingIterator.observedIndexPrefix(source);
+	}
+
+	@Override
 	public long getSourceRowsScannedActual() {
 		IndexReportingIterator reporter = indexReporter();
 		return reporter == null ? -1 : reporter.getSourceRowsScannedActual();

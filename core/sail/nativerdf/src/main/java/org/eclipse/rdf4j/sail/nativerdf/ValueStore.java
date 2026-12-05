@@ -52,6 +52,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.BNodeIdResolver;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.StoredBNodeIdResolver;
 import org.eclipse.rdf4j.model.TripleTerm;
@@ -95,6 +96,7 @@ import org.slf4j.LoggerFactory;
  *          one release to the next.
  */
 @InternalUseOnly
+@PureValueFactoryTermConstruction
 public class ValueStore extends SimpleValueFactory implements AutoCloseable, BNodeIdResolver, StoredBNodeIdResolver {
 	@Override
 	public boolean hasStoredBNodeId(String id) {

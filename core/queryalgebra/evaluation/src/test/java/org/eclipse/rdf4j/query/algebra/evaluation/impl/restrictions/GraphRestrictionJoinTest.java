@@ -13,22 +13,34 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.model.IRI;
+import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Literal.BaseDirection;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
+import org.eclipse.rdf4j.model.impl.SimpleLiteral;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
@@ -37,6 +49,7 @@ import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
@@ -44,7 +57,11 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryParseOptions;
 import org.eclipse.rdf4j.query.QueryParseOptions.GraphAlgebraMode;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.AbstractQueryModelNode;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Bound;
+import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
@@ -52,19 +69,37 @@ import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
+import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.federation.FederatedService;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.query.impl.SimpleDataset;
@@ -79,6 +114,356 @@ class GraphRestrictionJoinTest {
 	private static final IRI PREDICATE = iri("p");
 	private static final String FAILING_SERVICE = "SERVICE <urn:gbj:remote> { ?s :p ?o }";
 	private static final String CONTROLLED_SERVICE_FAILURE = "failure in the original GRAPH operand";
+
+	@Test
+	void subjectRestrictionReadsMatchingNamedQuadsWithoutCatalog() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI decoy = iri("decoy");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other, decoy), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other),
+				VF.createStatement(selected, PREDICATE, object),
+				VF.createStatement(decoy, PREDICATE, object, decoy)), true);
+
+		assertThat(evaluate(source, parse("?s ?g ?o", "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }")))
+				.containsExactlyInAnyOrder(row(Map.of("s", selected, "g", GRAPH, "o", object)),
+						row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void standaloneGraphSeeksNamedQuadsFromLocalValues() {
+		IRI subject = iri("subject");
+		IRI other = iri("other");
+		IRI first = iri("first");
+		IRI second = iri("second");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(subject, PREDICATE, first, GRAPH),
+				VF.createStatement(subject, PREDICATE, second, other),
+				VF.createStatement(subject, PREDICATE, first)), true);
+		String body = "GRAPH ?g { VALUES ?o { :first :second } ?s :p ?o }";
+
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.AUTO)).containsExactlyInAnyOrder(
+						row(Map.of("s", subject, "g", GRAPH, "o", first)),
+						row(Map.of("s", subject, "g", other, "o", second)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(null, PREDICATE, first, List.of()),
+				new Access(null, PREDICATE, second, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeUsesLocalKeyWhenTheSupplierLeavesSubjectUnbound() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(other, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected UNDEF } GRAPH ?g { VALUES ?o { :object } ?s :p ?o }";
+		var selectedRow = row(Map.of("s", selected, "g", GRAPH, "o", object));
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(selectedRow, selectedRow,
+				row(Map.of("s", other, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(selected, PREDICATE, object, List.of()),
+				new Access(null, PREDICATE, object, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeRetainsLocalValuesAndRepeatedVariables() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI q = iri("q");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, selected, GRAPH),
+				VF.createStatement(selected, PREDICATE, other, GRAPH),
+				VF.createStatement(selected, q, selected, other),
+				VF.createStatement(selected, PREDICATE, selected)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { VALUES ?k { :p :p :q UNDEF } ?s ?k ?s . }";
+		var pRow = row(Map.of("s", selected, "g", GRAPH, "k", PREDICATE));
+		var qRow = row(Map.of("s", selected, "g", other, "k", q));
+		assertThat(evaluate(source, parse("?s ?g ?k", body)))
+				.containsExactlyInAnyOrder(pRow, pRow, pRow, qRow, qRow);
+		assertThat(source.accesses).containsExactlyInAnyOrder(
+				new Access(selected, PREDICATE, selected, List.of()),
+				new Access(selected, PREDICATE, selected, List.of()),
+				new Access(selected, q, selected, List.of()),
+				new Access(selected, null, selected, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadEnumerationRetainsPhysicalBlankAndAliasContexts() {
+		IRI selected = iri("selected");
+		IRI object = iri("object");
+		Resource blank = VF.createBNode("namedQuadGraph");
+		RecordingTripleSource source = witnessedSource(List.of(blank, RDF4J.NIL, SESAME.NIL), List.of(
+				VF.createStatement(selected, PREDICATE, object, blank),
+				VF.createStatement(selected, PREDICATE, object, RDF4J.NIL),
+				VF.createStatement(selected, PREDICATE, object, SESAME.NIL),
+				VF.createStatement(selected, PREDICATE, iri("defaultObject"))), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(
+				row(Map.of("s", selected, "g", blank, "o", object)),
+				row(Map.of("s", selected, "g", RDF4J.NIL, "o", object)),
+				row(Map.of("s", selected, "g", SESAME.NIL, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeRespectsDeclaredNamedAndEmptyReadSets() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		SimpleDataset named = new SimpleDataset();
+		named.addNamedGraph(GRAPH);
+		var input = EmptyBindingSet.getInstance();
+		var mode = GraphJoinOptimization.REQUIRE_RESTRICTED;
+		assertThat(evaluate(source, parse("?s ?g ?o", body), named, input, mode))
+				.containsExactly(row(Map.of("s", selected, "g", GRAPH, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of(GRAPH)));
+		SimpleDataset defaults = new SimpleDataset();
+		defaults.addDefaultGraph(GRAPH);
+		SimpleDataset empty = new SimpleDataset();
+		empty.setExplicitReadDataset(true);
+		for (Dataset dataset : List.of(defaults, empty)) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, input, mode)).isEmpty();
+			assertThat(source.accesses).isEmpty();
+			assertThat(source.catalogOpens).isZero();
+		}
+	}
+
+	@Test
+	void namedQuadProbeFiltersAnExplicitMultipleGraphReadSetWithOneLookup() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI excluded = iri("excluded");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other, excluded), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other),
+				VF.createStatement(selected, PREDICATE, object, excluded),
+				VF.createStatement(selected, PREDICATE, object)), true);
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(GRAPH);
+		dataset.addNamedGraph(other);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).containsExactlyInAnyOrder(
+						row(Map.of("s", selected, "g", GRAPH, "o", object)),
+						row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of()));
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void namedQuadProbeLeavesExplicitAliasAndNullSelectorsToGraphEvaluation() {
+		IRI selected = iri("selected");
+		IRI physical = iri("physical");
+		IRI defaults = iri("defaults");
+		RecordingTripleSource source = witnessedSource(List.of(RDF4J.NIL), List.of(
+				VF.createStatement(selected, PREDICATE, physical, RDF4J.NIL),
+				VF.createStatement(selected, PREDICATE, defaults)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(RDF4J.NIL);
+		var mode = GraphJoinOptimization.REQUIRE_RESTRICTED;
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, EmptyBindingSet.getInstance(), mode))
+				.containsExactly(row(Map.of("s", selected, "g", RDF4J.NIL, "o", defaults)));
+		assertThat(source.accesses)
+				.containsExactly(new Access(selected, PREDICATE, null, Arrays.asList((Resource) null)));
+		source.resetObservations();
+		assertThat(evaluate(source, parse("?s ?g ?o", body), dataset, row(Map.of("g", RDF4J.NIL)), mode))
+				.containsExactly(row(Map.of("s", selected, "g", RDF4J.NIL, "o", physical)));
+		source.resetObservations();
+		var presentNull = new QueryBindingSet();
+		presentNull.setBinding("g", null);
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, presentNull, mode)).isEmpty();
+		assertThat(source.accesses).isEmpty();
+	}
+
+	@Test
+	void namedQuadProbeRetainsGraphEncounterOrderForSlice() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(other, GRAPH), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other)), true);
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body, "LIMIT 1")))
+				.containsExactly(row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactly(new Access(selected, PREDICATE, null, List.of(other)));
+	}
+
+	@Test
+	void namedQuadProbeRetainsCatalogWhenTheReadViewDoesNotMatch() {
+		IRI selected = iri("selected");
+		IRI other = iri("other");
+		IRI object = iri("object");
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(selected, PREDICATE, object, GRAPH),
+				VF.createStatement(selected, PREDICATE, object, other))) {
+			@Override
+			public RecordingTripleSource scopeJoinOrderingOwner() {
+				return this;
+			}
+
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			public boolean supportsNamedQuadGraphAccess() {
+				return true;
+			}
+
+			@Override
+			public StatementRestrictionSourcePlan prepareStatementRestriction(StatementPattern pattern,
+					QueryEvaluationContext context, RestrictionLayout scope) {
+				return pattern.getScope() == StatementPattern.Scope.NAMED_CONTEXTS
+						? owner -> new StatementRestrictionSourceView(this, new Object())
+						: super.prepareStatementRestriction(pattern, context, scope);
+			}
+		};
+		String body = "VALUES ?s { :selected } GRAPH ?g { ?s :p ?o }";
+		assertThat(evaluate(source, parse("?s ?g ?o", body))).containsExactlyInAnyOrder(
+				row(Map.of("s", selected, "g", GRAPH, "o", object)),
+				row(Map.of("s", selected, "g", other, "o", object)));
+		assertThat(source.accesses).containsExactlyInAnyOrder(new Access(selected, PREDICATE, null, List.of(GRAPH)),
+				new Access(selected, PREDICATE, null, List.of(other)));
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
+	void scopedSubselectProbesExportedKeyWhileKeepingHiddenBindingLocal() {
+		IRI selected = iri("selected");
+		IRI outside = iri("outside");
+		RecordingTripleSource source = witnessedSource(List.of(), IntStream.range(0, 100)
+				.mapToObj(i -> VF.createStatement(i == 0 ? selected : iri("decoy" + i), PREDICATE, iri("inside")))
+				.toList());
+		String driver = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) }";
+		String receiver = "{ SELECT DISTINCT ?s WHERE { ?s :p ?hidden } }";
+		BindingSet expected = row(Map.of("s", selected, "hidden", outside));
+		for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO))
+					.containsExactly(expected, expected);
+			assertThat(source.accesses).isNotEmpty().allMatch(access -> selected.equals(access.subject()));
+			assertThat(source.statementRows).isBetween(1L, 2L);
+		}
+	}
+
+	@Test
+	void reversingAPreparedJoinPreservesTheInvocationSeenByItsDependentArm() {
+		IRI a = iri("a");
+		IRI inside = iri("inside");
+		IRI q = iri("q");
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(a, PREDICATE, iri("hidden")), VF.createStatement(a, q, inside)));
+		var parsed = (QueryRoot) parse("*", "{ SELECT DISTINCT ?s { ?s :p ?hidden } } ?s :q ?z");
+		// A public algebra caller may prepare this join without the enclosing SELECT projection.
+		var root = new QueryRoot(((Projection) parsed.getArg()).getArg().clone());
+		var join = (Join) root.getArg();
+		join.getLeftArg().setResultSizeEstimate(128);
+		join.getRightArg().setResultSizeEstimate(1);
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		var empty = EmptyBindingSet.getInstance();
+		var presentNull = new QueryBindingSet();
+		presentNull.setBinding("z", null);
+		var expected = row(Map.of("s", a, "z", inside));
+		new ScopeChangeOptimizer(strategy, source).optimize(root, null, empty);
+		var prepared = strategy.precompile(root);
+		for (BindingSet invocation : List.of(empty, row(Map.of("z", iri("outside"))), presentNull, empty)) {
+			source.resetObservations();
+			try (var rows = prepared.evaluate(invocation)) {
+				assertThat(QueryResults.asList(rows)).containsExactly(expected);
+			}
+			assertThat(source.accesses.getFirst().predicate()).isEqualTo(invocation == empty ? q : PREDICATE);
+			// The projection drops caller-only z. Its dependent arm must obtain z from the original statement.
+			assertThat(source.accesses).filteredOn(access -> q.equals(access.predicate()))
+					.isNotEmpty()
+					.allMatch(access -> access.object() == null);
+		}
+	}
+
+	@Test
+	void mostlyUnboundDriversReadTheScopedRelationOnce() {
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(iri("selected"), PREDICATE, iri("one")),
+				VF.createStatement(iri("decoy"), PREDICATE, iri("two"))));
+		String driver = "VALUES ?s { UNDEF UNDEF UNDEF :selected }";
+		String receiver = "{ SELECT DISTINCT ?s { ?s :p ?o } }";
+		for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+			source.resetObservations();
+			var rows = optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO);
+			assertThat(rows).hasSize(7);
+			assertThat(rows.stream().filter(row -> iri("selected").equals(row.getValue("s")))).hasSize(4);
+			assertThat(source.accesses).containsExactly(new Access(null, PREDICATE, null, List.of()));
+		}
+	}
+
+	@Test
+	void receivingEvaluatorMustOwnTheScopeCertificate() {
+		IRI selected = iri("selected");
+		RecordingTripleSource source = witnessedSource(List.of(), List.of(
+				VF.createStatement(selected, PREDICATE, iri("one")),
+				VF.createStatement(iri("decoy"), PREDICATE, iri("two"))));
+		var stats = new EvaluationStatistics();
+		var owner = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		var other = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		String body = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) } "
+				+ "{ SELECT DISTINCT ?s { ?s :p ?hidden } }";
+		var expression = owner.optimize(parse("*", body), stats, EmptyBindingSet.getInstance());
+		var expected = row(Map.of("s", selected, "hidden", iri("outside")));
+		assertThat(evaluate(other, expression, EmptyBindingSet.getInstance())).containsExactly(expected, expected);
+		assertThat(source.accesses).containsExactly(new Access(null, PREDICATE, null, List.of()));
+	}
+
+	@Test
+	void scopedUnionAndOptionalUseTheExportedSubjectInBothOrders() {
+		IRI selected = iri("selected");
+		IRI otherPredicate = iri("other");
+		List<Statement> statements = new ArrayList<>();
+		for (int i = 0; i < 100; i++) {
+			IRI subject = i == 0 ? selected : iri("decoy" + i);
+			statements.add(VF.createStatement(subject, PREDICATE, iri("inside")));
+			statements.add(VF.createStatement(subject, otherPredicate, iri("extra")));
+		}
+		RecordingTripleSource source = witnessedSource(List.of(), statements);
+		String driver = "VALUES (?s ?hidden) { (:selected :outside) (:selected :outside) }";
+		BindingSet expected = row(Map.of("s", selected, "hidden", iri("outside")));
+		var receivers = Map.of(
+				"{ SELECT ?s { { ?s :p ?hidden } UNION { ?s :other ?hidden } } }", 4,
+				"{ SELECT ?s { ?s :p ?hidden OPTIONAL { ?s :other ?extra } } }", 2,
+				"{ { ?s :p :inside } UNION { ?s :other :extra } }", 4,
+				"{ ?s :p :inside OPTIONAL { ?s :other :extra } }", 2);
+		receivers.forEach((receiver, expectedSize) -> {
+			for (String query : List.of(driver + " " + receiver, receiver + " " + driver)) {
+				source.resetObservations();
+				var statistics = new EvaluationStatistics();
+				var strategy = new DefaultEvaluationStrategy(source, null, null, 0, statistics);
+				var empty = EmptyBindingSet.getInstance();
+				var plan = ScopeChangeOptimizer.optimizeForEmptyInput(strategy, parse("*", query), statistics, empty,
+						source, () -> true);
+				assertThat(evaluate(strategy, plan, empty)).as(query).containsOnly(expected).hasSize(expectedSize);
+				assertThat(source.accesses).as(query)
+						.isNotEmpty()
+						.allMatch(access -> selected.equals(access.subject()));
+				assertThat(source.statementRows).as(query).isBetween(2L, 4L);
+			}
+		});
+	}
 
 	@Test
 	void fixedGraphJoinBindsActualSubjectAtStatementAccess() {
@@ -283,6 +668,1311 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
+	void boundSelectorUsesStatementAsMembershipWitness() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, GRAPH, other)));
+		String body = "VALUES ?g { :G :G :missing } GRAPH ?g { ?g :p ?o }";
+		BindingSet expected = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(source, parse("?g ?o", body))).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+		assertThat(source.accesses).extracting(Access::contexts)
+				.contains(List.of(GRAPH))
+				.doesNotContain(List.of(other));
+	}
+
+	@Test
+	void membershipWitnessComposesThroughMandatoryJoinsAndUnions() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(GRAPH, GRAPH, GRAPH, GRAPH)));
+		String body = "VALUES ?g { :G :missing } GRAPH ?g { "
+				+ "{ VALUES ?g { :G :other } ?g :p ?g } UNION { ?s ?g ?o } UNION { ?s :p ?g } }";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactly(expected, expected, expected);
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void unboundSelectorEnumeratesAlongsideBoundAndDuplicateRows() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		String body = "VALUES ?g { :G UNDEF :G :missing } GRAPH ?g { ?g :p ?g }";
+		BindingSet first = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactlyInAnyOrder(
+				first, first, first, row(Map.of("g", other)));
+		assertThat(source.catalogOpens).isEqualTo(1);
+		assertThat(source.catalogCloses).isEqualTo(1);
+	}
+
+	@Test
+	void aSuccessfulStatementFreeBranchKeepsTheGraphGuard() {
+		IRI empty = iri("empty");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, empty), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		for (String pattern : List.of("{}", "VALUES ?x { 1 }", "{ ?s :p ?o } UNION { VALUES ?x { 1 } }",
+				"OPTIONAL { ?s :p ?o }", "GRAPH :G { ?s :p ?o }", "BIND(1 AS ?x)",
+				"SELECT ?x WHERE { BIND(1 AS ?x) }",
+				"SELECT REDUCED ?x WHERE { BIND(1 AS ?x) } ORDER BY ?x LIMIT 1",
+				"SELECT ?x WHERE { BIND(1 AS ?x) } GROUP BY ?x",
+				"SELECT (COUNT(*) AS ?count) WHERE { }", ":anchor :p* :anchor",
+				"GRAPH :G { BIND(1 AS ?x) }")) {
+			source.resetObservations();
+			String body = "VALUES ?g { :empty :missing } GRAPH ?g { " + pattern + " }";
+			assertThat(evaluate(source, parse("?g", body))).as(pattern).containsExactly(row(Map.of("g", empty)));
+			assertThat(source.catalogOpens).as(pattern).isPositive();
+		}
+	}
+
+	@Test
+	void explicitDatasetExcludesAStoredStatementWitness() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		SimpleDataset dataset = new SimpleDataset();
+		dataset.addNamedGraph(other);
+		String body = "VALUES ?g { :G :other } GRAPH ?g { ?g :p ?g }";
+		assertThat(evaluate(source, parse("?g", body), dataset, EmptyBindingSet.getInstance(),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).containsExactly(row(Map.of("g", other)));
+		assertThat(source.accesses).extracting(Access::contexts).doesNotContain(List.of(GRAPH));
+	}
+
+	@Test
+	void optimizedUnionSupplierOnlyReadsSelectedContexts() {
+		List<Resource> names = IntStream.range(0, 96).mapToObj(i -> (Resource) iri("g" + i)).toList();
+		List<Statement> statements = names.stream().map(g -> VF.createStatement(g, PREDICATE, g, g)).toList();
+		RecordingTripleSource source = witnessedSource(names, statements);
+		String graph = "GRAPH ?g { ?s :p ?o }";
+		String supplier = "{ { VALUES ?g { :g1 } } UNION { VALUES ?g { :missing } } }";
+		var expected = row(Map.of("g", iri("g1"), "s", iri("g1"), "o", iri("g1")));
+		for (String body : List.of(graph + " " + supplier, supplier + " " + graph)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, GraphJoinOptimization.AUTO)).containsExactly(expected);
+			assertThat(source.accesses).as(body)
+					.containsExactlyInAnyOrder(
+							new Access(null, PREDICATE, null, List.of(iri("g1"))),
+							new Access(null, PREDICATE, null, List.of(iri("missing"))));
+			assertThat(source.catalogOpens).isZero();
+		}
+	}
+
+	@Test
+	void optimizedGraphSupplierPreservesPartialBindingsAndMembership() {
+		IRI empty = iri("empty");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, empty),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		String supplier = "{ { VALUES ?g { :G UNDEF } } UNION { VALUES ?g { :G :empty :missing 123 } } }";
+		String guarded = "GRAPH ?g { VALUES ?o { :v } }";
+		String witnessed = "GRAPH ?g { ?g :p ?o }";
+		var nonemptyRow = row(Map.of("g", GRAPH, "o", iri("v")));
+		var emptyRow = row(Map.of("g", empty, "o", iri("v")));
+		var statementRow = row(Map.of("g", GRAPH, "o", GRAPH));
+		for (var mode : GraphJoinOptimization.values()) {
+			if (mode == GraphJoinOptimization.REQUIRE_RESTRICTED) {
+				// The cheaper one-row graph stays on the left. The ordinary UNION has no reverse-probe plan.
+				assertThatThrownBy(() -> optimizeAndEvaluate(source, supplier + " " + guarded, mode))
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining("Required GRAPH restriction could not be certified");
+			} else {
+				assertThat(optimizeAndEvaluate(source, supplier + " " + guarded, mode))
+						.as("guarded %s", mode)
+						.containsExactlyInAnyOrder(nonemptyRow, nonemptyRow, nonemptyRow, emptyRow, emptyRow);
+			}
+			assertThat(optimizeAndEvaluate(source, witnessed + " " + supplier, mode))
+					.as("witnessed %s", mode)
+					.containsExactly(statementRow, statementRow, statementRow);
+		}
+		source.resetObservations();
+		String selective = "{ { VALUES ?g { :empty } } UNION { VALUES ?g { :missing } } } "
+				+ "GRAPH ?g { { VALUES ?o { :v } } UNION { ?s :p ?o } }";
+		assertThat(optimizeAndEvaluate(source, selective, GraphJoinOptimization.REQUIRE_RESTRICTED))
+				.containsExactly(emptyRow);
+		assertThat(source.catalogOpens).isPositive();
+		assertThat(source.accesses).noneMatch(access -> access.contexts().contains(GRAPH));
+	}
+
+	private static List<BindingSet> optimizeAndEvaluate(RecordingTripleSource source, String body,
+			GraphJoinOptimization mode) {
+		var stats = new EvaluationStatistics();
+		var strategy = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+		var input = EmptyBindingSet.getInstance();
+		return evaluate(strategy, strategy.optimize(parse("*", body), stats, input), input);
+	}
+
+	@Test
+	void optimizedCompetingSuppliersSelectOnlyTheirCompatibleGraph() {
+		IRI other = iri("other");
+		IRI selects = iri("selects");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("source"), selects, GRAPH),
+				VF.createStatement(iri("source"), selects, other),
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, GRAPH, other)));
+		var stats = new EvaluationStatistics();
+		var strategy = new DefaultEvaluationStrategy(source, null, null, 0, stats);
+		var input = EmptyBindingSet.getInstance();
+		String body = "?source :selects ?g . VALUES ?g { :G :G } GRAPH ?g { ?g :p ?o }";
+		var plan = strategy.optimize(parse("?g ?o", body), stats, input);
+		BindingSet expected = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(strategy, plan, input)).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void selectingAGraphDoesNotExposeSupplierBindingsInsideItsBody() {
+		IRI subject = iri("subject");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(subject, PREDICATE, subject, GRAPH)));
+		String supplier = "VALUES (?g ?outer) { (:G :other) } GRAPH ?g { ";
+		for (String name : List.of("?g", "?outer")) {
+			String query = supplier + "?s :p ?o FILTER(BOUND(" + name + ")) }";
+			assertThat(evaluate(source, parse("?g", query)))
+					.as(name)
+					.isEmpty();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO)).as(name).isEmpty();
+		}
+		assertThat(evaluate(source, parse("?g ?z",
+				supplier + "?s :p ?o BIND(COALESCE(?g, :fallback) AS ?z) }")))
+						.containsExactly(row(Map.of("g", GRAPH, "z", iri("fallback"))));
+		assertThat(evaluate(source, parse("?g", supplier + "?x :p :subject MINUS { ?y :p :subject } }")))
+				.containsExactly(row(Map.of("g", GRAPH)));
+	}
+
+	@Test
+	void sourceMustCertifyThatAStatementWitnessesMembership() {
+		IRI hidden = iri("hidden");
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH),
+				List.of(VF.createStatement(hidden, PREDICATE, hidden, hidden)));
+		String body = "VALUES ?g { :hidden } GRAPH ?g { ?g :p ?g }";
+		assertThat(evaluate(source, parse("?g", body))).isEmpty();
+		assertThat(source.catalogOpens).isEqualTo(1);
+		assertThat(source.accesses).isEmpty();
+	}
+
+	@Test
+	void invocationSelectorKeepsItsOriginalCorrelationEnvironment() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, other, GRAPH)));
+		String body = "GRAPH ?g { ?g :p ?o }";
+		BindingSet input = row(Map.of("g", GRAPH, "o", other));
+		assertThat(evaluate(source, parse("?g ?o", body), null, input, GraphJoinOptimization.AUTO))
+				.containsExactly(input);
+		assertThat(evaluate(source, parse("?g ?o", body), null, row(Map.of("g", GRAPH, "o", GRAPH)),
+				GraphJoinOptimization.AUTO)).isEmpty();
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void customStatementAnswersKeepTheirCatalogGuard() {
+		RecordingTripleSource source = witnessedSource(List.of(), List.of());
+		var strategy = new DefaultEvaluationStrategy(source, null, null) {
+			@Override
+			protected boolean usesStandardPreparation() {
+				return true;
+			}
+
+			@Override
+			protected QueryEvaluationStep prepare(StatementPattern pattern, QueryEvaluationContext context) {
+				// The extension answers a ground pattern from its own relation.
+				return SingletonIteration::new;
+			}
+		};
+		var query = parse("?g", "GRAPH ?g { :s :p :o }");
+		assertThat(evaluate(strategy, query, row(Map.of("g", GRAPH)))).isEmpty();
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
+	void immutableValuesOnlyCheckDistinctCollisionsWhenTheSelectorCanMerge() {
+		var reads = new AtomicInteger();
+		List<BindingSet> rows = List.of(row(Map.of("x", GRAPH)), row(Map.of("x", GRAPH, "g", GRAPH)));
+		var values = new BindingSetAssignment();
+		values.setBindingSets((BindingSetAssignment.RepeatableBindingSetSource) () -> rows.stream()
+				.peek(ignored -> reads.incrementAndGet())
+				.iterator());
+		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Distinct(values)), true, false);
+		int afterPreparation = reads.get();
+		prepared.apply(row(Map.of("g", GRAPH)));
+		var unbound = prepared.apply(row(Map.of("outside", GRAPH)));
+		assertThat(reads).hasValue(afterPreparation);
+		assertThat(unbound.permitsMerge().test(GRAPH)).isFalse();
+		int afterFirstSelection = reads.get();
+		assertThat(unbound.permitsMerge().test(iri("other"))).isTrue();
+		assertThat(reads).hasValue(afterFirstSelection);
+	}
+
+	@Test
+	void preparedMinusRechecksReplacedValuesAndEditedHeaders() {
+		var left = new BindingSetAssignment();
+		left.setDeclaredBindingNames(Set.of("x", "g"));
+		left.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH, "g", GRAPH)))));
+		var right = left.clone();
+		right.setDeclaredBindingNames(Set.of("x", "g"));
+		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Difference(left, right)), true, false);
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isTrue();
+		right.getBindingNames().remove("g");
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
+		right.setDeclaredBindingNames(Set.of("x", "g"));
+		right.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH)))));
+		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
+	}
+
+	@Test
+	void emptyValuesUnionUsesItsStatementWitnessAcrossInvocations() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		var values = new BindingSetAssignment();
+		List<BindingSet> rows = new ArrayList<>();
+		values.setDeclaredBindingNames(Set.of("x"));
+		values.setBindingSets(rows);
+		var scan = new StatementPattern(Var.of("s"), Var.of("p", PREDICATE, true, true), Var.of("o"));
+		var query = new QueryRoot(new Graph(Var.of("g"), new Union(scan, values)));
+		var prepared = new DefaultEvaluationStrategy(source, null, null).precompile(query);
+		try (var result = prepared.evaluate(row(Map.of("g", GRAPH)))) {
+			assertThat(QueryResults.asList(result)).hasSize(1);
+		}
+		assertThat(source.catalogOpens).isZero();
+		rows.add(EmptyBindingSet.getInstance());
+		try (var result = prepared.evaluate(row(Map.of("g", iri("missing"))))) {
+			assertThat(QueryResults.asList(result)).isEmpty();
+		}
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
+	void parsedEmptyUnionRetainsCatalogWitnessAndOriginalBodyTelemetry() {
+		var source = witnessedSource(List.of(GRAPH), List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		var query = parse("?g", "GRAPH ?g { { VALUES ?o { :G } ?s :p ?o } UNION { VALUES ?x {} } }");
+		List<BindingSetAssignment> values = new ArrayList<>();
+		query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(BindingSetAssignment assignment) {
+				assignment.setRuntimeTelemetryEnabled(true);
+				values.add(assignment);
+			}
+		});
+		assertThat(evaluate(source, query, null, row(Map.of("g", GRAPH)), GraphJoinOptimization.AUTO))
+				.containsExactly(row(Map.of("g", GRAPH)));
+		assertThat(source.catalogOpens).isZero();
+		assertThat(values).extracting(v -> v.getLongMetricActual(TelemetryMetricNames.BINDINGS_PROVIDED_ACTUAL))
+				.contains(1L);
+	}
+
+	@Test
+	void trackedValuesReportRowsOnTheOriginalGraphBody() {
+		var values = new BindingSetAssignment();
+		values.setBindingSets(new ArrayList<>(List.of(EmptyBindingSet.getInstance())));
+		values.setRuntimeTelemetryEnabled(true);
+		var graph = new Graph(Var.of("g"), values);
+		assertThat(evaluate(witnessedSource(List.of(GRAPH), List.of()), new QueryRoot(graph)))
+				.containsExactly(row(Map.of("g", GRAPH)));
+		assertThat(values.getLongMetricActual(TelemetryMetricNames.BINDINGS_PROVIDED_ACTUAL)).isEqualTo(1);
+	}
+
+	@Test
+	void distinctAndStableFilterSelectAnEarlyGraphMerge() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+						VF.createStatement(iri("other"), PREDICATE, GRAPH, GRAPH)));
+		var scan = new StatementPattern(Var.of("g"), Var.of("p", PREDICATE, true, true), Var.of("o"));
+		var graph = new Graph(Var.of("g"), new Distinct(new Filter(scan, new Bound(Var.of("o")))));
+		assertThat(evaluate(source, new QueryRoot(graph))).containsExactly(row(Map.of("g", GRAPH, "o", GRAPH)));
+		assertThat(source.accesses).extracting(Access::subject).containsExactly(GRAPH);
+	}
+
+	@Test
+	void graphOutputInvokesCustomBindingHookForEachResult() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var calls = new AtomicInteger();
+		List<IRI> copies = new ArrayList<>();
+		var context = new QueryEvaluationContext.Minimal((Dataset) null) {
+			@Override
+			public BiConsumer<Value, MutableBindingSet> addBinding(String name) {
+				var delegate = super.addBinding(name);
+				if (!name.equals("g")) {
+					return delegate;
+				}
+				return (value, bindings) -> {
+					IRI copy = VF.createIRI(value.stringValue());
+					copies.add(copy);
+					bindings.addBinding("hookId", VF.createLiteral(calls.incrementAndGet()));
+					delegate.accept(copy, bindings);
+				};
+			}
+		};
+		var graph = new Graph(Var.of("g"), new Union(new SingletonSet(), new SingletonSet()));
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		try (var cursor = strategy.precompile(graph, context).evaluate(EmptyBindingSet.getInstance())) {
+			var rows = QueryResults.asList(cursor);
+			assertThat(rows).containsExactly(row(Map.of("g", GRAPH, "hookId", VF.createLiteral(1))),
+					row(Map.of("g", GRAPH, "hookId", VF.createLiteral(2))));
+			assertThat(calls).hasValue(2);
+			assertThat(rows.getFirst().getValue("g")).isSameAs(copies.getFirst());
+			assertThat(rows.getLast().getValue("g")).isSameAs(copies.getLast());
+		}
+	}
+
+	@Test
+	void absentGraphDoesNotInvokeBodyBindingHook() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var writes = new AtomicInteger();
+		var context = new QueryEvaluationContext.Minimal((Dataset) null) {
+			@Override
+			public BiConsumer<Value, MutableBindingSet> setBinding(String name) {
+				var delegate = super.setBinding(name);
+				if (!name.equals("payload")) {
+					return delegate;
+				}
+				return (value, bindings) -> {
+					writes.incrementAndGet();
+					delegate.accept(value, bindings);
+				};
+			}
+		};
+		var graph = new Graph(Var.of("g"),
+				new Extension(new SingletonSet(), new ExtensionElem(new ValueConstant(GRAPH), "payload")));
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		var step = strategy.precompile(graph, context);
+		try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThat(writes).hasValue(0);
+		try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+			assertThat(QueryResults.asList(rows)).containsExactly(row(Map.of("g", GRAPH, "payload", GRAPH)));
+		}
+		assertThat(writes).hasValue(1);
+	}
+
+	@Test
+	void outerCallbackObservesTheSameOccurrencesAfterGraphPlanning() {
+		IRI other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH),
+				VF.createStatement(other, PREDICATE, other, other)));
+		List<List<Value>> calls = new ArrayList<>();
+		Function observer = new Function() {
+			@Override
+			public String getURI() {
+				return NAMESPACE + "observe-graph-order";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				calls.add(List.of(args));
+				return factory.createLiteral(true);
+			}
+		};
+		FunctionRegistry registry = FunctionRegistry.getInstance();
+		registry.add(observer);
+		try {
+			String query = "VALUES ?i { :a :b } VALUES ?g { :H :G } GRAPH ?g { ?s :p ?o } "
+					+ "FILTER(:observe-graph-order(?g, ?i))";
+			var expected = optimizeAndEvaluate(source, query, GraphJoinOptimization.FORCE_INDEPENDENT);
+			assertThat(expected).hasSize(4);
+			assertThat(calls).isNotEmpty();
+			var originalCalls = List.copyOf(calls);
+			calls.clear();
+			assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO))
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(calls).containsExactlyElementsOf(originalCalls);
+		} finally {
+			registry.remove(observer);
+		}
+	}
+
+	@Test
+	void absentGraphDoesNotDemandDeterministicFunction() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var failure = new QueryEvaluationException("fatal deterministic function");
+		String uri = NAMESPACE + "can-fail";
+		Function function = new Function() {
+			@Override
+			public String getURI() {
+				return uri;
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory valueFactory, Value... values) {
+				if (values[0].stringValue().equals("raise")) {
+					throw failure;
+				}
+				return valueFactory.createLiteral(true);
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(function);
+		try {
+			for (String operand : List.of("FILTER(<" + uri + ">(?arg))",
+					"FILTER EXISTS { FILTER(<" + uri + ">(?arg)) }")) {
+				var expression = parse("?g", "GRAPH ?g { VALUES ?arg { \"raise\" \"ok\" } " + operand + " }");
+				QueryEvaluationUtility.pinFunctions(expression);
+				var step = new DefaultEvaluationStrategy(source, null).precompile(expression);
+				try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+					assertThat(rows.hasNext()).as(operand).isFalse();
+				}
+				assertThatThrownBy(() -> {
+					try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+						rows.hasNext();
+					}
+				}).as(operand).isSameAs(failure);
+			}
+		} finally {
+			registry.remove(function);
+		}
+	}
+
+	@Test
+	void absentGraphDoesNotDemandOpaqueScalar() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var graph = new Graph(Var.of("g"),
+				new Extension(new SingletonSet(), new ExtensionElem(new OpaqueScalar(), "payload")));
+		var step = new DefaultEvaluationStrategy(source, null).precompile(graph);
+		try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThatThrownBy(() -> {
+			try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+				rows.hasNext();
+			}
+		}).isInstanceOf(QueryEvaluationException.class).hasMessageContaining("Unsupported value expr type");
+	}
+
+	@Test
+	void absentGraphDoesNotDemandAnOpaqueValueCapturer() {
+		IRI inputValue = iri("bodyInput");
+		Value bodyValue = VF.createLiteral(inputValue.stringValue());
+		var failure = new QueryEvaluationException("fatal capture of the body value");
+		var source = new RecordingTripleSource(List.of(GRAPH), List.of()) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			public UnaryOperator<Value> getValueCapturer() {
+				return value -> {
+					if (bodyValue.equals(value)) {
+						throw failure;
+					}
+					return value;
+				};
+			}
+		};
+		var graph = new Graph(Var.of("g"),
+				new Extension(new SingletonSet(), new ExtensionElem(new Str(Var.of("input")), "payload")));
+		var step = new DefaultEvaluationStrategy(source, null).precompile(graph);
+		try (var rows = step.evaluate(row(Map.of("g", iri("missing"), "input", inputValue)))) {
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThatThrownBy(() -> {
+			try (var rows = step.evaluate(row(Map.of("g", GRAPH, "input", inputValue)))) {
+				rows.hasNext();
+			}
+		}).isSameAs(failure);
+	}
+
+	@Test
+	void absentGraphDoesNotReadAnotherGraph() {
+		var failure = new QueryEvaluationException("failure reading the nested graph");
+		var source = new RecordingTripleSource(List.of(GRAPH), List.of()) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			protected Stream<Statement> matchingStatements(Resource subject, IRI predicate, Value object,
+					List<Resource> requested) {
+				if (requested.contains(GRAPH)) {
+					throw failure;
+				}
+				return super.matchingStatements(subject, predicate, object, requested);
+			}
+		};
+		var query = parse("?g", "GRAPH ?g { GRAPH :G { ?s :p ?o } }");
+		var step = new DefaultEvaluationStrategy(source, null).precompile(query);
+		try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+			assertThat(rows.hasNext()).isFalse();
+		}
+		assertThatThrownBy(() -> {
+			try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+				rows.hasNext();
+			}
+		}).hasRootCause(failure);
+	}
+
+	@Test
+	void boundGraphUsesStatementWitnessBeforeRowDependentFilter() {
+		var graphs = IntStream.range(0, 100).mapToObj(index -> (Resource) iri("graph" + index)).toList();
+		Resource selected = graphs.getLast();
+		var subject = iri("selected");
+		var matching = VF.createLiteral("yes");
+		var nonMatching = VF.createLiteral("no");
+		var source = witnessedSource(graphs, List.of(
+				VF.createStatement(subject, PREDICATE, matching, selected),
+				VF.createStatement(subject, PREDICATE, nonMatching, selected)));
+		String filter = "?s :p ?o FILTER(STRSTARTS(?o, \"y\"))";
+		for (String body : List.of(filter, "?s :p ?o FILTER(STRSTARTS(CONCAT(STR(?o), \"!\"), \"y\"))",
+				"{ " + filter + " } UNION { " + filter + " }",
+				"{ { ?s :p ?o } UNION { ?s :p ?o } } FILTER(STRSTARTS(?o, \"y\"))",
+				"?s :p ?o FILTER(REGEX(?o, \"y\"))",
+				"{ SELECT DISTINCT ?s ?o WHERE { " + filter + " } }")) {
+			var expression = parse("?g ?s ?o", "GRAPH ?g { " + body + " }");
+			var input = row(Map.of("g", selected));
+			var statistics = new EvaluationStatistics();
+			var strategy = new DefaultEvaluationStrategy(source, null, null, 0, statistics);
+			source.resetObservations();
+			var optimized = strategy.optimize(expression, statistics, input);
+			var expected = row(Map.of("g", selected, "s", subject, "o", matching));
+			assertThat(evaluate(strategy, optimized, input)).as(body)
+					.containsExactlyElementsOf(
+							body.contains("UNION") ? List.of(expected, expected) : List.of(expected));
+			assertThat(source.catalogEntries).as("%s names visited", body).isZero();
+			assertThat(source.catalogOpens).as("%s catalog opens", body).isZero();
+			assertThat(source.accesses).as("%s statement accesses", body).isNotEmpty();
+		}
+	}
+
+	@Test
+	void ordinaryConstantComparisonKeepsTheStatementWitness() {
+		var source = witnessedSource(List.of(GRAPH), List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		var query = parse("?g ?s", "GRAPH ?g { ?s :p ?o FILTER(sameTerm(:G, :G)) }");
+		var input = row(Map.of("g", GRAPH));
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		assertThat(evaluate(strategy, query, input)).containsExactly(row(Map.of("g", GRAPH, "s", GRAPH)));
+		assertThat(source.catalogOpens).isZero();
+		assertThat(source.accesses).isNotEmpty();
+	}
+
+	@Test
+	void boundGraphExtensionUsesStatementWitnessBeforeRowDependentFactoryCall() {
+		var object = iri("object");
+		var failure = new IllegalStateException("creating a BIND literal");
+		var calls = new AtomicInteger();
+		var factory = new SimpleValueFactory() {
+			@Override
+			public Literal createLiteral(String label) {
+				calls.incrementAndGet();
+				throw failure;
+			}
+		};
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, object, GRAPH))) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			public ValueFactory getValueFactory() {
+				return factory;
+			}
+		};
+		for (String expression : List.of("STR(?o)", "STR(:object)",
+				"IF(BOUND(?o), STR(:object), \"fallback\")")) {
+			source.resetObservations();
+			calls.set(0);
+			String body = "GRAPH ?g { ?s ?p ?o BIND(" + expression + " AS ?value) }";
+			var step = new DefaultEvaluationStrategy(source, null).precompile(parse("?g ?value", body));
+			assertThat(QueryResults.asList(step.evaluate(row(Map.of("g", iri("missing")))))).as(expression)
+					.isEmpty();
+			assertThat(calls).as(expression).hasValue(0);
+			assertThat(source.catalogOpens).as(expression).isEqualTo(expression.equals("STR(?o)") ? 0 : 1);
+			assertThatThrownBy(() -> QueryResults.asList(step.evaluate(row(Map.of("g", GRAPH)))))
+					.as(expression)
+					.isSameAs(failure);
+			assertThat(calls).as(expression).hasValue(1);
+		}
+	}
+
+	@Test
+	void boundGraphKeepsMembershipBeforePreparingConstantFilterOperand() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var failure = new IllegalStateException("preparing a constant scalar");
+		var calls = new AtomicInteger();
+		String uri = NAMESPACE + "constant-filter-operand";
+		var function = new Function() {
+			@Override
+			public String getURI() {
+				return uri;
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				calls.incrementAndGet();
+				throw failure;
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(function);
+		try {
+			String body = "GRAPH ?g { ?s :p ?o FILTER(STRSTARTS(CONCAT(?o, <" + uri + ">()), \"y\")) }";
+			var expression = QueryEvaluationUtility.pinFunctions(parse("?g ?o", body));
+			var step = new DefaultEvaluationStrategy(source, null).precompile(expression);
+			try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+				assertThat(rows.hasNext()).isFalse();
+			}
+			assertThat(calls).hasValue(0);
+			assertThat(source.catalogOpens).isEqualTo(1);
+			assertThatThrownBy(() -> {
+				try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+					rows.hasNext();
+				}
+			}).isSameAs(failure);
+			assertThat(calls).hasValue(1);
+		} finally {
+			registry.remove(function);
+		}
+	}
+
+	@Test
+	void nestedGraphWithoutTriplesChecksMissingOuterGraphBeforeOpeningASecondCatalog() {
+		IRI innerGraph = iri("inner");
+		var graphs = List.<Resource>of(GRAPH, innerGraph);
+		for (String nested : List.of("GRAPH ?inner { VALUES ?x { :x } }", "GRAPH ?inner {}",
+				"GRAPH :inner { VALUES ?x { :x } }")) {
+			RecordingTripleSource source = new RecordingTripleSource(graphs, List.of(), false) {
+				@Override
+				public boolean statementContextsWitnessGraphMembership() {
+					return true;
+				}
+			};
+			String body = "GRAPH ?g { " + nested + " }";
+			var strategy = new DefaultEvaluationStrategy(source, null);
+			var step = strategy.precompile(parse("?g ?inner ?x", body));
+			try (var rows = step.evaluate(row(Map.of("g", iri("missing"))))) {
+				assertThat(QueryResults.asList(rows)).as(nested).isEmpty();
+			}
+			assertThat(source.catalogOpens).as(nested).isEqualTo(1);
+			assertThat(source.catalogCloses).as(nested).isEqualTo(1);
+			assertThat(source.accesses).as(nested).isEmpty();
+
+			source.resetObservations();
+			try (var rows = step.evaluate(row(Map.of("g", GRAPH)))) {
+				var result = QueryResults.asList(rows);
+				assertThat(result).as(nested)
+						.hasSize(nested.contains("?inner") ? 2 : 1)
+						.allSatisfy(row -> assertThat(row.getValue("g")).isEqualTo(GRAPH));
+			}
+			assertThat(source.catalogCloses).as(nested).isEqualTo(source.catalogOpens);
+			assertThat(source.accesses).as(nested).isEmpty();
+		}
+	}
+
+	@Test
+	void restrictedOuterAndNestedGraphShareOneLazyCatalog() {
+		IRI other = iri("other");
+		RecordingTripleSource source = new RecordingTripleSource(List.of(GRAPH, other, iri("inner"), iri("unread")),
+				List.of(),
+				false) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+		};
+		for (String selector : List.of(":G", ":missing")) {
+			source.resetObservations();
+			String body = "VALUES ?g { " + selector + " } GRAPH ?g { GRAPH :inner { VALUES ?x { :x } } }";
+			assertThat(evaluate(source, parse("?g ?x", body))).as(selector)
+					.containsExactlyElementsOf(selector.equals(":G") ? List.of(row(Map.of("g", GRAPH, "x", iri("x"))))
+							: List.of());
+			assertThat(source.catalogOpens).as(selector).isOne();
+			assertThat(source.catalogCloses).as(selector).isEqualTo(source.catalogOpens);
+		}
+
+		source.resetObservations();
+		String body = "VALUES ?g { :G :G :other :missing :other } GRAPH ?g { GRAPH :inner { VALUES ?x { :x } } }";
+		BindingSet first = row(Map.of("g", GRAPH, "x", iri("x")));
+		BindingSet second = row(Map.of("g", other, "x", iri("x")));
+		assertThat(evaluate(source, parse("?g ?x", body))).containsExactly(first, first, second, second);
+		assertThat(source.catalogCloses).isEqualTo(source.catalogOpens);
+
+		source.resetObservations();
+		var strategy = new DefaultEvaluationStrategy(source, null);
+		strategy.setQueryExecutionPolicy(
+				QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.REQUIRE_RESTRICTED));
+		var step = strategy.precompile(parse("?g ?x", body));
+		try (var rows = step.evaluate(EmptyBindingSet.getInstance())) {
+			assertThat(rows.next()).isEqualTo(first);
+		}
+		assertThat(source.catalogOpens).isOne();
+		assertThat(source.catalogCloses).isOne();
+		// The inner lookup reuses the outer match and early close leaves the fourth name unread.
+		assertThat(source.catalogEntries).isEqualTo(3);
+
+		source.resetObservations();
+		String nested = "VALUES ?g { :G :other } GRAPH ?g { GRAPH ?inner { VALUES ?x { :x } } }";
+		var names = List.of(GRAPH, other, iri("inner"), iri("unread"));
+		assertThat(evaluate(source, parse("?g ?inner", nested))).containsExactlyInAnyOrderElementsOf(
+				List.of(GRAPH, other)
+						.stream()
+						.flatMap(g -> names.stream().map(inner -> row(Map.of("g", g, "inner", inner))))
+						.toList());
+		assertThat(source.catalogOpens).isOne();
+		assertThat(source.catalogEntries).isEqualTo(names.size());
+		assertThat(source.catalogCloses).isOne();
+	}
+
+	@Test
+	void earlyDistinctMergeUsesInjectivityForMixedValues() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		for (boolean collapse : List.of(false, true)) {
+			var values = new BindingSetAssignment();
+			values.setBindingSets(List.of(row(Map.of("x", GRAPH)),
+					row(Map.of("g", GRAPH, "x", collapse ? GRAPH : iri("other")))));
+			var graph = new Graph(Var.of("g"), new Distinct(values));
+			graph.setRuntimeTelemetryEnabled(true);
+			var result = evaluate(source, new QueryRoot(graph));
+			assertThat(result).hasSize(2);
+			assertThat(graph.getLongMetricActual("graphEarlyBindingMerges") > 0).isEqualTo(!collapse);
+		}
+	}
+
+	@Test
+	void retainedInnerJoinMergesOnlyCertifiedSupplierKeysInsideGraph() {
+		var source = witnessedSource(List.of(GRAPH), List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		var query = parse("?g ?key ?opaque", "VALUES (?g ?key ?opaque) { (:G :one :outside) (:G :two :outside) "
+				+ "(:G :one :outside) } GRAPH ?g { SELECT DISTINCT ?g ?key ?opaque WHERE { "
+				+ "?g :p :G VALUES ?key { UNDEF } VALUES ?opaque { UNDEF } FILTER(!BOUND(?opaque)) } }");
+		var graph = graphOperand(query);
+		graph.setRuntimeTelemetryEnabled(true);
+		BindingSet first = row(Map.of("g", GRAPH, "key", iri("one"), "opaque", iri("outside")));
+		BindingSet second = row(Map.of("g", GRAPH, "key", iri("two"), "opaque", iri("outside")));
+		assertThat(evaluate(source, query)).containsExactlyInAnyOrder(first, first, second);
+		assertThat(graph.getStringMetricActual("graphEarlySupplierBindings")).isEqualTo("key");
+	}
+
+	@Test
+	void jointlySuppliedKeysCannotCollapseDistinctInputRows() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var query = parse("?g ?x ?y", "VALUES (?g ?x ?y) { (:G :one :two) } GRAPH ?g { "
+				+ "SELECT DISTINCT ?g ?x ?y WHERE { VALUES (?g ?x ?y) { (UNDEF :one UNDEF) (:G UNDEF :two) } } }");
+		var graph = graphOperand(query);
+		graph.setRuntimeTelemetryEnabled(true);
+		var original = row(Map.of("g", GRAPH, "x", iri("one"), "y", iri("two")));
+		assertThat(evaluate(source, query)).containsExactly(original, original);
+		assertThat(graph.getStringMetricActual("graphEarlySupplierBindings")).isNull();
+	}
+
+	@Test
+	void minusCannotPublishProbeKeysOnAnOriginallyUnboundGraphRow() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var query = parse("?x", "VALUES ?x { :one } MINUS { GRAPH ?g { VALUES ?x { UNDEF } } }");
+		var graph = graphOperand(query);
+		graph.setRuntimeTelemetryEnabled(true);
+		assertThat(evaluate(source, query)).containsExactly(row(Map.of("x", iri("one"))));
+		assertThat(graph.getStringMetricActual("graphEarlySupplierBindings")).isNull();
+	}
+
+	@Test
+	void optionalStatementOverwriteSurvivesFilterInlining() {
+		IRI leftValue = iri("left");
+		var left = new BindingSetAssignment();
+		left.setBindingSets(List.of(row(Map.of("x", leftValue))));
+		var pattern = new StatementPattern(Var.of("x", GRAPH), Var.of("p", PREDICATE, true, true), Var.of("o"));
+		var source = new RecordingTripleSource(List.of(), List.of(VF.createStatement(GRAPH, PREDICATE, leftValue)));
+		for (TupleExpr right : List.of(pattern, new Union(pattern.clone(), pattern.clone()))) {
+			var query = new QueryRoot(new Filter(new LeftJoin(left.clone(), right),
+					new SameTerm(Var.of("x"), new ValueConstant(GRAPH))));
+			var expected = evaluate(source, query.clone());
+			assertThat(expected).isNotEmpty().allMatch(bindings -> GRAPH.equals(bindings.getValue("x")));
+			new BindingSetAssignmentInlinerOptimizer().optimize(query, null, EmptyBindingSet.getInstance());
+			assertThat(evaluate(source, query)).containsExactlyElementsOf(expected);
+		}
+	}
+
+	@Test
+	void minusSelectorMergeRequiresBothOperandsToCompareTheSelector() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (Set<String> leftHeader : List.of(Set.of("x"), Set.of("x", "g"))) {
+			for (Set<String> rightHeader : List.of(Set.of("x"), Set.of("x", "g"))) {
+				var left = new BindingSetAssignment();
+				var expected = row(Map.of("x", iri("shared"), "g", GRAPH));
+				left.setDeclaredBindingNames(leftHeader);
+				left.setBindingSets(List.of(expected, expected));
+				var right = new BindingSetAssignment();
+				right.setDeclaredBindingNames(rightHeader);
+				right.setBindingSets(List.of(row(Map.of("x", iri("shared"), "g", iri("other")))));
+				var graph = new Graph(Var.of("g"), new Difference(left, right));
+				var driver = new BindingSetAssignment();
+				driver.setBindingSets(List.of(row(Map.of("g", GRAPH))));
+				for (TupleExpr shape : List.of(graph, new Join(driver, graph.clone()))) {
+					assertThat(evaluate(source, new QueryRoot(shape))).as("left %s, right %s", leftHeader, rightHeader)
+							.containsExactlyElementsOf(leftHeader.contains("g") && rightHeader.contains("g")
+									? List.of(expected, expected)
+									: List.of());
+				}
+			}
+		}
+	}
+
+	@Test
+	void selectDistinctTestsInjectivityAfterProjectingUnionRows() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		for (boolean collapse : List.of(false, true)) {
+			String second = collapse ? ":same" : ":different";
+			var query = parse("?g ?x", "GRAPH ?g { SELECT DISTINCT ?g ?x WHERE { "
+					+ "{ VALUES (?g ?x ?hidden) { (UNDEF :same :first) } } UNION "
+					+ "{ VALUES (?g ?x ?hidden) { (:G " + second + " :second) } } } }");
+			var graph = graphOperand(query);
+			graph.setRuntimeTelemetryEnabled(true);
+			assertThat(evaluate(source, query)).hasSize(2);
+			assertThat(graph.getLongMetricActual("graphEarlyBindingMerges") > 0).isEqualTo(!collapse);
+		}
+	}
+
+	@Test
+	void distinctIncludesUndeclaredValuesColumnsInItsInjectivityProof() {
+		var values = new BindingSetAssignment();
+		values.setDeclaredBindingNames(Set.of("x"));
+		values.setBindingSets(List.of(row(Map.of("x", GRAPH)), row(Map.of("x", GRAPH, "g", GRAPH))));
+		var graph = new Graph(Var.of("g"), new Distinct(values));
+		graph.setRuntimeTelemetryEnabled(true);
+		BindingSet expected = row(Map.of("x", GRAPH, "g", GRAPH));
+		assertThat(evaluate(witnessedSource(List.of(GRAPH), List.of()), new QueryRoot(graph)))
+				.containsExactly(expected, expected);
+		assertThat(graph.getLongMetricActual("graphEarlyBindingMerges")).isLessThanOrEqualTo(0);
+	}
+
+	@Test
+	void distinctInjectivityIncludesBindingsAlreadyInTheInvocation() {
+		for (boolean collapse : List.of(true, false)) {
+			RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+			var values = new BindingSetAssignment();
+			values.setBindingSets(List.of(row(Map.of("x", GRAPH)),
+					row(Map.of("g", GRAPH, "x", GRAPH, "y", collapse ? GRAPH : iri("other")))));
+			var graph = new Graph(Var.of("g"), new Distinct(values));
+			graph.setRuntimeTelemetryEnabled(true);
+			var result = evaluate(source, new QueryRoot(graph), null, row(Map.of("y", GRAPH)),
+					GraphJoinOptimization.AUTO);
+			assertThat(result).hasSize(collapse ? 2 : 1);
+			assertThat(graph.getLongMetricActual("graphEarlyBindingMerges") > 0).isEqualTo(!collapse);
+		}
+	}
+
+	@Test
+	void selectorMergeStopsAtObservableBindingDomains() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		for (String body : List.of("VALUES ?x { 1 } FILTER(!BOUND(?g))",
+				"VALUES ?x { 1 } FILTER EXISTS { VALUES ?g { :other } }",
+				"SELECT ?x WHERE { VALUES (?g ?x) { (:other 1) } }",
+				"VALUES ?x { 1 } OPTIONAL { VALUES ?g { :other } }",
+				"VALUES ?x { 1 } MINUS { VALUES ?g { :G } }")) {
+			var reference = parse("?g ?x", "GRAPH ?g { " + body + " }");
+			var expected = evaluate(new RecordingTripleSource(List.of(GRAPH),
+					List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH))), reference, null,
+					EmptyBindingSet.getInstance(),
+					GraphJoinOptimization.OFF);
+			var query = parse("?g ?x", "GRAPH ?g { " + body + " }");
+			var graph = graphOperand(query);
+			graph.setRuntimeTelemetryEnabled(true);
+			assertThat(evaluate(source, query)).as(body).containsExactlyElementsOf(expected);
+			assertThat(graph.getLongMetricActual("graphEarlyBindingMerges")).as(body).isLessThanOrEqualTo(0);
+		}
+	}
+
+	@Test
+	void earlyMergeComposesAcrossRetainingProjectionUnionOptionalAndMinus() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(GRAPH, PREDICATE, GRAPH, GRAPH)));
+		for (String body : List.of("SELECT DISTINCT ?g WHERE { { ?g :p :G } UNION { ?g :p :G } }",
+				"?g :p :G OPTIONAL { ?g :q ?o }", "?g :p :G MINUS { ?g :q ?o }")) {
+			var query = parse("?g", "GRAPH ?g { " + body + " }");
+			var graph = graphOperand(query);
+			graph.setRuntimeTelemetryEnabled(true);
+			assertThat(evaluate(source, query)).as(body).containsExactly(row(Map.of("g", GRAPH)));
+			assertThat(graph.getLongMetricActual("graphEarlyBindingMerges")).as(body).isPositive();
+		}
+	}
+
+	private static Graph graphOperand(TupleExpr query) {
+		List<Graph> graphs = new ArrayList<>();
+		query.visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(Graph graph) {
+				graphs.add(graph);
+			}
+		});
+		return graphs.getFirst();
+	}
+
+	@Test
+	void incompatibleOrEmptyBodyNeedsNoMembershipLookup() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String driver = "VALUES ?g { :missing :G } GRAPH ?g { ";
+		for (String body : List.of("VALUES ?g { }", "VALUES ?g { :different }",
+				"{ VALUES ?g { :different } } UNION { VALUES ?g { } }")) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?g", driver + body + " }"))).as(body).isEmpty();
+			assertThat(source.catalogOpens).as(body).isZero();
+		}
+	}
+
+	@Test
+	void proofSafeBodiesDeferMembershipUntilCompatibleOutput() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String driver = "VALUES ?g { :missing } GRAPH ?g { ";
+		for (String body : List.of("BIND(:different AS ?g)",
+				"SELECT ?g WHERE { BIND(:different AS ?g) }",
+				"SELECT REDUCED ?g WHERE { BIND(:different AS ?g) } ORDER BY ?g LIMIT 1",
+				"SELECT ?g WHERE { BIND(:different AS ?g) } GROUP BY ?g",
+				"SELECT (:different AS ?g) (COUNT(*) AS ?count) WHERE { }",
+				"BIND(:different AS ?g) :anchor :p* :anchor")) {
+			source.resetObservations();
+			TupleExpr query = parse("?g", driver + body + " }");
+			Graph graph = graphOperand(query);
+			assertThat(GraphBodyMembership.of(graph.getArg())).as("%s membership", body)
+					.isEqualTo(GraphBodyMembership.GUARDED);
+			assertThat(evaluate(source, query)).as(body).isEmpty();
+			assertThat(source.catalogOpens).as("%s catalog opens", body).isZero();
+		}
+
+		TupleExpr nested = parse("?g", driver + "GRAPH :G { VALUES ?x {} } }");
+		// The nested selector opens its own catalog before running even an empty body.
+		assertThat(GraphBodyMembership.of(graphOperand(nested).getArg()))
+				.isEqualTo(GraphBodyMembership.UNSUPPORTED);
+
+		for (String body : List.of("BIND(UUID() AS ?identity)",
+				"SERVICE SILENT <urn:gbj:remote> { ?s :p ?o }",
+				"SERVICE <urn:gbj:remote> { ?s :p ?o }")) {
+			TupleExpr query = parse("?g", driver + body + " }");
+			assertThat(GraphBodyMembership.of(graphOperand(query).getArg())).as("%s membership", body)
+					.isEqualTo(GraphBodyMembership.UNSUPPORTED);
+		}
+	}
+
+	@Test
+	void stableBodyOperatorsRetainTheirOriginalDomainsDuringAContextProbe() {
+		IRI other = iri("other");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(GRAPH, PREDICATE, other, GRAPH),
+				VF.createStatement(other, PREDICATE, other, GRAPH)));
+		String driver = "VALUES (?g ?outer) { (:G :other) (:G :other) (:missing :G) } GRAPH ?g { ";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		for (String body : List.of("?g :p ?o FILTER(!BOUND(?outer))", "SELECT ?g WHERE { ?g :p ?o }",
+				"SELECT DISTINCT ?g WHERE { { ?g :p ?o } UNION { ?g :p ?o } }",
+				"?g :p ?o OPTIONAL { ?g :q ?x }", "?g :p ?o MINUS { ?g :q ?x }",
+				"?g :p ?o MINUS { ?x :p :other }")) {
+			source.resetObservations();
+			assertThat(evaluate(source, parse("?g", driver + body + " }"))).as(body)
+					.containsExactly(expected, expected);
+			assertThat(source.catalogOpens).as(body).isZero();
+		}
+	}
+
+	@Test
+	void distinctKeepsRowsThatBecomeEqualOnlyAfterTheGraphMerge() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES ?g { :G :G :missing } GRAPH ?g { "
+				+ "SELECT DISTINCT ?g WHERE { VALUES ?g { UNDEF :G :G :other } } }";
+		BindingSet expected = row(Map.of("g", GRAPH));
+		assertThat(evaluate(source, parse("?g", body))).containsExactly(expected, expected, expected, expected);
+		assertThat(source.catalogOpens).isEqualTo(1);
+	}
+
+	@Test
+	void propagatedKeyReachesStorageThroughFilterProjectionDistinctAndUnion() {
+		IRI match = iri("match");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of(
+				VF.createStatement(iri("first"), PREDICATE, match, GRAPH),
+				VF.createStatement(iri("second"), PREDICATE, match, GRAPH),
+				VF.createStatement(iri("other"), PREDICATE, iri("decoy"), GRAPH)));
+		String body = "VALUES (?g ?key ?hidden) { (:G :match :absent) (:G :match :absent) } GRAPH ?g { "
+				+ "SELECT DISTINCT ?key WHERE { { ?hidden :p ?key } UNION { ?hidden :p ?key } FILTER(BOUND(?key)) } }";
+		BindingSet expected = row(Map.of("g", GRAPH, "key", match));
+		assertThat(evaluate(source, parse("?g ?key", body))).containsExactly(expected, expected);
+		assertThat(source.catalogOpens).isZero();
+		assertThat(source.accesses).isNotEmpty()
+				.allMatch(access -> access.subject() == null
+						&& match.equals(access.object()) && access.contexts().equals(List.of(GRAPH)));
+	}
+
+	@Test
+	void conflictingSuccessfulOptionalDoesNotReviveItsFallback() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(iri("other"), PREDICATE, iri("o"), GRAPH)));
+		String body = "VALUES ?g { :G } GRAPH ?g { OPTIONAL { ?g :p :o } }";
+		assertThat(evaluate(source, parse("?g", body))).isEmpty();
+		assertThat(source.catalogOpens).isZero();
+	}
+
+	@Test
+	void missingInvocationGraphStillSuppressesARequiredBodyProbe() {
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES ?g { :missing } GRAPH ?g { VALUES ?x { 1 } }";
+		assertThat(evaluate(source, parse("?g", body), null, row(Map.of("g", iri("missing"))),
+				GraphJoinOptimization.REQUIRE_RESTRICTED)).isEmpty();
+	}
+
+	@Test
+	void missingGraphDoesNotEvaluateFallibleAggregates() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : GraphJoinOptimization.values()) {
+			for (String aggregate : List.of("SUM", "AVG")) {
+				String body = "GRAPH ?g { { SELECT (" + aggregate + "(?v) AS ?z) WHERE { "
+						+ "VALUES ?v { \"bad\"^^<" + XSD.DECIMAL + "> } } } }";
+				assertThat(evaluate(source, parse("?g ?z", body), null, row(Map.of("g", iri("missing"))), mode))
+						.as("%s in %s", aggregate, mode)
+						.isEmpty();
+				assertThatThrownBy(() -> evaluate(source, parse("?g ?z", body), null, row(Map.of("g", GRAPH)), mode))
+						.isInstanceOf(ValueExprEvaluationException.class);
+			}
+		}
+	}
+
+	@Test
+	void groupedSumPreservesUnselectedGroupFailures() {
+		var failure = new QueryEvaluationException("unreadable decimal");
+		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
+			@Override
+			public BigDecimal decimalValue() {
+				throw failure;
+			}
+		};
+		for (var operand : List.of(VF.createLiteral("bad", XSD.DECIMAL), unreadable)) {
+			var source = witnessedSource(List.of(GRAPH, iri("H")), List.of(
+					VF.createStatement(iri("bad"), PREDICATE, operand, GRAPH),
+					VF.createStatement(iri("good"), PREDICATE, VF.createLiteral(2), iri("H"))));
+			for (var mode : GraphJoinOptimization.values()) {
+				String body = "VALUES ?g { :H } { SELECT ?g (SUM(?v) AS ?sum) WHERE { GRAPH ?g { ?s :p ?v } } GROUP BY ?g }";
+				var error = assertThatThrownBy(() -> optimizeAndEvaluate(source, body, mode)).as("SUM in %s", mode);
+				if (operand == unreadable) {
+					error.isSameAs(failure);
+				} else {
+					error.isInstanceOf(ValueExprEvaluationException.class)
+							.hasCauseInstanceOf(NumberFormatException.class);
+				}
+			}
+		}
+	}
+
+	@Test
+	void optionalSuppliesServiceInOriginalOrder() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : GraphJoinOptimization.values()) {
+			var calls = new ArrayList<Value>();
+			var service = mock(FederatedService.class);
+			when(service.select(any(), any(), any(), any())).thenAnswer(call -> {
+				BindingSet input = call.getArgument(2);
+				calls.add(input.getValue("e"));
+				var result = row(Map.of("e", input.getValue("e"), "ordinal", VF.createLiteral(calls.size())));
+				return new SingletonIteration<>(result);
+			});
+			var strategy = new DefaultEvaluationStrategy(source, endpoint -> service);
+			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+			String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+					+ "VALUES (?x ?e) { (UNDEF :A) (1 :B) (UNDEF :C) } } } SERVICE ?e { :s :p ?ordinal }";
+			var input = EmptyBindingSet.getInstance();
+			var query = strategy.optimize(parse("?e ?ordinal", body), new EvaluationStatistics(), input);
+			assertThat(evaluate(strategy, query, input)).as("SERVICE in %s", mode)
+					.containsExactly(
+							row(Map.of("e", iri("A"), "ordinal", VF.createLiteral(1))),
+							row(Map.of("e", iri("C"), "ordinal", VF.createLiteral(2))),
+							row(Map.of("e", iri("B"), "ordinal", VF.createLiteral(3))));
+			assertThat(calls).containsExactly(iri("A"), iri("C"), iri("B"));
+		}
+	}
+
+	@Test
+	void nestedSelectorsReadTheCatalogOnce() {
+		var names = IntStream.rangeClosed(0, 64).<Resource>mapToObj(i -> iri("G" + i)).toList();
+		RecordingTripleSource source = new RecordingTripleSource(names, List.of(), false) {
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+		};
+		String selectors = IntStream.rangeClosed(1, 64).mapToObj(i -> ":G" + i).collect(Collectors.joining(" "));
+		String body = "VALUES ?g { " + selectors + " } OPTIONAL { GRAPH ?g { GRAPH :G0 { "
+				+ "VALUES ?v { 1 } ?a ?b ?c . ?c ?d ?k } } }";
+		for (var mode : List.of(GraphJoinOptimization.AUTO, GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, mode)).extracting(row -> row.getValue("g"))
+					.containsExactlyInAnyOrderElementsOf(names.subList(1, names.size()));
+			assertThat(source.catalogOpens).as("catalog opens in %s", mode).isOne();
+			assertThat(source.catalogEntries).as("catalog entries in %s", mode).isEqualTo(names.size());
+			assertThat(source.catalogCloses).isEqualTo(source.catalogOpens);
+		}
+	}
+
+	@Test
+	void witnessOptionalPreservesOrderForAggregatesAndSlices() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		String body = "VALUES (?g ?x) { (:G 1) } OPTIONAL { GRAPH ?g { "
+				+ "VALUES (?x ?v) { (UNDEF 1e16) (1 -1e16) (UNDEF 1e0) } } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			var input = EmptyBindingSet.getInstance();
+			var sum = evaluate(source, parse("(SUM(?v) AS ?sum)", body), null, input, mode);
+			assertThat(sum).as("SUM in %s", mode).containsExactly(row(Map.of("sum", VF.createLiteral(0.0))));
+			var slice = evaluate(source, parse("?v", body, "OFFSET 1 LIMIT 1"), null, input, mode);
+			assertThat(slice).as("slice in %s", mode)
+					.containsExactly(row(Map.of("v", VF.createLiteral("1e0", XSD.DOUBLE))));
+		}
+	}
+
+	@Test
+	void witnessOptionalPreservesGraphBindingCallbacks() {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of());
+		var calls = new ArrayList<Value>();
+		var context = new QueryEvaluationContext.Minimal((Dataset) null) {
+			@Override
+			public BiConsumer<Value, MutableBindingSet> addBinding(String name) {
+				var add = super.addBinding(name);
+				if (!name.equals("g")) {
+					return add;
+				}
+				return (value, bindings) -> {
+					calls.add(value);
+					add.accept(value, bindings);
+					bindings.addBinding("ordinal", VF.createLiteral(calls.size()));
+				};
+			}
+		};
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			calls.clear();
+			var strategy = new DefaultEvaluationStrategy(source, null);
+			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+			var expr = parse("?g ?ordinal", "VALUES ?g { :H } OPTIONAL { GRAPH ?g { VALUES ?x { 1 } } }");
+			try (var rows = strategy.precompile(expr, context).evaluate(EmptyBindingSet.getInstance())) {
+				assertThat(QueryResults.asList(rows)).as("callback result in %s", mode)
+						.containsExactly(row(Map.of("g", other, "ordinal", VF.createLiteral(2))));
+			}
+			assertThat(calls).as("callback order in %s", mode).containsExactly(GRAPH, other);
+		}
+	}
+
+	@Test
+	void witnessOptionalKeepsReplaceErrorsLocalToTheirRows() {
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("bad"), PREDICATE, VF.createLiteral("["), GRAPH),
+				VF.createStatement(iri("good"), PREDICATE, VF.createLiteral("a"), other)));
+		String optional = " OPTIONAL { GRAPH ?g { ?s :p ?pat BIND(REPLACE(\"a\", ?pat, \"b\") AS ?z) } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			for (var graph : List.of(GRAPH, other)) {
+				var expr = QueryEvaluationUtility
+						.pinFunctions(parse("?g ?z", "VALUES ?g { <" + graph + "> }" + optional));
+				assertThat(evaluate(source, expr, null, EmptyBindingSet.getInstance(), mode))
+						.as("REPLACE for %s in %s", graph, mode)
+						.containsExactly(graph.equals(GRAPH) ? row(Map.of("g", GRAPH))
+								: row(Map.of("g", other, "z", VF.createLiteral("b"))));
+			}
+		}
+	}
+
+	@Test
+	void witnessOptionalCannotSkipADecoderFailureInAScalar() {
+		var failure = new QueryEvaluationException("decimal value unavailable");
+		var unreadable = new SimpleLiteral("1", XSD.DECIMAL) {
+			@Override
+			public BigDecimal decimalValue() {
+				throw failure;
+			}
+		};
+		var other = iri("H");
+		var source = witnessedSource(List.of(GRAPH, other), List.of(
+				VF.createStatement(iri("first"), PREDICATE, unreadable, GRAPH),
+				VF.createStatement(iri("second"), PREDICATE, VF.createLiteral(BigDecimal.TWO), other)));
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			for (String rhs : List.of("GRAPH ?g { ?s :p ?v BIND(ABS(?v) AS ?z) }",
+					"{ SELECT ?g ?z WHERE { GRAPH ?g { ?s :p ?v } BIND(ABS(?v) AS ?z) } }",
+					"GRAPH ?g { ?s :p ?v BIND(?v + 1 AS ?z) }",
+					"{ SELECT ?g ?z WHERE { GRAPH ?g { ?s :p ?v } BIND(?v + 1 AS ?z) } }")) {
+				String body = "VALUES ?g { :H } OPTIONAL { " + rhs + " }";
+				var expr = QueryEvaluationUtility.pinFunctions(parse("?g ?z", body));
+				assertThatThrownBy(() -> evaluate(source, expr, null, EmptyBindingSet.getInstance(), mode))
+						.as("scalar in %s for %s", mode, rhs)
+						.isSameAs(failure);
+			}
+		}
+	}
+
+	@Test
+	void witnessOptionalCannotSkipAnOpaqueScalarOnAnUnselectedGraph() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			var values = new BindingSetAssignment();
+			values.setBindingSets(List.of(row(Map.of("g", iri("missing")))));
+			var right = new Graph(Var.of("g"),
+					new Extension(new SingletonSet(), new ExtensionElem(new OpaqueScalar(), "x")));
+			var optional = new LeftJoin(values, right);
+			assertThatThrownBy(() -> evaluate(source, optional, null, EmptyBindingSet.getInstance(), mode))
+					.as("opaque GRAPH scalar in %s", mode)
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("Unsupported value expr type");
+		}
+	}
+
+	@Test
+	void witnessMinusReusesPositiveAndNegativeDecisionsForDuplicateFrames() {
+		var source = witnessedSource(List.of(GRAPH, iri("H")), List.of(
+				VF.createStatement(iri("subject"), PREDICATE, iri("present"), GRAPH),
+				VF.createStatement(iri("other"), PREDICATE, iri("present"), iri("H"))));
+		String body = "VALUES (?g ?o) { " + "(:G :missing) (:G :present) ".repeat(128)
+				+ " } MINUS { GRAPH ?g { ?s :p ?o } }";
+		for (var mode : List.of(GraphJoinOptimization.FORCE_INDEPENDENT, GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			source.resetObservations();
+			assertThat(optimizeAndEvaluate(source, body, mode)).hasSize(128)
+					.allMatch(result -> iri("missing").equals(result.getValue("o")));
+			assertThat(source.accesses).as("graph scans in %s", mode).hasSizeLessThanOrEqualTo(2);
+		}
+	}
+
+	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements) {
+		return witnessedSource(contexts, statements, false);
+	}
+
+	private static RecordingTripleSource witnessedSource(List<Resource> contexts, List<Statement> statements,
+			boolean namedQuadGraphAccess) {
+		return new RecordingTripleSource(contexts, statements) {
+			@Override
+			public RecordingTripleSource scopeJoinOrderingOwner() {
+				return this;
+			}
+
+			@Override
+			public boolean statementContextsWitnessGraphMembership() {
+				return true;
+			}
+
+			@Override
+			public boolean supportsNamedQuadGraphAccess() {
+				return namedQuadGraphAccess;
+			}
+		};
+	}
+
+	@Test
 	void graphSelectorProbesShareTheCatalogAcrossDistinctKeys() {
 		List<Resource> graphs = IntStream.range(0, 128).mapToObj(index -> (Resource) iri("graph" + index)).toList();
 		IRI subject = iri("subject");
@@ -313,6 +2003,80 @@ class GraphRestrictionJoinTest {
 					.containsExactlyInAnyOrderElementsOf(expected);
 			assertThat(source.catalogOpens).as("%s catalog opens", mode).isLessThanOrEqualTo(1);
 			assertThat(source.catalogEntries).as("%s catalog entries", mode).isLessThanOrEqualTo(graphs.size());
+		}
+	}
+
+	@Test
+	void exhaustedCatalogSkipsNestedBodiesForMissingGraphKeys() {
+		IRI present = iri("Aa");
+		IRI collidingMissing = iri("BB");
+		assertThat(collidingMissing.hashCode()).isEqualTo(present.hashCode());
+		var source = witnessedSource(List.of(present), IntStream.range(0, 256)
+				.mapToObj(index -> VF.createStatement(iri("s" + index), PREDICATE, VF.createLiteral(index), present))
+				.toList());
+		String selectors = IntStream.range(0, 16)
+				.mapToObj(index -> ":missing" + index)
+				.collect(Collectors.joining(" ")) + " :BB :missing0 :Aa";
+		for (GraphJoinOptimization mode : List.of(GraphJoinOptimization.AUTO,
+				GraphJoinOptimization.REQUIRE_RESTRICTED)) {
+			var input = EmptyBindingSet.getInstance();
+			var statistics = new EvaluationStatistics();
+			var strategy = new DefaultEvaluationStrategy(source, null, null, 0, statistics);
+			strategy.setQueryExecutionPolicy(QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(mode));
+			var expression = parse("?g ?sum", "VALUES ?g { " + selectors + " } GRAPH ?g { "
+					+ "SELECT (SUM(?v) AS ?sum) WHERE { GRAPH :Aa { ?s :p ?v } } }");
+			var step = strategy.precompile(strategy.optimize(expression, statistics, input));
+			for (int invocation = 0; invocation < 2; invocation++) {
+				source.resetObservations();
+				try (var rows = step.evaluate(input)) {
+					assertThat(QueryResults.asList(rows)).as("%s invocation %s", mode, invocation)
+							.containsExactly(row(Map.of("g", present, "sum", VF.createLiteral("32640", XSD.INTEGER))));
+				}
+				assertThat(source.accesses).as("%s invocation %s scans", mode, invocation).hasSizeLessThanOrEqualTo(2);
+				assertThat(source.statementRows).as("%s invocation %s statements", mode, invocation)
+						.isBetween(256L, 512L);
+			}
+		}
+	}
+
+	@Test
+	void exhaustedCatalogSuppressesFurtherOtherwiseSafeSpeculation() {
+		var source = witnessedSource(List.of(GRAPH), List.of());
+		var context = new QueryEvaluationContext.Minimal((Dataset) null);
+		var firstMissing = iri("missingFirst");
+		var nextMissing = iri("missingNext");
+		for (boolean bound : List.of(false, true)) {
+			source.resetObservations();
+			var graph = new Graph(Var.of("g"), new SingletonSet());
+			graph.setRuntimeTelemetryEnabled(true);
+			var plan = RestrictionPlanProvider
+					.find(new DefaultEvaluationStrategy(source, null).precompile(graph, context));
+			assertThat(plan).isNotNull();
+			var input = bound ? row(Map.of("g", firstMissing)) : EmptyBindingSet.getInstance();
+			var frame = plan.layout().unrestricted();
+			var graphSlot = plan.layout().slot("g");
+			try (var invocation = plan.open(input, InvocationOwner.forExecution(context))) {
+				try (var rows = invocation.probe(frame.restrict(graphSlot, firstMissing))) {
+					assertThat(rows.hasNext()).isFalse();
+				}
+				assertThat(graph.getLongMetricActual("graphRestrictionSelections")).as("first speculative probe")
+						.isEqualTo(1);
+				for (IRI missing : bound ? List.of(firstMissing, firstMissing) : List.of(firstMissing, nextMissing)) {
+					try (var rows = invocation.probe(frame.restrict(graphSlot, missing))) {
+						assertThat(rows.hasNext()).isFalse();
+					}
+				}
+				assertThat(graph.getLongMetricActual("graphRestrictionSelections")).as("known absent keys")
+						.isEqualTo(1);
+				if (!bound) {
+					try (var rows = invocation.probe(frame.restrict(graphSlot, GRAPH))) {
+						assertThat(QueryResults.asList(rows)).containsExactly(row(Map.of("g", GRAPH)));
+					}
+					assertThat(graph.getLongMetricActual("graphRestrictionSelections")).as("known present key")
+							.isEqualTo(2);
+				}
+			}
+			assertThat(source.catalogOpens).isEqualTo(1);
 		}
 	}
 
@@ -401,6 +2165,10 @@ class GraphRestrictionJoinTest {
 		assertThat(source.accesses).containsExactly(new Access(null, RDF.TYPE, containerProperty, List.of(GRAPH)));
 
 		source.resetObservations();
+		assertThat(optimizeAndEvaluate(source, query, GraphJoinOptimization.AUTO)).isEmpty();
+		assertThat(source.accesses).containsExactly(new Access(null, RDF.TYPE, containerProperty, List.of(GRAPH)));
+
+		source.resetObservations();
 		assertThatThrownBy(() -> evaluate(source, parse(query))).isInstanceOf(QueryEvaluationException.class);
 		assertThat(source.accesses).isEmpty();
 	}
@@ -481,7 +2249,7 @@ class GraphRestrictionJoinTest {
 		IRI defaultObject = iri("default");
 		IRI physicalObject = iri("physical");
 		for (IRI alias : List.of(RDF4J.NIL, SESAME.NIL)) {
-			RecordingTripleSource source = new RecordingTripleSource(List.of(alias), List.of(
+			RecordingTripleSource source = witnessedSource(List.of(alias), List.of(
 					VF.createStatement(subject, PREDICATE, defaultObject),
 					VF.createStatement(subject, PREDICATE, physicalObject, alias)));
 			SimpleDataset explicit = new SimpleDataset();
@@ -1030,9 +2798,32 @@ class GraphRestrictionJoinTest {
 	private record TermCase(Value requested, Value stored, Value decoy) {
 	}
 
+	private static final class OpaqueScalar extends AbstractQueryModelNode implements ValueExpr {
+		@Override
+		public <X extends Exception> void visit(QueryModelVisitor<X> visitor) throws X {
+			visitor.meetOther(this);
+		}
+
+		@Override
+		public <X extends Exception> void visitChildren(QueryModelVisitor<X> visitor) {
+			// This expression has no arguments.
+		}
+
+		@Override
+		public void replaceChildNode(QueryModelNode current, QueryModelNode replacement) {
+			throw new IllegalArgumentException("Opaque value expression has no children");
+		}
+
+		@Override
+		public OpaqueScalar clone() {
+			return (OpaqueScalar) super.clone();
+		}
+	}
+
 	private static class RecordingTripleSource extends EmptyTripleSource implements StatementRestrictionSourceProvider {
 		private final List<Resource> contexts;
 		private final List<Statement> statements;
+		private final boolean concurrentCatalogs;
 		private final List<Access> accesses = new ArrayList<>();
 		private final StatementRestrictionSourceView view = new StatementRestrictionSourceView(this, new Object());
 		private long statementRows;
@@ -1041,8 +2832,13 @@ class GraphRestrictionJoinTest {
 		private int catalogCloses;
 
 		RecordingTripleSource(List<Resource> contexts, List<Statement> statements) {
+			this(contexts, statements, true);
+		}
+
+		RecordingTripleSource(List<Resource> contexts, List<Statement> statements, boolean concurrentCatalogs) {
 			this.contexts = contexts;
 			this.statements = statements;
+			this.concurrentCatalogs = concurrentCatalogs;
 		}
 
 		@Override
@@ -1065,6 +2861,9 @@ class GraphRestrictionJoinTest {
 
 		@Override
 		public CloseableIteration<? extends Resource> getContextIDs() {
+			if (!concurrentCatalogs && catalogOpens != catalogCloses) {
+				throw new QueryEvaluationException("Only one graph catalog cursor may be open");
+			}
 			catalogOpens++;
 			return new CloseableIteratorIteration<>(contexts.stream().peek(context -> catalogEntries++).iterator()) {
 				@Override

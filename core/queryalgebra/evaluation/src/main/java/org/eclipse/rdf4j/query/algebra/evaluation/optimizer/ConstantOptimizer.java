@@ -18,6 +18,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -70,9 +71,10 @@ public class ConstantOptimizer implements QueryOptimizer {
 
 	private final EvaluationStrategy strategy;
 	private final BindingSet evaluationBindings;
+	private final boolean sourceValueFactoryIsTrusted;
 
 	public ConstantOptimizer(EvaluationStrategy strategy) {
-		this(strategy, null);
+		this(strategy, null, false);
 	}
 
 	/**
@@ -80,10 +82,17 @@ public class ConstantOptimizer implements QueryOptimizer {
 	 * null input preserves the direct optimizer contract, which uses the bindings passed to {@link #optimize}.
 	 */
 	public ConstantOptimizer(EvaluationStrategy strategy, BindingSet evaluationBindings) {
+		this(strategy, evaluationBindings, false);
+	}
+
+	@InternalUseOnly
+	public ConstantOptimizer(EvaluationStrategy strategy, BindingSet evaluationBindings,
+			boolean sourceValueFactoryIsTrusted) {
 		this.strategy = strategy;
 		this.evaluationBindings = evaluationBindings == null ? null
 				: evaluationBindings.isEmpty() ? EmptyBindingSet.getInstance()
 						: new QueryBindingSet(evaluationBindings);
+		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 	}
 
 	/**
@@ -94,7 +103,7 @@ public class ConstantOptimizer implements QueryOptimizer {
 		QueryAlgebraBindingAnalysis bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr,
 				evaluationBindings == null ? bindings : evaluationBindings);
 		ConstantVisitor visitor = new ConstantVisitor(strategy, bindingAnalysis,
-				new QueryEvaluationContext.Minimal(new SimpleDataset()));
+				new QueryEvaluationContext.Minimal(new SimpleDataset()), sourceValueFactoryIsTrusted);
 		tupleExpr.visit(visitor);
 		Set<String> varsBefore = visitor.varNames;
 
@@ -147,12 +156,14 @@ public class ConstantOptimizer implements QueryOptimizer {
 		private final EvaluationStrategy strategy;
 		private final QueryAlgebraBindingAnalysis bindingAnalysis;
 		private final QueryEvaluationContext context;
+		private final boolean sourceValueFactoryIsTrusted;
 
 		public ConstantVisitor(EvaluationStrategy strategy, QueryAlgebraBindingAnalysis bindingAnalysis,
-				QueryEvaluationContext context) {
+				QueryEvaluationContext context, boolean sourceValueFactoryIsTrusted) {
 			this.strategy = strategy;
 			this.bindingAnalysis = bindingAnalysis;
 			this.context = context;
+			this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
 		}
 
 		List<ProjectionElemList> projElemLists = Collections.emptyList();
@@ -299,10 +310,10 @@ public class ConstantOptimizer implements QueryOptimizer {
 			super.meet(functionCall);
 
 			if (QueryEvaluationUtility.resolveFunction(functionCall)
-					.filter(function -> !QueryEvaluationUtility.isSafeForPlanConstantFolding(function,
+					.filter(function -> QueryEvaluationUtility.canFoldFunctionCall(functionCall, function,
 							strategy.getQueryExecutionPolicy(),
 							QueryEvaluationUtility.functionEffects(functionCall, function)))
-					.isPresent()) {
+					.isEmpty()) {
 				return;
 			}
 
@@ -374,9 +385,16 @@ public class ConstantOptimizer implements QueryOptimizer {
 		 */
 		@Override
 		public void meet(Regex node) {
-			super.meet(node);
+			// Regex inherits BinaryValueOperator, but its flags are a third operand. Calling the superclass visitor
+			// would allow meetBinaryValueOperator to fold using only the text and pattern before visiting the flags.
+			node.getArg().visit(this);
+			node.getPatternArg().visit(this);
+			if (node.getFlagsArg() != null) {
+				node.getFlagsArg().visit(this);
+			}
 
-			if (isConstant(node.getArg()) && isConstant(node.getPatternArg()) && isConstant(node.getFlagsArg())
+			if (isConstant(node.getArg()) && isConstant(node.getPatternArg())
+					&& (node.getFlagsArg() == null || isConstant(node.getFlagsArg()))
 					&& canEvaluateWithKnownValues(node)) {
 				try {
 					Value value = evaluateWithKnownValues(node);
@@ -412,7 +430,9 @@ public class ConstantOptimizer implements QueryOptimizer {
 		}
 
 		private boolean canEvaluateWithKnownValues(ValueExpr expression) {
-			return !hasContextualBindingValue(expression) || AlgebraEvaluationSafety.isRepeatable(expression);
+			return (!GraphScopeOptimizer.isWithinGraph(expression) || sourceValueFactoryIsTrusted
+					|| !QueryEvaluationUtility.mayUseSourceValueFactory(expression))
+					&& (!hasContextualBindingValue(expression) || AlgebraEvaluationSafety.isRepeatable(expression));
 		}
 
 		private boolean hasContextualBindingValue(ValueExpr expression) {

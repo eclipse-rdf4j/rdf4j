@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
 /**
@@ -37,6 +38,7 @@ public class UnionIteration<E> extends LookAheadIteration<E> implements IndexRep
 	private CloseableIteration<? extends E> currentIter;
 
 	private final List<IndexReportingIterator> indexReporters;
+	private final boolean unreportedChildren;
 
 	/*--------------*
 	 * Constructors *
@@ -68,6 +70,7 @@ public class UnionIteration<E> extends LookAheadIteration<E> implements IndexRep
 		}
 		argIter = iterations.iterator();
 		indexReporters = reporters;
+		unreportedChildren = reporters.size() != iterations.size();
 
 		// Initialize with empty iteration
 		currentIter = new EmptyIteration<>();
@@ -131,14 +134,33 @@ public class UnionIteration<E> extends LookAheadIteration<E> implements IndexRep
 
 	@Override
 	public String getIndexName() {
+		return indexNames(IndexReportingIterator::getIndexName);
+	}
+
+	@Override
+	public String getIndexNameActual() {
+		return indexNames(IndexReportingIterator::getIndexNameActual);
+	}
+
+	private String indexNames(Function<IndexReportingIterator, String> nameOf) {
 		Set<String> indexNames = new LinkedHashSet<>();
 		for (IndexReportingIterator indexReporter : indexReporters) {
-			String indexName = indexReporter.getIndexName();
+			String indexName = nameOf.apply(indexReporter);
 			if (indexName != null && !indexName.isEmpty()) {
 				indexNames.add(indexName);
 			}
 		}
 		return String.join(", ", indexNames);
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		int prefix = unreportedChildren ? INCOMPLETE_PREFIX : NO_INDEX_LOOKUPS;
+		for (IndexReportingIterator reporter : indexReporters) {
+			prefix = IndexReportingIterator.mergeIndexLookupPrefixes(prefix,
+					reporter.getMinIndexLookupBoundPrefixLengthActual());
+		}
+		return prefix;
 	}
 
 	@Override

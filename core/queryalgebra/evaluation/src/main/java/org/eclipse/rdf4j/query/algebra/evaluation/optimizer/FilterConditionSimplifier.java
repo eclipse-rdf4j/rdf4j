@@ -84,11 +84,20 @@ final class FilterConditionSimplifier {
 	private final QueryAlgebraBindingAnalysis analysis;
 	private final EvaluationStrategy strategy;
 	private final QueryExecutionPolicy policy;
+	private final boolean sourceValueFactoryIsTrusted;
+	private final boolean insideGraph;
 
 	FilterConditionSimplifier(QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy) {
+		this(analysis, strategy, true, false);
+	}
+
+	FilterConditionSimplifier(QueryAlgebraBindingAnalysis analysis, EvaluationStrategy strategy,
+			boolean sourceValueFactoryIsTrusted, boolean insideGraph) {
 		this.analysis = Objects.requireNonNull(analysis, "analysis");
 		this.strategy = strategy;
 		policy = strategy == null ? QueryExecutionPolicy.EXPERIMENTAL : strategy.getQueryExecutionPolicy();
+		this.sourceValueFactoryIsTrusted = sourceValueFactoryIsTrusted;
+		this.insideGraph = insideGraph;
 	}
 
 	Simplification simplify(ValueExpr expression, ReadOnlyContext input) {
@@ -355,6 +364,10 @@ final class FilterConditionSimplifier {
 		}
 
 		private boolean safeToFold(ValueExpr expression) {
+			if (insideGraph && !sourceValueFactoryIsTrusted
+					&& QueryEvaluationUtility.mayUseSourceValueFactory(expression)) {
+				return false;
+			}
 			if (!canDiscard(expression)) {
 				return false;
 			}
@@ -364,7 +377,7 @@ final class FilterConditionSimplifier {
 				public void meet(FunctionCall call) {
 					Function function = QueryEvaluationUtility.resolveFunction(call).orElse(null);
 					safe[0] &= function != null
-							&& QueryEvaluationUtility.isSafeForPlanConstantFolding(function, policy,
+							&& QueryEvaluationUtility.canFoldFunctionCall(call, function, policy,
 									QueryEvaluationUtility.functionEffects(call, function));
 					super.meet(call);
 				}

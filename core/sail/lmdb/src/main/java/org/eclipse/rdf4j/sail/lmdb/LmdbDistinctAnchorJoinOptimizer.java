@@ -258,6 +258,11 @@ final class LmdbDistinctAnchorJoinOptimizer extends LmdbIndexAwareJoinOptimizer 
 		}
 
 		@Override
+		protected boolean supportsScopeAwareJoinOrdering() {
+			return activeResolution == null;
+		}
+
+		@Override
 		public void meet(Distinct node) {
 			if (!partitionedDistinctPlanningEnabled || anchorCostDiscount <= 1.0) {
 				super.meet(node);
