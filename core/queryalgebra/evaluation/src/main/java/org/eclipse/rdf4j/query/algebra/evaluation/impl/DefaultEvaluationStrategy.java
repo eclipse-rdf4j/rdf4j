@@ -2662,8 +2662,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	/** Ordinary learned feedback path: direct primitive counters only, with no query-node access after precompile. */
 	private static final class RuntimeFeedbackCountingIterator
 			implements CloseableIteration<BindingSet>, IndexReportingIterator, FeedbackWorkReportingIterator,
-			CooperativeCancellation {
+			CooperativeCancellation, BufferedIteration {
 		private CloseableIteration<BindingSet> iterator;
+		private CloseableIteration<BindingSet> bufferedOwner;
+		private IntSupplier ownerBufferedRows;
+		private final IntSupplier bufferedRows = this::ownerBufferedRows;
 		private final RuntimeFeedbackTarget target;
 		private final RuntimeFeedbackCompilation compilation;
 		/*
@@ -2702,6 +2705,29 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			active = true;
 			target.open(bindings);
 			return this;
+		}
+
+		/**
+		 * A row that the counted iteration holds buffered is pulled through this wrapper like any other row: it is
+		 * counted, and no end of stream, and so no publication, lies before it. The count is therefore the counted
+		 * iteration's own, asked for whenever it is needed, because this wrapper is bound to a new iteration per open.
+		 */
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return bufferedRows;
+		}
+
+		private int ownerBufferedRows() {
+			CloseableIteration<BindingSet> current = iterator;
+			if (!active || current == null) {
+				return 0;
+			}
+			if (current != bufferedOwner) {
+				bufferedOwner = current;
+				ownerBufferedRows = BufferedIteration.bufferedRowsSource(current);
+			}
+			IntSupplier source = ownerBufferedRows;
+			return source == null ? 0 : source.getAsInt();
 		}
 
 		/*
@@ -3677,9 +3703,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	private static final class RuntimeFeedbackRootIterator
-			implements CloseableIteration<BindingSet>, CooperativeCancellation {
+			implements CloseableIteration<BindingSet>, CooperativeCancellation, BufferedIteration {
 		private final RuntimeFeedbackCompilation compilation;
 		private CloseableIteration<BindingSet> delegate;
+		private CloseableIteration<BindingSet> bufferedOwner;
+		private IntSupplier ownerBufferedRows;
+		private final IntSupplier bufferedRows = this::ownerBufferedRows;
 		private boolean exhausted;
 		private boolean failed;
 		private boolean active;
@@ -3699,6 +3728,28 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			cancellationRequested = false;
 			active = true;
 			return this;
+		}
+
+		/**
+		 * The root publishes at the end of the stream and on close, never on a row that is present, so the rows its
+		 * iteration holds buffered can be read ahead through it.
+		 */
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return bufferedRows;
+		}
+
+		private int ownerBufferedRows() {
+			CloseableIteration<BindingSet> current = delegate;
+			if (!active || current == null) {
+				return 0;
+			}
+			if (current != bufferedOwner) {
+				bufferedOwner = current;
+				ownerBufferedRows = BufferedIteration.bufferedRowsSource(current);
+			}
+			IntSupplier source = ownerBufferedRows;
+			return source == null ? 0 : source.getAsInt();
 		}
 
 		/*
