@@ -923,10 +923,11 @@ public final class BindingSetOrigin implements Serializable {
 	}
 
 	/**
-	 * The last origin one projection computed. The rows of a producer carry the same origin object, and the projected
-	 * origin is a function of that object and of the origin the projection inherits, so a projection keeps its last
-	 * answer instead of building the name sets again for every row. The entry is one immutable object: a projection
-	 * read from two threads computes an origin twice at worst.
+	 * The last origin one projection computed. The rows of a producer carry the same origin object, or, below a join,
+	 * origins of the same layers: the very name set of each producer on top of the same root. The projected origin is a
+	 * function of those layers and of the origin the projection inherits, so a projection keeps its last answer instead
+	 * of building the name sets again for every row. The entry is one immutable object: a projection read from two
+	 * threads computes an origin twice at worst.
 	 */
 	public static final class ProjectionMemo {
 		private Entry last;
@@ -947,12 +948,28 @@ public final class BindingSetOrigin implements Serializable {
 		}
 		BindingSetOrigin inherited = inheritParent ? of(parent) : UNKNOWN;
 		ProjectionMemo.Entry last = memo.last;
-		if (last == null || last.source != sourceOrigin || last.inherited != inherited) {
+		if (last == null || last.inherited != inherited || !sameLayers(last.source, sourceOrigin)) {
 			last = new ProjectionMemo.Entry(sourceOrigin, inherited,
 					projected(sourceOrigin, sources, targets, inherited));
 			memo.last = last;
 		}
 		return withoutAbsentParameters(last.projected, targets, output);
+	}
+
+	/**
+	 * Whether two origins answer every question alike because they are built alike: the same root object below layers
+	 * that hold the same name set object each. A producer gives every row it emits the one immutable set of its names,
+	 * so the rows of a pipeline meet this without any set being compared by content.
+	 */
+	private static boolean sameLayers(BindingSetOrigin first, BindingSetOrigin second) {
+		while (first != second) {
+			if (first.parent == null || second.parent == null || first.produced != second.produced) {
+				return false;
+			}
+			first = first.parent;
+			second = second.parent;
+		}
+		return true;
 	}
 
 	/** The emitted mapping decides whether a projection actually bound a parameter name. */
