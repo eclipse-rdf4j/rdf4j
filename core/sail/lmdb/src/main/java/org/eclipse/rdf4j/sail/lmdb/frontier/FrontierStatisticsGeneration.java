@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Reference-counted set of already validated and mapped mandatory query shards. */
@@ -31,6 +32,7 @@ final class FrontierStatisticsGeneration {
 	private static final long LOGICAL_METADATA_BYTES_PER_SHARD = GENERATION_METADATA_BYTES_PER_SHARD
 			+ SHARED_SHARD_METADATA_BYTES;
 	private static final long MAXIMUM_MAPPED_METADATA_BYTES = 256L * 1024L * 1024L;
+	static final int MAXIMUM_RETAINED_ESTIMATES = 2048;
 
 	private final FrontierStatisticsManifest manifest;
 	private final Map<Integer, FrontierStatisticsShard> shards;
@@ -41,6 +43,16 @@ final class FrontierStatisticsGeneration {
 	private final FrontierMappedStatistics mappedStatistics;
 	private final AtomicInteger references = new AtomicInteger(1);
 	private volatile Runnable fullyReleasedHook;
+	// An estimate is a function of its probe and of this generation's mapped statistics, which never change, and a
+	// lease starts every estimate with the full work allowance. Planning asks for the same patterns and pattern
+	// pairs again and again (the search, the root certificate, the next query over the same predicates), so the
+	// answers are kept for as long as the generation lives.
+	private final Map<FrontierLeafProbe, FrontierLeafEstimate> leafEstimates = new ConcurrentHashMap<>();
+	private final Map<FrontierJoinProbe, FrontierJoinEstimate> joinEstimates = new ConcurrentHashMap<>();
+	private final Map<ConditionalJoin, FrontierJoinEstimate> conditionalJoinEstimates = new ConcurrentHashMap<>();
+
+	private record ConditionalJoin(FrontierJoinProbe probe, double upperRowsPerLeft) {
+	}
 
 	private FrontierStatisticsGeneration(FrontierStatisticsManifest manifest,
 			Map<Integer, FrontierStatisticsShard> shards,
@@ -235,7 +247,11 @@ final class FrontierStatisticsGeneration {
 
 	FrontierLeafEstimate estimateLeaf(FrontierLeafProbe probe, FrontierOmniIndex.Scratch scratch)
 			throws IOException {
-		return mappedStatistics.estimateLeaf(probe, scratch);
+		FrontierLeafEstimate retained = leafEstimates.get(probe);
+		if (retained != null) {
+			return retained;
+		}
+		return retain(leafEstimates, probe, mappedStatistics.estimateLeaf(probe, scratch));
 	}
 
 	double estimateProjectedDistinct(FrontierLeafProbe probe, int component, FrontierOmniIndex.Scratch scratch)
@@ -245,12 +261,31 @@ final class FrontierStatisticsGeneration {
 
 	FrontierJoinEstimate estimateJoin(FrontierJoinProbe probe, FrontierOmniIndex.Scratch scratch)
 			throws IOException {
-		return mappedStatistics.estimateJoin(probe, scratch);
+		FrontierJoinEstimate retained = joinEstimates.get(probe);
+		if (retained != null) {
+			return retained;
+		}
+		return retain(joinEstimates, probe, mappedStatistics.estimateJoin(probe, scratch));
 	}
 
 	FrontierJoinEstimate estimateConditionalJoin(FrontierJoinProbe probe, double upperRowsPerLeft,
 			FrontierOmniIndex.Scratch scratch) throws IOException {
-		return mappedStatistics.estimateConditionalJoin(probe, upperRowsPerLeft, scratch);
+		ConditionalJoin key = new ConditionalJoin(probe, upperRowsPerLeft);
+		FrontierJoinEstimate retained = conditionalJoinEstimates.get(key);
+		if (retained != null) {
+			return retained;
+		}
+		return retain(conditionalJoinEstimates, key,
+				mappedStatistics.estimateConditionalJoin(probe, upperRowsPerLeft, scratch));
+	}
+
+	/** Keeps a computed estimate. A full table starts over: what planning asks for now is what it asks for next. */
+	private static <K, V> V retain(Map<K, V> estimates, K key, V estimate) {
+		if (estimates.size() >= MAXIMUM_RETAINED_ESTIMATES) {
+			estimates.clear();
+		}
+		estimates.put(key, estimate);
+		return estimate;
 	}
 
 	FrontierJoinEstimate estimateSubgraph(FrontierJoinProgram program, FrontierOmniIndex.Scratch scratch)

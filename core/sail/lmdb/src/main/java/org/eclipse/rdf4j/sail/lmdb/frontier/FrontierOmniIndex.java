@@ -1976,6 +1976,9 @@ final class FrontierOmniIndex {
 
 		private long countMatches(FrontierLeafProbe probe, CellSlice[] slices, int selected, int candidate,
 				TupleConsumer consumer, int maximumBaseRows) throws IOException {
+			if (deltaIndex.layerCount() == 0) {
+				return countBaseMatches(probe, slices, selected, candidate, consumer, maximumBaseRows);
+			}
 			int sources = deltaIndex.layerCount() + 1;
 			if (positions.length < sources) {
 				positions = new long[sources];
@@ -2056,6 +2059,67 @@ final class FrontierOmniIndex {
 								? slices[other].contains(priority, tuplePlane, subject, predicate, object, context)
 								: slices[other].acceptsOverlay(priority);
 						if (!contains) {
+							inIntersection = false;
+							break;
+						}
+					}
+				}
+				if (inIntersection) {
+					matched++;
+					if (consumer != null) {
+						consumer.accept(priority, subject, predicate, object, context);
+					}
+				}
+			}
+			if (matched > count) {
+				throw new IOException("Frontier Omni merged candidate count exceeds its cell directory");
+			}
+			return matched;
+		}
+
+		/**
+		 * The scan of a cell that no mutation layer touches. There is one source and nothing to merge, so every posting
+		 * is read once. It reports and rejects exactly what the merging scan does for such a cell.
+		 */
+		private long countBaseMatches(FrontierLeafProbe probe, CellSlice[] slices, int selected, int candidate,
+				TupleConsumer consumer, int maximumBaseRows) throws IOException {
+			long end = (long) start + Math.min(baseCount, maximumBaseRows);
+			long matched = 0L;
+			long previousPriority = 0L;
+			long previousSubject = 0L;
+			long previousPredicate = 0L;
+			long previousObject = 0L;
+			long previousContext = 0L;
+			for (long position = start; position < end; position++) {
+				long ordinal = domain.postingOrdinal(position);
+				long priority = domain.priority(ordinal);
+				int tuplePlane = Math.toIntExact(domain.term(ordinal, 1));
+				long subject = domain.term(ordinal, 2);
+				long predicate = domain.term(ordinal, 3);
+				long object = domain.term(ordinal, 4);
+				long context = domain.term(ordinal, 5);
+				if (position != start && priority == previousPriority && tuplePlane == plane
+						&& subject == previousSubject && predicate == previousPredicate && object == previousObject
+						&& context == previousContext) {
+					throw new IOException("Frontier Omni base sample contains a duplicate tuple");
+				}
+				if (tuplePlane != plane) {
+					throw new IOException("Frontier Omni posting and tuple statement planes disagree");
+				}
+				previousPriority = priority;
+				previousSubject = subject;
+				previousPredicate = predicate;
+				previousObject = object;
+				previousContext = context;
+				if (!matchesProbe(subject, predicate, object, context, probe)) {
+					continue;
+				}
+				boolean inIntersection = complete();
+				if (!inIntersection) {
+					inIntersection = true;
+					for (int other = 0; other < selected; other++) {
+						if (other != candidate && !slices[other].contains(priority, tuplePlane, subject, predicate,
+								object, context)) {
 							inIntersection = false;
 							break;
 						}

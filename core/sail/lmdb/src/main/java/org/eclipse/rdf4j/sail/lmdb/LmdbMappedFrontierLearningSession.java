@@ -1110,10 +1110,11 @@ final class LmdbMappedFrontierLearningSession {
 			LeoOperatorKey key = LmdbValueIdFilter.learningKeyOfProjection(projection, "",
 					LeoOperatorKey.ConstantMode.EXACT);
 			List<SemanticBinding> roles = new ArrayList<>();
-			for (String name : query.outputBindingNames(relation)) {
-				roles.add(SemanticBinding.of(name,
-						LeoOperatorKey.alphaNormalizedInputBindingShape(projection, List.of(name)),
-						query.canonicalNameOrdinal(name)));
+			List<String> names = List.copyOf(query.outputBindingNames(relation));
+			List<String> shapes = LeoOperatorKey.alphaNormalizedSingleBindingShapes(projection, names);
+			for (int index = 0; index < names.size(); index++) {
+				String name = names.get(index);
+				roles.add(SemanticBinding.of(name, shapes.get(index), query.canonicalNameOrdinal(name)));
 			}
 			roles.sort(Comparator.comparing(SemanticBinding::role).thenComparing(SemanticBinding::compareNames));
 			semanticBindings.put(relation, List.copyOf(roles));

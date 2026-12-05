@@ -200,6 +200,40 @@ public record LeoOperatorKey(String operatorType, String structuralFingerprint, 
 		return conditional.equals(unbound) ? "unbound" : conditional;
 	}
 
+	/**
+	 * Returns, for each of the given names, the {@link #alphaNormalizedInputBindingShape(TupleExpr, Collection) shape}
+	 * of the expression when that name alone is bound by its input. The fingerprint of the expression without a bound
+	 * name is the same for every name and is computed once.
+	 *
+	 * @param tupleExpr expression receiving one binding at a time
+	 * @param names     names to bind, one per returned shape
+	 * @return one shape per name, in the order of the names
+	 * @throws UnkeyableOperatorException when a VALUES source cannot be inspected for a structural key
+	 */
+	public static List<String> alphaNormalizedSingleBindingShapes(TupleExpr tupleExpr, List<String> names) {
+		List<String> shapes = new ArrayList<>(names.size());
+		if (tupleExpr == null) {
+			for (int index = 0; index < names.size(); index++) {
+				shapes.add("unbound");
+			}
+			return shapes;
+		}
+		requireKeyableBindingAssignments(tupleExpr);
+		String unbound = null;
+		for (String name : names) {
+			if (name == null || name.isBlank()) {
+				shapes.add("unbound");
+				continue;
+			}
+			if (unbound == null) {
+				unbound = new Canonicalizer(ConstantMode.EXACT).fingerprint(tupleExpr);
+			}
+			String conditional = new Canonicalizer(ConstantMode.EXACT, true, Set.of(name)).fingerprint(tupleExpr);
+			shapes.add(conditional.equals(unbound) ? "unbound" : conditional);
+		}
+		return shapes;
+	}
+
 	private static void requireKeyableBindingAssignments(TupleExpr tupleExpr) {
 		// Audit the complete tree before binding analysis can infer a VALUES header or canonicalization can consume
 		// rows. Scalar subqueries are visited too. This proof is independent of scalar volatility classifications.
@@ -429,7 +463,14 @@ public record LeoOperatorKey(String operatorType, String structuralFingerprint, 
 			}
 			String[] minimum = new String[1];
 			int[] winningOrder = new int[factors.size()];
-			addJoinPermutations(factors, order, 0, child(false), new StringBuilder(), minimum, winningOrder);
+			int[] orderingsWithMinimum = new int[1];
+			addSmallestFirst(factors, new boolean[factors.size()], new int[factors.size()], 0, child(false),
+					new StringBuilder(), 0, minimum, winningOrder, orderingsWithMinimum);
+			if (orderingsWithMinimum[0] > 1) {
+				// Several orderings give the smallest string and number the variables differently. Stored keys were
+				// made with the one that plain enumeration of the orderings meets first, so that one it stays.
+				firstOrderingWith(minimum[0], factors, order, 0, child(false), new StringBuilder(), winningOrder);
+			}
 			// Replay the winning permutation on a fresh child so its ordinals become the parent's ordinals: enclosing
 			// conditions (FILTER, OPTIONAL) and operators must key their variables against the same table.
 			Canonicalizer winner = child(false);
@@ -507,15 +548,103 @@ public record LeoOperatorKey(String operatorType, String structuralFingerprint, 
 			return names;
 		}
 
-		private void addJoinPermutations(List<TupleExpr> factors, int[] order, int offset,
-				Canonicalizer candidateCanonicalizer, StringBuilder prefix, String[] minimum, int[] winningOrder) {
-			if (offset == order.length) {
-				String candidate = prefix.toString();
-				if (minimum[0] == null || candidate.compareTo(minimum[0]) < 0) {
-					minimum[0] = candidate;
-					System.arraycopy(order, 0, winningOrder, 0, order.length);
+		/**
+		 * Finds the smallest string over all orderings of the factors, trying at every position the factor with the
+		 * smallest fingerprint first. The first complete ordering is then almost always the smallest one, and the
+		 * others are dropped at the position where they fall behind it. Every ordering that could still equal or beat
+		 * the smallest string found so far is followed, so the result is that of a full enumeration.
+		 *
+		 * @param relation how {@code prefix} compares with the beginning of {@code minimum[0]}: negative when it is
+		 *                 already smaller, zero when it is that beginning; unused while there is no minimum
+		 */
+		private void addSmallestFirst(List<TupleExpr> factors, boolean[] used, int[] order, int offset,
+				Canonicalizer candidateCanonicalizer, StringBuilder prefix, int relation, String[] minimum,
+				int[] winningOrder, int[] orderingsWithMinimum) {
+			int size = factors.size();
+			if (offset == size) {
+				// A complete string that is the beginning of a longer minimum sorts before it.
+				boolean smaller = minimum[0] == null || relation < 0 || prefix.length() < minimum[0].length();
+				if (smaller) {
+					minimum[0] = prefix.toString();
+					System.arraycopy(order, 0, winningOrder, 0, size);
+					orderingsWithMinimum[0] = 1;
+				} else {
+					orderingsWithMinimum[0]++;
 				}
 				return;
+			}
+			String[] fingerprints = new String[size];
+			int[] smallestFirst = new int[size - offset];
+			int candidates = 0;
+			int variableCheckpoint = candidateCanonicalizer.variableCheckpoint();
+			for (int index = 0; index < size; index++) {
+				if (used[index]) {
+					continue;
+				}
+				fingerprints[index] = candidateCanonicalizer.fingerprint(factors.get(index));
+				candidateCanonicalizer.rollbackVariables(variableCheckpoint);
+				int slot = candidates++;
+				while (slot > 0 && fingerprints[smallestFirst[slot - 1]].compareTo(fingerprints[index]) > 0) {
+					smallestFirst[slot] = smallestFirst[slot - 1];
+					slot--;
+				}
+				smallestFirst[slot] = index;
+			}
+			int prefixLength = prefix.length();
+			String known = minimum[0];
+			for (int rank = 0; rank < candidates; rank++) {
+				int index = smallestFirst[rank];
+				if (offset != 0) {
+					prefix.append(';');
+				}
+				prefix.append(fingerprints[index]);
+				if (minimum[0] != known) {
+					// An ordering below this prefix became the minimum, so the prefix is its beginning.
+					known = minimum[0];
+					relation = 0;
+				}
+				int extended = known == null || relation < 0 ? -1 : compareWithMinimum(prefix, prefixLength, known);
+				if (extended <= 0) {
+					candidateCanonicalizer.fingerprint(factors.get(index));
+					used[index] = true;
+					order[offset] = index;
+					addSmallestFirst(factors, used, order, offset + 1, candidateCanonicalizer, prefix, extended,
+							minimum, winningOrder, orderingsWithMinimum);
+					used[index] = false;
+					candidateCanonicalizer.rollbackVariables(variableCheckpoint);
+				}
+				prefix.setLength(prefixLength);
+			}
+		}
+
+		/**
+		 * Compares a prefix with the beginning of the minimum, given that their first {@code from} characters are the
+		 * same: negative when the prefix is smaller, zero when it is that beginning, positive when no ordering that
+		 * starts with it can equal or beat the minimum.
+		 */
+		private static int compareWithMinimum(StringBuilder prefix, int from, String minimum) {
+			int sharedLength = Math.min(prefix.length(), minimum.length());
+			for (int index = from; index < sharedLength; index++) {
+				int comparison = Character.compare(prefix.charAt(index), minimum.charAt(index));
+				if (comparison != 0) {
+					return comparison;
+				}
+			}
+			return prefix.length() <= minimum.length() ? 0 : 1;
+		}
+
+		/**
+		 * Enumerates the orderings in the order of a plain permutation by exchange and stops at the first one whose
+		 * string is the given minimum.
+		 */
+		private boolean firstOrderingWith(String minimum, List<TupleExpr> factors, int[] order, int offset,
+				Canonicalizer candidateCanonicalizer, StringBuilder prefix, int[] winningOrder) {
+			if (offset == order.length) {
+				if (!minimum.contentEquals(prefix)) {
+					return false;
+				}
+				System.arraycopy(order, 0, winningOrder, 0, order.length);
+				return true;
 			}
 			for (int index = offset; index < order.length; index++) {
 				swap(order, offset, index);
@@ -525,14 +654,16 @@ public record LeoOperatorKey(String operatorType, String structuralFingerprint, 
 					prefix.append(';');
 				}
 				prefix.append(candidateCanonicalizer.fingerprint(factors.get(order[offset])));
-				if (canImprove(prefix, minimum[0])) {
-					addJoinPermutations(factors, order, offset + 1, candidateCanonicalizer, prefix, minimum,
-							winningOrder);
-				}
+				boolean found = canImprove(prefix, minimum) && firstOrderingWith(minimum, factors, order, offset + 1,
+						candidateCanonicalizer, prefix, winningOrder);
 				prefix.setLength(prefixLength);
 				candidateCanonicalizer.rollbackVariables(variableCheckpoint);
 				swap(order, offset, index);
+				if (found) {
+					return true;
+				}
 			}
+			return false;
 		}
 
 		private static boolean canImprove(StringBuilder prefix, String minimum) {
