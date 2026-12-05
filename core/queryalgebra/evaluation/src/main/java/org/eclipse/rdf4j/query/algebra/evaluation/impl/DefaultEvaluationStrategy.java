@@ -2146,7 +2146,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryValueEvaluationStep prepare(Lang node, QueryEvaluationContext context) {
 		QueryValueEvaluationStep arg = prepareOperand(node.getArg(), context);
-		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory());
+		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory(),
+				getQueryExecutionPolicy().langTagCase());
 	}
 
 	protected QueryValueEvaluationStep prepare(LangDir node, QueryEvaluationContext context) {

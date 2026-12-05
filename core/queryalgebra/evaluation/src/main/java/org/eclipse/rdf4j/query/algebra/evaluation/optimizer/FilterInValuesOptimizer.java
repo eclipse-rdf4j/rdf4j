@@ -55,15 +55,17 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 	@Override
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		QueryAlgebraBindingAnalysis analysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr, bindings);
-		tupleExpr.visit(new Visitor(analysis));
+		tupleExpr.visit(new Visitor(analysis, QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr)));
 	}
 
 	private static final class Visitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 		private final QueryAlgebraBindingAnalysis analysis;
+		private final boolean preserveLanguageSpelling;
 
-		private Visitor(QueryAlgebraBindingAnalysis analysis) {
+		private Visitor(QueryAlgebraBindingAnalysis analysis, boolean preserveLanguageSpelling) {
 			super(false);
 			this.analysis = analysis;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 		}
 
 		@Override
@@ -97,6 +99,9 @@ final class FilterInValuesOptimizer implements QueryOptimizer {
 
 			if (mergeWithExistingValuesAnchor(filter, assignment)) {
 				analysis.invalidate();
+				return;
+			}
+			if (preserveLanguageSpelling && QueryEvaluationUtility.containsLanguageTaggedLiteral(assignment)) {
 				return;
 			}
 
