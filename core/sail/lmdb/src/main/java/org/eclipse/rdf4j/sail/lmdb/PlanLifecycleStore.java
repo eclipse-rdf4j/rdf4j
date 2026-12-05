@@ -15,7 +15,10 @@ package org.eclipse.rdf4j.sail.lmdb;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -69,6 +72,8 @@ final class PlanLifecycleStore {
 	private final int maximumEntries;
 	private final LinkedHashMap<LifecycleKey, Entry> entries = new LinkedHashMap<>();
 	private final LinkedHashMap<GroupKey, GroupCell> groups = new LinkedHashMap<>();
+	// The keys of the entries of each group, so that a decision reads its own group and not the whole store.
+	private final HashMap<GroupKey, ArrayList<LifecycleKey>> members = new HashMap<>();
 	private long revision;
 	/*
 	 * Bookkeeping that a decision (or a precompilation resolve) makes to decision inputs: an admission, the eviction an
@@ -302,11 +307,15 @@ final class PlanLifecycleStore {
 
 	private double bestEligibleAlternativeUpper(GroupKey group, LifecycleKey excluded) {
 		double best = Double.POSITIVE_INFINITY;
-		for (Map.Entry<LifecycleKey, Entry> stored : entries.entrySet()) {
-			if (stored.getKey().equals(excluded) || !stored.getKey().group().equals(group)) {
+		List<LifecycleKey> siblings = members.get(group);
+		if (siblings == null) {
+			return best;
+		}
+		for (LifecycleKey sibling : siblings) {
+			if (sibling.equals(excluded)) {
 				continue;
 			}
-			Entry candidate = stored.getValue();
+			Entry candidate = entries.get(sibling);
 			if (candidate.state != State.BLOCKED && candidate.state != State.QUARANTINED
 					&& candidate.planned != null) {
 				best = Math.min(best, candidate.planned.upper());
@@ -456,6 +465,7 @@ final class PlanLifecycleStore {
 			return;
 		}
 		entries.clear();
+		members.clear();
 		groups.clear();
 		generation++;
 		revision++;
@@ -490,7 +500,7 @@ final class PlanLifecycleStore {
 		for (int index = 0; index < count; index++) {
 			LifecycleKey key = LifecycleKey.readFrom(in);
 			Entry entry = Entry.readFrom(in);
-			result.entries.put(key, entry);
+			result.enter(key, entry);
 			if (entry.lastGood) {
 				GroupCell group = result.groups.computeIfAbsent(key.group(), ignored -> new GroupCell());
 				group.lastGoodKey = key;
@@ -512,11 +522,18 @@ final class PlanLifecycleStore {
 			return null;
 		}
 		Entry entry = new Entry(State.MONITORING, planned, null, false, 0L, "monitoring");
-		entries.put(key, entry);
+		enter(key, entry);
 		revision++;
 		bookkeepingMutations++;
 		peekInputs++;
 		return entry;
+	}
+
+	/** Stores an entry under its key and lists the key with its group. A key is stored once. */
+	private void enter(LifecycleKey key, Entry entry) {
+		if (entries.put(key, entry) == null) {
+			members.computeIfAbsent(key.group(), ignored -> new ArrayList<>(2)).add(key);
+		}
 	}
 
 	private boolean evictOneOrdinary() {
@@ -528,14 +545,10 @@ final class PlanLifecycleStore {
 					&& (entry.state == State.STALE || entry.state == State.MONITORING)) {
 				GroupKey removedGroup = candidate.getKey().group();
 				iterator.remove();
-				boolean groupRetained = false;
-				for (LifecycleKey retained : entries.keySet()) {
-					if (retained.group().equals(removedGroup)) {
-						groupRetained = true;
-						break;
-					}
-				}
-				if (!groupRetained) {
+				List<LifecycleKey> siblings = members.get(removedGroup);
+				siblings.remove(candidate.getKey());
+				if (siblings.isEmpty()) {
+					members.remove(removedGroup);
 					groups.remove(removedGroup);
 				}
 				revision++;
