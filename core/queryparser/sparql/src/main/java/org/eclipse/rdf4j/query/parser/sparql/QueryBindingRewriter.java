@@ -51,6 +51,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQuery;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTQueryContainer;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTRDFLiteral;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTSelectQuery;
+import org.eclipse.rdf4j.query.parser.sparql.ast.ASTServiceGraphPattern;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTTriplesSameSubjectPath;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTTrue;
 import org.eclipse.rdf4j.query.parser.sparql.ast.ASTVar;
@@ -62,13 +63,20 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.SyntaxTreeBuilder;
 import org.eclipse.rdf4j.query.parser.sparql.ast.TokenMgrError;
 import org.eclipse.rdf4j.query.parser.sparql.ast.VisitorException;
 
-/** Selects whole binding names that can be removed without removing an observable variable or changing its scope. */
+/** Selects whole binding names for scoped transport or deliberate legacy substitution. */
 final class QueryBindingRewriter {
+
+	private static final boolean LEGACY_SERVICE_BINDINGS = Boolean
+			.getBoolean("rdf4j.sparql.service.legacyBindingSubstitution");
 
 	private QueryBindingRewriter() {
 	}
 
 	static String rewrite(String source, BindingSet bindings) {
+		return rewrite(source, bindings, LEGACY_SERVICE_BINDINGS);
+	}
+
+	static String rewrite(String source, BindingSet bindings, boolean legacyServiceBindings) {
 		Objects.requireNonNull(source);
 		Objects.requireNonNull(bindings);
 		if (bindings.isEmpty()) {
@@ -85,7 +93,11 @@ final class QueryBindingRewriter {
 			}
 			Set<String> mentioned = new LinkedHashSet<>();
 			Set<String> locallyOwned = new LinkedHashSet<>();
-			inspect(syntax, root, bindings, candidates, mentioned, locallyOwned, false);
+			Set<String> serviceCandidates = legacyServiceBindings && root instanceof ASTSelectQuery
+					? new LinkedHashSet<>(bindings.getBindingNames())
+					: Set.of();
+			inspect(syntax, root, bindings, candidates, serviceCandidates, mentioned, locallyOwned, false);
+			candidates.addAll(serviceCandidates);
 			candidates.retainAll(mentioned);
 			if (!locallyOwned.isEmpty()) {
 				checkLocalValues(syntax, bindings, locallyOwned);
@@ -95,7 +107,8 @@ final class QueryBindingRewriter {
 			for (var binding : bindings) {
 				if (candidates.contains(binding.getName())) {
 					StringBuilder value = new StringBuilder();
-					SPARQLQueries.appendBindingValue(binding.getValue(), value);
+					SPARQLQueries.appendBindingValue(binding.getValue(), value,
+							serviceCandidates.contains(binding.getName()));
 					substitutions.put(binding.getName(), value.toString());
 				} else {
 					remaining.addBinding(binding);
@@ -112,7 +125,7 @@ final class QueryBindingRewriter {
 	}
 
 	private static void inspect(Node node, ASTQuery root, BindingSet bindings, Set<String> candidates,
-			Set<String> mentioned, Set<String> locallyOwned, boolean values) {
+			Set<String> serviceCandidates, Set<String> mentioned, Set<String> locallyOwned, boolean values) {
 		values |= node instanceof ASTInlineData || node instanceof ASTBindingsClause;
 		if (node instanceof ASTVar variable && bindings.hasBinding(variable.getName())) {
 			String name = variable.getName();
@@ -120,12 +133,17 @@ final class QueryBindingRewriter {
 			if (values) {
 				locallyOwned.add(name);
 			}
-			if (!safeOccurrence(variable, root, bindings.getValue(name))) {
+			Value value = bindings.getValue(name);
+			if (!safeOccurrence(variable, root, value)) {
 				candidates.remove(name);
+			}
+			if (serviceCandidates.contains(name) && !legacyServiceOccurrence(variable, root, value)) {
+				serviceCandidates.remove(name);
 			}
 		}
 		for (int i = 0; i < node.jjtGetNumChildren(); i++) {
-			inspect(node.jjtGetChild(i), root, bindings, candidates, mentioned, locallyOwned, values);
+			inspect(node.jjtGetChild(i), root, bindings, candidates, serviceCandidates, mentioned, locallyOwned,
+					values);
 		}
 	}
 
@@ -149,6 +167,45 @@ final class QueryBindingRewriter {
 		return triples.jjtGetParent() instanceof ASTBasicGraphPattern basic
 				&& basic.jjtGetParent() instanceof ASTGraphPatternGroup group
 				&& group.jjtGetParent() == root.getWhereClause();
+	}
+
+	/**
+	 * Match the legacy constant-object request only for a mandatory fixed SERVICE with an ordinary triple body. All
+	 * occurrences of the binding name must qualify; references in the caller or declarations keep scoped transport.
+	 */
+	private static boolean legacyServiceOccurrence(ASTVar variable, ASTQuery root, Value value) {
+		if (!(value instanceof IRI || value instanceof Literal)
+				|| !(variable.jjtGetParent() instanceof ASTObjectList objects)) {
+			return false;
+		}
+		Node termOwner = objects.jjtGetParent();
+		while (termOwner instanceof ASTPropertyListPath) {
+			termOwner = termOwner.jjtGetParent();
+		}
+		return termOwner instanceof ASTTriplesSameSubjectPath triples
+				&& triples.jjtGetParent() instanceof ASTBasicGraphPattern basic
+				&& basic.jjtGetParent() instanceof ASTGraphPatternGroup body
+				&& body.jjtGetParent() instanceof ASTServiceGraphPattern service
+				&& !service.isSilent()
+				&& (service.jjtGetChild(0) instanceof ASTIRI || service.jjtGetChild(0) instanceof ASTQName)
+				&& service.jjtGetParent() instanceof ASTGraphPatternGroup outer
+				&& outer.jjtGetParent() == root.getWhereClause()
+				&& mandatoryServiceTriples(body);
+	}
+
+	private static boolean mandatoryServiceTriples(ASTGraphPatternGroup body) {
+		for (int i = 0; i < body.jjtGetNumChildren(); i++) {
+			if (!(body.jjtGetChild(i) instanceof ASTBasicGraphPattern basic)) {
+				return false;
+			}
+			for (int j = 0; j < basic.jjtGetNumChildren(); j++) {
+				if (!(basic.jjtGetChild(j) instanceof ASTTriplesSameSubjectPath triples)
+						|| !fixedBindingDomain(triples)) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	private static boolean plainPredicates(ASTTriplesSameSubjectPath triples) {

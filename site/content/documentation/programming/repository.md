@@ -226,6 +226,22 @@ Repository repo = new SPARQLRepository(sparqlEndpoint);
 
 After you have done this, you can query the SPARQL endpoint just as you would any other type of Repository.
 
+##### Compatibility with legacy SERVICE bindings
+
+By default, RDF4J preserves the scope of bindings supplied with `Query.setBinding`.
+Some endpoints with custom `SERVICE` operators require a constant in the
+query rather than a variable supplied through `VALUES`. Start the client JVM
+with `-Drdf4j.sparql.service.legacyBindingSubstitution=true` to opt in to
+6.1.0-style substitution for these inputs.
+
+This option applies to `SELECT` queries and to IRI or literal bindings used
+exclusively as triple objects in mandatory, fixed, non-`SILENT` `SERVICE`
+blocks with ordinary triple patterns. It does not replace variable names in
+quoted text, expressions, projections or declarations, and it does not
+change selector, path or nested-scope handling. As in 6.1.0, an inlined variable
+no longer appears in a `SELECT *` result. The setting is read once when the
+query binding rewriter is initialized; leave it unset to use the default.
+
 #### Configuring the HTTP client
 
 Both the HTTPRepository and the SPARQLRepository use the SPARQL Protocol over

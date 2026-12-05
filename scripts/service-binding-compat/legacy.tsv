@@ -1,0 +1,21 @@
+case	transport and parse outcome	request (newlines escaped)
+stardog	sent	SELECT * WHERE {\n  VALUES ?keyProp { <https://schema.org/name> <http://www.w3.org/2000/01/rdf-schema#label> }\n  ?candidate a ?type; ?keyProp ?key .\n  FILTER(isLiteral(?key))\n  SERVICE <tag:stardog:api:search:textMatch> {\n    [] <tag:stardog:api:search:query> "((+(Germany OR Germany*)))";\n       <tag:stardog:api:search:score> ?score;\n       <tag:stardog:api:search:result> ?key .\n  }\n}
+stardog-inline-control	sent	SELECT ?result WHERE {\n  SERVICE <tag:stardog:api:search:textMatch> {\n    [] <tag:stardog:api:search:query> "((+(Germany OR Germany*)))";\n       <tag:stardog:api:search:result> ?result .\n  }\n}
+stardog-outer-bind-control	sent	SELECT ?result WHERE { VALUES (?input ) { ("((+(Germany OR Germany*)))"^^<http://www.w3.org/2001/XMLSchema#string> ) } \n  BIND(?input AS ?needle)\n  SERVICE <tag:stardog:api:search:textMatch> {\n    [] <tag:stardog:api:search:query> ?needle;\n       <tag:stardog:api:search:result> ?result .\n  }\n}
+fixed-service-hidden	sent	SELECT ?s WHERE { SERVICE <urn:service> { ?s <urn:p> "Germany" . } }
+fixed-service-projected	sent	SELECT ?s ?input WHERE { SERVICE <urn:service> { ?s <urn:p> ?input .  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } }
+filter-only	sent	SELECT ?s WHERE { SERVICE <urn:service> { ?s <urn:p> ?o . FILTER(?o = ("Germany"^^<http://www.w3.org/2001/XMLSchema#string>)) } }
+bound	sent	SELECT ?s WHERE { SERVICE <urn:service> { ?s <urn:p> ?o . FILTER((true)) } }
+bind-source	sent	SELECT ?copy WHERE { SERVICE <urn:service> { BIND(("Germany"^^<http://www.w3.org/2001/XMLSchema#string>) AS ?copy) } }
+values-column	sent	SELECT ?s WHERE { SERVICE <urn:service> { VALUES ?input { "Germany" } ?s <urn:p> ?input .  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } }
+optional	sent	SELECT ?s ?input WHERE { SERVICE <urn:service> { ?s <urn:p> ?o OPTIONAL { ?s <urn:q> ?input  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } } }
+union	sent	SELECT ?s ?input WHERE { SERVICE <urn:service> { { ?s <urn:p> ?input } UNION { ?s <urn:q> ?input }  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } }
+nested-select	UnsupportedOperationException: Unsupported initial-binding transport: nested query or SERVICE scope	-
+nested-service	sent	SELECT ?s WHERE { SERVICE <urn:service> { SERVICE <urn:other> { ?s <urn:p> ?input  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } } }
+silent	sent	SELECT * WHERE { SERVICE SILENT <urn:service> { ?s <urn:p> ?input  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } }
+shared-outer	sent	SELECT ?r ?input ?s WHERE { VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) }  ?r <urn:r> ?input . SERVICE <urn:service> { ?s <urn:p> ?input  VALUES (?input ) { ("Germany"^^<http://www.w3.org/2001/XMLSchema#string> ) } } }
+bound-selector	sent	SELECT * WHERE {  VALUES (?input ) { (<urn:service> ) } SERVICE ?input { ?s <urn:p> ?o } }
+path-endpoint	sent	SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p>* ?input  VALUES (?input ) { (<urn:target> ) } } }
+quoted-variable-text	sent	SELECT ?s WHERE { SERVICE <urn:service> { ?s <urn:p> "Germany"; <urn:label> "literal ?input" . # comment ?input\n } }
+typed-literal	sent	SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p> "17"^^<http://www.w3.org/2001/XMLSchema#int> } }
+language-literal	sent	SELECT * WHERE { SERVICE <urn:service> { ?s <urn:p> "Grüße"@de } }
