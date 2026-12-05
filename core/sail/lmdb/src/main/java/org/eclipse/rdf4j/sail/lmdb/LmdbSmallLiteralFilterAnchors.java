@@ -27,16 +27,14 @@ final class LmdbSmallLiteralFilterAnchors {
 	private LmdbSmallLiteralFilterAnchors() {
 	}
 
-	static void add(List<TupleExpr> joinArgs, List<DeferredFilter> filters) {
-		add(joinArgs, filters, Set.of());
-	}
-
-	static void add(List<TupleExpr> joinArgs, List<DeferredFilter> filters, Set<String> outerBoundVars) {
+	static void add(List<TupleExpr> joinArgs, List<DeferredFilter> filters, Set<String> outerBoundVars,
+			boolean preserveLanguageSpelling) {
 		if (filters.isEmpty()) {
 			return;
 		}
 		for (DeferredFilter filter : filters) {
-			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(filter.condition);
+			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(filter.condition,
+					preserveLanguageSpelling);
 			if (anchor == null || !LmdbJoinPlanSupport.isSelectiveSmallLiteralFilterAnchor(filter.passEstimate)) {
 				continue;
 			}
