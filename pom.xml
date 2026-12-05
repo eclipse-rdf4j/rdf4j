@@ -66,7 +66,7 @@
 		<jackson3.version>3.2.4</jackson3.version>
 		<httpcore.version>4.4.16</httpcore.version>
 		<jsonldjava.version>0.13.6</jsonldjava.version>
-		<jelly.version>4.0.1</jelly.version>
+		<jelly.version>4.0.2</jelly.version>
 		<last.japicmp.compare.version>6.0.0</last.japicmp.compare.version>
 		<jaxb.version>2.3.8</jaxb.version>
 		<!-- LWJGL 3.4.3 embeds LMDB 1.0, which requires migration of existing LMDB databases. -->
