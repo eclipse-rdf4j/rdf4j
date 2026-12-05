@@ -22,8 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -32,6 +35,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSetTest;
+import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -138,6 +142,106 @@ public class MapBindingSetTest extends BindingSetTest<MapBindingSet> {
 		assertFalse(all.hasNext());
 		assertThrows(NoSuchElementException.class, all::next);
 		assertNotNull(row.compactSnapshot(), "a complete read must keep the projection compact");
+	}
+
+	@Test
+	void wideSparseIterationSharesBindingsWithLookupsAndViews() {
+		String[] names = new String[128];
+		Arrays.setAll(names, i -> "column" + i);
+		Value[] values = new Value[names.length];
+		values[3] = RDF.ALT;
+		values[64] = RDF.BAG;
+		values[96] = RDF.FIRST;
+		MapBindingSet row = new MapBindingSet.CompactLayout(names).snapshot(values, 3);
+
+		var firstPass = row.iterator();
+		Binding first = firstPass.next();
+		Binding middle = row.getBinding(names[64]);
+		assertSame(middle, firstPass.next());
+		Binding last = firstPass.next();
+		assertFalse(firstPass.hasNext());
+		assertSame(first, row.getBinding(names[3]));
+		assertSame(last, row.getBinding(names[96]));
+		assertNull(row.getBinding(names[4]));
+
+		var secondPass = row.iterator();
+		assertSame(first, secondPass.next());
+		assertNotNull(row.compactSnapshot());
+		assertEquals(List.of(names[3], names[64], names[96]), List.copyOf(row.getBindingNames()));
+		assertSame(middle, secondPass.next());
+		assertSame(last, secondPass.next());
+		assertFalse(secondPass.hasNext());
+	}
+
+	@Test
+	void sparseVisitThenIterationKeepsCanonicalBindings() {
+		var traversal = new CompactBindingTraversal();
+		MapBindingSet row = compact(new Value[] { RDF.ALT, null, RDF.FIRST });
+		List<String> names = new ArrayList<>();
+		assertNull(traversal.visitCompactBindings(row, names, (target, name, value) -> target.add(name)));
+		assertEquals(List.of("x", "z"), names);
+
+		assertNull(traversal.visitCompactBindings(row, names, (target, name, value) -> target.add(name)));
+		var repeated = row.iterator();
+		assertSame(repeated.next(), row.getBinding("x"));
+		assertSame(repeated.next(), row.getBinding("z"));
+		assertFalse(repeated.hasNext());
+		assertEquals(List.of("x", "z", "x", "z"), names);
+	}
+
+	@Test
+	void sparseVisitSharesNamedBindingsReadBeforeOrAfterIt() {
+		var traversal = new CompactBindingTraversal();
+		for (boolean nameReadBefore : new boolean[] { true, false }) {
+			MapBindingSet row = compact(new Value[] { RDF.ALT, null, RDF.FIRST });
+			Binding firstRead = nameReadBefore ? row.getBinding("z") : null;
+			List<Value> values = new ArrayList<>();
+			assertNull(traversal.visitCompactBindings(row, values, (target, name, value) -> target.add(value)));
+			assertEquals(List.of(RDF.ALT, RDF.FIRST), values);
+			Binding named = row.getBinding("z");
+			if (nameReadBefore) {
+				assertSame(firstRead, named);
+			}
+
+			assertNull(traversal.visitCompactBindings(row, values, (target, name, value) -> target.add(value)));
+			var repeated = row.iterator();
+			assertSame(row.getBinding("x"), repeated.next());
+			assertSame(named, repeated.next());
+			assertFalse(repeated.hasNext());
+			assertEquals(List.of(RDF.ALT, RDF.FIRST, RDF.ALT, RDF.FIRST), values);
+		}
+	}
+
+	@Test
+	void nestedSparseVisitKeepsTheOuterProjection() {
+		var traversal = new CompactBindingTraversal();
+		MapBindingSet outer = compact(new Value[] { RDF.ALT, null, RDF.FIRST });
+		MapBindingSet inner = compact(new Value[] { RDF.BAG, RDF.REST, null });
+		List<Value> values = new ArrayList<>();
+		assertNull(traversal.visitCompactBindings(outer, values, (target, name, value) -> {
+			target.add(value);
+			if ("x".equals(name)) {
+				assertNull(traversal.visitCompactBindings(inner, target,
+						(nestedTarget, nestedName, nestedValue) -> nestedTarget.add(nestedValue)));
+			}
+		}));
+		assertEquals(List.of(RDF.ALT, RDF.BAG, RDF.REST, RDF.FIRST), values);
+	}
+
+	@Test
+	void compactVisitPropagatesCheckedExceptionAndCanVisitAnotherRow() {
+		var traversal = new CompactBindingTraversal();
+		MapBindingSet row = compact(new Value[] { RDF.ALT, null, RDF.FIRST });
+		var failure = new IOException("result sink closed");
+		assertSame(failure, assertThrows(IOException.class,
+				() -> traversal.visitCompactBindings(row, failure, (exception, name, value) -> {
+					throw exception;
+				})));
+
+		MapBindingSet nextRow = compact(new Value[] { null, RDF.BAG, RDF.REST });
+		List<String> names = new ArrayList<>();
+		assertNull(traversal.visitCompactBindings(nextRow, names, (target, name, value) -> target.add(name)));
+		assertEquals(List.of("y", "z"), names);
 	}
 
 	@Test
@@ -289,9 +393,14 @@ public class MapBindingSetTest extends BindingSetTest<MapBindingSet> {
 			values[i] = i % 2 == 0 ? RDF.ALT : RDF.BAG;
 		}
 		MapBindingSet snapshot = new MapBindingSet.CompactLayout(names).snapshot(values, values.length);
+		Binding first = snapshot.getBinding(names[0]);
+		assertSame(first, snapshot.iterator().next());
+		var iterator = snapshot.iterator();
 		for (int i = 0; i < names.length; i++) {
 			assertSame(values[i], snapshot.getValue("v" + i));
+			assertSame(snapshot.getBinding(names[i]), iterator.next());
 		}
+		assertFalse(iterator.hasNext());
 		assertNull(snapshot.getValue("v20"));
 		assertEquals(20, snapshot.size());
 	}

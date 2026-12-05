@@ -35,7 +35,9 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 public class MapBindingSet extends AbstractBindingSet implements MutableBindingSet {
 
 	private static final long serialVersionUID = -8857324525220429607L;
-	private static final Binding[] EXPANDED_WITH_NEW_KEY = new Binding[0];
+	private static final Object EXPANDED_WITH_NEW_KEY = new Object();
+	// Records the first direct sparse visit in either the row's cache or its indexed cache.
+	private static final Binding[] SPARSE_PROJECTION_VISITED = {};
 
 	/**
 	 * The bindings of an ordinary binding set. Null for a compact snapshot made by a {@link CompactLayout}, which
@@ -51,9 +53,19 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	private final int projectedSize;
 	// Clearing this field publishes the individually owned, expanded map to other readers.
 	private volatile Value[] values;
-	// Cache while compact. After expansion, records that an insertion invalidated compact iterators.
-	private transient Binding[] projectedBindings;
+	// A sparse visit marker, a completed encounter-order Binding[], an indexed cache, or an invalidation marker.
+	private transient Object projectedBindings;
 	private LinkedHashMap<String, Binding> expanded;
+
+	private static final class IndexedBindings {
+		private final Binding[] bySlot;
+		private Binding[] ordered;
+
+		private IndexedBindings(Binding[] bySlot, Binding[] ordered) {
+			this.bySlot = bySlot;
+			this.ordered = ordered;
+		}
+	}
 
 	public MapBindingSet() {
 		this(8);
@@ -168,11 +180,19 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		Value[] projected = values;
 		if (projected != null) {
 			LinkedHashMap<String, Binding> map = LinkedHashMap.newLinkedHashMap(projectedSize);
-			for (int i = 0; i < projected.length; i++) {
-				if (projected[i] != null) {
-					String name = layout.names[i];
-					Binding binding = projectedBindings == null ? null : projectedBindings[i];
-					map.put(name, binding == null ? new SimpleBinding(name, projected[i]) : binding);
+			Binding[] ordered = orderedBindings();
+			if (ordered != null) {
+				for (Binding binding : ordered) {
+					map.put(binding.getName(), binding);
+				}
+			} else {
+				Binding[] indexed = projectedBindings instanceof IndexedBindings cache ? cache.bySlot : null;
+				for (int i = 0; i < projected.length; i++) {
+					if (projected[i] != null) {
+						String name = layout.names[i];
+						Binding binding = indexed == null ? null : indexed[i];
+						map.put(name, binding == null ? new SimpleBinding(name, projected[i]) : binding);
+					}
 				}
 			}
 			setExpanded(map);
@@ -190,13 +210,26 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		if (projected == null) {
 			return expanded.get(layout.names[index]);
 		}
-		if (projectedBindings == null) {
-			projectedBindings = new Binding[projected.length];
+		Binding[] indexed;
+		if (projectedBindings instanceof IndexedBindings cache) {
+			indexed = cache.bySlot;
+		} else {
+			Binding[] ordered = projectedBindings instanceof Binding[] complete ? complete : null;
+			if (ordered != null && ordered != SPARSE_PROJECTION_VISITED && projectedSize == projected.length) {
+				return ordered[index];
+			}
+			indexed = new Binding[projected.length];
+			if (ordered != null) {
+				for (Binding binding : ordered) {
+					indexed[layout.indexOf(binding.getName())] = binding;
+				}
+			}
+			projectedBindings = new IndexedBindings(indexed, ordered);
 		}
-		Binding binding = projectedBindings[index];
+		Binding binding = indexed[index];
 		if (binding == null) {
 			binding = new SimpleBinding(layout.names[index], projected[index]);
-			projectedBindings[index] = binding;
+			indexed[index] = binding;
 		}
 		return binding;
 	}
@@ -255,25 +288,68 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		return map().values().iterator();
 	}
 
-	private synchronized Iterator<Binding> compactIterator() {
+	private Iterator<Binding> compactIterator() {
+		Binding[] ordered = prepareOrderedBindings();
+		return ordered == null ? expanded.values().iterator() : new CompactIterator(ordered);
+	}
+
+	private synchronized Binding[] prepareOrderedBindings() {
 		Value[] projected = values;
 		if (projected == null) {
-			return expanded.values().iterator();
+			return null;
 		}
-		if (projectedBindings == null) {
-			projectedBindings = new Binding[projected.length];
-		}
-		for (int i = 0; i < projected.length; i++) {
-			if (projected[i] != null && projectedBindings[i] == null) {
-				projectedBindings[i] = new SimpleBinding(layout.names[i], projected[i]);
+		Binding[] ordered = orderedBindings();
+		if (ordered == null) {
+			IndexedBindings cache = projectedBindings instanceof IndexedBindings indexedCache ? indexedCache : null;
+			Binding[] indexed = cache == null ? null : cache.bySlot;
+			ordered = collectProjectedBindings(projected, indexed);
+			if (cache == null || ordered == indexed) {
+				projectedBindings = ordered;
+			} else {
+				cache.ordered = ordered;
 			}
 		}
-		return new CompactIterator(projectedBindings);
+		return ordered;
+	}
+
+	private Binding[] orderedBindings() {
+		Object state = projectedBindings;
+		Binding[] ordered = state instanceof Binding[] bindings ? bindings
+				: state instanceof IndexedBindings cache ? cache.ordered : null;
+		return ordered == SPARSE_PROJECTION_VISITED ? null : ordered;
+	}
+
+	private Binding[] collectProjectedBindings(Value[] projected, Binding[] indexed) {
+		if (projectedSize == projected.length) {
+			Binding[] dense = indexed == null ? new Binding[projectedSize] : indexed;
+			for (int i = 0; i < dense.length; i++) {
+				if (dense[i] == null) {
+					dense[i] = new SimpleBinding(layout.names[i], projected[i]);
+				}
+			}
+			return dense;
+		}
+
+		Binding[] ordered = new Binding[projectedSize];
+		int count = 0;
+		for (int i = 0; count < ordered.length; i++) {
+			Value value = projected[i];
+			if (value != null) {
+				Binding binding = indexed == null ? null : indexed[i];
+				if (binding == null) {
+					binding = new SimpleBinding(layout.names[i], value);
+					if (indexed != null) {
+						indexed[i] = binding;
+					}
+				}
+				ordered[count++] = binding;
+			}
+		}
+		return ordered;
 	}
 
 	private final class CompactIterator implements Iterator<Binding> {
 		private Binding[] compactBindings;
-		private int slot;
 		private int returned;
 		private Iterator<Binding> expandedIterator;
 
@@ -297,12 +373,7 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 			if (returned == projectedSize) {
 				throw new NoSuchElementException();
 			}
-			Binding next;
-			do {
-				next = compactBindings[slot++];
-			} while (next == null);
-			returned++;
-			return next;
+			return compactBindings[returned++];
 		}
 
 		@Override
@@ -318,18 +389,22 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		}
 
 		private Iterator<Binding> attachExpandedIterator() {
-			// A removal changes the size unless a new key was added. Replacements preserve position.
-			if (projectedBindings == EXPANDED_WITH_NEW_KEY || expanded.size() != projectedSize) {
-				throw new ConcurrentModificationException();
-			}
-			Iterator<Binding> iterator = expanded.values().iterator();
-			for (int i = 0; i < returned; i++) {
-				iterator.next();
-			}
+			expandedIterator = expandedIteratorAfter(returned);
 			compactBindings = null;
-			expandedIterator = iterator;
-			return iterator;
+			return expandedIterator;
 		}
+	}
+
+	private Iterator<Binding> expandedIteratorAfter(int returned) {
+		// A removal changes the size unless a new key was added. Replacements preserve position.
+		if (projectedBindings == EXPANDED_WITH_NEW_KEY || expanded.size() != projectedSize) {
+			throw new ConcurrentModificationException();
+		}
+		Iterator<Binding> iterator = expanded.values().iterator();
+		for (int i = 0; i < returned; i++) {
+			iterator.next();
+		}
+		return iterator;
 	}
 
 	@Override
@@ -380,6 +455,129 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		}
 
 		return null;
+	}
+
+	/** Writes a binding from a compact projection, propagating the caller's checked exception. */
+	@FunctionalInterface
+	@InternalUseOnly
+	public interface BindingVisitor<T, E extends Exception> {
+		void accept(T target, String name, Value value) throws E;
+	}
+
+	/**
+	 * Reusable traversal owned by a single result writer. Sparse positions are temporary to each call.
+	 */
+	@InternalUseOnly
+	public static final class CompactBindingTraversal {
+		private int[] spare;
+
+		/**
+		 * Visits the private projection in binding encounter order. The separate target supports unbound method
+		 * references. Returns the ordinary iterator for other rows, or its continuation if the callback expands this
+		 * row. A null return means every binding was visited.
+		 */
+		public <T, E extends Exception> Iterator<Binding> visitCompactBindings(BindingSet source, T target,
+				BindingVisitor<T, E> visitor) throws E {
+			if (source.getClass() != MapBindingSet.class) {
+				return source.iterator();
+			}
+			MapBindingSet row = (MapBindingSet) source;
+			Value[] projected = row.values;
+			int size = row.projectedSize;
+			if (projected == null) {
+				return source.iterator();
+			}
+			if (size == 0) {
+				return null;
+			}
+			if (size == projected.length) {
+				String[] names = row.layout.names;
+				for (int slot = 0; slot < projected.length; slot++) {
+					if (row.values == null) {
+						return row.expandedIteratorAfter(slot);
+					}
+					visitor.accept(target, names[slot], projected[slot]);
+				}
+				return null;
+			}
+
+			Object state = row.projectedBindings;
+			boolean unvisited = state == null || state instanceof IndexedBindings cache && cache.ordered == null;
+			if (!unvisited || !row.markSparseProjectionVisited()) {
+				return row.visitOrderedBindings(target, visitor);
+			}
+
+			int[] slots = spare;
+			if (slots == null || slots.length < size) {
+				slots = new int[size];
+			}
+			// A nested visit must borrow its own array while this call invokes the callback.
+			spare = null;
+			try {
+				occupiedSlots(projected, size, slots);
+				for (int returned = 0; returned < size; returned++) {
+					if (row.values == null) {
+						return row.expandedIteratorAfter(returned);
+					}
+					int slot = slots[returned];
+					visitor.accept(target, row.layout.names[slot], projected[slot]);
+				}
+				return null;
+			} finally {
+				if (spare == null || spare.length < slots.length) {
+					spare = slots;
+				}
+			}
+		}
+
+		private static void occupiedSlots(Value[] projected, int size, int[] slots) {
+			int found = 0;
+			for (int slot = 0; slot < projected.length; slot++) {
+				if (projected[slot] != null) {
+					slots[found++] = slot;
+					if (found == size) {
+						return;
+					}
+				}
+			}
+		}
+
+		/** Releases retained scratch after the document's visits have finished. */
+		public void clear() {
+			spare = null;
+		}
+	}
+
+	private <T, E extends Exception> Iterator<Binding> visitOrderedBindings(T target, BindingVisitor<T, E> visitor)
+			throws E {
+		Binding[] ordered = prepareOrderedBindings();
+		if (ordered == null) {
+			return iterator();
+		}
+		for (int returned = 0; returned < ordered.length; returned++) {
+			if (values == null) {
+				return expandedIteratorAfter(returned);
+			}
+			Binding binding = ordered[returned];
+			visitor.accept(target, binding.getName(), binding.getValue());
+		}
+		return null;
+	}
+
+	private synchronized boolean markSparseProjectionVisited() {
+		if (values == null) {
+			return false;
+		}
+		// The first scan needs no wrappers. Later reads can reuse the ordinary ordered cache.
+		if (projectedBindings == null) {
+			projectedBindings = SPARSE_PROJECTION_VISITED;
+			return true;
+		}
+		if (projectedBindings instanceof IndexedBindings cache && cache.ordered == null) {
+			cache.ordered = SPARSE_PROJECTION_VISITED;
+			return true;
+		}
+		return false;
 	}
 
 	/** Visits values in binding encounter order without creating binding objects or a writable view. */

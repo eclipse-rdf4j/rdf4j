@@ -153,6 +153,9 @@ class DistinctBindingSetHashTest {
 		array.removeBinding("first");
 		assertEquals(new DistinctBindingSetKey(row("last", last)).hashCode(), key.hashCode());
 		assertEquals(List.of("first", "last", "last"), hashed);
+		array.removeBinding("last");
+		array.getDirectSetBinding("unused").accept(null, array);
+		assertEquals(0, key.hashCode());
 	}
 
 	@Test

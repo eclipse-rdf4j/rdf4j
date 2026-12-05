@@ -80,6 +80,36 @@ class GroupMemberFieldSelectionTest {
 	}
 
 	@Test
+	void accumulatesRequirementsAcrossSeparateFiltersAndAssignments() {
+		CountingTripleSource source = new CountingTripleSource();
+		var literal = new Filter(pattern(), new IsLiteral(Var.of("o")));
+		var datatype = new Extension(literal, new ExtensionElem(new Datatype(Var.of("o")), "datatype"));
+		var typed = new Filter(datatype, new IsURI(Var.of("datatype")));
+		var copy = new Extension(typed, new ExtensionElem(Var.of("datatype"), "key"));
+		var group = new Group(copy, List.of("key"));
+		group.addGroupElement(new GroupElem("n", new Count(Var.of("s"))));
+
+		assertThat(evaluate(group, source)).singleElement().satisfies(row -> {
+			assertThat(row.getValue("key")).isEqualTo(XSD.STRING);
+			assertThat(row.getValue("n")).isEqualTo(VALUES.createLiteral(2L, CoreDatatype.XSD.INTEGER));
+		});
+		assertThat(source.subjectReads).isEqualTo(3);
+		assertThat(source.predicateReads).isZero();
+		assertThat(source.objectReads).isEqualTo(3);
+	}
+
+	@Test
+	void fieldSelectionAcceptsImmutableCallerRequirements() {
+		var strategy = new DefaultEvaluationStrategy(new CountingTripleSource(), null);
+		var bindings = EmptyBindingSet.getInstance();
+		var filter = new Filter(pattern(), new IsLiteral(Var.of("o")));
+		var prepared = strategy.precompile(filter, new QueryEvaluationContext.Minimal(null));
+
+		assertThat(RebindableQueryEvaluationStep.selectGroupMemberFields(filter, prepared, Set.of("s"), bindings))
+				.isNotSameAs(prepared);
+	}
+
+	@Test
 	void countOfSubjectAcrossFilterKeepsItsArgument() {
 		CountingTripleSource source = new CountingTripleSource();
 		Filter resource = new Filter(pattern(), new IsURI(Var.of("o")));

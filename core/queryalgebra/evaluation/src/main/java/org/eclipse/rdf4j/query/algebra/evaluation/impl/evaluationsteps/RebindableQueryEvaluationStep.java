@@ -88,6 +88,11 @@ public final class RebindableQueryEvaluationStep implements AttachableStep {
 	@InternalUseOnly
 	public static QueryEvaluationStep selectGroupMemberFields(TupleExpr owner, QueryEvaluationStep step,
 			Set<String> required, BindingSet bindings) {
+		return selectGroupMemberFields(owner, step, required, bindings, false);
+	}
+
+	private static QueryEvaluationStep selectGroupMemberFields(TupleExpr owner, QueryEvaluationStep step,
+			Set<String> required, BindingSet bindings, boolean ownsRequired) {
 		if (bindings != EmptyBindingSet.getInstance() || ScopedUnionInput.tracksClearedSiblingInputs()) {
 			return step;
 		}
@@ -98,9 +103,11 @@ public final class RebindableQueryEvaluationStep implements AttachableStep {
 		if (unary == null || !(owner instanceof UnaryTupleOperator operator)) {
 			return step;
 		}
-		var childDemand = new LinkedHashSet<>(required);
+		// Each certified node has one child, so the rest of the chain can extend this private set.
+		Set<String> childDemand = ownsRequired ? required : new LinkedHashSet<>(required);
 		childDemand.addAll(unary.memberBindingReads);
-		QueryEvaluationStep selected = selectGroupMemberFields(operator.getArg(), unary.left, childDemand, bindings);
+		QueryEvaluationStep selected = selectGroupMemberFields(operator.getArg(), unary.left, childDemand, bindings,
+				true);
 		return selected == unary.left ? step : unary.withArgument(selected);
 	}
 
