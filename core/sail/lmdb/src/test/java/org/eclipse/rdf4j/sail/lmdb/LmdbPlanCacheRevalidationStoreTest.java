@@ -628,6 +628,9 @@ class LmdbPlanCacheRevalidationStoreTest {
 	void anAuditThatReplansEveryRevalidatedServeFindsNoStructuralDifference(@TempDir Path directory)
 			throws Exception {
 		setProperty(LmdbPlanCacheRevalidation.AUDIT_PROPERTY, "true");
+		// Counted in work, not on the clock: a search that ends at its allowance then ends at the same place in the
+		// planning that is audited and in the audit's own, however much of their estimates each finds computed.
+		setProperty("rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit", "1000");
 		try (Fixture fixture = new Fixture(directory, false)) {
 			List<String> workload = List.of(LEAF, OTHER, JOIN, FILTER, OPTIONAL, PATH, HAVING, EXISTS);
 			for (int round = 0; round < 6; round++) {

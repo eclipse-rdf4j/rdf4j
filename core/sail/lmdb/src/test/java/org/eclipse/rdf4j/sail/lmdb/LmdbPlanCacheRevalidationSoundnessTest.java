@@ -53,6 +53,11 @@ import org.junit.jupiter.params.provider.CsvSource;
  * configuration differs only in an unused optimizer property, so it misses the pipeline cache) using a signature that
  * includes variable names, constants, index names and join algorithms. A serve revalidated within the tolerance may
  * differ from it (B0 as amended, F9): such a difference is counted and reported, not asserted.
+ *
+ * <p>
+ * The planning allowance is counted in work here, not measured on the clock. Most searches of this workload end at the
+ * allowance, and on the clock a planning that finds its estimates already computed gets further in the same time than
+ * the one that planned the served entry: the two plans then differ for a reason revalidation has no part in.
  */
 @Timeout(1800)
 class LmdbPlanCacheRevalidationSoundnessTest {
@@ -67,6 +72,7 @@ class LmdbPlanCacheRevalidationSoundnessTest {
 	private static final String PREFIX = "PREFIX ex: <" + NS + "> ";
 	private static final int PEOPLE = 600;
 	private static final String NONCE_PROPERTY = "rdf4j.optimizer.revalidationSoundnessNonce";
+	private static final String PLANNING_NANOS_PER_WORK_UNIT_PROPERTY = "rdf4j.optimizer.lmdb.cascades.auto.planningNanosPerWorkUnit";
 	private static final AtomicLong NONCE = new AtomicLong();
 
 	private static final Map<String, String> WORKLOAD = new LinkedHashMap<>();
@@ -124,6 +130,7 @@ class LmdbPlanCacheRevalidationSoundnessTest {
 			setProperty("rdf4j.optimizer.lmdb.leoProfile", profile);
 		}
 		setProperty(LmdbPlanCacheRevalidation.AUDIT_PROPERTY, Boolean.toString(audit));
+		setProperty(PLANNING_NANOS_PER_WORK_UNIT_PROPERTY, "1000");
 		// Keep every log (the default cap drops large ones): more variants are revalidatable.
 		setProperty(LmdbPlanCacheRevalidation.MAX_BYTES_PROPERTY, Long.toString(64L << 20));
 		List<String> mismatches = new ArrayList<>();
