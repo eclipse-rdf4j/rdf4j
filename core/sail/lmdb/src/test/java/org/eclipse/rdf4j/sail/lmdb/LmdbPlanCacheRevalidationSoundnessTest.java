@@ -255,7 +255,7 @@ class LmdbPlanCacheRevalidationSoundnessTest {
 			LmdbStoreConfig config = new LmdbStoreConfig();
 			config.setOptimizerSamplingEnabled(liveSampling);
 			config.setOptimizerSamplingMaxMillis(2_000L);
-			// A pipeline budget (1/16 of this) that holds the whole workload with its logs: revalidation, not
+			// A pipeline budget (1/4 of this) that holds the whole workload with its logs: revalidation, not
 			// capacity, decides the outcome of a lookup.
 			config.setFrontierCacheEvidenceBudgetBytes(2L << 30);
 			store = new LmdbStore(directory.toFile(), config);

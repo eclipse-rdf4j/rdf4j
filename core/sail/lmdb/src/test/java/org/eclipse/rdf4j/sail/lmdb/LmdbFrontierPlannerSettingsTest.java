@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 class LmdbFrontierPlannerSettingsTest {
 
 	@Test
-	void survivingCachesKeepTheirOriginalAllowances() throws Exception {
+	void theCachesShareLessThanTheConfiguredBudgetAndPlansGetTheLargestParts() throws Exception {
 		long configuredBudget = 1_000_003L;
 		LmdbStoreConfig config = new LmdbStoreConfig()
 				.setFrontierCacheEvidenceBudgetBytes(configuredBudget);
@@ -32,8 +32,10 @@ class LmdbFrontierPlannerSettingsTest {
 				"allocatedPlannerCacheBudgetBytes");
 
 		assertTrue((long) packedBudget.invoke(settings) > 0L);
-		assertEquals(configuredBudget / 16 + configuredBudget / 32 + configuredBudget / 16 + configuredBudget / 4,
+		// Exact finite surfaces 1/16, filter pass rates 1/32, the plans of whole requests 1/4, packed search state 1/4.
+		assertEquals(configuredBudget / 16 + configuredBudget / 32 + configuredBudget / 4 + configuredBudget / 4,
 				aggregateBudget.invoke(settings));
+		assertTrue((long) aggregateBudget.invoke(settings) <= configuredBudget);
 
 		settings.close();
 	}

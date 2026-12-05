@@ -33,7 +33,11 @@ final class LmdbFrontierPlannerSettings {
 		long budget = config.getFrontierCacheEvidenceBudgetBytes();
 		long exactBudget = budget / 16;
 		long filterBudget = budget / 32;
-		long pipelineBudget = budget / 16;
+		// A kept plan carries the learning keys of each of its operators and weighs about a quarter of a megabyte. A
+		// sixteenth of the default budget held eighteen query shapes, and an application that cycles through more
+		// than its cache holds is served none of them; a quarter holds about seventy. The parts still sum to less
+		// than the configured budget.
+		long pipelineBudget = budget / 4;
 		packedPlanCacheBudgetBytes = budget / 4;
 		allocatedPlannerCacheBudgetBytes = exactBudget + filterBudget + pipelineBudget + packedPlanCacheBudgetBytes;
 		exactFiniteSurfaceCache = new LmdbExactFiniteSurfaceCache(exactBudget);
