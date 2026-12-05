@@ -18,8 +18,8 @@ import type { EdgeRoute, Graph } from "./graph-types.ts";
 
 /**
  * Routes the drawn edges around the drawn cards only. Hidden values and classes (Values off) are not obstacles: a
- * detour around a card nobody can see looks like an arbitrary curve. The canvas renderer (500+ drawn nodes) draws
- * straight edges, so routing its hundreds of thousands of edges would only cost seconds. Links to class hubs are
+ * detour around a card nobody can see looks like an arbitrary curve. A large graph (500+ drawn nodes) has straight
+ * edges, as dots and as cards: routing its thousands of edges would cost seconds on every drag. Links to class hubs are
  * collapsed (`withCollapsedClassLinks`) and are not routed either.
  */
 export function routeDrawnEdges(graph: Graph, showValues: boolean) {
