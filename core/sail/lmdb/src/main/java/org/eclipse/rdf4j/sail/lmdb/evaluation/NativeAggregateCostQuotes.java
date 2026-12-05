@@ -145,6 +145,9 @@ final class NativeAggregateCostQuotes {
 		if (physical != null || representation != null) {
 			if (estimate.workEvidence().isComplete()) {
 				proposal.withPhysicalQuote(estimate);
+				if (quoted != null && quoted.metadataOnlyAdjacency()) {
+					proposal.withCostQuote(physical.quote());
+				}
 			} else {
 				proposal.withIncompletePhysicalWork(estimate, estimate.workEvidence().missingProof());
 			}
@@ -226,7 +229,8 @@ final class NativeAggregateCostQuotes {
 		return quote == null ? null : quote.estimate();
 	}
 
-	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor) {
+	private record PhysicalQuote(NativePhysicalWorkQuote estimate, NativeAggregatePhysicalPlan.ColdAnchor coldAnchor,
+			boolean metadataOnlyAdjacency) {
 	}
 
 	private PhysicalQuote physicalQuote(String strategy, NativePhysicalWorkQuote legacy,
@@ -397,11 +401,16 @@ final class NativeAggregateCostQuotes {
 		}
 		NativeAggregatePhysicalPlan.ColdAnchor anchor = producerWork == null ? null
 				: actual.producer().coldAnchor(row, producerWork);
-		return new PhysicalQuote(estimate, anchor);
+		// Use the typed quote when complete metadata proves that the adjacency producer needs no statement walk.
+		// A real walk or an incomplete source proof keeps the separately calibrated scan quote.
+		boolean metadataOnlyAdjacency = actual != null && actual.producer() instanceof LmdbAdjacencyAggregatePlan
+				&& evidence.isComplete() && operations.high(SCANNED_ROW) == 0D && operations.high(DECODED_ROW) == 0D;
+		return new PhysicalQuote(estimate, anchor, metadataOnlyAdjacency);
 	}
 
 	private static PhysicalQuote incomplete(NativePhysicalWorkQuote partial, String reason) {
-		return new PhysicalQuote(partial.withWorkEvidence(partial.workEvidence().withMissingProof(reason)), null);
+		return new PhysicalQuote(partial.withWorkEvidence(partial.workEvidence().withMissingProof(reason)), null,
+				false);
 	}
 
 	private static double upperSortComparisons(double rows) {

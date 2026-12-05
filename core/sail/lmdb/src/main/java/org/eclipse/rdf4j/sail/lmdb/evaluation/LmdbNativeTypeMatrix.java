@@ -29,6 +29,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -170,6 +171,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 	private final NativeValuePositionAnalysis valuePositions;
 	private final TupleExpr originalExpr;
 	private final QueryEvaluationContext context;
+	final LmdbNativeCountedMembershipGroups countedMembership;
 	private QueryEvaluationStep genericStep;
 
 	LmdbNativeTypeMatrix(NativeLmdbQuerySource source, long subjectTypePredicate, long objectTypePredicate,
@@ -177,15 +179,24 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			int edgePredicateSlot, NativeSlotLayout layout, LmdbNativeEvaluationStrategy strategy,
 			TupleExpr originalExpr, QueryEvaluationContext context) {
 		this(source, subjectTypePredicate, objectTypePredicate, subjectTypeKeyPosition, groupNames, aggregateNames,
+				predicateFilters, edgePredicateSlot, layout, strategy, originalExpr, context, null);
+	}
+
+	LmdbNativeTypeMatrix(NativeLmdbQuerySource source, long subjectTypePredicate, long objectTypePredicate,
+			int subjectTypeKeyPosition, String[] groupNames, String[] aggregateNames, MaskedFilter[] predicateFilters,
+			int edgePredicateSlot, NativeSlotLayout layout, LmdbNativeEvaluationStrategy strategy,
+			TupleExpr originalExpr, QueryEvaluationContext context,
+			LmdbNativeCountedMembershipGroups countedMembership) {
+		this(source, subjectTypePredicate, objectTypePredicate, subjectTypeKeyPosition, groupNames, aggregateNames,
 				predicateFilters, edgePredicateSlot, layout, strategy, originalExpr, context, true,
-				strategy == null ? null : strategy.valuePositionSnapshot());
+				strategy == null ? null : strategy.valuePositionSnapshot(), countedMembership);
 	}
 
 	private LmdbNativeTypeMatrix(NativeLmdbQuerySource source, long subjectTypePredicate, long objectTypePredicate,
 			int subjectTypeKeyPosition, String[] groupNames, String[] aggregateNames, MaskedFilter[] predicateFilters,
 			int edgePredicateSlot, NativeSlotLayout layout, LmdbNativeEvaluationStrategy strategy,
 			TupleExpr originalExpr, QueryEvaluationContext context, boolean countPlan,
-			NativeValuePositionAnalysis valuePositions) {
+			NativeValuePositionAnalysis valuePositions, LmdbNativeCountedMembershipGroups countedMembership) {
 		this.source = source;
 		this.subjectTypePredicate = subjectTypePredicate;
 		this.objectTypePredicate = objectTypePredicate;
@@ -199,6 +210,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		this.valuePositions = valuePositions;
 		this.originalExpr = originalExpr;
 		this.context = context;
+		this.countedMembership = countedMembership;
 		if (countPlan) {
 			PLANNED.incrementAndGet();
 		}
@@ -350,7 +362,7 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		return new LmdbNativeTypeMatrix(evaluationSource, subjectTypePredicate, objectTypePredicate,
 				subjectTypeKeyPosition,
 				groupNames, aggregateNames, predicateFilters, edgePredicateSlot, layout, strategy, originalExpr,
-				context, false, valuePositions);
+				context, false, valuePositions, countedMembership);
 	}
 
 	private synchronized QueryEvaluationStep genericStep() {
@@ -385,10 +397,19 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 			return null;
 		}
 		LongHashSet accepted = new LongHashSet(64);
-		try (LmdbPrefixRunCursor cursor = source.prefixRuns(predicatePlan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN,
-				false)) {
+		return visitPredicates(row, predicatePlan, predicateFilters, edgePredicateSlot, accepted::add, null)
+				? accepted
+				: null;
+	}
+
+	static boolean visitPredicates(RowState row, LmdbPrefixRunPlan predicatePlan, MaskedFilter[] predicateFilters,
+			int edgePredicateSlot, LongConsumer accepted, NativeLmdbQuerySource.CursorCancellation cancellation)
+			throws IOException {
+		try (LmdbPrefixRunCursor cursor = cancellation == null
+				? row.source.prefixRuns(predicatePlan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, false)
+				: row.source.prefixRuns(predicatePlan, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, false, null, cancellation)) {
 			if (cursor == null) {
-				return null;
+				return false;
 			}
 			int pollTick = 0;
 			while (cursor.next()) {
@@ -406,15 +427,15 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 							break;
 						}
 					}
-					if (pass) {
-						accepted.add(predicateId);
+					if (pass && accepted != null) {
+						accepted.accept(predicateId);
 					}
 				} finally {
 					row.rollback(mark);
 				}
 			}
 		}
-		return accepted;
+		return true;
 	}
 
 	/** Preferred OSC/SOC implementation. Returns {@code null} before output when the complete views are unavailable. */
@@ -4325,17 +4346,22 @@ final class LmdbNativeTypeMatrix implements QueryEvaluationStep {
 		counter[0]++;
 	}
 
-	/** Parallel co-scan with subject-aligned boundaries, or null to fall back to the sequential scan. */
-	private Map<GroupKey, long[]> tryParallelScan(LongHashSet acceptedPredicates) throws IOException {
+	/** Worker limit after checking the existing co-scan workload threshold. */
+	static int configuredCoScanWorkers(NativeLmdbQuerySource source) {
 		long threshold = Long.getLong(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
 				LmdbNativeParallelPrefixRuns.DEFAULT_PARALLEL_MIN_ESTIMATE);
 		if (threshold > 0) {
 			double estimate = source.estimate(UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN);
 			if (!(Double.isFinite(estimate) && estimate >= threshold)) {
-				return null;
+				return 0;
 			}
 		}
-		int desiredWorkers = LmdbNativeParallelPipelines.configuredThreads();
+		return LmdbNativeParallelPipelines.configuredThreads();
+	}
+
+	/** Parallel co-scan with subject-aligned boundaries, or null to fall back to the sequential scan. */
+	private Map<GroupKey, long[]> tryParallelScan(LongHashSet acceptedPredicates) throws IOException {
+		int desiredWorkers = configuredCoScanWorkers(source);
 		if (desiredWorkers < 2) {
 			return null;
 		}

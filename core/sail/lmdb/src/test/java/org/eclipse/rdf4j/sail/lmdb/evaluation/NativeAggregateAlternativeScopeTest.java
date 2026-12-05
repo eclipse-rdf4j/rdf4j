@@ -14,8 +14,13 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -27,16 +32,48 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 class NativeAggregateAlternativeScopeTest {
+	@Test
+	void namespaceAlternativeDoesNotProbeWithAHiddenGraphFrame() throws Exception {
+		QueryBindingSet bindings = new QueryBindingSet();
+		GraphFrameBindings.markSiblingInputCleared(bindings, 1L, "p");
+		assertThat(bindings.isEmpty()).isTrue();
+		assertThat(GraphFrameBindings.from(bindings)).isNotSameAs(GraphFrameBindings.EMPTY);
+
+		NativeLmdbQuerySource source = NativeCancellationTestAccess.mockScanSource(NativeLmdbQuerySource.class);
+		var prefixes = new int[StatementOrder.values().length + 1][16];
+		when(source.pinnedLmdbSweepProfile()).thenReturn(
+				new NativeLmdbQuerySource.IndexAccessProfile(8192L, 1, prefixes, false, -1L, -1L, -1L));
+		LmdbPrefixRunPlan runPlan = mock(LmdbPrefixRunPlan.class);
+		LmdbNativePredicatePlaneGroups step = new LmdbNativePredicatePlaneGroups(source, runPlan, "ns",
+				new LmdbNativePredicatePlaneGroups.Channel[] {
+						new LmdbNativePredicatePlaneGroups.Channel("count",
+								LmdbNativePredicatePlaneGroups.ChannelKind.ROWS) },
+				LmdbNativePredicatePlaneGroups.NAMESPACE_CLASSIFIER, 1 << TripleIndex.PRED_IDX,
+				mock(LmdbNativeEvaluationStrategy.class), null, new QueryEvaluationContext.Minimal(null));
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of(), null);
+		layout.freeze(List.of());
+		RowState row = new RowState(source, layout, bindings);
+		assertThat(step.prepare(row).evaluate(bindings, row.cancellation)).isNull();
+		verify(source, never()).prefixRuns(eq(runPlan), anyLong(), anyLong(), anyLong(), anyLong(), anyBoolean(), any(),
+				any());
+	}
+
 	@Test
 	void nativeAggregateAlternativeInvocationBorrowsOuterQueryOwners() {
 		LmdbQueryMemoryManager previousMemory = LmdbNativeHashJoin.queryMemoryOverride;

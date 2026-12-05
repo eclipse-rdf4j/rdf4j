@@ -31,9 +31,7 @@ import java.util.function.Predicate;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
-import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -45,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
+import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
@@ -60,6 +59,7 @@ import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.MultiProjection;
+import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -71,7 +71,6 @@ import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
-import org.eclipse.rdf4j.query.algebra.Str;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.Union;
@@ -410,7 +409,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		// strategies group by raw longs / weighted counts and cannot represent full-row distinctness.
 		boolean serialOnlyAggregates = sawComputedValueCopy || AggregateSpec.anyFullRowDistinct(aggregates);
 		LmdbNativeExistsIntersection existsIntersection = serialOnlyAggregates ? null
-				: tryExistsIntersectionPlan(stepSource, arg, groupSlots, aggregates);
+				: tryExistsIntersectionPlan(stepSource, arg, groupSlots, aggregates,
+						havingCondition == null ? group : null);
 		LmdbAdjacencyAggregatePlan adjacencyAggregate = serialOnlyAggregates ? null
 				: LmdbAdjacencyAggregatePlan.tryCreate(arg, groupSlots, aggregates);
 		PrefixRunGroupCandidate prefixRun = serialOnlyAggregates ? null
@@ -427,6 +427,9 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				prefixRun == null ? 0L : prefixRun.minRunCount, existsIntersection, havingCondition);
 		groupStep.adjacencyAggregate = adjacencyAggregate;
 		groupStep.typeMatrix = typeMatrix;
+		if (!serialOnlyAggregates && havingCondition == null && stockAlignedPrefixGroup(group)) {
+			groupStep.alignedPrefixGroups = LmdbNativeAlignedPrefixGroups.tryCreate(arg, groupSlots, aggregates);
+		}
 		groupStep.alternatives = List.copyOf(alternatives);
 		groupStep.rootEvaluationScoped = rootEvaluationScoped;
 		NativeValuePositionAnalysis positions = strategy.valuePositionSnapshot();
@@ -830,6 +833,35 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return true;
 	}
 
+	private static boolean stockAlignedPrefixGroup(Group group) {
+		if (group.getClass() != Group.class || group.isVariableScopeChange()
+				|| group.getArg().getClass() != StatementPattern.class) {
+			return false;
+		}
+		StatementPattern pattern = (StatementPattern) group.getArg();
+		if (pattern.isVariableScopeChange() || pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS
+				|| pattern.getContextVar() != null) {
+			return false;
+		}
+		for (Var var : pattern.getVarList()) {
+			if (var.getClass() != Var.class || var.hasApiInputOrigin() || var.isVariableScopeChange()
+					|| var.getGraphContextDepth() != 0) {
+				return false;
+			}
+		}
+		for (GroupElem element : group.getGroupElements()) {
+			if (element.getClass() != GroupElem.class || element.getOperator().getClass() != Count.class
+					|| group.getGroupBindingNames().contains(element.getName())) {
+				return false;
+			}
+			ValueExpr argument = ((Count) element.getOperator()).getArg();
+			if (argument != null && argument.getClass() != Var.class) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	private PrefixRunGroupCandidate tryPrefixRunGroupPlan(NativeLmdbQuerySource stepSource, SlotPlan arg,
 			int[] groupSlots, AggregateSpec[] aggregates, ValueExpr havingCondition) {
 		SlotPlan inner = arg;
@@ -1131,92 +1163,33 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 	/**
 	 * Recognizes a single unrestricted pattern grouped by the ANALYTICS predicate-namespace expression. Every supported
-	 * aggregate channel is reducible from one authoritative predicate-plane row, so no statement or fiber is decoded.
+	 * aggregate channel is reducible from one counted predicate run, either from adjacency metadata or a leading
+	 * predicate index. The reducer needs only the predicate identity and its exact statement multiplicity.
 	 */
 	private QueryEvaluationStep tryPredicatePlaneGroups(Group group, TupleExpr originalExpr) {
-		if (group.getGroupBindingNames().size() != 1 || group.getGroupElements().isEmpty()
-				|| !(group.getArg() instanceof Extension)) {
+		LmdbPredicateNamespaceGroup shape = LmdbPredicateNamespaceGroup.match(group);
+		if (shape == null
+				|| compileContextConstraint(shape.pattern(), context.getDataset()) != ContextConstraint.UNRESTRICTED) {
 			return null;
 		}
-		String keyName = group.getGroupBindingNames().iterator().next();
-		Extension extension = (Extension) group.getArg();
-		if (extension.getElements().size() != 1 || !extension.getElements().get(0).getName().equals(keyName)
-				|| !(extension.getArg() instanceof StatementPattern)) {
+		LmdbPrefixRunPlan plan = LmdbNativePredicatePlaneGroups.plan(source);
+		if (plan == null) {
 			return null;
 		}
-		StatementPattern pattern = (StatementPattern) extension.getArg();
-		if (pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
-				|| compileContextConstraint(pattern, context.getDataset()) != ContextConstraint.UNRESTRICTED) {
-			return null;
+		var elements = group.getGroupElements();
+		var channels = new LmdbNativePredicatePlaneGroups.Channel[elements.size()];
+		for (int index = 0; index < channels.length; index++) {
+			GroupElem element = elements.get(index);
+			var kind = element.getOperator().isDistinct()
+					? LmdbNativePredicatePlaneGroups.ChannelKind.DISTINCT_PREDICATES
+					: LmdbNativePredicatePlaneGroups.ChannelKind.ROWS;
+			channels[index] = new LmdbNativePredicatePlaneGroups.Channel(element.getName(), kind);
 		}
-		Var subject = pattern.getSubjectVar();
-		Var predicate = pattern.getPredicateVar();
-		Var object = pattern.getObjectVar();
-		if (subject.hasValue() || predicate.hasValue() || object.hasValue()
-				|| subject.getName().equals(predicate.getName()) || subject.getName().equals(object.getName())
-				|| predicate.getName().equals(object.getName())
-				|| !isPredicateNamespaceExpression(extension.getElements().get(0).getExpr(), predicate.getName())) {
-			return null;
-		}
-
-		java.util.HashSet<String> patternNames = new java.util.HashSet<>();
-		patternNames.add(subject.getName());
-		patternNames.add(predicate.getName());
-		patternNames.add(object.getName());
-		LmdbNativePredicatePlaneGroups.Channel[] channels = new LmdbNativePredicatePlaneGroups.Channel[group
-				.getGroupElements()
-				.size()];
-		for (int i = 0; i < channels.length; i++) {
-			GroupElem elem = group.getGroupElements().get(i);
-			if (!(elem.getOperator() instanceof Count)) {
-				return null;
-			}
-			Count count = (Count) elem.getOperator();
-			LmdbNativePredicatePlaneGroups.ChannelKind kind;
-			if (count.isDistinct()) {
-				if (!(count.getArg() instanceof Var)
-						|| !((Var) count.getArg()).getName().equals(predicate.getName())) {
-					return null;
-				}
-				kind = LmdbNativePredicatePlaneGroups.ChannelKind.DISTINCT_PREDICATES;
-			} else {
-				if (count.getArg() != null && (!(count.getArg() instanceof Var)
-						|| !patternNames.contains(((Var) count.getArg()).getName()))) {
-					return null;
-				}
-				kind = LmdbNativePredicatePlaneGroups.ChannelKind.ROWS;
-			}
-			channels[i] = new LmdbNativePredicatePlaneGroups.Channel(elem.getName(), kind);
-		}
-		LmdbPrefixRunPlan plan = source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN, UNKNOWN, UNKNOWN,
-				UNKNOWN);
-		if (plan == null || !plan.usesAdjacency()) {
-			return null;
-		}
-		return new LmdbNativePredicatePlaneGroups(source, plan, keyName, channels,
+		StatementPattern pattern = shape.pattern();
+		return new LmdbNativePredicatePlaneGroups(source, plan, shape.keyName(), channels,
 				LmdbNativePredicatePlaneGroups.NAMESPACE_CLASSIFIER,
-				strategy.valuePositionMasks(pattern).getOrDefault(predicate.getName(), 0), strategy, originalExpr,
-				context);
-	}
-
-	private static boolean isPredicateNamespaceExpression(ValueExpr expression, String predicateName) {
-		if (!(expression instanceof FunctionCall)) {
-			return false;
-		}
-		FunctionCall call = (FunctionCall) expression;
-		if (LmdbNativeFunctionLibrary.entry(call) == null || !FN.REPLACE.stringValue().equals(call.getURI())
-				|| call.getArgs().size() != 3
-				|| !(call.getArgs().get(0) instanceof Str)
-				|| !(((Str) call.getArgs().get(0)).getArg() instanceof Var)
-				|| !((Var) ((Str) call.getArgs().get(0)).getArg()).getName().equals(predicateName)) {
-			return false;
-		}
-		return literalLabel(call.getArgs().get(1), "[^/#]+$") && literalLabel(call.getArgs().get(2), "");
-	}
-
-	private static boolean literalLabel(ValueExpr expression, String expected) {
-		return expression instanceof ValueConstant && ((ValueConstant) expression).getValue() instanceof Literal
-				&& ((Literal) ((ValueConstant) expression).getValue()).getLabel().equals(expected);
+				strategy.valuePositionMasks(pattern).getOrDefault(pattern.getPredicateVar().getName(), 0),
+				strategy, originalExpr, context);
 	}
 
 	/**
@@ -1242,7 +1215,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new LmdbNativeTypeMatrix(stepSource, plan.subjectTypePredicate, plan.objectTypePredicate,
 				plan.subjectTypeKeyPosition, groupNames, aggregateNames, plan.predicateFilters, plan.edgePredicateSlot,
-				layout, strategy, originalExpr, context);
+				layout, strategy, originalExpr, context, LmdbNativeCountedMembershipGroups.tryCreate(plan, aggregates));
 	}
 
 	private boolean allCountEveryPatternRow(AggregateSpec[] aggregates, PatternPlan pattern) {
@@ -1347,12 +1320,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	/**
 	 * Recognizes {@code COUNT(DISTINCT ?x)} over {@code Filter(Exists{single pattern correlated only on ?x},
 	 * Pattern{... ?x ...})} and plans it as the leapfrog intersection of two prefix-run distinct-value streams (see
-	 * {@link LmdbNativeExistsIntersection}). Both streams must plan onto an index where every field before the streamed
-	 * one is a bound constant, which {@code prefixRunPlan} guarantees by construction; anything else returns null and
-	 * the ordinary strategies apply.
+	 * {@link LmdbNativeExistsIntersection}). For a proven stock NOT EXISTS group, count the difference instead. Both
+	 * streams must plan onto an index where every field before the streamed one is a bound constant, which
+	 * {@code prefixRunPlan} guarantees by construction; anything else returns null and the ordinary strategies apply.
 	 */
 	private LmdbNativeExistsIntersection tryExistsIntersectionPlan(NativeLmdbQuerySource stepSource, SlotPlan arg,
-			int[] groupSlots, AggregateSpec[] aggregates) {
+			int[] groupSlots, AggregateSpec[] aggregates, Group possibleDifference) {
 		if (groupSlots.length != 0 || aggregates.length != 1 || !isCountDistinctSlot(aggregates[0])) {
 			return null;
 		}
@@ -1367,6 +1340,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (condition instanceof RecordingNativeBooleanFilter) {
 			condition = ((RecordingNativeBooleanFilter) condition).delegate;
 		}
+		StatementPattern differenceWitness = null;
+		if (condition instanceof NegatedNativeBooleanFilter not && not.errorFreeOperand
+				&& possibleDifference != null) {
+			differenceWitness = stockNotExistsWitness(possibleDifference);
+			if (differenceWitness != null) {
+				condition = not.delegate;
+			}
+		}
+		boolean difference = differenceWitness != null;
 		if (!(condition instanceof StatementPatternExistsFilter)) {
 			return null;
 		}
@@ -1379,7 +1361,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (exists.contexts.isFixed() || exists.namedContextScope || exists.c.hasSlot() || exists.c.isConstant()) {
 			return null;
 		}
-		if (outer.range != null) {
+		if (outer.range != null || difference && (outer.c.hasSlot() || outer.c.isConstant()
+				|| outer.s.bindConstant || outer.p.bindConstant || outer.o.bindConstant)) {
 			return null;
 		}
 		Term[] existsTerms = { exists.s, exists.p, exists.o };
@@ -1412,7 +1395,47 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return null;
 		}
 		return new LmdbNativeExistsIntersection(outer, outerPlan, outerField, existsPlan, existsField, existsSubj,
-				existsPred, existsObj, UNKNOWN, aggregates[0].name);
+				existsPred, existsObj, UNKNOWN, aggregates[0].name, difference,
+				difference ? algebraEstimate(differenceWitness) : Double.POSITIVE_INFINITY);
+	}
+
+	private static StatementPattern stockNotExistsWitness(Group group) {
+		if (group.getClass() != Group.class || group.isVariableScopeChange()
+				|| !group.getGroupBindingNames().isEmpty() || group.getGroupElements().size() != 1
+				|| !(group.getArg() instanceof Filter filter) || filter.getClass() != Filter.class
+				|| filter.isVariableScopeChange() || !(filter.getArg() instanceof StatementPattern left)
+				|| !(filter.getCondition() instanceof Not not) || not.getClass() != Not.class
+				|| !(not.getArg() instanceof Exists exists) || exists.getClass() != Exists.class
+				|| !(exists.getSubQuery() instanceof StatementPattern right)) {
+			return null;
+		}
+		GroupElem element = group.getGroupElements().getFirst();
+		return element.getClass() == GroupElem.class && element.getName() != null
+				&& element.getOperator() instanceof Count count && count.getClass() == Count.class
+				&& count.isDistinct() && count.getArg() instanceof Var variable && plainDomainVar(variable)
+				&& !variable.hasValue() && !variable.isConstant()
+				&& FilterBindingScope.resolve(filter).allows(variable.getName())
+				&& stockDomainPattern(left) && stockDomainPattern(right) ? right : null;
+	}
+
+	private static boolean stockDomainPattern(StatementPattern pattern) {
+		if (pattern.getClass() != StatementPattern.class || pattern.isVariableScopeChange()
+				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null) {
+			return false;
+		}
+		// A raw ordered domain can't enforce equality between repeated local or correlated fields.
+		Set<String> names = new HashSet<>();
+		for (Var variable : pattern.getVarList()) {
+			if (!plainDomainVar(variable) || !names.add(variable.getName())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean plainDomainVar(Var variable) {
+		return variable.getClass() == Var.class && variable.getName() != null && !variable.hasApiInputOrigin()
+				&& !variable.isVariableScopeChange() && variable.getGraphContextDepth() == 0;
 	}
 
 	private long existsConstant(Term term, boolean isCorrelatedField) {

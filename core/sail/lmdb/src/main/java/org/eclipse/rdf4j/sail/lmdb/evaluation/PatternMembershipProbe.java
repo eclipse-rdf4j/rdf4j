@@ -36,6 +36,7 @@ final class PatternMembershipProbe {
 	static final int NOT_APPLICABLE = -1;
 	private static final int MINIMUM_PROBES = 64;
 	private static final int BUILD_BATCH_ROWS = 64;
+	private static final int BUILD_OPEN_SEEKS = 1;
 
 	final PatternPlan pattern;
 	final int[] varyingSlots;
@@ -50,9 +51,29 @@ final class PatternMembershipProbe {
 	PatternMembershipProbe(PatternPlan pattern, int[] varyingSlots) {
 		this.pattern = pattern;
 		this.varyingSlots = varyingSlots;
-		this.admission = new RuntimeBuildAdmission(
-				Math.max(MINIMUM_PROBES,
-						Integer.getInteger("rdf4j.lmdb.membership.missThreshold", MINIMUM_PROBES)));
+		this.admission = new RuntimeBuildAdmission(configuredMinimumProbes());
+	}
+
+	static int configuredMinimumProbes() {
+		return Math.max(MINIMUM_PROBES, Integer.getInteger("rdf4j.lmdb.membership.missThreshold", MINIMUM_PROBES));
+	}
+
+	static boolean hashBuildEnabled() {
+		return "hash".equals(configuredImplementation());
+	}
+
+	private static String configuredImplementation() {
+		return System.getProperty("rdf4j.lmdb.membership.impl", "hash");
+	}
+
+	static long configuredMaxSize() {
+		return Long.getLong("rdf4j.lmdb.membership.maxSize", 4_000_000L);
+	}
+
+	static long initialBuildRowCeiling(int probes) {
+		// Each initial probe charges a seek and at most one matching row. The build spends one seek on its open.
+		return RuntimeBuildAdmission.maximumBuildWorkUnits(probes, probes)
+				- (long) BUILD_OPEN_SEEKS * RuntimeBuildAdmission.SEEK_WORK_UNITS;
 	}
 
 	static PatternMembershipProbe tryCreate(PatternPlan pattern) {
@@ -64,7 +85,7 @@ final class PatternMembershipProbe {
 
 	static PatternMembershipProbe tryCreate(Term s, Term p, Term o, Term c, ContextConstraint contexts,
 			boolean namedContextScope) {
-		if ("off".equals(System.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
+		if ("off".equals(configuredImplementation())) {
 			return null;
 		}
 		Term[] terms = new Term[] { s, p, o, c };
@@ -157,12 +178,12 @@ final class PatternMembershipProbe {
 	}
 
 	boolean build(RowState row) {
-		if (!"hash".equals(System.getProperty("rdf4j.lmdb.membership.impl", "hash"))) {
+		if (!hashBuildEnabled()) {
 			admission.refuse(RuntimeBuildAdmission.RefusalReason.FAILED);
 			return false;
 		}
 		KeyedMatches set = new KeyedMatches(keySlots.length, 1024);
-		long maxSize = Long.getLong("rdf4j.lmdb.membership.maxSize", 4_000_000L);
+		long maxSize = configuredMaxSize();
 		long[] seed = Arrays.copyOf(row.slots, row.slots.length);
 		long keyMask = 0L;
 		for (int slot : keySlots) {
@@ -172,7 +193,7 @@ final class PatternMembershipProbe {
 		long[] scratch = new long[seed.length];
 		long batchRows = 0L;
 		try (PatternCursor records = pattern.openRawUnbinding(row, keyMask, null)) {
-			if (!admission.recordBuildBatch(1L, 0L, 0L)) {
+			if (!admission.recordBuildBatch(BUILD_OPEN_SEEKS, 0L, 0L)) {
 				return false;
 			}
 			while (admission.canPayBuildWork(0L, batchRows + 1L)) {
