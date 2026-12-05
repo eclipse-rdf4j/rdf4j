@@ -184,7 +184,9 @@ public class LmdbTypeMatrixTest {
 		Map<String, Long> expected = openRepository(0).linkage;
 
 		long before = LmdbNativeTypeMatrix.RUNS.get();
-		assertThat(matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links")).isEqualTo(expected);
+		assertThat(
+				matrix(LINKAGE_MATRIX, "sourceType", "targetType", "links", LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX))
+						.isEqualTo(expected);
 		assertThat(LmdbNativeTypeMatrix.RUNS.get()).isGreaterThan(before);
 	}
 

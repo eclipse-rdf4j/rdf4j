@@ -170,6 +170,8 @@ public final class LmdbNativeForceableStrategies {
 		// (and operators) must be able to name them.
 		d.put(LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX,
 				"Type usage and linkage matrices answered from adjacency metadata without enumerating statements.");
+		d.put(LmdbNativeAttemptMetrics.PATH_COUNTED_MEMBERSHIP_GROUPS,
+				"Grouped linkage from one weighted membership table and a counted ordinary LMDB edge prefix scan.");
 		d.put(LmdbNativeCensusAggregate.PATH,
 				"Global census counts answered from adjacency page summaries and exact term domains.");
 		d.put(LmdbNativeAttemptMetrics.PATH_RUN_COUNT_HISTOGRAM,

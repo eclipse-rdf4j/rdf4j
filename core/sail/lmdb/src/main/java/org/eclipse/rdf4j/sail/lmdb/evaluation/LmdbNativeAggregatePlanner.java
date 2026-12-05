@@ -1215,7 +1215,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new LmdbNativeTypeMatrix(stepSource, plan.subjectTypePredicate, plan.objectTypePredicate,
 				plan.subjectTypeKeyPosition, groupNames, aggregateNames, plan.predicateFilters, plan.edgePredicateSlot,
-				layout, strategy, originalExpr, context);
+				layout, strategy, originalExpr, context, LmdbNativeCountedMembershipGroups.tryCreate(plan, aggregates));
 	}
 
 	private boolean allCountEveryPatternRow(AggregateSpec[] aggregates, PatternPlan pattern) {

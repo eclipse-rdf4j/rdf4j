@@ -1404,6 +1404,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			arbiter.offer(() -> estimatedProposal(this::evaluateTypeMatrixFallback,
 					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork));
 		}
+		if (typeMatrix != null && typeMatrix.countedMembership != null && replaySafe && !opaque) {
+			arbiter.offer(() -> {
+				var recipe = typeMatrix.countedMembership.prepare(row, arg, explainTarget);
+				return recipe == null ? null
+						: estimatedProposal(() -> recipe.evaluate(this, metrics),
+								LmdbNativeAttemptMetrics.PATH_COUNTED_MEMBERSHIP_GROUPS, recipe.estimateWork())
+										.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(arg,
+												NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, recipe));
+			});
+		}
 		var difference = existsIntersection != null && existsIntersection.difference
 				? existsIntersection.prepareDifference(row, explainTarget)
 				: null;
