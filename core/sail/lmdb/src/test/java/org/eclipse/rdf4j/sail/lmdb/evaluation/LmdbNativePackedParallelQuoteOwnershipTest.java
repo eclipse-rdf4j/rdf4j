@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.junit.jupiter.api.Test;
@@ -212,6 +213,56 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		}
 	}
 
+	@Test
+	void packedAggregateUsesTheLargestWorkerGroupThatFitsItsMemoryBudget() throws Exception {
+		long fourWorkerBytes = checkAggregateWorkerCapacity(4, 4, 4, 1L << 20, 0L);
+		long fiveWorkerBytes = checkAggregateWorkerCapacity(5, 5, 5, 1L << 20, 0L);
+		assertThat(fiveWorkerBytes).isGreaterThan(fourWorkerBytes);
+
+		checkAggregateWorkerCapacity(5, 4, 4, fourWorkerBytes, 0L);
+		checkAggregateWorkerCapacity(5, 5, 4, fiveWorkerBytes, fiveWorkerBytes - fourWorkerBytes);
+	}
+
+	private static long checkAggregateWorkerCapacity(int configured, int quoted, int opened, long budget,
+			long pressureAfterQuote) throws Exception {
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (Fixture fixture = new Fixture(false, configured)) {
+			AggregateSpec[] aggregates = { AggregateSpec.star("n") };
+			try (var owner = new NativeGroupIteration(fixture.source, fixture.input, fixture.row.layout,
+					new int[0], aggregates, false, fixture.row.base, null, null, false, null);
+					var proposal = LmdbNativePackedFtree.proposeParallelAggregate(fixture.input, fixture.row,
+							new int[0], aggregates, owner, null)) {
+				assertThat(proposal).isNotNull();
+				assertThat(LmdbNativeStrategyProposal.quote(proposal).startup().expected(Feature.WORKER_START))
+						.isEqualTo((double) quoted);
+				assertThat(fixture.source.opened.get()).isZero();
+				try (var competing = manager.openQuery();
+						var pressure = pressureAfterQuote == 0L ? null : competing.reserve(pressureAfterQuote, null)) {
+					if (pressureAfterQuote != 0L) {
+						assertThat(pressure).isNotNull();
+					}
+					List<BindingSet> results = proposal.open();
+					assertThat(results).hasSize(1);
+					assertThat(((Literal) results.getFirst().getValue("n")).longValue()).isEqualTo(16L);
+					assertThat(fixture.source.opened.get()).isEqualTo(opened);
+					assertThat(fixture.source.closed.get()).isEqualTo(opened);
+				} finally {
+					owner.aggContext.close();
+				}
+			}
+			assertThat(manager.usedBytes()).isZero();
+			try (var workers = LmdbNativeParallelPipelines.tryReserveTasks(true, configured)) {
+				assertThat(workers).isNotNull();
+				assertThat(workers.grantedWorkers()).isEqualTo(configured);
+			}
+			return manager.peakUsedBytes();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
+	}
+
 	private static final class Fixture implements AutoCloseable {
 		final Map<String, String> previous = new LinkedHashMap<>();
 		final SnapshotSource source = new SnapshotSource();
@@ -219,9 +270,13 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		final SlotPlan input;
 
 		Fixture(boolean composed) {
+			this(composed, 4);
+		}
+
+		Fixture(boolean composed, int workers) {
 			set(previous, "rdf4j.lmdb.parallel.enabled", "true");
-			set(previous, "rdf4j.lmdb.parallel.threads", "4");
-			set(previous, "rdf4j.lmdb.parallel.maxTasks", "4");
+			set(previous, "rdf4j.lmdb.parallel.threads", Integer.toString(workers));
+			set(previous, "rdf4j.lmdb.parallel.maxTasks", Integer.toString(workers));
 			set(previous, "rdf4j.lmdb.packedFtree.enabled", "true");
 			set(previous, "rdf4j.lmdb.packedFtree.parallel.enabled", "true");
 			set(previous, "rdf4j.lmdb.packedFtree.parallel.minRootsPerPartition", "1");

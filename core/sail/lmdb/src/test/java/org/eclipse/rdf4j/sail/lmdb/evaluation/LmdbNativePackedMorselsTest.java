@@ -493,6 +493,54 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void globalIntegerSumRunsInParallelWithinSmallGroupBudget() {
+		String budget = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		previous.put(budget, System.getProperty(budget));
+		System.setProperty(budget, "4096");
+		long parallelRuns = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long spillRuns = NativeSpillSort.SPILL_RUNS.get();
+
+		assertSameBag("SELECT (SUM(?p) AS ?total) (AVG(?p) AS ?mean) WHERE { " + STAR + " ?s ex:u ?u; ex:v ?v . }",
+				"packedFtreeAggregate(parallel)", null);
+
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > parallelRuns, "must exercise parallel aggregation");
+		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get(), "a global integer SUM fits in one state per worker");
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"STRLEN(STRBEFORE(?label, \"L\"))",
+			"STRLEN(STRAFTER(?label, \"L\"))",
+			"<http://www.w3.org/2001/XMLSchema#integer>(STRSTARTS(?label, \"REPEATED\"))",
+			"<http://www.w3.org/2001/XMLSchema#integer>(STRENDS(?label, \"0\"))" })
+	void computedIntegerInputsDoNotSpill(String expression) {
+		String budget = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		previous.put(budget, System.getProperty(budget));
+		System.setProperty(budget, "4096");
+		// The seven distinct labels are enough to start workers when each label can be its own work unit.
+		System.setProperty(LmdbNativePackedMorsels.ROWS_PROPERTY, "1");
+		long parallelRuns = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long spillRuns = NativeSpillSort.SPILL_RUNS.get();
+		assertSameBag("SELECT (SUM(" + expression + ") AS ?total) WHERE { ?s ex:label ?label }",
+				"packedFtreeAggregate(parallel)", null);
+		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > parallelRuns);
+		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get());
+	}
+
+	@Test
+	void sharedReducerDeclinesBeforeSpilling() {
+		String query = "SELECT ?s (COUNT(*) AS ?n) (COUNT(DISTINCT ?v) AS ?nv) WHERE { "
+				+ "?s a ex:Root; ex:u ?u; ex:v ?v . } GROUP BY ?s";
+		String budget = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		previous.put(budget, System.getProperty(budget));
+		System.setProperty(budget, "4096");
+		long spillRuns = NativeSpillSort.SPILL_RUNS.get();
+		assertForcedStrategyRejected(query, "packedFtreeAggregate(parallel)");
+		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get());
+		assertSameBag(query, "packedFtreeAggregate(parallel),nestedLoop", null);
+	}
+
+	@Test
 	void volatileBindIsNotReplayedByWorkers() {
 		long before = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
 		BindingSet result = evaluate("SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?u) AS ?nu) WHERE { "

@@ -297,7 +297,8 @@ final class LmdbNativePackedFtree {
 		for (AggregateSpec spec : aggregates)
 			if (spec.reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE)
 				return null;
-		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row);
+		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, groups,
+				aggregates);
 		if (capacity == null)
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
@@ -309,7 +310,7 @@ final class LmdbNativePackedFtree {
 										LmdbNativeWork.rowsOut(input, row, row.boundMask()), row)),
 						groups.length == 0 ? 1D : Double.NaN);
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
-				LmdbNativePackedMorsels.usesSharedAggregateStore(aggregates));
+				LmdbNativePackedMorsels.usesSharedAggregateStore(groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
 				() -> tryParallelAggregate(input, row, groups, aggregates, owner, explainTarget,
 						capacity.reservation(), AGGREGATE_PARALLEL),

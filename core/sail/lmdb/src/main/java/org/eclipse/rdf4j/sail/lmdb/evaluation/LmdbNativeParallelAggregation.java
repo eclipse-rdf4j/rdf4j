@@ -962,7 +962,7 @@ final class LmdbNativeParallelAggregation {
 		for (int i = 1; i < results.size(); i++) {
 			merged.mergeFrom(results.get(i), it.cancellation);
 		}
-		return merged.results(it, metrics);
+		return merged.resultsInMemory(it, metrics);
 	}
 
 }

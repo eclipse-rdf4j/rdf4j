@@ -77,6 +77,7 @@ final class NativeGroupTable implements AutoCloseable {
 	 * per row (dominant cost when a selective tail rejects almost every prefix row).
 	 */
 	AggState spareGroupState;
+	private Runnable beforeGroupInsert;
 	private boolean boundedAllowed, boundedChecked, unboundedReady, boundedConsumed, closed;
 	private NativeCountGroupStore boundedCounts;
 	private LmdbQueryMemoryManager.QueryLedger countLedger;
@@ -193,7 +194,13 @@ final class NativeGroupTable implements AutoCloseable {
 
 	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
 			AggregateDistinctChannels channels, boolean rowMetrics) {
+		return createParallel(groups, aggregates, context, channels, rowMetrics, null);
+	}
+
+	static NativeGroupTable createParallel(int[] groups, AggregateSpec[] aggregates, AggContext context,
+			AggregateDistinctChannels channels, boolean rowMetrics, Runnable beforeGroupInsert) {
 		NativeGroupTable table = create(groups, aggregates, context, channels, true, rowMetrics);
+		table.beforeGroupInsert = beforeGroupInsert;
 		table.boundedAllowed = false;
 		table.initializeUnbounded();
 		return table;
@@ -264,6 +271,7 @@ final class NativeGroupTable implements AutoCloseable {
 			long key = groupValue(row.slots[groupSlots[0]]);
 			AggState state = longGroups.get(key);
 			if (state == null) {
+				admitGroup();
 				state = newGroupState();
 				longGroups.put(key, state);
 			}
@@ -271,7 +279,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_COUNTS: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			int required = (group + 1) * aggregates.length;
 			if (required > tupleCounts.length) {
 				tupleCounts = Arrays.copyOf(tupleCounts, Math.max(required, tupleCounts.length << 1));
@@ -288,7 +296,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_STATES: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			if (group >= tupleStates.length) {
 				tupleStates = Arrays.copyOf(tupleStates, tupleStates.length << 1);
 			}
@@ -320,6 +328,7 @@ final class NativeGroupTable implements AutoCloseable {
 			long key = groupValue(row.slots[groupSlots[0]]);
 			AggState state = longGroups.get(key);
 			if (state == null) {
+				admitGroup();
 				state = newGroupState();
 				longGroups.put(key, state);
 			}
@@ -327,7 +336,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_COUNTS: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			int required = (group + 1) * aggregates.length;
 			if (required > tupleCounts.length) {
 				tupleCounts = Arrays.copyOf(tupleCounts, Math.max(required, tupleCounts.length << 1));
@@ -344,7 +353,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_STATES: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			if (group >= tupleStates.length) {
 				tupleStates = Arrays.copyOf(tupleStates, tupleStates.length << 1);
 			}
@@ -391,6 +400,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = spareGroupState;
 			}
 			if (tail.aggregate(row, state) && fresh) {
+				admitGroup();
 				longGroups.put(key, state);
 				spareGroupState = null;
 			}
@@ -408,7 +418,7 @@ final class NativeGroupTable implements AutoCloseable {
 				state = tupleStates[group];
 			}
 			if (tail.aggregate(row, state) && group < 0) {
-				group = tuples.findOrInsert(row.slots, groupSlots, true);
+				group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 				if (group >= tupleStates.length) {
 					tupleStates = Arrays.copyOf(tupleStates, tupleStates.length << 1);
 				}
@@ -476,6 +486,7 @@ final class NativeGroupTable implements AutoCloseable {
 			long key = groupValue(row.slots[groupSlots[0]]);
 			AggState state = longGroups.get(key);
 			if (state == null) {
+				admitGroup();
 				state = newGroupState();
 				longGroups.put(key, state);
 			}
@@ -483,7 +494,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_COUNTS: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			int required = Math.multiplyExact(group + 1, aggregates.length);
 			if (required > tupleCounts.length)
 				tupleCounts = Arrays.copyOf(tupleCounts, Math.max(required, tupleCounts.length << 1));
@@ -494,7 +505,7 @@ final class NativeGroupTable implements AutoCloseable {
 			break;
 		}
 		case TUPLE_STATES: {
-			int group = tuples.findOrInsert(row.slots, groupSlots, true);
+			int group = tuples.findOrInsert(row.slots, groupSlots, true, beforeGroupInsert);
 			if (group >= tupleStates.length)
 				tupleStates = Arrays.copyOf(tupleStates, Math.max(group + 1, tupleStates.length << 1));
 			AggState state = tupleStates[group];
@@ -632,6 +643,7 @@ final class NativeGroupTable implements AutoCloseable {
 				if (other.longGroups.values[i] != null) {
 					AggState existing = longGroups.get(other.longGroups.keys[i]);
 					if (existing == null) {
+						admitGroup();
 						longGroups.put(other.longGroups.keys[i], other.longGroups.values[i]);
 					} else {
 						existing.mergeFrom(other.longGroups.values[i], cancellation);
@@ -648,7 +660,7 @@ final class NativeGroupTable implements AutoCloseable {
 				for (int i = 0; i < scratch.length; i++) {
 					scratch[i] = other.tuples.key(otherGroup, i);
 				}
-				int group = tuples.findOrInsert(scratch, identity, false);
+				int group = tuples.findOrInsert(scratch, identity, false, beforeGroupInsert);
 				int required = (group + 1) * aggregates.length;
 				if (required > tupleCounts.length) {
 					tupleCounts = Arrays.copyOf(tupleCounts, Math.max(required, tupleCounts.length << 1));
@@ -671,7 +683,7 @@ final class NativeGroupTable implements AutoCloseable {
 				for (int i = 0; i < scratch.length; i++) {
 					scratch[i] = other.tuples.key(otherGroup, i);
 				}
-				int group = tuples.findOrInsert(scratch, identity, false);
+				int group = tuples.findOrInsert(scratch, identity, false, beforeGroupInsert);
 				if (group >= tupleStates.length) {
 					tupleStates = Arrays.copyOf(tupleStates, tupleStates.length << 1);
 				}
@@ -808,8 +820,22 @@ final class NativeGroupTable implements AutoCloseable {
 
 	/** Renders the accumulated groups as binding sets through the iteration's value materialization. */
 	List<BindingSet> results(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics) {
+		return results(it, metrics, true);
+	}
+
+	List<BindingSet> resultsInMemory(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics) {
+		return results(it, metrics, false);
+	}
+
+	private void admitGroup() {
+		if (beforeGroupInsert != null) {
+			beforeGroupInsert.run();
+		}
+	}
+
+	private List<BindingSet> results(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics, boolean allowSpill) {
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render", it.cancellation)) {
-			List<BindingSet> results = resultsUnmeasured(it, metrics);
+			List<BindingSet> results = resultsUnmeasured(it, metrics, allowSpill);
 			it.cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
 			phase.complete();
@@ -817,12 +843,14 @@ final class NativeGroupTable implements AutoCloseable {
 		}
 	}
 
-	private List<BindingSet> resultsUnmeasured(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics) {
+	private List<BindingSet> resultsUnmeasured(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics,
+			boolean allowSpill) {
 		it.cancellation.check();
 		LmdbNativeProbeDeadline.poll(0);
 		checkOpen();
 		if (typedGroups != null) {
-			List<BindingSet> result = NativeReplayBindingList.copy(typedGroups.cursor(it), it, typedGroups.ledger());
+			List<BindingSet> result = NativeReplayBindingList.copy(typedGroups.cursor(it), it, typedGroups.ledger(),
+					allowSpill);
 			boundedConsumed = true;
 			commitRowMetrics(metrics);
 			return result;
@@ -831,7 +859,7 @@ final class NativeGroupTable implements AutoCloseable {
 			return groupSlots.length == 0 ? List.of(it.toCountBindingSet(new long[aggregates.length])) : List.of();
 		}
 		if (boundedCounts != null) {
-			List<BindingSet> results = NativeReplayBindingList.copy(physicalResults(it), it, countLedger);
+			List<BindingSet> results = NativeReplayBindingList.copy(physicalResults(it), it, countLedger, allowSpill);
 			boundedConsumed = true;
 			commitRowMetrics(metrics);
 			return results;
@@ -844,7 +872,7 @@ final class NativeGroupTable implements AutoCloseable {
 		// obey the same payload and replay bound as direct-add spill tables. The physical cursor closes states only
 		// after their rows have been appended, so generated Values remain valid throughout that transfer.
 		commitRowMetrics(metrics);
-		return NativeReplayBindingList.copy(physicalResults(it), it, it.resultLedger());
+		return NativeReplayBindingList.copy(physicalResults(it), it, it.resultLedger(), allowSpill);
 	}
 
 	private void commitRowMetrics(LmdbNativeAttemptMetrics metrics) {

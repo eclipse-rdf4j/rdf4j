@@ -124,6 +124,16 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 	/** Drain while the renderer's kernel, hooks and value authority are still owned by its caller. */
 	static List<BindingSet> copy(BindingRows rows, NativeGroupIteration owner,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return copy(rows, owner, ledger, true);
+	}
+
+	static List<BindingSet> copyInMemory(BindingRows rows, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return copy(rows, owner, ledger, false);
+	}
+
+	private static List<BindingSet> copy(BindingRows rows, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		return copy(new NativeResultCursor() {
 			private int tick;
 
@@ -155,11 +165,21 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			public void close() {
 				// The enclosing materializer closes its accepted kernel and source after this synchronous drain.
 			}
-		}, owner, ledger);
+		}, owner, ledger, allowSpill);
 	}
 
 	static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return copy(input, owner, ledger, true);
+	}
+
+	static List<BindingSet> copyInMemory(NativeResultCursor input, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return copy(input, owner, ledger, false);
+	}
+
+	static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		NativeResultReplay replay = null;
 		Throwable failure = null;
 		try {
@@ -169,7 +189,7 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			}
 			NativeExecutionContext context = input.executionContext();
 			replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
-					Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false)
+					Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false, allowSpill)
 							.resolvingStoreTermsWith(owner.source);
 			int tick = 0;
 			do {
