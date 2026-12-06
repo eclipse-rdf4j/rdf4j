@@ -213,6 +213,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.XMLDatatypeMathUtil;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.LocalBNodeReferences;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -1270,8 +1271,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	protected QueryEvaluationStep prepare(Extension node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
 		QueryEvaluationStep arg = precompile(node.getArg(), context);
-		var extend = ExtensionQueryEvaluationStep.prepare(node, this, context);
-		QueryEvaluationStep standard = RebindableQueryEvaluationStep.unary(node, arg, extend);
+		var extend = ExtensionQueryEvaluationStep.prepare(node, this, context,
+				node.getClass() == Extension.class && canSelectGroupMemberFields(node, context));
+		QueryEvaluationStep standard = RebindableQueryEvaluationStep.unary(node, arg, extend, extend.bindingReads());
 		if (!extend.effects().isEmpty() || !RestrictionCompiler.enabled(this, context)
 				|| node.getElements().stream().anyMatch(element -> !RestrictionCompiler.movable(element.getExpr()))) {
 			return standard;
@@ -1292,8 +1294,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryEvaluationStep prepare(Filter node, QueryEvaluationContext context) throws QueryEvaluationException {
 
-		return FilterIterator.supply(node, DefaultEvaluationStrategy.this, context, evaluationStatistics);
+		boolean standardMembers = node.getClass() == Filter.class && canSelectGroupMemberFields(node, context);
+		return FilterIterator.supply(node, this, context, evaluationStatistics, standardMembers,
+				standardMembers && supportsUnexposedTermFilterRows());
 
+	}
+
+	private boolean canSelectGroupMemberFields(TupleExpr node, QueryEvaluationContext context) {
+		return usesStandardGroupMemberCallbacks() && !trackTime && !trackResultSize
+				&& !node.isRuntimeTelemetryEnabled() && !node.isExecutionSummaryEnabled()
+				&& !TupleExprs.isVariableScopeChange(node) && context.canOmitUnusedStatementBindings();
 	}
 
 	protected QueryEvaluationStep prepare(Order node, QueryEvaluationContext context) throws QueryEvaluationException {
@@ -1474,6 +1484,18 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	@InternalUseOnly
 	protected boolean usesStandardPreparation() {
 		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
+	/** Certifies that stock FILTER truth testing and assignment execution read only their prepared operands. */
+	@InternalUseOnly
+	protected boolean usesStandardGroupMemberCallbacks() {
+		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
+	/** Certifies that stock term tests do not expose their input rows to extension callbacks. */
+	@InternalUseOnly
+	protected boolean supportsUnexposedTermFilterRows() {
+		return false;
 	}
 
 	/**
@@ -1976,7 +1998,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				: new CapturedConstantValueStep(prepared, value -> context.captureConstant(value, capturer));
 	}
 
-	private static final class CapturedConstantValueStep implements QueryValueEvaluationStep {
+	private static final class CapturedConstantValueStep
+			implements QueryValueEvaluationStep, QueryValueEvaluationStep.BindingReads {
 		private final QueryValueEvaluationStep prepared;
 		private final Function<Value, Value> capturer;
 		private Value value;
@@ -1985,6 +2008,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private CapturedConstantValueStep(QueryValueEvaluationStep prepared, Function<Value, Value> capturer) {
 			this.prepared = prepared;
 			this.capturer = capturer;
+		}
+
+		@Override
+		public Set<String> bindingReads() {
+			return QueryValueEvaluationStep.knownBindingReads(prepared);
 		}
 
 		@Override
@@ -2074,19 +2102,29 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (accessor != null) {
 				effects = effects.merge(accessor.blankNodeEffects());
 			}
-			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
-				// Nested tuple evaluators still see the graph frame. Variable accessors use the context's own row.
-				BindingSet row = GraphFrameBindings.contextRow(bindings);
-				if (hasValue.test(row) && accessor != null) {
-					Value boundValue = accessor.evaluate(row);
-					if (boundValue != null) {
-						return boundValue;
-					}
-				}
-				throw new ValueExprEvaluationException();
-			}, effects);
+			if (usesStandardGroupMemberCallbacks() && var.getClass() == Var.class
+					&& !var.hasApiInputOrigin() && effects.isEmpty()
+					&& context.hasTransparentBinding(var.getName())) {
+				return new QueryValueEvaluationStep.ApplyFunctionForEachBinding(
+						bindings -> readVariable(bindings, hasValue, accessor), Set.of(var.getName()));
+			}
+			return QueryValueEvaluationStep.withBlankNodeEffects(
+					bindings -> readVariable(bindings, hasValue, accessor), effects);
 		}
 
+	}
+
+	private static Value readVariable(BindingSet bindings, Predicate<BindingSet> hasValue,
+			QueryValueEvaluationStep accessor) {
+		// Nested tuple evaluators still see the graph frame. Variable accessors use the context's own row.
+		BindingSet row = GraphFrameBindings.contextRow(bindings);
+		if (hasValue.test(row) && accessor != null) {
+			Value boundValue = accessor.evaluate(row);
+			if (boundValue != null) {
+				return boundValue;
+			}
+		}
+		throw new ValueExprEvaluationException();
 	}
 
 	protected QueryValueEvaluationStep prepare(ValueConstant valueConstant, QueryEvaluationContext context)

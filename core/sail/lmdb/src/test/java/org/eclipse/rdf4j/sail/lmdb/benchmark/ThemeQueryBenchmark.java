@@ -206,6 +206,12 @@ public class ThemeQueryBenchmark {
 	})
 	public String themeName;
 
+	@Param({ "true" })
+	public boolean nativeEvaluationEnabled = true;
+
+	@Param({ "true" })
+	public boolean directAdjacencyEnabled = true;
+
 	private SailRepository repository;
 	private LmdbStore store;
 	private LmdbStoreConfig storeConfig;
@@ -291,8 +297,7 @@ public class ThemeQueryBenchmark {
 		}
 		configureIrExecution();
 		try {
-			storeConfig = ConfigUtil.createConfig();
-			storeConfig.setSketchEstimatorEnabled(waitForSketchesEnabled());
+			storeConfig = createTrialConfig();
 			store = new LmdbStore(storeDirectory, storeConfig);
 			store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 			repository = new SailRepository(store);
@@ -487,8 +492,15 @@ public class ThemeQueryBenchmark {
 		return Boolean.parseBoolean(System.getProperty(WAIT_FOR_SKETCHES_PROPERTY, "false"));
 	}
 
+	private LmdbStoreConfig createTrialConfig() {
+		return ConfigUtil.createConfig()
+				.setNativeEvaluationEnabled(nativeEvaluationEnabled)
+				.setDirectAdjacencyEnabled(directAdjacencyEnabled)
+				.setSketchEstimatorEnabled(waitForSketchesEnabled());
+	}
+
 	private void waitForDirectAdjacencyIfEnabled() throws IOException {
-		if (!Boolean.parseBoolean(System.getProperty(WAIT_FOR_DIRECT_ADJACENCY_PROPERTY, "false"))) {
+		if (!storeConfig.getDirectAdjacencyEnabled() || !Boolean.getBoolean(WAIT_FOR_DIRECT_ADJACENCY_PROPERTY)) {
 			return;
 		}
 		repository.init();
@@ -542,10 +554,9 @@ public class ThemeQueryBenchmark {
 			throw new IOException("Unable to recreate fixed LMDB benchmark directory: " + storeDirectory);
 		}
 
-		storeConfig = ConfigUtil.createConfig();
+		storeConfig = createTrialConfig();
 		storeConfig.setIterationCacheSyncThreshold(0);
 		boolean buildSketches = waitForSketchesEnabled();
-		storeConfig.setSketchEstimatorEnabled(buildSketches);
 		store = new LmdbStore(storeDirectory, storeConfig);
 		store.setExperimentalQueryOptimizations(waitForSketchesEnabled());
 		repository = new SailRepository(store);
@@ -834,6 +845,8 @@ public class ThemeQueryBenchmark {
 				.addMetadata("queryName", benchmarkQuery.getName())
 				.addMetadata("expectedCount", Long.toString(expected))
 				.addMetadata(QueryPlanCapture.metadataFromSystemProperties())
+				.addMetadata("nativeEvaluationEnabled", Boolean.toString(store.isNativeQueryEngineEnabled()))
+				.addMetadata("directAdjacencyEnabled", Boolean.toString(storeConfig.getDirectAdjacencyEnabled()))
 				.featureFlagCollector(featureFlags)
 				.tupleExprRenderer(this::renderTupleExprWithIr)
 				.build();
@@ -973,18 +986,20 @@ public class ThemeQueryBenchmark {
 				field.setAccessible(true);
 				System.out.println("RUN_COUNT_HISTOGRAM_" + name + "=" + ((AtomicLong) field.get(null)).get());
 			}
-			Method getBackingStore = LmdbStore.class.getDeclaredMethod("getBackingStore");
-			getBackingStore.setAccessible(true);
-			Object backingStore = getBackingStore.invoke(store);
-			Method directAdjacencyStore = backingStore.getClass().getDeclaredMethod("directAdjacencyStore");
-			directAdjacencyStore.setAccessible(true);
-			Object adjacencyStore = directAdjacencyStore.invoke(backingStore);
-			Method memoryAccount = adjacencyStore.getClass().getDeclaredMethod("memoryAccount");
-			memoryAccount.setAccessible(true);
-			Object account = memoryAccount.invoke(adjacencyStore);
-			Method memoryUsageSummary = account.getClass().getDeclaredMethod("memoryUsageSummary");
-			memoryUsageSummary.setAccessible(true);
-			System.out.println("DIRECT_ADJACENCY_" + memoryUsageSummary.invoke(account));
+			if (storeConfig.getDirectAdjacencyEnabled()) {
+				Method getBackingStore = LmdbStore.class.getDeclaredMethod("getBackingStore");
+				getBackingStore.setAccessible(true);
+				Object backingStore = getBackingStore.invoke(store);
+				Method directAdjacencyStore = backingStore.getClass().getDeclaredMethod("directAdjacencyStore");
+				directAdjacencyStore.setAccessible(true);
+				Object adjacencyStore = directAdjacencyStore.invoke(backingStore);
+				Method memoryAccount = adjacencyStore.getClass().getDeclaredMethod("memoryAccount");
+				memoryAccount.setAccessible(true);
+				Object account = memoryAccount.invoke(adjacencyStore);
+				Method memoryUsageSummary = account.getClass().getDeclaredMethod("memoryUsageSummary");
+				memoryUsageSummary.setAccessible(true);
+				System.out.println("DIRECT_ADJACENCY_" + memoryUsageSummary.invoke(account));
+			}
 			Class<?> domainSynopsis = Class.forName("org.eclipse.rdf4j.sail.lmdb.LmdbNodeDomainSynopsis");
 			Method domainDiagnostic = domainSynopsis.getDeclaredMethod("lastBuildDiagnostic");
 			domainDiagnostic.setAccessible(true);

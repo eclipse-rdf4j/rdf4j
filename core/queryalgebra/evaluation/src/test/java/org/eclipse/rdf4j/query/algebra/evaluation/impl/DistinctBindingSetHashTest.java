@@ -23,12 +23,16 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleIRI;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Distinct;
@@ -94,6 +98,77 @@ class DistinctBindingSetHashTest {
 				o, both, extra, empty, new MapBindingSet(),
 				new ListBindingSet(List.of("s", "o"), null, null));
 		assertEquals(List.of(s, o, both, extra, empty), distinct(input));
+	}
+
+	@Test
+	void exactArrayHashMatchesVisibleBindingsAcrossSpillAndSparseLayouts() throws IOException, ClassNotFoundException {
+		String[] names = new String[96];
+		Arrays.setAll(names, i -> "column" + i);
+		ArrayBindingSet array = new ArrayBindingSet(names);
+		Value subject = VF.createIRI("urn:subject");
+		Value term = VF.createTripleTerm(VF.createIRI("urn:s"), VF.createIRI("urn:p"),
+				VF.createLiteral("ö", "sv"));
+		Value literal = VF.createLiteral(42);
+		array.setBinding(names[0], subject);
+		array.setBinding(names[1], (Value) null);
+		array.setBinding(names[64], term);
+		array.setBinding(names[95], literal);
+
+		DistinctBindingSetKey key = new DistinctBindingSetKey(array);
+		DistinctBindingSetKey reordered = new DistinctBindingSetKey(
+				row(names[95], literal, names[64], term, names[0], subject));
+		DistinctBindingSetKey restored = roundTrip(key);
+		assertEquals(reordered.hashCode(), key.hashCode());
+		assertEquals(reordered.hashCode(), restored.hashCode());
+		assertEquals(key, restored);
+		assertEquals(restored, key);
+		assertEquals(0, new DistinctBindingSetKey(new ArrayBindingSet(names)).hashCode());
+	}
+
+	@Test
+	void preservesValueHashDispatchAndObservesSlotUpdates() {
+		ArrayBindingSet array = new ArrayBindingSet("first", "unused", "last");
+		Value first = VF.createIRI("urn:first");
+		Value last = VF.createIRI("urn:last");
+		List<String> hashed = new ArrayList<>();
+		Value observedLast = new SimpleIRI(last.stringValue()) {
+			@Override
+			public int hashCode() {
+				hashed.add("last");
+				return super.hashCode();
+			}
+		};
+		array.setBinding("first", new SimpleIRI(first.stringValue()) {
+			@Override
+			public int hashCode() {
+				hashed.add("first");
+				array.setBinding("last", observedLast);
+				return super.hashCode();
+			}
+		});
+
+		DistinctBindingSetKey key = new DistinctBindingSetKey(array);
+		assertEquals(new DistinctBindingSetKey(row("first", first, "last", last)).hashCode(), key.hashCode());
+		assertEquals(List.of("first", "last"), hashed);
+		array.removeBinding("first");
+		assertEquals(new DistinctBindingSetKey(row("last", last)).hashCode(), key.hashCode());
+		assertEquals(List.of("first", "last", "last"), hashed);
+		array.removeBinding("last");
+		array.getDirectSetBinding("unused").accept(null, array);
+		assertEquals(0, key.hashCode());
+	}
+
+	@Test
+	void arraySubclassesStillHashTheirBindingIterator() {
+		BindingSet visible = row("extension", VF.createIRI("urn:extension"));
+		ArrayBindingSet custom = new ArrayBindingSet("backing") {
+			@Override
+			public Iterator<Binding> iterator() {
+				return visible.iterator();
+			}
+		};
+		custom.setBinding("backing", VF.createIRI("urn:internal"));
+		assertEquals(new DistinctBindingSetKey(visible).hashCode(), new DistinctBindingSetKey(custom).hashCode());
 	}
 
 	@Test

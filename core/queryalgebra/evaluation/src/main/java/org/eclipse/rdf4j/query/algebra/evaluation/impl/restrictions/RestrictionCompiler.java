@@ -15,7 +15,7 @@ import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.Restr
 import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint.Realization.REPLAY;
 import static org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBlueprint.Realization.STABLE;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -547,7 +547,15 @@ public final class RestrictionCompiler {
 	}
 
 	private static List<List<Integer>> slotMaps(int[]... transfers) {
-		return Arrays.stream(transfers).map(map -> Arrays.stream(map).boxed().toList()).toList();
+		List<List<Integer>> maps = new ArrayList<>(transfers.length);
+		for (int[] transfer : transfers) {
+			Integer[] slots = new Integer[transfer.length];
+			for (int slot = 0; slot < transfer.length; slot++) {
+				slots[slot] = transfer[slot];
+			}
+			maps.add(List.of(slots));
+		}
+		return List.copyOf(maps);
 	}
 
 	private static Set<String> mappedSeeks(RestrictionLayout layout, PreparedRestrictionPlan child, int[] transfer) {

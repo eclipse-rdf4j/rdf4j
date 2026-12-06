@@ -59,6 +59,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ZeroLengthPathIterati
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnCopy;
 
 public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvaluationContext {
 
@@ -84,6 +86,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	private final BiConsumer<Value, MutableBindingSet>[] addBinding;
 	private final Comparator<Value> comparator;
 	private final ArrayBindingSet.SortedBindingNamesCache sortedBindingNamesCache;
+	private volatile ColumnCopy listColumnCopy;
 
 	private final boolean initialized;
 
@@ -192,6 +195,16 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	@Override
 	public boolean canOmitUnusedStatementBindings() {
 		return true;
+	}
+
+	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return this;
+	}
+
+	@Override
+	public boolean hasTransparentBinding(String name) {
+		return allowsDirectVariableReads() && name != null && allVariablesSet.contains(name);
 	}
 
 	@Override
@@ -457,9 +470,21 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 			return ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
 		} else if (bindings == EmptyBindingSet.getInstance()) {
 			return createBindingSet();
-		} else {
-			return new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
+		} else if (bindings instanceof ListBindingSet list && ColumnCopy.supports(list, allVariables.length)) {
+			ColumnCopy columns = listColumnCopy;
+			if (columns == null) {
+				columns = initializeListColumnCopy();
+			}
+			return defaultArrayBindingSet.copyFromOwnedValues(columns.copy(list));
 		}
+		return new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
+	}
+
+	private synchronized ColumnCopy initializeListColumnCopy() {
+		if (listColumnCopy == null) {
+			listColumnCopy = new ColumnCopy(allVariables);
+		}
+		return listColumnCopy;
 	}
 
 	private ArrayBindingSet.SortedBindingNamesCache createSortedBindingNamesCache() {
