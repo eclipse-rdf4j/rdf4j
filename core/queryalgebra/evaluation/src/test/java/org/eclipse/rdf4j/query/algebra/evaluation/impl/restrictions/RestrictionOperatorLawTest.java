@@ -12,12 +12,14 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -28,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Difference;
+import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.ProjectionElem;
@@ -172,6 +175,45 @@ class RestrictionOperatorLawTest {
 					mode == RestrictionBindJoinIteration.Mode.OPTIONAL ? List.of() : leftRows);
 			assertThat(probes).singleElement().satisfies(probe -> assertThat(probe.isUnrestricted()).isTrue());
 		}
+	}
+
+	@Test
+	void wideJoinPreservesChildTransferOrderAndResidualSlots() {
+		var left = assignment(IntStream.range(0, 260).mapToObj(slot -> "key" + slot).toArray(String[]::new));
+		var right = assignment(IntStream.range(130, 390).mapToObj(slot -> "key" + slot).toArray(String[]::new));
+		var join = new Join(left, right);
+		var plan = compile(join, RestrictionBindJoinIteration.Mode.INNER, List.of(), List.of(), new ArrayList<>(),
+				null);
+		var transfers = plan.blueprint().childSlotTransfers();
+		var leftNames = List.copyOf(left.getBindingNames());
+		var rightNames = List.copyOf(right.getBindingNames());
+		List<Integer> expectedLeft = new ArrayList<>();
+		List<Integer> expectedRight = new ArrayList<>();
+		for (int slot = 0; slot < plan.layout().size(); slot++) {
+			String name = plan.layout().name(slot);
+			expectedLeft.add(leftNames.indexOf(name));
+			expectedRight.add(rightNames.indexOf(name));
+		}
+		assertThat(transfers).containsExactly(expectedLeft, expectedRight);
+		assertThat(transfers.getFirst()).contains(-1, 128, 259);
+		assertThat(transfers.getLast()).contains(-1, 128, 259);
+		assertThatThrownBy(() -> transfers.add(List.of())).isInstanceOf(UnsupportedOperationException.class);
+		assertThatThrownBy(() -> transfers.getFirst().set(0, 1)).isInstanceOf(UnsupportedOperationException.class);
+	}
+
+	@Test
+	void blueprintTakesItsOwnImmutableSnapshotOfCallerTransfers() {
+		var slots = new ArrayList<>(List.of(-1, 0, 127, 128, 260));
+		List<List<Integer>> transfers = new ArrayList<>();
+		transfers.add(slots);
+		transfers.add(List.of());
+		var blueprint = new RestrictionBlueprint("test/copy", RestrictionBlueprint.Realization.STABLE,
+				RestrictionBlueprint.Demand.DISCARDABLE, transfers);
+		slots.set(0, 999);
+		transfers.clear();
+		assertThat(blueprint.childSlotTransfers()).containsExactly(List.of(-1, 0, 127, 128, 260), List.of());
+		assertThat(new RestrictionBlueprint("test/empty", RestrictionBlueprint.Realization.STABLE).childSlotTransfers())
+				.isEmpty();
 	}
 
 	private PreparedRestrictionPlan compile(BinaryTupleOperator node, RestrictionBindJoinIteration.Mode mode,

@@ -497,14 +497,18 @@ final class PreparedValuesSnapshot {
 
 	/** One preparation phase owns node aliases and captures a producer only once, including optimizer additions. */
 	private static final class CaptureSession implements QueryModelPreparation {
-		private final Map<QueryModelNode, QueryModelNode> preparedNodes = new IdentityHashMap<>();
-		private final Map<Iterable<BindingSet>, List<BindingSet>> capturedRows = new IdentityHashMap<>();
+		// The preparation check can finish without using either identity table.
+		private Map<QueryModelNode, QueryModelNode> preparedNodes;
+		private Map<Iterable<BindingSet>, PreparedRows> capturedRows;
 		private boolean closed;
 
 		@Override
 		public QueryModelNode prepare(QueryModelNode expression) {
 			if (closed) {
 				return expression;
+			}
+			if (preparedNodes == null) {
+				preparedNodes = new IdentityHashMap<>();
 			}
 			QueryModelNode known = preparedNodes.get(expression);
 			if (known != null) {
@@ -531,7 +535,10 @@ final class PreparedValuesSnapshot {
 						preparedNodes.put(assignment, assignment);
 						return;
 					}
-					List<BindingSet> rows = capturedRows.computeIfAbsent(source, PreparedRows::new);
+					if (capturedRows == null) {
+						capturedRows = new IdentityHashMap<>();
+					}
+					PreparedRows rows = capturedRows.computeIfAbsent(source, PreparedRows::new);
 					BindingSetAssignment prepared = assignment.clone();
 					prepared.setBindingSets(rows);
 					preparedNodes.put(assignment, prepared);
@@ -550,13 +557,15 @@ final class PreparedValuesSnapshot {
 		@Override
 		public void invalidate(QueryModelNode changedNode) {
 			for (QueryModelNode current = changedNode; current != null; current = current.getParentNode()) {
-				preparedNodes.remove(current);
+				if (preparedNodes != null) {
+					preparedNodes.remove(current);
+				}
 			}
 		}
 
 		@Override
 		public void resetTraversal() {
-			if (!preparedNodes.isEmpty()) {
+			if (preparedNodes != null && !preparedNodes.isEmpty()) {
 				preparedNodes.clear();
 			}
 		}
@@ -564,10 +573,10 @@ final class PreparedValuesSnapshot {
 		@Override
 		public void close() {
 			closed = true;
-			if (!preparedNodes.isEmpty()) {
+			if (preparedNodes != null && !preparedNodes.isEmpty()) {
 				preparedNodes.clear();
 			}
-			if (!capturedRows.isEmpty()) {
+			if (capturedRows != null && !capturedRows.isEmpty()) {
 				capturedRows.clear();
 			}
 		}

@@ -41,6 +41,14 @@ public interface OwnedValueCapturer extends Function<Value, Value> {
 	}
 
 	/**
+	 * Certifies that capture preserves the RDF term and boundness, and eliding intermediate capture is not observable.
+	 * The captured Java representation may differ.
+	 */
+	default boolean preservesRdfTerms() {
+		return false;
+	}
+
+	/**
 	 * Identity of an active capture owner, or null when no replay ownership can be shared. Values the replay provider
 	 * certified with the same token must still satisfy {@link #owns(Value)}. The token may outlive the query on a row
 	 * and must not retain the active reader or store. Reading the token must not invoke application code.

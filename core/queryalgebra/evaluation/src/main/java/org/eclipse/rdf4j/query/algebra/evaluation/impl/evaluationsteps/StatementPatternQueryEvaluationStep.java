@@ -97,6 +97,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	/** Every statement field resolves on its first read, so a field no converter or filter reads is never created. */
 	private static final StatementFieldSelection.Demand ALL_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(
 			StatementFieldSelection.SUBJECT | StatementFieldSelection.PREDICATE | StatementFieldSelection.OBJECT);
+	private static final StatementFieldSelection.Demand ALL_QUAD_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(
+			ALL_FIELDS_ON_DEMAND.deferredFields(), 0, true);
 	private static final StatementFieldSelection.Demand NO_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(0);
 	// Resolved on first use; the value only depends on final state, so a racing second resolution is harmless.
 	private StatementFieldSelection.Demand privateScanDemand;
@@ -758,6 +760,12 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				&& canSelectFields(group.getArg()) ? selectFields(required) : this;
 	}
 
+	/** Prepare a group's private scan with the certified requirements at this statement pattern. */
+	QueryEvaluationStep forGroupMembers(TupleExpr input, Set<String> required, BindingSet bindings) {
+		return bindings == EmptyBindingSet.getInstance() && !ScopedUnionInput.tracksClearedSiblingInputs()
+				&& canSelectFields(input) ? selectFields(required) : this;
+	}
+
 	private QueryEvaluationStep selectFields(Set<String> sources) {
 		boolean omitSubject = canOmit(normalizedSubjectVar, sources);
 		boolean omitPredicate = canOmit(normalizedPredicateVar, sources);
@@ -840,6 +848,14 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		return iteration instanceof ConvertStatementToBindingSetIterator
 				|| iteration instanceof JoinStatementWithBindingSetIterator
 				|| iteration instanceof DirectLookupBindingSetIteration directLookup && directLookup.converter != null;
+	}
+
+	/** The stock empty-input statement converter neither retains nor reuses the row it returns. */
+	@InternalUseOnly
+	public static QueryEvaluationContext freshBindingSetFactory(CloseableIteration<BindingSet> iteration) {
+		return iteration instanceof ConvertStatementToBindingSetIterator converter
+				? converter.context.freshBindingSetFactory()
+				: null;
 	}
 
 	private CloseableIteration<BindingSet> getIteration(BindingSet bindings) {
@@ -1043,7 +1059,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			if (sameTermFields != 0) {
 				// A repeated variable: the source may skip statements that cannot pass the filter added below.
 				scanDemand = new StatementFieldSelection.Demand(scanDemand == null ? 0 : scanDemand.deferredFields(),
-						sameTermFields);
+						sameTermFields, scanDemand != null && scanDemand.defersContext());
 			}
 			iteration = openStatements((Resource) subject, (IRI) predicate, object, contexts, scanDemand);
 
@@ -1072,10 +1088,14 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 	private StatementFieldSelection.Demand privateScanDemand() {
 		StatementFieldSelection.Demand demand = privateScanDemand;
 		if (demand == null) {
-			demand = getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
-					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null
-							? ALL_FIELDS_ON_DEMAND
-							: NO_FIELDS_ON_DEMAND;
+			demand = NO_FIELDS_ON_DEMAND;
+			if (getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
+					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null) {
+				demand = statementPattern.getScope() == Scope.DEFAULT_CONTEXTS
+						&& statementPattern.getContextVar() == null
+								? ALL_QUAD_FIELDS_ON_DEMAND
+								: ALL_FIELDS_ON_DEMAND;
+			}
 			privateScanDemand = demand;
 		}
 		return demand == NO_FIELDS_ON_DEMAND ? null : demand;

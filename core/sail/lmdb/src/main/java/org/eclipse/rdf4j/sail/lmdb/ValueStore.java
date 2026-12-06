@@ -1277,6 +1277,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean writerCapture;
 		// The thread's LWJGL stack, looked up once per borrowed context and reused by nested native reads.
 		MemoryStack stack;
+		ByteBuffer idKeyBuffer;
 	}
 
 	private final ThreadLocal<ReadContext> readContext = ThreadLocal.withInitial(ReadContext::new);
@@ -4880,7 +4881,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected ByteBuffer id2data(ByteBuffer bb, long id) {
-		bb.put(ValueStoreRecordCodec.idKey(id));
+		ReadContext context = readContext.get();
+		ByteBuffer key = context.idKeyBuffer;
+		if (key == null) {
+			key = ByteBuffer.allocate(2 + Long.BYTES);
+			key.put(0, ID_KEY);
+			context.idKeyBuffer = key;
+		}
+		key.position(1);
+		Varint.writeUnsigned(key, id);
+		bb.put(key.array(), 0, key.position());
 		return bb;
 	}
 
@@ -11236,6 +11246,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			@Override
+			public boolean preservesRdfTerms() {
+				return true;
+			}
+
+			@Override
 			public Object replayOwnershipToken() {
 				return ValuePreparer.this.replayOwnershipToken();
 			}
@@ -16564,15 +16579,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbIRI data2uri(ReadSnapshot snapshot, long txn, long id, byte[] data, LmdbIRI value)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		bb.get();
-		long nsID = Varint.readUnsignedHeap(bb);
+		int lead = Varint.readUnsignedByte(data, 1);
+		long nsID = Varint.readUnsignedHeap(data, 1, lead);
+		int localNameOffset = 1 + Varint.firstToLength(lead);
 		byte[] namespaceData = getData(txn, nsID);
 		if (namespaceData == null) {
 			return null;
 		}
 		String namespace = data2namespace(namespaceData);
-		String localName = new String(data, bb.position(), bb.remaining(), StandardCharsets.UTF_8);
+		String localName = new String(data, localNameOffset, data.length - localNameOffset, StandardCharsets.UTF_8);
 		if (value == null) {
 			return new LmdbIRI(snapshot.completedRevision(), namespace, localName, id);
 		}
@@ -16591,9 +16606,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbLiteral data2literal(ReadSnapshot snapshot, long txn, long id, byte[] data, LmdbLiteral value)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		bb.get();
-		long datatypeID = Varint.readUnsignedHeap(bb);
+		int datatypeLead = Varint.readUnsignedByte(data, 1);
+		long datatypeID = Varint.readUnsignedHeap(data, 1, datatypeLead);
+		int payloadOffset = 1 + Varint.firstToLength(datatypeLead);
 		CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		IRI datatype = null;
 		if (coreDatatype == CoreDatatype.NONE && datatypeID > 0) {
@@ -16609,22 +16624,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					: "Core literal tag " + coreDatatype + " does not match stored datatype of id " + id;
 		}
 
-		int directionAndLangLength = bb.get() & 0xFF;
+		int directionAndLangLength = Varint.readUnsignedByte(data, payloadOffset++);
 		int directionValue = directionAndLangLength >> 6;
 		int langLength;
 		if (directionValue == 3) {
 			directionValue = directionAndLangLength & 0x3F;
-			langLength = (int) Varint.readUnsignedHeap(bb);
+			int languageLead = Varint.readUnsignedByte(data, payloadOffset);
+			langLength = (int) Varint.readUnsignedHeap(data, payloadOffset, languageLead);
+			payloadOffset += Varint.firstToLength(languageLead);
 		} else {
 			langLength = directionAndLangLength & 0x3F;
 		}
-		String lang = langLength > 0 ? new String(data, bb.position(), langLength, StandardCharsets.UTF_8) : null;
+		String lang = langLength > 0 ? new String(data, payloadOffset, langLength, StandardCharsets.UTF_8) : null;
 		Literal.BaseDirection baseDirection = switch (directionValue) {
 		case 1 -> Literal.BaseDirection.LTR;
 		case 2 -> Literal.BaseDirection.RTL;
 		default -> Literal.BaseDirection.NONE;
 		};
-		String label = new String(data, bb.position() + langLength, data.length - bb.position() - langLength,
+		String label = new String(data, payloadOffset + langLength, data.length - payloadOffset - langLength,
 				StandardCharsets.UTF_8);
 
 		if (value == null) {
@@ -16655,12 +16672,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private LmdbIRI data2uri(long id, byte[] data, LmdbIRI value, ValueStoreRevision valueRevision) throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		// skip type marker
-		bb.get();
-		long nsID = Varint.readUnsignedHeap(bb);
+		int lead = Varint.readUnsignedByte(data, 1);
+		long nsID = Varint.readUnsignedHeap(data, 1, lead);
+		int localNameOffset = 1 + Varint.firstToLength(lead);
 		String namespace = getNamespace(nsID);
-		String localName = new String(data, bb.position(), bb.remaining(), StandardCharsets.UTF_8);
+		String localName = new String(data, localNameOffset, data.length - localNameOffset, StandardCharsets.UTF_8);
 
 		if (value == null) {
 			return new LmdbIRI(completedRevision(valueRevision), namespace, localName, id);
@@ -16683,11 +16699,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbLiteral data2literal(long id, byte[] data, LmdbLiteral value, ValueStoreRevision valueRevision)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		// skip type marker
-		bb.get();
-		// Get datatype
-		long datatypeID = Varint.readUnsignedHeap(bb);
+		int datatypeLead = Varint.readUnsignedByte(data, 1);
+		long datatypeID = Varint.readUnsignedHeap(data, 1, datatypeLead);
+		int payloadOffset = 1 + Varint.firstToLength(datatypeLead);
 		CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		IRI datatype = null;
 		// literal without a datatype
@@ -16701,12 +16715,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					: "Core literal tag " + coreDatatype + " does not match stored datatype of id " + id;
 		}
 
-		int directionAndLangLength = bb.get() & 0xFF;
+		int directionAndLangLength = Varint.readUnsignedByte(data, payloadOffset++);
 		int directionValue = directionAndLangLength >> 6;
 		int langLength;
 		if (directionValue == 3) {
 			directionValue = directionAndLangLength & 0x3F;
-			langLength = (int) Varint.readUnsignedHeap(bb);
+			int languageLead = Varint.readUnsignedByte(data, payloadOffset);
+			langLength = (int) Varint.readUnsignedHeap(data, payloadOffset, languageLead);
+			payloadOffset += Varint.firstToLength(languageLead);
 		} else {
 			langLength = directionAndLangLength & 0x3F;
 		}
@@ -16714,7 +16730,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Get language tag
 		String lang = null;
 		if (langLength > 0) {
-			lang = new String(data, bb.position(), langLength, StandardCharsets.UTF_8);
+			lang = new String(data, payloadOffset, langLength, StandardCharsets.UTF_8);
 		}
 
 		Literal.BaseDirection baseDirection = switch (directionValue) {
@@ -16724,7 +16740,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		};
 
 		// Get label
-		String label = new String(data, bb.position() + langLength, data.length - bb.position() - langLength,
+		String label = new String(data, payloadOffset + langLength, data.length - payloadOffset - langLength,
 				StandardCharsets.UTF_8);
 
 		if (value == null) {

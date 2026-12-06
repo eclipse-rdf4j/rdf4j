@@ -21,10 +21,14 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,8 +43,11 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
+import java.util.stream.Stream;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.collection.factory.api.BindingSetKey;
 import org.eclipse.rdf4j.collection.factory.impl.DefaultCollectionFactory;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
@@ -101,6 +108,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
@@ -178,6 +186,82 @@ public class GroupIteratorTest {
 	@AfterAll
 	public static void cleanUp() {
 		CustomAggregateFunctionRegistry.getInstance().remove(AGGREGATE_FUNCTION_FACTORY);
+	}
+
+	@Test
+	void executionSummaryOnlyLeavesGroupMetricsAbsent() {
+		for (boolean telemetry : new boolean[] { false, true }) {
+			Group group = new Group(NONEMPTY_ASSIGNMENT);
+			group.setExecutionSummaryEnabled(true);
+			group.setRuntimeTelemetryEnabled(telemetry);
+			assertOrdinaryCount(group, new DefaultCollectionFactory());
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.GROUPS_CREATED_ACTUAL))
+					.isEqualTo(telemetry ? 1 : -1);
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL))
+					.isEqualTo(telemetry ? 9 : -1);
+			assertThat(group.getLongMetricActual(TelemetryMetricNames.AGGREGATE_EVAL_COUNT_ACTUAL))
+					.isEqualTo(telemetry ? 9 : -1);
+			assertThat(group.getDoubleMetricActual(TelemetryMetricNames.AVG_GROUP_SIZE_ACTUAL))
+					.isEqualTo(telemetry ? 9.0 : -1.0);
+		}
+	}
+
+	@Test
+	void groupSubclassObservesMaximumWithTelemetryDisabled() {
+		AtomicLong maximum = new AtomicLong(-1);
+		Group group = new Group(NONEMPTY_ASSIGNMENT) {
+			@Override
+			public void setLongMetricActual(String name, long value) {
+				if (TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL.equals(name)) {
+					maximum.set(value);
+				}
+				super.setLongMetricActual(name, value);
+			}
+		};
+		assertOrdinaryCount(group, new DefaultCollectionFactory());
+		assertThat(maximum.get()).isEqualTo(9);
+	}
+
+	@Test
+	void customGroupMapObservesMetricTraversalWithTelemetryDisabled() {
+		AtomicInteger visited = new AtomicInteger();
+		var factory = new DefaultCollectionFactory() {
+			@Override
+			public <T> Map<BindingSetKey, T> createGroupByMap() {
+				return new LinkedHashMap<>() {
+					@Override
+					public Collection<T> values() {
+						Collection<T> values = super.values();
+						return new AbstractCollection<>() {
+							@Override
+							public Iterator<T> iterator() {
+								return values.iterator();
+							}
+
+							@Override
+							public int size() {
+								return values.size();
+							}
+
+							@Override
+							public Stream<T> stream() {
+								return values.stream().peek(ignored -> visited.incrementAndGet());
+							}
+						};
+					}
+				};
+			}
+		};
+		assertOrdinaryCount(new Group(NONEMPTY_ASSIGNMENT), factory);
+		assertThat(visited.get()).isEqualTo(1);
+	}
+
+	private static void assertOrdinaryCount(Group group, DefaultCollectionFactory factory) {
+		group.addGroupElement(new GroupElem("count", new Count(Var.of("a"))));
+		try (var groups = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF, factory)) {
+			assertThat(((Literal) groups.next().getValue("count")).intValue()).isEqualTo(9);
+			assertThat(groups.hasNext()).isFalse();
+		}
 	}
 
 	@Test
@@ -449,6 +533,187 @@ public class GroupIteratorTest {
 				assertThat(it.hasNext()).isFalse();
 			}
 		}
+	}
+
+	@Test
+	void aSingleGroupingKeyPreservesAccessorHashAndEqualityCalls() {
+		var trace = new ArrayList<String>();
+		var first = new ObservedGroupValue("first", trace);
+		var equivalent = new ObservedGroupValue("equivalent", trace);
+		var alternateHash = new ObservedGroupValue("urn:group:hash-operand", "alternate", trace);
+		var unbound = new QueryBindingSet();
+		unbound.setBinding("k", null);
+		List<BindingSet> inputs = List.of(
+				observedGroupInput("one", first, equivalent, trace),
+				observedGroupInput("two", first, equivalent, trace),
+				observedGroupInput("three", equivalent, first, trace),
+				observedGroupInput("four", first, alternateHash, trace),
+				unbound, EmptyBindingSet.getInstance());
+		Group group = new Group(new SingletonSet(), List.of("k"));
+		group.addGroupElement(new GroupElem("count", new Count(null)));
+
+		var output = new ArrayList<BindingSet>();
+		try (var it = GroupIterator.withMembers(EVALUATOR, group, EmptyBindingSet.getInstance(), CONTEXT,
+				new CloseableIteratorIteration<>(inputs.iterator()))) {
+			it.forEachRemaining(output::add);
+		}
+		assertThat(trace).startsWith("one:read", "one:read", "equivalent:hash", "two:read", "two:read",
+				"equivalent:hash", "three:read", "three:read", "first:hash", "equivalent:equals",
+				"four:read", "four:read", "alternate:hash");
+		assertThat(output).containsExactlyInAnyOrder(
+				new ListBindingSet(List.of("k", "count"), VF.createIRI("urn:group:key"),
+						VF.createLiteral("3", XSD.INTEGER)),
+				new ListBindingSet(List.of("k", "count"), VF.createIRI("urn:group:key"),
+						VF.createLiteral("1", XSD.INTEGER)),
+				new ListBindingSet(List.of("count"), VF.createLiteral("2", XSD.INTEGER)));
+	}
+
+	private static QueryBindingSet observedGroupInput(String tag, Value firstRead, Value secondRead,
+			List<String> trace) {
+		return new QueryBindingSet() {
+			private static final long serialVersionUID = 1L;
+			private int reads;
+
+			@Override
+			public Value getValue(String name) {
+				if (!"k".equals(name)) {
+					return super.getValue(name);
+				}
+				trace.add(tag + ":read");
+				return ++reads == 2 ? secondRead : firstRead;
+			}
+		};
+	}
+
+	private static final class ObservedGroupValue extends SimpleIRI {
+		private static final long serialVersionUID = 1L;
+		private final String tag;
+		private final List<String> trace;
+
+		private ObservedGroupValue(String tag, List<String> trace) {
+			this("urn:group:key", tag, trace);
+		}
+
+		private ObservedGroupValue(String iri, String tag, List<String> trace) {
+			super(iri);
+			this.tag = tag;
+			this.trace = trace;
+		}
+
+		@Override
+		public int hashCode() {
+			trace.add(tag + ":hash");
+			return super.hashCode();
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			trace.add(tag + ":equals");
+			return super.equals(other);
+		}
+	}
+
+	@Test
+	void singleCountKeepsSeparateCollectorsAndDistinctState() {
+		IRI left = VF.createIRI("urn:count-group:left");
+		IRI right = VF.createIRI("urn:count-group:right");
+		IRI first = VF.createIRI("urn:count-value:first");
+		IRI second = VF.createIRI("urn:count-value:second");
+		List<String> names = List.of("key", "value");
+		BindingSet firstLeft = new ListBindingSet(names, left, first);
+		List<BindingSet> members = List.of(firstLeft, firstLeft, new ListBindingSet(List.of("key"), left),
+				new ListBindingSet(names, right, first), new ListBindingSet(names, right, second),
+				new ListBindingSet(List.of("key"), right));
+		assertSingleCount(members, new Count(null), left, right, "3", "3");
+		assertSingleCount(members, new Count(Var.of("value")), left, right, "2", "2");
+		assertSingleCount(members, new Count(Var.of("value"), true), left, right, "1", "2");
+		assertSingleCount(members, new Count(null, true), left, right, "2", "3");
+	}
+
+	private static void assertSingleCount(List<BindingSet> members, Count count, Value left, Value right,
+			String leftCount, String rightCount) {
+		BindingSetAssignment assignment = new BindingSetAssignment();
+		assignment.setBindingSets(members);
+		Group group = new Group(assignment, List.of("key"));
+		group.addGroupElement(new GroupElem("n", count));
+		List<BindingSet> output = new ArrayList<>();
+		try (var results = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF,
+				new DefaultCollectionFactory())) {
+			results.forEachRemaining(output::add);
+		}
+		var names = List.of("key", "n");
+		assertThat(output).containsExactlyInAnyOrder(
+				new ListBindingSet(names, left, VF.createLiteral(leftCount, XSD.INTEGER)),
+				new ListBindingSet(names, right, VF.createLiteral(rightCount, XSD.INTEGER)));
+	}
+
+	@Test
+	void singleCustomAggregateCreatesOneCollectorPerGroup() {
+		var collectorCount = new AtomicInteger();
+		var delegate = new FakeAggregateFunctionFactory();
+		var factory = new AggregateFunctionFactory() {
+			@Override
+			public String getIri() {
+				return "urn:test:aggregate:single-collector";
+			}
+
+			@Override
+			public AggregateFunction<SumCollector, Value> buildFunction(Function<BindingSet, Value> evaluationStep) {
+				return delegate.buildFunction(evaluationStep);
+			}
+
+			@Override
+			public SumCollector getCollector() {
+				collectorCount.incrementAndGet();
+				return delegate.getCollector();
+			}
+		};
+		CustomAggregateFunctionRegistry.getInstance().add(factory);
+		try {
+			IRI left = VF.createIRI("urn:aggregate-group:left");
+			IRI right = VF.createIRI("urn:aggregate-group:right");
+			var names = List.of("key", "value");
+			BindingSetAssignment assignment = new BindingSetAssignment();
+			assignment.setBindingSets(List.of(
+					new ListBindingSet(names, left, VF.createLiteral("2", XSD.INTEGER)),
+					new ListBindingSet(names, right, VF.createLiteral("9", XSD.INTEGER)),
+					new ListBindingSet(names, left, VF.createLiteral("3", XSD.INTEGER))));
+			Group group = new Group(assignment, List.of("key"));
+			group.addGroupElement(new GroupElem("sum",
+					new AggregateFunctionCall(List.of(Var.of("value")), factory.getIri(), false)));
+			List<BindingSet> output = new ArrayList<>();
+			try (var results = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF,
+					new DefaultCollectionFactory())) {
+				results.forEachRemaining(output::add);
+			}
+			var resultNames = List.of("key", "sum");
+			assertThat(output).containsExactlyInAnyOrder(
+					new ListBindingSet(resultNames, left, VF.createLiteral("5", XSD.INTEGER)),
+					new ListBindingSet(resultNames, right, VF.createLiteral("9", XSD.INTEGER)));
+			assertThat(collectorCount).hasValue(2);
+		} finally {
+			CustomAggregateFunctionRegistry.getInstance().remove(factory);
+		}
+	}
+
+	@Test
+	void aSingleGroupingKeyStillUsesTheCustomFactory() {
+		var createdKeys = new AtomicInteger();
+		var factory = new DefaultCollectionFactory() {
+			@Override
+			public BindingSetKey createBindingSetKey(BindingSet row, List<Function<BindingSet, Value>> accessors,
+					ToIntFunction<BindingSet> hash) {
+				createdKeys.incrementAndGet();
+				return super.createBindingSetKey(row, accessors, hash);
+			}
+		};
+		Group group = new Group(NONEMPTY_ASSIGNMENT, List.of("a"));
+		var output = new ArrayList<BindingSet>();
+		try (var it = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), 0, CONTEXT, VF, factory)) {
+			it.forEachRemaining(output::add);
+		}
+		assertThat(output).hasSize(9);
+		assertThat(createdKeys).hasValue(9);
 	}
 
 	@Test

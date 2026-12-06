@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.query.BindingSetTest;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,76 @@ import org.junit.jupiter.api.Test;
  * @author Jeen Broekstra
  */
 public class ListBindingSetTest extends BindingSetTest<ListBindingSet> {
+
+	@Test
+	void columnLookupPreservesFirstOccurrenceInDifferentTraversalOrders() {
+		var names = new ArrayList<>(List.of("first", "a", "b", "c", "d", "e", "f", "g", "h", "i", "first"));
+		Value[] values = new Value[names.size()];
+		values[0] = RDF.ALT;
+		values[values.length - 1] = RDF.BAG;
+		var lookup = new ListBindingSet.ColumnLookup();
+		var first = new ListBindingSet(names, values);
+		var advertised = new ArrayList<>(first.getBindingNames());
+		for (List<String> order : List.of(advertised, advertised.reversed())) {
+			lookup.select(first);
+			for (String name : order) {
+				assertEquals(first.getValue(name), lookup.getValue(new String(name)));
+			}
+		}
+		first.getBindingNames().remove("a");
+		first.getBindingNames().add("absent");
+		lookup.select(first);
+		assertNull(lookup.getValue("absent"));
+		assertEquals(RDF.ALT, lookup.getValue("first"));
+
+		var reordered = new ListBindingSet(new ArrayList<>(names.reversed()), values);
+		lookup.select(reordered);
+		for (String name : reordered.getBindingNames()) {
+			assertEquals(reordered.getValue(name), lookup.getValue(name));
+		}
+	}
+
+	@Test
+	void columnLookupHonorsCustomNameSearch() {
+		List<String> calls = new ArrayList<>();
+		List<String> names = new ArrayList<>(List.of("a", "b", "c", "d", "e", "f", "g", "h", "i")) {
+			@Override
+			public int indexOf(Object key) {
+				calls.add((String) key);
+				return super.indexOf(key);
+			}
+		};
+		var row = new ListBindingSet(names, new Value[names.size()]);
+		var lookup = new ListBindingSet.ColumnLookup();
+		lookup.select(row);
+		assertNull(lookup.getValue("i"));
+		assertNull(lookup.getValue("a"));
+		assertEquals(List.of("i", "a"), calls);
+	}
+
+	@Test
+	void columnLookupRespectsNarrowMutableViewsOfWideHeaders() {
+		var names = new ArrayList<String>(65_536);
+		for (int slot = 0; slot < 65_536; slot++) {
+			names.add("column" + slot);
+		}
+		Value[] values = new Value[names.size()];
+		var vf = SimpleValueFactory.getInstance();
+		for (int slot = 1; slot < 32; slot++) {
+			values[slot] = vf.createLiteral(slot);
+		}
+		for (int width : new int[] { 9, 32 }) {
+			var row = new ListBindingSet(names, values);
+			var advertised = row.getBindingNames();
+			advertised.clear();
+			advertised.addAll(names.subList(0, width));
+			var lookup = new ListBindingSet.ColumnLookup();
+			lookup.select(row);
+			for (String column : new ArrayList<>(advertised).reversed()) {
+				assertEquals(row.getValue(column), lookup.getValue(column));
+			}
+		}
+	}
 
 	@Override
 	protected ListBindingSet[] createTwoEqualReorderedBindingSets() {
