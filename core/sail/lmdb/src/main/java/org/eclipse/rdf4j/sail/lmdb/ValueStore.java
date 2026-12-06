@@ -961,6 +961,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * Best-effort ID-to-namespace memo, invalidated when dictionary IDs can change.
 	 */
 	private final LmdbCache<Long, String> namespaceCache;
+
+	/** Format 8 namespace tree nodes by text and ID, see {@link NamespaceNodeCache}. */
+	private final NamespaceNodeCache namespaceNodes = new NamespaceNodeCache();
+
+	/**
+	 * Nodes seen by the open writer, including its uncommitted ones; cleared when a writer starts or ends. The shared
+	 * {@link #namespaceNodes} only take entries from committed snapshots.
+	 */
+	private final NamespaceNodeCache writerNamespaceNodes = new NamespaceNodeCache();
 	/**
 	 * Best-effort namespace-to-ID memo, invalidated when dictionary IDs can change.
 	 */
@@ -4860,6 +4869,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							E(trackedCursorDelete(cursor, 0));
 							if (!owned) {
 								clearStoredHash(freedId);
+								if (idType == ValueIds.T_PTR) {
+									// A reused namespace node ID changes meaning for snapshots from this writer on.
+									namespaceNodes.clear(mdb_txn_id(txn));
+									writerNamespaceNodes.clear(mdb_txn_id(txn));
+								}
 								return value;
 							}
 						}
@@ -6097,25 +6111,27 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected byte[] getData(long id) throws IOException {
-		return readTransaction(env, (stack, txn) -> {
-			try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
-				if (overlay != null) {
-					byte[] hit = overlay.get(id);
-					if (hit != null) {
-						return hit;
-					}
+		return readTransaction(env, (stack, txn) -> getDataWithOverlay(stack, txn, id));
+	}
+
+	private byte[] getDataWithOverlay(MemoryStack stack, long txn, long id) throws IOException {
+		try (ValueOverlayRegistry.SnapshotLease overlay = borrowValueOverlay(txn)) {
+			if (overlay != null) {
+				byte[] hit = overlay.get(id);
+				if (hit != null) {
+					return hit;
 				}
 			}
-			MDBVal key = MDBVal.calloc(stack);
-			LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
-			MDBVal value = MDBVal.calloc(stack);
-			if (mdb_get(txn, dbi, key, value) != MDB_SUCCESS) {
-				return null;
-			}
-			byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
-			LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(value), bytes, bytes.length);
-			return bytes;
-		});
+		}
+		MDBVal key = MDBVal.calloc(stack);
+		LmdbUtil.setMDBValData(key, id2data(idBuffer(stack), id).flip());
+		MDBVal value = MDBVal.calloc(stack);
+		if (mdb_get(txn, dbi, key, value) != MDB_SUCCESS) {
+			return null;
+		}
+		byte[] bytes = new byte[Math.toIntExact(LmdbUtil.mdbValSize(value))];
+		LmdbUtil.copyMemoryToByteArray(LmdbUtil.mdbValDataAddress(value), bytes, bytes.length);
+		return bytes;
 	}
 
 	/**
@@ -16138,6 +16154,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		Arrays.fill(valueHashCacheHash, 0);
 		valueIDCache.clear();
 		namespaceCache.clear();
+		namespaceNodes.clear();
 		namespaceIDCache.clear();
 		writerNamespaceIDCache.clear();
 		commonVocabulary.clear();
@@ -17017,9 +17034,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/**
 	 * Result of a read-only walk: either the node of the whole namespace, or the number of nodes an insert must create
-	 * (a possible split node plus the new chain).
+	 * (a possible split node plus the new chain) and where the walk stopped: below {@code parent} at {@code position},
+	 * with {@code splitEdge} set when the text diverges inside that child's label. {@code writer} tells whether the
+	 * walk ran in the writer's own transaction, so that the writer can resume from where it stopped.
 	 */
-	private record NamespaceWalk(long nodeId, int missingNodes) {
+	private record NamespaceWalk(long nodeId, int missingNodes, long parent, int position, NamespaceEdge splitEdge,
+			boolean writer) {
+
+		static NamespaceWalk found(long nodeId) {
+			return new NamespaceWalk(nodeId, 0, NamespaceTrie.ROOT_ID, 0, null, false);
+		}
 	}
 
 	/**
@@ -17037,58 +17061,82 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (lookup != null) {
 					lookup.captureScope(txn);
 				}
-				return walkNamespaceTree(stack, txn, namespace, 0, namespace.length);
+				NamespaceWalk result = walkNamespaceTree(stack, txn, namespace, 0, namespace.length);
+				if (create && result.nodeId() == LmdbValue.UNKNOWN_ID) {
+					reserveNamespaceNodeCapacity(stack, txn, result.missingNodes());
+				}
+				return result;
 			});
 			if (walk.nodeId() != LmdbValue.UNKNOWN_ID || !create) {
 				return walk.nodeId();
 			}
-			readTransaction(env, (stack, txn) -> {
-				reserveNamespaceNodeCapacity(stack, txn, walk.missingNodes());
-				return null;
-			});
 			long[] ids = new long[walk.missingNodes()];
 			for (int i = 0; i < ids.length; i++) {
 				ids[i] = nextId(NAMESPACE_NODE_VALUE);
 			}
-			return writeTransaction((stack, writeTxn) -> insertNamespaceNode(stack, writeTxn, namespace, ids));
+			return writeTransaction((stack, writeTxn) -> insertNamespaceNode(stack, writeTxn, namespace, ids,
+					walk.writer() && isWriteTransactionOwner() ? walk : null));
 		} finally {
 			leaveStandaloneValueWriter(admitted);
 		}
 	}
 
-	/** Read-only lookup of {@code text[from..end)}; never writes. */
+	/**
+	 * Read-only lookup of {@code text[from..end)}; never writes. Starts from the deepest cached node that is confirmed
+	 * in {@code txn}, and caches the nodes it passes.
+	 */
 	private NamespaceWalk walkNamespaceTree(MemoryStack frame, long txn, byte[] text, int from, int end)
 			throws IOException {
 		try (MemoryStack stack = frame.push()) {
+			long snapshot = mdb_txn_id(txn);
+			// An uncommitted writer admits only to its own cache: a rollback could discard its nodes.
+			NamespaceNodeCache admitTo = txn == writeTxn ? writerNamespaceNodes : namespaceNodes;
+			NamespaceNodeCache.PrefixHit exact = cachedNamespaceExact(stack, txn, snapshot, text, from, end);
+			if (exact != null) {
+				return NamespaceWalk.found(exact.id());
+			}
+			NamespaceNodeCache.PrefixHit start = cachedNamespaceBranch(stack, txn, snapshot, text, from, end);
 			PointerBuffer cursorHandle = stack.mallocPointer(1);
 			E(mdb_cursor_open(txn, namespaceEdgesDbi, cursorHandle));
 			long cursor = cursorHandle.get(0);
 			try {
 				NamespaceEdge edge = new NamespaceEdge();
-				long parent = NamespaceTrie.ROOT_ID;
-				int position = from;
+				long parent = start == null ? NamespaceTrie.ROOT_ID : start.id();
+				int position = start == null ? from : start.end();
 				while (position < end) {
 					if (!findNamespaceEdge(stack, txn, cursor, parent, text, position, end, edge)) {
-						return new NamespaceWalk(LmdbValue.UNKNOWN_ID, namespaceChainNodes(text, position, end));
+						return new NamespaceWalk(LmdbValue.UNKNOWN_ID, namespaceChainNodes(text, position, end), parent,
+								position, null, txn == writeTxn);
 					}
 					if (!isLabelPrefix(edge, text, position, end)) {
 						int shared = NamespaceTrie.sharedTokenPrefix(edge.label, 0, edge.labelLength, text, position,
 								end);
 						return new NamespaceWalk(LmdbValue.UNKNOWN_ID,
-								1 + namespaceChainNodes(text, position + shared, end));
+								1 + namespaceChainNodes(text, position + shared, end), parent, position, edge,
+								txn == writeTxn);
 					}
+					byte[] edgeKey = NamespaceTrie.edgeKey(parent, edge.label, 0, edge.labelLength);
 					parent = edge.childId;
 					position += edge.labelLength;
+					if (position < end) {
+						admitTo.admitBranch(snapshot, text, from, position, parent, edgeKey);
+					} else {
+						admitTo.admitExact(snapshot, text, from, position, parent, edgeKey);
+					}
 				}
-				return new NamespaceWalk(parent, 0);
+				return NamespaceWalk.found(parent);
 			} finally {
 				mdb_cursor_close(cursor);
 			}
 		}
 	}
 
-	/** Applies an insert inside the writer, using IDs allocated beforehand. Unused IDs are left as gaps. */
-	private long insertNamespaceNode(MemoryStack frame, long writeTxn, byte[] text, long[] ids) throws IOException {
+	/**
+	 * Applies an insert inside the writer, using IDs allocated beforehand. Unused IDs are left as gaps. A walk that ran
+	 * in this writer's transaction is resumed where it stopped: no other writer can have changed the tree since.
+	 */
+	private long insertNamespaceNode(MemoryStack frame, long writeTxn, byte[] text, long[] ids, NamespaceWalk resume)
+			throws IOException {
 		try (MemoryStack stack = frame.push()) {
 			PointerBuffer cursorHandle = stack.mallocPointer(1);
 			E(mdb_cursor_open(writeTxn, namespaceEdgesDbi, cursorHandle));
@@ -17096,10 +17144,30 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try {
 				NamespaceEdge edge = new NamespaceEdge();
 				int nextId = 0;
-				long parent = NamespaceTrie.ROOT_ID;
-				int position = 0;
+				long parent;
+				int position;
+				boolean resumed = resume != null;
+				if (resumed) {
+					parent = resume.parent();
+					position = resume.position();
+				} else {
+					NamespaceNodeCache.PrefixHit start = cachedNamespaceBranch(stack, writeTxn, mdb_txn_id(writeTxn),
+							text, 0, text.length);
+					parent = start == null ? NamespaceTrie.ROOT_ID : start.id();
+					position = start == null ? 0 : start.end();
+				}
 				while (position < text.length) {
-					if (!findNamespaceEdge(stack, writeTxn, cursor, parent, text, position, text.length, edge)) {
+					boolean found;
+					if (resumed) {
+						resumed = false;
+						found = resume.splitEdge() != null;
+						if (found) {
+							edge = resume.splitEdge();
+						}
+					} else {
+						found = findNamespaceEdge(stack, writeTxn, cursor, parent, text, position, text.length, edge);
+					}
+					if (!found) {
 						while (position < text.length) {
 							int labelEnd = NamespaceTrie.packLabelEnd(text, position, text.length);
 							long child = takeNamespaceId(ids, nextId++);
@@ -17130,6 +17198,64 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			} finally {
 				mdb_cursor_close(cursor);
 			}
+		}
+	}
+
+	/** Upper bound of token boundaries tried against the branch cache. */
+	private static final int MAX_CACHED_NAMESPACE_BOUNDARIES = 64;
+
+	/** The deepest cached branch node for a proper prefix of {@code text[from..end)} that {@code txn} confirms. */
+	private NamespaceNodeCache.PrefixHit cachedNamespaceBranch(MemoryStack stack, long txn, long snapshot, byte[] text,
+			int from, int end) throws IOException {
+		int[] boundaries = new int[MAX_CACHED_NAMESPACE_BOUNDARIES];
+		int count = 0;
+		for (int position = NamespaceTrie.nextTokenEnd(text, from, end); position < end
+				&& count < boundaries.length; position = NamespaceTrie.nextTokenEnd(text, position, end)) {
+			boundaries[count++] = position;
+		}
+		if (count == 0) {
+			return null;
+		}
+		NamespaceNodeCache.PrefixHit hit = null;
+		if (txn == writeTxn) {
+			hit = usableNamespaceHit(stack, txn,
+					writerNamespaceNodes.longestBranch(snapshot, text, from, boundaries, count));
+		}
+		NamespaceNodeCache.PrefixHit shared = usableNamespaceHit(stack, txn,
+				namespaceNodes.longestBranch(snapshot, text, from, boundaries, count));
+		return hit == null || shared != null && shared.end() > hit.end() ? shared : hit;
+	}
+
+	/** The cached node whose text is all of {@code text[from..end)}, if {@code txn} may use it. */
+	private NamespaceNodeCache.PrefixHit cachedNamespaceExact(MemoryStack stack, long txn, long snapshot, byte[] text,
+			int from, int end) throws IOException {
+		if (txn == writeTxn) {
+			NamespaceNodeCache.PrefixHit hit = usableNamespaceHit(stack, txn,
+					writerNamespaceNodes.exact(snapshot, text, from, end));
+			if (hit != null) {
+				return hit;
+			}
+		}
+		return usableNamespaceHit(stack, txn, namespaceNodes.exact(snapshot, text, from, end));
+	}
+
+	private NamespaceNodeCache.PrefixHit usableNamespaceHit(MemoryStack stack, long txn,
+			NamespaceNodeCache.PrefixHit hit) throws IOException {
+		return hit != null && (!hit.needsConfirmation() || confirmNamespaceEdge(stack, txn, hit)) ? hit : null;
+	}
+
+	/** Whether the cached node's edge still maps to its ID in {@code txn}, which proves the node is live there. */
+	private boolean confirmNamespaceEdge(MemoryStack frame, long txn, NamespaceNodeCache.PrefixHit hit)
+			throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			MDBVal key = MDBVal.malloc(stack).mv_data(stack.bytes(hit.edgeKey()));
+			MDBVal value = MDBVal.malloc(stack);
+			int rc = mdb_get(txn, namespaceEdgesDbi, key, value);
+			if (rc == MDB_NOTFOUND) {
+				return false;
+			}
+			E(rc);
+			return readNamespaceEdgeValue(value) == hit.id();
 		}
 	}
 
@@ -17259,6 +17385,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		} catch (IllegalArgumentException malformed) {
 			throw new IOException("Malformed namespace node record for ID " + id, malformed);
 		}
+		long writerSnapshot = mdb_txn_id(writeTxn);
+		if (namespaceNodes.minimumSnapshot() < writerSnapshot) {
+			// Cached entries may name this node; snapshots that still see it must not admit or use them.
+			namespaceNodes.clear(writerSnapshot);
+		}
+		writerNamespaceNodes.clear();
 		byte[] label = new byte[node.labelLength()];
 		record.get(node.labelOffset(), label);
 		deleteNamespaceEdge(stack, writeTxn, node.parentId(), label, 0, label.length);
@@ -17295,7 +17427,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Full text of a node, read inside {@code txn} without shared caches (used by snapshot readers).
+	 * Full namespace text of a namespace record read inside {@code txn} (used by snapshot readers).
 	 *
 	 * @return the text, or {@code null} if a record of the chain is missing
 	 */
@@ -17303,40 +17435,64 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (record[0] != NAMESPACE_NODE_VALUE) {
 			return data2namespace(record);
 		}
-		List<byte[]> chain = new ArrayList<>();
+		return namespaceNodeText(MemoryStack.stackGet(), txn, mdb_txn_id(txn), record);
+	}
+
+	/**
+	 * Full text of a node record: its labels up to the root or to the first ancestor whose text is cached. Caches the
+	 * text of every ancestor read; the node's own text is left to the caller's caches.
+	 *
+	 * @return the text, or {@code null} if a record of the chain is missing
+	 */
+	private String namespaceNodeText(MemoryStack stack, long txn, long snapshot, byte[] record) throws IOException {
+		List<byte[]> labels = new ArrayList<>();
+		List<Long> ids = new ArrayList<>();
+		String text = "";
 		byte[] current = record;
-		int length = 0;
+		long currentId = NamespaceTrie.ROOT_ID;
 		while (true) {
 			NamespaceTrie.NodeRecord node = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(current));
-			chain.add(Arrays.copyOfRange(current, node.labelOffset(), node.labelOffset() + node.labelLength()));
-			length += node.labelLength();
-			if (node.parentId() == NamespaceTrie.ROOT_ID) {
+			labels.add(Arrays.copyOfRange(current, node.labelOffset(), node.labelOffset() + node.labelLength()));
+			ids.add(currentId);
+			long parent = node.parentId();
+			if (parent == NamespaceTrie.ROOT_ID) {
 				break;
 			}
-			current = getData(txn, node.parentId());
+			String cached = txn == writeTxn ? writerNamespaceNodes.text(snapshot, parent) : null;
+			if (cached == null) {
+				cached = namespaceNodes.text(snapshot, parent);
+			}
+			if (cached != null) {
+				text = cached;
+				break;
+			}
+			current = getData(stack, txn, parent);
 			if (current == null || current.length == 0 || current[0] != NAMESPACE_NODE_VALUE) {
 				return null;
 			}
+			currentId = parent;
 		}
-		byte[] text = new byte[length];
-		int position = 0;
-		for (int i = chain.size() - 1; i >= 0; i--) {
-			byte[] label = chain.get(i);
-			System.arraycopy(label, 0, text, position, label.length);
-			position += label.length;
+		NamespaceNodeCache admitTo = txn == writeTxn ? writerNamespaceNodes : namespaceNodes;
+		for (int i = labels.size() - 1; i >= 0; i--) {
+			text = text.concat(new String(labels.get(i), StandardCharsets.UTF_8));
+			if (i > 0) {
+				admitTo.admitText(snapshot, ids.get(i), text);
+			}
 		}
-		return new String(text, StandardCharsets.UTF_8);
+		return text;
 	}
 
-	/** Full text of a node record, resolving its parent through the shared namespace cache. */
-	private String nodeNamespace(byte[] record) throws IOException {
-		NamespaceTrie.NodeRecord node = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(record));
-		String label = new String(record, node.labelOffset(), node.labelLength(), StandardCharsets.UTF_8);
-		if (node.parentId() == NamespaceTrie.ROOT_ID) {
-			return label;
-		}
-		String parent = getNamespace(node.parentId());
-		return parent == null ? null : parent.concat(label);
+	/** Full text of a namespace ID read in one transaction, or {@code null} if it has no record. */
+	private String readNamespace(long id) throws IOException {
+		return readTransaction(env, (stack, txn) -> {
+			byte[] record = getDataWithOverlay(stack, txn, id);
+			if (record == null) {
+				return null;
+			}
+			return record.length > 0 && record[0] == NAMESPACE_NODE_VALUE
+					? namespaceNodeText(stack, txn, mdb_txn_id(txn), record)
+					: data2namespace(record);
+		});
 	}
 
 	/** Namespace text of a namespace ID, for evaluation code that decodes stored IRIs directly. */
@@ -17489,6 +17645,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void clearTransactionValueCaches() {
+		writerNamespaceNodes.clear();
 		transactionValueIds.clear();
 		transactionNamespaceIds.clear();
 	}
@@ -17507,14 +17664,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		String namespace = namespaceCache.get(cacheID);
 
 		if (namespace == null) {
-			byte[] namespaceData = getData(id);
-			if (namespaceData != null) {
-				namespace = namespaceData.length > 0 && namespaceData[0] == NAMESPACE_NODE_VALUE
-						? nodeNamespace(namespaceData)
-						: data2namespace(namespaceData);
-				if (namespace != null) {
-					namespaceCache.admit(cacheID, namespace);
-				}
+			if (format.usesHierarchicalNamespaces()) {
+				namespace = readNamespace(id);
+			} else {
+				byte[] namespaceData = getData(id);
+				namespace = namespaceData == null ? null : data2namespace(namespaceData);
+			}
+			if (namespace != null) {
+				namespaceCache.admit(cacheID, namespace);
 			}
 		}
 

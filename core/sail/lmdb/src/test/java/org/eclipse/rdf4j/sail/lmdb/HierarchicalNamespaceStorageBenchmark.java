@@ -33,9 +33,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.zip.GZIPInputStream;
@@ -56,11 +58,12 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.lmdb.MDBStat;
 
 /**
- * GH-6565 milestone 6: dictionary size, insert throughput and cold-cache lookup and decode throughput of format 7
- * (flat namespace records) against format 8 (namespace prefix tree), through the regular ValueStore write path.
+ * GH-6565 milestone 6: dictionary size, insert throughput and cold-cache lookup and decode throughput of format 7 (flat
+ * namespace records) against format 8 (namespace prefix tree), through the regular ValueStore write path.
  * <p>
- * Arguments: {@code output.csv [warmups=1] [repetitions=3]}. Java dictionary caches are cold for lookup and decode
- * (each phase reopens the store); the OS page cache is not cleared.
+ * Arguments: {@code output.csv [warmups=1] [repetitions=3] [datasets=all] [formats=7,8]}, where datasets is a
+ * comma-separated list of dataset names. Java dictionary caches are cold for lookup and decode (each phase reopens the
+ * store); the OS page cache is not cleared.
  */
 public final class HierarchicalNamespaceStorageBenchmark {
 
@@ -73,8 +76,13 @@ public final class HierarchicalNamespaceStorageBenchmark {
 	private record Dataset(String name, List<IRI> iris) {
 	}
 
+	@FunctionalInterface
+	private interface DatasetSource {
+		Dataset create() throws IOException;
+	}
+
 	private record Result(long dictionaryBytes, long mainBytes, long edgeBytes, long namespaceRecords,
-			long insertNanos, long lookupNanos, long decodeNanos) {
+			long mainEntries, long mainLeafPages, long insertNanos, long lookupNanos, long decodeNanos) {
 	}
 
 	public static void main(String[] args) throws Exception {
@@ -84,25 +92,40 @@ public final class HierarchicalNamespaceStorageBenchmark {
 		Path output = Path.of(args[0]).toAbsolutePath();
 		int warmups = args.length > 1 ? Integer.parseInt(args[1]) : 1;
 		int repetitions = args.length > 2 ? Integer.parseInt(args[2]) : 3;
+		Set<String> selected = args.length > 3 && !args[3].equals("all") ? Set.of(args[3].split(",")) : null;
+		List<Integer> selectedFormats = args.length > 4
+				? Arrays.stream(args[4].split(",")).map(Integer::valueOf).toList()
+				: List.of(7, 8);
 		Files.createDirectories(output.getParent());
-		List<Dataset> datasets = List.of(uniquePaths(), sharedFanOut(), flatVocabularies(), longSegments(),
-				fromResource("datagovbe", "benchmarkFiles/datagovbe-valid.ttl", false),
-				fromResource("bsbm-100", "benchmarkFiles/bsbm-100.ttl.gz", true));
+		Map<String, DatasetSource> sources = new LinkedHashMap<>();
+		sources.put("unique-path", HierarchicalNamespaceStorageBenchmark::uniquePaths);
+		sources.put("fan-out-10", HierarchicalNamespaceStorageBenchmark::sharedFanOut);
+		sources.put("flat-vocab", HierarchicalNamespaceStorageBenchmark::flatVocabularies);
+		sources.put("long-segm", HierarchicalNamespaceStorageBenchmark::longSegments);
+		sources.put("datagovbe", () -> fromResource("datagovbe", "benchmarkFiles/datagovbe-valid.ttl", false));
+		sources.put("bsbm-100", () -> fromResource("bsbm-100", "benchmarkFiles/bsbm-100.ttl.gz", true));
+		List<Dataset> datasets = new ArrayList<>();
+		for (Map.Entry<String, DatasetSource> source : sources.entrySet()) {
+			if (selected == null || selected.contains(source.getKey())) {
+				datasets.add(source.getValue().create());
+			}
+		}
 		try (BufferedWriter writer = Files.newBufferedWriter(output)) {
 			writer.write("dataset,iris,format,iteration,dictionary_bytes,main_bytes,edge_bytes,namespace_records,"
-					+ "insert_iris_per_s,lookup_iris_per_s,decode_iris_per_s");
+					+ "main_entries,main_leaf_pages,insert_iris_per_s,lookup_iris_per_s,decode_iris_per_s");
 			writer.newLine();
 			for (Dataset dataset : datasets) {
 				for (int iteration = -warmups; iteration < repetitions; iteration++) {
-					List<Integer> formats = new ArrayList<>(List.of(7, 8));
+					List<Integer> formats = new ArrayList<>(selectedFormats);
 					Collections.shuffle(formats, new Random(6565L + iteration));
 					for (int format : formats) {
 						Result result = run(dataset, format, iteration);
 						if (iteration >= 0) {
 							int n = dataset.iris().size();
-							writer.write(String.format(Locale.ROOT, "%s,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f",
+							writer.write(String.format(Locale.ROOT, "%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f",
 									dataset.name(), n, format, iteration, result.dictionaryBytes(),
 									result.mainBytes(), result.edgeBytes(), result.namespaceRecords(),
+									result.mainEntries(), result.mainLeafPages(),
 									perSecond(n, result.insertNanos()), perSecond(n, result.lookupNanos()),
 									perSecond(n, result.decodeNanos())));
 							writer.newLine();
@@ -179,13 +202,17 @@ public final class HierarchicalNamespaceStorageBenchmark {
 			}
 
 			long[] sizes = databaseBytes(values);
-			return new Result(sizes[0] + sizes[1] + sizes[2], sizes[0], sizes[1], sizes[3], insert, lookup, decode);
+			return new Result(sizes[0] + sizes[1] + sizes[2], sizes[0], sizes[1], sizes[3], sizes[4], sizes[5], insert,
+					lookup, decode);
 		} finally {
 			FileUtil.deleteDir(directory.toFile());
 		}
 	}
 
-	/** Bytes of the main, ns_edges and ref_counts databases, and the number of namespace records. */
+	/**
+	 * Bytes of the main, ns_edges and ref_counts databases, the number of namespace records, and the main database's
+	 * entries and leaf pages.
+	 */
 	private static long[] databaseBytes(Path values) throws IOException {
 		long env = 0L;
 		try (MemoryStack stack = stackPush()) {
@@ -198,10 +225,12 @@ public final class HierarchicalNamespaceStorageBenchmark {
 			long txn = pointer.get(0);
 			try {
 				MDBStat stat = MDBStat.malloc(stack);
-				long[] result = new long[4];
+				long[] result = new long[6];
 				IntBuffer handle = stack.mallocInt(1);
 				LmdbUtil.E(mdb_dbi_open(txn, (CharSequence) null, 0, handle));
 				result[0] = pages(txn, handle.get(0), stat);
+				result[4] = stat.ms_entries();
+				result[5] = stat.ms_leaf_pages();
 				int rc = mdb_dbi_open(txn, ValueStore.NAMESPACE_EDGES_DATABASE, 0, handle);
 				if (rc != MDB_NOTFOUND) {
 					LmdbUtil.E(rc);
