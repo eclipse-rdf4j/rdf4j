@@ -3843,7 +3843,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IllegalStateException("ValueStore startup initialization is incomplete");
 		}
 		termIndexMaintenanceReady = true;
-		txnManager.setReaderRetirementListener(this::signalTermIndexMaintenance);
+		txnManager.setReaderRetirementListener(this::signalTermIndexCleanupOnReaderRetirement);
 		startTermIndexMaintenanceWorker();
 	}
 
@@ -3933,6 +3933,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		Consumer<String> observer = termIndexMaintenanceObserver;
 		if (observer != null) {
 			observer.accept(phase);
+		}
+	}
+
+	private void signalTermIndexCleanupOnReaderRetirement() {
+		TermIndexBuild build = termIndexBuild;
+		// Cleanup is the only maintenance phase that can wait for a reader to retire.
+		if (build != null && build.phase() == TermIndexBuild.CLEANUP) {
+			signalTermIndexMaintenance();
 		}
 	}
 
