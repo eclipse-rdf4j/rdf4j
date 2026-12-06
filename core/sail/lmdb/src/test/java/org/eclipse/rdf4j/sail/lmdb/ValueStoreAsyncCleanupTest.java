@@ -26,7 +26,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
-import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,8 +37,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
@@ -436,21 +433,19 @@ class ValueStoreAsyncCleanupTest {
 
 	@Test
 	void observingProducerIdentityAdmissionDoesNotWaitForNativePublication(@TempDir Path directory) throws Exception {
-		try (ClosingValueStore values = new ClosingValueStore(directory, config(true));
+		ValueAssociationGate publication = new ValueAssociationGate();
+		try (ClosingValueStore values = new ClosingValueStore(directory, config(true), publication);
 				var executor = Executors.newSingleThreadExecutor()) {
-			Field field = ValueStore.class.getDeclaredField("associationGate");
-			field.setAccessible(true);
-			Lock publication = ((ReentrantReadWriteLock) field.get(values)).writeLock();
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
 			Future<?> publisher = executor.submit(() -> {
-				publication.lock();
+				publication.write();
 				try {
 					entered.countDown();
 					assertTrue(release.await(10, TimeUnit.SECONDS));
 					return null;
 				} finally {
-					publication.unlock();
+					publication.unlockWrite();
 				}
 			});
 			try {
@@ -513,7 +508,12 @@ class ValueStoreAsyncCleanupTest {
 
 	private static final class ClosingValueStore extends ValueStore implements AutoCloseable {
 		private ClosingValueStore(Path directory, LmdbStoreConfig config) throws IOException {
-			super(new File(directory.toFile(), "values"), config);
+			this(directory, config, new ValueAssociationGate());
+		}
+
+		private ClosingValueStore(Path directory, LmdbStoreConfig config, ValueAssociationGate publication)
+				throws IOException {
+			super(new File(directory.toFile(), "values"), config, publication);
 			completeStoreInitialization(ids -> {
 				// This fixture contains dictionary records and no statements.
 			});
