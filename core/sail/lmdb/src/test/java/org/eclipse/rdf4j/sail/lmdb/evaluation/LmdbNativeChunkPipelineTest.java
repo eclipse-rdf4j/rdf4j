@@ -375,6 +375,9 @@ public class LmdbNativeChunkPipelineTest {
 		System.setProperty("rdf4j.lmdb.chunkPipeline.merge.enabled", "false");
 		String previousParallel = System.getProperty("rdf4j.lmdb.parallel.enabled");
 		System.setProperty("rdf4j.lmdb.parallel.enabled", "false");
+		// The stages are the patterns in the order they are written: the marker rows at the root, then graph g2.
+		String previousSeed = System.getProperty("rdf4j.optimizer.lmdb.seedJoinOrder");
+		System.setProperty("rdf4j.optimizer.lmdb.seedJoinOrder", "false");
 		File multiDir = new File(dataDir, "sip-multikey");
 		SailRepository multi = new SailRepository(chunkPipelineStore(multiDir));
 		try {
@@ -440,6 +443,7 @@ public class LmdbNativeChunkPipelineTest {
 			} finally {
 				restoreProperty("rdf4j.lmdb.chunkPipeline.merge.enabled", previousMerge);
 				restoreProperty("rdf4j.lmdb.parallel.enabled", previousParallel);
+				restoreProperty("rdf4j.optimizer.lmdb.seedJoinOrder", previousSeed);
 			}
 		}
 	}

@@ -187,9 +187,18 @@ class LmdbAdjacencyPlannerEvidenceTest {
 						"an already-retained unavailable view must not inherit a newer index generation");
 				assertEquals(4L, adjacencyObjectDomain(store, predicate).orElseThrow());
 				TupleExpr revised = optimized(connection, query);
-				assertEquals("USE_AND_REFRESH", revised.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
-						() -> "new same-snapshot adjacency evidence must refresh the cached plan: "
-								+ cacheState(revised, store));
+				if ("INCOMPLETE_AUTO_EFFORT"
+						.equals(hot.getStringMetricPlanned("optimizer.planCacheSearchCompletion"))) {
+					// A plan its search was stopped at is kept for the evidence it was made with, and planned again.
+					assertFalse(
+							Boolean.parseBoolean(revised.getStringMetricPlanned("optimizer.pipelinePlanCacheHit")),
+							() -> "new same-snapshot adjacency evidence must replace a plan the search was stopped at: "
+									+ cacheState(revised, store));
+				} else {
+					assertEquals("USE_AND_REFRESH", revised.getStringMetricPlanned("optimizer.planCacheLookupOutcome"),
+							() -> "new same-snapshot adjacency evidence must refresh the cached plan: "
+									+ cacheState(revised, store));
+				}
 				TupleExpr refreshed = LmdbPlannerAwait.awaitDetachedPlanRefreshPlan(() -> optimized(connection, query));
 				assertEquals("USE", refreshed.getStringMetricPlanned("optimizer.planCacheLookupOutcome"));
 				boolean stoppedForEffort = "INCOMPLETE_AUTO_EFFORT".equals(

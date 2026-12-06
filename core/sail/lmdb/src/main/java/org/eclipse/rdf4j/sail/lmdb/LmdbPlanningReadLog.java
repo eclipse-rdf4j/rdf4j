@@ -327,6 +327,25 @@ final class LmdbPlanningReadLog {
 		}
 	}
 
+	/**
+	 * Runs a computation whose reads are not conditions of the plan: what it reads may change without the plan becoming
+	 * a different one to have made. Nothing it reads is recorded. A per-scope cache entry it computes carries no stamp,
+	 * so a recorded read of that entry later in the same slice is rechecked ({@link #predatesSlice}).
+	 */
+	static void unrecorded(Runnable computation) {
+		Recorder recorder = RECORDER.get();
+		if (recorder == null) {
+			computation.run();
+			return;
+		}
+		recorder.suspended++;
+		try {
+			computation.run();
+		} finally {
+			recorder.suspended--;
+		}
+	}
+
 	/** Whether a read made now on this thread is recorded; owners check it before computing a guard version. */
 	static boolean recording() {
 		return active() != null;

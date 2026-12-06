@@ -90,6 +90,8 @@ class LmdbNativeDomainRootHashQuoteTest {
 	@BeforeEach
 	void configure() throws Exception {
 		set(NATIVE, "true");
+		// The scenario is the probe pattern at the root and the build pattern under it, as the query is written.
+		set("rdf4j.optimizer.lmdb.seedJoinOrder", "false");
 		set(LmdbNativeJaninoCodegen.ENABLED_PROPERTY, "false");
 		set(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "true");
 		set("rdf4j.lmdb.janinoCodegen.hashJoin", "true");

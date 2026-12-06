@@ -731,6 +731,10 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 		}
 		optimizers.add(new LmdbFilterSimplifierOptimizer(invocationStatistics, executionSnapshotEpoch.isPresent()));
 		optimizers.add(new LmdbFilterHoistOptimizer());
+		if (LmdbSeedJoinOrderOptimizer.enabled()) {
+			// The search prices the tree it is given first, and a stopped search returns that plan.
+			optimizers.add(new LmdbSeedJoinOrderOptimizer(invocationStatistics));
+		}
 		if (nativeEngine) {
 			// Price the canonical operator. Rewriting after selection can discard a priced physical access
 			// inside the star path while retaining the estimate for a plan that will never execute.

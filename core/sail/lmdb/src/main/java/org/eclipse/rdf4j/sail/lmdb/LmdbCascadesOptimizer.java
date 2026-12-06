@@ -1103,6 +1103,11 @@ final class LmdbCascadesOptimizer implements QueryOptimizer {
 		});
 	}
 
+	/** Whether the search is configured to run until it has priced every plan, however long that takes. */
+	static boolean exactSearchConfigured() {
+		return configuredMode() == Mode.EXACT;
+	}
+
 	private static Mode configuredMode() {
 		String configured = System.getProperty(MODE_PROPERTY, "auto").trim().toLowerCase(Locale.ROOT);
 		return switch (configured) {
