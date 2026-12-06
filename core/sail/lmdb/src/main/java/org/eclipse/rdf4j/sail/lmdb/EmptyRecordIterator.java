@@ -13,15 +13,42 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 
 @Experimental
 @InternalUseOnly
 public final class EmptyRecordIterator implements RecordIterator {
 
 	@InternalUseOnly
-	public static final EmptyRecordIterator INSTANCE = new EmptyRecordIterator();
+	public static final EmptyRecordIterator INSTANCE = new EmptyRecordIterator("",
+			IndexReportingIterator.PREFIX_NOT_REPORTED);
+	static final EmptyRecordIterator NO_INDEX_LOOKUP = new EmptyRecordIterator("",
+			IndexReportingIterator.NO_INDEX_LOOKUPS);
+	private static final EmptyRecordIterator OUTGOING_ROW_MISS = new EmptyRecordIterator(
+			LmdbDirectAdjacencyRootIterator.INDEX_NAME, 2);
+	private static final EmptyRecordIterator INCOMING_ROW_MISS = new EmptyRecordIterator(
+			LmdbDirectAdjacencyRootIterator.INCOMING_INDEX_NAME, 2);
 
-	private EmptyRecordIterator() {
+	private final String indexName;
+	private final int prefix;
+
+	private EmptyRecordIterator(String indexName, int prefix) {
+		this.indexName = indexName;
+		this.prefix = prefix;
+	}
+
+	static EmptyRecordIterator directRowMiss(boolean bySubject) {
+		return bySubject ? OUTGOING_ROW_MISS : INCOMING_ROW_MISS;
+	}
+
+	@Override
+	public String getIndexNameActual() {
+		return indexName;
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return prefix;
 	}
 
 	@Override
