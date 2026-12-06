@@ -16,6 +16,7 @@ import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * elapsed time of the local clock value (PostgreSQL {@code date_bin} semantics). The result keeps the datatype and
  * timezone of the input.
  */
+@InternalUseOnly
 public class DateBin extends DateTimeFunction {
 
 	private static final LocalDateTime DEFAULT_ORIGIN = LocalDateTime.of(2000, 1, 1, 0, 0);

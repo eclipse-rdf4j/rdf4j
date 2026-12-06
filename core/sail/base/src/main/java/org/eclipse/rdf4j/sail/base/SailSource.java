@@ -88,6 +88,7 @@ public interface SailSource extends SailClosable {
 	/**
 	 * A dataset-admission scope that indicates whether its owner is responsible for retrying the complete acquisition.
 	 */
+	@InternalUseOnly
 	interface DatasetAcquisition extends SailClosable {
 		/**
 		 * @return {@code true} if closing this scope also unwinds the outermost acquisition
@@ -113,6 +114,7 @@ public interface SailSource extends SailClosable {
 	 * A publication scope that can be explicitly aborted when work performed inside it fails. Composite sources must
 	 * mark the shared scope before closing it so an earlier child cannot be committed after a later child fails.
 	 */
+	@InternalUseOnly
 	interface PublicationScope extends SailClosable {
 		/** Marks the entire publication as failed. */
 		void fail();
@@ -217,6 +219,7 @@ public interface SailSource extends SailClosable {
 	/**
 	 * Signals that the entire dataset acquisition must be retried after its owning admission scope has closed.
 	 */
+	@InternalUseOnly
 	final class RetryableDatasetAcquisitionException extends SailException {
 		private static final long serialVersionUID = 1L;
 
@@ -225,11 +228,13 @@ public interface SailSource extends SailClosable {
 		}
 	}
 
+	@InternalUseOnly
 	static boolean isOutermostDatasetAcquisition(SailClosable scope) {
 		return !(scope instanceof DatasetAcquisition acquisition) || acquisition.isOutermost();
 	}
 
 	/** Marks a publication scope as failed when the supplied scope supports coordinated rollback. */
+	@InternalUseOnly
 	static void failPublication(SailClosable scope) {
 		if (scope instanceof PublicationScope publication) {
 			publication.fail();
@@ -464,6 +469,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that releases any resources reserved for this acquisition
 	 * @throws SailException if the requested view cannot be acquired
 	 */
+	@InternalUseOnly
 	default SailClosable beginDatasetAcquisition(IsolationLevel level) throws SailException {
 		return DatasetAcquisition.wrap(() -> {
 		}, true);
@@ -477,6 +483,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that completes the publication when closed
 	 * @throws SailException if publication cannot be started
 	 */
+	@InternalUseOnly
 	default SailClosable beginPublication() throws SailException {
 		return () -> {
 		};
@@ -503,6 +510,7 @@ public interface SailSource extends SailClosable {
 	 * @return a publication scope, or {@code null} when publication is currently unavailable
 	 * @throws SailException if publication cannot be started for another reason
 	 */
+	@InternalUseOnly
 	default SailClosable tryBeginPublication() throws SailException {
 		return () -> {
 		};
@@ -522,6 +530,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that releases the prepared-write reservation
 	 * @throws SailException if the reservation cannot be acquired
 	 */
+	@InternalUseOnly
 	default SailClosable beginPreparedWrite() throws SailException {
 		return () -> {
 		};
@@ -542,12 +551,14 @@ public interface SailSource extends SailClosable {
 	 * @return a scope retained until the write is published or abandoned
 	 * @throws SailException if the preflight cannot be established
 	 */
+	@InternalUseOnly
 	default SailClosable beginWritePreflight(List<Statement> approvedStatements) throws SailException {
 		return () -> {
 		};
 	}
 
 	/** Starts preflight with the complete logical write snapshot. */
+	@InternalUseOnly
 	default SailClosable beginWritePreflight(WritePreflight writePreflight) throws SailException {
 		return beginWritePreflight(writePreflight.statements());
 	}
@@ -563,6 +574,7 @@ public interface SailSource extends SailClosable {
 	 *
 	 * @return {@code true} if a prepared write reservation is needed
 	 */
+	@InternalUseOnly
 	default boolean hasPendingWriteChanges() {
 		return false;
 	}
@@ -576,6 +588,7 @@ public interface SailSource extends SailClosable {
 	 * @param dataset the dataset to check
 	 * @return {@code true} if the dataset is current
 	 */
+	@InternalUseOnly
 	default boolean isSnapshotCurrent(SailDataset dataset) {
 		return dataset.isSnapshotCurrent();
 	}

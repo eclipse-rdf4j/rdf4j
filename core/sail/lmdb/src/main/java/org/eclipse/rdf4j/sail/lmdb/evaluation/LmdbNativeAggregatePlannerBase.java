@@ -1188,8 +1188,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 
 	static AggKind aggKindOf(AggregateOperator op) {
 		if (op instanceof org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) {
-			// CUSTOM only when a registry resolves the IRI; an unresolvable call stays an island, where the
-			// generic engine raises its "Unknown aggregate function" query error
+			// The generic group evaluator handles the per-group expression error for an unregistered IRI.
 			String iri = ((org.eclipse.rdf4j.query.algebra.AggregateFunctionCall) op).getIRI();
 			boolean resolvable = org.eclipse.rdf4j.query.parser.sparql.aggregate.CustomAggregateFunctionRegistry
 					.getInstance()

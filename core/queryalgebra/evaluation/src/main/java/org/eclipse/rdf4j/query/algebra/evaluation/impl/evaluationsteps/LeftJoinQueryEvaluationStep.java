@@ -24,13 +24,13 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.Difference;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.values.ScopedQueryValueEvaluationStep;
@@ -81,6 +81,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		return supply(strategy, leftJoin, context, null);
 	}
 
+	@InternalUseOnly
 	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
 			QueryEvaluationContext context, Function<Value, Value> capturer) {
 		return supply(strategy, leftJoin, context, capturer, null, null);
@@ -298,9 +299,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		QueryValueEvaluationStep condition;
 		try {
 			condition = scopedOccurrence(strategy.precompile(leftJoin.getCondition(), context), context);
-		} catch (QueryEvaluationException e) {
-			// A condition that fails to compile can never be true, so the OPTIONAL never matches (as in
-			// FilterIterator).
+		} catch (ValueExprEvaluationException e) {
 			condition = new QueryValueEvaluationStep.ConstantQueryValueEvaluationStep(BooleanLiteral.FALSE);
 		}
 		// Like the ordinary OPTIONAL path, the condition only sees the operands' bindings; incoming bindings of other

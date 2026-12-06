@@ -234,8 +234,8 @@ final class RepositoryValueIteration<T>
 			if (arraySnapshotLayout == null || !arraySnapshotLayout.matches(array)) {
 				arraySnapshotLayout = new ResultSnapshotLayout(array);
 			}
-			snapshot = arraySnapshotLayout.snapshot(array);
-			flatValues = snapshot == null ? null : arraySnapshotLayout.snapshotValues();
+			snapshot = arraySnapshotLayout.snapshotForResult(array);
+			flatValues = snapshot == null ? null : arraySnapshotLayout.resultValues();
 		} else if (!captured && extractor == SailResultValueExtractor.BINDING_SETS && sourceRow != null
 				&& sourceRow.getClass() == MapBindingSet.class) {
 			// A row that is still a compact projection is copied by sharing the projection it never writes.

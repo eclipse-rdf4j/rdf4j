@@ -15,6 +15,8 @@ package org.eclipse.rdf4j.query.parser.sparql.ast;
 
 import java.util.List;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public class ASTUpdateContainer extends ASTOperationContainer {
 
 	private String sourceString;
@@ -22,20 +24,22 @@ public class ASTUpdateContainer extends ASTOperationContainer {
 	private List<String> turtleDirectives = List.of();
 
 	/** Raw body offset for the dedicated DATA grammar entrypoint, excluding leading SPARQL directives. */
+	@InternalUseOnly
 	public int getDataBlockBodyStartOffset() {
 		return dataBlockBodyStartOffset;
 	}
 
-	public void setDataBlockBodyStartOffset(int offset) {
+	void setDataBlockBodyStartOffset(int offset) {
 		dataBlockBodyStartOffset = offset;
 	}
 
 	/** Original Turtle directive spellings, retained for the configured case-sensitivity check. */
+	@InternalUseOnly
 	public List<String> getTurtleDirectives() {
 		return turtleDirectives;
 	}
 
-	public void setTurtleDirectives(List<String> directives) {
+	void setTurtleDirectives(List<String> directives) {
 		turtleDirectives = List.copyOf(directives);
 	}
 

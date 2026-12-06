@@ -135,6 +135,7 @@ public class TupleExprs {
 	}
 
 	/** The direct-SELECT exemption used when preparing an RDF4J LATERAL caller scope. */
+	@InternalUseOnly
 	public static boolean preservesDirectSubSelectBindings(TupleExpr rightArg, Set<String> newInputNames) {
 		TupleExpr node = rightArg;
 		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
@@ -144,6 +145,7 @@ public class TupleExprs {
 	}
 
 	/** Projection source names, before any output alias, determine lexical LATERAL visibility. */
+	@InternalUseOnly
 	public static boolean projectsSourceName(ProjectionElemList elements, String name) {
 		return elements.getElements().stream().anyMatch(element -> element.getName().equals(name));
 	}
@@ -152,6 +154,7 @@ public class TupleExprs {
 	 * Whether a local operand contains a GRAPH boundary and therefore must receive invocation input rather than a
 	 * sibling's produced bindings. Remote SERVICE bodies have their own scope and are not inspected.
 	 */
+	@InternalUseOnly
 	public static boolean containsGraphBoundary(TupleExpr expression) {
 		if (expression instanceof Graph) {
 			return true;
@@ -168,6 +171,7 @@ public class TupleExprs {
 	}
 
 	/** Identifies operands whose own scope must not receive bindings produced by an ordinary join sibling. */
+	@InternalUseOnly
 	public static boolean requiresIndependentEvaluation(TupleExpr expression) {
 		// SERVICE is a parameterized remote call. Its endpoint input remains in the caller's evaluator frame.
 		return !(expression instanceof Service)
@@ -216,6 +220,7 @@ public class TupleExprs {
 	 * @param element an Extension element
 	 * @return whether the element is an executed assignment rather than an aggregate placeholder
 	 */
+	@InternalUseOnly
 	public static boolean isEvaluatedExtensionElement(ExtensionElem element) {
 		return !(element.getExpr() instanceof AggregateOperator);
 	}
@@ -271,6 +276,7 @@ public class TupleExprs {
 	 * @param analysis  invocation-local binding analysis rooted at its containing query expression
 	 * @return whether sibling binding pushdown must stop before this expression
 	 */
+	@InternalUseOnly
 	public static boolean containsResultSetModifier(TupleExpr tupleExpr,
 			QueryAlgebraBindingAnalysis analysis) {
 		return containsResultSetModifier(tupleExpr, analysis.rootContext());
@@ -283,6 +289,7 @@ public class TupleExprs {
 	 * @param input     the input visible before evaluating the expression
 	 * @return whether sibling binding pushdown must stop before this expression
 	 */
+	@InternalUseOnly
 	public static boolean containsResultSetModifier(TupleExpr tupleExpr,
 			QueryAlgebraBindingAnalysis.ReadOnlyContext input) {
 		QueryAlgebraBindingAnalysis scopedAnalysis = QueryAlgebraBindingAnalysis

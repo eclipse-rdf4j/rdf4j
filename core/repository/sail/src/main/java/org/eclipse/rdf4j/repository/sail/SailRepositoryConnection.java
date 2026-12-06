@@ -706,7 +706,7 @@ public class SailRepositoryConnection extends AbstractRepositoryConnection imple
 	}
 
 	/** Preserves the original repository-result conversion hook after preparing its typed source. */
-	protected <E> RepositoryResult<E> createRepositoryResult(CloseableIteration<? extends E> sailIter,
+	<E> RepositoryResult<E> createRepositoryResult(CloseableIteration<? extends E> sailIter,
 			SailResultValueExtractor<E> extractor) {
 		CloseableIteration<? extends E> exposed = sailIter;
 		try {

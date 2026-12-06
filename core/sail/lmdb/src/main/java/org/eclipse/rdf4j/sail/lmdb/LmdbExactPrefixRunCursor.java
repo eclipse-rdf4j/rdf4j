@@ -19,7 +19,7 @@ import java.util.function.BooleanSupplier;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactPrefixCursor;
-import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ReadView;
 
 /** Exact ordinary-index groups borrowing one pinned transaction and its validated page mapping. */
@@ -36,10 +36,14 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 	private final byte[] rangeLower;
 	private final byte[] rangeUpper;
 	private final long[] quad = new long[4];
+	// Keep the last delivered key intact until a replacement has been read and decoded successfully.
+	private PrefixRunBuffer lastRun = new PrefixRunBuffer();
+	private PrefixRunBuffer nextRun = new PrefixRunBuffer();
 	private ExactPrefixCursor cursor;
 	private byte[] lower;
 	private byte[] stop;
 	private byte[] afterCurrent;
+	private byte[] pendingSuccessor;
 	private boolean terminalPrefix;
 	private boolean closed;
 	private long rowCount;
@@ -105,19 +109,21 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 	}
 
 	private boolean advance() throws IOException {
-		PrefixRun run = cursor.next();
-		if (run == null) {
+		if (!cursor.nextInto(nextRun)) {
 			closePinned();
 			return false;
 		}
-		index.keyToQuad(ByteBuffer.wrap(run.representativeKey()), quad);
-		rowCount = countRunRows ? run.entries() : 1L;
-		ByteBuffer key = ByteBuffer.wrap(run.representativeKey());
-		for (int i = 0; i < plan.prefixLength(); i++) {
-			Varint.skipUnsigned(key);
-		}
-		afterCurrent = successor(Arrays.copyOf(run.representativeKey(), key.position()));
-		terminalPrefix = afterCurrent == null;
+		ByteBuffer representative = nextRun.key();
+		index.keyToQuad(representative, quad);
+		byte[] key = representative.array();
+		rowCount = countRunRows ? nextRun.entries() : 1L;
+		// Only a prefix of all 0xff bytes has no successor. Sequential pulls otherwise need no resume key.
+		terminalPrefix = key[0] == (byte) 0xff && successorIndex(key, encodedPrefixLength(key)) < 0;
+		pendingSuccessor = terminalPrefix ? null : key;
+		afterCurrent = null;
+		PrefixRunBuffer reusable = lastRun;
+		lastRun = nextRun;
+		nextRun = reusable;
 		emitted++;
 		if (countRunRows) {
 			counted = Math.addExact(counted, rowCount);
@@ -144,7 +150,7 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 			return false;
 		}
 		byte[] target = encodePrefix(prefixValues);
-		target = maximum(target, maximum(rangeLower, afterCurrent));
+		target = maximum(target, maximum(rangeLower, afterCurrent()));
 		if (lower == null || Arrays.compareUnsigned(target, lower) > 0) {
 			lower = target;
 			long stamp = pin();
@@ -164,7 +170,7 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 			return;
 		}
 		stop = prefixValues == null ? null : encodePrefix(prefixValues);
-		lower = maximum(lower, afterCurrent);
+		lower = maximum(lower, afterCurrent());
 		long stamp;
 		try {
 			stamp = pin();
@@ -283,14 +289,42 @@ final class LmdbExactPrefixRunCursor implements LmdbPrefixRunCursor {
 
 	/** The exclusive bytewise end of every key starting with this prefix; null denotes no upper bound. */
 	static byte[] successor(byte[] prefix) {
-		for (int i = prefix.length - 1; i >= 0; i--) {
+		return successor(prefix, prefix.length);
+	}
+
+	private byte[] afterCurrent() {
+		if (pendingSuccessor != null) {
+			afterCurrent = successor(pendingSuccessor, encodedPrefixLength(pendingSuccessor));
+			pendingSuccessor = null;
+		}
+		return afterCurrent;
+	}
+
+	private int encodedPrefixLength(byte[] key) {
+		int length = 0;
+		for (int i = 0; i < plan.prefixLength(); i++) {
+			length += Varint.firstToLength(key[length]);
+		}
+		return length;
+	}
+
+	private static byte[] successor(byte[] key, int length) {
+		int index = successorIndex(key, length);
+		if (index < 0) {
+			return null;
+		}
+		byte[] successor = Arrays.copyOf(key, index + 1);
+		successor[index]++;
+		return successor;
+	}
+
+	private static int successorIndex(byte[] prefix, int length) {
+		for (int i = length - 1; i >= 0; i--) {
 			if ((prefix[i] & 0xff) != 0xff) {
-				byte[] successor = Arrays.copyOf(prefix, i + 1);
-				successor[i]++;
-				return successor;
+				return i;
 			}
 		}
-		return null;
+		return -1;
 	}
 
 	static byte[] maximum(byte[] first, byte[] second) {

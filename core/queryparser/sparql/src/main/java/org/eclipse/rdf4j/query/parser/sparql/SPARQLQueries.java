@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.model.Namespace;
 import org.eclipse.rdf4j.model.TripleTerm;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Literals;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MalformedQueryException;
 import org.eclipse.rdf4j.query.QueryParseOptions;
@@ -77,6 +78,7 @@ import org.eclipse.rdf4j.query.parser.sparql.ast.TokenMgrError;
 public class SPARQLQueries {
 
 	/** Source pieces suitable for emitting an update without turning fresh DATA syntax into fixed values. */
+	@InternalUseOnly
 	public record DataBlockParts(String prologue, String body) {
 	}
 
@@ -85,6 +87,7 @@ public class SPARQLQueries {
 	 * inside the body, where the DATA parser supports their sequential scope; they are never emitted as a SPARQL
 	 * request prologue. No RDF values or ordinary blank nodes are materialized by this operation.
 	 */
+	@InternalUseOnly
 	public static DataBlockParts splitDataBlock(String source) {
 		Objects.requireNonNull(source);
 		try {
@@ -101,6 +104,7 @@ public class SPARQLQueries {
 	 * Initializes lexical reference ownership for a SERVICE created outside the SPARQL parser. The actual request
 	 * syntax determines ownership; a real external binding never acquires lexical ownership from an equal ID.
 	 */
+	@InternalUseOnly
 	public static void initializeServiceReferences(Service service) {
 		Objects.requireNonNull(service);
 		if (service.isBNodeReferenceMetadataInitialized()) {
@@ -154,6 +158,7 @@ public class SPARQLQueries {
 	 * @throws UnsupportedOperationException if the binding semantics cannot safely be serialized
 	 * @throws MalformedQueryException       if the input is not a SPARQL query
 	 */
+	@InternalUseOnly
 	public static String withQueryBindings(String query, BindingSet bindings) {
 		return QueryBindingRewriter.rewrite(query, bindings);
 	}
@@ -167,6 +172,7 @@ public class SPARQLQueries {
 	 * @throws UnsupportedOperationException if the requested binding scope or a value cannot safely be serialized
 	 * @throws MalformedQueryException       if the input is not a SPARQL query
 	 */
+	@InternalUseOnly
 	public static String withInitialBindings(String query, BindingSet bindings) {
 		return withInitialBindings(query, bindings, false, false);
 	}
@@ -494,6 +500,10 @@ public class SPARQLQueries {
 	}
 
 	static void appendBindingValue(Value value, StringBuilder result) {
+		appendBindingValue(value, result, false);
+	}
+
+	static void appendBindingValue(Value value, StringBuilder result, boolean omitStringDatatype) {
 		if (value instanceof RemoteBNode) {
 			throw unsupportedBindings("remote blank node requires a verified canonical mapping");
 		} else if (value instanceof BNode blank) {
@@ -511,7 +521,7 @@ public class SPARQLQueries {
 				if (literal.getBaseDirection() != Literal.BaseDirection.NONE) {
 					result.append("--").append(literal.getBaseDirection().name().toLowerCase(Locale.ROOT));
 				}
-			} else {
+			} else if (!omitStringDatatype || !XSD.STRING.equals(literal.getDatatype())) {
 				result.append("^^");
 				appendBindingIRI(literal.getDatatype(), result);
 			}
