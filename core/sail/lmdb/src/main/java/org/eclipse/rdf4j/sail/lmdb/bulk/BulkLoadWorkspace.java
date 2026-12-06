@@ -215,7 +215,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		} catch (NumberFormatException failure) {
 			throw new IOException("Invalid LMDB bulk-load store format: " + encoded, failure);
 		}
-		if (!Integer.toString(version).equals(encoded) || !LmdbStoreFormat.isSupportedModernVersion(version)) {
+		if (!Integer.toString(version).equals(encoded) || !LmdbStoreFormat.isSupportedBulkVersion(version)) {
 			throw new IOException("Unsupported LMDB bulk-load store format: " + encoded);
 		}
 		return version;

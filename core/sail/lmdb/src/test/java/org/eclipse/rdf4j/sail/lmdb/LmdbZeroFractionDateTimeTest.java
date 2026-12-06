@@ -195,11 +195,11 @@ class LmdbZeroFractionDateTimeTest {
 
 	@Test
 	void futureStoreVersionIsRejectedBeforeReadingValues() {
-		new StoreProperties(directory).setVersion("8").save();
+		new StoreProperties(directory).setVersion("9").save();
 		LmdbStore store = new LmdbStore(directory, config());
 		try (var cleanup = LmdbTestUtil.onClose(store::shutDown)) {
 			assertThatThrownBy(store::init).isInstanceOf(SailException.class)
-					.hasStackTraceContaining("supported persisted formats are 2 and 7");
+					.hasStackTraceContaining("supported persisted formats are 2, 7 and 8");
 		}
 	}
 

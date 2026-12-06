@@ -84,6 +84,14 @@ public final class LmdbStoreFormat {
 		return version == LEGACY_VERSION || isSupportedModernVersion(version);
 	}
 
+	/**
+	 * Formats the native bulk loader can generate and resume. Format 8 joins once the loader builds the namespace
+	 * prefix tree (GH-6565 milestone 5).
+	 */
+	public static boolean isSupportedBulkVersion(int version) {
+		return version == CANONICAL_IRI_VERSION;
+	}
+
 	public static boolean isSupportedModernVersion(int version) {
 		return version == CANONICAL_IRI_VERSION || version == HIERARCHICAL_NAMESPACE_VERSION;
 	}

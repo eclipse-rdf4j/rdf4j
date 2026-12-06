@@ -581,7 +581,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** Tests the same fresh-dictionary eligibility without claiming a session or mutating dictionary state. */
 	boolean canStartFreshValueSession() throws IOException {
-		if (format.isLegacy() || freeIdsAvailable || !hasTrustedReferenceCounts()) {
+		// Fresh sessions assign namespace IDs without dictionary lookups and write flat namespace records, so the
+		// format 8 prefix tree (and the initial run import that depends on a fresh session) uses the regular path.
+		if (format.isLegacy() || format.usesHierarchicalNamespaces() || freeIdsAvailable
+				|| !hasTrustedReferenceCounts()) {
 			return false;
 		}
 		return readTransaction(env, (stack, txn) -> {
@@ -677,6 +680,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private static final byte NAMESPACE_VALUE = ValueStoreRecordCodec.NAMESPACE_VALUE;
 
+	private static final byte NAMESPACE_NODE_VALUE = ValueStoreRecordCodec.NAMESPACE_NODE_VALUE;
+
 	private static final byte ID_KEY = ValueStoreRecordCodec.ID_KEY;
 
 	private static final byte HASH_KEY = ValueStoreRecordCodec.HASH_KEY;
@@ -723,6 +728,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private long mainOverflowPages;
 		private long referencePuts;
 		private long referenceEntryBytes;
+		private long namespaceEdgePuts;
+		private long namespaceEdgeEntryBytes;
 		private long tripleRecords;
 		private long tripleEntryBytes;
 		private long unusedPuts;
@@ -779,6 +786,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 		private void addReference() {
 			addReference(MAX_ID_KEY_BYTES, MAX_UNSIGNED_ID_BYTES);
+		}
+
+		private void addNamespaceEdge(long keyLength, long valueLength) {
+			namespaceEdgePuts = add(namespaceEdgePuts, 1L);
+			namespaceEdgeEntryBytes = add(namespaceEdgeEntryBytes, leafEntryBytes(keyLength, valueLength));
 		}
 
 		private void addReference(long keyLength, long valueLength) {
@@ -4890,7 +4902,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		case URI_VALUE -> ValueIds.T_URI;
 		case BNODE_VALUE -> ValueIds.T_BNODE;
 		case LITERAL_VALUE -> ValueIds.T_LITERAL;
-		case NAMESPACE_VALUE -> ValueIds.T_PTR;
+		case NAMESPACE_VALUE, NAMESPACE_NODE_VALUE -> ValueIds.T_PTR;
 		case TRIPLE_VALUE -> ValueIds.T_TRIPLE;
 		default -> throw new IllegalArgumentException("Unexpected value type: " + valueType);
 		};
@@ -8252,7 +8264,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private long preparedValueReservation(MemoryStack stack, long txn, PreparedValueFootprint footprint)
 			throws IOException {
-		if (footprint.mainPuts == 0L && footprint.referencePuts == 0L && footprint.tripleRecords == 0L
+		if (footprint.mainPuts == 0L && footprint.referencePuts == 0L && footprint.namespaceEdgePuts == 0L
+				&& footprint.tripleRecords == 0L
 				&& footprint.unusedPuts == 0L && footprint.freePuts == 0L && footprint.retiredByIdPuts == 0L
 				&& footprint.retiredSequencePuts == 0L) {
 			return 0L;
@@ -8267,6 +8280,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					footprint.referencePuts, footprint.referenceEntryBytes, 0L);
 			pages = add(pages, references.pages());
 			replaceablePages = add(replaceablePages, references.replaceablePages());
+		}
+		if (footprint.namespaceEdgePuts > 0L) {
+			PreparedDatabaseReservation edges = preparedDatabaseReservation(txn, namespaceEdgesDbi, stat,
+					footprint.namespaceEdgePuts, footprint.namespaceEdgeEntryBytes, 0L);
+			pages = add(pages, edges.pages());
+			replaceablePages = add(replaceablePages, edges.replaceablePages());
 		}
 		if (footprint.tripleRecords > 0L) {
 			for (TripleIndex index : termWriteIndexes) {
@@ -10938,7 +10957,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private byte[] uri2data(ReadSnapshot snapshot, long txn, SnapshotIRI uri) throws IOException {
-		long nsID = findId(snapshot, txn, uri.namespaceData());
+		long nsID;
+		if (format.usesHierarchicalNamespaces()) {
+			if (snapshot != null) {
+				snapshot.ensureValid();
+			}
+			try (MemoryStack stack = stackPush()) {
+				nsID = walkNamespaceTree(stack, txn, uri.namespaceData(), 1, uri.namespaceData().length).nodeId();
+			}
+		} else {
+			nsID = findId(snapshot, txn, uri.namespaceData());
+		}
 		if (nsID == LmdbValue.UNKNOWN_ID) {
 			return null;
 		}
@@ -16587,7 +16616,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (namespaceData == null) {
 			return null;
 		}
-		String namespace = data2namespace(namespaceData);
+		String namespace = namespaceTextInTransaction(txn, namespaceData);
+		if (namespace == null) {
+			return null;
+		}
 		String localName = new String(data, bb.position(), bb.remaining(), StandardCharsets.UTF_8);
 		if (value == null) {
 			return new LmdbIRI(snapshot.completedRevision(), namespace, localName, id);
@@ -16832,11 +16864,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		byte[] namespaceBytes = namespace.getBytes(StandardCharsets.UTF_8);
-		byte[] namespaceData = new byte[namespaceBytes.length + 1];
-		namespaceData[0] = NAMESPACE_VALUE;
-		System.arraycopy(namespaceBytes, 0, namespaceData, 1, namespaceBytes.length);
-
-		long id = findId(namespaceData, create, CoreDatatype.NONE, lookup);
+		long id;
+		if (format.usesHierarchicalNamespaces()) {
+			id = findNamespaceNode(namespaceBytes, create, lookup);
+		} else {
+			byte[] namespaceData = new byte[namespaceBytes.length + 1];
+			namespaceData[0] = NAMESPACE_VALUE;
+			System.arraycopy(namespaceBytes, 0, namespaceData, 1, namespaceBytes.length);
+			id = findId(namespaceData, create, CoreDatatype.NONE, lookup);
+		}
 		if (id != LmdbValue.UNKNOWN_ID) {
 			if (isWriteTransactionOwner() && transactionNamespaceIds.size() < transactionValueCacheLimit) {
 				transactionNamespaceIds.put(namespace, id);
@@ -16852,6 +16888,330 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 
 		return id;
+	}
+
+	/*-------------------------------------------------------------*
+	 * Format 8 namespace prefix tree (GH-6565), see NamespaceTrie *
+	 *-------------------------------------------------------------*/
+
+	/** The child edge found for one token: the child's ID and a copy of its label. */
+	private static final class NamespaceEdge {
+		private final byte[] label = new byte[NamespaceTrie.MAX_LABEL_BYTES];
+		private int labelLength;
+		private long childId;
+	}
+
+	/**
+	 * Result of a read-only walk: either the node of the whole namespace, or the number of nodes an insert must create
+	 * (a possible split node plus the new chain).
+	 */
+	private record NamespaceWalk(long nodeId, int missingNodes) {
+	}
+
+	/**
+	 * Finds, or with {@code create} inserts, the tree node whose full text is {@code namespace}. Insertion walks the
+	 * tree read-only, reserves capacity and allocates the IDs it needs, then walks again inside the writer and applies
+	 * the change. An edge split rewrites only the split node's own records, so every existing node keeps its ID.
+	 */
+	private long findNamespaceNode(byte[] namespace, boolean create, ValueLookupContext lookup) throws IOException {
+		if (create) {
+			checkLookupRecordsAvailable();
+		}
+		boolean admitted = create && enterStandaloneValueWriter();
+		try {
+			NamespaceWalk walk = readTransaction(env, (stack, txn) -> {
+				if (lookup != null) {
+					lookup.captureScope(txn);
+				}
+				return walkNamespaceTree(stack, txn, namespace, 0, namespace.length);
+			});
+			if (walk.nodeId() != LmdbValue.UNKNOWN_ID || !create) {
+				return walk.nodeId();
+			}
+			readTransaction(env, (stack, txn) -> {
+				reserveNamespaceNodeCapacity(stack, txn, walk.missingNodes());
+				return null;
+			});
+			long[] ids = new long[walk.missingNodes()];
+			for (int i = 0; i < ids.length; i++) {
+				ids[i] = nextId(NAMESPACE_NODE_VALUE);
+			}
+			return writeTransaction((stack, writeTxn) -> insertNamespaceNode(stack, writeTxn, namespace, ids));
+		} finally {
+			leaveStandaloneValueWriter(admitted);
+		}
+	}
+
+	/** Read-only lookup of {@code text[from..end)}; never writes. */
+	private NamespaceWalk walkNamespaceTree(MemoryStack frame, long txn, byte[] text, int from, int end)
+			throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			PointerBuffer cursorHandle = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn, namespaceEdgesDbi, cursorHandle));
+			long cursor = cursorHandle.get(0);
+			try {
+				NamespaceEdge edge = new NamespaceEdge();
+				long parent = NamespaceTrie.ROOT_ID;
+				int position = from;
+				while (position < end) {
+					if (!findNamespaceEdge(stack, txn, cursor, parent, text, position, end, edge)) {
+						return new NamespaceWalk(LmdbValue.UNKNOWN_ID, namespaceChainNodes(text, position, end));
+					}
+					if (!isLabelPrefix(edge, text, position, end)) {
+						int shared = NamespaceTrie.sharedTokenPrefix(edge.label, 0, edge.labelLength, text, position,
+								end);
+						return new NamespaceWalk(LmdbValue.UNKNOWN_ID,
+								1 + namespaceChainNodes(text, position + shared, end));
+					}
+					parent = edge.childId;
+					position += edge.labelLength;
+				}
+				return new NamespaceWalk(parent, 0);
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+	}
+
+	/** Applies an insert inside the writer, using IDs allocated beforehand. Unused IDs are left as gaps. */
+	private long insertNamespaceNode(MemoryStack frame, long writeTxn, byte[] text, long[] ids) throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			PointerBuffer cursorHandle = stack.mallocPointer(1);
+			E(mdb_cursor_open(writeTxn, namespaceEdgesDbi, cursorHandle));
+			long cursor = cursorHandle.get(0);
+			try {
+				NamespaceEdge edge = new NamespaceEdge();
+				int nextId = 0;
+				long parent = NamespaceTrie.ROOT_ID;
+				int position = 0;
+				while (position < text.length) {
+					if (!findNamespaceEdge(stack, writeTxn, cursor, parent, text, position, text.length, edge)) {
+						while (position < text.length) {
+							int labelEnd = NamespaceTrie.packLabelEnd(text, position, text.length);
+							long child = takeNamespaceId(ids, nextId++);
+							putNamespaceNode(stack, writeTxn, child, parent, text, position, labelEnd);
+							parent = child;
+							position = labelEnd;
+						}
+						break;
+					}
+					if (isLabelPrefix(edge, text, position, text.length)) {
+						parent = edge.childId;
+						position += edge.labelLength;
+						continue;
+					}
+					// Edge split: a new middle node takes the shared tokens; the child keeps its ID below it.
+					int shared = NamespaceTrie.sharedTokenPrefix(edge.label, 0, edge.labelLength, text, position,
+							text.length);
+					long middle = takeNamespaceId(ids, nextId++);
+					deleteNamespaceEdge(stack, writeTxn, parent, edge.label, 0, edge.labelLength);
+					putNamespaceNode(stack, writeTxn, middle, parent, edge.label, 0, shared);
+					// The child moves from parent to middle: parent's count is unchanged, middle gains one child.
+					rewriteNamespaceNode(stack, writeTxn, edge.childId, middle, edge.label, shared,
+							edge.labelLength);
+					parent = middle;
+					position += shared;
+				}
+				return parent;
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+	}
+
+	private static long takeNamespaceId(long[] ids, int index) {
+		if (index >= ids.length) {
+			throw new IllegalStateException("Namespace tree changed between planning and applying an insert");
+		}
+		return ids[index];
+	}
+
+	private static int namespaceChainNodes(byte[] text, int from, int end) {
+		int nodes = 0;
+		for (int position = from; position < end; position = NamespaceTrie.packLabelEnd(text, position, end)) {
+			nodes++;
+		}
+		return nodes;
+	}
+
+	private static boolean isLabelPrefix(NamespaceEdge edge, byte[] text, int position, int end) {
+		return edge.labelLength <= end - position
+				&& Arrays.equals(edge.label, 0, edge.labelLength, text, position, position + edge.labelLength);
+	}
+
+	/**
+	 * Finds the child of {@code parent} whose label starts with the first token of {@code text[position..end)}. An open
+	 * token can only be a whole label, so it is looked up exactly. Otherwise children whose keys start with the token's
+	 * bytes are scanned until one has a first token of exactly that length.
+	 */
+	private boolean findNamespaceEdge(MemoryStack frame, long txn, long cursor, long parent, byte[] text, int position,
+			int end, NamespaceEdge edge) throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			int tokenEnd = NamespaceTrie.nextTokenEnd(text, position, end);
+			int tokenLength = tokenEnd - position;
+			ByteBuffer searchKey = stack.malloc(NamespaceTrie.MAX_EDGE_KEY_BYTES);
+			NamespaceTrie.putEdgeKey(searchKey, parent, text, position, tokenEnd);
+			searchKey.flip();
+			int prefixLength = searchKey.remaining();
+			MDBVal key = MDBVal.malloc(stack).mv_data(searchKey);
+			MDBVal value = MDBVal.malloc(stack);
+			if (NamespaceTrie.isOpenToken(text, position, tokenEnd, end)) {
+				int rc = mdb_get(txn, namespaceEdgesDbi, key, value);
+				if (rc == MDB_NOTFOUND) {
+					return false;
+				}
+				E(rc);
+				System.arraycopy(text, position, edge.label, 0, tokenLength);
+				edge.labelLength = tokenLength;
+				edge.childId = readNamespaceEdgeValue(value);
+				return true;
+			}
+			int rc = mdb_cursor_get(cursor, key, value, MDB_SET_RANGE);
+			while (rc == MDB_SUCCESS) {
+				ByteBuffer candidate = key.mv_data();
+				if (candidate.remaining() < prefixLength
+						|| compareRegion(candidate, candidate.position(), searchKey, 0, prefixLength) != 0) {
+					return false;
+				}
+				int labelOffset = NamespaceTrie.edgeKeyLabelOffset(candidate);
+				int labelLength = candidate.limit() - labelOffset;
+				if (labelLength < 1 || labelLength > NamespaceTrie.MAX_LABEL_BYTES) {
+					throw new IOException("Malformed namespace edge key below node " + parent);
+				}
+				candidate.get(labelOffset, edge.label, 0, labelLength);
+				if (NamespaceTrie.nextTokenEnd(edge.label, 0, labelLength) == tokenLength) {
+					edge.labelLength = labelLength;
+					edge.childId = readNamespaceEdgeValue(value);
+					return true;
+				}
+				rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
+			}
+			if (rc != MDB_NOTFOUND) {
+				E(rc);
+			}
+			return false;
+		}
+	}
+
+	private static long readNamespaceEdgeValue(MDBVal value) throws IOException {
+		ByteBuffer encoded = value.mv_data();
+		if (!encoded.hasRemaining()) {
+			throw new IOException("Empty namespace edge value");
+		}
+		return Varint.readUnsigned(encoded, encoded.position());
+	}
+
+	/** Writes a new node's forward record and edge, and counts it as a child of its parent. */
+	private void putNamespaceNode(MemoryStack frame, long writeTxn, long id, long parent, byte[] text, int from,
+			int end) throws IOException {
+		writeNamespaceNode(frame, writeTxn, id, parent, text, from, end);
+		if (parent != NamespaceTrie.ROOT_ID) {
+			incrementRefCount(frame, writeTxn, parent);
+		}
+	}
+
+	/** Moves an existing node below a new parent with a shorter label; its ID, text and IRI references stay. */
+	private void rewriteNamespaceNode(MemoryStack frame, long writeTxn, long id, long parent, byte[] label, int from,
+			int end) throws IOException {
+		writeNamespaceNode(frame, writeTxn, id, parent, label, from, end);
+		incrementRefCount(frame, writeTxn, parent);
+	}
+
+	private void writeNamespaceNode(MemoryStack frame, long writeTxn, long id, long parent, byte[] text, int from,
+			int end) throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			byte[] record = NamespaceTrie.nodeRecord(parent, text, from, end);
+			MDBVal idVal = MDBVal.malloc(stack).mv_data(id2data(idBuffer(stack), id).flip());
+			MDBVal recordVal = MDBVal.malloc(stack).mv_data(stack.bytes(record));
+			E(mdb_put(writeTxn, dbi, idVal, recordVal, 0));
+
+			ByteBuffer edgeKey = stack.malloc(NamespaceTrie.MAX_EDGE_KEY_BYTES);
+			NamespaceTrie.putEdgeKey(edgeKey, parent, text, from, end);
+			ByteBuffer edgeValue = stack.malloc(MAX_UNSIGNED_ID_BYTES);
+			Varint.writeUnsigned(edgeValue, id);
+			MDBVal keyVal = MDBVal.malloc(stack).mv_data(edgeKey.flip());
+			MDBVal valueVal = MDBVal.malloc(stack).mv_data(edgeValue.flip());
+			E(mdb_put(writeTxn, namespaceEdgesDbi, keyVal, valueVal, 0));
+			recordCompressedValueChange(id);
+		}
+	}
+
+	private void deleteNamespaceEdge(MemoryStack frame, long writeTxn, long parent, byte[] label, int from, int end)
+			throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			ByteBuffer edgeKey = stack.malloc(NamespaceTrie.MAX_EDGE_KEY_BYTES);
+			NamespaceTrie.putEdgeKey(edgeKey, parent, label, from, end);
+			MDBVal keyVal = MDBVal.malloc(stack).mv_data(edgeKey.flip());
+			E(trackedDelete(writeTxn, namespaceEdgesDbi, keyVal, null));
+		}
+	}
+
+	private void reserveNamespaceNodeCapacity(MemoryStack stack, long txn, int nodes) throws IOException {
+		if (!autoGrow || nodes == 0) {
+			return;
+		}
+		PreparedValueFootprint footprint = new PreparedValueFootprint();
+		long recordBytes = 1L + MAX_UNSIGNED_ID_BYTES + NamespaceTrie.MAX_LABEL_BYTES;
+		// One extra node covers the rewrite of a split child's forward record and edge.
+		for (int i = 0; i <= nodes; i++) {
+			footprint.addMainEntry(MAX_ID_KEY_BYTES, recordBytes);
+			footprint.addNamespaceEdge(NamespaceTrie.MAX_EDGE_KEY_BYTES, MAX_UNSIGNED_ID_BYTES);
+			footprint.addReference();
+		}
+		addNextIdFootprint(footprint);
+		addPendingRefCountFootprint(footprint);
+		resizeForAllocation(txn, preparedValueReservation(stack, txn, footprint));
+	}
+
+	/**
+	 * Full text of a node, read inside {@code txn} without shared caches (used by snapshot readers).
+	 *
+	 * @return the text, or {@code null} if a record of the chain is missing
+	 */
+	private String namespaceTextInTransaction(long txn, byte[] record) throws IOException {
+		if (record[0] != NAMESPACE_NODE_VALUE) {
+			return data2namespace(record);
+		}
+		List<byte[]> chain = new ArrayList<>();
+		byte[] current = record;
+		int length = 0;
+		while (true) {
+			NamespaceTrie.NodeRecord node = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(current));
+			chain.add(Arrays.copyOfRange(current, node.labelOffset(), node.labelOffset() + node.labelLength()));
+			length += node.labelLength();
+			if (node.parentId() == NamespaceTrie.ROOT_ID) {
+				break;
+			}
+			current = getData(txn, node.parentId());
+			if (current == null || current.length == 0 || current[0] != NAMESPACE_NODE_VALUE) {
+				return null;
+			}
+		}
+		byte[] text = new byte[length];
+		int position = 0;
+		for (int i = chain.size() - 1; i >= 0; i--) {
+			byte[] label = chain.get(i);
+			System.arraycopy(label, 0, text, position, label.length);
+			position += label.length;
+		}
+		return new String(text, StandardCharsets.UTF_8);
+	}
+
+	/** Full text of a node record, resolving its parent through the shared namespace cache. */
+	private String nodeNamespace(byte[] record) throws IOException {
+		NamespaceTrie.NodeRecord node = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(record));
+		String label = new String(record, node.labelOffset(), node.labelLength(), StandardCharsets.UTF_8);
+		if (node.parentId() == NamespaceTrie.ROOT_ID) {
+			return label;
+		}
+		String parent = getNamespace(node.parentId());
+		return parent == null ? null : parent.concat(label);
+	}
+
+	/** Namespace text of a namespace ID, for evaluation code that decodes stored IRIs directly. */
+	@InternalUseOnly
+	public String resolveNamespace(long id) throws IOException {
+		return getNamespace(id);
 	}
 
 	/** Keeps only namespace mappings observed or written by this native writer for possible commit publication. */
@@ -17018,8 +17378,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (namespace == null) {
 			byte[] namespaceData = getData(id);
 			if (namespaceData != null) {
-				namespace = data2namespace(namespaceData);
-				namespaceCache.admit(cacheID, namespace);
+				namespace = namespaceData.length > 0 && namespaceData[0] == NAMESPACE_NODE_VALUE
+						? nodeNamespace(namespaceData)
+						: data2namespace(namespaceData);
+				if (namespace != null) {
+					namespaceCache.admit(cacheID, namespace);
+				}
 			}
 		}
 
