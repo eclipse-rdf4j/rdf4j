@@ -270,7 +270,7 @@ final class LmdbNativePackedMorsels {
 			throws IOException {
 		List<BindingSet> results = null;
 		boolean stoppedBeforeCleanup;
-		try (var noSpill = NativeRuntimeValueTable.refuseSpillOnCurrentThread(); session) {
+		try (var noSpill = NativeExecutionContext.refuseAggregateSpill(); session) {
 			session.start();
 			session.execution.finish();
 			stoppedBeforeCleanup = session.execution.stopped();
@@ -1033,7 +1033,7 @@ final class LmdbNativePackedMorsels {
 		void start() throws IOException {
 			started = true;
 			execution.start(LmdbNativeParallelPipelines.pool(), (index, executor) -> {
-				try (var noSpill = aggregate == null ? null : NativeRuntimeValueTable.refuseSpillOnCurrentThread();
+				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
 								.inputScope(execution.cancellation)) {

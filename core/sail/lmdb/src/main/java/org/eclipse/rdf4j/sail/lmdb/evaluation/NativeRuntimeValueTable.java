@@ -75,8 +75,6 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	private static final long BASE_BYTES = 1024L;
 	private static final long PERMANENT_BYTES = BASE_BYTES + NativeRuntimeValueSpill.WORKSPACE_BYTES;
 
-	private static final ThreadLocal<SpillScope> SPILL_SCOPE = new ThreadLocal<>();
-
 	private final AtomicLong nextId;
 	private final Budget budget;
 	private final NativeCancellationToken cancellation;
@@ -130,21 +128,8 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 		}
 	}
 
-	/** Forbids runtime catalog spill I/O on the current thread until the scope closes. */
-	static SpillScope refuseSpillOnCurrentThread() {
-		SpillScope scope = new SpillScope(SPILL_SCOPE.get());
-		SPILL_SCOPE.set(scope);
-		return scope;
-	}
-
-	private static void checkSpillAllowed() {
-		if (SPILL_SCOPE.get() != null) {
-			throw new KernelRuntime.AllocationDeniedException();
-		}
-	}
-
 	private static long internSpilled(NativeRuntimeValueSpill spilled, Value value, boolean unresolved) {
-		checkSpillAllowed();
+		NativeExecutionContext.checkAggregateSpillAllowed();
 		return spilled.intern(value, unresolved);
 	}
 
@@ -368,7 +353,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	}
 
 	private NativeRuntimeValueSpill spill() {
-		checkSpillAllowed();
+		NativeExecutionContext.checkAggregateSpillAllowed();
 		return spill(0);
 	}
 
@@ -898,7 +883,7 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 				return;
 			}
 			// A guarded worker cannot make room by migrating a catalog. Let admission retry with fewer workers.
-			checkSpillAllowed();
+			NativeExecutionContext.checkAggregateSpillAllowed();
 			NativeRuntimeValueTable[] candidates;
 			synchronized (this) {
 				candidates = owners.keySet().toArray(NativeRuntimeValueTable[]::new);
@@ -963,27 +948,6 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 	}
 
 	private record SparseValue(Value value, long metadata) {
-	}
-
-	static final class SpillScope implements AutoCloseable {
-		private final SpillScope previous;
-
-		private SpillScope(SpillScope previous) {
-			this.previous = previous;
-		}
-
-		@Override
-		public void close() {
-			if (SPILL_SCOPE.get() != this) {
-				throw new IllegalStateException(
-						"Runtime-value spill scopes must close in order on their owning thread");
-			}
-			if (previous == null) {
-				SPILL_SCOPE.remove();
-			} else {
-				SPILL_SCOPE.set(previous);
-			}
-		}
 	}
 
 	private static final class SpillRequired extends RuntimeException {

@@ -446,10 +446,11 @@ class LmdbNativePackedProjectionPrefetchQuoteTest {
 		}).when(source).newProbe();
 		doAnswer(invocation -> {
 			ParallelSource[] siblings = raw.openParallelSources(invocation.getArgument(0));
+			ParallelSource[] wrapped = new ParallelSource[siblings.length];
 			for (int i = 0; i < siblings.length; i++) {
-				siblings[i] = borrowedSource(siblings[i], reads, exports, keyDirectoryReads);
+				wrapped[i] = borrowedSource(siblings[i], reads, exports, keyDirectoryReads);
 			}
-			return siblings;
+			return wrapped;
 		}).when(source).openParallelSources(anyInt());
 		return source;
 	}

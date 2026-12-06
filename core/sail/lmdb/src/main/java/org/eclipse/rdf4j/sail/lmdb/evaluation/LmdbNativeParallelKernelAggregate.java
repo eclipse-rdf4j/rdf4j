@@ -668,7 +668,7 @@ final class LmdbNativeParallelKernelAggregate {
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
-						try (var noSpill = NativeRuntimeValueTable.refuseSpillOnCurrentThread();
+						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
@@ -1168,7 +1168,7 @@ final class LmdbNativeParallelKernelAggregate {
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
-						try (var noSpill = NativeRuntimeValueTable.refuseSpillOnCurrentThread();
+						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
 								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);

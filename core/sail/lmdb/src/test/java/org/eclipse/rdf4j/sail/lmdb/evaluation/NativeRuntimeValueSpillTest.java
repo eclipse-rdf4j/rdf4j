@@ -57,7 +57,7 @@ class NativeRuntimeValueSpillTest {
 		try (var context = new NativeExecutionContext()) {
 			var ledger = context.memoryLedger();
 			try (var workers = ledger.reserve(ledger.maxBytes(), null);
-					var noSpill = NativeRuntimeValueTable.refuseSpillOnCurrentThread()) {
+					var noSpill = NativeExecutionContext.refuseAggregateSpill()) {
 				assertTrue(workers != null);
 				assertThrows(KernelRuntime.AllocationDeniedException.class, context::runtimeValueTable);
 				assertEquals(ledger.maxBytes(), ledger.usedBytes());
@@ -126,8 +126,8 @@ class NativeRuntimeValueSpillTest {
 		long created = NativeRuntimeValueSpill.CREATED.get();
 		try (var context = new NativeExecutionContext(); var otherThread = Executors.newSingleThreadExecutor()) {
 			long retainedId = context.internGeneratedKey(retained);
-			try (var ignored = NativeRuntimeValueTable.refuseSpillOnCurrentThread()) {
-				try (var nested = NativeRuntimeValueTable.refuseSpillOnCurrentThread()) {
+			try (var ignored = NativeExecutionContext.refuseAggregateSpill()) {
+				try (var nested = NativeExecutionContext.refuseAggregateSpill()) {
 					assertThrows(KernelRuntime.AllocationDeniedException.class,
 							() -> context.internGeneratedKey(large));
 				}

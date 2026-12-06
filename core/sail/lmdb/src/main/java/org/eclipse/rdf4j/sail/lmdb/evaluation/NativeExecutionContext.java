@@ -70,6 +70,42 @@ final class NativeExecutionContext implements AutoCloseable {
 	private static final QueryExecutionContext.Activation NO_WORKER_ACTIVATION = () -> {
 	};
 
+	private static final ThreadLocal<SpillScope> SPILL_SCOPE = new ThreadLocal<>();
+
+	/** Forbids aggregate spill I/O on the current thread until the scope closes. */
+	static SpillScope refuseAggregateSpill() {
+		SpillScope scope = new SpillScope(SPILL_SCOPE.get());
+		SPILL_SCOPE.set(scope);
+		return scope;
+	}
+
+	static void checkAggregateSpillAllowed() {
+		if (SPILL_SCOPE.get() != null) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
+	}
+
+	static final class SpillScope implements AutoCloseable {
+		private final SpillScope previous;
+
+		private SpillScope(SpillScope previous) {
+			this.previous = previous;
+		}
+
+		@Override
+		public void close() {
+			if (SPILL_SCOPE.get() != this) {
+				throw new IllegalStateException(
+						"Aggregate spill scopes must close in order on their owning thread");
+			}
+			if (previous == null) {
+				SPILL_SCOPE.remove();
+			} else {
+				SPILL_SCOPE.set(previous);
+			}
+		}
+	}
+
 	/** Captures ownership before dispatch; capture holds no worker resources if submission is rejected. */
 	static WorkerContext captureWorkerContext() {
 		QueryExecutionContext.ReplayContext context = QueryExecutionContext.captureReplayContext();

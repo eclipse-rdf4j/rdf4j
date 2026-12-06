@@ -289,8 +289,10 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		long ceiling = Math.max(arenaSize(Math.max(16, 2 * needed)), localBytes / 3L);
 		if (next >= size + needed && bytes <= ceiling && grow(next, bytes))
 			return;
-		if (capacity == 0)
+		if (capacity == 0) {
+			NativeExecutionContext.checkAggregateSpillAllowed();
 			throw refused("initial aggregation arena");
+		}
 		flushArena();
 		if (capacity < needed)
 			throw refused("one aggregate input exceeds the arena");
@@ -396,6 +398,7 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	}
 
 	private void initializeSpill() {
+		NativeExecutionContext.checkAggregateSpillAllowed();
 		if (partials != null)
 			return;
 		// Both sorters can merge concurrently (input merge -> first-encounter-order sorter).
