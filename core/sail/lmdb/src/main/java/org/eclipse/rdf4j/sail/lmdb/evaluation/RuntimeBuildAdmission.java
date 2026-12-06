@@ -218,7 +218,11 @@ final class RuntimeBuildAdmission {
 	}
 
 	long maximumBuildWorkUnits() {
-		return saturatedMultiply(probeWorkUnits(), 2L);
+		return maximumBuildWorkUnits(probeSeeks, probeRows);
+	}
+
+	static long maximumBuildWorkUnits(long probeSeeks, long probeRows) {
+		return saturatedMultiply(workUnits(probeSeeks, probeRows), 2L);
 	}
 
 	private void sampleBoundary(boolean building) {

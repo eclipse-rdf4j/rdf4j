@@ -18,6 +18,14 @@ import java.util.List;
 
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Physical grouping owner. Active advances retain all native resources until cancellation has been acknowledged. */
@@ -328,6 +336,18 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		return row.aggregateInput(iteration.requiresOpaqueEncounterOrder()
 				? LmdbNativeFactorAlgebra.logical(opened, row)
 				: opened);
+	}
+
+	/** Raw prefix reducers cannot replay bindings, graph frames, or row encounter order. */
+	static boolean allowsUnorderedPrefixReduction(RowState row, TupleExpr target) {
+		BindingSet bindings = row.base;
+		Class<?> type = bindings.getClass();
+		boolean stock = bindings == EmptyBindingSet.getInstance() || type == ArrayBindingSet.class
+				|| type == MapBindingSet.class || type == QueryBindingSet.class;
+		return stock && bindings.isEmpty() && GraphFrameBindings.from(bindings) == GraphFrameBindings.EMPTY
+				&& !ScopedUnionInput.tracksClearedSiblingInputs() && row.boundMask() == 0L
+				&& !row.encounterOrderRequired
+				&& (target == null || !OrderedEvaluation.isRequired(target)) && canonicalStoredDomain(row.source);
 	}
 
 	static boolean canonicalStoredDomain(NativeLmdbQuerySource source) {

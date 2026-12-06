@@ -137,7 +137,11 @@ public final class LmdbNativeForceableStrategies {
 				"Aggregation answered directly from the in-memory adjacency index.");
 		d.put(LmdbNativeAttemptMetrics.PATH_EXISTS_INTERSECTION,
 				"Aggregation answered structurally from an EXISTS-style set intersection.");
+		d.put(LmdbNativeAttemptMetrics.PATH_NOT_EXISTS_DIFFERENCE,
+				"Scalar NOT EXISTS DISTINCT count over two ordered LMDB prefix domains.");
 		d.put(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS, "GROUP BY answered via prefix-run enumeration.");
+		d.put(LmdbNativeAttemptMetrics.PATH_ALIGNED_PREFIX_RUN_GROUPS,
+				"Grouped COUNT and DISTINCT counts from two aligned ordinary LMDB prefix indexes.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS,
 				"GROUP BY answered using an order-aware DISTINCT plan.");
 		d.put(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
@@ -166,6 +170,8 @@ public final class LmdbNativeForceableStrategies {
 		// (and operators) must be able to name them.
 		d.put(LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX,
 				"Type usage and linkage matrices answered from adjacency metadata without enumerating statements.");
+		d.put(LmdbNativeAttemptMetrics.PATH_COUNTED_MEMBERSHIP_GROUPS,
+				"Grouped linkage from one weighted membership table and a counted ordinary LMDB edge prefix scan.");
 		d.put(LmdbNativeCensusAggregate.PATH,
 				"Global census counts answered from adjacency page summaries and exact term domains.");
 		d.put(LmdbNativeAttemptMetrics.PATH_RUN_COUNT_HISTOGRAM,

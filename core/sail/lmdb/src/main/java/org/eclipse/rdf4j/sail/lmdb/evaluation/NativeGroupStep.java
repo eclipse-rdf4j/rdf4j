@@ -88,6 +88,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	final LmdbNativeExistsIntersection existsIntersection;
 	LmdbAdjacencyAggregatePlan adjacencyAggregate;
 	LmdbNativeTypeMatrix typeMatrix;
+	LmdbNativeAlignedPrefixGroups alignedPrefixGroups;
 	/** Complete structural algorithms remain alternatives to the general compiler, rather than early returns. */
 	List<Alternative> alternatives = List.of();
 
@@ -227,6 +228,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate,
 				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
 		if (fixedPlan != null) {
@@ -456,6 +458,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				originalExpr, forcedExecutionStrategyName(), evaluationContext);
 		nativeIteration.typeMatrix = typeMatrix;
+		nativeIteration.alignedPrefixGroups = alignedPrefixGroups;
 		nativeIteration.alternatives = alternatives;
 		CloseableIteration<BindingSet> iteration = nativeIteration;
 		return applyScopedHaving(withContextLifetime(iteration, evalSource), evalSource, havingDescriptor);
@@ -468,6 +471,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection,
 				adjacencyAggregate, havingCondition, originalExpr, forcedExecutionStrategyName());
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		RowState row = new RowState(source, layout, QueryExplanationContext.bindings(), originalExpr);
 		if (iteration.initialize(row)) {
@@ -662,7 +666,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 					.append(prefixRunPlan.prefixLength());
 		}
 		if (existsIntersection != null) {
-			sb.append(", existsIntersection=outerIndex(")
+			sb.append(existsIntersection.difference ? ", notExistsDifference=outerIndex("
+					: ", existsIntersection=outerIndex(")
 					.append(existsIntersection.outerPlan.indexName())
 					.append("), existsIndex(")
 					.append(existsIntersection.existsPlan.indexName())
@@ -718,6 +723,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	final LmdbNativeExistsIntersection existsIntersection;
 	final LmdbAdjacencyAggregatePlan adjacencyAggregate;
 	LmdbNativeTypeMatrix typeMatrix;
+	LmdbNativeAlignedPrefixGroups alignedPrefixGroups;
 	List<NativeGroupStep.Alternative> alternatives = List.of();
 	/** The externally enforced HAVING condition, offered to the aggregate kernel as a sinkable pre-filter. */
 	final ValueExpr havingCondition;
@@ -1240,6 +1246,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				explainTarget,
 				cancellation, forcedExecutionStrategy, evaluationContext);
 		iteration.typeMatrix = typeMatrix;
+		iteration.alignedPrefixGroups = alignedPrefixGroups;
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
 		return iteration;
@@ -1299,7 +1306,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				: FactorizedTail.select(directMultiJoin, row, groupSlots, aggregates, metrics.child());
 		FactorizedTail factorized = factorizedSelection == null ? null : factorizedSelection.tail;
 		MultiJoinPlan factorizedPlan = directMultiJoin;
-		if (existsIntersection != null && !LmdbNativeStrategyPreview.active()) {
+		if (existsIntersection != null && !existsIntersection.difference && !LmdbNativeStrategyPreview.active()) {
 			existsIntersection.prepare(source, row);
 		}
 		if (indexedCount != null) {
@@ -1397,7 +1404,26 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			arbiter.offer(() -> estimatedProposal(this::evaluateTypeMatrixFallback,
 					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork));
 		}
-		if (existsIntersection != null) {
+		if (typeMatrix != null && typeMatrix.countedMembership != null && replaySafe && !opaque) {
+			arbiter.offer(() -> {
+				var recipe = typeMatrix.countedMembership.prepare(row, arg, explainTarget);
+				return recipe == null ? null
+						: estimatedProposal(() -> recipe.evaluate(this, metrics),
+								LmdbNativeAttemptMetrics.PATH_COUNTED_MEMBERSHIP_GROUPS, recipe.estimateWork())
+										.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(arg,
+												NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, recipe));
+			});
+		}
+		var difference = existsIntersection != null && existsIntersection.difference
+				? existsIntersection.prepareDifference(row, explainTarget)
+				: null;
+		if (difference != null) {
+			arbiter.offer(() -> estimatedProposal(() -> difference.evaluate(this),
+					LmdbNativeAttemptMetrics.PATH_NOT_EXISTS_DIFFERENCE, LmdbNativeWork.UNKNOWN)
+							.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(arg,
+									NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, difference)));
+		}
+		if (existsIntersection != null && !existsIntersection.difference) {
 			arbiter.offer(() -> estimatedProposal(() -> {
 				List<BindingSet> result = existsIntersection.evaluate(source, row);
 				if (result != null) {
@@ -1409,6 +1435,16 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					arg.estimateWork(row, row.boundMask()))
 							.withPlanningWork(LmdbNativeWork.planning(arg, row, row.boundMask())));
 		}
+		if (alignedPrefixGroups != null && replaySafe && !opaque) {
+			arbiter.offer(() -> {
+				var recipe = alignedPrefixGroups.prepare(row, explainTarget);
+				return recipe == null ? null
+						: estimatedProposal(() -> recipe.evaluate(this),
+								LmdbNativeAttemptMetrics.PATH_ALIGNED_PREFIX_RUN_GROUPS, recipe.estimateWork())
+										.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(arg,
+												NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE, recipe));
+			});
+		}
 		if (prefixRunHandlesRow(row)) {
 			arbiter.offer(() -> estimatedProposal(() -> {
 				List<BindingSet> result = evaluatePrefixRuns(row);
@@ -1418,16 +1454,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				return result;
 			}, LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS,
 					prefixPattern.estimateWork(row, row.boundMask()))
-							// a prefix-run scan walks index keys without decoding or interpreting rows (measured 13 ns
-							// per statement) and updates one group per run
-							.withCostQuote(LmdbNativeCostQuote.streaming(
-									LmdbNativeCostVectors.pattern(prefixPattern, row, row.boundMask())
-											.plus(LmdbNativeCostVectors.perRow(
-													LmdbNativeCostVector.Feature.GROUP_UPDATE,
-													groupSlots.length == 0 ? 1D
-															: LmdbNativeCostVectors.rows(prefixPattern, row,
-																	row.boundMask()) / 16D)),
-									groupSlots.length == 0 ? 1D : Double.NaN))
+							.withCostQuote(prefixRunQuote(row, difference))
 							// walking index runs never decodes a row, so the row-decoding sequential paths are
 							// dominated by construction (measured 1.5-2.6x faster in every lmdb-only config,
 							// 2026-11-02)
@@ -1551,7 +1578,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean compiledIr = LmdbNativeKernelExecution.janinoAdmitted(arg);
 		boolean interpretedIr = LmdbNativeKernelInterpreter.enabled();
 		boolean parallelIr = !singleAuthority && LmdbNativeKernelExecution.aggregateParallelProposalEnabled();
-		boolean nodeDomainIntersectionIr = existsIntersection != null
+		boolean nodeDomainIntersectionIr = existsIntersection != null && !existsIntersection.difference
 				&& LmdbNativeKernelLowering.nodeDomainIntersectionAggregate(arg, row, groupSlots, aggregates,
 						LmdbNativeKernelLowering.recognizeHaving(havingCondition, aggregates));
 		compiledIr = typeMatrixIr ? LmdbNativeJaninoCodegen.enabled() : compiledIr;
@@ -1736,7 +1763,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 									&& SlotPlan.encounterOrderReplaySafe(arg))
 							.eager();
 			if (LmdbNativeStrategyPreview.active()) {
-				if (existsIntersection != null) {
+				if (existsIntersection != null && !existsIntersection.difference) {
 					QueryExplanationContext.withRuntimeCondition(
 							"Node-domain intersection pricing requires execution-time synopsis preparation",
 							() -> previewQuietly(loop));
@@ -1854,6 +1881,18 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			cancellation.check();
 			return result;
 		};
+	}
+
+	private LmdbNativeCostQuote prefixRunQuote(RowState row, LmdbNativeExistsIntersection.Difference difference) {
+		long mask = row.boundMask();
+		// Visiting one representative per run defers the correlated filter to each distinct prefix.
+		var reads = LmdbNativeCostVectors.pattern(prefixPattern, row, mask)
+				.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+						groupSlots.length == 0 ? 1D : LmdbNativeCostVectors.rows(prefixPattern, row, mask) / 16D));
+		if (difference != null) {
+			reads = reads.plus(difference.prefixProbeWork());
+		}
+		return LmdbNativeCostQuote.streaming(reads, groupSlots.length == 0 ? 1D : Double.NaN);
 	}
 
 	/** The sequential group path: the input evaluated as a left-deep pipeline plus one group update per row. */

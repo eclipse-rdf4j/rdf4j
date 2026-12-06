@@ -53,14 +53,28 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 	static final class Builder implements AutoCloseable {
 		private final NativeGroupIteration owner;
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private final boolean residentOnly;
 		private NativeResultReplay replay;
 		private boolean finished;
 		/** Data-proportional loops poll cancellation at entry and at most every 1024 rows. */
 		private int tick;
 
 		Builder(NativeGroupIteration owner, LmdbQueryMemoryManager.QueryLedger ledger) {
+			this(owner, ledger, false);
+		}
+
+		Builder(NativeGroupIteration owner, LmdbQueryMemoryManager.QueryLedger ledger, boolean residentOnly) {
 			this.owner = owner;
 			this.ledger = ledger;
+			this.residentOnly = residentOnly;
+		}
+
+		static long maxResidentRows(int width) {
+			return NativeResultReplay.maxResidentRows(width, replayLimit());
+		}
+
+		private static long replayLimit() {
+			return Math.max(8192L, NativeCountGroupStore.configuredMaxBytes());
 		}
 
 		void add(BindingSet row) {
@@ -78,7 +92,7 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 						? synthetic.executionContext()
 						: null;
 				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
-						Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), false)
+						replayLimit(), false, residentOnly)
 								.resolvingStoreTermsWith(owner.source);
 			}
 			replay.append(row);
