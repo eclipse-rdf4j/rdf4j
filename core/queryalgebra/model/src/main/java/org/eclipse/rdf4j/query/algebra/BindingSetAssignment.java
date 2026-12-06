@@ -20,6 +20,7 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.AvailableStatementOrder;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
 
 /**
  *
@@ -133,12 +134,14 @@ public class BindingSetAssignment extends AbstractQueryModelNode implements Tupl
 		Set<String> guaranteedNames = new LinkedHashSet<>();
 		boolean firstRow = true;
 		if (source != null) {
+			var lookup = new ColumnLookup();
 			for (BindingSet set : source) {
 				Set<String> rowNames = set.getBindingNames();
+				lookup.select(set);
 				allNames.addAll(rowNames);
 				Set<String> actualRowNames = new LinkedHashSet<>();
 				for (String name : rowNames) {
-					if (set.getValue(name) != null) {
+					if (lookup.getValue(name) != null) {
 						actualRowNames.add(name);
 					}
 				}

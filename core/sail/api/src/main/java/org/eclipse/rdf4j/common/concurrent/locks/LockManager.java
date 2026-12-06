@@ -108,7 +108,7 @@ public class LockManager {
 	 * @return {@code true} when no active locks remain, or {@code false} when the budget expires
 	 * @throws InterruptedException if the waiting thread is interrupted
 	 */
-	public boolean waitForActiveLocks(long timeout, TimeUnit unit) throws InterruptedException {
+	boolean waitForActiveLocks(long timeout, TimeUnit unit) throws InterruptedException {
 		long timeoutNanos = Math.max(0, unit.toNanos(timeout));
 		long start = System.nanoTime();
 		if (Thread.interrupted()) {

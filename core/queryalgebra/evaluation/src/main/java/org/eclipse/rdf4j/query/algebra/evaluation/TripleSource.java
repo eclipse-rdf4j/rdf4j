@@ -238,6 +238,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * ordinary values and factory conversion unchanged. When a capturer is also supplied, both functions belong to this
 	 * same captured read view and must accept one another's owned representations.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValuePreparer() {
 		return null;
 	}
@@ -249,6 +250,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * the same captured read view as {@link #getValuePreparer()}, rather than the connection's later current
 	 * transaction.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValueCapturer() {
 		return null;
 	}

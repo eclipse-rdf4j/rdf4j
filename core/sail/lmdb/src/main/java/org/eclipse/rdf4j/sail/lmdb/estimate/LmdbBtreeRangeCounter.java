@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactCo
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactPrefixCursor;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.ExactWork;
 import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRun;
+import org.eclipse.rdf4j.sail.lmdb.estimate.LmdbPageCardinalityEstimator.PrefixRunBuffer;
 import org.eclipse.rdf4j.sail.lmdb.util.GroupMatcher;
 
 /**
@@ -290,6 +291,10 @@ final class LmdbBtreeRangeCounter {
 		private int index;
 		private long finalLeaf;
 		private int finalIndex;
+		// These lengths belong to keys already validated on the current pinned leaf.
+		private int tailPrefixLength;
+		private int differentKey = -1;
+		private int differentKeyPrefixLength;
 		private long prefixes;
 		private boolean finished;
 
@@ -317,47 +322,64 @@ final class LmdbBtreeRangeCounter {
 
 		@Override
 		public PrefixRun next() throws IOException {
-			checkCancelled(cancelled);
-			if (!hasSelectedKey()) {
+			int offset = nextNode();
+			if (offset < 0) {
 				return null;
 			}
-			int offset = leaf.nodeOffset(index);
 			int keyLength = leaf.keySizeAt(offset);
 			byte[] representative = new byte[keyLength];
+			long count = readRun(offset, keyLength, representative);
+			return new PrefixRun(representative, count);
+		}
+
+		@Override
+		public boolean nextInto(PrefixRunBuffer destination) throws IOException {
+			int offset = nextNode();
+			if (offset < 0) {
+				return false;
+			}
+			int keyLength = leaf.keySizeAt(offset);
+			long count = readRun(offset, keyLength, destination.storage(keyLength));
+			destination.complete(keyLength, count);
+			return true;
+		}
+
+		private int nextNode() throws IOException {
+			checkCancelled(cancelled);
+			return hasSelectedKey() ? leaf.nodeOffset(index) : -1;
+		}
+
+		private long readRun(int offset, int keyLength, byte[] representative) throws IOException {
 			int keyOffset = leaf.keyOffsetAt(offset);
-			ByteBuffer key = leaf.buffer.duplicate();
-			key.position(keyOffset);
-			key.get(representative);
-			int prefixLength = prefixLength(leaf, index);
-			byte[] prefix = Arrays.copyOf(representative, prefixLength);
+			leaf.buffer.get(keyOffset, representative, 0, keyLength);
+			int prefixLength = prefixLength(leaf, keyOffset, keyLength,
+					index == differentKey ? differentKeyPrefixLength : 0);
 			long count = 0L;
-			while (hasSelectedKey()) {
-				if (!samePrefix(index, prefix)) {
-					break;
-				}
+			// The first selected key is the representative itself. Check the first key again only on a new leaf.
+			do {
 				int end = selectedEnd();
-				if (samePrefix(end - 1, prefix)) {
+				if (samePrefix(end - 1, representative, prefixLength, true)) {
 					count = addExact(count, end - index);
 					index = end;
 					continue;
 				}
-				int runEnd = runEnd(prefix, end);
+				int runEnd = runEnd(representative, prefixLength, end);
 				count = addExact(count, runEnd - index);
 				index = runEnd;
 				break;
-			}
-			return new PrefixRun(representative, count);
+			} while (hasSelectedKey() && samePrefix(index, representative, prefixLength));
+			return count;
 		}
 
 		/** Immediate different successors cost one comparison; longer mixed-leaf runs use a galloping bound. */
-		private int runEnd(byte[] prefix, int end) throws IOException {
+		private int runEnd(byte[] representative, int prefixLength, int end) throws IOException {
 			int low = index + 1;
-			if (low >= end || !samePrefix(low, prefix)) {
+			if (low >= end || !samePrefix(low, representative, prefixLength)) {
 				return low;
 			}
 			int stride = 1;
 			int high = low + 1;
-			while (high < end && samePrefix(high, prefix)) {
+			while (high < end && samePrefix(high, representative, prefixLength)) {
 				low = high;
 				stride = Math.min(end - low, stride * 2);
 				high = low + stride;
@@ -365,7 +387,7 @@ final class LmdbBtreeRangeCounter {
 			high = Math.min(high, end);
 			while (low + 1 < high) {
 				int middle = low + (high - low) / 2;
-				if (samePrefix(middle, prefix)) {
+				if (samePrefix(middle, representative, prefixLength)) {
 					low = middle;
 				} else {
 					high = middle;
@@ -374,12 +396,12 @@ final class LmdbBtreeRangeCounter {
 			return high;
 		}
 
-		private int prefixLength(LmdbPage page, int position) throws IOException {
+		private int prefixLength(LmdbPage page, int offset, int length, int validatedLength) throws IOException {
 			checkCancelled(cancelled);
 			prefixes++;
-			int node = page.nodeOffset(position);
-			int offset = page.keyOffsetAt(node);
-			int length = page.keySizeAt(node);
+			if (validatedLength != 0) {
+				return validatedLength;
+			}
 			int cursor = 0;
 			for (int field = 0; field < fields; field++) {
 				if (cursor >= length) {
@@ -393,17 +415,33 @@ final class LmdbBtreeRangeCounter {
 			return cursor;
 		}
 
-		private boolean samePrefix(int position, byte[] prefix) throws IOException {
-			if (prefixLength(leaf, position) != prefix.length) {
-				return false;
+		private boolean samePrefix(int position, byte[] representative, int length) throws IOException {
+			return samePrefix(position, representative, length, false);
+		}
+
+		private boolean samePrefix(int position, byte[] representative, int length, boolean leafTail)
+				throws IOException {
+			int node = leaf.nodeOffset(position);
+			int offset = leaf.keyOffsetAt(node);
+			int actualLength = prefixLength(leaf, offset, leaf.keySizeAt(node), leafTail ? tailPrefixLength : 0);
+			if (leafTail) {
+				tailPrefixLength = actualLength;
 			}
-			int offset = leaf.keyOffsetAt(leaf.nodeOffset(position));
-			for (int index = 0; index < prefix.length; index++) {
-				if (leaf.buffer.get(offset + index) != prefix[index]) {
-					return false;
+			if (actualLength != length) {
+				return rememberDifferentKey(position, actualLength);
+			}
+			for (int index = 0; index < length; index++) {
+				if (leaf.buffer.get(offset + index) != representative[index]) {
+					return rememberDifferentKey(position, actualLength);
 				}
 			}
 			return true;
+		}
+
+		private boolean rememberDifferentKey(int position, int length) {
+			differentKey = position;
+			differentKeyPrefixLength = length;
+			return false;
 		}
 
 		private int selectedEnd() {
@@ -444,6 +482,8 @@ final class LmdbBtreeRangeCounter {
 					}
 					leaf = page;
 					index = 0;
+					tailPrefixLength = 0;
+					differentKey = -1;
 					return;
 				}
 			}

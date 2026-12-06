@@ -237,7 +237,7 @@ public class SnapshotSailStore implements SailStore {
 	 * attempting publication of its changes.
 	 */
 	@Experimental
-	public void flushCommittedChanges(Runnable commit) {
+	void flushCommittedChanges(Runnable commit) {
 		snapshotAcquisition.lock();
 		try {
 			commit.run();

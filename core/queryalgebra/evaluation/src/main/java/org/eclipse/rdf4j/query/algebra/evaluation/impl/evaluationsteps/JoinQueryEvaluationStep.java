@@ -82,11 +82,13 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		this(strategy, join, context, null);
 	}
 
+	@InternalUseOnly
 	public JoinQueryEvaluationStep(EvaluationStrategy strategy, Join join, QueryEvaluationContext context,
 			Function<Value, Value> capturer) {
 		this(strategy, join, context, capturer, new EvaluationStatistics());
 	}
 
+	@InternalUseOnly
 	public JoinQueryEvaluationStep(EvaluationStrategy strategy, Join join, QueryEvaluationContext context,
 			Function<Value, Value> capturer, EvaluationStatistics statistics) {
 		this(strategy, join, context, capturer, statistics, null);
@@ -279,6 +281,7 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		return bindings -> JoinIterator.getInstance(leftPrepared, rightPrepared, bindings);
 	}
 
+	@InternalUseOnly
 	@Override
 	public PreparedRestrictionPlan restrictionPlan() {
 		return restrictionPlan;
@@ -336,6 +339,7 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 	/**
 	 * Exposes a rebindable contract when physical preparation selected an ordinary nested-loop join.
 	 */
+	@InternalUseOnly
 	public QueryEvaluationStep attachAdaptive(QueryEvaluationContext context, Join join, boolean tracking) {
 		if (!ordinaryJoinContract) {
 			return this;

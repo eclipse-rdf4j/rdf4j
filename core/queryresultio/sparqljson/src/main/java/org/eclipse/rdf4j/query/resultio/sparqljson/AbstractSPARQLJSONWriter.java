@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResultHandlerException;
 import org.eclipse.rdf4j.query.TupleQueryResultHandlerException;
+import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactBindingTraversal;
 import org.eclipse.rdf4j.query.resultio.AbstractQueryResultWriter;
 import org.eclipse.rdf4j.query.resultio.BasicQueryWriterSettings;
 import org.eclipse.rdf4j.rio.RioSetting;
@@ -83,6 +84,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 	protected JsonGenerator jg;
 
 	private final Writer writer;
+	private final CompactBindingTraversal bindingTraversal = new CompactBindingTraversal();
 
 	protected AbstractSPARQLJSONWriter(OutputStream out) {
 		this(new OutputStreamWriter(out, StandardCharsets.UTF_8));
@@ -164,8 +166,9 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 
 			jg.writeStartObject();
 
-			Iterator<Binding> bindingIter = bindingSet.iterator();
-			while (bindingIter.hasNext()) {
+			Iterator<Binding> bindingIter = bindingTraversal.visitCompactBindings(bindingSet, this,
+					AbstractSPARQLJSONWriter::writeBinding);
+			while (bindingIter != null && bindingIter.hasNext()) {
 				Binding binding = bindingIter.next();
 				jg.writeName(binding.getName());
 				writeValue(binding.getValue());
@@ -175,6 +178,11 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 		} catch (JacksonException | QueryResultHandlerException e) {
 			throw new TupleQueryResultHandlerException(e);
 		}
+	}
+
+	private void writeBinding(String name, Value value) throws QueryResultHandlerException {
+		jg.writeName(name);
+		writeValue(value);
 	}
 
 	@Override
@@ -377,6 +385,7 @@ abstract class AbstractSPARQLJSONWriter extends AbstractQueryResultWriter implem
 			jg.writeRaw(");");
 		}
 		jg.flush();
+		bindingTraversal.clear();
 		documentOpen = false;
 		headerOpen = false;
 		headerComplete = false;

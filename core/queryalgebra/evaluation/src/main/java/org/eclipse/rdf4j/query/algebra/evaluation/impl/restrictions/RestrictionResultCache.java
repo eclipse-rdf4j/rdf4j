@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Bounded memo of complete probe results. Eviction never closes or reopens the original logical invocation. */
+@InternalUseOnly
 public final class RestrictionResultCache implements RestrictedInvocation {
 	static final int MAX_KEYS = 64;
 	static final long MAX_ACCOUNTED_BYTES = 1L << 20;

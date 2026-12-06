@@ -23,6 +23,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
 
 public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationStep {
 	private final BindingSetAssignment node;
@@ -52,6 +54,7 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 		this(node, context, null);
 	}
 
+	@InternalUseOnly
 	public BindingSetAssignmentQueryEvaluationStep(BindingSetAssignment node, QueryEvaluationContext context,
 			Function<Value, Value> valueCapturer) {
 		this.node = node;
@@ -73,8 +76,9 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 		if (valueCapturer != null && repeatable) {
 			// Capture finite query inputs without looking up values or consuming an opaque streaming source.
 			List<PreparedAssignment> assignments = new ArrayList<>();
+			var lookup = new ColumnLookup();
 			for (BindingSet row : node.getBindingSets()) {
-				assignments.add(new PreparedAssignment(row));
+				assignments.add(new PreparedAssignment(row, lookup));
 			}
 			preparedAssignments = List.copyOf(assignments);
 		} else {
@@ -297,7 +301,7 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 				// A streaming source may recycle its row; capture only the demanded row without looking up IDs.
 				BindingSet row = assignments.next();
 				if (valueCapturer != null) {
-					row = new PreparedAssignment(row).bindings();
+					row = new PreparedAssignment(row, null).bindings();
 				}
 				if (streamedAllocation != null) {
 					streamedAllocation.reserve(row);
@@ -316,11 +320,15 @@ public class BindingSetAssignmentQueryEvaluationStep implements QueryEvaluationS
 		private BindingNameAccess[] boundAccess;
 		private volatile BindingSet prepared;
 
-		private PreparedAssignment(BindingSet source) {
+		private PreparedAssignment(BindingSet source, ColumnLookup lookup) {
 			names = List.copyOf(source.getBindingNames());
+			if (lookup != null) {
+				lookup.select(source);
+			}
 			values = new Value[names.size()];
 			for (int index = 0; index < names.size(); index++) {
-				values[index] = source.getValue(names.get(index));
+				String name = names.get(index);
+				values[index] = lookup == null ? source.getValue(name) : lookup.getValue(name);
 			}
 		}
 
