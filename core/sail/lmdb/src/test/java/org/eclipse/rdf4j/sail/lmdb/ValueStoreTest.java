@@ -474,8 +474,11 @@ public class ValueStoreTest {
 		assertEquals(triple, valueStore.getValue(ids[4]));
 	}
 
-	@Test
-	public void assignedFreshValuesReserveLowUriIdsForPredicatesAcrossCommits() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	public void assignedFreshValuesReserveLowUriIdsForPredicatesAcrossCommits(int format) throws Exception {
+		long firstOrdinal = 1;
+		File valuesDir = createPredicateFormatStore(format);
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		IRI firstSubject = valueFactory.createIRI("urn:reserved:subject:1");
 		IRI firstPredicate = valueFactory.createIRI("urn:reserved:predicate:1");
@@ -489,10 +492,10 @@ public class ValueStoreTest {
 		ValueStore.FreshValueAssignment firstAssignment = valueStore.assignFreshValues(session, firstValues,
 				new int[] { 1, 3 });
 		long[] firstIds = firstAssignment.ids();
-		assertEquals(1, ValueIds.getValue(firstIds[1]));
-		assertEquals(2, ValueIds.getValue(firstIds[3]));
-		assertEquals(65, ValueIds.getValue(firstIds[0]));
-		assertEquals(66, ValueIds.getValue(firstIds[2]));
+		assertEquals(firstOrdinal, ValueIds.getValue(firstIds[1]));
+		assertEquals(firstOrdinal + 1, ValueIds.getValue(firstIds[3]));
+		assertEquals(firstOrdinal + 64, ValueIds.getValue(firstIds[0]));
+		assertEquals(firstOrdinal + 65, ValueIds.getValue(firstIds[2]));
 		persistFreshAssignment(session, firstAssignment);
 
 		IRI secondSubject = valueFactory.createIRI("urn:reserved:subject:2");
@@ -502,12 +505,12 @@ public class ValueStoreTest {
 		ValueStore.FreshValueAssignment secondAssignment = valueStore.assignFreshValues(session, secondValues,
 				new int[] { 1 });
 		long[] secondIds = secondAssignment.ids();
-		assertEquals(3, ValueIds.getValue(secondIds[1]));
-		assertEquals(67, ValueIds.getValue(secondIds[0]));
+		assertEquals(firstOrdinal + 2, ValueIds.getValue(secondIds[1]));
+		assertEquals(firstOrdinal + 66, ValueIds.getValue(secondIds[0]));
 		persistFreshAssignment(session, secondAssignment);
 
 		valueStore.close();
-		valueStore = createValueStore();
+		valueStore = new ValueStore(valuesDir, new LmdbStoreConfig());
 		assertEquals(firstIds[1], valueStore.getId(firstPredicate));
 		assertEquals(firstIds[3], valueStore.getId(secondPredicate));
 		assertEquals(secondIds[1], valueStore.getId(thirdPredicate));
@@ -515,8 +518,11 @@ public class ValueStoreTest {
 		assertEquals(secondIds[0], valueStore.getId(secondSubject));
 	}
 
-	@Test
-	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence() throws Exception {
+	@ParameterizedTest
+	@ValueSource(ints = { 7, 8 })
+	public void assignedFreshPredicateIdsOverflowIntoTheRegularUriSequence(int format) throws Exception {
+		long firstOrdinal = 1;
+		createPredicateFormatStore(format);
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		Value[] values = new Value[67];
 		int[] predicateValueIndexes = new int[66];
@@ -531,15 +537,23 @@ public class ValueStoreTest {
 		assertNotNull(session);
 		long[] ids = valueStore.assignFreshValues(session, values, predicateValueIndexes).ids();
 
-		assertEquals(1, ValueIds.getValue(ids[1]));
-		assertEquals(64, ValueIds.getValue(ids[64]));
-		assertEquals(65, ValueIds.getValue(ids[65]));
-		assertEquals(66, ValueIds.getValue(ids[66]));
-		assertEquals(67, ValueIds.getValue(ids[0]));
+		assertEquals(firstOrdinal, ValueIds.getValue(ids[1]));
+		assertEquals(firstOrdinal + 63, ValueIds.getValue(ids[64]));
+		assertEquals(firstOrdinal + 64, ValueIds.getValue(ids[65]));
+		assertEquals(firstOrdinal + 65, ValueIds.getValue(ids[66]));
+		assertEquals(firstOrdinal + 66, ValueIds.getValue(ids[0]));
 
 		valueStore.rollback();
 		valueStore.rollbackFreshValueTransaction(session);
 		valueStore.discardFreshValueSession(session);
+	}
+
+	private File createPredicateFormatStore(int format) throws IOException {
+		valueStore.close();
+		File valuesDir = new File(dataDir, "predicate-format-" + format);
+		StoreProperties properties = new StoreProperties().setVersion(Integer.toString(format));
+		valueStore = new ValueStore(valuesDir, properties, new LmdbStoreConfig());
+		return valuesDir;
 	}
 
 	private void persistFreshAssignment(ValueStore.FreshValueSession session,

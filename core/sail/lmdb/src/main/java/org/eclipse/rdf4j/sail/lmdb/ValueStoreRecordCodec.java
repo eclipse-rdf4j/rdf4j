@@ -40,6 +40,8 @@ public final class ValueStoreRecordCodec {
 	public static final byte TRIPLE_VALUE = 3;
 	public static final byte NAMESPACE_VALUE = 4;
 	public static final byte ID_KEY = 5;
+	// Every ordinary dictionary ID is positive. A zero byte sorts typed namespace keys before that range.
+	static final byte NAMESPACE_ID_PREFIX = 0;
 	public static final byte HASH_KEY = 6;
 	public static final byte HASHID_KEY = 7;
 	public static final byte NEXT_ID_KEY = 8;
@@ -49,10 +51,36 @@ public final class ValueStoreRecordCodec {
 	}
 
 	public static byte[] idKey(long id) {
-		ByteBuffer buffer = ByteBuffer.allocate(1 + Varint.calcLengthUnsigned(id));
-		buffer.put(ID_KEY);
-		Varint.writeUnsigned(buffer, id);
+		int prefixLength = ValueIds.getIdType(id) == ValueIds.T_NAMESPACE ? 2 : 1;
+		ByteBuffer buffer = ByteBuffer.allocate(prefixLength + Varint.calcLengthUnsigned(id));
+		writeIdKey(buffer, id);
 		return buffer.array();
+	}
+
+	static void writeIdKey(ByteBuffer buffer, long id) {
+		buffer.put(ID_KEY);
+		if (ValueIds.getIdType(id) == ValueIds.T_NAMESPACE) {
+			buffer.put(NAMESPACE_ID_PREFIX);
+		}
+		Varint.writeUnsigned(buffer, id);
+	}
+
+	static boolean isNamespaceIdKey(ByteBuffer key) {
+		return key.remaining() > 2 && key.get(key.position()) == ID_KEY
+				&& key.get(key.position() + 1) == NAMESPACE_ID_PREFIX;
+	}
+
+	static boolean skipNamespaceIdPrefix(ByteBuffer payload) {
+		if (payload.remaining() > 1 && payload.get(payload.position()) == NAMESPACE_ID_PREFIX) {
+			payload.get();
+			return true;
+		}
+		return false;
+	}
+
+	static long readIdKeyPayload(ByteBuffer payload) {
+		skipNamespaceIdPrefix(payload);
+		return Varint.readUnsigned(payload);
 	}
 
 	public static byte[] hashKey(long hash) {

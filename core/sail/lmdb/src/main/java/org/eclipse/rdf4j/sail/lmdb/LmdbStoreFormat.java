@@ -29,15 +29,16 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 
 /**
  * Immutable persisted value identity and writer capabilities, resolved before either native environment is opened.
- * Version 2 retains the 6.1.0-compatible representation. Version 7 uses a single lexical IRI split. Unreleased
- * intermediate formats are unsupported. Opening or clearing an existing generation never changes its format.
+ * Version 2 retains the 6.1.0-compatible representation. Versions 7 and 8 use a single lexical IRI split, and version 8
+ * assigns namespaces their own sequential ID type. Opening or clearing an existing generation preserves its format.
  */
 @InternalUseOnly
 public final class LmdbStoreFormat {
 
 	public static final int LEGACY_VERSION = 2;
 	public static final int CANONICAL_IRI_VERSION = 7;
-	public static final int CURRENT_VERSION = CANONICAL_IRI_VERSION;
+	public static final int TYPED_NAMESPACE_IDS_VERSION = 8;
+	public static final int CURRENT_VERSION = TYPED_NAMESPACE_IDS_VERSION;
 
 	// LocalRepositoryManager commits this Turtle configuration before assigning the same directory to a Sail.
 	// Its .part file is uncommitted metadata and is deliberately not accepted as a fresh generation.
@@ -79,7 +80,16 @@ public final class LmdbStoreFormat {
 	}
 
 	public static boolean isSupportedModernVersion(int version) {
-		return version == CANONICAL_IRI_VERSION;
+		return version == CANONICAL_IRI_VERSION || version == TYPED_NAMESPACE_IDS_VERSION;
+	}
+
+	static boolean isSupportedModernVersion(String encodedVersion) {
+		try {
+			int version = Integer.parseInt(encodedVersion);
+			return isSupportedModernVersion(version) && Integer.toString(version).equals(encodedVersion);
+		} catch (NumberFormatException invalidVersion) {
+			return false;
+		}
 	}
 
 	static LmdbStoreFormat resolve(File directory, StoreProperties properties, LmdbStoreConfig config) {
@@ -119,7 +129,7 @@ public final class LmdbStoreFormat {
 		}
 		if (!isSupportedVersion(version) || !Integer.toString(version).equals(encodedVersion)) {
 			throw new SailException("Unsupported LmdbStore version: " + encodedVersion
-					+ "; supported persisted formats are 2 and 7. Rebuild experimental stores.");
+					+ "; supported persisted formats are 2, 7, and 8. Rebuild experimental stores.");
 		}
 		return version;
 	}
@@ -257,7 +267,16 @@ public final class LmdbStoreFormat {
 
 	/** IRI identity is determined by the persisted format, never by the runtime configuration. */
 	public boolean usesCanonicalIriEncoding() {
-		return version == CANONICAL_IRI_VERSION;
+		return isSupportedModernVersion(version);
+	}
+
+	/** Whether this generation stores namespaces with their own dictionary ID type. */
+	public boolean usesTypedNamespaceIds() {
+		return version == TYPED_NAMESPACE_IDS_VERSION;
+	}
+
+	public int namespaceIdType() {
+		return usesTypedNamespaceIds() ? ValueIds.T_NAMESPACE : ValueIds.T_PTR;
 	}
 
 	public boolean inlinesLiterals() {

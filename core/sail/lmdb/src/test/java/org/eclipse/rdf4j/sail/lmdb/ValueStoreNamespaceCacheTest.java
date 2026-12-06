@@ -12,6 +12,8 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.File;
 import java.io.IOException;
@@ -25,9 +27,40 @@ import org.junit.jupiter.api.io.TempDir;
 class ValueStoreNamespaceCacheTest {
 
 	@Test
+	void reopenedDictionaryResolvesNamespaceWithoutNativeRead(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0);
+		File directory = new File(dataDir, "values");
+		long id;
+		try (CountingValueStore store = new CountingValueStore(directory, config)) {
+			store.startTransaction(true);
+			id = store.storeValue(Values.iri("https://example.org/journals/first"));
+			store.commit();
+		}
+		try (CountingValueStore reopened = new CountingValueStore(directory, config)) {
+			reopened.reads = 0;
+			assertEquals("https://example.org/journals/first", reopened.getValue(id).stringValue());
+			assertEquals(1, reopened.reads, "Only the IRI record should require a native read after reopen");
+		}
+	}
+
+	@Test
+	void committedNamespaceSurvivesPostCommitInspectionFailure(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0);
+		String lexical = "https://example.org/committed/record";
+		try (CountingValueStore store = new CountingValueStore(new File(dataDir, "values"), config)) {
+			store.startTransaction(true);
+			long id = store.storeValue(Values.iri(lexical));
+			store.failCommitInspection = true;
+			assertThrows(IOException.class, store::commit);
+			assertEquals(id, store.getId(Values.iri(lexical), false));
+			assertEquals(lexical, store.getValue(id).stringValue());
+		}
+	}
+
+	@Test
 	void repeatedNamespaceAvoidsDictionaryRead(@TempDir File dataDir) throws Exception {
 		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(1).setNamespaceCacheSize(1);
-		CountingValueStore valueStore = new CountingValueStore(new File(dataDir, "values"), config);
+		CountingValueStore valueStore = new CountingValueStore(new File(dataDir, "values"), config, 7);
 		try {
 			valueStore.startTransaction(true);
 			long firstId = valueStore.storeValue(Values.iri("http://example.com/first"));
@@ -47,11 +80,81 @@ class ValueStoreNamespaceCacheTest {
 		}
 	}
 
-	private static final class CountingValueStore extends ValueStore {
+	@Test
+	void nearbyNamespaceIdsUseAvailableCacheCapacity(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0).setNamespaceCacheSize(128);
+		assertNamespaceReuse(dataDir, config, 8);
+	}
+
+	@Test
+	void defaultNamespaceCacheRetainsInterleavedIriNamespaces(@TempDir File dataDir) throws Exception {
+		LmdbStoreConfig config = new LmdbStoreConfig().setValueCacheSize(0);
+		assertNamespaceReuse(dataDir, config, 512);
+	}
+
+	private static void assertNamespaceReuse(File dataDir, LmdbStoreConfig config, int namespaceCount)
+			throws Exception {
+		CountingValueStore valueStore = new CountingValueStore(new File(dataDir, "values"), config, 7);
+		try {
+			long[] firstIds = new long[namespaceCount];
+			long[] secondIds = new long[namespaceCount];
+			valueStore.startTransaction(true);
+			for (int index = 0; index < namespaceCount; index++) {
+				String venue = "https://example.org/records/venue-" + index + "/";
+				firstIds[index] = valueStore.storeValue(Values.iri(venue + "first"));
+				secondIds[index] = valueStore.storeValue(Values.iri(venue + "second"));
+			}
+			valueStore.commit();
+
+			for (int index = 0; index < namespaceCount; index++) {
+				IRI first = assertInstanceOf(IRI.class, valueStore.getValue(firstIds[index]));
+				assertEquals("https://example.org/records/venue-" + index + "/first", first.stringValue());
+			}
+
+			valueStore.reads = 0;
+			for (int index = 0; index < namespaceCount; index++) {
+				IRI second = assertInstanceOf(IRI.class, valueStore.getValue(secondIds[index]));
+				String venue = "https://example.org/records/venue-" + index + "/";
+				assertEquals(venue, second.getNamespace());
+				assertEquals("second", second.getLocalName());
+				assertEquals(venue + "second", second.stringValue());
+			}
+			assertEquals(namespaceCount, valueStore.reads,
+					"Every IRI needs one dictionary read when all of its namespaces fit in the cache");
+		} finally {
+			valueStore.close();
+		}
+	}
+
+	private static final class CountingValueStore extends ValueStore implements AutoCloseable {
 		private int reads;
+		private boolean failCommitInspection;
+		private boolean failNextInspection;
 
 		CountingValueStore(File dir, LmdbStoreConfig config) throws IOException {
 			super(dir, config);
+		}
+
+		CountingValueStore(File dir, LmdbStoreConfig config, int formatVersion) throws IOException {
+			super(dir, StoreProperties.forDictionary(dir), config, false, null,
+					LmdbStoreFormat.forBulkGeneration(formatVersion, config), false);
+		}
+
+		@Override
+		int commitWriteTransaction(long transaction) {
+			int result = super.commitWriteTransaction(transaction);
+			failNextInspection = failCommitInspection;
+			failCommitInspection = false;
+			return result;
+		}
+
+		@Override
+		long lastTransactionId() throws IOException {
+			if (failNextInspection) {
+				failNextInspection = false;
+				throw new IOException("Injected failure after native commit");
+			}
+			return super.lastTransactionId();
 		}
 
 		@Override

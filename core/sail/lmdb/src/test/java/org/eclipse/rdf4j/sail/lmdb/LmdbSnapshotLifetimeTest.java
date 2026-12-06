@@ -80,11 +80,13 @@ class LmdbSnapshotLifetimeTest {
 	}
 
 	private void open(int format, boolean inline, LmdbStoreConfig config) throws Exception {
-		if (format == 2 && store == null) {
-			// New stores use v7 by default; retain the same v2 contract using an authentic empty 6.1.0 store.
-			LmdbCompatibilityFixtures.extract("v2-empty-inline-" + inline + ".zip", directory);
+		if (store == null) {
+			if (format == LmdbStoreFormat.LEGACY_VERSION) {
+				LmdbCompatibilityFixtures.extract("v2-empty-inline-" + inline + ".zip", directory);
+			} else if (format == LmdbStoreFormat.CANONICAL_IRI_VERSION) {
+				LmdbCompatibilityFixtures.createEmptyOwningGeneration(directory, format, config);
+			}
 		}
-		// Legacy fixtures retain format 2; an empty directory creates format 7 with the requested map size.
 		store = new LmdbStore(directory.toFile(), config);
 		store.init();
 		assertThat(values().getFormat().getVersion()).isEqualTo(format);

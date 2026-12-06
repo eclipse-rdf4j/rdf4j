@@ -23,9 +23,11 @@ final class ReferenceCountProof {
 	static final byte[] ALLOCATION_KEY = "allocation-highwater".getBytes(StandardCharsets.US_ASCII);
 	static final int GENERATION_BYTES = 16;
 	static final int BYTES = Integer.BYTES + 2 + GENERATION_BYTES + 2 * Long.BYTES + Integer.BYTES;
+	static final int NAMESPACE_LAYOUT_BYTES = BYTES + Integer.BYTES;
 	static final long MAX_NEXT_ID = 1L << 56;
 	private static final int MAGIC = 0x52434558; // RCEX
 	private static final byte SCHEMA = 1;
+	private static final byte NAMESPACE_LAYOUT_SCHEMA = 3;
 	// Counts active scalar-owner namespace/datatype dependencies and three child edges of each live SPOC term.
 	private static final byte OWNER_GRAPH_ALGORITHM = 1;
 
@@ -33,12 +35,30 @@ final class ReferenceCountProof {
 	}
 
 	static byte[] encode(byte[] generation, long transactionId, long nextId) {
-		if (generation.length != GENERATION_BYTES || transactionId < 0L || nextId <= 0L || nextId > MAX_NEXT_ID) {
+		if (nextId <= 0L || nextId > MAX_NEXT_ID) {
 			throw new IllegalArgumentException("Invalid reference-count proof authority");
 		}
-		ByteBuffer encoded = ByteBuffer.allocate(BYTES);
-		encoded.putInt(MAGIC).put(SCHEMA).put(OWNER_GRAPH_ALGORITHM).put(generation);
+		return encode(generation, transactionId, nextId, -1);
+	}
+
+	static byte[] encode(byte[] generation, long transactionId, NamespaceIdLayout.AllocationCounters counters) {
+		return encode(generation, transactionId, counters.nextOrdinaryId(), counters.lastNamespaceOrdinal());
+	}
+
+	private static byte[] encode(byte[] generation, long transactionId, long nextId, int namespaceRank) {
+		if (generation.length != GENERATION_BYTES || transactionId < 0L) {
+			throw new IllegalArgumentException("Invalid reference-count proof authority");
+		}
+		boolean namespaceLayout = namespaceRank >= 0;
+		ByteBuffer encoded = ByteBuffer.allocate(namespaceLayout ? NAMESPACE_LAYOUT_BYTES : BYTES);
+		encoded.putInt(MAGIC)
+				.put(namespaceLayout ? NAMESPACE_LAYOUT_SCHEMA : SCHEMA)
+				.put(OWNER_GRAPH_ALGORITHM)
+				.put(generation);
 		encoded.putLong(transactionId).putLong(nextId);
+		if (namespaceLayout) {
+			encoded.putInt(namespaceRank);
+		}
 		CRC32 checksum = new CRC32();
 		checksum.update(encoded.array(), 0, encoded.position());
 		encoded.putInt((int) checksum.getValue());
@@ -47,24 +67,47 @@ final class ReferenceCountProof {
 
 	/** Unsupported, malformed, stale and torn authority all degrade to UNKNOWN without decoding count payloads. */
 	static long trustedNextId(ByteBuffer proof, byte[] generation, long transactionId) {
-		if (proof == null || proof.remaining() != BYTES || generation == null
-				|| generation.length != GENERATION_BYTES) {
+		ByteBuffer encoded = verifiedPayload(proof, generation, transactionId, BYTES, SCHEMA);
+		if (encoded == null) {
 			return -1L;
 		}
-		byte[] bytes = new byte[BYTES];
+		long nextId = encoded.getLong();
+		return nextId > 0L && nextId <= MAX_NEXT_ID ? nextId : -1L;
+	}
+
+	static NamespaceIdLayout.AllocationCounters trustedAllocationCounters(ByteBuffer proof, byte[] generation,
+			long transactionId) {
+		ByteBuffer encoded = verifiedPayload(proof, generation, transactionId, NAMESPACE_LAYOUT_BYTES,
+				NAMESPACE_LAYOUT_SCHEMA);
+		if (encoded == null) {
+			return null;
+		}
+		try {
+			return new NamespaceIdLayout.AllocationCounters(encoded.getLong(), encoded.getInt());
+		} catch (IllegalArgumentException invalid) {
+			return null;
+		}
+	}
+
+	private static ByteBuffer verifiedPayload(ByteBuffer proof, byte[] generation, long transactionId, int length,
+			byte schema) {
+		if (proof == null || proof.remaining() != length || generation == null
+				|| generation.length != GENERATION_BYTES) {
+			return null;
+		}
+		byte[] bytes = new byte[length];
 		proof.duplicate().get(bytes);
 		ByteBuffer encoded = ByteBuffer.wrap(bytes);
-		if (encoded.getInt() != MAGIC || encoded.get() != SCHEMA || encoded.get() != OWNER_GRAPH_ALGORITHM) {
-			return -1L;
+		if (encoded.getInt() != MAGIC || encoded.get() != schema || encoded.get() != OWNER_GRAPH_ALGORITHM) {
+			return null;
 		}
 		byte[] identity = new byte[GENERATION_BYTES];
 		encoded.get(identity);
 		if (!Arrays.equals(identity, generation) || encoded.getLong() != transactionId) {
-			return -1L;
+			return null;
 		}
-		long nextId = encoded.getLong();
 		CRC32 checksum = new CRC32();
-		checksum.update(bytes, 0, BYTES - Integer.BYTES);
-		return nextId > 0L && nextId <= MAX_NEXT_ID && encoded.getInt() == (int) checksum.getValue() ? nextId : -1L;
+		checksum.update(bytes, 0, length - Integer.BYTES);
+		return encoded.getInt(length - Integer.BYTES) == (int) checksum.getValue() ? encoded : null;
 	}
 }

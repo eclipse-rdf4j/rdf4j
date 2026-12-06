@@ -54,10 +54,10 @@ class LmdbStoreFormatCompatibilityTest {
 	}
 
 	@Test
-	void newStoreAuthorsFormatSeven() throws Exception {
+	void newStoreAuthorsFormatEight() throws Exception {
 		openAndClose(true);
 		Properties properties = readProperties();
-		assertThat(properties.getProperty("version")).isEqualTo("7");
+		assertThat(properties.getProperty("version")).isEqualTo("8");
 		assertThat(properties.getProperty("literal-reference-encoding")).isEqualTo("core-v1");
 		assertThat(Files.readString(directory.resolve("lmdbrdf.ver")))
 				.isEqualTo(LmdbStore.CORE_LITERAL_REFERENCE_MARKER);
@@ -68,7 +68,8 @@ class LmdbStoreFormatCompatibilityTest {
 		Path config = directory.resolve("config.ttl");
 		Files.writeString(config, "repository manager configuration");
 		openAndClose(true);
-		assertThat(readProperties().getProperty("version")).isEqualTo("7");
+		assertThat(readProperties().getProperty("version"))
+				.isEqualTo(Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
 		assertThat(Files.readString(config)).isEqualTo("repository manager configuration");
 	}
 

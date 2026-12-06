@@ -45,6 +45,37 @@ class PartitionValueDictionaryBuilderTest {
 	@TempDir
 	Path temporaryDirectory;
 
+	@Test
+	void assignsTypedNamespaceAndUnshiftedPredicateWindow() throws Exception {
+		long memoryBudgetBytes = 1024L * 1024L;
+		LmdbStoreConfig config = new LmdbStoreConfig("spoc").setInlineLiterals(false);
+		Path directory = Files.createDirectory(temporaryDirectory.resolve("reserved-ranks"));
+		var values = SimpleValueFactory.getInstance();
+		IRI predicate = values.createIRI("http://example.com/shared/predicate");
+		IRI subject = values.createIRI("http://example.com/shared/subject");
+		CanonicalStagedInput staged;
+		try (CanonicalStatementStager stager = new CanonicalStatementStager(directory, config, 4, 8,
+				memoryBudgetBytes, BulkCompression.NONE)) {
+			stager.writeStatement(values.createStatement(subject, predicate, subject));
+			staged = stager.stagedInput();
+		}
+		var dependencies = ValueDependencyCollector.collect(staged, directory, 4, 8, config, BulkCompression.NONE,
+				() -> false);
+		var predicates = PredicateIdPlan.build(staged, directory,
+				BulkCompression.NONE.codecFor(BulkArtifact.PREDICATE_ID_PLAN), () -> false);
+		var dictionary = PartitionValueDictionaryBuilder.build(staged, dependencies, directory, 4, memoryBudgetBytes,
+				8, config, BulkCompression.NONE, () -> false, predicates);
+		List<PartitionValueDictionary.Entry> entries = new ArrayList<>();
+		dictionary.forEachEntry(entries::add);
+		assertThat(ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encode(predicate)).id()))
+				.isEqualTo(1L);
+		assertThat(ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encode(subject)).id()))
+				.isEqualTo(65L);
+		assertThat(
+				ValueIds.referenceOrdinal(findEntry(entries, CanonicalTermCodec.encodeNamespace(subject.getNamespace()))
+						.id())).isEqualTo(1L);
+	}
+
 	@ParameterizedTest
 	@ValueSource(ints = { 2, 3 })
 	void adaptiveLeafPreparationOverlapsAndKeepsIdsAndMergedRolesDeterministic(int workers) throws Exception {
@@ -314,6 +345,21 @@ class PartitionValueDictionaryBuilderTest {
 	}
 
 	@Test
+	void namespaceRangeCanEndAtTheIntLimitWithTrailingEmptyPartitions() throws Exception {
+		long[][] counts = new long[3][ValueIds.T_TRIPLE + 1];
+		counts[0][ValueIds.T_PTR] = Integer.MAX_VALUE - 1L;
+		counts[1][ValueIds.T_PTR] = 1;
+		long[][] starts = PartitionValueDictionaryBuilder.planRanges(counts, true);
+		assertThat(starts[0][ValueIds.T_PTR]).isEqualTo(1L);
+		assertThat(starts[1][ValueIds.T_PTR]).isEqualTo(Integer.MAX_VALUE);
+
+		counts[2][ValueIds.T_PTR] = 1;
+		assertThatThrownBy(() -> PartitionValueDictionaryBuilder.planRanges(counts, true))
+				.isInstanceOf(IOException.class)
+				.hasMessageContaining("namespace");
+	}
+
+	@Test
 	void capsDictionaryMergeFanInByFileDescriptorsAndMemory() {
 		PartitionValueDictionaryBuilder.MergeFanInPlan descriptorLimited = PartitionValueDictionaryBuilder
 				.planMergeFanIn(20, 20L, 6, Long.MAX_VALUE, BulkCodec.NONE, 128L);
@@ -385,7 +431,7 @@ class PartitionValueDictionaryBuilderTest {
 		assertThat(sharedEntry.roles() & sharedRoles).isEqualTo(sharedRoles);
 
 		PartitionValueDictionary.Entry predicateEntry = findEntry(entries, CanonicalTermCodec.encode(predicate));
-		assertThat(predicatePlan.idFor(predicateEntry.key())).isEqualTo(predicateEntry.id());
+		assertThat(ValueIds.referenceOrdinal(predicatePlan.idFor(predicateEntry.key()))).isEqualTo(1L);
 		assertThat(ValueIds.getValue(predicateEntry.id())).isEqualTo(1L);
 
 		byte[] namespaceKey = CanonicalTermCodec.encodeNamespace(shared.getNamespace());

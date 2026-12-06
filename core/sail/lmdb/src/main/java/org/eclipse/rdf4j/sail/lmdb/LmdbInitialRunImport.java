@@ -42,7 +42,7 @@ import org.slf4j.LoggerFactory;
  * written in one merge when the import completes.
  *
  * <p>
- * While the import is active the data directory holds {@value #MARKER_FILE_NAME}. It is created when the import starts
+ * While the import is active the data directory holds its format-specific marker. It is created when the import starts
  * and synced in the background, and the import's first native commit waits for that sync, so a crash that keeps any of
  * the import's data keeps the marker too. It is deleted only after the final merge committed in both environments (and
  * was synced, when the store syncs its commits). A store that starts with the marker present was interrupted mid-import
@@ -51,9 +51,9 @@ import org.slf4j.LoggerFactory;
  */
 final class LmdbInitialRunImport implements Closeable {
 
-	// Older format-6 binaries delete their marker's generation before checking store.properties. They must not
-	// recognize an interrupted format-7 generation as their own, even when the lexical records happen to be simple.
-	static final String MARKER_FILE_NAME = ".lmdb-initial-import-v7.incomplete";
+	// Older writers can reset the generation identified by their own marker. Give each layout a distinct marker.
+	static final String FORMAT_SEVEN_MARKER_FILE_NAME = ".lmdb-initial-import-v7.incomplete";
+	static final String MARKER_FILE_NAME = ".lmdb-initial-import-v8.incomplete";
 	static final String LEGACY_MARKER_FILE_NAME = ".lmdb-initial-import.incomplete";
 	static final String RUN_DIRECTORY_NAME = ".lmdb-initial-import-runs";
 	private static final String RESET_STATE_PREFIX = "rdf4j-lmdb-initial-import-reset-v1:";
@@ -296,15 +296,17 @@ final class LmdbInitialRunImport implements Closeable {
 	 */
 	static boolean resetInterruptedImport(Path dataDir, LmdbStoreFormat format) throws IOException {
 		boolean currentMarker = Files.exists(dataDir.resolve(MARKER_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
+		boolean formatSevenMarker = Files.exists(dataDir.resolve(FORMAT_SEVEN_MARKER_FILE_NAME),
+				LinkOption.NOFOLLOW_LINKS);
 		boolean legacyMarker = Files.exists(dataDir.resolve(LEGACY_MARKER_FILE_NAME), LinkOption.NOFOLLOW_LINKS);
-		if (!currentMarker && !legacyMarker) {
+		if (!currentMarker && !formatSevenMarker && !legacyMarker) {
 			return false;
 		}
 		if (format == null || !format.usesCanonicalIriEncoding()) {
 			throw new IOException("Cannot reset an initial import without a supported persisted format");
 		}
 		Path marker = dataDir.resolve(markerFileName(format));
-		if (legacyMarker
+		if (legacyMarker || (currentMarker && formatSevenMarker)
 				|| !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
 			throw new IOException("Initial import marker disagrees with persisted LmdbStore format "
 					+ format.getVersion());
@@ -373,9 +375,9 @@ final class LmdbInitialRunImport implements Closeable {
 
 	static String markerFileName(LmdbStoreFormat format) {
 		if (format == null || !format.usesCanonicalIriEncoding()) {
-			throw new IllegalArgumentException("Initial import requires canonical LmdbStore format 7");
+			throw new IllegalArgumentException("Initial import requires a canonical LmdbStore format");
 		}
-		return MARKER_FILE_NAME;
+		return format.usesTypedNamespaceIds() ? MARKER_FILE_NAME : FORMAT_SEVEN_MARKER_FILE_NAME;
 	}
 
 	private static long saturatedMultiply(long left, long right) {

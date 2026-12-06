@@ -8,15 +8,17 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 work_root="${RDF4J_CANONICAL_COMPAT_WORKDIR:-${repo_root}/target/canonical-iri-compatibility}"
 regenerate=false
 with_prechange_baseline=false
+with_format7_baseline=false
 regenerate_unsupported=false
 usage() {
     cat <<EOF
-Usage: $0 [--regenerate-fixtures] [--with-prechange-baseline] [--regenerate-unsupported-format6]
+Usage: $0 [--regenerate-fixtures] [--with-format7-baseline] [--with-prechange-baseline] [--regenerate-unsupported-format6]
 
 Build the actual RDF4J 6.1.0 release and verify format-2 read/write/reopen compatibility,
-format-7 rejection by that release, and current rejection of unsupported format 6.
+format-8 rejection by that release, and current rejection of unsupported format 6.
 
   --regenerate-fixtures            Regenerate the positive format-2 compatibility fixture.
+  --with-format7-baseline          Build the format-7 milestone, alternate writers on its fixture, and verify format-8 rejection.
   --with-prechange-baseline        Also build the old format-6 binary for benchmarks and
                                   its rejection of interrupted format-7 bulk publication.
   --regenerate-unsupported-format6 Regenerate the negative-only format-6 fixture; implies
@@ -28,6 +30,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case $1 in
         --regenerate-fixtures) regenerate=true ;;
+        --with-format7-baseline) with_format7_baseline=true ;;
         --with-prechange-baseline) with_prechange_baseline=true ;;
         --regenerate-unsupported-format6)
             regenerate_unsupported=true
@@ -43,6 +46,7 @@ work_root="$(cd -- "${work_root}" && pwd)"
 
 release_commit=46a2d41ab16fead609884ee655e26e6baa1ce325
 format_six_commit=db572a45a401d9e7284b321efba0adbd6d577e6c
+format_seven_commit=efe3fa31a79788f50e90f1cba2c54884630e68d4
 runner_source="${repo_root}/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/CanonicalIriCompatibilityProcess.java"
 bulk_runner_source="${repo_root}/core/sail/lmdb/src/test/java/org/eclipse/rdf4j/sail/lmdb/bulk/CanonicalIriFormatSixBulkCompatibilityProcess.java"
 
@@ -100,6 +104,9 @@ build_producer() {
 }
 
 build_producer 2 6.1.0 https://github.com/eclipse-rdf4j/rdf4j.git "${release_commit}"
+if ${with_format7_baseline}; then
+    build_producer 7 6.2.0-M4 https://github.com/eclipse-rdf4j/rdf4j.git "${format_seven_commit}"
+fi
 if ${with_prechange_baseline}; then
     build_producer 6 6.2.0-SNAPSHOT https://github.com/HASMAC-AS/rdf4j.git "${format_six_commit}"
 fi
@@ -149,6 +156,9 @@ fi
 
 test_selection=LmdbCanonicalIriCompatibilityTest,LmdbCanonicalIriFormatPolicyTest
 baseline_options=()
+if ${with_format7_baseline}; then
+    baseline_options+=("-Drdf4j.lmdb.canonical.compat.classpath.format7=$(cat "${work_root}/format-7/classpath.txt")")
+fi
 if ${with_prechange_baseline}; then
     test_selection+=,VersionedBulkWorkspaceFormatTest#originalFormatSixBinaryRejectsMarkerOnlyCanonicalGenerationWithoutChangingFiles
     baseline_options+=("-Drdf4j.lmdb.canonical.compat.classpath.format6=$(cat "${work_root}/format-6/classpath.txt")")

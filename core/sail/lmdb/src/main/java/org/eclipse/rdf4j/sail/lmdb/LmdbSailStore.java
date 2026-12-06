@@ -7047,7 +7047,7 @@ class LmdbSailStore implements SailStore {
 					: null;
 			var valueStore = valueStoreFactory == null
 					? new ValueStore(new File(dataDir, "values"), properties, config, false,
-							duringValueOverlayWarmupScanForTest, format, true)
+							duringValueOverlayWarmupScanForTest, format, true, null, !temporaryOverflow)
 					: valueStoreFactory.create(new File(dataDir, "values"), properties, config);
 			this.valueStore = valueStore;
 			if (afterValueStoreOpenForTest != null) {
@@ -7160,6 +7160,9 @@ class LmdbSailStore implements SailStore {
 			try {
 				if (!initialImportClosing && postReadyInitialization != null) {
 					postReadyInitialization.run();
+				}
+				if (!initialImportClosing) {
+					valueStore.warmResidentNamespaces(() -> initialImportClosing);
 				}
 				postReadyStatus = initialImportClosing ? "CANCELLED" : "READY";
 			} catch (RuntimeException failure) {
