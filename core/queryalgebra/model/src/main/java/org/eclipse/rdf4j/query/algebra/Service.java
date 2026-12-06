@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 
 /**
@@ -80,43 +81,49 @@ public class Service extends UnaryTupleOperator {
 	 *---------*/
 
 	/** Constant variable names originating from references owned by this SERVICE, excluding nested SERVICEs. */
+	@InternalUseOnly
 	public Set<String> getBNodeReferenceVarNames() {
 		return bnodeReferenceVarNames;
 	}
 
-	public void setBNodeReferenceVarNames(Set<String> names) {
+	void setBNodeReferenceVarNames(Set<String> names) {
 		bnodeReferenceVarNames = Set.copyOf(names);
 	}
 
 	/** Reference identifiers owned by the receiving service, never the local executing repository. */
+	@InternalUseOnly
 	public Set<String> getReservedBNodeIDs() {
 		return reservedBNodeIDs;
 	}
 
-	public void setReservedBNodeIDs(Set<String> ids) {
+	void setReservedBNodeIDs(Set<String> ids) {
 		reservedBNodeIDs = Set.copyOf(ids);
 	}
 
 	/** Whether the receiving parser must understand references, including syntax in nested SERVICE bodies. */
+	@InternalUseOnly
 	public boolean containsBNodeReferenceSyntax() {
 		return containedBNodeReferenceSyntax || hasBNodeReferences();
 	}
 
-	public void setContainsBNodeReferenceSyntax(boolean contained) {
+	void setContainsBNodeReferenceSyntax(boolean contained) {
 		containedBNodeReferenceSyntax = contained;
 	}
 
+	@InternalUseOnly
 	public boolean hasBNodeReferences() {
 		return !reservedBNodeIDs.isEmpty() || !bnodeReferenceVarNames.isEmpty();
 	}
 
 	/** Whether the parser has initialized ownership for the current SERVICE body and prologue. */
+	@InternalUseOnly
 	public boolean isBNodeReferenceMetadataInitialized() {
 		ensurePreparedQueryString();
 		return bnodeReferenceMetadataInitialized;
 	}
 
 	/** Installs immutable lexical ownership metadata without resolving any repository identities. */
+	@InternalUseOnly
 	public void setBNodeReferenceMetadata(Set<String> ids, Set<String> names, boolean containedSyntax) {
 		reservedBNodeIDs = Set.copyOf(ids);
 		bnodeReferenceVarNames = Set.copyOf(names);

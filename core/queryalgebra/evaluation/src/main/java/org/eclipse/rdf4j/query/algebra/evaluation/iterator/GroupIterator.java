@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -66,7 +67,6 @@ import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupConcat;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
-import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.Max;
 import org.eclipse.rdf4j.query.algebra.Min;
 import org.eclipse.rdf4j.query.algebra.NAryValueOperator;
@@ -86,8 +86,9 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.RebindableQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
-import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil.NumericSubtotal;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.parser.sparql.aggregate.AggregateCollector;
@@ -236,11 +237,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 	@Override
 	protected Iterator<BindingSet> getIterator() throws QueryEvaluationException {
 		// Custom prepared accessors can read member bindings beyond the variable named in the algebra.
-		StatementPatternQueryEvaluationStep directScan = reusableAggregateArguments != null
+		boolean selectFields = reusableAggregateArguments != null
 				&& context.allowsDirectVariableReads() && !group.isRuntimeTelemetryEnabled()
 				&& cf.getClass() == DefaultCollectionFactory.class
-				&& arguments instanceof StatementPatternQueryEvaluationStep scan ? scan : null;
-		MemberRequirements members = directScan == null ? null : new MemberRequirements();
+				&& (arguments instanceof StatementPatternQueryEvaluationStep
+						|| group.getClass() == Group.class
+								&& RebindableQueryEvaluationStep.canSelectGroupMemberFields(group.getArg(), arguments));
+		MemberRequirements members = selectFields ? new MemberRequirements() : null;
 		try (var preparation = PreparedBlankNodeExecution.prepare()) {
 			var aggregates = makeAggregates(members);
 			var keys = prepareGroupKeys();
@@ -251,7 +254,14 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			QueryEvaluationStep selectedMembers;
 			if (members != null && members.known) {
 				members.bindings.addAll(group.getGroupBindingNames());
-				selectedMembers = directScan.forGroup(group, members.bindings, parentBindings);
+				if (arguments instanceof StatementPatternQueryEvaluationStep directScan) {
+					selectedMembers = directScan.forGroup(group, members.bindings, parentBindings);
+				} else {
+					selectedMembers = members.bindings.stream().allMatch(context::hasTransparentBinding)
+							? RebindableQueryEvaluationStep.selectGroupMemberFields(group.getArg(), arguments,
+									members.bindings, parentBindings)
+							: arguments;
+				}
 			} else {
 				selectedMembers = arguments;
 			}
@@ -305,6 +315,19 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 	private record GroupKeys(List<Function<BindingSet, Value>> getValues,
 			List<BiConsumer<Value, MutableBindingSet>> setBindings, Function<BindingSet, BindingSet> groupKeyInput,
 			BlankNodeEffects effects) {
+	}
+
+	/** Used only within the private in-memory group map with one prepared key accessor. */
+	private record SingleValueGroupKey(Value value, int hash) implements BindingSetKey {
+		@Override
+		public int hashCode() {
+			return hash;
+		}
+
+		@Override
+		public boolean equals(Object other) {
+			return other instanceof SingleValueGroupKey key && hash == key.hash && Objects.equals(value, key.value);
+		}
 	}
 
 	private GroupKeys prepareGroupKeys() {
@@ -460,16 +483,30 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 			var getValues = keys.getValues();
 			ToIntFunction<BindingSet> hashMaker = cf.hashOfBindingSetFuntion(getValues);
+			boolean defaultFactory = cf.getClass() == DefaultCollectionFactory.class;
+			Function<BindingSet, Value> singleKeyAccessor = defaultFactory && getValues.size() == 1
+					? getValues.getFirst()
+					: null;
+			var singleAggregate = defaultFactory && aggregates.size() == 1 ? aggregates.getFirst() : null;
 			QueryExecutionContext.ReplayCheckpoint checkpoint = QueryExecutionContext.replayCheckpoint();
 			Consumer<BindingSet> addMember = row -> {
 				BindingSet keyInput = keys.groupKeyInput().apply(row);
-				BindingSetKey key = cf.createBindingSetKey(keyInput, getValues, hashMaker);
+				// Prepare the stored value before the independent hash read, as in the factory path.
+				BindingSetKey key = singleKeyAccessor == null ? cf.createBindingSetKey(keyInput, getValues, hashMaker)
+						: new SingleValueGroupKey(singleKeyAccessor.apply(keyInput), hashMaker.applyAsInt(keyInput));
 				Entry entry = entries.get(key);
 				if (entry == null) {
-					List<AggregateCollector> collectors = makeCollectors(aggregates);
-					List<Predicate<?>> predicates = new ArrayList<>(aggregates.size());
-					for (AggregatePredicateCollectorSupplier<?, ?> aggregate : aggregates) {
-						predicates.add(aggregate.makePotentialDistinctTest.get());
+					List<AggregateCollector> collectors;
+					List<Predicate<?>> predicates;
+					if (singleAggregate != null) {
+						collectors = Collections.singletonList(singleAggregate.makeAggregateCollector.get());
+						predicates = Collections.singletonList(singleAggregate.makePotentialDistinctTest.get());
+					} else {
+						collectors = makeCollectors(aggregates);
+						predicates = new ArrayList<>(aggregates.size());
+						for (AggregatePredicateCollectorSupplier<?, ?> aggregate : aggregates) {
+							predicates.add(aggregate.makePotentialDistinctTest.get());
+						}
 					}
 					entry = new Entry(keyInput, collectors, predicates);
 					entries.put(key, entry);
@@ -511,7 +548,12 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 	private void recordGroupMetrics(long inputRows, Collection<Entry> entries, long aggregateEvalCount) {
 		long groupsCreated = entries == null ? 0 : entries.size();
-		long maxGroupSize = entries == null ? 0 : entries.stream().mapToLong(Entry::getSize).max().orElse(0);
+		long maxGroupSize = 0;
+		// Standard groups store the maximum with runtime telemetry. Preserve custom metric and map observations.
+		if (entries != null && (group.getClass() != Group.class || cf.getClass() != DefaultCollectionFactory.class
+				|| group.isRuntimeTelemetryEnabled())) {
+			maxGroupSize = entries.stream().mapToLong(Entry::getSize).max().orElse(0);
+		}
 
 		group.setLongMetricActual(TelemetryMetricNames.GROUPS_CREATED_ACTUAL, groupsCreated);
 		group.setLongMetricActual(TelemetryMetricNames.MAX_GROUP_SIZE_ACTUAL, maxGroupSize);
@@ -667,7 +709,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 
 			SumAggregate agg = new SumAggregate(argument);
 			Supplier<Predicate<Value>> predicate = createDistinctSingleValueTest(operator);
-			return new AggregatePredicateCollectorSupplier<>(agg, predicate, () -> new IntegerCollector(vf),
+			return new AggregatePredicateCollectorSupplier<>(agg, predicate, () -> new SumCollector(vf),
 					ge.getName(), argument);
 		} else if (operator instanceof Avg) {
 			Function<BindingSet, Value> argument = precompileUnaryArg(operator);
@@ -729,7 +771,21 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				return createUnaryCustomAggregate(ge, operator, aggOperator, unaryFactory.get());
 			}
 
-			throw new QueryEvaluationException("Unknown aggregate function '" + aggOperator.getIRI() + "'");
+			// An unregistered aggregate leaves its own result unbound in each group. Its arguments
+			// still run on the members, and other aggregates in the group still produce values.
+			var arguments = precompileNAryArg(aggOperator);
+			AggregateProcessor<AggregateCollector, Value> evaluateArguments = (row, distinct, collector) -> {
+				for (int i = 0; i < argumentCount; i++) {
+					arguments.apply(i, row);
+				}
+			};
+			String message = "Unknown aggregate function '" + aggOperator.getIRI() + "'";
+			AggregateCollector failure = () -> {
+				throw new ValueExprEvaluationException(message);
+			};
+			return new AggregatePredicateCollectorSupplier<>(evaluateArguments, ALWAYS_TRUE_VALUE_SUPPLIER,
+					() -> failure, ge.getName(), arguments.blankNodeEffects(), AggregateCollector::getFinalValue,
+					false);
 		}
 
 		return null;
@@ -1030,14 +1086,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		}
 	}
 
-	private static class IntegerCollector implements AggregateCollector {
+	private static class SumCollector implements AggregateCollector {
 		private ValueExprEvaluationException typeError;
 
-		private Literal value;
+		private final NumericSubtotal subtotal;
 
-		public IntegerCollector(ValueFactory vf) {
-			super();
-			this.value = vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
+		public SumCollector(ValueFactory vf) {
+			subtotal = new NumericSubtotal(vf);
 		}
 
 		public void setTypeError(ValueExprEvaluationException typeError) {
@@ -1054,20 +1109,20 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				// a type error occurred while processing the aggregate, throw it now.
 				throw typeError;
 			}
-			return value;
+			return subtotal.sum();
 		}
 	}
 
 	private class AvgCollector implements AggregateCollector {
 		private final ValueFactory vf;
-		private Literal sum;
+		private final NumericSubtotal subtotal;
 		private long count;
 		private ValueExprEvaluationException typeError;
 
 		public AvgCollector(ValueFactory vf) {
 			super();
 			this.vf = vf;
-			sum = vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
+			subtotal = new NumericSubtotal(vf);
 		}
 
 		public void setTypeError(ValueExprEvaluationException typeError) {
@@ -1090,8 +1145,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				return vf.createLiteral("0", CoreDatatype.XSD.INTEGER);
 			}
 
-			Literal sizeLit = SimpleValueFactory.getInstance().createLiteral(count);
-			return MathUtil.compute(sum, sizeLit, MathOp.DIVIDE);
+			return subtotal.divide(count);
 		}
 	}
 
@@ -1276,13 +1330,13 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 		}
 	}
 
-	private static class SumAggregate extends AggregateFunction<IntegerCollector, Value> {
+	private static class SumAggregate extends AggregateFunction<SumCollector, Value> {
 		public SumAggregate(Function<BindingSet, Value> f) {
 			super(f);
 		}
 
 		@Override
-		public void processAggregate(BindingSet s, Predicate<Value> distinctValue, IntegerCollector sum)
+		public void processAggregate(BindingSet s, Predicate<Value> distinctValue, SumCollector sum)
 				throws QueryEvaluationException {
 			if (sum.hasError()) {
 				// halt further processing if a type error has been raised
@@ -1296,7 +1350,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 						Literal literal = (Literal) v;
 						CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 						if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-							sum.value = MathUtil.compute(sum.value, literal, MathOp.PLUS);
+							sum.subtotal.add(literal);
 						} else {
 							sum.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 						}
@@ -1330,7 +1384,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 					CoreDatatype.XSD datatype = nextLiteral.getCoreDatatype().asXSDDatatypeOrNull();
 
 					if (datatype != null && datatype.isNumericDatatype()) {
-						avg.sum = MathUtil.compute(avg.sum, nextLiteral, MathOp.PLUS);
+						avg.subtotal.add(nextLiteral);
 					} else {
 						avg.setTypeError(new ValueExprEvaluationException("not a number: " + v));
 					}
@@ -1381,7 +1435,9 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 	}
 
 	private static class StringBuilderCollector implements AggregateCollector {
-		private StringBuilder concatenated;
+		private CharSequence concatenated;
+		private String second;
+		private String pendingSeparator;
 		private final ValueFactory vf;
 
 		public StringBuilderCollector(ValueFactory vf) {
@@ -1389,12 +1445,40 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 			this.vf = vf;
 		}
 
+		private void append(String separator, Value value) {
+			CharSequence contents = concatenated;
+			if (contents instanceof StringBuilder builder) {
+				builder.append(separator).append(value.stringValue());
+			} else if (contents == null) {
+				concatenated = String.valueOf(value.stringValue());
+			} else if (second == null) {
+				second = String.valueOf(value.stringValue());
+				pendingSeparator = separator;
+			} else {
+				// Groups with a third term resume incremental appends with the default builder capacity.
+				StringBuilder builder = new StringBuilder().append((String) contents)
+						.append(pendingSeparator)
+						.append(second);
+				concatenated = builder;
+				second = null;
+				pendingSeparator = null;
+				builder.append(separator).append(value.stringValue());
+			}
+		}
+
 		@Override
 		public Value getFinalValue() throws ValueExprEvaluationException {
-			if (concatenated == null || concatenated.length() == 0) {
-				return vf.createLiteral("");
+			CharSequence contents = concatenated;
+			if (contents instanceof String first) {
+				if (second == null) {
+					return vf.createLiteral(first.isEmpty() ? "" : new String(first));
+				}
+				if (first.isEmpty() && second.isEmpty() && "".equals(pendingSeparator)) {
+					return vf.createLiteral("");
+				}
+				return vf.createLiteral(first + pendingSeparator + second);
 			}
-			return vf.createLiteral(concatenated.toString());
+			return vf.createLiteral(contents == null || contents.isEmpty() ? "" : contents.toString());
 		}
 	}
 
@@ -1418,12 +1502,7 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				throws QueryEvaluationException {
 			Value v = evaluate(s);
 			if (v != null && distinctValue.test(v)) {
-				if (collector.concatenated == null) {
-					collector.concatenated = new StringBuilder();
-				} else {
-					collector.concatenated.append(separator);
-				}
-				collector.concatenated.append(v.stringValue());
+				collector.append(separator, v);
 			}
 		}
 	}

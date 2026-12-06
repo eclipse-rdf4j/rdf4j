@@ -4094,8 +4094,9 @@ class TripleStore implements Closeable {
 	}
 
 	private static BooleanSupplier exactIndexCancellation(CursorCancellation cancellation) {
+		var replay = QueryExecutionContext.replayCheckpoint();
 		return () -> {
-			QueryExecutionContext.checkpointReplaySafepoint();
+			replay.checkpointNow();
 			if (cancellation != null) {
 				cancellation.checkpointNow();
 			}

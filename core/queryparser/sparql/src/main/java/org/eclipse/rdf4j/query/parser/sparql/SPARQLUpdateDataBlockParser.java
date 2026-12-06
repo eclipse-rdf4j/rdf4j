@@ -75,6 +75,7 @@ public class SPARQLUpdateDataBlockParser extends TriGParser {
 		parseOptions = Objects.requireNonNull(options);
 	}
 
+	@InternalUseOnly
 	public void setBlankNodeAllocationScope(BlankNodeAllocationScope scope) {
 		allocationScope = scope;
 		executionAllocationPolicy |= scope != null;
@@ -91,11 +92,13 @@ public class SPARQLUpdateDataBlockParser extends TriGParser {
 		executionAllocationPolicy = true;
 	}
 
+	@InternalUseOnly
 	public Set<String> getReferencedBNodeIDs() {
 		return referenceIDs;
 	}
 
 	/** Ordinary DATA labels are scoped separately from fixed reference identifiers. */
+	@InternalUseOnly
 	public Set<String> getUsedBNodeIDs() {
 		return usedBNodeIDs;
 	}

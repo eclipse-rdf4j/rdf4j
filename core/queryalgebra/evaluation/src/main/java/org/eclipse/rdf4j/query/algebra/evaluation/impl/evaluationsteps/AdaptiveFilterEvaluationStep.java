@@ -32,6 +32,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -54,7 +55,6 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
@@ -67,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -93,6 +94,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
  * Prepared site bundles for drainable ordinary join regions. The algebra and prepared conditions are immutable during
  * evaluation; controller, counters and the current input cohort belong to each independently opened iteration.
  */
+@InternalUseOnly
 public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, RestrictionPlanProvider {
 
 	// A scope is installed only around a query's synchronous evaluate/pull/close calls, never while its consumer is
@@ -338,8 +340,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		Compiler compiler;
 		try {
 			compiler = new Compiler(strategy, planning, statistics, expression, anchor, positions, members);
-		} catch (QueryEvaluationException unavailableCondition) {
-			// Standard FILTER preparation already preserves its compilation-error-to-empty behavior.
+		} catch (ValueExprEvaluationException unavailableCondition) {
 			return standard;
 		}
 		Node body = compiler.compile(expression);
@@ -1621,6 +1622,16 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		@Override
 		public boolean canOmitUnusedStatementBindings() {
 			return delegate.canOmitUnusedStatementBindings();
+		}
+
+		@Override
+		public QueryEvaluationContext freshBindingSetFactory() {
+			return delegate.freshBindingSetFactory();
+		}
+
+		@Override
+		public boolean hasTransparentBinding(String name) {
+			return delegate.hasTransparentBinding(name);
 		}
 
 		@Override

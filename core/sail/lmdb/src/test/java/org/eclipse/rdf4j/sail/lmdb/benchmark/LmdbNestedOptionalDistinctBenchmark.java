@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -45,13 +46,14 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
+import org.openjdk.jmh.infra.Blackhole;
 
 /**
  * A procurement awards report that reuses supplier sites and certificates, buyer contacts, and commodity
  * classifications across awards. The deepest OPTIONAL chain follows a site address through geography to the authority
  * administering a trade agreement. Award notices and certificates supply XSD, RDF, and procurement-specific literals.
- * The two publication channels per award produce duplicate projected rows. At the default scale, DISTINCT reduces 43.2
- * million candidate rows to 21.6 million 28-column results.
+ * Joining both publication channels for every award would produce 43.2 million solution mappings at the default scale.
+ * The report returns 21.6 million distinct 28-column rows. A plan can check for the existence of a channel.
  */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.AverageTime)
@@ -64,7 +66,15 @@ public class LmdbNestedOptionalDistinctBenchmark {
 	private static final String NS = "urn:rdf4j:lmdb:procurement:";
 	private static final int PROJECTION_WIDTH = 28;
 	private static final long MAP_SIZE = 512L * 1024 * 1024;
-	private static final String QUERY = """
+	private static final String BUYER_GROUP = """
+			WHERE { ?award pc:contractingAuthority ?buyer ; pc:awardValue ?value }
+			GROUP BY ?buyer
+			""";
+	static final String BUYER_TOTALS = "PREFIX pc: <" + NS + "> SELECT ?buyer (COUNT(?award) AS ?awards) "
+			+ "(SUM(?value) AS ?total) " + BUYER_GROUP + "ORDER BY DESC(?total) ?buyer";
+	private static final String BUYER_COUNTS = "PREFIX pc: <" + NS + "> SELECT ?buyer (COUNT(?award) AS ?awards) "
+			+ BUYER_GROUP + "ORDER BY ?buyer";
+	static final String QUERY = """
 			PREFIX pc: <urn:rdf4j:lmdb:procurement:>
 			SELECT DISTINCT ?award ?supplier ?buyer ?category
 			                ?awardDate ?awardValue ?noticeSummary ?noticeMetadata ?awardReference
@@ -157,12 +167,7 @@ public class LmdbNestedOptionalDistinctBenchmark {
 			repository.init();
 			try (RepositoryConnection connection = repository.getConnection()) {
 				connection.begin(IsolationLevels.NONE);
-				ProcurementFixture fixture = new ProcurementFixture(connection);
-				fixture.addGeography();
-				fixture.addSuppliers();
-				fixture.addBuyers();
-				fixture.addCommodityTaxonomy();
-				expectedRows = fixture.addAwards(awardCount);
+				expectedRows = loadProcurement(connection, awardCount);
 				connection.commit();
 				System.out.printf("Setup complete with %,d triples and %,d expected distinct rows%n",
 						connection.size(), expectedRows);
@@ -210,7 +215,43 @@ public class LmdbNestedOptionalDistinctBenchmark {
 
 	@Benchmark
 	public long nestedOptionalDistinct() {
+		return evaluateReport(false);
+	}
+
+	/** Consumes the lexical representation of every bound result term. */
+	@Benchmark
+	public long nestedOptionalDistinctReadTerms() {
+		return evaluateReport(true);
+	}
+
+	@Benchmark
+	public void groupedAwardTotals(Blackhole consumer) {
+		readBuyerGroups(BUYER_TOTALS, consumer);
+	}
+
+	@Benchmark
+	public void groupedAwardCounts(Blackhole consumer) {
+		readBuyerGroups(BUYER_COUNTS, consumer);
+	}
+
+	private void readBuyerGroups(String query, Blackhole consumer) {
+		long awards = 0;
+		try (RepositoryConnection connection = repository.getConnection();
+				TupleQueryResult result = connection.prepareTupleQuery(query).evaluate()) {
+			while (result.hasNext()) {
+				var row = result.next();
+				awards += ((Literal) row.getValue("awards")).longValue();
+				consumer.consume(row);
+			}
+		}
+		if (awards != awardCount) {
+			throw new IllegalStateException("Expected " + awardCount + " awards, returned " + awards);
+		}
+	}
+
+	private long evaluateReport(boolean readTerms) {
 		long rows = 0;
+		long checksum = 0;
 		try (RepositoryConnection connection = repository.getConnection()) {
 			TupleQuery tupleQuery = connection.prepareTupleQuery(QUERY);
 			tupleQuery.setMaxExecutionTime(120);
@@ -218,16 +259,35 @@ public class LmdbNestedOptionalDistinctBenchmark {
 				if (result.getBindingNames().size() != PROJECTION_WIDTH) {
 					throw new IllegalStateException("Unexpected projection: " + result.getBindingNames());
 				}
-				while (result.hasNext()) {
-					result.next();
-					rows++;
+				if (readTerms) {
+					while (result.hasNext()) {
+						for (Binding binding : result.next()) {
+							checksum += (long) binding.getName().hashCode() * 31
+									+ binding.getValue().stringValue().hashCode();
+						}
+						rows++;
+					}
+				} else {
+					while (result.hasNext()) {
+						result.next();
+						rows++;
+					}
 				}
 			}
 		}
 		if (rows != expectedRows) {
 			throw new IllegalStateException("Expected " + expectedRows + " distinct rows, returned " + rows);
 		}
-		return rows;
+		return readTerms ? checksum : rows;
+	}
+
+	static long loadProcurement(RepositoryConnection connection, int awardCount) {
+		ProcurementFixture fixture = new ProcurementFixture(connection);
+		fixture.addGeography();
+		fixture.addSuppliers();
+		fixture.addBuyers();
+		fixture.addCommodityTaxonomy();
+		return fixture.addAwards(awardCount);
 	}
 
 	@TearDown(Level.Trial)
