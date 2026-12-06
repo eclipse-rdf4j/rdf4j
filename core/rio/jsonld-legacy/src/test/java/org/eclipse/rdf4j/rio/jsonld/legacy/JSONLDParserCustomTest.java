@@ -15,11 +15,16 @@ import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -28,6 +33,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.LinkedHashModel;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FOAF;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFParseException;
@@ -144,8 +150,8 @@ public class JSONLDParserCustomTest {
 
 	@Test
 	public void testSupportedSettings() {
-		// 13 supported in JSONLDParser + 12 from AbstractRDFParser
-		assertEquals(25, parser.getSupportedSettings().size());
+		// 15 supported in JSONLDParser + 12 from AbstractRDFParser
+		assertEquals(27, parser.getSupportedSettings().size());
 	}
 
 	@Test
@@ -430,5 +436,50 @@ public class JSONLDParserCustomTest {
 		parser.getParserConfig().set(JSONLDSettings.DOCUMENT_LOADER, loader);
 		parser.parse(new StringReader(LOADER_JSONLD), "");
 		assertTrue(model.predicates().contains(testPredicate));
+	}
+
+	@Test
+	public void testLocalFileSecurity() throws Exception {
+		String contextUri = localFileContextUri();
+		String jsonld = localFileData(contextUri);
+
+		RDFParseException exception = assertThrows(RDFParseException.class,
+				() -> parser.parse(new StringReader(jsonld), ""));
+
+		assertEquals("Could not load document from " + contextUri
+				+ " because it is not whitelisted. See: JSONLDSettings.WHITELIST and JSONLDSettings.SECURE_MODE which can also be set as system properties.",
+				exception.getMessage());
+		assertTrue(model.isEmpty());
+	}
+
+	@Test
+	public void testLocalFileSecurityWhiteList() throws Exception {
+		String contextUri = localFileContextUri();
+		parser.getParserConfig().set(JSONLDSettings.WHITELIST, Set.of(contextUri));
+
+		parser.parse(new StringReader(localFileData(contextUri)), "");
+		assertTrue(model.objects().contains(FOAF.PERSON));
+	}
+
+	@Test
+	public void testLocalFileSecurityDisableSecurity() throws Exception {
+		String contextUri = localFileContextUri();
+		parser.getParserConfig().set(JSONLDSettings.SECURE_MODE, false);
+
+		parser.parse(new StringReader(localFileData(contextUri)), "");
+		assertTrue(model.objects().contains(FOAF.PERSON));
+	}
+
+	private static String localFileContextUri() {
+		return JSONLDParserCustomTest.class.getClassLoader()
+				.getResource("testcases/jsonld/localFileContext/context.jsonld")
+				.toString();
+	}
+
+	private static String localFileData(String contextUri) throws IOException {
+		try (InputStream in = JSONLDParserCustomTest.class.getClassLoader()
+				.getResourceAsStream("testcases/jsonld/localFileContext/data.jsonld")) {
+			return new String(in.readAllBytes(), StandardCharsets.UTF_8).replace("file:./context.jsonld", contextUri);
+		}
 	}
 }
