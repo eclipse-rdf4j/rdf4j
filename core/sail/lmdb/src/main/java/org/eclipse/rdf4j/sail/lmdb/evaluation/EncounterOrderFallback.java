@@ -45,6 +45,7 @@ final class EncounterOrderFallback extends RuntimeException {
 
 	enum Reason {
 		FLOATING_SUM_OR_AVG,
+		NUMERIC_REDUCTION_ERROR,
 		DISTINCT_TERM_EXTREMA_TIE,
 		GROUP_CONCAT_ORDER,
 		CUSTOM_AGGREGATE_ORDER
@@ -57,8 +58,16 @@ final class EncounterOrderFallback extends RuntimeException {
 		this.reason = reason;
 	}
 
+	static EncounterOrderFallback replay(Reason reason) {
+		return new EncounterOrderFallback(reason);
+	}
+
 	static EncounterOrderFallback floatingSumOrAvg() {
 		return new EncounterOrderFallback(Reason.FLOATING_SUM_OR_AVG);
+	}
+
+	static EncounterOrderFallback numericReductionError() {
+		return new EncounterOrderFallback(Reason.NUMERIC_REDUCTION_ERROR);
 	}
 
 	static EncounterOrderFallback distinctTermExtremaTie() {
@@ -821,8 +830,13 @@ final class AggState {
 
 	static AggState externalMembership(AggregateSpec[] specs, AggContext context,
 			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger) {
+		return externalMembership(specs, context, cancellation, ledger, true);
+	}
+
+	static AggState externalMembership(AggregateSpec[] specs, AggContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		AggState result = externalMembership(specs, context);
-		return boundedConcatenations(result, cancellation, ledger);
+		return boundedConcatenations(result, cancellation, ledger, allowSpill);
 	}
 
 	/** Sequential membership and variable-size reducer payloads share the same bounded/spillable ledger. */
@@ -848,7 +862,7 @@ final class AggState {
 							cancellation, ledger);
 				}
 			}
-			return boundedConcatenations(result, cancellation, ledger);
+			return boundedConcatenations(result, cancellation, ledger, true);
 		} catch (Throwable failure) {
 			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(result::closeExternal, failure));
 			throw new AssertionError("unreachable");
@@ -856,7 +870,7 @@ final class AggState {
 	}
 
 	private static AggState boundedConcatenations(AggState result, NativeCancellationToken cancellation,
-			LmdbQueryMemoryManager.QueryLedger ledger) {
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		AggregateSpec[] specs = result.specs;
 		try {
 			for (int index = 0; index < specs.length; index++) {
@@ -864,7 +878,7 @@ final class AggState {
 				if (kind != AggKind.COUNT && kind != AggKind.GROUP_CONCAT && kind != AggKind.CUSTOM
 						&& result.boundedValues == null) {
 					result.boundedValues = new NativeBoundedReducerValues(2 * specs.length, result.ctx, cancellation,
-							ledger);
+							ledger, allowSpill);
 				}
 				if (specs[index].kind == AggKind.GROUP_CONCAT
 						&& specs[index].resultDemand == NativeAggregateResultDemand.FULL_VALUE) {
@@ -872,7 +886,7 @@ final class AggState {
 						result.externalConcats = new NativeBoundedConcat[specs.length];
 					}
 					result.externalConcats[index] = new NativeBoundedConcat(result.ctx, specs[index], cancellation,
-							ledger);
+							ledger, allowSpill);
 				}
 			}
 			return result;

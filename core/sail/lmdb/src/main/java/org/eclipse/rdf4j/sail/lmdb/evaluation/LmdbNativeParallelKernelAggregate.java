@@ -668,7 +668,8 @@ final class LmdbNativeParallelKernelAggregate {
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
-						try (var replayScope = replayContext.activate();
+						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
 								LmdbNativeProbeDeadline.Scope probeScope = LmdbNativeProbeDeadline
@@ -783,7 +784,7 @@ final class LmdbNativeParallelKernelAggregate {
 			int[] nextResult = { 0 };
 			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
 					emitter.cancellation)) {
-				results = NativeReplayBindingList.copy(() -> {
+				results = NativeReplayBindingList.copyInMemory(() -> {
 					checkCoordinator(row, emitter);
 					return nextResult[0] < resultCount
 							? emitter.kernelGroupRow(packed, nextResult[0]++ * stride, layout, null)
@@ -1058,7 +1059,8 @@ final class LmdbNativeParallelKernelAggregate {
 				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("ordered-worker-seed-unavailable");
 			}
 			row.recomputeBoundMask();
-			groups = new NativeTypedGroupStore(input.groups, input.specs, emitter.aggContext, row, aggregate);
+			groups = new NativeTypedGroupStore(input.groups, input.specs, emitter.aggContext, row, aggregate,
+					emitter.aggContext.encounterOrderChanging, false);
 		}
 
 		synchronized void add(long[] buffer, int offset, long rootOrdinal, long localOrdinal) {
@@ -1079,7 +1081,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 
 		List<BindingSet> finish(NativeGroupIteration emitter) {
-			return NativeReplayBindingList.copy(groups.cursor(emitter), emitter, groups.ledger());
+			return NativeReplayBindingList.copyInMemory(groups.cursor(emitter), emitter, groups.ledger());
 		}
 
 		@Override
@@ -1166,7 +1168,8 @@ final class LmdbNativeParallelKernelAggregate {
 				try {
 					var replayContext = NativeExecutionContext.captureWorkerContext();
 					futures.add(workerExecutor.submit(() -> {
-						try (var replayScope = replayContext.activate();
+						try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+								var replayScope = replayContext.activate();
 								LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime
 										.inherit(fusedParent);
 								LmdbNativeProbeDeadline.Scope probeScope = LmdbNativeProbeDeadline
@@ -1423,7 +1426,7 @@ final class LmdbNativeParallelKernelAggregate {
 			int[] nextResult = { from };
 			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
 					emitter.cancellation)) {
-				results = NativeReplayBindingList.copy(() -> {
+				results = NativeReplayBindingList.copyInMemory(() -> {
 					checkCoordinator(row, emitter);
 					return nextResult[0] < to
 							? emitter.kernelGroupRow(rows, nextResult[0]++ * stride, layout, acceptedHooks)
