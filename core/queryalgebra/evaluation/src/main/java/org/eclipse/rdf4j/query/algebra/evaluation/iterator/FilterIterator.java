@@ -54,6 +54,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -117,9 +118,7 @@ public class FilterIterator extends FilterIteration<BindingSet> implements Index
 		QueryValueEvaluationStep ves;
 		try {
 			ves = strategy.precompile(condition, context);
-		} catch (QueryEvaluationException e) {
-			// If we have a failed compilation we always return false.
-			// Which means empty. so let's short circuit that.
+		} catch (ValueExprEvaluationException e) {
 			return QueryEvaluationStep.EMPTY;
 		}
 		Function<BindingSet, BindingSet> retain = bindingScope.retainsAllBindings() ? Function.identity()
@@ -280,7 +279,7 @@ public class FilterIterator extends FilterIteration<BindingSet> implements Index
 		QueryValueEvaluationStep condition;
 		try {
 			condition = strategy.precompile(filter.getCondition(), context);
-		} catch (QueryEvaluationException e) {
+		} catch (ValueExprEvaluationException e) {
 			return QueryEvaluationStep.EMPTY;
 		}
 		var effects = condition.blankNodeEffects();

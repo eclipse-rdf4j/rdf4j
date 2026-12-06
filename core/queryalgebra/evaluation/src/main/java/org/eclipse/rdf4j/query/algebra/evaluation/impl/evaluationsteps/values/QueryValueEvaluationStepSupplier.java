@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.impl.BooleanLiteral;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.algebra.IRIFunction;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
@@ -180,7 +181,12 @@ public class QueryValueEvaluationStepSupplier {
 	}
 
 	public static QueryValueEvaluationStep prepareLang(QueryValueEvaluationStep arg, ValueFactory vf) {
-		return make(arg, "lang called on constant that throws", bs -> lang(arg, bs, vf));
+		return prepareLang(arg, vf, LangTagCase.PRESERVE);
+	}
+
+	public static QueryValueEvaluationStep prepareLang(QueryValueEvaluationStep arg, ValueFactory vf,
+			LangTagCase tagCase) {
+		return make(arg, "lang called on constant that throws", bs -> lang(arg, bs, vf, tagCase));
 	}
 
 	public static QueryValueEvaluationStep prepareLangDir(QueryValueEvaluationStep arg, ValueFactory vf) {
@@ -204,11 +210,12 @@ public class QueryValueEvaluationStepSupplier {
 		return make(arg, "hasLangDir called on constant that throws", bs -> hasLang(arg, bs));
 	}
 
-	private static Value lang(QueryValueEvaluationStep arg, BindingSet bindings, ValueFactory valueFactory) {
+	private static Value lang(QueryValueEvaluationStep arg, BindingSet bindings, ValueFactory valueFactory,
+			LangTagCase tagCase) {
 		Value argValue = arg.evaluate(bindings);
 
 		if (argValue instanceof Literal literal) {
-			return valueFactory.createLiteral(literal.getLanguage().orElse(""));
+			return valueFactory.createLiteral(tagCase.format(literal.getLanguage().orElse("")));
 		}
 
 		throw new ValueExprEvaluationException();

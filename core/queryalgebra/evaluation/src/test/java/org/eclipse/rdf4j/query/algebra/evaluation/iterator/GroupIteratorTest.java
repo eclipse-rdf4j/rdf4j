@@ -1405,8 +1405,8 @@ public class GroupIteratorTest {
 		group.addGroupElement(
 				new GroupElem("customSum", new AggregateFunctionCall(List.of(Var.of("a")), "urn:i", false)));
 		try (GroupIterator gi = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), CONTEXT)) {
-			assertThatExceptionOfType(QueryEvaluationException.class)
-					.isThrownBy(() -> gi.next().getBinding("customSum").getValue());
+			assertThat(gi.next().hasBinding("customSum")).isFalse();
+			assertThat(gi.hasNext()).isFalse();
 		}
 	}
 
@@ -1515,8 +1515,8 @@ public class GroupIteratorTest {
 		group.addGroupElement(new GroupElem("narySum",
 				new AggregateFunctionCall(List.of(Var.of("a"), Var.of("b")), "urn:unknown:nary", false)));
 		try (GroupIterator gi = new GroupIterator(EVALUATOR, group, EmptyBindingSet.getInstance(), CONTEXT)) {
-			assertThatExceptionOfType(QueryEvaluationException.class)
-					.isThrownBy(() -> gi.next().getBinding("narySum").getValue());
+			assertThat(gi.next().hasBinding("narySum")).isFalse();
+			assertThat(gi.hasNext()).isFalse();
 		}
 	}
 
