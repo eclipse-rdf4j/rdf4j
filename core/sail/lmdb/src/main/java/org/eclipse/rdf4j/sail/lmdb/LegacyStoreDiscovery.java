@@ -46,6 +46,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -77,6 +78,9 @@ final class LegacyStoreDiscovery {
 	private static final byte LITERAL_VALUE = 1;
 	private static final byte BNODE_VALUE = 2;
 	private static final byte NAMESPACE_VALUE = 4;
+	private static final byte NAMESPACE_NODE_VALUE = ValueStoreRecordCodec.NAMESPACE_NODE_VALUE;
+	/** Bounds the upward walk of a corrupt tree; real namespaces have at most a few hundred nodes. */
+	private static final int MAX_NAMESPACE_DEPTH = 1 << 16;
 	private static final byte ID_KEY = 5;
 	private static final byte HASH_KEY = 6;
 	private static final byte HASH_ID_KEY = 7;
@@ -1024,6 +1028,8 @@ final class LegacyStoreDiscovery {
 	/** Explicit verification carries codec rules in an instance; startup never constructs this walker. */
 	private static final class RecordVerifier {
 		private final LmdbStoreFormat format;
+		/** The format 8 {@code ns_edges} database, or -1 before {@link #validateDictionary} or for flat formats. */
+		private int namespaceEdgesDatabase = -1;
 
 		private RecordVerifier(File directory, StoreProperties properties) {
 			LmdbStoreConfig codecConfig = new LmdbStoreConfig()
@@ -1033,6 +1039,14 @@ final class LegacyStoreDiscovery {
 
 		private void validateDictionary(MemoryStack stack, long transaction, int mainDatabase,
 				Map<String, Integer> namedDatabases) throws IOException {
+			if (format.usesHierarchicalNamespaces()) {
+				Integer edges = namedDatabases.get(ValueStore.NAMESPACE_EDGES_DATABASE);
+				if (edges == null) {
+					throw new IOException("Format 8 ValueStore has no namespace edge database");
+				}
+				namespaceEdgesDatabase = edges;
+				validateNamespaceEdges(stack, transaction, mainDatabase);
+			}
 			PointerBuffer cursorHandle = stack.mallocPointer(1);
 			E(mdb_cursor_open(transaction, mainDatabase, cursorHandle));
 			long cursor = cursorHandle.get(0);
@@ -1149,7 +1163,7 @@ final class LegacyStoreDiscovery {
 				throw new IOException("Unsupported ValueStore owner ID " + id);
 			}
 			byte expectedType = switch (idType) {
-			case ValueIds.T_PTR -> NAMESPACE_VALUE;
+			case ValueIds.T_PTR -> format.usesHierarchicalNamespaces() ? NAMESPACE_NODE_VALUE : NAMESPACE_VALUE;
 			case ValueIds.T_URI -> URI_VALUE;
 			case ValueIds.T_LITERAL, ValueIds.T_CORE_LITERAL -> LITERAL_VALUE;
 			case ValueIds.T_BNODE -> BNODE_VALUE;
@@ -1198,6 +1212,15 @@ final class LegacyStoreDiscovery {
 			}
 			case BNODE_VALUE, NAMESPACE_VALUE -> validateUtf8(payload,
 					expectedType == BNODE_VALUE ? "blank node identifier" : "namespace");
+			case NAMESPACE_NODE_VALUE -> {
+				NamespaceTrie.NodeRecord node = decodeNamespaceNode(data);
+				validateUtf8(ByteBuffer.wrap(data, node.labelOffset(), node.labelLength()), "namespace label");
+				if (!NamespaceTrie.isWholeTokens(data, node.labelOffset(), node.labelOffset() + node.labelLength())) {
+					throw new IOException("ValueStore namespace label does not end on a token boundary");
+				}
+				dependency = node.parentId();
+				dependencyType = ValueIds.T_PTR;
+			}
 			default -> throw new IOException("Unexpected ValueStore owner record type");
 			}
 			if (requireLive && !isLiveOwner(stack, transaction, mainDatabase, id, data)) {
@@ -1222,6 +1245,15 @@ final class LegacyStoreDiscovery {
 
 		private boolean isLiveOwner(MemoryStack stack, long transaction, int mainDatabase, long id, byte[] data)
 				throws IOException {
+			if (data.length > 0 && data[0] == NAMESPACE_NODE_VALUE) {
+				if (namespaceEdgesDatabase < 0) {
+					throw new IOException("ValueStore namespace node in a store without the namespace prefix tree");
+				}
+				NamespaceTrie.NodeRecord node = decodeNamespaceNode(data);
+				byte[] edge = getValue(transaction, namespaceEdgesDatabase, NamespaceTrie.edgeKey(node.parentId(),
+						data, node.labelOffset(), node.labelOffset() + node.labelLength()));
+				return edge != null && decodeIdValueBytes(edge) == id;
+			}
 			stack.push();
 			try {
 				byte[] ownerKey = encodeId(id);
@@ -1244,6 +1276,72 @@ final class LegacyStoreDiscovery {
 			} finally {
 				stack.pop();
 			}
+		}
+
+		/** Every edge must name a node record whose parent and label reproduce the edge key. */
+		private void validateNamespaceEdges(MemoryStack stack, long transaction, int mainDatabase)
+				throws IOException {
+			PointerBuffer cursorHandle = stack.mallocPointer(1);
+			E(mdb_cursor_open(transaction, namespaceEdgesDatabase, cursorHandle));
+			long cursor = cursorHandle.get(0);
+			try {
+				MDBVal key = MDBVal.calloc(stack);
+				MDBVal value = MDBVal.calloc(stack);
+				int rc = mdb_cursor_get(cursor, key, value, MDB_FIRST);
+				while (rc == MDB_SUCCESS) {
+					byte[] edgeKey = copy(key.mv_data());
+					long childId = decodeIdValueBytes(copy(value.mv_data()));
+					if (ValueIds.getIdType(childId) != ValueIds.T_PTR) {
+						throw new IOException("ValueStore namespace edge points at a non-namespace ID");
+					}
+					byte[] record = getValue(transaction, mainDatabase, encodeId(childId));
+					if (record == null || record.length == 0 || record[0] != NAMESPACE_NODE_VALUE) {
+						throw new IOException("ValueStore namespace edge has no node record");
+					}
+					NamespaceTrie.NodeRecord node = decodeNamespaceNode(record);
+					if (!Arrays.equals(edgeKey, NamespaceTrie.edgeKey(node.parentId(), record, node.labelOffset(),
+							node.labelOffset() + node.labelLength()))) {
+						throw new IOException("ValueStore namespace edge disagrees with its node record");
+					}
+					rc = mdb_cursor_get(cursor, key, value, MDB_NEXT);
+				}
+				if (rc != MDB_NOTFOUND) {
+					E(rc);
+				}
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
+
+		/** Full namespace text of a namespace ID in either the flat or the prefix tree layout. */
+		private String namespaceText(long transaction, int mainDatabase, long namespaceId) throws IOException {
+			byte[] record = getValue(transaction, mainDatabase, encodeId(namespaceId));
+			if (record == null || record.length == 0) {
+				return null;
+			}
+			if (record[0] == NAMESPACE_VALUE && !format.usesHierarchicalNamespaces()) {
+				return new String(record, 1, record.length - 1, StandardCharsets.UTF_8);
+			}
+			if (record[0] != NAMESPACE_NODE_VALUE || !format.usesHierarchicalNamespaces()) {
+				return null;
+			}
+			ArrayDeque<String> labels = new ArrayDeque<>();
+			int depth = 0;
+			while (true) {
+				NamespaceTrie.NodeRecord node = decodeNamespaceNode(record);
+				labels.push(new String(record, node.labelOffset(), node.labelLength(), StandardCharsets.UTF_8));
+				if (node.parentId() == NamespaceTrie.ROOT_ID) {
+					break;
+				}
+				if (++depth > MAX_NAMESPACE_DEPTH) {
+					throw new IOException("ValueStore namespace tree has a cycle or is too deep");
+				}
+				record = getValue(transaction, mainDatabase, encodeId(node.parentId()));
+				if (record == null || record.length == 0 || record[0] != NAMESPACE_NODE_VALUE) {
+					return null;
+				}
+			}
+			return String.join("", labels);
 		}
 
 		private void validateContexts(MemoryStack stack, long transaction, int contextDatabase, long valuesTxn,
@@ -1650,12 +1748,11 @@ final class LegacyStoreDiscovery {
 			}
 			ByteBuffer localName = ByteBuffer.wrap(iri, 1, iri.length - 1).slice();
 			long namespaceId = readCanonicalUnsigned(localName);
-			byte[] namespace = getValue(transaction, mainDatabase, encodeId(namespaceId));
-			if (namespace == null || namespace.length == 0 || namespace[0] != NAMESPACE_VALUE) {
+			String namespace = namespaceText(transaction, mainDatabase, namespaceId);
+			if (namespace == null) {
 				throw new IOException("Core literal datatype references a missing namespace owner");
 			}
-			String datatypeIri = new String(namespace, 1, namespace.length - 1, StandardCharsets.UTF_8)
-					+ StandardCharsets.UTF_8.decode(localName);
+			String datatypeIri = namespace + StandardCharsets.UTF_8.decode(localName);
 			if (!datatype.getIri().stringValue().equals(datatypeIri)) {
 				throw new IOException("Core literal ID disagrees with its datatype payload");
 			}
@@ -1778,6 +1875,24 @@ final class LegacyStoreDiscovery {
 
 	private static long decodeIdValue(byte[] value) throws IOException {
 		return decodeIdKey(value);
+	}
+
+	/** A bare canonical varint ID, as stored in {@code ns_edges} values. */
+	private static long decodeIdValueBytes(byte[] value) throws IOException {
+		ByteBuffer encoded = ByteBuffer.wrap(value);
+		long id = readCanonicalUnsigned(encoded);
+		if (encoded.hasRemaining()) {
+			throw new IOException("Malformed ValueStore namespace edge value");
+		}
+		return id;
+	}
+
+	private static NamespaceTrie.NodeRecord decodeNamespaceNode(byte[] record) throws IOException {
+		try {
+			return NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(record));
+		} catch (IllegalArgumentException malformed) {
+			throw new IOException("Malformed ValueStore namespace node record", malformed);
+		}
 	}
 
 	private static long readCanonicalUnsigned(ByteBuffer encoded) throws IOException {

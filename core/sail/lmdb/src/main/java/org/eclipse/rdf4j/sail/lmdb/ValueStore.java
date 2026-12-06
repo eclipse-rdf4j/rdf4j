@@ -2510,7 +2510,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IOException("Cannot rebuild ValueStore ref_counts: empty value record for owner " + id);
 		}
 		byte expectedType = switch (ValueIds.getIdType(id)) {
-		case ValueIds.T_PTR -> NAMESPACE_VALUE;
+		// Format 8 namespace IDs name prefix tree nodes; the caller's format decides which kind may occur.
+		case ValueIds.T_PTR -> actualType == NAMESPACE_NODE_VALUE ? NAMESPACE_NODE_VALUE : NAMESPACE_VALUE;
 		case ValueIds.T_URI -> URI_VALUE;
 		case ValueIds.T_LITERAL, ValueIds.T_CORE_LITERAL -> LITERAL_VALUE;
 		case ValueIds.T_BNODE -> BNODE_VALUE;
@@ -2525,6 +2526,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private boolean isLiveReverseOwner(MemoryStack stack, long txn, long id, byte[] data) throws IOException {
+		if (data.length > 0 && data[0] == NAMESPACE_NODE_VALUE) {
+			return isLiveNamespaceNode(stack, txn, id, ByteBuffer.wrap(data));
+		}
 		stack.push();
 		try {
 			MDBVal reverseKey = MDBVal.calloc(stack);
@@ -2585,6 +2589,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IOException("Cannot rebuild ValueStore ref_counts: empty value record for owner " + ownerId);
 		}
 		byte type = data[0];
+		if (type == NAMESPACE_NODE_VALUE) {
+			countNamespaceNodeParent(txn, ownerId, data, counts);
+			return;
+		}
 		if (type != URI_VALUE && type != LITERAL_VALUE) {
 			return;
 		}
@@ -2598,9 +2606,31 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (dependencyId == 0L) {
 			return;
 		}
-		byte expectedType = type == URI_VALUE ? NAMESPACE_VALUE : URI_VALUE;
+		byte expectedType = type == LITERAL_VALUE ? URI_VALUE
+				: format.usesHierarchicalNamespaces() ? NAMESPACE_NODE_VALUE : NAMESPACE_VALUE;
 		verifyForwardDependency(txn, ownerId, dependencyId, expectedType);
 		addRefCount(counts, dependencyId, "dictionary owner " + ownerId);
+	}
+
+	/** Each live tree node holds one reference on its parent; root children reference nothing. */
+	private void countNamespaceNodeParent(long txn, long ownerId, byte[] data, Map<Long, Long> counts)
+			throws IOException {
+		if (!format.usesHierarchicalNamespaces()) {
+			throw new IOException("Cannot rebuild ValueStore ref_counts: namespace node " + ownerId
+					+ " in a store without the namespace prefix tree");
+		}
+		long parentId;
+		try {
+			parentId = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(data)).parentId();
+		} catch (IllegalArgumentException malformed) {
+			throw new IOException("Cannot rebuild ValueStore ref_counts: malformed namespace node " + ownerId,
+					malformed);
+		}
+		if (parentId == NamespaceTrie.ROOT_ID) {
+			return;
+		}
+		verifyForwardDependency(txn, ownerId, parentId, NAMESPACE_NODE_VALUE);
+		addRefCount(counts, parentId, "namespace node " + ownerId);
 	}
 
 	private void verifyForwardDependency(long txn, long ownerId, long dependencyId, byte expectedType)
@@ -3512,6 +3542,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private boolean hasActiveValueMapping(MemoryStack stack, long txn, long id, ByteBuffer value) throws IOException {
+		if (value.hasRemaining() && value.get(value.position()) == NAMESPACE_NODE_VALUE) {
+			return isLiveNamespaceNode(stack, txn, id, value);
+		}
 		MDBVal key = MDBVal.calloc(stack);
 		MDBVal data = MDBVal.calloc(stack);
 		if (value.remaining() <= MAX_KEY_SIZE) {
@@ -3533,6 +3566,33 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		id2data(hashKey, id);
 		key.mv_data(hashKey.flip());
 		return E(mdb_get(txn, dbi, key, data)) == MDB_SUCCESS;
+	}
+
+	/**
+	 * A prefix tree node is live while the {@code ns_edges} key built from its record maps back to its ID; this is the
+	 * node's equivalent of a value-to-ID mapping.
+	 */
+	private boolean isLiveNamespaceNode(MemoryStack frame, long txn, long id, ByteBuffer record) throws IOException {
+		NamespaceTrie.NodeRecord node;
+		try {
+			node = NamespaceTrie.decodeNodeRecord(record);
+		} catch (IllegalArgumentException malformed) {
+			throw new IOException("Malformed namespace node record for ID " + id, malformed);
+		}
+		try (MemoryStack stack = frame.push()) {
+			byte[] label = new byte[node.labelLength()];
+			record.get(node.labelOffset(), label);
+			ByteBuffer edgeKey = stack.malloc(NamespaceTrie.MAX_EDGE_KEY_BYTES);
+			NamespaceTrie.putEdgeKey(edgeKey, node.parentId(), label, 0, label.length);
+			MDBVal key = MDBVal.malloc(stack).mv_data(edgeKey.flip());
+			MDBVal value = MDBVal.calloc(stack);
+			int rc = mdb_get(txn, namespaceEdgesDbi, key, value);
+			if (rc == MDB_NOTFOUND) {
+				return false;
+			}
+			E(rc);
+			return readNamespaceEdgeValue(value) == id;
+		}
 	}
 
 	private boolean hasActiveTripleTermMapping(MemoryStack stack, long txn, long[] quad) throws IOException {
@@ -8449,6 +8509,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			ByteBuffer value = data.mv_data();
 			if (value.hasRemaining() && (value.get(value.position()) == LITERAL_VALUE
 					|| value.get(value.position()) == URI_VALUE)) {
+				footprint.addReference();
+			} else if (value.hasRemaining() && value.get(value.position()) == NAMESPACE_NODE_VALUE) {
+				// Retiring a tree node deletes its edge and decrements its parent.
+				footprint.addNamespaceEdge(NamespaceTrie.MAX_EDGE_KEY_BYTES, MAX_UNSIGNED_ID_BYTES);
 				footprint.addReference();
 			}
 		}
@@ -14581,10 +14645,18 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						stack.pop();
 					}
 
-					if (dataBuffer.get(0) == NAMESPACE_VALUE) {
+					if (dataBuffer.get(0) == NAMESPACE_VALUE || dataBuffer.get(0) == NAMESPACE_NODE_VALUE) {
 						// The reverse mapping can disappear while this writer is still active.
 						writerNamespaceIDCache.clear();
 						transactionNamespaceIds.clear();
+					}
+
+					if (dataBuffer.get(0) == NAMESPACE_NODE_VALUE) {
+						// A tree node's edge is its value-to-ID mapping; the forward record stays until the ID is
+						// freed.
+						retireNamespaceNode(stack, writeTxn, id, dataBuffer, newGcIds);
+						retiredIds.add(id);
+						continue;
 					}
 
 					// update ref count if literal or URI namespace is removed
@@ -17133,6 +17205,23 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			MDBVal valueVal = MDBVal.malloc(stack).mv_data(edgeValue.flip());
 			E(mdb_put(writeTxn, namespaceEdgesDbi, keyVal, valueVal, 0));
 			recordCompressedValueChange(id);
+		}
+	}
+
+	/** Removes a node's edge and releases its reference on the parent, which may then be collected too. */
+	private void retireNamespaceNode(MemoryStack stack, long writeTxn, long id, ByteBuffer record,
+			Collection<Long> newGcIds) throws IOException {
+		NamespaceTrie.NodeRecord node;
+		try {
+			node = NamespaceTrie.decodeNodeRecord(record);
+		} catch (IllegalArgumentException malformed) {
+			throw new IOException("Malformed namespace node record for ID " + id, malformed);
+		}
+		byte[] label = new byte[node.labelLength()];
+		record.get(node.labelOffset(), label);
+		deleteNamespaceEdge(stack, writeTxn, node.parentId(), label, 0, label.length);
+		if (node.parentId() != NamespaceTrie.ROOT_ID && decrementRefCount(stack, writeTxn, node.parentId())) {
+			newGcIds.add(node.parentId());
 		}
 	}
 
