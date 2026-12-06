@@ -227,7 +227,6 @@ public abstract class FilterIteration<E> implements CooperativeCancellation, Clo
 		return failure;
 	}
 
-	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

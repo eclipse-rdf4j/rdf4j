@@ -120,7 +120,6 @@ public abstract class ConvertingIteration<S, T> extends AbstractCloseableIterati
 		iter.close();
 	}
 
-	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

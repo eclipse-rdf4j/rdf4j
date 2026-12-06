@@ -432,7 +432,6 @@ public interface SyntaxTreeBuilderConstants {
 	int BNODE_REF = 203;
 	/** RegularExpression Id. */
 	@Experimental
-	@InternalUseOnly
 	int STABLE_INDEX = 204;
 
 	/** Lexical state. */

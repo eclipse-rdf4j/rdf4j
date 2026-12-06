@@ -14,7 +14,6 @@ package org.eclipse.rdf4j.query.explanation;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /** A non-executing snapshot of one physical strategy decision. */
 @Experimental
@@ -22,7 +21,6 @@ public record StrategyDecision(String decisionPoint, long capturedAtMillis, Stri
 		String fallback, String reason, List<Candidate> candidates) {
 
 	/** Transient query-model metadata; never part of an optimizer cache key. */
-	@InternalUseOnly
 	public static final Object METADATA_KEY = new Object();
 
 	public StrategyDecision {

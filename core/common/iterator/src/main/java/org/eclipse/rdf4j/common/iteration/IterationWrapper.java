@@ -15,7 +15,6 @@ package org.eclipse.rdf4j.common.iteration;
 import java.util.NoSuchElementException;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Abstract superclass for Iterations that wrap other Iterations. The abstract class <var>IterationWrapper</var> itself
@@ -128,7 +127,6 @@ public class IterationWrapper<E> extends AbstractCloseableIteration<E> implement
 		wrappedIter.close();
 	}
 
-	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

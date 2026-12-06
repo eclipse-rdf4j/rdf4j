@@ -284,7 +284,6 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 		}
 	}
 
-	@InternalUseOnly
 	@Experimental
 	@Override
 	public boolean requestCancellation() {

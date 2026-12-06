@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.function.lmdb;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.algebra.LmdbIndexOrder;
@@ -21,7 +20,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.UnaryFunction;
 
 @Experimental
-@InternalUseOnly
 public class LmdbIndexOrderFunction extends UnaryFunction implements OrderByHint {
 
 	public static final String ERROR_MESSAGE = "STABLE_INDEX(...) could not be satisfied by backend stable index order";

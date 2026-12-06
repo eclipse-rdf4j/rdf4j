@@ -19,7 +19,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
-import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
 
 /**
@@ -27,7 +26,6 @@ import org.eclipse.rdf4j.common.transaction.IsolationLevel;
  * dataset acquisition; returned datasets own their leases independently. A transaction can retain a context through its
  * forked sources so a later read of another source still uses the original backing state.
  */
-@InternalUseOnly
 @Experimental
 public final class SailDatasetSnapshot implements SailClosable {
 
