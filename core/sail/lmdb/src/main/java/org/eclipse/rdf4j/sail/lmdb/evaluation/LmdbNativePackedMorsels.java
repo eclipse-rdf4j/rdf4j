@@ -33,6 +33,7 @@ import java.util.function.UnaryOperator;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.Plan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativePackedFtree.RootMorsels;
@@ -256,7 +257,7 @@ final class LmdbNativePackedMorsels {
 			} catch (KernelRuntime.AllocationDeniedException | EncounterOrderFallback control) {
 				checkRecoverableDecline(row, control);
 				workerLimit = session.sources.length - 1;
-				if (program.bounded || workerLimit < 2) {
+				if (workerLimit < 2 || program.bounded && !session.orderedInputMemoryRefused) {
 					return recordMemoryDecline(explainTarget);
 				}
 				reservation = null;
@@ -292,7 +293,11 @@ final class LmdbNativePackedMorsels {
 						combined = table;
 						combinedMemory = session.workerMemory[worker];
 					} else {
-						combined.mergeFrom(table, row.cancellation);
+						try {
+							combined.mergeFrom(table, row.cancellation);
+						} catch (ValueExprEvaluationException numericError) {
+							throw EncounterOrderFallback.numericReductionError();
+						}
 						combinedMemory.accountSums(combined);
 					}
 				}
@@ -344,12 +349,7 @@ final class LmdbNativePackedMorsels {
 		EncounterOrderFallback.Reason reason = encounterFallbackReason(control);
 		if (reason != null) {
 			// Recreate the ordered signal so concurrent, recoverable memory refusals do not obstruct replay.
-			throw switch (reason) {
-			case FLOATING_SUM_OR_AVG -> EncounterOrderFallback.floatingSumOrAvg();
-			case DISTINCT_TERM_EXTREMA_TIE -> EncounterOrderFallback.distinctTermExtremaTie();
-			case GROUP_CONCAT_ORDER -> EncounterOrderFallback.groupConcatOrder();
-			case CUSTOM_AGGREGATE_ORDER -> EncounterOrderFallback.customAggregateOrder();
-			};
+			throw EncounterOrderFallback.replay(reason);
 		}
 	}
 
@@ -740,12 +740,17 @@ final class LmdbNativePackedMorsels {
 
 		void add(NativeFactorProjections input, int projection, RowState target, NativeGroupTable table, int mark) {
 			install(input, projection, target, mark);
-			if (!marginal) {
-				table.add(target, input.multiplicity());
-				return;
+			try {
+				if (!marginal) {
+					table.add(target, input.multiplicity());
+					return;
+				}
+				long weight = weight(input, projection, target);
+				table.addProjected(target, weight, updates[projection], memberships[projection]);
+			} catch (ValueExprEvaluationException numericError) {
+				// An earlier row in another partition may already have invalidated the aggregate.
+				throw EncounterOrderFallback.numericReductionError();
 			}
-			long weight = weight(input, projection, target);
-			table.addProjected(target, weight, updates[projection], memberships[projection]);
 		}
 
 		void install(NativeFactorProjections input, int projection, RowState target, int mark) {
@@ -851,6 +856,7 @@ final class LmdbNativePackedMorsels {
 		final LmdbQueryMemoryManager.Reservation outputMemory;
 		boolean started;
 		boolean aggregateCompleted;
+		volatile boolean orderedInputMemoryRefused;
 		boolean closed;
 
 		Session(RowState parent, int[][] columns, boolean[] exact, AggregateProgram aggregate, TupleExpr target,
@@ -1096,7 +1102,7 @@ final class LmdbNativePackedMorsels {
 					}
 					long localOrdinal = 0L;
 					if (aggregate != null && aggregate.scalarReplay) {
-						try (RowCursor input = worker.orderedRows()) {
+						try (RowCursor input = openWorkerRows(worker)) {
 							while (!execution.stopped() && worker.row.advance(input)) {
 								addScalar(worker.row, rootOrdinal, localOrdinal);
 								localOrdinal = Math.addExact(localOrdinal, 1L);
@@ -1178,6 +1184,16 @@ final class LmdbNativePackedMorsels {
 					addFailure(failure, closing);
 				else
 					unchecked(closing);
+			}
+		}
+
+		private RowCursor openWorkerRows(WorkerPlan worker) throws IOException {
+			try {
+				return worker.orderedRows();
+			} catch (KernelRuntime.AllocationDeniedException denied) {
+				// Fewer workers can free ordered cursor state, while the shared reducer keeps the same volume.
+				orderedInputMemoryRefused = true;
+				throw denied;
 			}
 		}
 

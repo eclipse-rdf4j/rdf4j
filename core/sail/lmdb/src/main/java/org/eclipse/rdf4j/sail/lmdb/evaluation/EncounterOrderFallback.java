@@ -45,6 +45,7 @@ final class EncounterOrderFallback extends RuntimeException {
 
 	enum Reason {
 		FLOATING_SUM_OR_AVG,
+		NUMERIC_REDUCTION_ERROR,
 		DISTINCT_TERM_EXTREMA_TIE,
 		GROUP_CONCAT_ORDER,
 		CUSTOM_AGGREGATE_ORDER
@@ -57,8 +58,16 @@ final class EncounterOrderFallback extends RuntimeException {
 		this.reason = reason;
 	}
 
+	static EncounterOrderFallback replay(Reason reason) {
+		return new EncounterOrderFallback(reason);
+	}
+
 	static EncounterOrderFallback floatingSumOrAvg() {
 		return new EncounterOrderFallback(Reason.FLOATING_SUM_OR_AVG);
+	}
+
+	static EncounterOrderFallback numericReductionError() {
+		return new EncounterOrderFallback(Reason.NUMERIC_REDUCTION_ERROR);
 	}
 
 	static EncounterOrderFallback distinctTermExtremaTie() {

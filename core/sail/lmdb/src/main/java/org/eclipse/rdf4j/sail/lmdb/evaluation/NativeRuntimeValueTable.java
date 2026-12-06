@@ -897,6 +897,8 @@ final class NativeRuntimeValueTable implements AutoCloseable {
 			if (tryReserve(amount)) {
 				return;
 			}
+			// A guarded worker cannot make room by migrating a catalog. Let admission retry with fewer workers.
+			checkSpillAllowed();
 			NativeRuntimeValueTable[] candidates;
 			synchronized (this) {
 				candidates = owners.keySet().toArray(NativeRuntimeValueTable[]::new);

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,6 +28,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -34,6 +36,7 @@ import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
@@ -490,6 +493,34 @@ class LmdbNativePackedMorselsTest {
 	void orderSensitiveArithmeticCanFallBackBeforePublishing() {
 		assertSameBag("SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) WHERE { "
 				+ "{ ?s ex:floating ?x } UNION { ?s ex:floating ?x } }", "packedFtreeAggregate", null);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "SUM", "AVG" })
+	void earlierNonnumericInputKeepsMalformedNumericInputUnbound(String aggregate) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI malformed = values.createIRI(EX, "malformed");
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(values.createIRI(EX, "s" + i), malformed,
+						values.createLiteral("invalid-integer-" + i, XSD.INTEGER));
+			}
+			connection.commit();
+		}
+		System.setProperty(LmdbNativePackedMorsels.ROWS_PROPERTY, "1");
+		// The left VALUES arm is one worker job; the independent right scan supplies many morsels.
+		String nonnumeric = IntStream.range(0, 2048)
+				.mapToObj(i -> "\"nonnumeric-" + i + "\"")
+				.collect(Collectors.joining(" "));
+		String query = "SELECT (" + aggregate + "(?x) AS ?value) (COUNT(*) AS ?n) WHERE { "
+				+ "{ VALUES ?x { " + nonnumeric + " } } UNION { ?s ex:malformed ?x } }";
+		List<BindingSet> expected = generic(query, null);
+		assertEquals(1, expected.size());
+		assertEquals(2176L, ((Literal) expected.getFirst().getValue("n")).longValue());
+		assertFalse(expected.getFirst().hasBinding("value"),
+				"the earlier nonnumeric row must invalidate the aggregate");
+		assertEquals(canonical(expected), canonical(evaluate(query, "packedFtreeAggregate(parallel)", null)));
 	}
 
 	@Test

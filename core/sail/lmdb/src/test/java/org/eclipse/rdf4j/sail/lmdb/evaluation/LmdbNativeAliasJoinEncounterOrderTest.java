@@ -745,12 +745,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 					@Override
 					public boolean next() {
 						if (!row.encounterOrderRequired) {
-							throw switch (reason) {
-							case FLOATING_SUM_OR_AVG -> EncounterOrderFallback.floatingSumOrAvg();
-							case DISTINCT_TERM_EXTREMA_TIE -> EncounterOrderFallback.distinctTermExtremaTie();
-							case GROUP_CONCAT_ORDER -> EncounterOrderFallback.groupConcatOrder();
-							case CUSTOM_AGGREGATE_ORDER -> EncounterOrderFallback.customAggregateOrder();
-							};
+							throw EncounterOrderFallback.replay(reason);
 						}
 						boolean result = !emitted;
 						emitted = true;

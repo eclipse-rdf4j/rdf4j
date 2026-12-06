@@ -48,6 +48,33 @@ import org.junit.jupiter.api.parallel.Resources;
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class NativeRuntimeValueSpillTest {
 	@Test
+	void firstCatalogWorkspaceRefusalCanFallBackAfterWorkerMemoryIsReleased() {
+		String previousBudget = setBudget();
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		var manager = LmdbQueryMemoryManager.createForTesting(1L << 20, 1L << 20);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		long filesBefore = NativeRuntimeValueSpill.CREATED.get();
+		try (var context = new NativeExecutionContext()) {
+			var ledger = context.memoryLedger();
+			try (var workers = ledger.reserve(ledger.maxBytes(), null);
+					var noSpill = NativeRuntimeValueTable.refuseSpillOnCurrentThread()) {
+				assertTrue(workers != null);
+				assertThrows(KernelRuntime.AllocationDeniedException.class, context::runtimeValueTable);
+				assertEquals(ledger.maxBytes(), ledger.usedBytes());
+				assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+			}
+			assertEquals(0L, ledger.usedBytes());
+			var value = SimpleValueFactory.getInstance().createLiteral("serial");
+			assertEquals(value, context.valueOf(context.internGeneratedKey(value)));
+			assertEquals(filesBefore, NativeRuntimeValueSpill.CREATED.get());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+			restoreBudget(previousBudget);
+		}
+		assertEquals(0L, manager.usedBytes());
+	}
+
+	@Test
 	void memoryOnlyChildRefusesWithoutSpillingParentAndReleasesItsBudget() {
 		String previous = setBudget();
 		var retained = SimpleValueFactory.getInstance().createLiteral("x".repeat(17_000));

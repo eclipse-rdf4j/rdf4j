@@ -15,6 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.edge;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeFactorizedQuoteTest.row;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +24,9 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongFunction;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -223,6 +227,83 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		checkAggregateWorkerCapacity(5, 5, 4, fiveWorkerBytes, fiveWorkerBytes - fourWorkerBytes);
 	}
 
+	@ParameterizedTest
+	@ValueSource(ints = { 2, 3 })
+	void orderedPackedCursorRefusalRetriesWithFewerWorkersOrFallsBack(int workers) throws Exception {
+		long budget = 8L << 20;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (Fixture fixture = new Fixture(false, workers); var competing = manager.openQuery()) {
+			set(fixture.previous, NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(1L << 20));
+			fixture.source.reserveOnParallelOpen = () -> {
+				if (fixture.source.opened.get() != workers) {
+					return null;
+				}
+				long remaining = budget - manager.usedBytes();
+				assertThat(remaining).isPositive();
+				var pressure = competing.reserve(remaining, null);
+				assertThat(pressure).isNotNull();
+				return pressure;
+			};
+			AggregateSpec[] aggregates = { AggregateSpec.groupConcat("text", 1, false, "|") };
+			var owner = new NativeGroupIteration(fixture.source, fixture.input, fixture.row.layout,
+					new int[0], aggregates, false, fixture.row.base, null, null, false, false,
+					null, null, 0L, null, null, null, null, "packedFtreeAggregate(parallel),nestedLoop");
+			try (owner) {
+				List<BindingSet> results = owner.evaluateArbitrated(fixture.row, LmdbNativeAttemptMetrics.direct(),
+						fixture.input);
+				assertThat(results).hasSize(1);
+				assertThat(results.getFirst().getValue("text").stringValue().split("\\|"))
+						.containsExactlyInAnyOrderElementsOf(IntStream.rangeClosed(101, 116)
+								.mapToObj(value -> "urn:packed-quote:" + value)
+								.toList());
+				int attemptedWorkers = workers == 2 ? workers : workers + 2;
+				assertThat(fixture.source.opened.get()).isEqualTo(attemptedWorkers);
+				assertThat(fixture.source.closed.get()).isEqualTo(attemptedWorkers);
+			} finally {
+				owner.aggContext.close();
+			}
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
+	}
+
+	@Test
+	void packedGlobalSumChargesTheRetainedResultUntilItsOwnerCloses() throws Exception {
+		long budget = 8L << 20;
+		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
+		var previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try (Fixture fixture = new Fixture(false, 2)) {
+			BigInteger integer = BigInteger.TEN.pow(1024);
+			Literal wide = SimpleValueFactory.getInstance().createLiteral(integer);
+			fixture.source.readValue = id -> wide;
+			AggregateSpec[] aggregates = { AggregateSpec.slot("total", 1, false, AggKind.SUM) };
+			try (var owner = new NativeGroupIteration(fixture.source, fixture.input, fixture.row.layout,
+					new int[0], aggregates, false, fixture.row.base, null, null, false, null);
+					var proposal = LmdbNativePackedFtree.proposeParallelAggregate(fixture.input, fixture.row,
+							new int[0], aggregates, owner, null)) {
+				try {
+					assertThat(proposal).isNotNull();
+					List<BindingSet> results = proposal.open();
+					assertThat(results).hasSize(1);
+					assertThat(((Literal) results.getFirst().getValue("total")).integerValue())
+							.isEqualTo(integer.multiply(BigInteger.valueOf(16L)));
+					assertThat(fixture.source.opened.get()).isEqualTo(2);
+					assertThat(fixture.source.closed.get()).isEqualTo(2);
+					assertThat(manager.usedBytes()).isGreaterThan(1024L);
+				} finally {
+					owner.aggContext.close();
+				}
+			}
+			assertThat(manager.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
+	}
+
 	private static long checkAggregateWorkerCapacity(int configured, int quoted, int opened, long budget,
 			long pressureAfterQuote) throws Exception {
 		var manager = LmdbQueryMemoryManager.createForTesting(budget, budget);
@@ -411,6 +492,9 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 		final AtomicInteger closed;
 		final AtomicInteger probes;
 		final Object identity;
+		LongFunction<Value> readValue = id -> SimpleValueFactory.getInstance().createIRI("urn:packed-quote:" + id);
+		Supplier<LmdbQueryMemoryManager.Reservation> reserveOnParallelOpen;
+		private LmdbQueryMemoryManager.Reservation pressure;
 
 		SnapshotSource() {
 			opened = new AtomicInteger();
@@ -424,14 +508,18 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 			closed = owner.closed;
 			probes = owner.probes;
 			identity = owner.identity;
+			readValue = owner.readValue;
 		}
 
 		@Override
 		public NativeLmdbQuerySource.ParallelSource[] openParallelSources(int count) {
 			opened.addAndGet(count);
-			NativeLmdbQuerySource.ParallelSource[] result = new NativeLmdbQuerySource.ParallelSource[count];
+			SnapshotSource[] result = new SnapshotSource[count];
 			for (int i = 0; i < count; i++) {
 				result[i] = new SnapshotSource(this);
+			}
+			if (reserveOnParallelOpen != null) {
+				result[0].pressure = reserveOnParallelOpen.get();
 			}
 			return result;
 		}
@@ -488,7 +576,7 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 
 		@Override
 		public Value lazyValue(long id) {
-			return SimpleValueFactory.getInstance().createIRI("urn:packed-quote:" + id);
+			return readValue.apply(id);
 		}
 
 		@Override
@@ -540,6 +628,9 @@ class LmdbNativePackedParallelQuoteOwnershipTest {
 
 		@Override
 		public void close() {
+			if (pressure != null) {
+				pressure.close();
+			}
 			closed.incrementAndGet();
 		}
 	}

@@ -865,7 +865,7 @@ final class NativeGroupTable implements AutoCloseable {
 			return results;
 		}
 		initializeUnbounded();
-		if (mode == Mode.ZERO) {
+		if (mode == Mode.ZERO && (allowSpill || pureCounts(aggregates))) {
 			return List.of(it.toBindingSet(null, single, sawRow));
 		}
 		// Worker/factor states can remain in their original representation, but their final decoded output must
