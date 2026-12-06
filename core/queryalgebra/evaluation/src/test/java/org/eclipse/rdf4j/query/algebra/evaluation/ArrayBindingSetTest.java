@@ -57,6 +57,125 @@ public class ArrayBindingSetTest {
 	}
 
 	@Test
+	void alternatingSparseResultsKeepTheirOwnValuesAndIterationOrder() {
+		String[] names = new String[256];
+		for (int i = 0; i < names.length; i++) {
+			names[i] = "column" + i;
+		}
+		var source = new ArrayBindingSet(names);
+		var layout = new ArrayBindingSet.ResultSnapshotLayout(source);
+		MapBindingSet[] retained = new MapBindingSet[16];
+		for (int row = 0; row < retained.length; row++) {
+			int offset = row % 4;
+			for (int col = 0; col < 12; col++) {
+				source.removeBinding(names[20 * col + (row + 3) % 4]);
+				source.setBinding(names[20 * col + offset], vf.createLiteral(row));
+			}
+			retained[row] = layout.snapshotForResult(source);
+		}
+		for (int row = 0; row < retained.length; row++) {
+			var snapshot = retained[row];
+			assertEquals(12, snapshot.size());
+			var iter = snapshot.iterator();
+			for (int col = 0; col < 12; col++) {
+				String name = names[20 * col + row % 4];
+				assertEquals(vf.createLiteral(row), snapshot.getValue(new String(name)));
+				assertSame(snapshot.getBinding(name), iter.next());
+				assertNull(snapshot.getValue(names[20 * col + (row + 1) % 4]));
+			}
+			assertFalse(iter.hasNext());
+			snapshot.clear();
+		}
+	}
+
+	@Test
+	void packedSnapshotsMatchExactSlotsWhenFingerprintsCollide() {
+		String[] names = new String[64];
+		for (int slot = 0; slot < names.length; slot++) {
+			names[slot] = "column" + slot;
+		}
+		// Both sorted shapes produce 40 with the producer's 31 * fingerprint + slot recurrence.
+		int[][] slots = { { 0, 40 }, { 1, 9 } };
+		var source = new ArrayBindingSet(names);
+		var layout = new ArrayBindingSet.ResultSnapshotLayout(source);
+		var retained = new MapBindingSet[12];
+		for (int row = 0; row < retained.length; row++) {
+			for (int slot : slots[(row + 1) % slots.length]) {
+				source.removeBinding(names[slot]);
+			}
+			for (int slot : slots[row % slots.length]) {
+				source.setBinding(names[slot], vf.createLiteral(row * names.length + slot));
+			}
+			retained[row] = layout.snapshotForResult(source);
+			assertEquals(2, layout.resultValues().length);
+		}
+		for (String name : names) {
+			source.setBinding(name, RDF.ALT);
+		}
+		for (int row = 0; row < retained.length; row++) {
+			assertEquals(2, retained[row].size());
+			int[] selected = slots[row % slots.length];
+			for (int slot = 0; slot < names.length; slot++) {
+				Value expected = slot == selected[0] || slot == selected[1]
+						? vf.createLiteral(row * names.length + slot)
+						: null;
+				assertSnapshotLookup(retained[row], new String(names[slot]), expected);
+			}
+		}
+	}
+
+	@Test
+	void resultSnapshotsDistinguishPresentAndAbsentNamesWithTheSameHash() {
+		String[] collisions = new String[32];
+		for (int i = 0; i < collisions.length; i++) {
+			var name = new StringBuilder();
+			for (int bit = 0; bit < 5; bit++) {
+				name.append((i & (1 << bit)) == 0 ? "Aa" : "BB");
+			}
+			collisions[i] = name.toString();
+			assertEquals(collisions[0].hashCode(), collisions[i].hashCode());
+		}
+
+		int bound = 16;
+		for (int width : new int[] { 128, bound }) {
+			String[] names = new String[width];
+			for (int slot = 0; slot < width; slot++) {
+				names[slot] = slot < collisions.length ? collisions[slot] : "column" + slot;
+			}
+			var source = new ArrayBindingSet(names);
+			var layout = new ArrayBindingSet.ResultSnapshotLayout(source);
+			var retained = new MapBindingSet[4];
+			for (int row = 0; row < retained.length; row++) {
+				for (int slot = 0; slot < bound; slot++) {
+					source.setBinding(names[slot], vf.createLiteral(row * bound + slot));
+				}
+				retained[row] = layout.snapshotForResult(source);
+				assertEquals(bound, layout.resultValues().length);
+			}
+			for (int slot = 0; slot < bound; slot++) {
+				source.setBinding(names[slot], RDF.ALT);
+			}
+			for (int row = 0; row < retained.length; row++) {
+				assertEquals(bound, retained[row].size());
+				for (int slot = 0; slot < collisions.length; slot++) {
+					Value expected = slot < bound ? vf.createLiteral(row * bound + slot) : null;
+					assertSnapshotLookup(retained[row], new String(collisions[slot]), expected);
+				}
+			}
+		}
+	}
+
+	private static void assertSnapshotLookup(BindingSet row, String name, Value expected) {
+		assertEquals(expected, row.getValue(name), name);
+		assertEquals(expected != null, row.hasBinding(name), name);
+		if (expected == null) {
+			assertNull(row.getBinding(name), name);
+		} else {
+			assertEquals(new SimpleBinding(name, expected), row.getBinding(name), name);
+		}
+	}
+
+	@Test
 	void resultSnapshotsKeepExactValuesAndIndependentMapViews() {
 		ArrayBindingSet source = new ArrayBindingSet("unset", "value", "undef");
 		var firstValue = vf.createIRI("urn:snapshot:value");

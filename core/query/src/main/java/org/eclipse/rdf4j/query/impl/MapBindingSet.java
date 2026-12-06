@@ -13,6 +13,9 @@
 package org.eclipse.rdf4j.query.impl;
 
 import java.io.Serializable;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.Arrays;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -35,6 +38,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 public class MapBindingSet extends AbstractBindingSet implements MutableBindingSet {
 
 	private static final long serialVersionUID = -8857324525220429607L;
+	private static final VarHandle BINDING_SLOT = MethodHandles.arrayElementVarHandle(Binding[].class);
 	private static final Object EXPANDED_WITH_NEW_KEY = new Object();
 	// Records the first direct sparse visit in either the row's cache or its indexed cache.
 	private static final Binding[] SPARSE_PROJECTION_VISITED = {};
@@ -49,21 +53,45 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	 * as the MapDB collection factory uses for spilled rows, switch to a different path for a class that has one.
 	 */
 	private final Map<String, Binding> bindings;
-	private final CompactLayout layout;
+	// Only used while compact. Readers capture the layout locally before opening a writable view can release it.
+	private CompactLayout layout;
 	private final int projectedSize;
 	// Clearing this field publishes the individually owned, expanded map to other readers.
 	private volatile Value[] values;
-	// A sparse visit marker, a completed encounter-order Binding[], an indexed cache, or an invalidation marker.
-	private transient Object projectedBindings;
+	// A partial by-slot array, a completed traversal, a direct writer visit, or an invalidation marker.
+	private transient volatile Object projectedBindings;
 	private LinkedHashMap<String, Binding> expanded;
 
-	private static final class IndexedBindings {
-		private final Binding[] bySlot;
-		private Binding[] ordered;
+	private record VisitedPartial(Binding[] slots) {
+	}
 
-		private IndexedBindings(Binding[] bySlot, Binding[] ordered) {
-			this.bySlot = bySlot;
+	private record CompleteDenseBindings(Binding[] ordered) {
+	}
+
+	/** Immutable mapping from projected positions to the existing encounter-order array. */
+	private static final class PackedSlots {
+		private final Binding[] ordered;
+		private final int[] masksAndCounts;
+
+		PackedSlots(Binding[] ordered, CompactLayout layout) {
 			this.ordered = ordered;
+			int words = 1 + (layout.names.length - 1) / Integer.SIZE;
+			masksAndCounts = new int[2 * words];
+			for (Binding binding : ordered) {
+				int slot = layout.indexOf(binding.getName());
+				masksAndCounts[slot >>> 5] |= 1 << slot;
+			}
+			int before = 0;
+			for (int word = 0; word < words; word++) {
+				masksAndCounts[words + word] = before;
+				before += Integer.bitCount(masksAndCounts[word]);
+			}
+		}
+
+		Binding at(int slot) {
+			int word = slot >>> 5;
+			int before = masksAndCounts[(masksAndCounts.length >>> 1) + word];
+			return ordered[before + Integer.bitCount(masksAndCounts[word] & ((1 << slot) - 1))];
 		}
 	}
 
@@ -102,20 +130,38 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 
 		/** Up to this many names are compared one by one, which is cheaper than hashing the name. */
 		private static final int LINEAR_NAMES = 8;
+		private static final Value[] EMPTY_VALUES = {};
+		private static final CompactLayout EMPTY_LAYOUT = new CompactLayout(new String[0], true);
 
 		private final String[] names;
 		private final Map<String, Integer> indexes;
+		// An optional prefilter. A row restored from the wire can use the same exact lookup without it.
+		private transient final long smallNameBits;
+		// A shared layout indexes packed fingerprints and ordinals. A private layout builds its smaller index lazily.
+		private transient volatile Object boundedIndex;
 
 		/** The names must be unique and non-null. */
 		public CompactLayout(String[] names) {
-			this.names = names.clone();
-			if (names.length <= LINEAR_NAMES) {
-				this.indexes = null;
-			} else {
-				this.indexes = HashMap.newHashMap(names.length);
-				for (int i = 0; i < names.length; i++) {
-					indexes.put(this.names[i], i);
+			this(names, false);
+		}
+
+		private CompactLayout(String[] names, boolean takeOwnership) {
+			this.names = takeOwnership ? names : names.clone();
+			long bits = 0;
+			if (takeOwnership) {
+				for (String name : names) {
+					bits |= nameBit(name.hashCode());
 				}
+			}
+			this.smallNameBits = bits;
+			if (takeOwnership || names.length <= LINEAR_NAMES) {
+				this.indexes = null;
+			} else if (names.length > Character.MAX_VALUE) {
+				this.indexes = buildNameIndex();
+			} else {
+				int[] slots = buildSharedSlots(this.names);
+				this.boundedIndex = slots == null ? new BoundedNameIndex(this.names) : slots;
+				this.indexes = null;
 			}
 		}
 
@@ -127,14 +173,283 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		 */
 		public MapBindingSet snapshot(Value[] values, int size) {
 			assert values.length == names.length && size >= 0 && size <= values.length;
-			return new MapBindingSet(this, values, size);
+			if (!canPack(size)) {
+				return new MapBindingSet(this, values, size);
+			}
+			return snapshotPacked(values, size == 0 ? EMPTY_VALUES : new Value[size], null);
 		}
 
-		private int indexOf(Object name) {
+		/** Whether the bound names and values fit in less space than this layout's full slot array. */
+		public boolean canPack(int size) {
+			if (size == 0) {
+				return true;
+			}
+			// The tiny layout's measured fixed overhead is at most 16 reference slots. The larger layout
+			// reserves its private name index too.
+			long footprint = size > LINEAR_NAMES ? 4L * size + 24L : 2L * size + 16L;
+			return names.length >= footprint;
+		}
+
+		/**
+		 * Copies only the bound entries in encounter order. This snapshot never shares the source array. The caller
+		 * transfers a destination array of the exact bound count and retains read-only access.
+		 */
+		public MapBindingSet snapshotPacked(Value[] values, Value[] packed, Value unboundMarker) {
+			int size = packed.length;
+			assert values.length == names.length && size >= 0 && size <= values.length && canPack(size);
+			if (size == 0) {
+				return new MapBindingSet(EMPTY_LAYOUT, EMPTY_VALUES, 0);
+			}
+			String[] boundNames = new String[size];
+			for (int slot = 0, bound = 0; bound < size; slot++) {
+				Value value = values[slot];
+				if (value != null && value != unboundMarker) {
+					boundNames[bound] = names[slot];
+					packed[bound] = value;
+					bound++;
+				}
+			}
+			return new MapBindingSet(new CompactLayout(boundNames, true), packed, size);
+		}
+
+		/**
+		 * Copies the first packed.length occupied source slots, in ascending order. The caller transfers the packed
+		 * array.
+		 */
+		public MapBindingSet snapshotPackedSlots(Value[] values, Value[] packed, int[] boundSlots) {
+			return new MapBindingSet(packLayout(values, packed, boundSlots), packed, packed.length);
+		}
+
+		/**
+		 * Copies the first packed.length occupied source slots, in ascending order, for reuse with the same projection.
+		 */
+		public PackedShape preparePackedShape(Value[] values, Value[] packed, int[] boundSlots) {
+			return new PackedShape(Arrays.copyOf(boundSlots, packed.length), packLayout(values, packed, boundSlots));
+		}
+
+		private CompactLayout packLayout(Value[] values, Value[] packed, int[] boundSlots) {
+			assert values.length == names.length && packed.length > 0 && canPack(packed.length);
+			String[] boundNames = new String[packed.length];
+			for (int bound = 0; bound < packed.length; bound++) {
+				int slot = boundSlots[bound];
+				boundNames[bound] = names[slot];
+				packed[bound] = values[slot];
+			}
+			return new CompactLayout(boundNames, true);
+		}
+
+		/** The bound part of a source layout. Neither the source layout nor its values are retained. */
+		@InternalUseOnly
+		public static final class PackedShape {
+			private final int[] slots;
+			private final CompactLayout reduced;
+
+			private PackedShape(int[] slots, CompactLayout reduced) {
+				this.slots = slots;
+				this.reduced = reduced;
+			}
+
+			/** Wraps the occupied values if the current occupied slots match exactly. */
+			public MapBindingSet trySnapshot(Value[] values, Value[] packed, int[] boundSlots) {
+				if (packed.length != slots.length
+						|| !Arrays.equals(slots, 0, slots.length, boundSlots, 0, packed.length)) {
+					return null;
+				}
+				for (int i = 0; i < slots.length; i++) {
+					packed[i] = values[slots[i]];
+				}
+				return snapshot(packed);
+			}
+
+			/** Wraps the stable packed values captured from this shape. */
+			public MapBindingSet snapshot(Value[] packed) {
+				assert packed.length == slots.length;
+				return new MapBindingSet(reduced, packed, packed.length);
+			}
+		}
+
+		private static long nameBit(int hash) {
+			return 1L << (0x9e3779b9 * hash >>> 26);
+		}
+
+		private static final int SHARED_PROBES = 8;
+
+		private static int sharedHash(int hash) {
+			return Integer.rotateLeft(hash * 0x9e3779b9, 16);
+		}
+
+		private static int[] buildSharedSlots(String[] names) {
+			int capacity = Integer.highestOneBit(2 * names.length - 1) << 1;
+			int[] slots = new int[capacity];
+			int mask = capacity - 1;
+			for (int i = 0; i < names.length; i++) {
+				int hash = sharedHash(names[i].hashCode());
+				int slot = hash & mask;
+				int probes = 0;
+				while (slots[slot] != 0) {
+					if (++probes == SHARED_PROBES) {
+						return null;
+					}
+					slot = (slot + 1) & mask;
+				}
+				slots[slot] = (hash & 0xffff0000) | (i + 1);
+			}
+			return slots;
+		}
+
+		private int findShared(String key, int[] slots, int hash) {
+			int fingerprint = hash & 0xffff0000;
+			int mask = slots.length - 1;
+			for (int probe = 0; probe < SHARED_PROBES; probe++) {
+				int cell = slots[(hash + probe) & mask];
+				if (cell == 0) {
+					break;
+				}
+				if ((cell & 0xffff0000) == fingerprint) {
+					int ordinal = (cell & Character.MAX_VALUE) - 1;
+					if (names[ordinal].equals(key)) {
+						return ordinal;
+					}
+				}
+			}
+			return -1;
+		}
+
+		// Store a one-based packed ordinal in an unsigned 16-bit cell; zero is empty.
+		// If a short probe sequence cannot represent this row, use a sorted exact index.
+		private static final class BoundedNameIndex {
+			private static final int PROBES = 16;
+			// At most 255 bindings leave the upper byte of every cell available for home-bucket fingerprints.
+			private static final int LOW_BYTE = 0xff;
+			final char[] slots;
+			final int[] ordinals;
+
+			BoundedNameIndex(String[] names) {
+				slots = buildSlots(names);
+				if (slots != null) {
+					ordinals = null;
+				} else {
+					String[] sorted = names.clone();
+					Arrays.sort(sorted);
+					ordinals = new int[names.length];
+					for (int i = 0; i < names.length; i++) {
+						ordinals[Arrays.binarySearch(sorted, names[i])] = i;
+					}
+				}
+			}
+
+			private static int mix(int hash) {
+				return Integer.rotateLeft(hash * 0xcc9e2d51, 15) * 0x1b873593;
+			}
+
+			private static char[] buildSlots(String[] names) {
+				if (names.length > Character.MAX_VALUE) {
+					return null;
+				}
+				int size = Integer.highestOneBit(2 * names.length - 1) << 1;
+				char[] slots = new char[size];
+				int ordinalMask = names.length <= LOW_BYTE ? LOW_BYTE : Character.MAX_VALUE;
+				for (int i = 0; i < names.length; i++) {
+					int keyHash = names[i].hashCode();
+					int hash = mix(keyHash);
+					int home = hash & (size - 1);
+					if (ordinalMask == LOW_BYTE) {
+						// The high byte records eight possible fingerprints for keys homed at this bucket.
+						slots[home] |= 1 << (8 + ((hash >>> 16) & 7));
+					}
+					int slot = home;
+					int probe = 0;
+					int occupied;
+					while ((occupied = slots[slot] & ordinalMask) != 0) {
+						probe++;
+						// Equal full hashes follow the same probe sequence for every miss.
+						if (probe == PROBES || (probe == PROBES / 2 && names[occupied - 1].hashCode() == keyHash)) {
+							return null;
+						}
+						slot = (slot + 1) & (size - 1);
+					}
+					slots[slot] |= i + 1;
+				}
+				return slots;
+			}
+
+			int find(String key, String[] names, int keyHash) {
+				if (slots != null) {
+					int start = mix(keyHash);
+					int ordinalMask = Character.MAX_VALUE;
+					if (names.length <= LOW_BYTE) {
+						int bit = 1 << (8 + ((start >>> 16) & 7));
+						if ((slots[start & (slots.length - 1)] & bit) == 0) {
+							return -1;
+						}
+						ordinalMask = LOW_BYTE;
+					}
+					for (int p = 0; p < PROBES; p++) {
+						int index = (slots[(start + p) & (slots.length - 1)] & ordinalMask) - 1;
+						if (index < 0) {
+							return -1;
+						}
+						if (names[index].equals(key)) {
+							return index;
+						}
+					}
+					return -1;
+				}
+				int low = 0;
+				int high = ordinals.length - 1;
+				while (low <= high) {
+					int mid = (low + high) >>> 1;
+					int ordinal = ordinals[mid];
+					int cmp = names[ordinal].compareTo(key);
+					if (cmp < 0) {
+						low = mid + 1;
+					} else if (cmp > 0) {
+						high = mid - 1;
+					} else {
+						return ordinal;
+					}
+				}
+				return -1;
+			}
+		}
+
+		private synchronized BoundedNameIndex initializeBoundedIndex() {
+			BoundedNameIndex index = (BoundedNameIndex) boundedIndex;
+			if (index == null) {
+				index = new BoundedNameIndex(names);
+				boundedIndex = index;
+			}
+			return index;
+		}
+
+		private Map<String, Integer> buildNameIndex() {
+			Map<String, Integer> built = HashMap.newHashMap(names.length);
+			for (int i = 0; i < names.length; i++) {
+				built.put(names[i], i);
+			}
+			return built;
+		}
+
+		private int indexOf(String name) {
+			if (name == null) {
+				return -1;
+			}
+			String[] names = this.names;
+			int hash = smallNameBits != 0 || names.length > LINEAR_NAMES ? name.hashCode() : 0;
+			if (smallNameBits != 0 && (smallNameBits & nameBit(hash)) == 0) {
+				return -1;
+			}
+			Object cached = boundedIndex;
+			if (cached instanceof int[] slots) {
+				return findShared(name, slots, sharedHash(hash));
+			}
 			if (indexes != null) {
 				return indexes.getOrDefault(name, -1);
 			}
-			String[] names = this.names;
+			if (names.length > LINEAR_NAMES) {
+				BoundedNameIndex index = cached == null ? initializeBoundedIndex() : (BoundedNameIndex) cached;
+				return index.find(name, names, hash);
+			}
 			// A caller usually asks with the very string the query was parsed into, or one of the same length.
 			for (int i = 0; i < names.length; i++) {
 				if (names[i] == name) {
@@ -157,11 +472,10 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	 */
 	@InternalUseOnly
 	public MapBindingSet compactSnapshot() {
-		if (layout == null) {
-			return null;
-		}
 		Value[] projected = values;
-		return projected == null ? null : new MapBindingSet(layout, projected, projectedSize);
+		CompactLayout snapshotLayout = layout;
+		return projected == null || snapshotLayout == null ? null
+				: new MapBindingSet(snapshotLayout, projected, projectedSize);
 	}
 
 	/** The map of this binding set; a compact snapshot builds its own on the first call. */
@@ -186,12 +500,14 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 					map.put(binding.getName(), binding);
 				}
 			} else {
-				Binding[] indexed = projectedBindings instanceof IndexedBindings cache ? cache.bySlot : null;
+				Binding[] indexed = partialBindings();
+				String[] names = layout.names;
 				for (int i = 0; i < projected.length; i++) {
 					if (projected[i] != null) {
-						String name = layout.names[i];
-						Binding binding = indexed == null ? null : indexed[i];
-						map.put(name, binding == null ? new SimpleBinding(name, projected[i]) : binding);
+						String name = names[i];
+						Binding binding = indexed == null ? new SimpleBinding(name, projected[i])
+								: bindingAt(indexed, i, name, projected[i]);
+						map.put(name, binding);
 					}
 				}
 			}
@@ -203,35 +519,65 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		expanded = map;
 		projectedBindings = null;
 		values = null;
+		layout = null;
 	}
 
-	private synchronized Binding projectedBinding(int index) {
+	private synchronized Binding projectedBinding(int index, String bindingName) {
 		Value[] projected = values;
 		if (projected == null) {
-			return expanded.get(layout.names[index]);
+			return expanded.get(bindingName);
 		}
-		Binding[] indexed;
-		if (projectedBindings instanceof IndexedBindings cache) {
-			indexed = cache.bySlot;
-		} else {
-			Binding[] ordered = projectedBindings instanceof Binding[] complete ? complete : null;
-			if (ordered != null && ordered != SPARSE_PROJECTION_VISITED && projectedSize == projected.length) {
-				return ordered[index];
+
+		Object state = projectedBindings;
+		if (state == null || state instanceof VisitedPartial ||
+				(state == SPARSE_PROJECTION_VISITED && keepWidthIndex(projected.length)) ||
+				(state instanceof Binding[] slots && slots != SPARSE_PROJECTION_VISITED
+						&& slots.length == projected.length)) {
+			Binding[] indexed;
+			if (state == null || state == SPARSE_PROJECTION_VISITED) {
+				indexed = new Binding[projected.length];
+				projectedBindings = state == null ? indexed : new VisitedPartial(indexed);
+			} else if (state instanceof VisitedPartial visited) {
+				indexed = visited.slots;
+			} else {
+				indexed = (Binding[]) state;
 			}
-			indexed = new Binding[projected.length];
-			if (ordered != null) {
-				for (Binding binding : ordered) {
-					indexed[layout.indexOf(binding.getName())] = binding;
+			return bindingAt(indexed, index, layout.names[index], projected[index]);
+		}
+		if (state == SPARSE_PROJECTION_VISITED) {
+			prepareOrderedBindings();
+			state = projectedBindings;
+		}
+		if (state instanceof CompleteDenseBindings complete) {
+			return complete.ordered[index];
+		}
+		if (state instanceof PackedSlots compact) {
+			return compact.at(index);
+		}
+		Binding[] ordered = (Binding[]) state;
+		if (projectedSize <= CompactLayout.LINEAR_NAMES) {
+			String name = layout.names[index];
+			for (Binding b : ordered) {
+				if (b.getName().equals(name)) {
+					return b;
 				}
 			}
-			projectedBindings = new IndexedBindings(indexed, ordered);
+			throw new AssertionError("bound value absent from completed iteration");
 		}
-		Binding binding = indexed[index];
-		if (binding == null) {
-			binding = new SimpleBinding(layout.names[index], projected[index]);
-			indexed[index] = binding;
+		PackedSlots compact = new PackedSlots(ordered, layout);
+		projectedBindings = compact;
+		return compact.at(index);
+	}
+
+	/** Publishes exactly one wrapper per bound slot, including when a reader overlaps expansion or traversal. */
+	private static Binding bindingAt(Binding[] indexed, int slot, String name, Value value) {
+		Binding binding = (Binding) BINDING_SLOT.getAcquire(indexed, slot);
+		if (binding != null) {
+			return binding;
 		}
-		return binding;
+		Binding candidate = new SimpleBinding(name, value);
+		Binding existing = (Binding) BINDING_SLOT.compareAndExchange(indexed, slot, null, candidate);
+		return existing == null ? candidate : existing;
 	}
 
 	/**
@@ -300,32 +646,50 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		}
 		Binding[] ordered = orderedBindings();
 		if (ordered == null) {
-			IndexedBindings cache = projectedBindings instanceof IndexedBindings indexedCache ? indexedCache : null;
-			Binding[] indexed = cache == null ? null : cache.bySlot;
-			ordered = collectProjectedBindings(projected, indexed);
-			if (cache == null || ordered == indexed) {
-				projectedBindings = ordered;
-			} else {
-				cache.ordered = ordered;
-			}
+			ordered = collectProjectedBindings(projected, partialBindings());
+			projectedBindings = ordered.length == projected.length ? new CompleteDenseBindings(ordered) : ordered;
 		}
 		return ordered;
 	}
 
+	private boolean keepWidthIndex(int width) {
+		// Two reference vectors at this density fit in the entry and bucket budget of a populated LinkedHashMap.
+		return width <= 4L * projectedSize;
+	}
+
+	private Binding[] partialBindings() {
+		Object state = projectedBindings;
+		if (state instanceof VisitedPartial visited) {
+			return visited.slots;
+		}
+		return state instanceof Binding[] slots && slots != SPARSE_PROJECTION_VISITED
+				&& slots.length == values.length ? slots : null;
+	}
+
 	private Binding[] orderedBindings() {
 		Object state = projectedBindings;
-		Binding[] ordered = state instanceof Binding[] bindings ? bindings
-				: state instanceof IndexedBindings cache ? cache.ordered : null;
-		return ordered == SPARSE_PROJECTION_VISITED ? null : ordered;
+		if (state instanceof CompleteDenseBindings complete) {
+			return complete.ordered;
+		}
+		if (state instanceof PackedSlots compact) {
+			return compact.ordered;
+		}
+		return state instanceof Binding[] ordered && ordered != SPARSE_PROJECTION_VISITED
+				&& ordered.length < values.length ? ordered : null;
 	}
 
 	private Binding[] collectProjectedBindings(Value[] projected, Binding[] indexed) {
+		String[] names = layout.names;
 		if (projectedSize == projected.length) {
-			Binding[] dense = indexed == null ? new Binding[projectedSize] : indexed;
-			for (int i = 0; i < dense.length; i++) {
-				if (dense[i] == null) {
-					dense[i] = new SimpleBinding(layout.names[i], projected[i]);
+			if (indexed != null) {
+				for (int i = 0; i < indexed.length; i++) {
+					bindingAt(indexed, i, names[i], projected[i]);
 				}
+				return indexed;
+			}
+			Binding[] dense = new Binding[projectedSize];
+			for (int i = 0; i < dense.length; i++) {
+				dense[i] = new SimpleBinding(names[i], projected[i]);
 			}
 			return dense;
 		}
@@ -335,14 +699,8 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		for (int i = 0; count < ordered.length; i++) {
 			Value value = projected[i];
 			if (value != null) {
-				Binding binding = indexed == null ? null : indexed[i];
-				if (binding == null) {
-					binding = new SimpleBinding(layout.names[i], value);
-					if (indexed != null) {
-						indexed[i] = binding;
-					}
-				}
-				ordered[count++] = binding;
+				ordered[count++] = indexed == null ? new SimpleBinding(names[i], value)
+						: bindingAt(indexed, i, names[i], value);
 			}
 		}
 		return ordered;
@@ -421,8 +779,28 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		if (projected == null) {
 			return expanded.get(bindingName);
 		}
-		int index = layout.indexOf(bindingName);
-		return index < 0 || projected[index] == null ? null : projectedBinding(index);
+		CompactLayout currentLayout = layout;
+		if (currentLayout == null) {
+			return expanded().get(bindingName);
+		}
+		int index = currentLayout.indexOf(bindingName);
+		if (index < 0 || projected[index] == null) {
+			return null;
+		}
+		Object state = projectedBindings;
+		if (state instanceof Binding[] slots && slots.length == projected.length) {
+			Binding result = bindingAt(slots, index, currentLayout.names[index], projected[index]);
+			return values != null ? result : expanded.get(bindingName);
+		}
+		if (state instanceof CompleteDenseBindings complete) {
+			Binding result = complete.ordered[index];
+			return values != null ? result : expanded.get(bindingName);
+		}
+		if (projectedSize < projected.length && state instanceof PackedSlots packed) {
+			Binding result = packed.at(index);
+			return values != null ? result : expanded.get(bindingName);
+		}
+		return projectedBinding(index, bindingName);
 	}
 
 	@Override
@@ -434,7 +812,11 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 		if (projected == null) {
 			return expanded.containsKey(bindingName);
 		}
-		int index = layout.indexOf(bindingName);
+		CompactLayout currentLayout = layout;
+		if (currentLayout == null) {
+			return expanded().containsKey(bindingName);
+		}
+		int index = currentLayout.indexOf(bindingName);
 		return index >= 0 && projected[index] != null;
 	}
 
@@ -442,8 +824,9 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 	public Value getValue(String bindingName) {
 		if (bindings == null) {
 			Value[] projected = values;
-			if (projected != null) {
-				int index = layout.indexOf(bindingName);
+			CompactLayout currentLayout = layout;
+			if (projected != null && currentLayout != null) {
+				int index = currentLayout.indexOf(bindingName);
 				return index < 0 ? null : projected[index];
 			}
 		}
@@ -483,15 +866,16 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 			}
 			MapBindingSet row = (MapBindingSet) source;
 			Value[] projected = row.values;
+			CompactLayout layout = row.layout;
 			int size = row.projectedSize;
-			if (projected == null) {
+			if (projected == null || layout == null) {
 				return source.iterator();
 			}
 			if (size == 0) {
 				return null;
 			}
+			String[] names = layout.names;
 			if (size == projected.length) {
-				String[] names = row.layout.names;
 				for (int slot = 0; slot < projected.length; slot++) {
 					if (row.values == null) {
 						return row.expandedIteratorAfter(slot);
@@ -502,7 +886,8 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 			}
 
 			Object state = row.projectedBindings;
-			boolean unvisited = state == null || state instanceof IndexedBindings cache && cache.ordered == null;
+			boolean unvisited = state == null || (state instanceof Binding[] slots && slots != SPARSE_PROJECTION_VISITED
+					&& slots.length == projected.length && row.keepWidthIndex(projected.length));
 			if (!unvisited || !row.markSparseProjectionVisited()) {
 				return row.visitOrderedBindings(target, visitor);
 			}
@@ -520,7 +905,7 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 						return row.expandedIteratorAfter(returned);
 					}
 					int slot = slots[returned];
-					visitor.accept(target, row.layout.names[slot], projected[slot]);
+					visitor.accept(target, names[slot], projected[slot]);
 				}
 				return null;
 			} finally {
@@ -573,8 +958,9 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 			projectedBindings = SPARSE_PROJECTION_VISITED;
 			return true;
 		}
-		if (projectedBindings instanceof IndexedBindings cache && cache.ordered == null) {
-			cache.ordered = SPARSE_PROJECTION_VISITED;
+		if (projectedBindings instanceof Binding[] slots && slots != SPARSE_PROJECTION_VISITED
+				&& slots.length == values.length && keepWidthIndex(slots.length)) {
+			projectedBindings = new VisitedPartial(slots);
 			return true;
 		}
 		return false;
@@ -595,6 +981,112 @@ public class MapBindingSet extends AbstractBindingSet implements MutableBindingS
 			}
 		}
 		map().values().forEach(binding -> action.accept(binding.getValue()));
+	}
+
+	@Override
+	public boolean equals(Object other) {
+		if (this == other) {
+			return true;
+		}
+		if (getClass() != MapBindingSet.class || !(other instanceof MapBindingSet that)
+				|| that.getClass() != MapBindingSet.class) {
+			return super.equals(other);
+		}
+		Value[] projected = values;
+		CompactLayout currentLayout = layout;
+		Value[] otherProjected = that.values;
+		CompactLayout otherLayout = that.layout;
+		if (projected == null || currentLayout == null || otherProjected == null || otherLayout == null) {
+			return super.equals(other);
+		}
+		if (projectedSize != that.projectedSize) {
+			return false;
+		}
+		if (projectedSize == 0
+				|| currentLayout.canPack(projectedSize)
+				|| (currentLayout != otherLayout && !Arrays.equals(currentLayout.names, otherLayout.names))) {
+			return super.equals(other);
+		}
+		return equalProjection(that, projected, otherProjected, currentLayout.names);
+	}
+
+	private boolean equalProjection(MapBindingSet that, Value[] projected, Value[] otherProjected, String[] names) {
+		for (int slot = 0, compared = 0; compared < projectedSize; slot++) {
+			Value value = projected[slot];
+			if (value != null) {
+				if (values == null) {
+					return equalExpanded(that, compared);
+				}
+				Value other = that.values != null ? otherProjected[slot] : that.getValue(names[slot]);
+				if (!value.equals(other)) {
+					return false;
+				}
+				compared++;
+			}
+		}
+		return true;
+	}
+
+	private boolean equalExpanded(MapBindingSet that, int compared) {
+		// A value's equals method may have made this row writable. Resume the same binding iteration.
+		Iterator<Binding> remaining = expandedIteratorAfter(compared);
+		while (remaining.hasNext()) {
+			Binding binding = remaining.next();
+			if (!binding.getValue().equals(that.getValue(binding.getName()))) {
+				return false;
+			}
+			compared++;
+		}
+		return compared == projectedSize;
+	}
+
+	@Override
+	public int hashCode() {
+		Value[] projected = values;
+		CompactLayout currentLayout = layout;
+		if (projected == null || currentLayout == null || projectedSize == 0) {
+			return super.hashCode();
+		}
+		String[] names = currentLayout.names;
+		if (projectedSize != projected.length) {
+			return projectedSize > CompactLayout.LINEAR_NAMES && keepWidthIndex(projected.length)
+					? hashSparseBindings(projected, names)
+					: super.hashCode();
+		}
+		int hash = 0;
+		for (int i = 0; i < projected.length; i++) {
+			if (values == null) {
+				return hashExpandedBindings(hash, i);
+			}
+			hash ^= names[i].hashCode() ^ projected[i].hashCode();
+		}
+		return hash;
+	}
+
+	private int hashSparseBindings(Value[] projected, String[] names) {
+		int hash = 0;
+		// Count actual bindings so a callback on the last one ends the iteration despite trailing holes.
+		for (int slot = 0, returned = 0; returned < projectedSize; slot++) {
+			Value value = projected[slot];
+			if (value != null) {
+				if (values == null) {
+					return hashExpandedBindings(hash, returned);
+				}
+				hash ^= names[slot].hashCode() ^ value.hashCode();
+				returned++;
+			}
+		}
+		return hash;
+	}
+
+	private int hashExpandedBindings(int hash, int returned) {
+		// A value's hashCode may have opened a writable view or changed this row.
+		Iterator<Binding> remaining = expandedIteratorAfter(returned);
+		while (remaining.hasNext()) {
+			Binding binding = remaining.next();
+			hash ^= binding.getName().hashCode() ^ binding.getValue().hashCode();
+		}
+		return hash;
 	}
 
 	@Override

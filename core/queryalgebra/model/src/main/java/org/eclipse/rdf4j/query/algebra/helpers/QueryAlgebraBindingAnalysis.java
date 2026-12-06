@@ -97,6 +97,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
 
 /**
  * Invocation-local binding and scope facts shared by the standard query optimizers.
@@ -1422,10 +1423,13 @@ public final class QueryAlgebraBindingAnalysis {
 		// Each column records its contiguous prefix of non-null rows. A gap can never become guaranteed later.
 		Map<String, AssignmentColumn> columns = new HashMap<>();
 		long rows = 0;
+		var lookup = new ColumnLookup();
 		for (BindingSet row : assignment.getBindingSets()) {
 			rows++;
-			for (String name : row.getBindingNames()) {
-				Value value = row.getValue(name);
+			Set<String> rowNames = row.getBindingNames();
+			lookup.select(row);
+			for (String name : rowNames) {
+				Value value = lookup.getValue(name);
 				if (value == null) {
 					continue;
 				}
