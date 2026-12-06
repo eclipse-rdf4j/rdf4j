@@ -17977,11 +17977,19 @@ class LmdbSailStore implements SailStore {
 			}
 
 			private void refillBatch(int demand) {
-				if (demand * 4 > batch.length) {
-					// All prefetched rows have been consumed before a refill.
-					batch = nativeDelegate != null ? nativeDelegate.stagingBatch(BATCH_ROWS) : new long[BATCH_ROWS * 4];
+				if (nativeDelegate != null) {
+					batchCount = nativeDelegate.fillStagingBatch(demand);
+					batch = nativeDelegate.stagingBatch();
+					if (batchCount != 0 && scratch == null) {
+						scratch = nativeDelegate.stagingRow();
+					}
+				} else {
+					if (demand * 4 > batch.length) {
+						// All prefetched rows have been consumed before a refill.
+						batch = new long[BATCH_ROWS * 4];
+					}
+					batchCount = delegate.fill(batch, demand);
 				}
-				batchCount = delegate.fill(batch, demand);
 				batchPos = 0;
 				if (bufferedCancellation != null) {
 					bufferedCancellation = bufferedCancellation.forWorker();
@@ -18027,11 +18035,10 @@ class LmdbSailStore implements SailStore {
 					if (batch != null) {
 						return nextFromBatch();
 					}
-					// A cursor that is being reused, as for one index probe after another, already owns its staging
-					// buffers: its rows are batched from the first one, so that one transaction-lock cycle reads the
-					// probe and nothing is allocated. The first use of a cursor keeps the single pulls.
+					// Once a retained cursor has used batches, read its next probe in one transaction-lock cycle.
+					// The first use of a cursor keeps the single pulls.
 					if (seekForwardMode || singlePulls < SINGLE_PULLS_BEFORE_BATCHING
-							&& (nativeDelegate == null || !nativeDelegate.hasStagingBuffers())) {
+							&& (nativeDelegate == null || nativeDelegate.stagingBatch() == null)) {
 						checkpointIfBudgetSpent();
 						checkBudget--;
 						singlePulls++;
@@ -18041,10 +18048,7 @@ class LmdbSailStore implements SailStore {
 						}
 						return record;
 					}
-					if (nativeDelegate != null) {
-						batch = nativeDelegate.stagingBatch(FIRST_BATCH_ROWS);
-						scratch = nativeDelegate.stagingRow();
-					} else {
+					if (nativeDelegate == null) {
 						batch = new long[FIRST_BATCH_ROWS * 4];
 						scratch = new long[4];
 					}

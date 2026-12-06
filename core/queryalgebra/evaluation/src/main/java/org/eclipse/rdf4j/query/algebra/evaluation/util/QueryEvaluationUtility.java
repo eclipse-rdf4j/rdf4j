@@ -915,6 +915,7 @@ public class QueryEvaluationUtility {
 			boolean containsExtension = node instanceof Extension;
 			boolean hasUnpinnedFunctions = node instanceof FunctionCall && !(node instanceof PinnedFunctionCall);
 			boolean hasScopedExtensionFunctions = false;
+			boolean childMayConstrainBindingInjection = false;
 			NodeSafetySummary[] capturedChildren = children.isEmpty() ? NO_CHILDREN
 					: new NodeSafetySummary[children.size()];
 
@@ -933,6 +934,7 @@ public class QueryEvaluationUtility {
 					hasUnpinnedFunctions |= childSummary.hasUnpinnedFunctions;
 					hasScopedExtensionFunctions |= childSummary.hasScopedExtensionFunctions;
 				}
+				childMayConstrainBindingInjection |= childSummary.nameInputs.mayConstrainBindingInjection;
 			}
 
 			if (node instanceof FunctionCall functionCall) {
@@ -955,10 +957,11 @@ public class QueryEvaluationUtility {
 			return new NodeSafetySummary(repeatable, fatal, mappingParameterized, containsLateral,
 					containsExtension, hasUnpinnedFunctions, hasScopedExtensionFunctions,
 					isBindingInjectionShape(node, capturedChildren),
-					captureNameInputs(node, capturedChildren));
+					captureNameInputs(node, capturedChildren, childMayConstrainBindingInjection));
 		}
 
-		private NameFactInputs captureNameInputs(QueryModelNode node, NodeSafetySummary[] children) {
+		private NameFactInputs captureNameInputs(QueryModelNode node, NodeSafetySummary[] children,
+				boolean childMayConstrainBindingInjection) {
 			NameOperation operation = NameOperation.OTHER;
 			String localName = null;
 			Set<String> assuredNames = null;
@@ -1006,7 +1009,7 @@ public class QueryEvaluationUtility {
 				}
 			}
 			return new NameFactInputs(operation, tupleExpression, localName, assuredNames,
-					children, argument, condition, extensionElements);
+					children, argument, condition, extensionElements, childMayConstrainBindingInjection);
 		}
 
 		private static List<QueryModelNode> childrenOf(QueryModelNode node) {
@@ -1193,7 +1196,9 @@ public class QueryEvaluationUtility {
 				return false;
 			}
 			synchronized (nameSets) {
-				BindingNameFacts facts = nameFacts(summary.nameInputs);
+				NameFactInputs inputs = summary.nameInputs;
+				BindingNameFacts facts = inputs.mayConstrainBindingInjection ? nameFacts(inputs)
+						: BindingNameFacts.EMPTY;
 				return !nameSets.intersects(facts.unsafeInjectionNames, injectedNames)
 						&& !nameSets.intersects(facts.injectionTargets, injectedNames);
 			}
@@ -1217,11 +1222,12 @@ public class QueryEvaluationUtility {
 	}
 
 	/**
-	 * Interned persistent radix tries use fixed-depth numeric IDs; variable-name length never determines call depth.
+	 * Interned persistent radix tries follow the least-significant nibbles of nonzero numeric IDs until the remaining
+	 * bits are zero. A shorter ID can therefore end at an internal node. The depth is bounded by the width of an int.
 	 */
 	private static final class NameSetFactory {
-		private static final int RADIX = 16;
-		private static final int ID_DEPTH = 8;
+		private static final int RADIX_BITS = 4;
+		private static final int RADIX = 1 << RADIX_BITS;
 		private final Map<String, Integer> nameIds = new HashMap<>();
 		private final Map<NameSetNode, NameSetNode> internedNodes = new HashMap<>();
 
@@ -1236,20 +1242,20 @@ public class QueryEvaluationUtility {
 		private NameSetNode add(NameSetNode root, String name) {
 			Objects.requireNonNull(name, "name must not be null");
 			int nameId = nameIds.computeIfAbsent(name, key -> nameIds.size() + 1);
-			return add(root, nameId, 0);
+			return add(root, nameId);
 		}
 
-		private NameSetNode add(NameSetNode node, int nameId, int depth) {
-			if (depth == ID_DEPTH) {
+		private NameSetNode add(NameSetNode node, int remainingId) {
+			if (remainingId == 0) {
 				if (node != null && node.terminal) {
 					return node;
 				}
 				return intern(true, node == null ? new NameSetNode[RADIX] : node.children);
 			}
 
-			int branch = nibble(nameId, depth);
+			int branch = remainingId & (RADIX - 1);
 			NameSetNode oldChild = node == null ? null : node.children[branch];
-			NameSetNode newChild = add(oldChild, nameId, depth + 1);
+			NameSetNode newChild = add(oldChild, remainingId >>> RADIX_BITS);
 			if (newChild == oldChild) {
 				return node;
 			}
@@ -1263,8 +1269,8 @@ public class QueryEvaluationUtility {
 			if (nameId == null) {
 				return false;
 			}
-			for (int depth = 0; node != null && depth < ID_DEPTH; depth++) {
-				node = node.children[nibble(nameId, depth)];
+			for (int remainingId = nameId; node != null && remainingId != 0; remainingId >>>= RADIX_BITS) {
+				node = node.children[remainingId & (RADIX - 1)];
 			}
 			return node != null && node.terminal;
 		}
@@ -1347,19 +1353,19 @@ public class QueryEvaluationUtility {
 			if (nameId == null) {
 				return node;
 			}
-			return remove(node, nameId, 0);
+			return remove(node, nameId);
 		}
 
-		private NameSetNode remove(NameSetNode node, int nameId, int depth) {
+		private NameSetNode remove(NameSetNode node, int remainingId) {
 			if (node == null) {
 				return null;
 			}
-			if (depth == ID_DEPTH) {
+			if (remainingId == 0) {
 				return node.terminal ? intern(false, node.children) : node;
 			}
-			int branch = nibble(nameId, depth);
+			int branch = remainingId & (RADIX - 1);
 			NameSetNode oldChild = node.children[branch];
-			NameSetNode newChild = remove(oldChild, nameId, depth + 1);
+			NameSetNode newChild = remove(oldChild, remainingId >>> RADIX_BITS);
 			if (newChild == oldChild) {
 				return node;
 			}
@@ -1387,10 +1393,6 @@ public class QueryEvaluationUtility {
 			}
 			NameSetNode candidate = new NameSetNode(terminal, children);
 			return internedNodes.computeIfAbsent(candidate, key -> key);
-		}
-
-		private static int nibble(int nameId, int depth) {
-			return (nameId >>> ((ID_DEPTH - 1 - depth) * 4)) & 0x0f;
 		}
 	}
 
@@ -1460,6 +1462,7 @@ public class QueryEvaluationUtility {
 		private static final NameFactInputs EMPTY_TUPLE = empty(true);
 		private final NameOperation operation;
 		private final boolean tupleExpression;
+		private final boolean mayConstrainBindingInjection;
 		private final String localName;
 		private final Set<String> assuredNames;
 		private final NodeSafetySummary[] children;
@@ -1472,16 +1475,20 @@ public class QueryEvaluationUtility {
 		private static NameFactInputs empty(boolean tupleExpression) {
 			NameFactInputs result = new NameFactInputs(tupleExpression ? NameOperation.LEAF : NameOperation.OTHER,
 					tupleExpression, null, tupleExpression ? Set.of() : null, QuerySafetySnapshot.NO_CHILDREN,
-					null, null, ExtensionNameInput.NONE);
+					null, null, ExtensionNameInput.NONE, false);
 			result.materialized = BindingNameFacts.EMPTY;
 			return result;
 		}
 
 		private NameFactInputs(NameOperation operation, boolean tupleExpression, String localName,
 				Set<String> assuredNames, NodeSafetySummary[] children, NodeSafetySummary argument,
-				NodeSafetySummary condition, ExtensionNameInput[] extensionElements) {
+				NodeSafetySummary condition, ExtensionNameInput[] extensionElements,
+				boolean childMayConstrainBindingInjection) {
 			this.operation = operation;
 			this.tupleExpression = tupleExpression;
+			// Each condition or extension can add constraints. Only tuple children pass constraints to a parent.
+			this.mayConstrainBindingInjection = tupleExpression
+					&& (condition != null || extensionElements.length != 0 || childMayConstrainBindingInjection);
 			this.localName = localName;
 			this.assuredNames = assuredNames;
 			this.children = children;

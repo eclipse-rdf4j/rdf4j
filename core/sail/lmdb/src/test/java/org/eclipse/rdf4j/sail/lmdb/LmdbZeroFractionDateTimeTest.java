@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailSink;
 import org.eclipse.rdf4j.sail.lmdb.bulk.LmdbBulkLoader;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbLiteral;
 import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -175,6 +176,72 @@ class LmdbZeroFractionDateTimeTest {
 			}
 		} finally {
 			reopened.close();
+		}
+	}
+
+	@Test
+	void ordinaryCalendarProjectionAndRetrievedValuesKeepTheirLexicalsAndMutableCopies() throws Exception {
+		Literal inline = VF.createLiteral("2000-02-29T23:15:00.010-14:00", XSD.DATETIME);
+		Literal negative = VF.createLiteral("-0500-07-01", XSD.DATE);
+		Literal padded = VF.createLiteral("00001-03-01", XSD.DATE);
+		Literal leapSecond = VF.createLiteral("2016-12-31T23:59:60Z", XSD.DATETIME);
+		Literal endOfDay = VF.createLiteral("2024-12-31T24:00:00Z", XSD.DATETIME);
+		Literal yearZero = VF.createLiteral("0000-01-01", XSD.DATE);
+		var inputs = List.of(inline, negative, padded, leapSecond, endOfDay, yearZero);
+		var config = config().setNativeEvaluationEnabled(false)
+				.setDirectAdjacencyEnabled(false)
+				.setInlineLiterals(true);
+		var store = new LmdbStore(directory, config);
+		var repository = new SailRepository(store);
+		try {
+			try (var connection = repository.getConnection()) {
+				connection.begin();
+				for (int i = 0; i < inputs.size(); i++) {
+					connection.add(subject(i), PREDICATE, inputs.get(i));
+				}
+				connection.commit();
+				var query = connection.prepareTupleQuery("""
+						SELECT ?s ?stamp (YEAR(?stamp) AS ?year) (MONTH(?stamp) AS ?month) WHERE {
+						  ?s <urn:date:value> ?stamp .
+						} ORDER BY ?s
+						""");
+				try (var answers = query.evaluate()) {
+					for (Literal expected : inputs) {
+						var row = answers.next();
+						assertThat(row.getValue("stamp")).isEqualTo(expected);
+						try {
+							var calendar = expected.calendarValue();
+							assertThat(row.getValue("year"))
+									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getYear()),
+											XSD.INTEGER));
+							assertThat(row.getValue("month"))
+									.isEqualTo(VF.createLiteral(Integer.toString(calendar.getMonth()),
+											XSD.INTEGER));
+						} catch (IllegalArgumentException malformed) {
+							assertThat(row.hasBinding("year")).isFalse();
+							assertThat(row.hasBinding("month")).isFalse();
+						}
+					}
+					assertThat(answers.hasNext()).isFalse();
+				}
+			}
+			var values = (ValueStore) store.getValueFactory();
+			long id = values.getId(inline);
+			assertThat(ValueIds.isInlined(id)).isTrue();
+			for (Literal dictionary : inputs.subList(1, inputs.size())) {
+				assertThat(ValueIds.isInlined(values.getId(dictionary))).as("dictionary term %s", dictionary).isFalse();
+			}
+			var retrieved = (LmdbLiteral) values.getValue(id);
+			assertThat(retrieved.getLabel()).isEqualTo(inline.getLabel());
+			var callerCopy = retrieved.calendarValue();
+			callerCopy.setYear(1997);
+			assertThat(retrieved.calendarValue().getYear()).isEqualTo(2000);
+			retrieved.setLabel("2012-06-10T00:00:00Z");
+			assertThat(retrieved.calendarValue().getYear()).isEqualTo(2012);
+			assertThat(retrieved.calendarValue().getMonth()).isEqualTo(6);
+			assertThat(values.getValue(id)).isEqualTo(inline);
+		} finally {
+			repository.shutDown();
 		}
 	}
 
