@@ -2306,6 +2306,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
 		var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
+		String unknownFunctionMessage = function == null ? "Unknown function '" + node.getURI() + "'" : null;
+		if (function == null) {
+			UnregisteredFunctionException.failIfConfigured(unknownFunctionMessage);
+		}
 
 		// the NOW function is a special case as it needs to keep a shared
 		// return
@@ -2333,12 +2337,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		if (function == null) {
 			// RDF4J treats an unregistered IRI as a failed invocation after evaluating its arguments.
 			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
-			String message = "Unknown function '" + node.getURI() + "'";
 			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
 				for (QueryValueEvaluationStep operand : argSteps) {
 					operand.evaluate(bindings);
 				}
-				throw new ValueExprEvaluationException(message);
+				throw new ValueExprEvaluationException(unknownFunctionMessage);
 			}, effects);
 		}
 		if (allConstant) {
@@ -2517,7 +2520,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		List<ValueExpr> args = node.getArguments();
 		List<QueryValueEvaluationStep> compiledArgs = new ArrayList<>(args.size());
 		for (ValueExpr arg : args) {
-			compiledArgs.add(precompileOrFail(arg, context));
+			try {
+				compiledArgs.add(precompileOrFail(arg, context));
+			} catch (UnregisteredFunctionException ignored) {
+				// Legacy COALESCE skips operands that fail during preparation.
+			}
 		}
 
 		int size = compiledArgs.size();
@@ -2531,7 +2538,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (ValueExprEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2547,12 +2554,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 				try {
 					return expr.evaluate(bindings);
-				} catch (ValueExprEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				try {
 					return expr2.evaluate(bindings);
-				} catch (ValueExprEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2568,7 +2575,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (ValueExprEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 			}
 

@@ -86,6 +86,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DistinctBindingSetKey;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.UnregisteredFunctionException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
@@ -729,6 +730,9 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				return createUnaryCustomAggregate(ge, operator, aggOperator, unaryFactory.get());
 			}
 
+			String message = "Unknown aggregate function '" + aggOperator.getIRI() + "'";
+			UnregisteredFunctionException.failIfConfigured(message);
+
 			// An unregistered aggregate leaves its own result unbound in each group. Its arguments
 			// still run on the members, and other aggregates in the group still produce values.
 			var arguments = precompileNAryArg(aggOperator);
@@ -737,7 +741,6 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 					arguments.apply(i, row);
 				}
 			};
-			String message = "Unknown aggregate function '" + aggOperator.getIRI() + "'";
 			AggregateCollector failure = () -> {
 				throw new ValueExprEvaluationException(message);
 			};

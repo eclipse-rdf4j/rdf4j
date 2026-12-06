@@ -77,6 +77,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.UnregisteredFunctionException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler.AttachableStep;
@@ -365,7 +366,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		Compiler compiler;
 		try {
 			compiler = new Compiler(strategy, planning, statistics, expression, anchor, positions, members);
-		} catch (ValueExprEvaluationException unavailableCondition) {
+		} catch (ValueExprEvaluationException | UnregisteredFunctionException unavailableCondition) {
 			return standard;
 		}
 		Node body = compiler.compile(expression);

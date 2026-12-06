@@ -225,6 +225,11 @@ Java applications can call `store.setExperimentalQueryOptimizations(true)` befor
 NativeStore, ElasticsearchStore or LMDB store. The corresponding `BaseSailConfig` setting also applies when a repository
 manager creates the store. Custom evaluation strategies must support the experimental policy explicitly to accept it.
 
+Set `-Dorg.eclipse.rdf4j.query.failOnUnknownFunction=true` on the JVM to restore legacy handling of unregistered
+SPARQL functions. Direct projections with an unregistered scalar function can fail during preparation, and an
+unregistered aggregate can fail when the group initializes. Context-specific recovery, such as `COALESCE`,
+still applies. The property defaults to `false`, which treats unregistered calls as SPARQL expression errors.
+
 #### Memory Store
 
 A Memory Store is an RDF4J database that keeps all data in main memory, with optional persistence on disk. Its `config:sail.type` value is `"openrdf:MemoryStore"`.
