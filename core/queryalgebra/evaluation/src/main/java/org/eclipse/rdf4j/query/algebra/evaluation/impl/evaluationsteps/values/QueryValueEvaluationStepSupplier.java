@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.net.ParsedIRI;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.IRI;
@@ -301,11 +302,13 @@ public class QueryValueEvaluationStepSupplier {
 		return bnode(nodeVes, vf, context::getOrCreateBNode);
 	}
 
+	@InternalUseOnly
 	@FunctionalInterface
 	public interface LabelledBlankNode {
 		BNode getOrCreate(String label, BindingSet row, ValueFactory factory);
 	}
 
+	@InternalUseOnly
 	public static QueryValueEvaluationStep bnode(QueryValueEvaluationStep nodeVes, ValueFactory vf,
 			LabelledBlankNode labelled) {
 		return new QueryValueEvaluationStep.ApplyFunctionForEachBinding(bs -> {

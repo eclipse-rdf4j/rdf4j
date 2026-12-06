@@ -132,6 +132,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getNow();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Value captureConstant(Value value, Function<Value, Value> capturer) {
 		return context.captureConstant(value, capturer);
@@ -142,41 +143,49 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getDataset();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Object getExecutionIdentity() {
 		return context.getExecutionIdentity();
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return context.allowsDirectVariableReads();
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean allowsPathStepReuse() {
 		return context.allowsPathStepReuse();
 	}
 
+	@InternalUseOnly
 	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return context.getBlankNodeAllocationScope();
 	}
 
+	@InternalUseOnly
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return context.getActiveGraph();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return context.getSubstitutionBindingNames();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Set<String> getCorrelatedPathBindingNames() {
 		return context.getCorrelatedPathBindingNames();
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean hasEnclosingProjection() {
 		return context.hasEnclosingProjection();
@@ -192,6 +201,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return new ArrayBindingSet(allVariables, sortedBindingNamesCache);
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean canOmitUnusedStatementBindings() {
 		return true;
@@ -207,6 +217,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return allowsDirectVariableReads() && name != null && allVariablesSet.contains(name);
 	}
 
+	@InternalUseOnly
 	@Override
 	public IndexedLayout indexedBindingLayout() {
 		return indexedLayout;

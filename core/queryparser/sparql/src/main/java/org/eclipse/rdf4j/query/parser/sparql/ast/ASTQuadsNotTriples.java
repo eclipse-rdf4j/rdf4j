@@ -13,14 +13,17 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=false,NODE_PREFIX=AST,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_CLASS_VISIBILITY_PUBLIC=true */
 package org.eclipse.rdf4j.query.parser.sparql.ast;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 public class ASTQuadsNotTriples extends SimpleNode {
 	private boolean defaultGraph;
 
+	@InternalUseOnly
 	public boolean isDefaultGraph() {
 		return defaultGraph;
 	}
 
-	public void setDefaultGraph(boolean defaultGraph) {
+	void setDefaultGraph(boolean defaultGraph) {
 		this.defaultGraph = defaultGraph;
 	}
 
