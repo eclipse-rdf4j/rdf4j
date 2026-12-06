@@ -729,7 +729,21 @@ public class GroupIterator extends AbstractCloseableIteratorIteration<BindingSet
 				return createUnaryCustomAggregate(ge, operator, aggOperator, unaryFactory.get());
 			}
 
-			throw new QueryEvaluationException("Unknown aggregate function '" + aggOperator.getIRI() + "'");
+			// An unregistered aggregate leaves its own result unbound in each group. Its arguments
+			// still run on the members, and other aggregates in the group still produce values.
+			var arguments = precompileNAryArg(aggOperator);
+			AggregateProcessor<AggregateCollector, Value> evaluateArguments = (row, distinct, collector) -> {
+				for (int i = 0; i < argumentCount; i++) {
+					arguments.apply(i, row);
+				}
+			};
+			String message = "Unknown aggregate function '" + aggOperator.getIRI() + "'";
+			AggregateCollector failure = () -> {
+				throw new ValueExprEvaluationException(message);
+			};
+			return new AggregatePredicateCollectorSupplier<>(evaluateArguments, ALWAYS_TRUE_VALUE_SUPPLIER,
+					() -> failure, ge.getName(), arguments.blankNodeEffects(), AggregateCollector::getFinalValue,
+					false);
 		}
 
 		return null;

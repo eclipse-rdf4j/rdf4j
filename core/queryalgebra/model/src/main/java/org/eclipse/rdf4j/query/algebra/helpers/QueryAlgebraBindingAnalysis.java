@@ -380,7 +380,7 @@ public final class QueryAlgebraBindingAnalysis {
 				}
 				if (crossedSiblingFacts.overwrittenInputNames.contains(name)
 						&& (source.fixedValues.get(name) == null
-								|| !source.fixedValues.get(name).equals(destination.fixedValues.get(name)))) {
+								|| !sameFixedValue(source.fixedValues.get(name), destination.fixedValues.get(name)))) {
 					return false;
 				}
 			}
@@ -432,7 +432,7 @@ public final class QueryAlgebraBindingAnalysis {
 			if (left.visibleNames.contains(name) != right.visibleNames.contains(name)
 					|| left.maybeBoundNames.contains(name) != right.maybeBoundNames.contains(name)
 					|| left.guaranteedNames.contains(name) != right.guaranteedNames.contains(name)
-					|| !Objects.equals(left.fixedValues.get(name), right.fixedValues.get(name))
+					|| !sameFixedValue(left.fixedValues.get(name), right.fixedValues.get(name))
 					|| !left.valueKinds.getOrDefault(name, Set.of())
 							.equals(right.valueKinds.getOrDefault(name, Set.of()))) {
 				return false;
@@ -1433,7 +1433,7 @@ public final class QueryAlgebraBindingAnalysis {
 				if (column == null) {
 					column = new AssignmentColumn(value);
 					columns.put(name, column);
-				} else if (!column.firstValue.equals(value)) {
+				} else if (!sameFixedValue(column.firstValue, value)) {
 					column.varying = true;
 				}
 				if (column.presentThrough == rows - 1) {
@@ -1787,7 +1787,7 @@ public final class QueryAlgebraBindingAnalysis {
 			boolean knownKinds = true;
 			for (OutputFacts projected : projectedFacts) {
 				Value armValue = projected.fixedValues.get(name);
-				if (armValue == null || candidate != null && !candidate.equals(armValue)) {
+				if (armValue == null || candidate != null && !sameFixedValue(candidate, armValue)) {
 					sameValue = false;
 				} else if (candidate == null) {
 					candidate = armValue;
@@ -1929,7 +1929,7 @@ public final class QueryAlgebraBindingAnalysis {
 				result.put(name, leftValue);
 				continue;
 			}
-			if (right.guaranteedOutputs.contains(name) && leftValue.equals(rightValues.get(name))) {
+			if (right.guaranteedOutputs.contains(name) && sameFixedValue(leftValue, rightValues.get(name))) {
 				result.put(name, leftValue);
 			}
 		}
@@ -1965,7 +1965,7 @@ public final class QueryAlgebraBindingAnalysis {
 		for (String name : guaranteed) {
 			Value a = left.fixedValues.get(name);
 			Value b = right.fixedValues.get(name);
-			if (a != null && a.equals(b)) {
+			if (a != null && sameFixedValue(a, b)) {
 				result.put(name, a);
 			}
 		}
@@ -1991,14 +1991,54 @@ public final class QueryAlgebraBindingAnalysis {
 		for (String name : guaranteed) {
 			Value a = left.fixedValues.get(name);
 			Value b = right.fixedValues.get(name);
-			if (a != null && b != null && !a.equals(b)) {
+			if (a != null && b != null) {
+				if (sameFixedValue(a, b)) {
+					result.put(name, a);
+				}
 				continue;
 			}
-			if (a != null || b != null) {
-				result.put(name, a != null ? a : b);
+			Value known = a != null ? a : b;
+			OutputFacts other = a != null ? right : left;
+			// An equal binding from the other operand can supply the spelling on the joined row.
+			if (known != null && (!other.possibleOutputs.contains(name) || !containsLanguageTaggedLiteral(known))) {
+				result.put(name, known);
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * Fixed values can be substituted into expressions. RDF term equality alone cannot prove that every occurrence
+	 * supplies the same spelling to LANG.
+	 */
+	private static boolean sameFixedValue(Value left, Value right) {
+		return left == right || left != null && right != null && left.equals(right)
+				&& sameLanguageTagSpelling(left, right);
+	}
+
+	private static boolean sameLanguageTagSpelling(Value left, Value right) {
+		if (left == right) {
+			return true;
+		}
+		if (left instanceof Literal leftLiteral && right instanceof Literal rightLiteral) {
+			return leftLiteral.getLanguage().equals(rightLiteral.getLanguage());
+		}
+		if (left instanceof TripleTerm leftTriple && right instanceof TripleTerm rightTriple) {
+			return sameLanguageTagSpelling(leftTriple.getSubject(), rightTriple.getSubject())
+					&& sameLanguageTagSpelling(leftTriple.getObject(), rightTriple.getObject());
+		}
+		return true;
+	}
+
+	/** Whether a term contains a literal whose tag spelling RDF equality does not guarantee. */
+	@InternalUseOnly
+	public static boolean containsLanguageTaggedLiteral(Value value) {
+		if (value instanceof Literal literal) {
+			return literal.getLanguage().isPresent();
+		}
+		return value instanceof TripleTerm triple
+				&& (containsLanguageTaggedLiteral(triple.getSubject())
+						|| containsLanguageTaggedLiteral(triple.getObject()));
 	}
 
 	private Map<String, Set<ValueKind>> joinKinds(OutputFacts left, OutputFacts right, Set<String> guaranteed) {

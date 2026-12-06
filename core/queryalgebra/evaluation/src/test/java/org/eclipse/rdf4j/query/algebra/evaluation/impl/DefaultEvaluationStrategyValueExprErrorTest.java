@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.And;
 import org.eclipse.rdf4j.query.algebra.Coalesce;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.If;
 import org.eclipse.rdf4j.query.algebra.MathExpr;
 import org.eclipse.rdf4j.query.algebra.Not;
@@ -46,6 +47,35 @@ import org.junit.jupiter.api.Test;
 class DefaultEvaluationStrategyValueExprErrorTest {
 
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void unresolvedFunctionRaisesAValueErrorOnEvaluation() {
+		var call = new FunctionCall("urn:test:unregistered");
+		QueryValueEvaluationStep step = strategy().precompile(call, context());
+		assertThat(step.isConstant()).isFalse();
+		assertThatThrownBy(() -> step.evaluate(EmptyBindingSet.getInstance()))
+				.isInstanceOf(ValueExprEvaluationException.class)
+				.hasMessageContaining(call.getURI());
+	}
+
+	@Test
+	void nestedCoalesceInUnregisteredFunctionPropagatesExecutionFailure() {
+		var failure = new QueryEvaluationException("argument execution failed");
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null) {
+			@Override
+			protected QueryValueEvaluationStep prepare(Var var, QueryEvaluationContext context) {
+				return bindings -> {
+					throw failure;
+				};
+			}
+		};
+		var argument = new Coalesce(List.of(Var.of("fatal"), constant("inner fallback")));
+		var call = new FunctionCall("urn:test:unregistered", argument);
+		var expression = new Coalesce(List.of(call, constant("outer fallback")));
+
+		var step = strategy.precompile(expression, context());
+		assertThatThrownBy(() -> step.evaluate(EmptyBindingSet.getInstance())).isSameAs(failure);
+	}
 
 	@Test
 	void successfulConstantMathRemainsConstant() throws Exception {

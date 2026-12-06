@@ -55,7 +55,6 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
@@ -68,6 +67,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
@@ -340,8 +340,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		Compiler compiler;
 		try {
 			compiler = new Compiler(strategy, planning, statistics, expression, anchor, positions, members);
-		} catch (QueryEvaluationException unavailableCondition) {
-			// Standard FILTER preparation already preserves its compilation-error-to-empty behavior.
+		} catch (ValueExprEvaluationException unavailableCondition) {
 			return standard;
 		}
 		Node body = compiler.compile(expression);
