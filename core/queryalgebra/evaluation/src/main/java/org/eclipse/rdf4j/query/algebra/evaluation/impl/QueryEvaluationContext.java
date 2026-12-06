@@ -56,6 +56,7 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
 public interface QueryEvaluationContext {
 
 	/** A selected graph's public name and storage context; null physical graph denotes the default graph. */
+	@InternalUseOnly
 	record ActiveGraph(Resource logicalGraph, Resource physicalGraph) {
 		public ActiveGraph {
 			Objects.requireNonNull(logicalGraph, "logicalGraph");
@@ -63,6 +64,7 @@ public interface QueryEvaluationContext {
 	}
 
 	/** Returns null when no GRAPH operator overrides the active default graph. */
+	@InternalUseOnly
 	default ActiveGraph getActiveGraph() {
 		return null;
 	}
@@ -86,6 +88,7 @@ public interface QueryEvaluationContext {
 	 * Variables eligible for term semantics during path evaluation. Includes certified physical path parameters and the
 	 * captures supported by legacy EXISTS evaluation.
 	 */
+	@InternalUseOnly
 	default Set<String> getSubstitutionBindingNames() {
 		return Set.of();
 	}
@@ -100,6 +103,7 @@ public interface QueryEvaluationContext {
 	 * Whether the evaluated subtree was detached from an enclosing projection. Projections in that subtree must retain
 	 * parent bindings just as they did before detachment; their own live algebra ancestry still applies as well.
 	 */
+	@InternalUseOnly
 	default boolean hasEnclosingProjection() {
 		return false;
 	}
@@ -211,6 +215,7 @@ public interface QueryEvaluationContext {
 			this(dataset, valueFactory, null);
 		}
 
+		@InternalUseOnly
 		@Override
 		public boolean canOmitUnusedStatementBindings() {
 			return getClass() == Minimal.class;
@@ -243,6 +248,7 @@ public interface QueryEvaluationContext {
 			return now;
 		}
 
+		@InternalUseOnly
 		@Override
 		public synchronized Value captureConstant(Value value, Function<Value, Value> capturer) {
 			Map<Value, Value> captured = constantValues.computeIfAbsent(capturer, ignored -> new IdentityHashMap<>());
@@ -259,6 +265,7 @@ public interface QueryEvaluationContext {
 			return dataset;
 		}
 
+		@InternalUseOnly
 		@Override
 		public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 			return blankNodes;
@@ -276,6 +283,7 @@ public interface QueryEvaluationContext {
 	 * identity and capturer identity. Ordinary produced values must be captured directly so mutable caller inputs can
 	 * change independently of any constant expression that references the same object.
 	 */
+	@InternalUseOnly
 	default Value captureConstant(Value value, Function<Value, Value> capturer) {
 		return RemoteBNode.preserveProvenance(value, capturer.apply(value));
 	}
@@ -286,10 +294,12 @@ public interface QueryEvaluationContext {
 	Dataset getDataset();
 
 	/** Identity of the prepared execution, shared by its explicit context decorators. */
+	@InternalUseOnly
 	default Object getExecutionIdentity() {
 		return this;
 	}
 
+	@InternalUseOnly
 	default BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return BlankNodeAllocationScope.forOwner(this);
 	}
@@ -331,6 +341,7 @@ public interface QueryEvaluationContext {
 	 * Whether a backend can read binding values directly in place of executing this context's prepared variable
 	 * accessors. Contexts with custom or effectful accessors use the ordinary evaluator.
 	 */
+	@InternalUseOnly
 	default boolean allowsDirectVariableReads() {
 		return getClass() == Minimal.class || this instanceof Minimal && Minimal.INHERITS_DIRECT_READS.get(getClass());
 	}
@@ -396,14 +407,6 @@ public interface QueryEvaluationContext {
 
 	default Function<BindingSet, Binding> getBinding(String variableName) {
 		return bs -> bs.getBinding(variableName);
-	}
-
-	record DeclaredValueAccessor(Function<BindingSet, Value> callback, BlankNodeEffects blankNodeEffects)
-			implements Function<BindingSet, Value>, BlankNodeEffects.Provider {
-		@Override
-		public Value apply(BindingSet bindings) {
-			return callback.apply(bindings);
-		}
 	}
 
 	default Function<BindingSet, Value> getValue(String variableName) {

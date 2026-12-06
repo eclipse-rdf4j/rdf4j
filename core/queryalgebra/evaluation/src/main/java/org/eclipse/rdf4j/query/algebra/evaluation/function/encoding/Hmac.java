@@ -19,6 +19,7 @@ import java.util.Locale;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.support.FunctionArgs;
  * {@code key} as a lower-case hexadecimal {@code xsd:string}. {@code algorithm} is {@code "sha256"} (default),
  * {@code "sha1"}, {@code "sha224"}, {@code "sha384"}, {@code "sha512"} or {@code "md5"}.
  */
+@InternalUseOnly
 public class Hmac extends EncodingFunction {
 
 	@Override

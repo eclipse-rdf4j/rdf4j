@@ -80,6 +80,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /** Compiles explicit rules at the known prepared steps, with residuals at their original output boundaries. */
+@InternalUseOnly
 public final class RestrictionCompiler {
 
 	private RestrictionCompiler() {

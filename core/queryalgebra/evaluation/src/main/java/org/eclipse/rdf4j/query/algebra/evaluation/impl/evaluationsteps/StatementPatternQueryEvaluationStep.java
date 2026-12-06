@@ -137,6 +137,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		this(statementPattern, context, tripleSource, null, null);
 	}
 
+	@InternalUseOnly
 	public StatementPatternQueryEvaluationStep(StatementPattern statementPattern, QueryEvaluationContext context,
 			TripleSource tripleSource, StatementRestrictionSourceProvider restrictionProvider,
 			Supplier<CollectionFactory> collections) {
@@ -450,6 +451,7 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		return context.getValue(var.getName());
 	}
 
+	@InternalUseOnly
 	@Override
 	public PreparedRestrictionPlan restrictionPlan() {
 		return restrictionPlan;

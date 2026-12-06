@@ -39,18 +39,10 @@ public interface QueryValueEvaluationStep extends BlankNodeEffects.Provider {
 
 	/** Binds immutable execution requirements to a prepared evaluator. Effectful steps cannot be constant-folded. */
 	static QueryValueEvaluationStep withBlankNodeEffects(QueryValueEvaluationStep step, BlankNodeEffects effects) {
-		if (effects.isEmpty() || step instanceof EffectfulStep bound && bound.blankNodeEffects.equals(effects)) {
+		if (effects.isEmpty() || step instanceof EffectfulStep bound && bound.blankNodeEffects().equals(effects)) {
 			return step;
 		}
 		return new EffectfulStep(step, effects);
-	}
-
-	record EffectfulStep(QueryValueEvaluationStep evaluator, BlankNodeEffects blankNodeEffects)
-			implements QueryValueEvaluationStep {
-		@Override
-		public Value evaluate(BindingSet bindings) {
-			return evaluator.evaluate(bindings);
-		}
 	}
 
 	/** Binding names read by a prepared scalar, or null when its implementation does not certify them. */

@@ -19,6 +19,7 @@ import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.collection.factory.api.CollectionFactory;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
@@ -43,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor.Endpoint;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Parameterized ordinary path evaluation, scoped to a validated parser occurrence in one selected graph. */
+@InternalUseOnly
 public final class RestrictionPathPlan {
 	private RestrictionPathPlan() {
 	}

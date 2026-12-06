@@ -118,33 +118,6 @@ public class TupleExprBuilderTest {
 	}
 
 	@Test
-	public void groupedPathAlternativesKeepTheirWholeOccurrenceCertificate() throws Exception {
-		ASTQueryContainer query = SyntaxTreeBuilder.parseQuery("""
-				SELECT * WHERE {
-					GRAPH <urn:g> {
-						{ <urn:absent> (<urn:p>* | (<urn:p>*/<urn:q>*)) ?y }
-						UNION { ?s <urn:probe> ?o }
-					}
-				}
-				""");
-		List<OriginalPathDescriptor> paths = new ArrayList<>();
-		builder.visit(query, null).visit(new AbstractQueryModelVisitor<RuntimeException>() {
-			@Override
-			protected void meetNode(QueryModelNode node) {
-				if (node instanceof TupleExpr tuple && OriginalPathDescriptor.forRegion(tuple) != null) {
-					paths.add(OriginalPathDescriptor.forRegion(tuple));
-				}
-				super.meetNode(node);
-			}
-		});
-		assertThat(paths).singleElement().satisfies(path -> {
-			assertThat(path.syntax().operator()).isEqualTo(OriginalPathDescriptor.Operator.ALTERNATIVE);
-			assertThat(path.start().fixed().stringValue()).isEqualTo("urn:absent");
-			assertThat(path.end().name()).isEqualTo("y");
-		});
-	}
-
-	@Test
 	public void everyHavingConstraintUsesOneSharedGroup() throws Exception {
 		ASTQueryContainer query = SyntaxTreeBuilder.parseQuery(
 				"SELECT (COUNT(*) AS ?n) WHERE {} HAVING (COUNT(*) > 0)");

@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import java.util.Collection;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
@@ -42,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Grouping, ordering and rank proofs on the original operand before applying any physical keys. */
+@InternalUseOnly
 public final class RestrictionModifierRules {
 	private RestrictionModifierRules() {
 	}

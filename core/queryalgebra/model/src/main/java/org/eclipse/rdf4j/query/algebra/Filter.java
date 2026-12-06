@@ -66,11 +66,13 @@ public class Filter extends UnaryTupleOperator {
 	}
 
 	/** The bindings visible to this condition, independently of the tuple expression's input scope. */
+	@InternalUseOnly
 	public ConditionBindingScope getConditionBindingScope() {
 		// Algebra serialized before this field existed has the legacy inferred contract.
 		return conditionBindingScope == null ? ConditionBindingScope.AUTO : conditionBindingScope;
 	}
 
+	@InternalUseOnly
 	public void setConditionBindingScope(ConditionBindingScope conditionBindingScope) {
 		this.conditionBindingScope = Objects.requireNonNull(conditionBindingScope, "conditionBindingScope");
 	}
@@ -144,6 +146,7 @@ public class Filter extends UnaryTupleOperator {
 	 * result mapping; a retained-name projection keeps exactly those bindings that are present on a row. It neither
 	 * declares output variables nor changes which input mapping evaluates the argument.
 	 */
+	@InternalUseOnly
 	public static final class ConditionBindingScope implements Serializable {
 
 		private static final long serialVersionUID = 1L;

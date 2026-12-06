@@ -84,6 +84,7 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 		return supply(strategy, leftJoin, context, null);
 	}
 
+	@InternalUseOnly
 	public static QueryEvaluationStep supply(EvaluationStrategy strategy, LeftJoin leftJoin,
 			QueryEvaluationContext context, Function<Value, Value> capturer) {
 		return supply(strategy, leftJoin, context, capturer, null, null);

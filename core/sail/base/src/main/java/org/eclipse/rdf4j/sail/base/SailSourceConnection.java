@@ -356,6 +356,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Records slow consumption of a cached result without running the optimizer or evaluator again. */
+	@InternalUseOnly
 	protected final CloseableIteration<BindingSet> wrapCachedQueryLogging(CloseableIteration<BindingSet> result,
 			TupleExpr expression, Dataset dataset, BindingSet bindings, boolean includeInferred, long startMillis,
 			SlowQuerySupport.Configuration configuration) {
@@ -540,6 +541,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns the tuple expression to use when building an explanation. Implementations that optimize a detached
 	 * attempt-specific expression may override this to expose the expression that was actually evaluated.
 	 */
+	@InternalUseOnly
 	protected TupleExpr getTupleExprForExplanation(TupleExpr tupleExpr) {
 		return tupleExpr;
 	}
@@ -641,6 +643,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * @return a scope that releases any admission resources when closed
 	 * @throws SailException if the read view cannot be admitted
 	 */
+	@InternalUseOnly
 	protected SailClosable beginDatasetAcquisition(IsolationLevel level) throws SailException {
 		return SailSource.DatasetAcquisition.wrap(() -> {
 		}, true);
@@ -650,6 +653,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns this connection's explicit source for operations that do not use a transaction branch. Implementations
 	 * may provide a connection-owned source while preserving the store's default source for other isolation levels.
 	 */
+	@InternalUseOnly
 	protected SailSource getExplicitSailSource() throws SailException {
 		return store.getExplicitSailSource();
 	}
@@ -658,6 +662,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Returns this connection's inferred source for operations that do not use a transaction branch. Implementations
 	 * may provide a connection-owned source while preserving the store's default source for other isolation levels.
 	 */
+	@InternalUseOnly
 	protected SailSource getInferredSailSource() throws SailException {
 		return store.getInferredSailSource();
 	}
@@ -668,6 +673,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * buffered changes. Such sources are used directly, including after transaction completion, because their retained
 	 * admission already owns the read lifetime.
 	 */
+	@InternalUseOnly
 	protected boolean useTransactionReadBranch() {
 		return true;
 	}
@@ -677,10 +683,12 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Internal mutation probes/scans may use a current-writer view without changing caller read snapshots. */
+	@InternalUseOnly
 	protected SailDataset acquireMutationDataset(SailSource source, IsolationLevel level) throws SailException {
 		return withDatasetAcquisition(level, () -> source.dataset(level), true);
 	}
 
+	@InternalUseOnly
 	protected SailClosable beginMutationDatasetAcquisition(IsolationLevel level) throws SailException {
 		return beginDatasetAcquisition(level);
 	}
@@ -784,6 +792,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Read a distinct context catalog for stores that expose separate explicit and inferred catalogs. */
+	@InternalUseOnly
 	protected final CloseableIteration<? extends Resource> getContextIDsFromBothDatasets() {
 		return readIteration(IncludeInferred.all, SailDataset::getContextIDs);
 	}
@@ -873,11 +882,13 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Returns the original explicit root of the attached isolated transaction, or null for NONE. */
+	@InternalUseOnly
 	protected final SailSource getTransactionExplicitRoot() {
 		return transactionExplicitRoot;
 	}
 
 	/** Returns the original inferred root of the attached isolated transaction, or null for NONE. */
+	@InternalUseOnly
 	protected final SailSource getTransactionInferredRoot() {
 		return transactionInferredRoot;
 	}
@@ -891,11 +902,13 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Prepares the still-attached logical transaction source. */
+	@InternalUseOnly
 	protected void prepareTransaction(SailSource source) throws SailException {
 		source.prepare();
 	}
 
 	/** Flushes the still-attached logical transaction source. */
+	@InternalUseOnly
 	protected void flushTransaction(SailSource source) throws SailException {
 		source.flush();
 	}
@@ -929,6 +942,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Replaces the logical branches of a read-only transaction while preserving connection-level query settings. This
 	 * is used only when a backing snapshot must be retried before any result has escaped to the caller.
 	 */
+	@InternalUseOnly
 	protected final void restartBranchesForReadReplay() throws SailException {
 		QueryEvaluationMode queryMode = queryEvaluationMode;
 		retireBranchesForReadReplay();
@@ -937,11 +951,13 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Closes the current unobserved transaction branches without creating replacement branches. */
+	@InternalUseOnly
 	protected final void retireBranchesForReadReplay() throws SailException {
 		closeTransactionBranchesForReadReplay();
 	}
 
 	/** Starts replacement transaction branches after a read-replay handoff has completed. */
+	@InternalUseOnly
 	protected final void startBranchesForReadReplay() throws SailException {
 		startTransactionInternal();
 	}
@@ -950,6 +966,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Releases transaction-managed read datasets before preparing a write transaction. The write sinks and transaction
 	 * branches remain open so their buffered changes and validation state are preserved for the prepare phase.
 	 */
+	@InternalUseOnly
 	protected final void releaseReadDatasetsBeforePrepare() throws SailException {
 		List<SailDataset> toCloseDatasets = new ArrayList<>();
 		synchronized (datasets) {
@@ -1632,11 +1649,13 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	}
 
 	/** Whether this connection owns the selected strategy's callback-free query producers. */
+	@InternalUseOnly
 	protected boolean allowsBufferedQueryResult(EvaluationStrategy strategy) {
 		return false;
 	}
 
 	/** Acquires the statement and catalog view held until the prepared query's result closes. */
+	@InternalUseOnly
 	protected SailDataset acquireQueryDataset(TupleExpr expression, boolean includeInferred) {
 		return datasetForRead(IncludeInferred.fromBoolean(includeInferred));
 	}

@@ -85,6 +85,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
 
 /** Selects an active graph without introducing its name into the body's solution domain. */
+@InternalUseOnly
 public final class GraphQueryEvaluationStep implements QueryEvaluationStep, RestrictionPlanProvider {
 
 	private static final int PREPARED_BODY_CACHE_SIZE = 32;

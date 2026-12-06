@@ -249,6 +249,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * same captured read view and must accept one another's owned representations. Sources may return a
 	 * {@link StatementInputLookup} when preparation is part of a physical statement lookup.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValuePreparer() {
 		return null;
 	}
@@ -271,6 +272,7 @@ public interface TripleSource extends AvailableStatementOrder {
 	 * the same captured read view as {@link #getValuePreparer()}, rather than the connection's later current
 	 * transaction.
 	 */
+	@InternalUseOnly
 	default Function<Value, Value> getValueCapturer() {
 		return null;
 	}

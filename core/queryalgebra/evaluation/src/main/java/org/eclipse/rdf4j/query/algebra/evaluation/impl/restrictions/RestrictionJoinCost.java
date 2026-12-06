@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
@@ -35,6 +36,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Prices a certified join in estimated row visits plus cursor opens. No estimate participates in proof admission. */
+@InternalUseOnly
 public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, double opens, double fullProbeWork,
 		double independentWork, double firstProbeWork, double independentStartupWork) {
 	public static RestrictionJoinCost estimate(TupleExpr outer, TupleExpr inner, PreparedRestrictionPlan candidate,

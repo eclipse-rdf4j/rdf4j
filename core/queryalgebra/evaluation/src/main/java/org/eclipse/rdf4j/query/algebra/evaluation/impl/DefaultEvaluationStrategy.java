@@ -455,6 +455,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Shared preparation boundary for this strategy and backend subclasses. */
+	@InternalUseOnly
 	protected final TupleExpr prepareTupleExpr(TupleExpr expression) {
 		if (expression == null) {
 			throw new IllegalArgumentException("expr must not be null");
@@ -466,6 +467,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** A preparation phase owns snapshots; a safety-only caller scope does not imply row capture. */
+	@InternalUseOnly
 	protected final <T> T withPreparedTupleExpr(TupleExpr expression,
 			java.util.function.Function<TupleExpr, T> action) {
 		if (expression == null) {
@@ -779,6 +781,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Enters the complete trusted setup while selecting the ordinary compiler for this operand only. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep precompileGenericTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
 		return precompileTupleEntry(expr, context, true, false);
 	}
@@ -901,6 +904,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	 * and the planning context have been established. Returning the ordinary implementation preserves generic child
 	 * recursion and instrumentation; callers must enter through {@link #precompile(TupleExpr, QueryEvaluationContext)}.
 	 */
+	@InternalUseOnly
 	protected QueryEvaluationStep precompileTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
 		return precompileGenericPlanned(expr, context);
 	}
@@ -956,12 +960,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Optional backend specialization of a certified GRAPH body after trusted child preparation. */
+	@InternalUseOnly
 	protected PreparedRestrictionPlan specializeGraphBodyRestriction(TupleExpr preparedBody,
 			QueryEvaluationContext selectedContext, PreparedRestrictionPlan genericPlan) {
 		return genericPlan;
 	}
 
 	/** Applies the ordinary instrumentation contract to evaluator-specific physical adapters. */
+	@InternalUseOnly
 	public QueryEvaluationStep trackPreparedStep(TupleExpr expr, QueryEvaluationStep ret) {
 		if (ret != null) {
 			if (!trackTime && !trackResultSize) {
@@ -1196,6 +1202,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return prepare(node, context, null, null);
 	}
 
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepare(LeftJoin node, QueryEvaluationContext context,
 			Runnable checkReplaySnapshot, Function<Value, Value> captureReplayValue) {
 		return LeftJoinQueryEvaluationStep.supply(this, node, context,
@@ -1437,6 +1444,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Captures externally produced values once before another operator can fan the row out. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep captureResultValues(QueryEvaluationStep step) {
 		var capturer = valueCapturer();
 		if (capturer == null) {
@@ -1455,6 +1463,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		};
 	}
 
+	@InternalUseOnly
 	protected final Function<Value, Value> valueCapturer() {
 		if (!valueCapturerInitialized) {
 			synchronized (this) {
@@ -1562,6 +1571,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** A partitioned step must have a grouping proof for ordinary evaluation with no incoming bindings. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepareDistinct(Distinct node, QueryEvaluationContext context,
 			QueryEvaluationStep child, QueryEvaluationStep partitioned) {
 		QueryEvaluationStep global = bindings -> distinct(() -> child.evaluate(bindings));
@@ -1700,6 +1710,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return prepareTupleFunction(expr, context, tupleFuncRegistry);
 	}
 
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepareTupleFunction(TupleFunctionCall expr, QueryEvaluationContext context,
 			TupleFunctionRegistry registry) {
 		TupleFunction func = registry.get(expr.getURI())
@@ -1909,6 +1920,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private BlankNodeEffects operands = BlankNodeEffects.NONE;
 	}
 
+	@InternalUseOnly
 	protected final QueryValueEvaluationStep prepareOperand(ValueExpr expression, QueryEvaluationContext context) {
 		QueryValueEvaluationStep operand = precompile(expression, context);
 		Compilation compilation = COMPILATION.get().of(this);

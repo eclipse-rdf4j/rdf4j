@@ -92,16 +92,19 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	}
 
 	/** Structural routing hint. Actual restriction admission uses prepared scopes, source and operator certificates. */
+	@InternalUseOnly
 	public static boolean hasRestrictionJoin(TupleExpr subtree) {
 		return hasRestrictionJoin(subtree, graph -> true);
 	}
 
 	/** Limits the routing hint to graph occurrences for which a backend needs the logical boundary. */
+	@InternalUseOnly
 	public static boolean hasRestrictionJoin(TupleExpr subtree, Predicate<Graph> graphFilter) {
 		return hasRestrictionJoin(subtree, graphFilter, GraphScopeOptimizer::sharesBindingName);
 	}
 
 	/** Tests each candidate join in its actual orientation, including enclosing projections and rank barriers. */
+	@InternalUseOnly
 	public static boolean hasRestrictionJoin(TupleExpr subtree, Predicate<Graph> graphFilter,
 			BiPredicate<TupleExpr, TupleExpr> joinFilter) {
 		class Finder extends AbstractQueryModelVisitor<RuntimeException> {
@@ -312,6 +315,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * Tests the structural proof for a pure basic graph pattern without cloning or changing the supplied graph. Graph
 	 * membership and invocation compatibility remain the caller's responsibility.
 	 */
+	@InternalUseOnly
 	public static boolean canLowerPositiveBasicGraphPattern(Graph graph) {
 		return isPositiveBasicGraphPattern(graph.getArg(), graph.getGraphName());
 	}
@@ -321,7 +325,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * may use this same proof for variable selectors, provided they separately preserve graph membership, invocation
 	 * compatibility and default-alias selection. The returned tree is detached; the supplied algebra is unchanged.
 	 */
-	public static TupleExpr lowerPositiveBasicGraphPattern(Graph graph) {
+	private static TupleExpr lowerPositiveBasicGraphPattern(Graph graph) {
 		return canLowerPositiveBasicGraphPattern(graph)
 				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName())
 				: null;
@@ -331,6 +335,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * Tests the physical lowering proof for a positive graph body that may also contain selector-free VALUES. A
 	 * mandatory statement must remain to witness graph membership. Use this proof after logical routing decisions.
 	 */
+	@InternalUseOnly
 	public static boolean canLowerPositiveGraphPattern(Graph graph) {
 		return isPositiveGraphPattern(graph.getArg(), graph.getGraphName(), true)
 				&& containsStatementPattern(graph.getArg());
@@ -340,6 +345,7 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	 * Builds a detached physical named-context join, retaining any proved VALUES leaves. The backend must separately
 	 * preserve graph membership, invocation compatibility and default-alias selection.
 	 */
+	@InternalUseOnly
 	public static TupleExpr lowerPositiveGraphPattern(Graph graph) {
 		return canLowerPositiveGraphPattern(graph)
 				? lowerBasicGraphPattern(graph.getArg().clone(), graph.getGraphName())

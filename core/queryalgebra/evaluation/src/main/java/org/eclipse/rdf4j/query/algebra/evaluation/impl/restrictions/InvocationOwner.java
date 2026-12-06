@@ -13,9 +13,11 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 
 /** Identity for an original logical occurrence within one execution's captured environment. */
+@InternalUseOnly
 public final class InvocationOwner {
 	private final Object executionIdentity;
 	private final boolean joinedOutput;

@@ -89,6 +89,7 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 		return FILTER_IN_VALUES_OPTIMIZER;
 	}
 
+	@InternalUseOnly
 	@Override
 	public BindingSet getOptimizerInputBindings(QueryOptimizer optimizer, BindingSet initialBindings) {
 		return preparedPlanInputBindings(optimizer, initialBindings);

@@ -33,6 +33,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /** An immutable active-graph override sharing all query state and binding/value ownership with its delegate. */
+@InternalUseOnly
 public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationContext {
 
 	private final QueryEvaluationContext delegate;

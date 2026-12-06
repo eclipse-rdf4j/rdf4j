@@ -32,6 +32,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.AbstractCloseableIteration;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -103,6 +104,7 @@ import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
  * Prepared site bundles for drainable ordinary join regions. The algebra and prepared conditions are immutable during
  * evaluation; controller, counters and the current input cohort belong to each independently opened iteration.
  */
+@InternalUseOnly
 public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, RestrictionPlanProvider {
 
 	// A scope is installed only around a query's synchronous evaluate/pull/close calls, never while its consumer is
