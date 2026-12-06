@@ -7251,6 +7251,7 @@ class LmdbSailStore implements SailStore {
 						config.getOptimizerSamplingEnabled(), config.getOptimizerSamplingMaxMillis(),
 						config.getOptimizerSamplingMaxRows(), config.getBackgroundRawSamplingEnabled());
 				loaded.setSamplingViewSupplier(() -> beginDatasetAdmission(IsolationLevels.SNAPSHOT_READ, null));
+				loaded.setSamplingLangTagCase(queryExecutionPolicy.langTagCase());
 				sketchBasedJoinEstimator.setRebuildAllowedSupplier(() -> !storeTxnStarted.get());
 				sketchBasedJoinEstimator.configurePersistence(estimatorPath, snapshotExists);
 				beforeSketchProviderPublicationForTest();
@@ -14385,6 +14386,11 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		public QueryExecutionPolicy queryExecutionPolicy() {
+			return queryExecutionPolicy;
+		}
+
+		@Override
 		public LmdbNativeCostModelContext costModelContext() {
 			return costModelContext;
 		}
@@ -16482,6 +16488,11 @@ class LmdbSailStore implements SailStore {
 		@Override
 		public Object idSpace() {
 			return valueStore;
+		}
+
+		@Override
+		public QueryExecutionPolicy queryExecutionPolicy() {
+			return queryExecutionPolicy;
 		}
 
 		@Override

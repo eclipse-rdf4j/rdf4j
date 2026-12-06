@@ -94,7 +94,7 @@ final class FilterConditionSimplifier {
 	Simplification simplify(ValueExpr expression, ReadOnlyContext input) {
 		Objects.requireNonNull(input, "input");
 		ValueExpr owned = QueryEvaluationUtility.pinFunctions(Objects.requireNonNull(expression, "expression").clone());
-		Invocation invocation = new Invocation();
+		Invocation invocation = new Invocation(!QueryEvaluationUtility.hasDeferredOperandAncestor(expression));
 		Facts result = invocation.simplifyOwned(owned, input);
 		ValueExpr residual = detached(result.expression);
 		Set<EbvOutcome> outcomes = Set.copyOf(result.outcomes());
@@ -125,9 +125,24 @@ final class FilterConditionSimplifier {
 		private final QuerySafetySnapshot safety = QueryEvaluationUtility
 				.querySafetySnapshot(new ValueConstant(BooleanLiteral.FALSE), policy);
 		private final Map<QueryModelNode, Boolean> knownEffects = new IdentityHashMap<>();
+		private boolean foldFunctions;
+
+		private Invocation(boolean foldFunctions) {
+			this.foldFunctions = foldFunctions;
+		}
 
 		private Facts simplifyOwned(ValueExpr expression, ReadOnlyContext input) {
-			expression = detached(expression);
+			// Keep the demand constraint when detaching a branch for its own safety analysis.
+			boolean enclosingFoldFunctions = foldFunctions;
+			foldFunctions &= !QueryEvaluationUtility.hasDeferredOperandAncestor(expression);
+			try {
+				return simplifyDetached(detached(expression), input);
+			} finally {
+				foldFunctions = enclosingFoldFunctions;
+			}
+		}
+
+		private Facts simplifyDetached(ValueExpr expression, ReadOnlyContext input) {
 			if (expression instanceof ValueConstant constant) {
 				return constant(expression, constant.getValue());
 			}
@@ -303,7 +318,8 @@ final class FilterConditionSimplifier {
 		}
 
 		private Facts scalar(ValueExpr expression, ReadOnlyContext input) {
-			if (!isStrictScalar(expression)) {
+			if (!isStrictScalar(expression) || expression instanceof FunctionCall call
+					&& QueryEvaluationUtility.resolveFunction(call).isEmpty()) {
 				return unknown(expression, true);
 			}
 			List<ValueExpr> arguments = new ArrayList<>();
@@ -363,8 +379,8 @@ final class FilterConditionSimplifier {
 				@Override
 				public void meet(FunctionCall call) {
 					Function function = QueryEvaluationUtility.resolveFunction(call).orElse(null);
-					safe[0] &= function != null
-							&& QueryEvaluationUtility.isSafeForPlanConstantFolding(function, policy,
+					safe[0] &= foldFunctions && function != null
+							&& QueryEvaluationUtility.canFoldFunctionCall(call, function, policy,
 									QueryEvaluationUtility.functionEffects(call, function));
 					super.meet(call);
 				}

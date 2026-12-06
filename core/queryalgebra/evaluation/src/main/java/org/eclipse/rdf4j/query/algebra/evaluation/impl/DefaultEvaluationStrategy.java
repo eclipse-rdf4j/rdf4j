@@ -2146,7 +2146,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryValueEvaluationStep prepare(Lang node, QueryEvaluationContext context) {
 		QueryValueEvaluationStep arg = prepareOperand(node.getArg(), context);
-		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory());
+		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory(),
+				getQueryExecutionPolicy().langTagCase());
 	}
 
 	protected QueryValueEvaluationStep prepare(LangDir node, QueryEvaluationContext context) {
@@ -2274,14 +2275,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
-		org.eclipse.rdf4j.query.algebra.evaluation.function.Function function = QueryEvaluationUtility
-				.resolveFunction(node)
-				.orElseThrow(() -> new QueryEvaluationException("Unknown function '" + node.getURI() + "'"));
+		var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
 
 		// the NOW function is a special case as it needs to keep a shared
 		// return
 		// value for the duration of the query.
-		if (function.getClass() == Now.class) {
+		if (function != null && function.getClass() == Now.class) {
 			return prepare((Now) function, context);
 		}
 
@@ -2289,9 +2288,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 
-		BlankNodeEffects ownEffects = QueryEvaluationUtility.functionEffects(node, function);
-		boolean allConstant = ownEffects.isEmpty() && QueryEvaluationUtility.isSafeForPlanConstantFolding(
-				function, getQueryExecutionPolicy(), ownEffects);
+		BlankNodeEffects ownEffects = function == null ? BlankNodeEffects.NONE
+				: QueryEvaluationUtility.functionEffects(node, function);
+		boolean allConstant = function != null && ownEffects.isEmpty()
+				&& QueryEvaluationUtility.canFoldFunctionCall(node, function, getQueryExecutionPolicy(), ownEffects);
 		BlankNodeEffects effects = ownEffects;
 		for (int i = 0; i < args.size(); i++) {
 			QueryValueEvaluationStep operand = precompile(args.get(i), context);
@@ -2299,6 +2299,17 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			BlankNodeEffects operandEffects = operand.blankNodeEffects();
 			effects = effects.merge(operandEffects);
 			allConstant &= operandEffects.isEmpty() && operand.isConstant();
+		}
+		if (function == null) {
+			// RDF4J treats an unregistered IRI as a failed invocation after evaluating its arguments.
+			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
+			String message = "Unknown function '" + node.getURI() + "'";
+			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
+				for (QueryValueEvaluationStep operand : argSteps) {
+					operand.evaluate(bindings);
+				}
+				throw new ValueExprEvaluationException(message);
+			}, effects);
 		}
 		if (allConstant) {
 			try {
@@ -2311,7 +2322,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				return new QueryValueEvaluationStep.ConstantQueryValueEvaluationStep(res);
-			} catch (QueryEvaluationException ex) {
+			} catch (ValueExprEvaluationException ex) {
 				return new QueryValueEvaluationStep.Fail("Constant failure: " + ex.getMessage());
 			}
 		} else {
@@ -2476,11 +2487,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		List<ValueExpr> args = node.getArguments();
 		List<QueryValueEvaluationStep> compiledArgs = new ArrayList<>(args.size());
 		for (ValueExpr arg : args) {
-			try {
-				compiledArgs.add(prepareOperand(arg, context));
-			} catch (QueryEvaluationException e) {
-				// no need to add as it would have been ignored anyway.
-			}
+			compiledArgs.add(precompileOrFail(arg, context));
 		}
 
 		int size = compiledArgs.size();
@@ -2494,7 +2501,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2510,12 +2517,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 				try {
 					return expr.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				try {
 					return expr2.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2531,7 +2538,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException ignored) {
 				}
 			}
 

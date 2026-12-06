@@ -26,6 +26,7 @@ import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
@@ -173,6 +174,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	@Override
 	public Object idSpace() {
 		return idSpace;
+	}
+
+	@Override
+	public QueryExecutionPolicy queryExecutionPolicy() {
+		return sources.get(0).queryExecutionPolicy();
 	}
 
 	@Override
@@ -1483,6 +1489,11 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		@Override
 		public LmdbNativeValueCodec nativeValueCodec() {
 			return delegate.nativeValueCodec();
+		}
+
+		@Override
+		public QueryExecutionPolicy queryExecutionPolicy() {
+			return delegate.queryExecutionPolicy();
 		}
 
 		@Override
