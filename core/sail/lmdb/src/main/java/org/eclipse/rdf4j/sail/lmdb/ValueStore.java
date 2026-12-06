@@ -15618,6 +15618,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	private boolean isBulkNamespaceEdge(byte[] key) throws IOException {
+		if (key.length == 0 || key[0] != NAMESPACE_NODE_VALUE) {
+			return false;
+		}
+		if (!format.usesHierarchicalNamespaces()) {
+			throw new IOException("Bulk namespace edge records require the namespace prefix tree format");
+		}
+		return true;
+	}
+
 	private void appendBulkBatch(int targetDbi, List<BulkRecord> batch, long batchBytes) throws IOException {
 		long reservation = Math.max(64 * 1024L, Math.multiplyExact(batchBytes, 2L));
 		for (int attempt = 0; attempt < 8; attempt++) {
@@ -15631,6 +15641,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				PointerBuffer cursorHandle = stack.mallocPointer(1);
 				E(mdb_cursor_open(writeTxn, targetDbi, cursorHandle));
 				long cursor = cursorHandle.get(0);
+				long edgeCursor = 0L;
+				boolean openedEdgeDatabase = false;
 				try {
 					MDBVal key = MDBVal.malloc(stack);
 					MDBVal value = MDBVal.malloc(stack);
@@ -15649,6 +15661,29 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						stack.push();
 						try {
 							byte[] valueBytes = record.value();
+							if (targetDbi == dbi && isBulkNamespaceEdge(record.key())) {
+								if (edgeCursor == 0L) {
+									if (namespaceEdgesDbi == 0) {
+										// Fresh bulk generations defer their named databases until after the main
+										// records; every edge record follows the last main record in the stream.
+										namespaceEdgesDbi = openDatabaseWithTxn(writeTxn, NAMESPACE_EDGES_DATABASE,
+												MDB_CREATE);
+										openedEdgeDatabase = true;
+									}
+									E(mdb_cursor_open(writeTxn, namespaceEdgesDbi, cursorHandle));
+									edgeCursor = cursorHandle.get(0);
+								}
+								// The stream holds these after every main record, in ns_edges key order.
+								key.mv_data(stack.bytes(Arrays.copyOfRange(record.key(), 1, record.key().length)));
+								value.mv_data(stack.bytes(valueBytes));
+								int result = mdb_cursor_put(edgeCursor, key, value, MDB_APPEND);
+								if (result == org.lwjgl.util.lmdb.LMDB.MDB_MAP_FULL) {
+									mapFull = true;
+									break;
+								}
+								E(result);
+								continue;
+							}
 							key.mv_data(stack.bytes(record.key()));
 							int result;
 							if (valueBytes.length <= MAX_KEY_SIZE) {
@@ -15675,10 +15710,17 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				} finally {
 					mdb_cursor_close(cursor);
+					if (edgeCursor != 0L) {
+						mdb_cursor_close(edgeCursor);
+					}
 				}
 				if (!mapFull) {
 					commit();
 					return;
+				}
+				if (openedEdgeDatabase) {
+					// LMDB closes a handle opened in an aborted transaction.
+					namespaceEdgesDbi = 0;
 				}
 			} catch (Throwable failure) {
 				rollback();

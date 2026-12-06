@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.rio.RDFParser;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 
 final class LmdbBulkLoaderEngine {
 
@@ -73,13 +74,14 @@ final class LmdbBulkLoaderEngine {
 		long started = System.nanoTime();
 		// Own the target before opening resumable state, and retain it through failure and workspace cleanup.
 		// An existing workspace keeps the compression it recorded; this only chooses it for a new one.
+		int newStoreFormatVersion = LmdbStoreFormat.forNewStore(loader.config()).getVersion();
 		try (LmdbBulkLoadGeneration generation = LmdbBulkLoadGeneration.create(loader.target(),
 				loader.publicationHook(), target -> BulkLoadWorkspace.requireCompatibleRecovery(target,
-						BulkLoadSettings.forInvocation(loader)));
+						BulkLoadSettings.forInvocation(loader), newStoreFormatVersion));
 				BulkLoadWorkspace workspace = BulkLoadWorkspace.open(loader.target(), loader.temporaryDirectory(),
 						loader.progressListener(), loader.workers(), loader.queueBatches(),
 						loader.compressionFor(formats),
-						BulkLoadSettings.forInvocation(loader));
+						BulkLoadSettings.forInvocation(loader), newStoreFormatVersion);
 				BulkTaskScheduler scheduler = new BulkTaskScheduler(loader.workers(), loader.memoryBudgetBytes(),
 						Math.max(3, loader.maxOpenFiles()))) {
 			try {

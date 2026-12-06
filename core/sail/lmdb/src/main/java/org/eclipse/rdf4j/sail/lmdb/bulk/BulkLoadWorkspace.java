@@ -101,7 +101,21 @@ final class BulkLoadWorkspace implements AutoCloseable {
 	static BulkLoadWorkspace open(Path target, Path spillDirectory, ProgressListener listener, int workers,
 			int queueBatches, BulkCompression requestedCompression, BulkLoadSettings requestedSettings)
 			throws IOException {
+		return open(target, spillDirectory, listener, workers, queueBatches, requestedCompression, requestedSettings,
+				LmdbStoreFormat.CURRENT_VERSION);
+	}
+
+	/**
+	 * @param newStoreFormatVersion the store format a new workspace records; a resumed workspace keeps its recorded
+	 *                              format
+	 */
+	static BulkLoadWorkspace open(Path target, Path spillDirectory, ProgressListener listener, int workers,
+			int queueBatches, BulkCompression requestedCompression, BulkLoadSettings requestedSettings,
+			int newStoreFormatVersion) throws IOException {
 		Objects.requireNonNull(requestedCompression, "requestedCompression");
+		if (!LmdbStoreFormat.isSupportedBulkVersion(newStoreFormatVersion)) {
+			throw new IOException("Unsupported LMDB bulk-load store format: " + newStoreFormatVersion);
+		}
 		Path normalizedTarget = Objects.requireNonNull(target, "target").toAbsolutePath().normalize();
 		Path parent = normalizedTarget.getParent();
 		if (parent == null) {
@@ -145,7 +159,7 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		}
 		Properties state = new Properties();
 		state.setProperty("version", STATE_VERSION);
-		state.setProperty(STORE_FORMAT_VERSION_KEY, Integer.toString(LmdbStoreFormat.CURRENT_VERSION));
+		state.setProperty(STORE_FORMAT_VERSION_KEY, Integer.toString(newStoreFormatVersion));
 		state.setProperty("run.id", UUID.randomUUID().toString());
 		state.setProperty("target", normalizedTarget.toString());
 		state.setProperty("lifecycle", "ACTIVE");
@@ -223,8 +237,14 @@ final class BulkLoadWorkspace implements AutoCloseable {
 
 	/** Runs under target ownership before recovery may discard or publish any native artifacts. */
 	static void requireCompatibleRecovery(Path target, BulkLoadSettings requested) throws IOException {
+		requireCompatibleRecovery(target, requested, LmdbStoreFormat.CURRENT_VERSION);
+	}
+
+	/** {@code newStoreFormatVersion} applies only when no workspace has recorded a format yet. */
+	static void requireCompatibleRecovery(Path target, BulkLoadSettings requested, int newStoreFormatVersion)
+			throws IOException {
 		Properties recorded = inspect(controlDirectory(target));
-		int version = recorded == null ? LmdbStoreFormat.CURRENT_VERSION : storeFormatVersion(recorded);
+		int version = recorded == null ? newStoreFormatVersion : storeFormatVersion(recorded);
 		if (recorded != null) {
 			requireSameConfiguration(recorded, requested, target, controlDirectory(target));
 		}

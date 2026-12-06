@@ -84,6 +84,18 @@ public final class ValueStoreRecordCodec {
 		return crc32.getValue();
 	}
 
+	/**
+	 * Key under which the bulk loader carries a format 8 {@code ns_edges} entry in the sorted main-record stream. Byte
+	 * {@link #NAMESPACE_NODE_VALUE} starts no main-database key, so these entries sort together after all main records
+	 * and in {@code ns_edges} key order; the ValueStore strips the prefix and appends them to {@code ns_edges}.
+	 */
+	public static byte[] bulkNamespaceEdgeKey(byte[] edgeKey) {
+		byte[] key = new byte[edgeKey.length + 1];
+		key[0] = NAMESPACE_NODE_VALUE;
+		System.arraycopy(edgeKey, 0, key, 1, edgeKey.length);
+		return key;
+	}
+
 	public static byte[] namespaceData(String namespace) {
 		byte[] namespaceBytes = namespace.getBytes(StandardCharsets.UTF_8);
 		byte[] data = new byte[1 + namespaceBytes.length];

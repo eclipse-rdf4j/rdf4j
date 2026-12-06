@@ -40,7 +40,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
 
-/** GH-6565 milestone 2: persisted format 8 and its {@code ns_edges} database, still off by default. */
+/** GH-6565 milestones 2 and 5: persisted format 8 and its {@code ns_edges} database, still off by default. */
 class LmdbHierarchicalNamespaceFormatTest {
 
 	@TempDir
@@ -154,10 +154,17 @@ class LmdbHierarchicalNamespaceFormatTest {
 	}
 
 	@Test
-	void nativeBulkLoaderRefusesFormatEight() {
+	void nativeBulkStoreCreatesFormatEightGenerations() throws IOException {
 		Path directory = tempDir.toPath().resolve("bulk");
-		assertThatThrownBy(() -> new LmdbNativeBulkStore(directory, config().setNewStoreFormatVersion(8)))
-				.isInstanceOf(IllegalArgumentException.class);
+		try (LmdbNativeBulkStore ignored = new LmdbNativeBulkStore(directory, config().setNewStoreFormatVersion(8))) {
+			// Creating the generation writes its store properties and dictionary databases.
+		}
+		Properties properties = new Properties();
+		try (InputStream in = Files.newInputStream(directory.resolve("store.properties"))) {
+			properties.load(in);
+		}
+		// ns_edges is created with the other deferred databases or by the first appended edge record.
+		assertThat(properties.getProperty("version")).isEqualTo("8");
 	}
 
 	private String storeProperty(String key) throws IOException {
