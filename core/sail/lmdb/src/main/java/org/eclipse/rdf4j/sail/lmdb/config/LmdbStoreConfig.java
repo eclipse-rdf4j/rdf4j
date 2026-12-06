@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.model.util.ModelException;
 import org.eclipse.rdf4j.model.util.Models;
 import org.eclipse.rdf4j.sail.base.config.BaseSailConfig;
 import org.eclipse.rdf4j.sail.config.SailConfigException;
+import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 
 /**
  *
@@ -433,6 +434,8 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	private boolean inlineLiterals = true;
 
 	private boolean orderedNumericIds = true;
+	/** 0 selects the current format; see {@link #setNewStoreFormatVersion(int)}. Not part of the RDF config. */
+	private int newStoreFormatVersion;
 
 	private Boolean sketchEstimatorEnabled;
 
@@ -905,6 +908,29 @@ public class LmdbStoreConfig extends BaseSailConfig implements Cloneable {
 	@Experimental
 	public LmdbStoreConfig setOrderedNumericIds(boolean orderedNumericIds) {
 		this.orderedNumericIds = orderedNumericIds;
+		return this;
+	}
+
+	/** The persisted format requested for newly created stores, or 0 for the current default format. */
+	@InternalUseOnly
+	public int getNewStoreFormatVersion() {
+		return newStoreFormatVersion;
+	}
+
+	/**
+	 * Requests a specific persisted format for NEWLY CREATED stores, for example format 8 (hierarchical namespaces,
+	 * GH-6565) while it is not yet the default. Existing stores always keep the format recorded in their
+	 * {@code store.properties}. This setting is not read from or written to the RDF repository configuration.
+	 *
+	 * @param version 0 for the current default, otherwise a supported modern format version
+	 * @throws IllegalArgumentException if the version cannot be used for a new store
+	 */
+	@InternalUseOnly
+	public LmdbStoreConfig setNewStoreFormatVersion(int version) {
+		if (version != 0 && !LmdbStoreFormat.isSupportedModernVersion(version)) {
+			throw new IllegalArgumentException("Unsupported format for a new LmdbStore: " + version);
+		}
+		this.newStoreFormatVersion = version;
 		return this;
 	}
 

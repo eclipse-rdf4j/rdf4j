@@ -47,6 +47,7 @@ import static org.lwjgl.util.lmdb.LMDB.mdb_drop;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_close;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_copy2;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_create;
+import static org.lwjgl.util.lmdb.LMDB.mdb_env_get_maxkeysize;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_info;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_open;
 import static org.lwjgl.util.lmdb.LMDB.mdb_env_set_mapsize;
@@ -655,6 +656,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 */
 	private static final String DEFAULT_TRIPLE_TERM_INDEXES = "spoc,cspo";
 	static final String TERM_INDEX_MANIFEST_DATABASE = "term_index_manifest";
+	/** Named database holding {@link NamespaceTrie} edge keys in format 8 stores (GH-6565). */
+	static final String NAMESPACE_EDGES_DATABASE = "ns_edges";
 	static final byte[] TERM_INDEX_MANIFEST_KEY = "term-index-specs".getBytes(StandardCharsets.US_ASCII);
 	private static final int TERM_INDEX_MANIFEST_VERSION = 1;
 	static final int MAX_TERM_INDEXES = 12;
@@ -1025,6 +1028,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private int freeDbi;
 	// database with internal reference counts for IRIs and namespaces
 	private int refCountsDbi;
+
+	/** Reverse index of hierarchical namespace nodes (format 8, GH-6565); 0 when the format does not use it. */
+	private int namespaceEdgesDbi;
 	// durable retirement queue for IDs kept resolvable for pinned TripleStore snapshots
 	private final RetiredValueIdStore retiredIdStore = new RetiredValueIdStore();
 	/** Marker observation captured before any startup database creation or writer transaction. */
@@ -1548,6 +1554,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				initializeUnusedRevisionBoundary(stack, writeTxn);
 				freeDbi = openDatabaseWithTxn(writeTxn, "free_ids", MDB_CREATE);
 				refCountsDbi = openDatabaseWithTxn(writeTxn, "ref_counts", MDB_CREATE);
+				namespaceEdgesDbi = openNamespaceEdgesDatabase(writeTxn);
 				retiredIdStore.openWithTransaction(env, writeTxn, false);
 
 				MDBStat stat = MDBStat.malloc(stack);
@@ -1650,9 +1657,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			long newDatabaseRootPages = 0L;
 			int refCountsHandle = -1;
 			int metadataHandle = -1;
-			List<String> databaseNames = List.of("unused_ids", "free_ids", "ref_counts", "retired_ids",
-					"retired_ids_seq",
-					"gc_meta");
+			List<String> databaseNames = new ArrayList<>(List.of("unused_ids", "free_ids", "ref_counts", "retired_ids",
+					"retired_ids_seq", "gc_meta"));
+			if (format.usesHierarchicalNamespaces()) {
+				databaseNames.add(NAMESPACE_EDGES_DATABASE);
+			}
 			for (String name : databaseNames) {
 				IntBuffer handle = stack.mallocInt(1);
 				int rc = mdb_dbi_open(txn, name, 0, handle);
@@ -3071,9 +3080,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			env = pp.get(0);
 		}
 
-		// 9 basic dbs (including the durable retirement queue), the term-index manifest, and both active and staged
-		// generations of the maximum term-index set.
-		E(mdb_env_set_maxdbs(env, 9 + 1 + (2 * MAX_TERM_INDEXES)));
+		// 10 basic dbs (including the durable retirement queue and the format 8 namespace edges), the term-index
+		// manifest, and both active and staged generations of the maximum term-index set.
+		E(mdb_env_set_maxdbs(env, 10 + 1 + (2 * MAX_TERM_INDEXES)));
 		E(mdb_env_set_maxreaders(env, 256));
 
 		// Open environment
@@ -3085,6 +3094,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			flags |= MDB_NORDAHEAD;
 		}
 		E(mdb_env_open(env, dir.getAbsolutePath(), flags, 0664));
+		if (format.usesHierarchicalNamespaces() && mdb_env_get_maxkeysize(env) < NamespaceTrie.MAX_EDGE_KEY_BYTES) {
+			int maxKeySize = mdb_env_get_maxkeysize(env);
+			mdb_env_close(env);
+			env = 0L;
+			throw new IOException("LmdbStore format " + format.getVersion() + " needs LMDB keys of "
+					+ NamespaceTrie.MAX_EDGE_KEY_BYTES + " bytes, but this LMDB build allows only " + maxKeySize);
+		}
 
 		// Probe the existing environment before any MDB_CREATE/open-writer operation. This keeps a missing or stale
 		// marker from being accidentally endorsed by auxiliary database bootstrap.
@@ -3214,6 +3230,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 	}
 
+	private int openNamespaceEdgesDatabase(long txn) throws IOException {
+		return format.usesHierarchicalNamespaces() ? openDatabaseWithTxn(txn, NAMESPACE_EDGES_DATABASE, MDB_CREATE) : 0;
+	}
+
 	private void openAuxiliaryDatabases(boolean freshBulkLoad) throws IOException {
 		if (auxiliaryDatabasesInitialized) {
 			throw new IllegalStateException("ValueStore auxiliary databases are already initialized");
@@ -3223,6 +3243,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				unusedDbi = openDatabaseWithTxn(txn, "unused_ids", MDB_CREATE);
 				freeDbi = openDatabaseWithTxn(txn, "free_ids", MDB_CREATE);
 				refCountsDbi = openDatabaseWithTxn(txn, "ref_counts", MDB_CREATE);
+				namespaceEdgesDbi = openNamespaceEdgesDatabase(txn);
 				retiredIdStore.openWithTransaction(env, txn, true);
 				return null;
 			});
@@ -3238,6 +3259,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		freeDbi = openDatabase(env, "free_ids", MDB_CREATE);
 		// open ref_counts database
 		refCountsDbi = openDatabase(env, "ref_counts", MDB_CREATE);
+		namespaceEdgesDbi = format.usesHierarchicalNamespaces()
+				? openDatabase(env, NAMESPACE_EDGES_DATABASE, MDB_CREATE)
+				: 0;
 		// open the retirement queue databases and advance the persisted boot epoch
 		if (freshBulkLoad) {
 			retiredIdStore.openFresh(env);
