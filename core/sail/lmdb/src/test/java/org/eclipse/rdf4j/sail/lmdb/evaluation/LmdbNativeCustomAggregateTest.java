@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -37,12 +38,14 @@ import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
@@ -810,6 +813,47 @@ public class LmdbNativeCustomAggregateTest {
 				+ "?s ex:value ?v . }";
 		assertThat(rows(query, false)).hasSizeGreaterThan(1).containsOnly("{}");
 		assertSameRows(query);
+	}
+
+	@Test
+	void unregisteredFunctionInLazyExpressionsMatchesGeneric() {
+		String query = PREFIX + """
+				SELECT (COALESCE(<urn:unregistered>(?v), "fallback") AS ?coalesced)
+				       (IF(BOUND(?v), "selected", <urn:unregistered>(?v)) AS ?selected)
+				WHERE { ?s ex:value ?v }
+				""";
+		assertThat(rows(query, false)).isNotEmpty().containsOnly("{coalesced=\"fallback\", selected=\"selected\"}");
+		assertSameRows(query);
+	}
+
+	@Test
+	void unregisteredCallWithDemandedExecutionFailureMatchesGeneric() {
+		var callback = new org.eclipse.rdf4j.query.algebra.evaluation.function.Function() {
+			@Override
+			public String getURI() {
+				return "urn:lmdb:test:unregistered-argument-execution-failure";
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				throw new QueryEvaluationException("registered argument execution failure");
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(callback);
+		try {
+			for (String modifier : List.of("", "DISTINCT ")) {
+				String query = PREFIX + "SELECT (COALESCE(<urn:unregistered>(" + modifier
+						+ "COALESCE(<" + callback.getURI() + ">(), 41)), 42) AS ?result) "
+						+ "WHERE { ?s ex:value ?v }";
+				assertThatThrownBy(() -> rows(query, false))
+						.hasStackTraceContaining("registered argument execution failure");
+				assertThatThrownBy(() -> rows(query, true))
+						.hasStackTraceContaining("registered argument execution failure");
+			}
+		} finally {
+			registry.remove(callback);
+		}
 	}
 
 	private static List<BindingSet> evaluate(QueryEvaluationStep step) {

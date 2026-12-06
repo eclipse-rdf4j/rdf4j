@@ -714,13 +714,16 @@ public class QueryEvaluationUtility {
 	@InternalUseOnly
 	public static boolean canFoldFunctionCall(FunctionCall call, Function function, QueryExecutionPolicy policy,
 			BlankNodeEffects effects) {
-		if (!isSafeForPlanConstantFolding(function, policy, effects)) {
-			return false;
-		}
-		QueryModelNode child = call;
+		return isSafeForPlanConstantFolding(function, policy, effects) && !hasDeferredOperandAncestor(call);
+	}
+
+	/** Whether a surrounding expression or extension call may defer evaluation of this operand. */
+	@InternalUseOnly
+	public static boolean hasDeferredOperandAncestor(QueryModelNode node) {
+		QueryModelNode child = node;
 		for (QueryModelNode parent = child.getParentNode(); parent != null; parent = parent.getParentNode()) {
-			// An extension aggregate controls which member arguments it reads. A failed scalar invocation
-			// likewise demands its arguments only for actual input solutions.
+			// Extension aggregates choose which arguments to read. Unregistered scalar invocations
+			// demand their arguments only for actual input solutions.
 			if (parent instanceof AggregateFunctionCall
 					|| parent instanceof FunctionCall enclosing && resolveFunction(enclosing).isEmpty()
 					|| parent instanceof If conditional && child != conditional.getCondition()
@@ -728,11 +731,11 @@ public class QueryEvaluationUtility {
 					|| parent instanceof And and && child == and.getRightArg()
 					|| parent instanceof Or or && child == or.getRightArg()
 					|| parent instanceof ListMemberOperator list && child != list.getArguments().getFirst()) {
-				return false;
+				return true;
 			}
 			child = parent;
 		}
-		return true;
+		return false;
 	}
 
 	private static boolean isDeclaredRepeatable(Function function, QueryExecutionPolicy policy) {

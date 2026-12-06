@@ -2331,14 +2331,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			allConstant &= operandEffects.isEmpty() && operand.isConstant();
 		}
 		if (function == null) {
-			// RDF4J treats an unregistered IRI as a failed invocation. Evaluate its operands on demand so
-			// FILTER, COALESCE and IF can apply their expression-error rules to the call.
+			// RDF4J treats an unregistered IRI as a failed invocation after evaluating its arguments.
 			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
-			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#extensionFunctions
-			// https://github.com/w3c/sparql-query/pull/265
-			// The early draft and working-group discussion document the earlier rejection rule.
-			// https://www.w3.org/TR/2005/WD-rdf-sparql-query-20050419/#extensionFunctions
-			// https://lists.w3.org/Archives/Public/public-rdf-dawg/2004OctDec/0575.html
 			String message = "Unknown function '" + node.getURI() + "'";
 			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
 				for (QueryValueEvaluationStep operand : argSteps) {

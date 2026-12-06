@@ -2081,6 +2081,7 @@ public final class QueryAlgebraBindingAnalysis {
 	}
 
 	/** Whether a term contains a literal whose tag spelling RDF equality does not guarantee. */
+	@InternalUseOnly
 	public static boolean containsLanguageTaggedLiteral(Value value) {
 		if (value instanceof Literal literal) {
 			return literal.getLanguage().isPresent();

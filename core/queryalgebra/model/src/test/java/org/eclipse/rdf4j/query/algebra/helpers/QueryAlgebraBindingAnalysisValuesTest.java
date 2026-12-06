@@ -130,6 +130,7 @@ class QueryAlgebraBindingAnalysisValuesTest {
 		values.setBindingSets(List.of(row));
 		OutputFacts valueFacts = analyze(
 				new Filter(values, new SameTerm(new ValueConstant(constant), Var.of("label"))));
+		assertThat(valueFacts.valueKinds()).containsEntry("label", Set.of(ValueKind.LITERAL));
 		assertThat(valueFacts.fixedValues().get("label")).isSameAs(term);
 	}
 

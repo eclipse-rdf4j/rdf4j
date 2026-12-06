@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
@@ -52,6 +53,13 @@ class MissingFunctionSparqlTest {
 		try (var result = connection.prepareTupleQuery(PREFIX + query).evaluate()) {
 			return QueryResults.asList(result);
 		}
+	}
+
+	@Test
+	void missingFunctionLeavesProjectionUnbound() {
+		assertThat(select("SELECT (ex:missing() AS ?v) WHERE {}"))
+				.singleElement()
+				.satisfies(row -> assertThat(row.hasBinding("v")).isFalse());
 	}
 
 	@Test
@@ -101,32 +109,33 @@ class MissingFunctionSparqlTest {
 	@Test
 	void demandedArgumentsPropagateExecutionFailures() {
 		var calls = new AtomicInteger();
-		var fatal = new Function() {
-			@Override
-			public String getURI() {
-				return "urn:test:missing-function-argument-failure";
-			}
-
-			@Override
-			public Value evaluate(ValueFactory factory, Value... args) {
-				calls.incrementAndGet();
-				throw new QueryEvaluationException("argument execution failed");
-			}
-		};
+		var fatal = failingFunction("urn:test:missing-function-argument-failure", calls,
+				new QueryEvaluationException("argument execution failed"));
 		var registry = FunctionRegistry.getInstance();
 		registry.add(fatal);
 		try {
 			String argument = "<" + fatal.getURI() + ">(?x)";
+			String nested = "COALESCE(<" + fatal.getURI() + ">(), 41)";
 			for (String modifier : List.of("", "DISTINCT ")) {
-				String query = "SELECT (COALESCE(ex:missing(" + modifier + argument
-						+ "), 42) AS ?v) WHERE { VALUES ?x { 1 } }";
-				assertThatThrownBy(() -> select(query)).hasStackTraceContaining("argument execution failed");
+				for (String operand : List.of(argument, nested)) {
+					String query = "SELECT (COALESCE(ex:missing(" + modifier + operand
+							+ "), 42) AS ?v) WHERE { VALUES ?x { 1 } }";
+					assertThatThrownBy(() -> select(query)).hasStackTraceContaining("argument execution failed");
+				}
 			}
 			assertThat(select("SELECT (IF(false, ex:missing(" + argument + "), 42) AS ?v) WHERE { VALUES ?x { 1 } }"))
 					.singleElement()
 					.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+			String constantArgument = "<" + fatal.getURI() + ">()";
+			String missing = "ex:missing(" + constantArgument + ")";
+			assertThatThrownBy(() -> select("SELECT ?x WHERE { VALUES ?x { 1 } FILTER(COALESCE("
+					+ missing + ", true)) }")).hasStackTraceContaining("argument execution failed");
 			int before = calls.get();
-			String missing = "ex:missing(<" + fatal.getURI() + ">())";
+			assertThat(select("SELECT (COALESCE(ex:missing(?unbound, " + constantArgument + "), 42) AS ?v) WHERE {}"))
+					.singleElement()
+					.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+			assertThat(select("SELECT ?x WHERE { ?x ?p ?o FILTER(COALESCE(" + missing + ", true)) }")).isEmpty();
+			assertThat(calls.get()).isEqualTo(before);
 			for (String expr : List.of("COALESCE(?x, " + missing + ")", "IF(?x > 0, ?x, " + missing + ")",
 					"?x > 0 || " + missing, "?x < 0 && " + missing, "?x IN (1, 2, " + missing + ")")) {
 				assertThat(select("SELECT (" + expr + " AS ?v) WHERE { VALUES ?x { 1 2 } }"))
@@ -142,6 +151,59 @@ class MissingFunctionSparqlTest {
 		} finally {
 			registry.remove(fatal);
 		}
+	}
+
+	@Test
+	void registeredFunctionsDistinguishExpressionErrorsAndExecutionFailures() {
+		var expressionFailure = failingFunction("urn:test:registered-function-expression-error", new AtomicInteger(),
+				new ValueExprEvaluationException("registered expression error"));
+		var executionFailure = failingFunction("urn:test:registered-function-execution-failure", new AtomicInteger(),
+				new QueryEvaluationException("registered execution failure"));
+		var registry = FunctionRegistry.getInstance();
+		registry.add(expressionFailure);
+		registry.add(executionFailure);
+		try {
+			String valueError = "<" + expressionFailure.getURI() + ">()";
+			assertThat(select("SELECT (" + valueError + " AS ?v) WHERE {}"))
+					.singleElement()
+					.satisfies(row -> assertThat(row.hasBinding("v")).isFalse());
+			for (String argument : List.of("", "?x")) {
+				assertThat(select("SELECT (COALESCE(<" + expressionFailure.getURI() + ">(" + argument
+						+ "), 42) AS ?v) WHERE { VALUES ?x { 1 } }"))
+								.singleElement()
+								.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+				assertThatThrownBy(() -> select("SELECT (COALESCE(<" + executionFailure.getURI() + ">(" + argument
+						+ "), 42) AS ?v) WHERE { VALUES ?x { 1 } }"))
+								.hasStackTraceContaining("registered execution failure");
+			}
+			String fatal = "<" + executionFailure.getURI() + ">()";
+			assertThat(select("SELECT (IF(?x > 0, ?x, " + fatal + ") AS ?v) WHERE { VALUES ?x { 1 } }"))
+					.singleElement()
+					.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("1"));
+			assertThatThrownBy(() -> select("SELECT ?x WHERE { VALUES ?x { 1 } FILTER(" + fatal + ") }"))
+					.hasStackTraceContaining("registered execution failure");
+			assertThatThrownBy(() -> select("SELECT ?x WHERE { VALUES ?x { 1 } OPTIONAL { "
+					+ "VALUES ?y { 2 } FILTER(" + fatal + ") } }"))
+							.hasStackTraceContaining("registered execution failure");
+		} finally {
+			registry.remove(executionFailure);
+			registry.remove(expressionFailure);
+		}
+	}
+
+	private static Function failingFunction(String uri, AtomicInteger calls, QueryEvaluationException failure) {
+		return new Function() {
+			@Override
+			public String getURI() {
+				return uri;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... args) {
+				calls.incrementAndGet();
+				throw failure;
+			}
+		};
 	}
 
 	@Test

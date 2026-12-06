@@ -159,6 +159,25 @@ class DefaultEvaluationStrategyValueExprErrorTest {
 	}
 
 	@Test
+	void nestedCoalesceInUnregisteredFunctionPropagatesExecutionFailure() {
+		var failure = new QueryEvaluationException("argument execution failed");
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null) {
+			@Override
+			protected QueryValueEvaluationStep prepare(Var var, QueryEvaluationContext context) {
+				return bindings -> {
+					throw failure;
+				};
+			}
+		};
+		var argument = new Coalesce(List.of(Var.of("fatal"), constant("inner fallback")));
+		var call = new FunctionCall("urn:test:unregistered", argument);
+		var expression = new Coalesce(List.of(call, constant("outer fallback")));
+
+		var step = strategy.precompile(expression, context());
+		assertThatThrownBy(() -> step.evaluate(EmptyBindingSet.getInstance())).isSameAs(failure);
+	}
+
+	@Test
 	void successfulConstantMathRemainsConstant() throws Exception {
 		DefaultEvaluationStrategy strategy = strategy();
 		MathExpr expression = new MathExpr(new ValueConstant(VF.createLiteral(1)),
