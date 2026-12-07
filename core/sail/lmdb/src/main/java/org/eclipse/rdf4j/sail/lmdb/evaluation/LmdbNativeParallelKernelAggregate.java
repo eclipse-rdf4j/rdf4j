@@ -784,12 +784,12 @@ final class LmdbNativeParallelKernelAggregate {
 			int[] nextResult = { 0 };
 			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
 					emitter.cancellation)) {
-				results = NativeReplayBindingList.copyInMemory(() -> {
+				results = NativeReplayBindingList.copyCompleted(() -> {
 					checkCoordinator(row, emitter);
 					return nextResult[0] < resultCount
 							? emitter.kernelGroupRow(packed, nextResult[0]++ * stride, layout, null)
 							: null;
-				}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+				}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false);
 				retainedResults = results;
 				checkCoordinator(row, emitter);
 				phase.complete();
@@ -1081,7 +1081,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 
 		List<BindingSet> finish(NativeGroupIteration emitter) {
-			return NativeReplayBindingList.copyInMemory(groups.cursor(emitter), emitter, groups.ledger());
+			return NativeReplayBindingList.copyCompleted(groups.cursor(emitter), emitter, groups.ledger(), false);
 		}
 
 		@Override
@@ -1426,12 +1426,12 @@ final class LmdbNativeParallelKernelAggregate {
 			int[] nextResult = { from };
 			try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
 					emitter.cancellation)) {
-				results = NativeReplayBindingList.copyInMemory(() -> {
+				results = NativeReplayBindingList.copyCompleted(() -> {
 					checkCoordinator(row, emitter);
 					return nextResult[0] < to
 							? emitter.kernelGroupRow(rows, nextResult[0]++ * stride, layout, acceptedHooks)
 							: null;
-				}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+				}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false);
 				retainedResults = results;
 				checkCoordinator(row, emitter);
 				phase.complete();

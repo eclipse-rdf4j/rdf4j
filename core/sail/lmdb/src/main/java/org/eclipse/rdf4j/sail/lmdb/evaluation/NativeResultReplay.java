@@ -80,6 +80,12 @@ final class NativeResultReplay implements AutoCloseable {
 	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
 			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
 			boolean retainContext, boolean allowSpill) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, allowSpill, false);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean allowSpill, boolean completedResult) {
 		if (maxBytes < WORKSPACE_BYTES) {
 			throw new IllegalArgumentException(
 					"Result replay budget must include " + WORKSPACE_BYTES + " bytes of workspace");
@@ -90,12 +96,13 @@ final class NativeResultReplay implements AutoCloseable {
 		this.maxBytes = maxBytes;
 		this.allowSpill = allowSpill;
 		this.lease = context == null || !retainContext ? null : context.retainLease();
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+		this.memory = completedResult ? KernelRuntime.AggregateMemory.forCompletedResult(ledger)
+				: KernelRuntime.AggregateMemory.forLedger(ledger);
 		if (!memory.tryReserve(OWNER_BYTES)) {
 			if (lease != null) {
 				lease.close();
 			}
-			if (!allowSpill) {
+			if (!allowSpill || completedResult) {
 				throw new KernelRuntime.AllocationDeniedException();
 			}
 			throw new QueryEvaluationException("Result replay owner refused by query memory ledger");

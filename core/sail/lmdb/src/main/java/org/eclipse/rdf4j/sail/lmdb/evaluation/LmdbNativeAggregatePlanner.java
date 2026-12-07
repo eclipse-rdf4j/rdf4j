@@ -126,6 +126,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
+	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
+	Group terminalResultGroup;
 
 	LmdbNativeAggregatePlanner(QueryEvaluationContext context, LmdbNativeEvaluationStrategy strategy,
 			NativeLmdbQuerySource source) {
@@ -429,6 +431,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		groupStep.typeMatrix = typeMatrix;
 		groupStep.alternatives = List.copyOf(alternatives);
 		groupStep.rootEvaluationScoped = rootEvaluationScoped;
+		groupStep.terminalResultHandoff = group == terminalResultGroup;
 		NativeValuePositionAnalysis positions = strategy.valuePositionSnapshot();
 		if (groupStep.requiresPhysicalResults()
 				&& (positions == null || !positions.requiresFullAggregateValues())) {

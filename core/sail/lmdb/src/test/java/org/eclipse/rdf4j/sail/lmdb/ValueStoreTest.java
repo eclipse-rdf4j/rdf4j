@@ -2114,12 +2114,14 @@ public class ValueStoreTest {
 					while (!readerCompleted.get() && System.nanoTime() < deadline) {
 						ThreadInfo state = threadInfo(reader);
 						boolean unsafeNativeAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(state, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(state, TxnManager.class.getName(), "doWithScoped");
 						boolean safeOutOfLockAdmission = state != null
-								&& state.getLockOwnerId() == writerThread.threadId()
+								&& state.getThreadState() == Thread.State.WAITING
+								&& hasFrame(state, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(state, ValueStore.class.getName(), "awaitValueReaderAdmission")
 								&& hasFrame(state, ValueStore.class.getName(), "acquireAssociationGate");
 						if (unsafeNativeAdmission || safeOutOfLockAdmission) {
@@ -2141,7 +2143,8 @@ public class ValueStoreTest {
 						ThreadInfo readerState = threadInfo(reader);
 						ThreadInfo writerState = threadInfo(writerThread);
 						boolean readerWaitingForGate = readerState != null
-								&& readerState.getLockOwnerId() == writerThread.threadId()
+								&& readerState.getThreadState() == Thread.State.WAITING
+								&& hasFrame(readerState, ValueAssociationGate.class.getName(), "readInterruptibly")
 								&& hasFrame(readerState, ValueStore.class.getName(), "acquireAssociationGate")
 								&& hasFrame(readerState, ValueStore.class.getName() + "$ValueReadScope", "open")
 								&& hasFrame(readerState, TxnManager.class.getName(), "doWithScoped");

@@ -115,7 +115,7 @@ final class LmdbNativePackedMorsels {
 		if (footprint != null) {
 			LmdbQueryMemoryManager manager = LmdbNativeHashJoin.queryMemory();
 			LmdbQueryMemoryManager.QueryLedger ledger = row.memoryScope.ledger(manager);
-			long available = Math.min(manager.maxBytes() - manager.usedBytes(), ledger.maxBytes() - ledger.usedBytes());
+			long available = Math.min(manager.maxBytes() - manager.usedBytes(), ledger.regularRemainingBytes());
 			desired = (int) Math.min(desired,
 					Math.max(0L, available - footprint.coordinator() - sharedBytes) / footprint.worker());
 		}
@@ -278,8 +278,8 @@ final class LmdbNativePackedMorsels {
 			if (stoppedBeforeCleanup) {
 				results = List.of();
 			} else if (session.typedGroups != null) {
-				results = NativeReplayBindingList.copyInMemory(session.typedGroups.cursor(owner), owner,
-						session.typedGroups.ledger());
+				results = NativeReplayBindingList.copyCompleted(session.typedGroups.cursor(owner), owner,
+						session.typedGroups.ledger(), false);
 			} else {
 				NativeGroupTable combined = null;
 				WorkerAggregateMemory combinedMemory = null;

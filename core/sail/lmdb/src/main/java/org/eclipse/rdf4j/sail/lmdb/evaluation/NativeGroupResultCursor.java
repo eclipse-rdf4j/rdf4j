@@ -552,6 +552,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						full.prefixRootKindFilter,
 						full.prefixMinRunCount, full.existsIntersection, full.adjacencyAggregate, full.havingCondition,
 						parent.explainTarget, parent.forcedExecutionStrategy, full.evaluationContext(evaluation));
+				accepted.terminalResultHandoff = parent.terminalResultHandoff;
 				accepted.typeMatrix = full.typeMatrix;
 				accepted.alternatives = full.alternatives;
 				acceptedRow = new RowState(evaluation, full.layout, parent.base, parent.explainTarget,
