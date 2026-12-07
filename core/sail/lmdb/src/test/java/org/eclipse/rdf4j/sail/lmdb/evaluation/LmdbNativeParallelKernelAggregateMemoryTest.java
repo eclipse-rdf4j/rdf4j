@@ -750,7 +750,8 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			recording.start();
 			List<BindingSet> actual = runSyntheticGroups(manager, workers, 128, false, order, 1, null, 8, false,
 					AggKind.SUM, AggKind.SAMPLE);
-			assertThat(actual).extracting(row -> List.of(row.getValue("group"), row.getValue("count"), row.getValue("sum")))
+			assertThat(actual)
+					.extracting(row -> List.of(row.getValue("group"), row.getValue("count"), row.getValue("sum")))
 					.containsExactlyElementsOf(expected.stream()
 							.map(row -> List.of(row.getValue("group"), row.getValue("count"), row.getValue("sum")))
 							.toList());
