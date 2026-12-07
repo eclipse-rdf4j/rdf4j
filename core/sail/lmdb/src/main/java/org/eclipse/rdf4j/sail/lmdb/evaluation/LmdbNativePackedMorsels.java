@@ -165,7 +165,11 @@ final class LmdbNativePackedMorsels {
 				return new AggregateFootprint(512L + rowBytes + scratchBytes + pageBytes, 2L * rowBytes,
 						pageBytes * (queuePagesPerWorker() + 1L));
 			}
-			long localReducer = usesOrderedAggregateStore(groups, aggregates) ? 0L
+			boolean mixed = usesOrderedAggregateStore(groups, aggregates);
+			if (mixed) {
+				rowBytes += NativeReducerExchange.workerBytes(groups.length, aggregates.length);
+			}
+			long localReducer = mixed ? 0L
 					: 640L + 48L * aggregates.length;
 			if (localReducer != 0L && (groups.length > 1
 					|| groups.length == 1 && row.keyAuthority() instanceof NativeGeneratedKeyAuthority)) {
@@ -705,6 +709,7 @@ final class LmdbNativePackedMorsels {
 	private static final class AggregateProgram {
 		final int[] groups;
 		final AggregateSpec[] specs;
+		final NativeReducerExchange exchange;
 		final AggregateDistinctChannels membership;
 		final int[][] columns;
 		final boolean[] exact;
@@ -738,6 +743,7 @@ final class LmdbNativePackedMorsels {
 										&& spec.rowInputMask(assured) == 0L))
 					specs[i] = AggregateSpec.star(spec.name);
 			}
+			exchange = bounded ? new NativeReducerExchange(groups, specs) : null;
 			membership = AggregateDistinctChannels.allHash(specs);
 			marginal = !"false".equals(System.getProperty(LmdbNativeKernelIr.FACTOR_MARGINALS_PROPERTY))
 					&& Arrays.stream(specs).allMatch(spec -> spec.reducer.supportsMarginal());
@@ -1192,6 +1198,8 @@ final class LmdbNativePackedMorsels {
 					projected = workerRow(sources[index], parent, execution.cancellation);
 				}
 				int mark = projected == null ? 0 : projected.mark();
+				NativeReducerExchange.Accumulator partials = typedGroups == null ? null : aggregate.exchange.worker();
+				NativeReducerExchange.Sink receive = partials == null ? null : this::addTypedPartials;
 				while (!execution.stopped()) {
 					int at = nextJob.get();
 					if (at >= jobs.size())
@@ -1229,7 +1237,10 @@ final class LmdbNativePackedMorsels {
 					if (aggregate != null && aggregate.scalarReplay) {
 						try (RowCursor input = openWorkerRows(worker)) {
 							while (!execution.stopped() && worker.row.advance(input)) {
-								addScalar(worker.row, rootOrdinal, localOrdinal);
+								if (partials != null) {
+									partials.add(worker.row, 1L, null, rootOrdinal, localOrdinal, receive);
+								}
+								addTyped(worker.row, 1L, null, rootOrdinal, localOrdinal);
 								localOrdinal = Math.addExact(localOrdinal, 1L);
 							}
 						}
@@ -1262,7 +1273,13 @@ final class LmdbNativePackedMorsels {
 										}
 									} else if (typedGroups != null) {
 										aggregate.install(input, p, projected, mark);
-										addTyped(input, p, projected, rootOrdinal, localOrdinal);
+										long weight = aggregate.weight(input, p, projected);
+										int[] selected = aggregate.marginal ? aggregate.updates[p] : null;
+										if (partials != null) {
+											partials.add(projected, weight, selected, rootOrdinal, localOrdinal,
+													receive);
+										}
+										addTyped(projected, weight, selected, rootOrdinal, localOrdinal);
 										localOrdinal = Math.addExact(localOrdinal, 1L);
 									} else {
 										NativeGroupTable table = tables[index];
@@ -1275,6 +1292,9 @@ final class LmdbNativePackedMorsels {
 					}
 					if (!execution.stopped())
 						completed.increment();
+				}
+				if (partials != null && !execution.stopped()) {
+					partials.flush(receive);
 				}
 				if (page != null && page.rows != 0 && !execution.stopped()) {
 					if (execution.emit(page))
@@ -1379,18 +1399,14 @@ final class LmdbNativePackedMorsels {
 			}
 		}
 
-		private synchronized void addTyped(NativeFactorProjections input, int projection, RowState projected,
-				long rootOrdinal, long localOrdinal) {
-			long weight = aggregate.weight(input, projection, projected);
-			if (aggregate.marginal)
-				typedGroups.addOrderedProjected(projected, weight, aggregate.updates[projection], rootOrdinal,
-						localOrdinal);
-			else
-				typedGroups.addOrdered(projected, weight, rootOrdinal, localOrdinal);
+		private synchronized void addTyped(RowState input, long weight, int[] selected, long root, long local) {
+			typedGroups.addExchangedEvents(input, weight, selected, root, local, aggregate.exchange);
 		}
 
-		private synchronized void addScalar(RowState input, long rootOrdinal, long localOrdinal) {
-			typedGroups.addOrdered(input, 1L, rootOrdinal, localOrdinal);
+		private synchronized void addTypedPartials(long[] key, long root, long local, NativeReducerExchange layout,
+				long[] totals) {
+			typedGroups.addExchangedPartials(key, root, local, layout, totals);
+			compactPartials++;
 		}
 
 		void recycle(Page page) {
@@ -1466,6 +1482,9 @@ final class LmdbNativePackedMorsels {
 			if (started) {
 				long count = completed.sum();
 				MORSELS.addAndGet(count);
+				if (aggregateCompleted && failure == null && compactPartials > 0L) {
+					NativeExecutionPhaseEvent.mark("aggregate-additive-exchange", parent.cancellation, "COMPLETED");
+				}
 				if (explainTarget != null) {
 					LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedMorselsActual", count);
 					LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedWorkersActual", sources.length);
@@ -1477,6 +1496,8 @@ final class LmdbNativePackedMorsels {
 						if (compactGroups != null) {
 							LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedAggregateBatchesActual",
 									compactBatches);
+						}
+						if (compactPartials > 0L) {
 							LmdbNativeExplain.setRuntimeMetric(explainTarget, "nativePackedAggregatePartialsActual",
 									compactPartials);
 						}

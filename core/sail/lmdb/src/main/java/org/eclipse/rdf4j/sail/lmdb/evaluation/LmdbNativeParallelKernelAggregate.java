@@ -1094,23 +1094,19 @@ final class LmdbNativeParallelKernelAggregate {
 	/** One bounded event sink, shared only at batch publication; workers retain their own scan/expression state. */
 	private static final class OrderedCollector implements AutoCloseable {
 		private final OrderedInput input;
-		private final RowState row;
 		private final NativeTypedGroupStore groups;
+		private final NativeReducerExchange reducerExchange;
+		private long partials;
 
-		OrderedCollector(OrderedInput input, Aggregate aggregate, RowState owner, NativeGroupIteration emitter) {
+		OrderedCollector(OrderedInput input, Aggregate aggregate, RowState row, NativeGroupIteration emitter) {
 			this.input = input;
-			this.row = new RowState(emitter.source, emitter.layout, emitter.base, emitter.explainTarget,
-					emitter.cancellation);
-			row.memoryScope = owner.memoryScope;
-			if (!NativeRowSeeder.seed(row.slots, emitter.layout, emitter.base, emitter.source)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("ordered-worker-seed-unavailable");
-			}
-			row.recomputeBoundMask();
+			reducerExchange = new NativeReducerExchange(input.groups, input.specs);
 			groups = new NativeTypedGroupStore(input.groups, input.specs, emitter.aggContext, row, aggregate,
 					emitter.aggContext.encounterOrderChanging, false);
 		}
 
-		synchronized void add(long[] buffer, int offset, long rootOrdinal, long localOrdinal) {
+		void add(RowState row, long[] buffer, int offset, long root, long local,
+				NativeReducerExchange.Accumulator accumulator) {
 			row.cancellation.check();
 			int mark = row.mark();
 			try {
@@ -1121,20 +1117,38 @@ final class LmdbNativeParallelKernelAggregate {
 						throw new QueryEvaluationException("Inconsistent aggregate worker input");
 					}
 				}
-				groups.addOrdered(row, 1L, rootOrdinal, localOrdinal);
+				if (accumulator != null) {
+					accumulator.add(row, 1L, null, root, local, this::acceptPartials);
+				}
+				acceptEvents(row, root, local);
+			} finally {
+				row.rollback(mark);
+			}
+		}
+
+		private synchronized void acceptEvents(RowState row, long root, long local) {
+			try {
+				groups.addExchangedEvents(row, 1L, null, root, local, reducerExchange);
 			} catch (LmdbNativeKernelPartitions.ParallelKernelDecline
 					| KernelRuntime.AllocationDeniedException decline) {
 				if (isMemoryRefusal(decline)) {
 					throw new MemoryRefusal(decline, false);
 				}
 				throw decline;
-			} finally {
-				row.rollback(mark);
 			}
 		}
 
+		private synchronized void acceptPartials(long[] key, long root, long local, NativeReducerExchange layout,
+				long[] totals) {
+			groups.addExchangedPartials(key, root, local, layout, totals);
+			partials++;
+		}
+
 		List<BindingSet> finish(NativeGroupIteration emitter) {
-			return NativeReplayBindingList.copyCompleted(groups.cursor(emitter), emitter, groups.ledger(), false);
+			List<BindingSet> results = NativeReplayBindingList.copyCompleted(groups.cursor(emitter), emitter,
+					groups.ledger(), false);
+			LmdbNativeExplain.setRuntimeMetric(emitter.explainTarget, EXCHANGE_ROWS_METRIC, partials);
+			return results;
 		}
 
 		@Override
@@ -2339,6 +2353,12 @@ final class LmdbNativeParallelKernelAggregate {
 				scanner = new LmdbNativeKernelScanner(workerRow, bindings.scanSites);
 			}
 			long[] buffer = new long[PartialMemory.bufferLength(stride)];
+			NativeReducerExchange.Accumulator accumulator = null;
+			if (collector != null) {
+				memory.reserve(NativeReducerExchange.workerBytes(collector.input.groups.length,
+						collector.input.specs.length));
+				accumulator = collector.reducerExchange.worker();
+			}
 			boolean initial = true;
 			while (failure.get() == null) {
 				// One queue item is a flattened page/root window, a key-domain window, or one planned scan range. A
@@ -2457,7 +2477,8 @@ final class LmdbNativeParallelKernelAggregate {
 							if (collector != null) {
 								for (int r = 0; r < filled; r++) {
 									cancellationPoll.run();
-									collector.add(buffer, r * stride, rootOrdinal, localOrdinal);
+									collector.add(workerRow, buffer, r * stride, rootOrdinal, localOrdinal,
+											accumulator);
 									localOrdinal = Math.addExact(localOrdinal, 1L);
 								}
 							} else if (completeRanges) {
@@ -2520,6 +2541,9 @@ final class LmdbNativeParallelKernelAggregate {
 						}
 					}
 				}
+			}
+			if (accumulator != null && !peerStop.get()) {
+				accumulator.flush(collector::acceptPartials);
 			}
 			if (batch != null && !completeRanges && !batch.groups.isEmpty()) {
 				exchange.publish(batch, cancellationPoll);

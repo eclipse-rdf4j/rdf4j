@@ -429,6 +429,30 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void exchangesCompactCountsBesideDistinctAndOrderedChannels(@TempDir Path recordingDirectory)
+			throws Exception {
+		String query = "SELECT ?s (COUNT(*) AS ?n) (COUNT(?q) AS ?nq) (COUNT(DISTINCT ?p) AS ?np) "
+				+ "(GROUP_CONCAT(DISTINCT STR(?v); SEPARATOR=\"|\") AS ?text) WHERE { "
+				+ STAR + " ?s ex:v ?v . } GROUP BY ?s";
+		String event = "org.eclipse.rdf4j.lmdb.NativeExecutionPhase";
+		Path path = recordingDirectory.resolve("packed-mixed-exchange.jfr");
+		try (Recording recording = new Recording()) {
+			recording.enable(event).withThreshold(Duration.ZERO);
+			recording.start();
+			assertSameBag(query, "packedFtreeAggregate(parallel)", null);
+			recording.stop();
+			recording.dump(path);
+		}
+		assertTrue(
+				RecordingFile.readAllEvents(path)
+						.stream()
+						.anyMatch(recorded -> event.equals(recorded.getEventType().getName())
+								&& "aggregate-additive-exchange".equals(recorded.getString("phase"))
+								&& "COMPLETED".equals(recorded.getString("outcome"))),
+				"The mixed reducer must exchange compact additive contributions");
+	}
+
+	@Test
 	void orderedConcatReplaysDuplicatedOuterFactorsBeforeVaryingInnerTerms() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory values = connection.getValueFactory();

@@ -253,16 +253,63 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	void add(RowState row, long weight, int[] selected) {
 		long ordinal = nextOrdinal;
 		nextOrdinal = Math.addExact(nextOrdinal, 1L);
-		addOrdered(row, weight, selected, ordinal, 0L, -1, true);
+		addOrdered(row, weight, selected, ordinal, 0L, -1, true, null);
 	}
 
 	/** The pair is the logical root window followed by the emission position within that window. */
 	void addOrdered(RowState row, long weight, long rootOrdinal, long localOrdinal) {
-		addOrdered(row, weight, null, rootOrdinal, localOrdinal, -1, false);
+		addOrdered(row, weight, null, rootOrdinal, localOrdinal, -1, false, null);
 	}
 
 	void addOrderedProjected(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal) {
-		addOrdered(row, weight, selected, rootOrdinal, localOrdinal, -1, false);
+		addOrdered(row, weight, selected, rootOrdinal, localOrdinal, -1, false, null);
+	}
+
+	/** Worker-summarized additive lanes arrive separately from membership and ordered term events. */
+	void addExchangedEvents(RowState row, long weight, int[] selected, long root, long local,
+			NativeReducerExchange exchange) {
+		addOrdered(row, weight, selected, root, local, -1, false, exchange);
+	}
+
+	void addExchangedPartials(long[] key, long root, long local, NativeReducerExchange exchange,
+			long[] totals) {
+		checkWritable();
+		try {
+			check();
+			preparePartialKey(key, root, local);
+			for (int channel = 0; channel < specs.length; channel++) {
+				poll();
+				int offset = exchange.offset(channel);
+				if (offset >= 0) {
+					long items = specs[channel].reducer.exchangeAdditiveLongs() == 2 ? totals[offset + 1] : 0L;
+					appendAdditive(channel, totals[offset], items);
+				}
+			}
+		} catch (IOException failure) {
+			fail(new UncheckedIOException(failure));
+		} catch (RuntimeException | Error failure) {
+			fail(failure);
+		}
+	}
+
+	private void preparePartialKey(long[] key, long root, long local) {
+		Arrays.fill(scratch, 0L);
+		for (int index = 0; index < groups.length; index++) {
+			long original = boundValue(key[index]);
+			scratch[index] = canonical(original);
+			scratch[originalOffset + index] = original;
+		}
+		scratch[ordinalOffset] = root;
+		scratch[ordinalOffset + 1] = local;
+	}
+
+	private void appendAdditive(int channel, long delta, long items) throws IOException {
+		if (delta != 0L || items != 0L) {
+			scratch[tagOffset] = -(channel + 1L);
+			scratch[valueOffset] = delta;
+			scratch[weightOffset] = items;
+			membership.add(scratch, scratch[ordinalOffset]);
+		}
 	}
 
 	/** A structural branch proof establishes a nonempty COUNT argument without materializing its unused values. */
@@ -272,17 +319,14 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		}
 		long ordinal = nextOrdinal;
 		nextOrdinal = Math.addExact(nextOrdinal, 1L);
-		addOrdered(row, weight, selected, ordinal, 0L, index, true);
+		addOrdered(row, weight, selected, ordinal, 0L, index, true, null);
 	}
 
 	private void addOrdered(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal,
-			int provedCount, boolean directInput) {
-		// Peers can enter the shared reducer before the executor publishes the first worker failure.
-		if (terminalFailure != null) {
-			NativeContextClosingIteration.throwFailure(terminalFailure);
-		}
-		if (closed || finished || weight <= 0L) {
-			throw new IllegalStateException("Invalid reducer input or closed grouping store");
+			int provedCount, boolean directInput, NativeReducerExchange exchange) {
+		checkWritable();
+		if (weight <= 0L) {
+			throw new IllegalArgumentException("Nonpositive aggregate weight");
 		}
 		try {
 			check();
@@ -318,7 +362,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					: selected.length); selectedIndex++) {
 				poll();
 				int index = selected == null ? selectedIndex : selected[selectedIndex];
-				if (compactOffsets != null && compactOffsets[index] >= 0) {
+				if (compactOffsets != null && compactOffsets[index] >= 0
+						|| exchange != null && exchange.offset(index) >= 0) {
 					continue;
 				}
 				AggregateSpec spec = specs[index];
@@ -600,11 +645,12 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	private void applyPartial(AggState state, int index, long delta, long items) {
 		if (specs[index].kind == AggKind.COUNT) {
-			state.counts[index] = delta;
-		} else {
-			long separators = items == 0L ? 0L : items - 1L;
-			state.concatLengths[index] = Math.addExact(delta,
-					Math.multiplyExact(separators, specs[index].separatorCodePoints));
+			state.counts[index] = FactorizedTail.addCounts(state.counts[index], delta);
+		} else if (items != 0L) {
+			long separators = state.concatItems[index] == 0L ? items - 1L : items;
+			long length = Math.addExact(delta, Math.multiplyExact(separators, specs[index].separatorCodePoints));
+			state.concatLengths[index] = Math.addExact(state.concatLengths[index], length);
+			state.concatItems[index] = Math.addExact(state.concatItems[index], items);
 		}
 	}
 
@@ -1000,6 +1046,12 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				for (int index = 0; index < specs.length; index++) {
 					int offset = groups.length + compactOffsets[index];
 					long items = specs[index].kind == AggKind.COUNT ? 0L : compactResult[offset + 1];
+					if (specs[index].kind == AggKind.COUNT) {
+						compactState.counts[index] = 0L;
+					} else {
+						compactState.concatLengths[index] = 0L;
+						compactState.concatItems[index] = 0L;
+					}
 					applyPartial(compactState, index, compactResult[offset], items);
 				}
 				resultCount = Math.addExact(resultCount, 1L);
@@ -1033,6 +1085,16 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private void poll() {
 		if ((++ticks & 1023) == 0) {
 			check();
+		}
+	}
+
+	private void checkWritable() {
+		// A peer may acquire the reducer after a worker fails but before the executor stops its tasks.
+		if (terminalFailure != null) {
+			NativeContextClosingIteration.throwFailure(terminalFailure);
+		}
+		if (closed || finished) {
+			throw new IllegalStateException("Grouping input is closed");
 		}
 	}
 

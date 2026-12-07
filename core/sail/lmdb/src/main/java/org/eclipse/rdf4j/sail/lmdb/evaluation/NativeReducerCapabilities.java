@@ -96,6 +96,11 @@ final class NativeReducerCapabilities {
 		};
 	}
 
+	/** Exact additive payloads that do not replace term or mapping membership. */
+	int exchangeAdditiveLongs() {
+		return membership == Membership.NONE ? additiveLongs() : 0;
+	}
+
 	/** A producer that owns the whole group can export the final value without an order-changing merge. */
 	boolean supportsCompletedRange() {
 		return switch (mergeLaw) {
