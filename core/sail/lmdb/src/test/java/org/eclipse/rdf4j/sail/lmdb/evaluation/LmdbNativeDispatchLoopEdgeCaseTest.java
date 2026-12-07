@@ -16,10 +16,14 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.junit.jupiter.api.Assertions.assertAll;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -205,6 +209,181 @@ class LmdbNativeDispatchLoopEdgeCaseTest {
 
 		assertThat(selection.id()).isEqualTo("rival");
 		assertThat(refusedReleases).hasValue(1);
+	}
+
+	@Test
+	void automaticGroupMemoryRefusalTriesMatchingSerialCandidateBeforeCheaperRivals() throws IOException {
+		AtomicInteger parallelReleases = new AtomicInteger();
+		String parallelId = LmdbNativePackedFtree.AGGREGATE_PARALLEL;
+		String serialId = LmdbNativePackedFtree.AGGREGATE_SERIAL;
+		var parallel = candidate(parallelId, 1D, () -> {
+			throw new KernelRuntime.AllocationDeniedException();
+		}, parallelReleases::incrementAndGet);
+		var serial = candidate(serialId, 1_000_000_000D, () -> {
+			assertThat(parallelReleases).hasValue(1);
+			return serialId;
+		}, () -> {
+		});
+		var rival = candidate(LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL, 1D, () -> "rival", () -> {
+		});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP,
+				List.of(groupStrategy(parallel), groupStrategy(serial), groupStrategy(rival)), null)
+						.budgetRefusals(true);
+
+		var selection = loop.dispatch(null);
+
+		assertThat(parallelReleases).hasValue(1);
+		assertThat(selection.id()).isEqualTo(serialId);
+	}
+
+	@Test
+	void physicalGroupMemoryDeclineRestoresTheRowAndKeepsTheInterpretedTier() throws IOException {
+		var point = LmdbNativeDecisionPoint.GROUP_PHYSICAL;
+		var source = new LmdbNativeRowDetachmentTest.FakeStoreSource();
+		var layout = new NativeSlotLayout(Map.of("key", 0), null);
+		layout.freeze(List.of("key"));
+		var row = new RowState(source, layout, EmptyBindingSet.getInstance());
+		row.replaceSlot(0, 17);
+		String parallelId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		String serialId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED;
+		var parallel = candidate(parallelId, 1D, () -> {
+			row.replaceSlot(0, 42);
+			LmdbNativeAttemptMetrics.recordDecline(null, parallelId, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+			return null;
+		}, () -> {
+		});
+		var serial = candidate(serialId, 1D, () -> {
+			assertThat(row.slots[0]).isEqualTo(17);
+			return serialId;
+		}, () -> {
+		});
+		var cheaperCompiled = candidate(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE, 1D,
+				() -> "compiled", () -> {
+				});
+		var loop = new LmdbNativeDispatchLoop<>(point,
+				List.of(strategy(point, parallel), strategy(point, serial), strategy(point, cheaperCompiled)), null)
+						.sharedRow(row)
+						.parallelGroupMemoryRefusals(true);
+
+		var selection = loop.dispatch(null);
+
+		assertThat(selection.id()).isEqualTo(serialId);
+		assertThat(selection.record().reason()).contains("Matching serial strategy", parallelId);
+	}
+
+	@Test
+	void physicalParallelAggregationRetriesTheFullValueSerialPlanBeforeTheTypedTable() throws IOException {
+		var point = LmdbNativeDecisionPoint.GROUP_PHYSICAL;
+		String parallelId = LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION;
+		String typedId = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+		String serialId = typedId + NativeGroupResultCursor.FULL_VALUE_SUFFIX;
+		var typed = candidate(typedId, 100_000D, () -> "typed", () -> {
+		});
+		var parallel = candidate(parallelId, 1D, () -> {
+			throw new KernelRuntime.AllocationDeniedException();
+		}, () -> {
+		});
+		var fullSerial = candidate(serialId, 1_000_000_000D, () -> "full", () -> {
+		});
+		var loop = new LmdbNativeDispatchLoop<>(point,
+				List.of(strategy(point, typed), strategy(point, parallel), strategy(point, fullSerial)), null)
+						.parallelGroupMemoryRefusals(true);
+
+		assertThat(loop.dispatch(null).id()).isEqualTo(serialId);
+	}
+
+	@Test
+	void physicalSerialBudgetRefusalReturnsToTheOtherAdmittedCandidates() throws IOException {
+		var point = LmdbNativeDecisionPoint.GROUP_PHYSICAL;
+		List<String> opened = new ArrayList<>();
+		String parallelId = LmdbNativePackedFtree.AGGREGATE_PARALLEL;
+		String serialId = LmdbNativePackedFtree.AGGREGATE_SERIAL;
+		String rivalId = LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL;
+		var parallel = candidate(parallelId, 1D, () -> {
+			opened.add(parallelId);
+			LmdbNativeAttemptMetrics.recordDecline(null, parallelId, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+			return null;
+		}, () -> {
+		});
+		var serial = candidate(serialId, 1_000_000_000D, () -> {
+			opened.add(serialId);
+			throw new KernelRuntime.AllocationDeniedException();
+		}, () -> {
+		});
+		var rival = candidate(rivalId, 1D, () -> {
+			opened.add(rivalId);
+			return rivalId;
+		}, () -> {
+		});
+		var loop = new LmdbNativeDispatchLoop<>(point,
+				List.of(strategy(point, parallel), strategy(point, serial), strategy(point, rival)), null)
+						.parallelGroupMemoryRefusals(true);
+
+		assertThat(loop.dispatch(null).id()).isEqualTo(rivalId);
+		assertThat(opened).containsExactly(parallelId, serialId, rivalId);
+	}
+
+	@Test
+	void groupCapabilityDeclineReranksNormally() throws IOException {
+		AtomicInteger parallelOpens = new AtomicInteger();
+		String parallelId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL;
+		var parallel = candidate(parallelId, 1D, () -> {
+			parallelOpens.incrementAndGet();
+			LmdbNativeAttemptMetrics.recordDecline(null, parallelId, "COMPILE_PENDING");
+			LmdbNativeAttemptMetrics.recordDecline(new SingletonSet(), parallelId,
+					LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+			return null;
+		}, () -> {
+		});
+		var serial = candidate(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE, 1D, () -> "serial", () -> {
+		});
+		String interpretedId = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		var interpreted = candidate(interpretedId, 2D, () -> "interpreted", () -> {
+		});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP,
+				List.of(groupStrategy(parallel), groupStrategy(serial), groupStrategy(interpreted)), null)
+						.budgetRefusals(true);
+
+		assertThat(loop.dispatch(null).id()).isEqualTo(interpretedId);
+		assertThat(parallelOpens).hasValue(1);
+	}
+
+	@Test
+	void groupMemoryDeclineHonorsExactForcingAndExplicitPreferences() throws IOException {
+		String parallelId = LmdbNativePackedFtree.AGGREGATE_PARALLEL;
+		String serialId = LmdbNativePackedFtree.AGGREGATE_SERIAL;
+		String alternativeId = LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL;
+		AtomicInteger serialOpens = new AtomicInteger();
+		var parallel = candidate(parallelId, 1D, () -> {
+			LmdbNativeAttemptMetrics.recordDecline(null, parallelId, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+			return null;
+		}, () -> {
+		});
+		var serial = candidate(serialId, 1D, () -> {
+			serialOpens.incrementAndGet();
+			return "serial";
+		}, () -> {
+		});
+		var alternative = candidate(alternativeId, 1D, () -> "alternative", () -> {
+		});
+		var loop = new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP,
+				List.of(groupStrategy(parallel), groupStrategy(serial), groupStrategy(alternative)), null)
+						.budgetRefusals(true);
+
+		assertThat(catchThrowable(() -> loop.forcing(parallelId).dispatch(null)))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining(LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+		assertThat(loop.forcing(parallelId + "," + alternativeId).dispatch(null).id()).isEqualTo(alternativeId);
+		assertThat(serialOpens).hasValue(0);
+	}
+
+	private static LmdbNativeStrategy<Void, String> groupStrategy(LmdbNativeCandidate<String> candidate) {
+		return strategy(LmdbNativeDecisionPoint.GROUP, candidate);
+	}
+
+	private static LmdbNativeStrategy<Void, String> strategy(LmdbNativeDecisionPoint point,
+			LmdbNativeCandidate<String> candidate) {
+		return LmdbNativeStrategy.of(point, candidate.id(), context -> LmdbNativeAdmission.of(candidate));
 	}
 
 	@Test
