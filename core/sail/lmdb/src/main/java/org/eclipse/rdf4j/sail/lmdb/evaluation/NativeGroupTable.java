@@ -486,7 +486,7 @@ final class NativeGroupTable implements AutoCloseable {
 				boundedCounts.addChannel(boundedKeys, -1, UNKNOWN, 1L);
 			for (int i : indices) {
 				AggregateSpec spec = aggregates[i];
-				boundedCounts.addChannel(boundedKeys, i, spec.hasInput(row) ? spec.value(row) : UNKNOWN,
+				boundedCounts.addChannel(boundedKeys, i, spec.countStoreInput(row),
 						spec.distinct ? 1L : weight);
 			}
 			return;
@@ -566,9 +566,7 @@ final class NativeGroupTable implements AutoCloseable {
 		for (int i = 0; i < groupSlots.length; i++)
 			boundedKeys[i] = groupValue(row.slots[groupSlots[i]]);
 		for (int i = 0; i < aggregates.length; i++)
-			boundedInputs[i] = aggregates[i].hasInput(row)
-					? aggregates[i].value(row)
-					: UNKNOWN;
+			boundedInputs[i] = aggregates[i].countStoreInput(row);
 		if (groupSlots.length == 1 && aggregates.length == 1 && !aggregates[0].distinct) {
 			boundedCounts.addSingleCount(boundedKeys[0], boundedInputs[0], weight);
 		} else

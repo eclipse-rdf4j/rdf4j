@@ -376,8 +376,22 @@ final class AggregateSpec {
 		if (isWildcardCount()) {
 			return true;
 		}
+		if (kind == AggKind.COUNT && !distinct && slot >= 0) {
+			NativeResultCell summary = row.summaryCell(slot);
+			if (summary != null) {
+				return summary.state() == NativeResultCell.State.BOUND;
+			}
+		}
 		long value = value(row);
 		return value != UNKNOWN && value != NULL_CONTEXT_ID;
+	}
+
+	/** Encodes only eligibility in the count store's ordinary channels. DISTINCT channels still carry term IDs. */
+	long countStoreInput(RowState row) {
+		if (!hasInput(row)) {
+			return UNKNOWN;
+		}
+		return distinct ? value(row) : NULL_CONTEXT_ID;
 	}
 
 	long value(RowState row) {
@@ -1130,10 +1144,10 @@ final class AggState {
 			specs[i].custom.process(row.view, customPredicates[i], customCollectors[i], ctx);
 			return;
 		}
-		long value = specs[i].value(row);
-		if (!specs[i].isWildcardCount() && (value == UNKNOWN || value == NULL_CONTEXT_ID)) {
+		if (!specs[i].hasInput(row)) {
 			return;
 		}
+		long value = specs[i].value(row);
 		int channel = distinctChannels.specChannels[i];
 		if (channel >= 0 && !channelFresh[channel]) {
 			return;
@@ -1257,10 +1271,10 @@ final class AggState {
 				}
 				continue;
 			}
-			long value = specs[i].value(row);
-			if (!specs[i].isWildcardCount() && (value == UNKNOWN || value == NULL_CONTEXT_ID)) {
+			if (!specs[i].hasInput(row)) {
 				continue;
 			}
+			long value = specs[i].value(row);
 			if (distinctChannels.specChannels[i] >= 0) {
 				// identical copies are never fresh for a DISTINCT-gated spec
 				continue;
