@@ -128,19 +128,24 @@ final class NativeAggregateCostQuotes {
 	}
 
 	<T> LmdbNativeStrategyProposal<T> attach(LmdbNativeStrategyProposal<T> proposal, String displayTag) {
-		NativePhysicalWorkQuote legacy = proposal.typedQuote();
+		NativePhysicalWorkQuote inferred = proposal.typedQuote();
+		NativePhysicalWorkQuote legacy = inferred == null ? proposal.directTimingQuote() : inferred;
+		// A producer can decline to certify the physical vector. In that case the proposal's existing
+		// execution-profile quote is still the fallback; the inferred row interval is only a last estimate.
+		if (proposal.costQuote() != null) {
+			legacy = new NativePhysicalWorkQuote(proposal.costQuote(), legacy.workEvidence());
+		}
 		NativeAggregatePhysicalPlan actual = proposal.aggregatePhysicalPlan();
 		proposal.observeAggregateOpening(NativeAggregateExecutionEvent.describe(owner, displayTag, actual));
-		// A proposal whose static work is unknown quotes a direct-timing placeholder whose only missing proof is
-		// the absence of a physical work quote. The physical quote built here is that quote, so the placeholder's
-		// reason is not a refusal to conserve; a genuine legacy refusal (mapped origin, declined producer) is.
-		PhysicalQuote quoted = physicalQuote(proposal.tag,
-				legacy == null ? proposal.directTimingQuote() : legacy, actual, legacy == null);
+		// The placeholder's missing proof is supplied by the complete physical quote here. An existing
+		// missing proof such as an unquoted mapped origin still belongs to the recipe.
+		PhysicalQuote quoted = physicalQuote(proposal.tag, legacy, actual, inferred == null);
 		NativePhysicalWorkQuote physical = quoted == null ? null : quoted.estimate();
 		if (quoted != null && quoted.coldAnchor() != null) {
 			proposal.withColdAnchor(quoted.coldAnchor());
 		}
-		NativePhysicalWorkQuote estimate = physical == null ? legacy : physical;
+		NativePhysicalWorkQuote estimate = physical != null ? physical
+				: inferred != null || proposal.costQuote() != null ? legacy : null;
 		String representation = physicalRepresentation(actual);
 		if (representation != null) {
 			if (estimate == null) {
