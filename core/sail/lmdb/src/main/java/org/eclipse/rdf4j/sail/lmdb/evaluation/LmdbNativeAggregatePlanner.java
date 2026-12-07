@@ -260,7 +260,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** HAVING changes the row observer, while the same native child still owns its physical alternatives. */
-	private record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator,
+	record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator,
 			ValueExpr condition, Set<String> inputs, Predicate<BindingSet> predicate)
 			implements NativeResultStep, LmdbNativePhysicalPlan {
 
@@ -274,13 +274,25 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 					predicate);
 		}
 
+		Set<String> rankedInputs() {
+			return predicate == null ? null : NativeRootPipeline.rankedScalarInputs(condition);
+		}
+
+		NativeHavingStep withRankInput(QueryEvaluationStep child) {
+			return new NativeHavingStep(child, bindings -> new FilteringIteration(child.evaluate(bindings), predicate),
+					condition, inputs, predicate);
+		}
+
+		boolean acceptsRankRow(NativeResultRow row) {
+			return predicate.test(row.rdfBindings(inputs));
+		}
+
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
 			if (predicate == null) {
 				return NativeResultSteps.open(evaluator, bindings);
 			}
-			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings),
-					row -> predicate.test(row.rdfBindings(inputs)));
+			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings), this::acceptsRankRow);
 		}
 
 		@Override

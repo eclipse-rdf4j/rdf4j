@@ -504,28 +504,30 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		if (ranked != null) {
 			var comparator = new ValueComparator(queryExecutionPolicy());
 			comparator.setStrict(strictCompare);
-			NativeResultTopK ranker = NativeResultTopK.tryCreate((SyntheticValueSource) evalSource,
-					nativeIteration.cancellation, nativeIteration.resultLedger(), ranked.retained(), ranked.ascending(),
-					comparator, "grouped TopK");
+			var synthetic = (SyntheticValueSource) evalSource;
+			NativeResultTopK ranker = NativeResultTopK.tryCreate(synthetic, nativeIteration.cancellation,
+					nativeIteration.resultLedger(), ranked.retained(), ranked.order().ascending(), comparator,
+					"physical grouped TopK");
 			if (ranker == null) {
 				iteration.close();
 				return ranked.fallback().evaluate(bindings);
 			}
-			nativeIteration.rankedOutput = new NativeGroupIteration.RankedOutput(ranker, ranked.names(),
-					ranked.offset());
+			nativeIteration.rankedOutput = new NativeGroupIteration.RankedOutput(ranker, ranked.order(),
+					synthetic.executionContext(), ranked.offset());
 			nativeIteration.ownResultResource(ranker);
 		}
 		return applyScopedHaving(iteration, evalSource, havingDescriptor);
 	}
 
-	private record RankedOrder(String[] names, boolean[] ascending, int offset, int retained,
+	private record RankedOrder(NativeRootPipeline.GroupRank order, int offset, int retained,
 			QueryEvaluationStep fallback) {
 	}
 
-	/** Ranks finalized group rows inside the ordinary GROUP dispatch when ORDER reads only group output names. */
-	QueryEvaluationStep rankCompletedGroups(String[] names, boolean[] ascending, int offset, int retained,
+	/** Ranks finalized group rows inside the ordinary GROUP dispatch for closed output expressions. */
+	QueryEvaluationStep rankCompletedGroups(NativeRootPipeline.GroupRank rank, int offset, int retained,
 			QueryEvaluationStep fallback) {
-		if (groupSlots.length == 0 || havingCondition != null || requiresPhysicalResults() || hasExclusiveInput()
+		if (groupSlots.length == 0 || (havingCondition != null && rank.filters().isEmpty())
+				|| requiresPhysicalResults() || hasExclusiveInput()
 				|| offset == retained || !SlotPlan.encounterOrderReplaySafe(arg)
 				|| Arrays.stream(aggregates).anyMatch(aggregate -> aggregate.custom != null)) {
 			return null;
@@ -537,12 +539,12 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		for (AggregateSpec aggregate : aggregates) {
 			output.add(aggregate.name);
 		}
-		for (String name : names) {
+		for (String name : rank.inputs()) {
 			if (!output.contains(name)) {
 				return null;
 			}
 		}
-		RankedOrder order = new RankedOrder(names.clone(), ascending.clone(), offset, retained, fallback);
+		RankedOrder order = new RankedOrder(rank, offset, retained, fallback);
 		return bindings -> bindings.isEmpty() && source instanceof SyntheticValueSource
 				&& LmdbNativeProbeDeadline.currentOrNull() == null
 						? evaluate(bindings, null, order)
@@ -907,9 +909,10 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	private NativeGroupIteration resultOwner;
 	RankedOutput rankedOutput;
 
-	record RankedOutput(NativeResultTopK ranker, String[] names, int offset) {
+	record RankedOutput(NativeResultTopK ranker, NativeRootPipeline.GroupRank order, NativeExecutionContext execution,
+			int offset) {
 		void add(NativeResultRow row) {
-			ranker.add(row, names);
+			order.add(ranker, row, execution);
 		}
 
 		List<BindingSet> finish() {

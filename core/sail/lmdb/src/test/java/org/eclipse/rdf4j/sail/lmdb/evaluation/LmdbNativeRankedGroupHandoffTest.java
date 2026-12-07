@@ -45,12 +45,51 @@ class LmdbNativeRankedGroupHandoffTest {
 		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED);
 	}
 
+	@Test
+	void forcedInterpretedKernelHandsOffThroughHavingAndComputedOrder() throws IOException {
+		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				"HAVING (COUNT(?v) > 1) ORDER BY DESC(?count + 1) ASC(?s)", 682);
+	}
+
+	@Test
+	void forcedOrderedGroupsRankComputedKeysWithErrors() throws IOException {
+		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_ORDERED_SINGLE_PATTERN_GROUPS,
+				"ORDER BY ASC(IF(?count = 2, 1 / 0, ?count + 1)) ASC(?s)", 1024);
+	}
+
+	@Test
+	void forcedInterpretedKernelFiltersHavingErrorsBeforeSlicing() throws IOException {
+		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				"HAVING (IF(COUNT(?v) = 1, 1 / 0, true)) ORDER BY DESC(?count) ASC(?s)", 682);
+	}
+
+	@Test
+	void forcedInterpretedKernelKeepsVolatileOrderAfterGroup() throws IOException {
+		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				"ORDER BY DESC(?count + IF(RAND() >= 0, 1, 0)) ASC(?s)", 1024, true);
+	}
+
+	@Test
+	void forcedInterpretedKernelKeepsVolatileHavingAfterGroup() throws IOException {
+		verifyRankedHandoff(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				"HAVING (RAND() >= 0 && COUNT(?v) > 1) ORDER BY DESC(?count) ASC(?s)", 682, true);
+	}
+
 	private void verifyRankedHandoff(String strategy) throws IOException {
+		verifyRankedHandoff(strategy, "ORDER BY DESC(?count) ASC(?s)", 1024);
+	}
+
+	private void verifyRankedHandoff(String strategy, String modifiers, int groupCount) throws IOException {
+		verifyRankedHandoff(strategy, modifiers, groupCount, false);
+	}
+
+	private void verifyRankedHandoff(String strategy, String modifiers, int groupCount, boolean staged)
+			throws IOException {
 		String query = """
 				SELECT (?s AS ?resource) (COUNT(?v) AS ?count) {
 				  ?s <urn:ranked-group:value> ?v
-				} GROUP BY ?s ORDER BY DESC(?count) ASC(?s)
-				""";
+				} GROUP BY ?s
+				""" + modifiers;
 		var repository = new SailRepository(new LmdbStore(directory.resolve("store").toFile(),
 				new LmdbStoreConfig("spoc,psoc,posc,ospc").setNativeEvaluationEnabled(true)
 						.setDirectAdjacencyEnabled(false)));
@@ -71,7 +110,7 @@ class LmdbNativeRankedGroupHandoffTest {
 			connection.commit();
 
 			List<BindingSet> complete = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
-			assertThat(complete).hasSize(1024);
+			assertThat(complete).hasSize(groupCount);
 			System.setProperty(property, "16384");
 			Path trace = directory.resolve("ranked-group.jfr");
 			try (Recording recording = new Recording()) {
@@ -89,9 +128,9 @@ class LmdbNativeRankedGroupHandoffTest {
 			assertThat(events.stream()
 					.filter(event -> event.hasField("strategy") && "OPEN_RETURNED".equals(event.getString("outcome")))
 					.map(event -> event.getString("strategy"))).contains(strategy);
-			// The completed-group archive cannot keep 1,024 rows in its 16 KiB arena, while the rank retains ten
-			// rows and three offset candidates. An archive here always spills in NativeResultReplay.
-			assertThat(events.stream()
+			// The completed-group archive exceeds its 16 KiB arena, while the rank retains ten rows and three
+			// offset candidates. An archive here always spills in NativeResultReplay.
+			var archivePhases = assertThat(events.stream()
 					.filter(event -> event.hasField("phase") && "spill".equals(event.getString("phase")))
 					.filter(event -> event.getStackTrace() != null && event.getStackTrace()
 							.getFrames()
@@ -100,9 +139,12 @@ class LmdbNativeRankedGroupHandoffTest {
 									.getType()
 									.getName()
 									.equals(NativeResultReplay.class.getName())))
-					.map(event -> event.getString("phase")))
-							.as("completed groups must go directly to ranking")
-							.isEmpty();
+					.map(event -> event.getString("phase")));
+			if (staged) {
+				archivePhases.as("effectful expressions must use the staged ranking input").isNotEmpty();
+			} else {
+				archivePhases.as("completed groups must go directly to ranking").isEmpty();
+			}
 		} finally {
 			if (previous == null) {
 				System.clearProperty(property);

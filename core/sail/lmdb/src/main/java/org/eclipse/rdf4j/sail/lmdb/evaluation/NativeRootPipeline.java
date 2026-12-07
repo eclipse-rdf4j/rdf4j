@@ -38,10 +38,13 @@ import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
@@ -49,6 +52,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -206,19 +211,53 @@ final class NativeRootPipeline {
 		OrderKey[] keys = new OrderKey[order.getElements().size()];
 		for (int i = 0; i < keys.length; i++) {
 			OrderElem element = order.getElements().get(i);
-			if (element.getExpr() instanceof FunctionCall functionCall) {
+			ValueExpr expression = element.getExpr();
+			if (expression instanceof FunctionCall functionCall) {
 				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
 				if (function instanceof OrderByHint hint) {
 					throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
 				}
 			}
-			NativeBindingSetValueEvaluator evaluator = NativeBindingSetValueCompiler.compile(element.getExpr(),
-					strategy,
-					context);
-			String variable = element.getExpr() instanceof Var var && !var.hasValue() ? var.getName() : null;
-			keys[i] = new OrderKey(evaluator, element.isAscending(), variable);
+			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
+			if (variable != null) {
+				keys[i] = new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
+						element.isAscending(), variable, Set.of(variable));
+			} else {
+				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
+				ValueExpr pinned = descriptor.pinnedExpr();
+				Set<String> inputs = rankedScalarInputs(pinned);
+				NativeBindingSetValueEvaluator evaluator = inputs == null
+						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
+						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
+				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs);
+			}
 		}
 		return keys;
+	}
+
+	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
+	static Set<String> rankedScalarInputs(ValueExpr pinned) {
+		var safety = QueryEvaluationUtility.querySafetySnapshot(pinned, QueryExecutionPolicy.EXPERIMENTAL);
+		if (!safety.isRepeatable(pinned) || safety.mayRaiseQueryFatalError(pinned)
+				|| NativeTupleFacts.containsQueryScopedState(pinned)) {
+			return null;
+		}
+		class RankedInputs extends VarNameCollector {
+			boolean scalar = true;
+
+			@Override
+			protected void meetSubQueryValueOperator(SubQueryValueOperator node) {
+				scalar = false;
+			}
+
+			@Override
+			public void meetUnsupported(QueryModelNode node) {
+				scalar = false;
+			}
+		}
+		var inputs = new RankedInputs();
+		pinned.visit(inputs);
+		return inputs.scalar ? Set.copyOf(inputs.getVarNames()) : null;
 	}
 
 	static final class PipelineStep implements NativeResultStep, LmdbNativePhysicalPlan {
@@ -297,39 +336,38 @@ final class NativeRootPipeline {
 		}
 
 		QueryEvaluationStep withGroupedInput() {
-			String[] names = new String[keys.length];
-			boolean[] ascending = new boolean[keys.length];
-			for (int index = 0; index < keys.length; index++) {
-				OrderKey key = keys[index];
-				if (key.variable == null) {
-					return this;
-				}
-				names[index] = key.variable;
-				ascending[index] = key.ascending;
-			}
-			QueryEvaluationStep fused = groupedTopK(arg, names, ascending);
+			GroupRank order = GroupRank.create(keys);
+			QueryEvaluationStep fused = order == null ? null : groupedTopK(arg, order);
 			return fused == null ? this
 					: new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, source, fused);
 		}
 
-		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, String[] names, boolean[] ascending) {
+		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, GroupRank order) {
 			if (child instanceof NativeBindingSetProjectionStep projection) {
-				return projection.rewriteOrderPreservingInput(names,
-						candidate -> groupedTopK(candidate, names, ascending));
+				return projection.rewriteOrderPreservingInput(order.inputs(),
+						candidate -> groupedTopK(candidate, order));
 			}
 			if (child instanceof NativeBindingSetExtensionStep extension) {
-				return extension.rewriteOrderPreservingInput(names,
-						candidate -> groupedTopK(candidate, names, ascending));
+				return extension.rewriteOrderPreservingInput(order.inputs(),
+						candidate -> groupedTopK(candidate, order));
+			}
+			if (child instanceof NativeHavingStep having) {
+				Set<String> inputs = having.rankedInputs();
+				return inputs == null ? null : groupedTopK(having.arg(), order.withHaving(having, inputs));
 			}
 			if (!(child instanceof NativeGroupStep group)) {
 				return null;
 			}
 			int first = Math.toIntExact(offset);
 			int capacity = Math.toIntExact(retained);
-			QueryEvaluationStep fallback = new NativeTopKStep(child, keys, strict, policy, offset, limit, retained,
-					source);
-			QueryEvaluationStep ranked = group.rankCompletedGroups(names, ascending, first, capacity, fallback);
-			QueryEvaluationStep adjacency = group.adjacencyTopK(names, ascending, strict, first, capacity,
+			QueryEvaluationStep fallback = new NativeTopKStep(order.withFilters(child), keys, strict, policy,
+					offset, limit, retained, source);
+			QueryEvaluationStep ranked = group.rankCompletedGroups(order, first, capacity, fallback);
+			if (order.variables() == null || !order.filters().isEmpty()) {
+				return ranked;
+			}
+			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict, first,
+					capacity,
 					ranked == null ? fallback : ranked);
 			return adjacency == null ? ranked : adjacency;
 		}
@@ -470,6 +508,64 @@ final class NativeRootPipeline {
 		@Override
 		public String nativePhysicalPlan() {
 			return "NativeTopK(offset=" + offset + ", limit=" + limit + ", keys=" + keys.length + ")";
+		}
+	}
+
+	/** ORDER and HAVING closures whose input names survive every intervening wrapper. */
+	record GroupRank(OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs, String[] inputs,
+			List<NativeHavingStep> filters) {
+		static GroupRank create(OrderKey[] keys) {
+			String[] variables = new String[keys.length];
+			boolean[] ascending = new boolean[keys.length];
+			Set<String> inputs = new HashSet<>();
+			boolean bare = true;
+			for (int index = 0; index < keys.length; index++) {
+				OrderKey key = keys[index];
+				if (key.rankedInputs() == null) {
+					return null;
+				}
+				inputs.addAll(key.rankedInputs());
+				variables[index] = key.variable();
+				ascending[index] = key.ascending();
+				bare &= key.variable() != null;
+			}
+			return new GroupRank(keys, bare ? variables : null, ascending, Set.copyOf(inputs),
+					inputs.toArray(String[]::new), List.of());
+		}
+
+		GroupRank withHaving(NativeHavingStep having, Set<String> filterInputs) {
+			Set<String> required = new HashSet<>(List.of(inputs));
+			required.addAll(filterInputs);
+			List<NativeHavingStep> predicates = new ArrayList<>(filters);
+			predicates.add(having);
+			return new GroupRank(keys, variables, ascending, keyInputs, required.toArray(String[]::new),
+					List.copyOf(predicates));
+		}
+
+		QueryEvaluationStep withFilters(QueryEvaluationStep child) {
+			QueryEvaluationStep result = child;
+			for (NativeHavingStep filter : filters.reversed()) {
+				result = filter.withRankInput(result);
+			}
+			return result;
+		}
+
+		void add(NativeResultTopK ranker, NativeResultRow row, NativeExecutionContext execution) {
+			for (int index = filters.size() - 1; index >= 0; index--) {
+				if (!filters.get(index).acceptsRankRow(row)) {
+					return;
+				}
+			}
+			if (variables != null) {
+				ranker.add(row, variables);
+				return;
+			}
+			BindingSet bindings = row.rdfBindings(keyInputs);
+			var candidate = ranker.candidate();
+			for (int index = 0; index < keys.length; index++) {
+				candidate.term(index, keys[index].value(row, bindings, execution));
+			}
+			ranker.admit(row);
 		}
 	}
 
@@ -964,7 +1060,8 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable) {
+	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable,
+			Set<String> rankedInputs) {
 		private Value value(NativeResultRow row, BindingSet bindings, NativeExecutionContext executionContext) {
 			if (variable == null) {
 				return value(bindings, executionContext);
