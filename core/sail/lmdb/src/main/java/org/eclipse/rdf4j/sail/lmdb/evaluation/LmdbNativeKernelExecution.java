@@ -751,7 +751,7 @@ final class LmdbNativeKernelExecution {
 			parallelAttempt = false;
 			if (parallel != null) {
 				AGG_OPENED.incrementAndGet();
-				AGG_ROWS.addAndGet(parallel.size());
+				AGG_ROWS.addAndGet(NativeResultTopK.inputRows(parallel));
 				LmdbNativeExplain.recordExecutionPath(explainTarget, parallelRoute);
 				if (row.runtimePlan != null) {
 					SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
@@ -808,7 +808,7 @@ final class LmdbNativeKernelExecution {
 			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), true);
 			retainedResults = results;
 			AGG_OPENED.incrementAndGet();
-			AGG_ROWS.addAndGet(results.size());
+			AGG_ROWS.addAndGet(NativeResultTopK.inputRows(results));
 			publishWork = true;
 			publishStructuralOperator(explainTarget, lowered.kernel.requirements);
 			LmdbNativeExplain.recordExecutionPath(explainTarget, pathTag);

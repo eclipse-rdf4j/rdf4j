@@ -3076,35 +3076,35 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			LmdbNativeKernelBindings.AggOut out = layout.outs[i];
 			long raw = rowBuf[offset];
 			offset += LmdbNativeKernelBindings.encodingWidth(out.encoding);
-			switch (out.encoding) {
-			case LmdbNativeKernelBindings.ENC_LONG_COUNT:
-				result.addBinding(out.spec.name,
-						SimpleValueFactory.getInstance().createLiteral(BigInteger.valueOf(raw)));
-				break;
-			case LmdbNativeKernelBindings.ENC_ROW_STATE: {
-				Value value = hooks.rowOutputValue(i, raw);
-				if (value != null) {
-					result.addBinding(out.spec.name, value);
-				}
-				break;
-			}
-			case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC: {
-				Value numeric = hooks.numericOutputValue(i, raw);
-				if (numeric != null) {
-					result.addBinding(out.spec.name, numeric);
-				}
-				break;
-			}
-			default: // ENC_VALUE_ID
-				if (raw != UNKNOWN) {
-					result.addBinding(out.spec.name, source.lazyValue(raw, this.layout.positionMask(out.spec.name)));
-				}
-				break;
+			Value value = kernelAggregateValue(out, i, raw, hooks);
+			if (value != null) {
+				result.addBinding(out.spec.name, value);
 			}
 		}
 		cancellation.check();
 		LmdbNativeProbeDeadline.poll(0);
 		return result;
+	}
+
+	Value kernelGroupOrderValue(long[] packed, int column, LmdbNativeKernelBindings.KernelGroupLayout group,
+			LmdbNativeKernelHooks hooks) {
+		long raw = packed[column];
+		if (column < group.groupEngineSlots.length) {
+			int slot = group.groupEngineSlots[column];
+			return raw == UNKNOWN || raw == NULL_CONTEXT_ID ? null : source.lazyValue(raw, layout.positionMask(slot));
+		}
+		int output = column - group.groupEngineSlots.length;
+		return kernelAggregateValue(group.outs[output], output, raw, hooks);
+	}
+
+	private Value kernelAggregateValue(LmdbNativeKernelBindings.AggOut out, int output, long raw,
+			LmdbNativeKernelHooks hooks) {
+		return switch (out.encoding) {
+		case LmdbNativeKernelBindings.ENC_LONG_COUNT -> AggContext.integerLiteral(raw);
+		case LmdbNativeKernelBindings.ENC_ROW_STATE -> hooks.rowOutputValue(output, raw);
+		case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC -> hooks.numericOutputValue(output, raw);
+		default -> raw == UNKNOWN ? null : source.lazyValue(raw, layout.positionMask(out.spec.name));
+		};
 	}
 
 	/** Render already-final COUNT channels; do not recreate DISTINCT sets to pass through AggState.count(). */

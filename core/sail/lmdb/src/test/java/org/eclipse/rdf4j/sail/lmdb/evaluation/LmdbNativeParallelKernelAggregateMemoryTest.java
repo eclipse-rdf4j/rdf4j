@@ -20,6 +20,7 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -618,6 +619,42 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		}
 		assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
 				.contains("packed-group-top-k");
+	}
+
+	@Test
+	void parallelRankingConsumesFinalizedNumericAndSampleGroups() throws IOException {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(16_000_000L, 16_000_000L);
+		var trace = dataDir.toPath().resolve("rdf-top-k.jfr");
+		try (ExecutorService workers = Executors.newFixedThreadPool(2); Recording recording = new Recording()) {
+			List<BindingSet> all = runSyntheticGroups(manager, workers, 128, false, OutputMods.none(), 1, null, 8,
+					false, AggKind.SUM, AggKind.SAMPLE);
+			assertThat(all).hasSize(128);
+			List<BindingSet> expected = all.stream()
+					.sorted(Comparator.<BindingSet>comparingLong(row -> ((Literal) row.getValue("sum")).longValue())
+							.reversed()
+							.thenComparing(row -> row.getValue("group").stringValue()))
+					.skip(3)
+					.limit(7)
+					.toList();
+			var order = new OutputMods(new int[] { 2, 0 }, new boolean[] { true, false }, true, 7L, 3L);
+			recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+			recording.start();
+			List<BindingSet> actual = runSyntheticGroups(manager, workers, 128, false, order, 1, null, 8, false,
+					AggKind.SUM, AggKind.SAMPLE);
+			assertThat(actual).extracting(row -> List.of(row.getValue("group"), row.getValue("count"), row.getValue("sum")))
+					.containsExactlyElementsOf(expected.stream()
+							.map(row -> List.of(row.getValue("group"), row.getValue("count"), row.getValue("sum")))
+							.toList());
+			assertThat(actual).allSatisfy(row -> assertThat(((Literal) row.getValue("sample")).intValue())
+					.isBetween(1, 8));
+			recording.stop();
+			recording.dump(trace);
+			assertThat(manager.usedBytes()).isZero();
+		}
+		assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
+				.contains("rdf-group-top-k");
 	}
 
 	@Test

@@ -1613,7 +1613,8 @@ final class LmdbNativeParallelKernelAggregate {
 		NativeReplayBindingList.BindingRows rows(KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
 				NativeGroupIteration emitter) {
 			if (aggregate.mods.orderKeys != null) {
-				if (aggregate.mods.limit >= 0L) {
+				if (aggregate.mods.limit >= 0L && KernelOrderSink.fitsTopK(width,
+						NativeSliceMath.limitPlusOffset(aggregate.mods.limit, aggregate.mods.offset))) {
 					return rankedRows(layout, hooks, emitter);
 				}
 				if (count > Integer.MAX_VALUE / width) {
@@ -2017,8 +2018,17 @@ final class LmdbNativeParallelKernelAggregate {
 	private static NativeReplayBindingList.BindingRows orderedGroups(PartitionedGroups total,
 			Aggregate aggregate, KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
 			NativeGroupIteration emitter, Runnable cancellationPoll, DistinctPhase distinct) {
-		if (aggregate.mods.limit >= 0L && !needsGroupValueOrdinals(aggregate)) {
-			return rankMergedGroups(total, aggregate, layout, hooks, emitter, cancellationPoll, distinct);
+		if (aggregate.mods.limit >= 0L) {
+			if (!needsGroupValueOrdinals(aggregate) && KernelOrderSink.fitsTopK(
+					layout.groupEngineSlots.length + layout.outs.length,
+					NativeSliceMath.limitPlusOffset(aggregate.mods.limit, aggregate.mods.offset))) {
+				return rankMergedGroups(total, aggregate, layout, hooks, emitter, cancellationPoll, distinct);
+			}
+			NativeReplayBindingList.BindingRows ranked = rankMergedRdfGroups(total, aggregate, layout, hooks,
+					emitter, cancellationPoll, distinct);
+			if (ranked != null) {
+				return ranked;
+			}
 		}
 		int stride = layout.groupEngineSlots.length + layout.outs.length;
 		long elements = total.size * Math.max(stride, 1);
@@ -2079,11 +2089,96 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 	}
 
+	private static NativeReplayBindingList.BindingRows rankMergedRdfGroups(PartitionedGroups total,
+			Aggregate aggregate, KernelGroupLayout layout, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
+			Runnable cancellationPoll, DistinctPhase distinct) {
+		OutputMods mods = aggregate.mods;
+		long capacity = Math.min(total.size, NativeSliceMath.limitPlusOffset(mods.limit, mods.offset));
+		if (!(emitter.source instanceof SyntheticValueSource source) || capacity > Integer.MAX_VALUE) {
+			return null;
+		}
+		boolean[] ascending = new boolean[mods.orderKeys.length];
+		for (int index = 0; index < ascending.length; index++) {
+			ascending[index] = mods.descending == null || !mods.descending[index];
+		}
+		var ledger = total.row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		NativeResultTopK rank = NativeResultTopK.tryCreate(source, emitter.cancellation, ledger, (int) capacity,
+				ascending, emitter.aggContext.comparator, "parallel grouped RDF top-K");
+		if (rank == null) {
+			return null;
+		}
+		try (var sort = NativeExecutionPhaseEvent.start("sort", emitter.cancellation);
+				var phase = NativeExecutionPhaseEvent.start("rdf-group-top-k", emitter.cancellation)) {
+			int stride = layout.groupEngineSlots.length + layout.outs.length;
+			total.outputMemory.reserveArray(stride, Long.BYTES);
+			long[] scratch = new long[stride];
+			var schema = emitter.physicalSchema();
+			Supplier<NativeResultRow> render = () -> NativeResultRow.fromBindingSet(schema,
+					emitter.kernelGroupRow(scratch, 0, layout, hooks));
+			PartialGroupCursor groups = new PartialGroupCursor(total);
+			long ordinal = 0L;
+			Map.Entry<LongsKey, Partial> entry;
+			while ((entry = groups.next()) != null) {
+				Partial group = entry.getValue();
+				if (passesHaving(group, aggregate)) {
+					packGroup(entry.getKey(), group, aggregate, scratch, 0, 0, true, hooks, cancellationPoll,
+							distinct);
+					var candidate = rank.candidate();
+					for (int index = 0; index < mods.orderKeys.length; index++) {
+						int column = mods.orderKeys[index];
+						if (mods.valueOrder) {
+							candidate.term(index, emitter.kernelGroupOrderValue(scratch, column, layout, hooks));
+						} else {
+							long raw = usesGroupOrdinal(layout, column) ? ordinal : scratch[column];
+							candidate.integer(index, raw ^ Long.MIN_VALUE);
+						}
+					}
+					rank.admitRendered(render);
+					ordinal++;
+				}
+				groups.remove(entry, cancellationPoll);
+			}
+			distinct.complete();
+			distinct.close();
+			List<BindingSet> rows = rank.bindings((int) Math.min(mods.offset, capacity));
+			phase.complete();
+			sort.complete();
+			return new NativeReplayBindingList.BindingRows() {
+				private int next;
+
+				@Override
+				public BindingSet next() {
+					cancellationPoll.run();
+					return next < rows.size() ? rows.get(next++) : null;
+				}
+
+				@Override
+				public void close() {
+					rank.close();
+				}
+			};
+		} catch (RuntimeException | Error failure) {
+			KernelRuntime.closeResource(rank, failure);
+			throw failure;
+		}
+	}
+
+	private static boolean usesGroupOrdinal(KernelGroupLayout layout, int column) {
+		int output = column - layout.groupEngineSlots.length;
+		if (output < 0) {
+			return false;
+		}
+		int encoding = layout.outs[output].encoding;
+		return encoding == LmdbNativeKernelBindings.ENC_EXACT_NUMERIC
+				|| encoding == LmdbNativeKernelBindings.ENC_ROW_STATE;
+	}
+
 	private static final class PackedGroupRank implements AutoCloseable {
 		private final KernelOrderSink sink;
 		private final long[] scratch;
 		private final LmdbNativeKernelHooks hooks;
 		private final NativeGroupIteration emitter;
+		private final NativeExecutionPhaseEvent.Span sort;
 		private final NativeExecutionPhaseEvent.Span phase;
 		private boolean transferred;
 
@@ -2097,12 +2192,14 @@ final class LmdbNativeParallelKernelAggregate {
 			this.emitter = emitter;
 			this.sink = new KernelOrderSink(stride, mods.orderKeys, mods.descending, mods.valueOrder ? hooks : null,
 					LmdbNativeProbeDeadline.currentKernelCancellation(emitter.cancellation), mods.offset, mods.limit);
+			this.sort = NativeExecutionPhaseEvent.start("sort", emitter.cancellation);
 			this.phase = NativeExecutionPhaseEvent.start("packed-group-top-k", emitter.cancellation);
 		}
 
 		NativeReplayBindingList.BindingRows finish(KernelGroupLayout layout) {
-			sink.finish();
+			sink.finishWithinSort();
 			phase.complete();
+			sort.complete();
 			var results = new NativeReplayBindingList.BindingRows() {
 				@Override
 				public BindingSet next() {
@@ -2120,8 +2217,8 @@ final class LmdbNativeParallelKernelAggregate {
 
 		@Override
 		public void close() {
-			try {
-				phase.close();
+			try (sort; phase) {
+				// Close phase spans before releasing the ordering workspace.
 			} finally {
 				if (!transferred) {
 					sink.close();

@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.AbstractList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -77,20 +78,28 @@ final class NativeResultTopK implements AutoCloseable {
 			NativeResultCell cell = row.cell(columns[index]);
 			candidate.term(index, cell.state() == NativeResultCell.State.BOUND ? cell.value() : null);
 		}
-		admitPrepared(row);
+		admitPrepared(row, null);
 	}
 
 	synchronized void admit(NativeResultRow row) {
 		checkMutable();
-		admitPrepared(row);
+		admitPrepared(row, null);
 	}
 
-	private void admitPrepared(NativeResultRow row) {
+	synchronized void admitRendered(Supplier<NativeResultRow> render) {
+		checkMutable();
+		admitPrepared(null, render);
+	}
+
+	private void admitPrepared(NativeResultRow row, Supplier<NativeResultRow> render) {
 		LmdbNativeProbeDeadline.poll((int) inputRows);
 		inputRows++;
 		var admitted = selection.admit();
 		if (admitted == null) {
 			return;
+		}
+		if (render != null) {
+			row = render.get();
 		}
 		long bytes = retainedBytes(row, admitted);
 		long evicted = selection.releaseEvictedPayload();

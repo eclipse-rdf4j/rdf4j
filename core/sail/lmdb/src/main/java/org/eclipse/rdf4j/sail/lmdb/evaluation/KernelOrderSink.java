@@ -128,10 +128,17 @@ public final class KernelOrderSink implements AutoCloseable {
 		return capacity > maxBytes / rowBytes ? maxBytes : capacity * rowBytes;
 	}
 
+	static boolean fitsTopK(int stride, long capacity) {
+		return fitsTopK(stride, capacity, NativeSpillSort.configuredMaxBytes());
+	}
+
+	private static boolean fitsTopK(int stride, long capacity, long bytes) {
+		return capacity <= Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), bytes / topKBytesPerRow(stride));
+	}
+
 	private void initialize() {
 		long cap = limit < 0 ? Long.MAX_VALUE : NativeSliceMath.limitPlusOffset(limit, offset);
-		long maxTop = Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), maxBytes / topKBytesPerRow(stride));
-		if (limit >= 0 && cap <= maxTop) {
+		if (limit >= 0 && fitsTopK(stride, cap, maxBytes)) {
 			top = new NativeTopKBuffer(stride, (int) cap, comparator);
 			if (cancellation != null) {
 				top.buffer.cancellationPoll(() -> KernelRuntime.checkCancelled(cancellation));
@@ -145,13 +152,21 @@ public final class KernelOrderSink implements AutoCloseable {
 	}
 
 	public void finish() {
+		finish(false);
+	}
+
+	void finishWithinSort() {
+		finish(true);
+	}
+
+	private void finish(boolean withinSort) {
 		if (closed || finished)
 			return;
 		try {
 			KernelRuntime.checkCancelled(cancellation);
 			finished = true;
 			if (top != null)
-				result = top.buffer.sortedRows(comparator);
+				result = withinSort ? top.buffer.sortedRowsWithinSort(comparator) : top.buffer.sortedRows(comparator);
 			else if (spill != null)
 				result = spill.sortedRows();
 			scratch = new long[stride];

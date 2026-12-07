@@ -620,14 +620,16 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public int compareOutputValues(long left, long right, int column) {
-		if (completedAggregateValues != null && column >= groupLayout.groupEngineSlots.length) {
+		if (groupLayout != null && column >= groupLayout.groupEngineSlots.length) {
 			int output = column - groupLayout.groupEngineSlots.length;
-			int encoding = groupLayout.outs[output].encoding;
-			if (encoding == LmdbNativeKernelBindings.ENC_ROW_STATE
-					|| encoding == LmdbNativeKernelBindings.ENC_EXACT_NUMERIC) {
-				return comparator.compare(completedAggregateValues.valueOf(left),
-						completedAggregateValues.valueOf(right));
-			}
+			return switch (groupLayout.outs[output].encoding) {
+			case LmdbNativeKernelBindings.ENC_LONG_COUNT -> Long.compare(left, right);
+			case LmdbNativeKernelBindings.ENC_ROW_STATE ->
+					comparator.compare(rowOutputValue(output, left), rowOutputValue(output, right));
+			case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC ->
+					comparator.compare(numericOutputValue(output, left), numericOutputValue(output, right));
+			default -> KernelHooks.super.compareOutputValues(left, right, column);
+			};
 		}
 		return KernelHooks.super.compareOutputValues(left, right, column);
 	}
