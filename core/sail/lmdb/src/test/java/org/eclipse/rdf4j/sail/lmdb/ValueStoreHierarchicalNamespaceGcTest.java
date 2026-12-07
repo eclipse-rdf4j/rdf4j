@@ -129,6 +129,27 @@ class ValueStoreHierarchicalNamespaceGcTest {
 	}
 
 	@Test
+	void splitBelowANonRootNodeKeepsTheParentCount() throws IOException {
+		// The second IRI splits below the root and creates http://e.org/a/; the third splits b1/c/ below that node,
+		// which moves the child rather than adding one to http://e.org/a/.
+		List<IRI> iris = List.of(Values.iri("http://e.org/a/b1/c/x"), Values.iri("http://e.org/a/b2/c/x"),
+				Values.iri("http://e.org/a/b1/d/x"));
+		ValueStore store = open();
+		try {
+			store.startTransaction(true);
+			List<Long> ids = new ArrayList<>();
+			for (IRI iri : iris) {
+				ids.add(store.storeValue(iri));
+			}
+			store.commit();
+			collect(store, ids);
+		} finally {
+			store.close();
+		}
+		assertThat(namespaceEdges()).as("deleting every IRI empties the tree").isZero();
+	}
+
+	@Test
 	void namespacesCanBeStoredAgainAfterCollection() throws IOException {
 		IRI a = Values.iri(A);
 		IRI b = Values.iri(B);

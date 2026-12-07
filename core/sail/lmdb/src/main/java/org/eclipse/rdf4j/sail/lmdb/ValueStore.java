@@ -17187,8 +17187,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							text.length);
 					long middle = takeNamespaceId(ids, nextId++);
 					deleteNamespaceEdge(stack, writeTxn, parent, edge.label, 0, edge.labelLength);
-					putNamespaceNode(stack, writeTxn, middle, parent, edge.label, 0, shared);
-					// The child moves from parent to middle: parent's count is unchanged, middle gains one child.
+					// The middle node replaces the child below parent, so parent's count is unchanged.
+					writeNamespaceNode(stack, writeTxn, middle, parent, edge.label, 0, shared);
+					// The child moves from parent to middle, which gains one child.
 					rewriteNamespaceNode(stack, writeTxn, edge.childId, middle, edge.label, shared,
 							edge.labelLength);
 					parent = middle;
