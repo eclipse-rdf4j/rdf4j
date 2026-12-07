@@ -20,7 +20,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
@@ -34,8 +33,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -53,21 +50,18 @@ class AsyncValueRetirementQueuePressureTest {
 	@Test
 	void nonwaitingProducerAdmissionSurvivesConcurrentDictionaryPublication() throws Exception {
 		try (Fixture f = new Fixture(directory, config(), new AtomicInteger())) {
-			Field field = ValueStore.class.getDeclaredField("associationGate");
-			field.setAccessible(true);
-			Lock publication = ((ReentrantReadWriteLock) field.get(f.values)).writeLock();
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			Thread publisher = new Thread(() -> {
-				publication.lock();
+				f.publication.write();
 				try {
 					entered.countDown();
 					assertTrue(release.await(10, TimeUnit.SECONDS));
 				} catch (Throwable problem) {
 					failure.set(problem);
 				} finally {
-					publication.unlock();
+					f.publication.unlockWrite();
 				}
 			}, "cleanup-admission-publication");
 			publisher.start();
@@ -99,14 +93,11 @@ class AsyncValueRetirementQueuePressureTest {
 			assertThrows(IOException.class, () -> f.values.reserveCleanupIdentityForWriter(transaction));
 			f.values.startTransaction(true, transaction);
 			assertThrows(IOException.class, () -> f.values.reserveCleanupIdentityForWriter(new WriterTransaction()));
-			Field field = ValueStore.class.getDeclaredField("associationGate");
-			field.setAccessible(true);
-			Lock publication = ((ReentrantReadWriteLock) field.get(f.values)).writeLock();
 			CountDownLatch entered = new CountDownLatch(1);
 			CountDownLatch release = new CountDownLatch(1);
 			AtomicReference<Throwable> failure = new AtomicReference<>();
 			Thread foreign = new Thread(() -> {
-				publication.lock();
+				f.publication.write();
 				try {
 					assertThrows(IOException.class, () -> f.values.reserveCleanupIdentityForWriter(transaction));
 					entered.countDown();
@@ -114,7 +105,7 @@ class AsyncValueRetirementQueuePressureTest {
 				} catch (Throwable problem) {
 					failure.set(problem);
 				} finally {
-					publication.unlock();
+					f.publication.unlockWrite();
 				}
 			}, "cleanup-foreign-writer");
 			foreign.start();
@@ -893,6 +884,7 @@ class AsyncValueRetirementQueuePressureTest {
 	}
 
 	private static class Fixture implements AutoCloseable {
+		final ValueAssociationGate publication = new ValueAssociationGate();
 		final ValueStore values;
 		final AsyncValueRetirementCoordinator cleanup;
 		private boolean closed;
@@ -912,7 +904,7 @@ class AsyncValueRetirementQueuePressureTest {
 
 		Fixture(Path path, LmdbStoreConfig config, AsyncValueRetirementCoordinator.Processor processor)
 				throws IOException {
-			values = new ValueStore(path.resolve("values").toFile(), config);
+			values = new ValueStore(path.resolve("values").toFile(), config, publication);
 			try {
 				values.completeStoreInitialization(ids -> {
 				});
