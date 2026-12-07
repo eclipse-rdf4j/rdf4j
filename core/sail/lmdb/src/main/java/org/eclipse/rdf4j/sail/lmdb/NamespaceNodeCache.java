@@ -27,11 +27,15 @@ import java.util.Arrays;
  * its own transaction that the edge key still maps to the ID, because the node may not exist yet in its snapshot.</li>
  * <li>Text entries map a node ID to its full text, unconfirmed. They are valid while the ID is live.</li>
  * </ul>
- * A node stops being live when it is collected, and its ID changes meaning when the freed ID is reused. In both cases
- * the writer calls {@link #clear(long)} with its LMDB transaction ID, and from then on only readers whose snapshot is
- * at least that transaction may read or admit entries: an older snapshot can still see the collected node or the record
- * that the ID had before it was freed. Writers must not admit entries from uncommitted transactions. Readers pass their
- * snapshot (the {@code mdb_txn_id} of their transaction) to every call.
+ * Each prefix table has a parallel array of entry hashes, so that a miss costs one array read instead of loading an
+ * entry and its text. The hash array is only a filter: a hit is always checked against the entry itself. Whole
+ * namespaces are admitted the second time they are walked (a third array remembers the hashes of the first walks), so
+ * namespaces that are looked up once, which is common for unique paths, do not evict repeated ones. A node stops being
+ * live when it is collected, and its ID changes meaning when the freed ID is reused. In both cases the writer calls
+ * {@link #clear(long)} with its LMDB transaction ID, and from then on only readers whose snapshot is at least that
+ * transaction may read or admit entries: an older snapshot can still see the collected node or the record that the ID
+ * had before it was freed. Writers must not admit entries from uncommitted transactions. Readers pass their snapshot
+ * (the {@code mdb_txn_id} of their transaction) to every call.
  * <p>
  * Entries are immutable and published with plain array stores; a racing reader sees an old or a new entry, never a torn
  * one. An admission that races with {@link #clear(long)} lands in the discarded tables or is dropped. Clearing
@@ -72,14 +76,21 @@ final class NamespaceNodeCache {
 	/** Cleared tables have no arrays; they are allocated with the first admission, so clearing stays cheap. */
 	private static final class Tables {
 		private final PrefixEntry[] branches;
+		private final int[] branchHashes;
 		private final PrefixEntry[] exact;
+		private final int[] exactHashes;
+		/** Hashes of whole namespaces walked once; the next walk admits them. */
+		private final int[] exactSeen;
 		private final TextEntry[] texts;
 		private final long minimumSnapshot;
 
 		private Tables(long minimumSnapshot, boolean allocate) {
 			this.minimumSnapshot = minimumSnapshot;
 			branches = allocate ? new PrefixEntry[BRANCH_CAPACITY] : null;
+			branchHashes = allocate ? new int[BRANCH_CAPACITY] : null;
 			exact = allocate ? new PrefixEntry[EXACT_CAPACITY] : null;
+			exactHashes = allocate ? new int[EXACT_CAPACITY] : null;
+			exactSeen = allocate ? new int[EXACT_CAPACITY] : null;
 			texts = allocate ? new TextEntry[TEXT_CAPACITY] : null;
 		}
 
@@ -164,15 +175,19 @@ final class NamespaceNodeCache {
 		if (snapshot < current.minimumSnapshot || current.empty()) {
 			return null;
 		}
-		PrefixEntry[] table = current.exact;
 		int hash = mix(hash(text, from, end), end - from);
-		PrefixEntry entry = table[slot(hash, table.length)];
+		int slot = slot(hash, current.exact.length);
+		if (current.exactHashes[slot] != hash) {
+			return null;
+		}
+		PrefixEntry entry = current.exact[slot];
 		return matches(entry, hash, text, from, end) ? hit(entry, end, snapshot) : null;
 	}
 
 	/**
 	 * The cached branch node with the longest text {@code text[from..b)}, where {@code b} is one of the {@code count}
-	 * ascending {@code boundaries}.
+	 * ascending {@code boundaries}. Boundaries are tried from the deepest; the hash filter rejects most misses without
+	 * loading an entry.
 	 */
 	PrefixHit longestBranch(long snapshot, byte[] text, int from, int[] boundaries, int count) {
 		Tables current = tables;
@@ -180,6 +195,7 @@ final class NamespaceNodeCache {
 			return null;
 		}
 		PrefixEntry[] table = current.branches;
+		int[] filter = current.branchHashes;
 		int[] hashes = new int[count];
 		int hash = 0;
 		int position = from;
@@ -191,7 +207,11 @@ final class NamespaceNodeCache {
 		}
 		for (int i = count - 1; i >= 0; i--) {
 			int mixed = mix(hashes[i], boundaries[i] - from);
-			PrefixEntry entry = table[slot(mixed, table.length)];
+			int slot = slot(mixed, table.length);
+			if (filter[slot] != mixed) {
+				continue;
+			}
+			PrefixEntry entry = table[slot];
 			if (matches(entry, mixed, text, from, boundaries[i])) {
 				return hit(entry, boundaries[i], snapshot);
 			}
@@ -202,22 +222,30 @@ final class NamespaceNodeCache {
 	void admitBranch(long snapshot, byte[] text, int from, int end, long id, byte[] edgeKey) {
 		Tables current = admissionTables(snapshot);
 		if (current != null) {
-			admit(current.branches, text, from, end, id, edgeKey, snapshot);
+			int hash = mix(hash(text, from, end), end - from);
+			admit(current.branches, current.branchHashes, hash, text, from, end, id, edgeKey, snapshot);
 		}
 	}
 
+	/** Admits a whole namespace the second time it is walked; the first walk only remembers its hash. */
 	void admitExact(long snapshot, byte[] text, int from, int end, long id, byte[] edgeKey) {
 		Tables current = admissionTables(snapshot);
 		if (current != null) {
-			admit(current.exact, text, from, end, id, edgeKey, snapshot);
+			int hash = mix(hash(text, from, end), end - from);
+			int slot = slot(hash, current.exactSeen.length);
+			if (current.exactSeen[slot] != hash) {
+				current.exactSeen[slot] = hash;
+				return;
+			}
+			admit(current.exact, current.exactHashes, hash, text, from, end, id, edgeKey, snapshot);
 		}
 	}
 
-	private static void admit(PrefixEntry[] table, byte[] text, int from, int end, long id, byte[] edgeKey,
-			long snapshot) {
-		int hash = mix(hash(text, from, end), end - from);
-		table[slot(hash, table.length)] = new PrefixEntry(hash, Arrays.copyOfRange(text, from, end), id, edgeKey,
-				snapshot);
+	private static void admit(PrefixEntry[] table, int[] hashes, int hash, byte[] text, int from, int end, long id,
+			byte[] edgeKey, long snapshot) {
+		int slot = slot(hash, table.length);
+		table[slot] = new PrefixEntry(hash, Arrays.copyOfRange(text, from, end), id, edgeKey, snapshot);
+		hashes[slot] = hash;
 	}
 
 	private static PrefixHit hit(PrefixEntry entry, int end, long snapshot) {

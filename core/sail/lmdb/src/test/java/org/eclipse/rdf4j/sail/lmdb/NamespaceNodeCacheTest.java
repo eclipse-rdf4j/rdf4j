@@ -36,9 +36,18 @@ class NamespaceNodeCacheTest {
 	}
 
 	@Test
-	void exactEntriesDoNotServeAsBranches() {
+	void wholeNamespacesAreAdmittedOnTheirSecondWalk() {
 		NamespaceNodeCache cache = new NamespaceNodeCache();
 		cache.admitExact(1, TEXT, 0, TEXT.length, 12, KEY);
+		assertThat(cache.exact(1, TEXT, 0, TEXT.length)).as("a namespace walked once is not cached").isNull();
+		cache.admitExact(1, TEXT, 0, TEXT.length, 12, KEY);
+		assertThat(cache.exact(1, TEXT, 0, TEXT.length).id()).isEqualTo(12);
+	}
+
+	@Test
+	void exactEntriesDoNotServeAsBranches() {
+		NamespaceNodeCache cache = new NamespaceNodeCache();
+		admitExactTwice(cache, 1);
 		assertThat(cache.exact(1, TEXT, 0, TEXT.length).id()).isEqualTo(12);
 		assertThat(cache.exact(1, TEXT, 0, TEXT.length - 1)).isNull();
 		assertThat(cache.longestBranch(1, TEXT, 0, new int[] { TEXT.length }, 1)).isNull();
@@ -47,7 +56,7 @@ class NamespaceNodeCacheTest {
 	@Test
 	void olderSnapshotsMustConfirmEntries() {
 		NamespaceNodeCache cache = new NamespaceNodeCache();
-		cache.admitExact(5, TEXT, 0, TEXT.length, 12, KEY);
+		admitExactTwice(cache, 5);
 		assertThat(cache.exact(5, TEXT, 0, TEXT.length).needsConfirmation()).isFalse();
 		assertThat(cache.exact(9, TEXT, 0, TEXT.length).needsConfirmation()).isFalse();
 		assertThat(cache.exact(4, TEXT, 0, TEXT.length).needsConfirmation())
@@ -83,5 +92,10 @@ class NamespaceNodeCacheTest {
 		cache.clear(3);
 		cache.admitText(6, 1, "x");
 		assertThat(cache.text(8, 1)).as("the floor never moves back").isNull();
+	}
+
+	private static void admitExactTwice(NamespaceNodeCache cache, long snapshot) {
+		cache.admitExact(snapshot, TEXT, 0, TEXT.length, 12, KEY);
+		cache.admitExact(snapshot, TEXT, 0, TEXT.length, 12, KEY);
 	}
 }
