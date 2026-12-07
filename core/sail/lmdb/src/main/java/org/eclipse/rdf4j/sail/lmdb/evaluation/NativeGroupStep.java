@@ -1154,7 +1154,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	List<BindingSet> evaluateAll() {
 		try (NativeCancellationToken.Scope cancellationScope = cancellation.enter();
 				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("group", cancellation);
-				NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent.inputScope(cancellation)) {
+				NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent.inputScope(cancellation);
+				NativeExecutionPhaseEvent.Span ranking = rankedOutput == null ? null
+						: NativeExecutionPhaseEvent.startDetached("physical-group-top-k", cancellation)) {
 			List<BindingSet> results = evaluateAllUnmeasured();
 			if (rankedOutput != null) {
 				if (!NativeResultTopK.ranked(results)) {
@@ -1168,6 +1170,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				}
 				LmdbNativeDispatchLoop.logDirect(explainTarget, "ORDER BY dispatch",
 						LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K, "Bounded top-K over completed group rows");
+				ranking.complete();
 			}
 			inputPhases.complete();
 			phase.complete();
