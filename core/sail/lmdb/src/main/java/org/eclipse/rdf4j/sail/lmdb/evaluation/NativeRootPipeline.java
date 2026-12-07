@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
@@ -132,7 +133,7 @@ final class NativeRootPipeline {
 				long retained = Math.max(0L, slice.getOffset()) + slice.getLimit();
 				step = new NativeTopKStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy(), Math.max(0L, slice.getOffset()), slice.getLimit(),
-						retained);
+						retained).withAdjacencyGroup(order);
 				description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
 						+ ", keys=" + order.getElements().size() + ")";
 				topK = true;
@@ -230,9 +231,15 @@ final class NativeRootPipeline {
 		private final long offset;
 		private final long limit;
 		private final long retained;
+		private final QueryEvaluationStep fused;
 
 		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
 				long offset, long limit, long retained) {
+			this(arg, keys, strict, policy, offset, limit, retained, null);
+		}
+
+		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
+				long offset, long limit, long retained, QueryEvaluationStep fused) {
 			this.arg = arg;
 			this.keys = keys;
 			this.strict = strict;
@@ -240,10 +247,38 @@ final class NativeRootPipeline {
 			this.offset = offset;
 			this.limit = limit;
 			this.retained = retained;
+			this.fused = fused;
+		}
+
+		QueryEvaluationStep withAdjacencyGroup(Order order) {
+			String[] names = new String[keys.length];
+			boolean[] ascending = new boolean[keys.length];
+			for (int index = 0; index < keys.length; index++) {
+				if (!(order.getElements().get(index).getExpr() instanceof Var variable) || variable.hasValue()) {
+					return this;
+				}
+				names[index] = variable.getName();
+				ascending[index] = keys[index].ascending();
+			}
+			QueryEvaluationStep fused = arg instanceof NativeBindingSetProjectionStep projection
+					? projection.rewriteOrderPreservingInput(names, child -> adjacencyGroup(child, names, ascending))
+					: adjacencyGroup(arg, names, ascending);
+			return fused == null ? this : new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, fused);
+		}
+
+		private QueryEvaluationStep adjacencyGroup(QueryEvaluationStep child, String[] names, boolean[] ascending) {
+			if (!(child instanceof NativeGroupStep group)) {
+				return null;
+			}
+			return group.adjacencyTopK(names, ascending, Math.toIntExact(offset), Math.toIntExact(retained),
+					new NativeTopKStep(child, keys, strict, policy, offset, limit, retained));
 		}
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			if (fused != null) {
+				return fused.evaluate(bindings);
+			}
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K over the staged input");
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);

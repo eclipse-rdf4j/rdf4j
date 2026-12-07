@@ -426,8 +426,13 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 
 	/** Bridges one proposal; an interval without a finite ceiling is priced at {@code estimate} when one is known. */
 	static <T> LmdbNativeCandidate<T> candidate(LmdbNativeStrategyProposal<T> proposal, LmdbNativeWork estimate) {
+		LmdbNativeCandidate.PhysicalEvidence physical = proposal.physicalQuote != null
+				&& proposal.physicalQuote.workEvidence().isComplete()
+						? LmdbNativeCandidate.PhysicalEvidence.COMPLETE
+						: proposal.coldAnchor != null ? LmdbNativeCandidate.PhysicalEvidence.BOUNDED
+								: LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.of(proposal.tag, quote(proposal, estimate),
-				proposal::open, proposal::close);
+				proposal::open, proposal::close).withPhysicalEvidence(physical);
 		return proposal.dominates().isEmpty() ? candidate : candidate.dominating(proposal.dominates());
 	}
 

@@ -296,6 +296,8 @@ final class NativeAggregateCostQuotes {
 		}
 		boolean streaming = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING;
 		boolean events = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
+		boolean compact = actual != null
+				&& actual.retention() == NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS;
 		if (events) {
 			// The bounded typed store always sorts its membership events, even without an external run. Each row
 			// retains a group marker plus at most one eligible contribution per reducer. Eligibility and final group
@@ -327,6 +329,8 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(1D + passes,
 							LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
 									upperSortComparisons(description.highRows))));
+		} else if (compact) {
+			addCompactPartialWork(total, description);
 		} else if (retainedGroups && !streaming
 				&& (actual == null || actual.retention() != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE)) {
 			double retainedRows = producerWork != null && Double.isFinite(producerWork.retainedRows())
@@ -353,9 +357,13 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(description.highRows, distinctChannels));
 		}
 		long valueReads = 0L;
-		for (AggregateSpec aggregate : owner.aggregates) {
-			if (aggregate.kind != AggKind.COUNT) {
-				valueReads++;
+		boolean primitiveTransfer = producerWork != null && producerWork.outputProof() != null
+				&& producerWork.outputProof().primitiveLengthTransfer();
+		if (!primitiveTransfer) {
+			for (AggregateSpec aggregate : owner.aggregates) {
+				if (aggregate.kind != AggKind.COUNT) {
+					valueReads++;
+				}
 			}
 		}
 		total.add(DECODED_ROW, 0D, multiply(rows, valueReads),
@@ -403,6 +411,25 @@ final class NativeAggregateCostQuotes {
 		NativeAggregatePhysicalPlan.ColdAnchor anchor = producerWork == null ? null
 				: actual.producer().coldAnchor(row, producerWork);
 		return new PhysicalQuote(estimate, anchor);
+	}
+
+	private void addCompactPartialWork(LmdbNativeCostVector.Builder total, Input input) {
+		// Count one possible group record and one membership record per exact term DISTINCT channel per input.
+		// Ordinary deltas update the marker in place. With no key distribution proof, charge the all-new case.
+		int lanes = NativeTypedGroupStore.compactWidth(owner.groupSlots.length, owner.aggregates);
+		long entryBytes = 8L * (2L * owner.groupSlots.length + 4L + lanes);
+		double rows = multiply(input.rows, 1D + distinctChannels);
+		double maximum = LmdbNativeCostVector.upperMultiply(input.highRows, 1D + distinctChannels);
+		long arena = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
+		double runs = Math.max(1D, Math.ceil(multiply(rows, entryBytes) / arena));
+		double maxRuns = Math.max(1D,
+				Math.ceil(LmdbNativeCostVector.upperMultiply(maximum, entryBytes) / arena));
+		double mergePasses = Math.ceil(Math.log(maxRuns) / Math.log(2D));
+		// A resident arena emits in first-encounter order. Only spill needs both partial merge and ordinal restore.
+		double expected = runs <= 1D ? 0D : add(sortComparisons(rows), sortComparisons(input.rows));
+		double high = LmdbNativeCostVector.upperMultiply(1D + mergePasses,
+				LmdbNativeCostVector.upperAdd(upperSortComparisons(maximum), upperSortComparisons(input.highRows)));
+		total.add(SORT_N_LOG2_N, 0D, expected, high);
 	}
 
 	private static PhysicalQuote incomplete(NativePhysicalWorkQuote partial, String reason) {

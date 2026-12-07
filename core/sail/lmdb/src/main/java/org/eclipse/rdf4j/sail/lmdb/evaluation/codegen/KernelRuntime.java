@@ -29,6 +29,14 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.NativeAdjace
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 
+import jdk.jfr.Category;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.Label;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
+
 /**
  * Shared primitive data structures used by runtime-generated kernels. Keeping these as ordinary reviewed Java (instead
  * of emitting them per kernel) keeps generated source small and inside Janino's conservative subset, and lets every
@@ -100,23 +108,39 @@ public final class KernelRuntime {
 	 */
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
+		private static final EventType USAGE = EventType.getEventType(AggregateMemoryUsage.class);
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
 		private final boolean completedResult;
+		private final String owner;
+		private final boolean observeUsage;
 		private LmdbQueryMemoryManager.Reservation reservation;
+		private long peakBytes;
 		private boolean closed;
 
-		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult) {
+		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult, String owner) {
 			this.ledger = ledger;
 			this.completedResult = completedResult;
+			this.owner = owner;
+			this.observeUsage = ledger != null && USAGE.isEnabled();
 		}
 
 		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger, false);
+			return forLedger(ledger, "aggregate");
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger, String owner) {
+			return new AggregateMemory(ledger, false, owner);
 		}
 
 		@InternalUseOnly
 		public static AggregateMemory forCompletedResult(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger, true);
+			return new AggregateMemory(ledger, true, "completed-result");
+		}
+
+		@InternalUseOnly
+		public long regularBudgetBytes() {
+			return ledger == null ? Long.MAX_VALUE : ledger.maxBytes();
 		}
 
 		@Override
@@ -136,11 +160,33 @@ public final class KernelRuntime {
 			if (reservation != null && reservation.bytes() == 0L) {
 				reservation = null;
 			}
+			boolean admitted;
 			if (reservation == null) {
 				reservation = completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
-				return reservation != null;
+				admitted = reservation != null;
+			} else {
+				admitted = reservation.tryGrow(bytes);
 			}
-			return reservation.tryGrow(bytes);
+			if (admitted) {
+				if (observeUsage) {
+					peakBytes = Math.max(peakBytes, reservation.bytes());
+				}
+			} else {
+				recordRefusal(bytes);
+			}
+			return admitted;
+		}
+
+		private void recordRefusal(long bytes) {
+			AggregateMemoryRefusal event = new AggregateMemoryRefusal();
+			if (event.isEnabled()) {
+				event.owner = owner;
+				event.requestedBytes = bytes;
+				event.ownerBytes = reservation == null ? 0L : reservation.bytes();
+				event.queryBytes = ledger.usedBytes();
+				event.regularRemainingBytes = ledger.regularRemainingBytes();
+				event.commit();
+			}
 		}
 
 		@Override
@@ -164,10 +210,44 @@ public final class KernelRuntime {
 			closed = true;
 			LmdbQueryMemoryManager.Reservation owned = reservation;
 			reservation = null;
-			if (owned != null) {
-				owned.close();
+			try {
+				if (peakBytes != 0L) {
+					AggregateMemoryUsage event = new AggregateMemoryUsage();
+					event.owner = owner;
+					event.liveBytes = owned == null ? 0L : owned.bytes();
+					event.peakBytes = peakBytes;
+					event.commit();
+				}
+			} finally {
+				if (owned != null) {
+					owned.close();
+				}
 			}
 		}
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage")
+	@Label("LMDB native aggregate memory usage")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryUsage extends Event {
+		public String owner;
+		public long liveBytes;
+		public long peakBytes;
+	}
+
+	@Name("org.eclipse.rdf4j.lmdb.NativeAggregateMemoryRefusal")
+	@Label("LMDB native aggregate memory refusal")
+	@Category({ "RDF4J", "LMDB" })
+	@StackTrace(false)
+	@Enabled(false)
+	private static final class AggregateMemoryRefusal extends Event {
+		public String owner;
+		public long requestedBytes;
+		public long ownerBytes;
+		public long queryBytes;
+		public long regularRemainingBytes;
 	}
 
 	/** Stackless signal used when an optional kernel allocation cannot be admitted. */
@@ -2089,8 +2169,8 @@ public final class KernelRuntime {
 	}
 
 	/**
-	 * Keeps only the first {@code limit} rows of the sorted order (bounded-heap selection), leaves them sorted at the
-	 * front of {@code rows}, and returns the retained row count.
+	 * Keeps only the first {@code limit} rows of the stable sorted order, leaves them sorted at the front of
+	 * {@code rows}, and returns the retained row count.
 	 */
 	public static int topKRows(long[] rows, int rowCount, int stride, int[] keyColumns, boolean[] descending,
 			KernelHooks hooks, int limit) {
@@ -2197,7 +2277,8 @@ public final class KernelRuntime {
 				return cmp;
 			}
 		}
-		return 0;
+		// A later equal-key row must be evicted before an earlier one at the top-K boundary.
+		return Integer.compare(leftRow, rightRow);
 	}
 
 	private static void siftDown(int[] heap, int slot, int heapSize, long[] rows, int stride, int[] keyColumns,

@@ -12,10 +12,13 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** A selected typed producer whose registered output projection contains genuine RDF/ID lanes exclusively. */
 final class NativeLogicalResultTransferPlan implements SlotPlan {
@@ -140,6 +143,137 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 			columns.put(copy.targetSlot, output);
 		}
 		return new Proof(child.evidence, Map.copyOf(columns));
+	}
+
+	record SinglePassLengths(NativeSubqueryPlan lexical, List<String> inputs, Set<String> columns) {
+		NativeResultCursor open(RowState row) {
+			return lexical.openSinglePass(row, columns);
+		}
+	}
+
+	private record Lane(String column, NativePhysicalOutputEvidence.Domain domain, boolean measure) {
+	}
+
+	private record Alias(String source, String target) {
+	}
+
+	record AliasProjection(NativeSubqueryPlan lexical, List<Alias> aliases) {
+		NativeResultCursor open(RowState row, Set<String> observedColumns) {
+			List<Alias> observed = observedColumns == null ? aliases
+					: aliases.stream().filter(alias -> observedColumns.contains(alias.target)).toList();
+			NativeResultRow.Schema schema = new NativeResultRow.Schema(observed.stream()
+					.map(Alias::target)
+					.toArray(String[]::new));
+			Set<String> columns = new HashSet<>();
+			for (Alias alias : observed) {
+				columns.add(alias.source);
+			}
+			NativeResultCursor input = lexical.openSinglePass(row, columns);
+			return NativeResultSteps.map(input, next -> {
+				NativeResultCell[] cells = new NativeResultCell[schema.size()];
+				for (int index = 0; index < cells.length; index++) {
+					cells[index] = next.cell(observed.get(index).source);
+				}
+				return new NativeResultRow(schema, cells);
+			});
+		}
+	}
+
+	static AliasProjection singlePassProjection(SlotPlan input, RowState row, int[] sourceSlots,
+			String[] targetNames) {
+		if ((row.boundMask() & input.producedMask()) != 0L || LmdbNativeProbeDeadline.currentOrNull() != null) {
+			return null;
+		}
+		Map<Integer, Lane> lanes = new HashMap<>();
+		NativeSubqueryPlan lexical = lengthLanes(input, lanes);
+		if (lexical == null || !lexical.outputEvidence().validFor(row.source)
+				|| !lexical.outputEvidence().supportsSinglePass()) {
+			return null;
+		}
+		Map<String, Alias> aliases = new LinkedHashMap<>();
+		for (int index = 0; index < sourceSlots.length; index++) {
+			Lane lane = lanes.get(sourceSlots[index]);
+			if (lane == null || lane.measure) {
+				return null;
+			}
+			Alias alias = new Alias(lane.column, targetNames[index]);
+			Alias existing = aliases.putIfAbsent(alias.target, alias);
+			if (existing != null && !existing.equals(alias)) {
+				return null;
+			}
+		}
+		return new AliasProjection(lexical, List.copyOf(aliases.values()));
+	}
+
+	/** Proves that an exclusive consumer can read these integer lengths without joining or interning a row. */
+	SinglePassLengths singlePassLengths(RowState row, AggregateSpec[] aggregates) {
+		if (!proof.evidence.supportsSinglePass() || (row.boundMask() & input.producedMask()) != 0L
+				|| LmdbNativeProbeDeadline.currentOrNull() != null) {
+			return null;
+		}
+		Map<Integer, Lane> lanes = new HashMap<>();
+		NativeSubqueryPlan lexical = lengthLanes(input, lanes);
+		if (lexical == null) {
+			return null;
+		}
+		List<String> inputs = new ArrayList<>(aggregates.length);
+		Set<String> columns = new HashSet<>();
+		for (AggregateSpec aggregate : aggregates) {
+			Lane lane = lanes.get(aggregate.slot);
+			if (lane == null || !lane.measure) {
+				return null;
+			}
+			inputs.add(lane.column);
+			columns.add(lane.column);
+		}
+		return new SinglePassLengths(lexical, List.copyOf(inputs), Set.copyOf(columns));
+	}
+
+	private static NativeSubqueryPlan lengthLanes(SlotPlan input, Map<Integer, Lane> lanes) {
+		if (input instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()) {
+			NativePhysicalOutputEvidence evidence = lexical.outputEvidence();
+			if (evidence == null) {
+				return null;
+			}
+			for (int index = 0; index < lexical.outSlots().length; index++) {
+				String name = lexical.outNames()[index];
+				NativePhysicalOutputEvidence.Column column = evidence.column(name);
+				if (column == null
+						|| lanes.putIfAbsent(lexical.outSlots()[index],
+								new Lane(name, column.domain(), false)) != null) {
+					return null;
+				}
+			}
+			return lexical;
+		}
+		if (!(input instanceof ExtensionPlan extension)) {
+			return null;
+		}
+		NativeSubqueryPlan lexical = lengthLanes(extension.arg, lanes);
+		if (lexical == null) {
+			return null;
+		}
+		for (CopyBinding copy : extension.copies) {
+			if (!copy.encounterOrderReplaySafe || copy.termChecked || copy.setNullOnError) {
+				return null;
+			}
+			Lane output;
+			if (copy.sourceSlot >= 0) {
+				output = lanes.get(copy.sourceSlot);
+			} else {
+				NativeScalarPlan scalar = copy.scalarPlan();
+				int lengthSlot = scalar == null ? -1 : scalar.lexicalLengthInputSlot();
+				Lane argument = lanes.get(lengthSlot);
+				if (argument == null || argument.domain != NativePhysicalOutputEvidence.Domain.LEXICAL_LENGTH) {
+					return null;
+				}
+				output = new Lane(argument.column, NativePhysicalOutputEvidence.Domain.LENGTH_INTEGER, true);
+			}
+			if (output == null || lanes.putIfAbsent(copy.targetSlot, output) != null) {
+				return null;
+			}
+		}
+		return lexical;
 	}
 
 	private static NativePhysicalOutputEvidence.Column rdfColumn(Object definition) {

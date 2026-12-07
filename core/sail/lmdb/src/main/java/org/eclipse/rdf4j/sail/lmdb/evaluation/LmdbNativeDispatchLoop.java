@@ -142,7 +142,9 @@ final class LmdbNativeDispatchLoop<C, T> {
 	}
 
 	private LmdbNativeSelector.Ranking rank(List<LmdbNativeCandidate<T>> candidates) {
-		return LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, advice);
+		return point == LmdbNativeDecisionPoint.GROUP_PHYSICAL
+				? LmdbNativeSelector.rankPhysicalGroup(candidates, prior, sliceRows, distinctConsumer, advice)
+				: LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, advice);
 	}
 
 	/** Starts this run's observation, reporting at once when opening was the whole run. */

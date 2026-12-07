@@ -17,6 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.File;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +39,7 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -57,14 +59,18 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.AggregateOutput
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.EnumerateDomain;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Kernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Guards byte admission for retained aggregate worker state. The test budget is deliberately between the historical
@@ -122,6 +128,7 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			"rdf4j.lmdb.parallel.rangePartition.enabled",
 			"rdf4j.lmdb.parallel.startupWork",
 			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY,
+			LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY,
 			NativeCountGroupStore.MAX_BYTES_PROPERTY };
 
 	@TempDir
@@ -342,6 +349,114 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		} finally {
 			workers.shutdownNow();
 			LmdbNativeHashJoin.queryMemoryOverride = null;
+		}
+	}
+
+	@ParameterizedTest(name = "type-matrix terminal={0}")
+	@ValueSource(booleans = { false, true })
+	void transfersWorkerGroupsUnderOneMapBudget(boolean typeMatrix) {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		set(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		int groups = 1_024;
+		long budget = 740_000L;
+		LmdbQueryMemoryManager ample = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
+		LmdbQueryMemoryManager constrained = LmdbQueryMemoryManager.createForTesting(4_000_000L, budget);
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			List<BindingSet> expected = runSyntheticGroups(ample, workers, groups, typeMatrix);
+			assertThat(expected).hasSize(groups).doesNotHaveDuplicates();
+			assertThat(expected)
+					.allSatisfy(mapping -> assertThat(mapping.getValue("count").stringValue()).isEqualTo("1"));
+			assertThat(ample.usedBytes()).isZero();
+
+			assertThat(runSyntheticGroups(constrained, workers, groups, typeMatrix))
+					.as("the parallel merge must reuse the space released by consumed worker groups")
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(constrained.peakUsedBytes())
+					.as("the completed replay can use its result allowance above the ordinary query budget")
+					.isGreaterThan(budget);
+			assertThat(constrained.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void retriesLargestFittingWorkerWidthAfterAdmissionRefusesMemory() {
+		int countColumns = 32;
+		// Five physical fill buffers require more than this budget. Four fit with all ten groups and the
+		// worker kernels, so the first retry should keep all four available workers.
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(330_000L, 330_000L);
+		try (ExecutorService workers = Executors.newFixedThreadPool(5)) {
+			set("rdf4j.lmdb.parallel.threads", "4");
+			set("rdf4j.lmdb.parallel.maxTasks", "4");
+			List<BindingSet> expected = runSyntheticGroups(manager, workers, 10, false, OutputMods.none(),
+					countColumns, null);
+			assertThat(expected).hasSize(10);
+			assertThat(expected).allSatisfy(mapping -> assertThat(mapping.size()).isEqualTo(countColumns + 1));
+
+			set("rdf4j.lmdb.parallel.threads", "5");
+			set("rdf4j.lmdb.parallel.maxTasks", "5");
+			Group explain = new Group();
+			explain.setRuntimeTelemetryEnabled(true);
+			assertThat(runSyntheticGroups(manager, workers, 10, false, OutputMods.none(), countColumns, explain))
+					.as("a lower useful worker count must be tried before leaving the parallel family")
+					.containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(explain.getLongMetricActual("nativeIrParallelWorkersStartedActual")).isEqualTo(4L);
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@ParameterizedTest(name = "type-matrix terminal={0}")
+	@ValueSource(booleans = { false, true })
+	void declinesWhenCompletedReplayExceedsItsOwnCap(boolean typeMatrix) {
+		set("rdf4j.lmdb.parallel.threads", "4");
+		set("rdf4j.lmdb.parallel.maxTasks", "4");
+		set(LmdbNativeParallelPrefixRuns.PARALLEL_MIN_ESTIMATE_PROPERTY, "0");
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
+		try (ExecutorService workers = Executors.newFixedThreadPool(4)) {
+			assertThat(runSyntheticGroups(manager, workers, 64, typeMatrix))
+					.as("the parallel route returns a clean decline when its completed replay cannot be published")
+					.isNull();
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void unorderedSliceAndOrderedTiesKeepMergedGroupEncounterOrder() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			List<BindingSet> all = runSyntheticGroups(manager, workers, 32, false);
+			assertThat(all).hasSize(32);
+			List<BindingSet> expected = all.subList(3, 10);
+			assertThat(runSyntheticGroups(manager, workers, 32, false, new OutputMods(null, null, false, 7L, 3L)))
+					.containsExactlyElementsOf(expected);
+			// Every group has count one. The bounded sort retains their original encounter order on ties.
+			assertThat(runSyntheticGroups(manager, workers, 32, false,
+					new OutputMods(new int[] { 1 }, null, false, 7L, 3L)))
+							.containsExactlyElementsOf(expected);
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void parallelSampleDeclinesWithoutSpillingReducerPayload() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
+		Value sample = SimpleValueFactory.getInstance().createLiteral(longLiteral(0));
+		AggOut output = new AggOut(AggregateSpec.slot("sample", 1, false, AggKind.SAMPLE),
+				LmdbNativeKernelBindings.ENC_ROW_STATE);
+		long spillsBefore = NativeBoundedReducerValues.SPILL_FILES_CREATED.get();
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			assertThat(runSyntheticSingleOutput(manager, workers, 8, output,
+					AggregateOutput.rowState(new int[] { 1 }), sample, 16)).isNull();
+			assertThat(NativeBoundedReducerValues.SPILL_FILES_CREATED.get())
+					.as("a parallel aggregate must decline before writing an oversized SAMPLE payload")
+					.isEqualTo(spillsBefore);
+			assertThat(manager.usedBytes()).isZero();
 		}
 	}
 
@@ -587,19 +702,101 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		}
 	}
 
+	private List<BindingSet> runSyntheticGroups(LmdbQueryMemoryManager manager, ExecutorService workers,
+			int groupCount, boolean typeMatrix) {
+		return runSyntheticGroups(manager, workers, groupCount, typeMatrix, OutputMods.none());
+	}
+
+	private List<BindingSet> runSyntheticGroups(LmdbQueryMemoryManager manager, ExecutorService workers,
+			int groupCount, boolean typeMatrix, OutputMods mods) {
+		return runSyntheticGroups(manager, workers, groupCount, typeMatrix, mods, 1, null);
+	}
+
+	private List<BindingSet> runSyntheticGroups(LmdbQueryMemoryManager manager, ExecutorService workers,
+			int groupCount, boolean typeMatrix, OutputMods mods, int countColumns, Group explainTarget) {
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		LmdbNativeRowDetachmentTest.FakeStoreSource values = new LmdbNativeRowDetachmentTest.FakeStoreSource();
+		long[] roots = new long[groupCount];
+		for (int i = 0; i < roots.length; i++) {
+			roots[i] = values.add(SimpleValueFactory.getInstance().createIRI(EX, "group-" + i));
+		}
+		long predicate = values.add(SimpleValueFactory.getInstance().createIRI(EX, "matrix-edge"));
+		NativeLmdbQuerySource.NativeAdjacency runs = new IdentityAdjacency(roots);
+		SyntheticValueSource source = new SyntheticValueSource(new NumericParallelSource(values, new Object(), runs),
+				PlanValueCatalog.EMPTY).forEvaluation();
+		try {
+			NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "predicate", 1), null);
+			layout.freeze(List.of("group", "predicate"));
+			BindingSet base = EmptyBindingSet.getInstance();
+			int[] groups = typeMatrix ? new int[] { 0, 1 } : new int[] { 0 };
+			AggregateSpec[] specs = new AggregateSpec[countColumns];
+			AggregateOutput[] outputs = new AggregateOutput[countColumns];
+			AggOut[] bindingsOut = new AggOut[countColumns];
+			for (int column = 0; column < countColumns; column++) {
+				specs[column] = AggregateSpec.star(column == 0 ? "count" : "count" + column);
+				outputs[column] = AggregateOutput.countStar();
+				bindingsOut[column] = new AggOut(specs[column], LmdbNativeKernelBindings.ENC_LONG_COUNT);
+			}
+			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, groups,
+					specs, false, base, null, null, false, explainTarget);
+			emitter.terminalResultHandoff = true;
+			RowState row = new RowState(source, layout, base);
+			assertThat(emitter.initialize(row)).isTrue();
+
+			KernelGroupLayout groupLayout = new KernelGroupLayout(groups, bindingsOut);
+			LmdbNativeKernelBindings bindings = new LmdbNativeKernelBindings(
+					new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0], new int[0],
+					new LmdbNativeKernelBindings.DomainRequest[0], new LmdbNativeKernelBindings.FilterHook[0],
+					new int[0], List.of(), groupLayout, false);
+			Kernel kernel;
+			TypeMatrixContext[] matrices = null;
+			if (typeMatrix) {
+				kernel = new Kernel(0, List.of(), new TypeMatrixAggregate(0, false, 0, countColumns));
+				bindings = bindings.withTypeMatrixRequests(new LmdbNativeKernelBindings.TypeMatrixRequest[] {
+						new LmdbNativeKernelBindings.TypeMatrixRequest(predicate, predicate, new MaskedFilter[0],
+								-1) });
+				matrices = new TypeMatrixContext[] {
+						new TypeMatrixContext(runs, null, null, new NativeLmdbQuerySource.NativeAdjacency[] { runs },
+								new long[] { predicate }) };
+			} else {
+				kernel = new Kernel(1, List.of(new EnumerateDomain(0, 0)),
+						new Aggregate(groups, outputs, null, mods));
+			}
+			LmdbNativeKernelLowering.Lowered lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
+			BoundDomains domains = new BoundDomains(new long[][] { roots }, new int[] { 0 },
+					new int[] { roots.length });
+			List<BindingSet> result = LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
+					new NativeLmdbQuerySource.NativeAdjacency[0], LmdbNativeKernelBindings.VariablePredicateViews.NONE,
+					null, matrices, domains, SlotPlan.singleton(), row, emitter, explainTarget,
+					LmdbNativeKernelInterpreter::forAggregate, workers);
+			return result == null ? null : List.copyOf(result);
+		} finally {
+			source.executionContext().close();
+		}
+	}
+
 	private List<BindingSet> runSyntheticDistinct(LmdbQueryMemoryManager manager, ExecutorService workers) {
 		return runSyntheticAggregate(manager, workers, ROWS, true, DISTINCT_EXPECTED);
 	}
 
 	private List<BindingSet> runSyntheticAggregate(LmdbQueryMemoryManager manager, ExecutorService workers,
 			int rootCount, boolean distinct, int distinctExpected) {
+		AggOut count = new AggOut(AggregateSpec.slot("count", 1, distinct, AggKind.COUNT),
+				LmdbNativeKernelBindings.ENC_LONG_COUNT);
+		AggregateOutput output = distinct ? AggregateOutput.countDistinct(1) : AggregateOutput.count(1);
+		Value sharedValue = SimpleValueFactory.getInstance().createIRI(EX, "shared-value");
+		return runSyntheticSingleOutput(manager, workers, rootCount, count, output, sharedValue, distinctExpected);
+	}
+
+	private List<BindingSet> runSyntheticSingleOutput(LmdbQueryMemoryManager manager, ExecutorService workers,
+			int rootCount, AggOut result, AggregateOutput output, Value sharedValue, int distinctExpected) {
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		LmdbNativeRowDetachmentTest.FakeStoreSource values = new LmdbNativeRowDetachmentTest.FakeStoreSource();
 		long[] roots = new long[rootCount];
 		for (int i = 0; i < roots.length; i++) {
 			roots[i] = values.add(SimpleValueFactory.getInstance().createIRI(EX, "root-" + i));
 		}
-		long sharedValue = values.add(SimpleValueFactory.getInstance().createIRI(EX, "shared-value"));
+		long sharedValueId = values.add(sharedValue);
 		SyntheticValueSource source = new SyntheticValueSource(new NumericParallelSource(values),
 				PlanValueCatalog.EMPTY)
 						.forEvaluation();
@@ -607,24 +804,20 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			NativeSlotLayout layout = new NativeSlotLayout(Map.of("root", 0, "value", 1), null);
 			layout.freeze(List.of("root", "value"));
 			BindingSet base = EmptyBindingSet.getInstance();
-			AggregateSpec countSpec = AggregateSpec.slot("count", 1, distinct, AggKind.COUNT);
 			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, new int[0],
-					new AggregateSpec[] { countSpec }, false, base, null, null, false, null);
+					new AggregateSpec[] { result.spec }, false, base, null, null, false, null);
 			RowState row = new RowState(source, layout, base);
 			assertThat(emitter.initialize(row)).isTrue();
 
-			Aggregate terminal = new Aggregate(new int[0],
-					new AggregateOutput[] { distinct ? AggregateOutput.countDistinct(1) : AggregateOutput.count(1) },
-					null, OutputMods.none());
+			Aggregate terminal = new Aggregate(new int[0], new AggregateOutput[] { output }, null, OutputMods.none());
 			Kernel kernel = new Kernel(2, List.of(new EnumerateDomain(0, 0), new EnumerateDomain(1, 1)), terminal);
-			KernelGroupLayout groupLayout = new KernelGroupLayout(new int[0],
-					new AggOut[] { new AggOut(countSpec, LmdbNativeKernelBindings.ENC_LONG_COUNT) });
+			KernelGroupLayout groupLayout = new KernelGroupLayout(new int[0], new AggOut[] { result });
 			LmdbNativeKernelBindings bindings = new LmdbNativeKernelBindings(
 					new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0], new int[0],
 					new LmdbNativeKernelBindings.DomainRequest[0], new LmdbNativeKernelBindings.FilterHook[0],
-					new int[0], List.of(), groupLayout, true, distinctExpected);
+					new int[] { 0, 1 }, List.of(), groupLayout, true, distinctExpected);
 			LmdbNativeKernelLowering.Lowered lowered = new LmdbNativeKernelLowering.Lowered(kernel, bindings);
-			BoundDomains domains = new BoundDomains(new long[][] { roots, { sharedValue } }, new int[] { 0, 0 },
+			BoundDomains domains = new BoundDomains(new long[][] { roots, { sharedValueId } }, new int[] { 0, 0 },
 					new int[] { roots.length, 1 });
 			return LmdbNativeParallelKernelAggregate.tryEvaluate(lowered,
 					new NativeLmdbQuerySource.NativeAdjacency[0],
@@ -676,26 +869,91 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		System.setProperty(property, value);
 	}
 
+	private record IdentityAdjacency(long[] roots) implements NativeLmdbQuerySource.NativeAdjacency {
+		@Override
+		public long find(long key) {
+			int ordinal = Arrays.binarySearch(roots, key);
+			return ordinal < 0 ? 0L : ordinal + 1L;
+		}
+
+		@Override
+		public long size(long runHandle) {
+			return 1L;
+		}
+
+		@Override
+		public long neighborAt(long runHandle, long runOffset) {
+			return roots[Math.toIntExact(runHandle - 1L)];
+		}
+
+		@Override
+		public long contextAt(long runHandle, long runOffset) {
+			return 0L;
+		}
+
+		@Override
+		public boolean runsNeighborOrdered() {
+			return true;
+		}
+
+		@Override
+		public boolean supportsKeyEnumeration() {
+			return true;
+		}
+
+		@Override
+		public long keyCount() {
+			return roots.length;
+		}
+
+		@Override
+		public long keyAt(long keyOrdinal) {
+			return roots[Math.toIntExact(keyOrdinal)];
+		}
+	}
+
 	private static final class NumericParallelSource implements NativeLmdbQuerySource.ParallelSource {
 		private final LmdbNativeRowDetachmentTest.FakeStoreSource values;
 		private final Object idSpace;
+		private final NativeLmdbQuerySource.NativeAdjacency adjacency;
 
 		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values) {
-			this(values, new Object());
+			this(values, new Object(), null);
 		}
 
-		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values, Object idSpace) {
+		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values, Object idSpace,
+				NativeLmdbQuerySource.NativeAdjacency adjacency) {
 			this.values = values;
 			this.idSpace = idSpace;
+			this.adjacency = adjacency;
 		}
 
 		@Override
 		public NativeLmdbQuerySource.ParallelSource[] openParallelSources(int count) {
 			NativeLmdbQuerySource.ParallelSource[] siblings = new NativeLmdbQuerySource.ParallelSource[count];
 			for (int i = 0; i < count; i++) {
-				siblings[i] = new NumericParallelSource(values, idSpace);
+				siblings[i] = new NumericParallelSource(values, idSpace, adjacency);
 			}
 			return siblings;
+		}
+
+		@Override
+		public NativeProbe newProbe() {
+			return new NativeProbe() {
+				@Override
+				public RecordIterator open(long subj, long pred, long obj, long context) {
+					return statements(subj, pred, obj, context);
+				}
+
+				@Override
+				public NativeAdjacency adjacency(long predicate, boolean bySubject) {
+					return adjacency;
+				}
+
+				@Override
+				public void close() {
+				}
+			};
 		}
 
 		@Override

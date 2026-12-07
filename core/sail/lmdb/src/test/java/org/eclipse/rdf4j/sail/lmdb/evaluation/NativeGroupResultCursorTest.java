@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.NativeCancellationTestAccess.mockScanSource;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -25,12 +26,14 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -43,6 +46,8 @@ import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.stubbing.Answer;
 
 import jdk.jfr.Recording;
@@ -117,6 +122,112 @@ class NativeGroupResultCursorTest {
 		}
 		assertTrue(inputClosed.get());
 		assertTrue(source.executionContext().isClosed());
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0, false, false", "4, false, false", "4, true, false", "4, false, true" })
+	void orderedLexicalSummaryReusesStateAndCoalescesRender(int groups, boolean cancel, boolean distinct,
+			@TempDir Path directory)
+			throws Exception {
+		var factory = SimpleValueFactory.getInstance();
+		AtomicInteger keyReads = new AtomicInteger();
+		NativeLmdbQuerySource delegate = mockScanSource(NativeLmdbQuerySource.class, CALLS_REAL_METHODS);
+		when(delegate.lazyValue(anyLong())).thenAnswer(call -> {
+			long id = call.getArgument(0);
+			if (id < 200L) {
+				keyReads.incrementAndGet();
+			}
+			return id == 200L ? factory.createLiteral("a😀")
+					: id == 201L ? factory.createLiteral("") : factory.createLiteral(id);
+		});
+		SyntheticValueSource source = SyntheticValueSource.forEvaluation(delegate);
+		AtomicInteger allocations = new AtomicInteger();
+		AtomicInteger inputCloses = new AtomicInteger();
+		SlotPlan input = new SlotPlan() {
+			@Override
+			public RowCursor open(RowState row) {
+				int mark = row.mark();
+				return new RowCursor() {
+					private int position;
+
+					@Override
+					public boolean next() {
+						row.rollback(mark);
+						if (position == 2 * groups) {
+							return false;
+						}
+						row.bind(0, 100L + position / 2);
+						if (distinct || position / 2 != 1) {
+							row.bind(1, distinct ? 200L : 200L + position % 2);
+						}
+						position++;
+						return true;
+					}
+
+					@Override
+					public void close() {
+						row.rollback(mark);
+						inputCloses.incrementAndGet();
+					}
+				};
+			}
+
+			@Override
+			public long producedMask() {
+				return 3L;
+			}
+		};
+		AggregateSpec[] specs = { AggregateSpec.groupConcat("length", 1, distinct, "😀|")
+				.withResultDemand(NativeAggregateResultDemand.LEXICAL_LENGTH) };
+		NativeGroupIteration iteration = new NativeGroupIteration(source, input, layout(), new int[] { 0 }, specs,
+				false, EmptyBindingSet.getInstance(), null, null, false, null);
+		AggregateDistinctChannels membership = distinct
+				? new AggregateDistinctChannels(new int[] { 0 }, new int[] { 1 }, new long[1],
+						new NativeDistinctChannelMode[] { NativeDistinctChannelMode.MONOTONIC })
+				: AggregateDistinctChannels.allHash(specs);
+		var grouping = new NativeGroupResultCursor.GroupingPlan(input, membership, true, "orderedDistinctGroups");
+		var destination = directory.resolve("ordered-render.jfr");
+		long evaluationId = iteration.cancellation.evaluationId();
+		try (var state = mockStatic(AggState.class, invocation -> {
+			if (invocation.getMethod().getName().equals("bounded")) {
+				allocations.incrementAndGet();
+			}
+			return invocation.callRealMethod();
+		}); Recording recording = new Recording()) {
+			recording.enable("org.eclipse.rdf4j.lmdb.NativeExecutionPhase").withThreshold(Duration.ZERO);
+			recording.start();
+			try (NativeGroupResultCursor cursor = new NativeGroupResultCursor(null, iteration,
+					source.executionContext(), true, grouping, true, Set.of("length"))) {
+				int consumed = cancel ? 2 : groups;
+				for (int group = 0; group < consumed; group++) {
+					var result = cursor.next();
+					assertNotNull(result);
+					long length = distinct ? 2L : group == 1 ? 0L : 4L;
+					assertEquals(length, result.cell("length").codePointLength());
+				}
+				if (cancel) {
+					assertTrue(cursor.requestCancellation());
+					assertThrows(KernelQueryCancelledException.class, cursor::next);
+				} else {
+					assertNull(cursor.next());
+				}
+			}
+			recording.stop();
+			recording.dump(destination);
+		}
+		long spans = RecordingFile.readAllEvents(destination)
+				.stream()
+				.filter(event -> event.getEventType().getName().equals("org.eclipse.rdf4j.lmdb.NativeExecutionPhase"))
+				.filter(event -> event.getLong("evaluationId") == evaluationId
+						&& event.getString("phase").equals("render"))
+				.count();
+		int expected = groups == 0 ? 0 : 1;
+		assertAll(
+				() -> assertEquals(expected, allocations.get(), "one reducer state per opened group stream"),
+				() -> assertEquals(expected, spans, "one render span per nonempty group stream"),
+				() -> assertEquals(0, keyReads.get(), "an omitted group key has no RDF term resolution"),
+				() -> assertEquals(1, inputCloses.get(), "the input closes once"),
+				() -> assertTrue(source.executionContext().isClosed()));
 	}
 
 	@Test

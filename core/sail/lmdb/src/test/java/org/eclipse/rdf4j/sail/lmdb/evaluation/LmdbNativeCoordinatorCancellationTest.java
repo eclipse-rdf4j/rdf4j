@@ -52,7 +52,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggre
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelContext;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
-import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime.AllocationDeniedException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelWorkCounters;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
 import org.junit.jupiter.api.AfterEach;
@@ -250,10 +249,12 @@ class LmdbNativeCoordinatorCancellationTest {
 		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(768L << 10));
 		long spills = NativeSpillSort.SPILL_RUNS.get();
 		try (Fixture fixture = new Fixture(boundary, false, false)) {
-			assertThat(catchThrowable(fixture::run)).isInstanceOf(AllocationDeniedException.class);
+			assertThat(fixture.run()).as("a private result replay refusal declines before publishing any rows")
+					.isNull();
 			assertThat(fixture.boundKernels.get()).isPositive();
 			assertThat(fixture.coordinatorReads.get()).as("the refusal must occur in result rendering").isPositive();
-			assertThat(fixture.closedSources).hasValue(2);
+			assertThat(fixture.closedSources).as("the same final replay budget does not warrant another worker run")
+					.hasValue(2);
 			assertThat(fixture.closedWithActiveKernel).isFalse();
 			assertThat(fixture.manager.usedBytes()).isZero();
 		}

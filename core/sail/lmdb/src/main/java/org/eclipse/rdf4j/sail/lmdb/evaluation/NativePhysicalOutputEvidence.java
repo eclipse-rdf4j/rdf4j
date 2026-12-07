@@ -72,7 +72,7 @@ final class NativePhysicalOutputEvidence {
 			long owner, long snapshot, BindingSet bindings, List<Integer> groups, List<String> groupNames,
 			List<AggregateRecipe> aggregates, NativePhysicalInputRecipe input,
 			NativeAggregatePhysicalPlan.Retention retention, Membership membership,
-			NativeAggregatePhysicalPlan.ColdAnchor anchor) {
+			NativeAggregatePhysicalPlan.ColdAnchor anchor, boolean singlePass) {
 	}
 
 	private static final List<NativeResultCell.State> STATES = List.of(NativeResultCell.State.BOUND,
@@ -119,11 +119,13 @@ final class NativePhysicalOutputEvidence {
 					summary ? Domain.LEXICAL_LENGTH : Domain.RDF_TERM, aggregate.resultDemand, STATES));
 		}
 		NativeCancellationToken cancellation = iteration.cancellation;
+		boolean singlePass = anchor != null && physical.producer() instanceof NativeTypedGroupingProducer
+				&& iteration.havingCondition == null && effectFreeInput(bound.input());
 		Receipt receipt = new Receipt(new Object(), output, iteration.source.idSpace(), backingSpace(iteration.source),
 				cancellation.evaluationId(),
 				cancellation.ownerThreadId(), snapshot(iteration.source), NativeEntryBindings.snapshot(iteration.base),
 				Arrays.stream(iteration.groupSlots).boxed().toList(), List.copyOf(groupNames), List.copyOf(aggregates),
-				input, physical.retention(), Membership.of(bound.channels()), anchor);
+				input, physical.retention(), Membership.of(bound.channels()), anchor, singlePass);
 		return new NativePhysicalOutputEvidence(receipt, output, columns);
 	}
 
@@ -154,8 +156,23 @@ final class NativePhysicalOutputEvidence {
 				cancellation.evaluationId(), cancellation.ownerThreadId(), snapshot(source),
 				NativeEntryBindings.snapshot(bindings), List.of(), List.of(), List.of(), recipe,
 				NativeAggregatePhysicalPlan.Retention.STREAMING,
-				new Membership(List.of(), List.of(), List.of(), List.of()), null);
+				new Membership(List.of(), List.of(), List.of(), List.of()), null, false);
 		return new NativePhysicalOutputEvidence(receipt, quote, columns);
+	}
+
+	private static boolean effectFreeInput(SlotPlan input) {
+		if (input instanceof ExtensionPlan extension) {
+			for (CopyBinding copy : extension.copies) {
+				NativeScalarPlan scalar = copy.scalarPlan();
+				if (!copy.encounterOrderReplaySafe || copy.semanticValue != null
+						|| scalar != null && !scalar.canReuseAcrossSolutions(true)) {
+					return false;
+				}
+			}
+			return effectFreeInput(extension.arg);
+		}
+		return input instanceof PatternPlan || input instanceof ValuesPlan
+				|| input instanceof SingletonPlan || input instanceof EmptyPlan;
 	}
 
 	static boolean sameEntry(BindingSet expected, BindingSet actual) {
@@ -229,6 +246,10 @@ final class NativePhysicalOutputEvidence {
 
 	Map<String, Column> columns() {
 		return columns;
+	}
+
+	boolean supportsSinglePass() {
+		return receipt.singlePass;
 	}
 
 	NativeAggregatePhysicalPlan.ColdAnchor anchor() {

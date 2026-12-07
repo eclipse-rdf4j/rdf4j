@@ -19,8 +19,10 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.PriorityQueue;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -530,6 +532,107 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 	}
 
+	CountChannel[] directionalOrderChannels(String[] names) {
+		if (predicate == UNKNOWN || subject != UNKNOWN || object != UNKNOWN
+				|| groupField != TripleIndex.SUBJ_IDX && groupField != TripleIndex.OBJ_IDX) {
+			return null;
+		}
+		CountChannel[] keys = new CountChannel[names.length];
+		for (int index = 0; index < names.length; index++) {
+			for (CountChannel channel : channels) {
+				if (channel.name.equals(names[index])) {
+					keys[index] = channel;
+				}
+			}
+			if (keys[index] == null) {
+				return null;
+			}
+		}
+		return keys;
+	}
+
+	List<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, CountChannel[] keys,
+			boolean[] ascending, int offset, int retained) {
+		row.cancellation.check();
+		if (!handles(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			return null;
+		}
+		boolean outgoing = groupField == TripleIndex.SUBJ_IDX;
+		int neighbor = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		try (KernelRuntime.AggregateMemory memory = KernelRuntime.AggregateMemory.forLedger(owner.resultLedger(),
+				"adjacency grouped TopK");
+				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("adjacency-group-top-k",
+						row.cancellation)) {
+			if (!memory.tryReserve(128L * retained)) {
+				return null;
+			}
+			Comparator<RankedGroup> bestFirst = (left, right) -> compareRanked(left, right, keys, ascending, neighbor);
+			PriorityQueue<RankedGroup> heap = new PriorityQueue<>(Math.min(retained, 1024), bestFirst.reversed());
+			RankedGroup candidate = new RankedGroup();
+			// A visible overlay may combine base and delta inside one root. Start with exact (root, neighbor)
+			// runs whenever a COUNT needs distinct neighbors; no root is replayed to repair missing metadata.
+			boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
+				candidate.root = root;
+				candidate.rows = rows;
+				candidate.distinct = distinct;
+				candidate.ordinal++;
+				if (heap.size() < retained || bestFirst.compare(candidate, heap.peek()) < 0) {
+					RankedGroup entry = heap.size() == retained ? heap.remove() : new RankedGroup();
+					entry.root = root;
+					entry.rows = rows;
+					entry.distinct = distinct;
+					entry.ordinal = candidate.ordinal;
+					heap.add(entry);
+				}
+			});
+			if (!scanned) {
+				return null;
+			}
+
+			row.cancellation.check();
+			List<RankedGroup> ordered = new ArrayList<>(heap);
+			ordered.sort(bestFirst);
+			List<BindingSet> result = new ArrayList<>(Math.max(0, ordered.size() - offset));
+			for (int i = offset; i < ordered.size(); i++) {
+				row.cancellation.poll(i);
+				RankedGroup entry = ordered.get(i);
+				result.add(binding(owner, entry.root, groupCounts(entry.rows, entry.distinct)));
+			}
+			phase.complete();
+			return result;
+		} catch (IOException e) {
+			throw new QueryEvaluationException(e);
+		}
+	}
+
+	private static int compareRanked(RankedGroup left, RankedGroup right, CountChannel[] keys, boolean[] ascending,
+			int neighbor) {
+		for (int index = 0; index < keys.length; index++) {
+			CountChannel key = keys[index];
+			int comparison = Long.compare(left.count(key, neighbor), right.count(key, neighbor));
+			if (comparison != 0) {
+				return ascending[index] ? comparison : -comparison;
+			}
+		}
+		return Long.compare(left.ordinal, right.ordinal);
+	}
+
+	private static final class RankedGroup {
+		long root;
+		long rows;
+		long distinct;
+		long ordinal;
+
+		long count(CountChannel channel, int neighbor) {
+			return !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
+		}
+	}
+
+	@FunctionalInterface
+	private interface DirectionalGroupConsumer {
+		void accept(long root, long rows, long distinctNeighbors);
+	}
+
 	private List<BindingSet> groupedDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing)
 			throws IOException {
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
@@ -547,6 +650,15 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 
 	private List<BindingSet> groupedDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing,
 			boolean metadataDistinctNeighbors) throws IOException {
+		try (NativeReplayBindingList.Builder results = owner.collectResults()) {
+			boolean scanned = scanDirectional(owner, fixedPredicate, outgoing, metadataDistinctNeighbors,
+					(root, rows, distinct) -> results.add(row(owner, root, groupCounts(rows, distinct))));
+			return scanned ? results.finish() : null;
+		}
+	}
+
+	private boolean scanDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing,
+			boolean metadataDistinctNeighbors, DirectionalGroupConsumer consumer) throws IOException {
 		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		boolean needDistinctNeighbors = needsDistinct(neighborField);
@@ -556,22 +668,23 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(prefixFields, UNKNOWN, fixedPredicate,
 				UNKNOWN, UNKNOWN));
 		if (runPlan == null || !runPlan.usesAdjacency()) {
-			return null;
+			return false;
 		}
-		try (NativeReplayBindingList.Builder results = owner.collectResults();
-				LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
-						true)) {
+		try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN,
+				UNKNOWN, true)) {
 			if (cursor == null) {
-				return null;
+				return false;
 			}
 			long currentRoot = UNKNOWN;
 			long rows = 0L;
 			long distinctNeighbors = 0L;
+			int tick = 0;
 			while (cursor.next()) {
+				owner.cancellation.poll(tick);
+				LmdbNativeProbeDeadline.poll(tick++);
 				long root = cursor.prefixValue(rootField);
 				if (currentRoot != UNKNOWN && root != currentRoot) {
-					results.add(row(owner, currentRoot,
-							groupCounts(rows, currentRoot, fixedPredicate, distinctNeighbors)));
+					consumer.accept(currentRoot, rows, distinctNeighbors);
 					rows = 0L;
 					distinctNeighbors = 0L;
 				}
@@ -580,21 +693,20 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				if (metadataDistinctNeighbors) {
 					distinctNeighbors = LmdbAdjacencyRootCounter.metadataDistinctNeighbors(cursor);
 					if (distinctNeighbors < 0L) {
-						return null;
+						return false;
 					}
 				} else if (needDistinctNeighbors) {
 					distinctNeighbors++;
 				}
 			}
 			if (currentRoot != UNKNOWN) {
-				results.add(row(owner, currentRoot,
-						groupCounts(rows, currentRoot, fixedPredicate, distinctNeighbors)));
+				consumer.accept(currentRoot, rows, distinctNeighbors);
 			}
-			return results.finish();
+			return true;
 		}
 	}
 
-	private Counts groupCounts(long rows, long root, long fixedPredicate, long distinctNeighbors) {
+	private Counts groupCounts(long rows, long distinctNeighbors) {
 		return groupField == TripleIndex.SUBJ_IDX
 				? new Counts(rows, 1L, 1L, distinctNeighbors)
 				: new Counts(rows, distinctNeighbors, 1L, 1L);
@@ -1055,7 +1167,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return result;
 	}
 
-	private record CountChannel(String name, int field, boolean distinct) {
+	record CountChannel(String name, int field, boolean distinct) {
 	}
 
 	private record Counts(long rows, long subjects, long predicates, long objects) {

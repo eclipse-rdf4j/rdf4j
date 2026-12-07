@@ -27,6 +27,34 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 		return null;
 	}
 
+	/** The prepared recipe emits complete RDF aggregate rows and can be opened by the physical group dispatcher. */
+	default boolean supportsPhysicalResult() {
+		return false;
+	}
+
+	/** An algorithm that is offered only when its exact invocation can be prepared and quoted. */
+	interface PreparedOnly extends NativeAggregateAlternative {
+		@Override
+		default boolean supportsPhysicalResult() {
+			return true;
+		}
+
+		@Override
+		default LmdbNativeWork estimateWork(NativeLmdbQuerySource source) {
+			return LmdbNativeWork.UNKNOWN;
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			throw new IllegalStateException("A prepared native aggregate invocation is required");
+		}
+
+		@Override
+		default CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
+			return evaluate(bindings);
+		}
+	}
+
 	interface Prepared extends NativeAggregatePhysicalPlan.Producer {
 		LmdbNativeWork estimateWork();
 

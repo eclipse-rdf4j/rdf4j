@@ -1105,7 +1105,7 @@ abstract class LmdbNativeAggregatePlannerBase {
 	}
 
 	/** The GROUP_CONCAT separator: default single space, or a constant literal; anything else declines (null). */
-	private static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
+	static String groupConcatSeparator(org.eclipse.rdf4j.query.algebra.GroupConcat op) {
 		ValueExpr separator = op.getSeparator();
 		if (separator == null) {
 			return " ";

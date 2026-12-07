@@ -777,6 +777,13 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		rowState(aggregateId, groupId).setExtremeValue(0, value);
 	}
 
+	/** Replaces the result when the parallel publisher reuses an ordinal for another merged group. */
+	void replaceMergedSample(int aggregateId, int groupId, Value value) {
+		if (value != null || sampleAt(aggregateId, groupId) != null) {
+			rowState(aggregateId, groupId).setExtremeValue(0, value);
+		}
+	}
+
 	Value rowAggregateResult(int aggregateId, int groupId) {
 		AggState state = rowState(aggregateId, groupId);
 		return switch (state.specs[0].kind) {

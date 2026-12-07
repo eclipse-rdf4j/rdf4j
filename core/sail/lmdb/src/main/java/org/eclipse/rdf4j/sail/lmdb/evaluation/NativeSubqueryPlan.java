@@ -40,9 +40,9 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Evaluation-scoped native lexical boundary. Ordinary subqueries and non-correlated variable-scope-changing graph
- * patterns are independent operands: they evaluate once against the query-entry bindings, then their visible solutions
- * are replayed and term-joined with each surrounding row. Correlated {@code LATERAL} uses its dedicated nested-loop
- * plan instead.
+ * patterns are independent operands: they evaluate once against the query-entry bindings. Their visible solutions are
+ * replayed when they can be observed by more than one consumer or surrounding row. Correlated {@code LATERAL} uses its
+ * dedicated nested-loop plan.
  */
 @Experimental
 final class NativeSubqueryPlan implements SlotPlan {
@@ -199,9 +199,9 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return physicalRecipe == null ? "AUTO" : physicalRecipe.physicalProperties();
 	}
 
-	NativeSubqueryPlan withPhysicalPlan(RowState row) {
+	NativeSubqueryPlan withPhysicalPlan(RowState row, boolean boundedLexical) {
 		if (physicalInput != null) {
-			return this;
+			return !boundedLexical || outputEvidence() != null && outputEvidence().supportsSinglePass() ? this : null;
 		}
 		// A parameter-dependent recipe needs a separate per-entry quote. Do not price it as one independent child.
 		if (frameInputSlots.length != 0 || privateGraphParameters.length != 0 || lateralStepFactory != null
@@ -217,7 +217,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
 		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation,
 				() -> {
-					NativePhysicalResultPlan selected = nativeStep.physicalPlan(body);
+					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body)
+							: nativeStep.physicalPlan(body);
 					if (selected != null && LmdbNativeStrategyPreview.active()) {
 						LmdbNativeStrategyPreview.inspect(selected.step());
 					}
@@ -364,6 +365,12 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return frameFreeState(row).cursor(row.cancellation);
 	}
 
+	/** Called only by a selected, exclusive consumer after arbitration has accepted its recipe. */
+	NativeResultCursor openSinglePass(RowState row, Set<String> columns) {
+		NativeExecutionContext owner = executionContext(row);
+		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns);
+	}
+
 	private NativeLazyResultReplay frameFreeState(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
 		return replayState(execution, this, () -> evaluateOnce(row, frameBindings(row, execution.queryBase())));
@@ -464,6 +471,12 @@ final class NativeSubqueryPlan implements SlotPlan {
 	}
 
 	private NativeLazyResultReplay prepareReplay(RowState row, BindingSet input, NativeExecutionContext owner) {
+		NativeResultCursor producer = openScoped(row, input, owner, null);
+		return new NativeLazyResultReplay(outNames, owner, row.cancellation, producer);
+	}
+
+	private NativeResultCursor openScoped(RowState row, BindingSet input, NativeExecutionContext cachedOwner,
+			Set<String> columns) {
 		row.cancellation.check();
 		QueryEvaluationStep prepared = preparedStep(row);
 		BindingSet bodyInput = NativeEntryBindings.preserve(input, projection == null ? input
@@ -471,12 +484,14 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeLmdbQuerySource source = row.source;
 		NativeCancellationToken cancellation = row.cancellation;
 		NativeResultCursor delegate = inLexicalScope(source, cancellation,
-				() -> NativeResultSteps.open(prepared, bodyInput));
-		NativeResultCursor scoped = new NativeResultCursor() {
+				() -> columns != null && prepared instanceof NativeResultStep nativeStep
+						? nativeStep.evaluateProjectedNative(bodyInput, columns)
+						: NativeResultSteps.open(prepared, bodyInput));
+		return new NativeResultCursor() {
 			@Override
 			public NativeResultRow next() {
-				try (NativeExecutionContext.ProducerScope ignored = owner == null ? null
-						: owner.borrowCachedProducer()) {
+				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+						: cachedOwner.borrowCachedProducer()) {
 					return inLexicalScope(source, cancellation, () -> {
 						cancellation.check();
 						NativeResultRow next = delegate.next();
@@ -503,8 +518,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 			@Override
 			public void close() {
-				try (NativeExecutionContext.ProducerScope ignored = owner == null ? null
-						: owner.borrowCachedProducer()) {
+				try (NativeExecutionContext.ProducerScope ignored = cachedOwner == null ? null
+						: cachedOwner.borrowCachedProducer()) {
 					inLexicalScope(source, cancellation, () -> {
 						delegate.close();
 						return null;
@@ -512,7 +527,6 @@ final class NativeSubqueryPlan implements SlotPlan {
 				}
 			}
 		};
-		return new NativeLazyResultReplay(outNames, owner, cancellation, scoped);
 	}
 
 	private QueryEvaluationStep preparedStep(RowState row) {

@@ -85,6 +85,15 @@ final class NativeReducerCapabilities {
 		return !requiresEncounterReplay;
 	}
 
+	/** Width of an exact additive partial, with term membership supplied separately for DISTINCT counts. */
+	int additiveLongs() {
+		return switch (mergeLaw) {
+		case EXACT_COUNT -> membership == Membership.VISIBLE_MAPPING ? 0 : 1;
+		case LEXICAL_LENGTH -> membership == Membership.NONE ? 2 : 0;
+		default -> 0;
+		};
+	}
+
 	boolean supportsMarginal() {
 		return supportsMarginal(false);
 	}

@@ -28,9 +28,16 @@ import java.util.Set;
  * @param lastResort true for a candidate that is considered only when nothing else opened
  * @param dominates  ids of strategies this candidate structurally dominates at this decision point: whenever both are
  *                   admitted, the dominated one is eliminated regardless of price
+ * @param physical   work or resource evidence carried from the same executable proposal
  */
 record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates) {
+		boolean lastResort, Set<String> dominates, PhysicalEvidence physical) {
+
+	enum PhysicalEvidence {
+		PARTIAL,
+		BOUNDED,
+		COMPLETE
+	}
 
 	@FunctionalInterface
 	interface Opener<T> {
@@ -40,6 +47,7 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	LmdbNativeCandidate {
 		Objects.requireNonNull(id, "id");
 		Objects.requireNonNull(quote, "quote");
+		Objects.requireNonNull(physical, "physical evidence");
 		Objects.requireNonNull(opener, "opener");
 		release = release == null ? () -> {
 		} : release;
@@ -47,23 +55,28 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener) {
-		return new LmdbNativeCandidate<>(id, quote, opener, null, false, Set.of());
+		return of(id, quote, opener, null);
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of());
+		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL);
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
-		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates);
+		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates,
+				physical);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical);
+	}
+
+	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence);
 	}
 
 	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */

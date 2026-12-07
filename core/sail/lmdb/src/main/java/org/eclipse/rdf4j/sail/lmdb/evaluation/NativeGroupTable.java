@@ -171,6 +171,16 @@ final class NativeGroupTable implements AutoCloseable {
 								&& a.resultDemand == NativeAggregateResultDemand.FULL_VALUE));
 	}
 
+	/** The storage recipe shared by ordinary serial grouping and typed result production. */
+	static NativeAggregatePhysicalPlan.Retention directRetention(int[] groupSlots, AggregateSpec[] aggregates) {
+		if (!usesTypedEvents(groupSlots, aggregates)) {
+			return NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS;
+		}
+		return NativeTypedGroupStore.compactWidth(groupSlots.length, aggregates) > 0
+				? NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS
+				: NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
+	}
+
 	/** A live ordered prefix may contain arbitrarily many secondary groups; it must never expose an unbounded map. */
 	static NativeGroupTable boundedPrefix(int[] groups, AggregateSpec[] aggregates, AggContext context, RowState row) {
 		if (!NativeTypedGroupStore.supports(aggregates)) {

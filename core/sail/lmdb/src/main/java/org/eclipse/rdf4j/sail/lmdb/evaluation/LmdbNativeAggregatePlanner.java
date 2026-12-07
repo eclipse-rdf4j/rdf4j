@@ -390,6 +390,14 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		if (arg == null) {
 			return alternatives.isEmpty() ? null : alternatives.getFirst().step();
 		}
+		if (havingCondition == null && inheritedFrameInputNames.isEmpty() && inheritedLateralFrameInputNames.isEmpty()
+				&& lateralFrameInputNames.isEmpty()) {
+			var groupedFold = LmdbNativeGroupedFold.tryCreate(group,
+					pattern -> compileContextConstraint(pattern, context.getDataset()));
+			if (groupedFold != null) {
+				alternatives.add(groupedFold);
+			}
+		}
 		boolean strictCompare = strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT;
 		// Every semantic row/group evaluation owns one term authority, even when this particular plan has no synthetic
 		// constants. Store ids are normally canonical, but legacy dictionaries can preserve term-equal language-tag

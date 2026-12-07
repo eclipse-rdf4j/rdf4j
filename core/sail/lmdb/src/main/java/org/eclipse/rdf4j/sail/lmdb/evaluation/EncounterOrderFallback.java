@@ -407,6 +407,8 @@ final class AggregateSpec {
 @Experimental
 final class AggContext {
 	private static final int INITIAL_VALUE_CACHE_CAPACITY = 16;
+	private static final long MAX_VALUE_CACHE_BYTES = 1L << 20;
+	private static final int VALUE_CACHE_BUDGET_DIVISOR = 16;
 	private static final long ARRAY_HEADER_BYTES = 16L;
 	private static final long REFERENCE_BYTES = Long.BYTES;
 	private static final long VALUE_OBJECT_BYTES = 64L;
@@ -428,6 +430,7 @@ final class AggContext {
 	final boolean deferDistinctValueAggregates;
 	private final KernelRuntime.MemoryAccount memory;
 	private final KernelRuntime.AggregateMemory ownedMemory;
+	private final long valueCacheLimit;
 	private long[] valueCacheIds;
 	private Value[] valueCacheValues;
 	private byte[] valueCacheStates;
@@ -465,10 +468,19 @@ final class AggContext {
 		this.deferDistinctValueAggregates = deferDistinctValueAggregates;
 		this.ownedMemory = memory == null && source instanceof SyntheticValueSource synthetic
 				&& synthetic.executionContext() != null
-						? KernelRuntime.AggregateMemory.forLedger(synthetic.executionContext().memoryLedger())
+						? KernelRuntime.AggregateMemory.forLedger(synthetic.executionContext().memoryLedger(),
+								"aggregate-decoded-cache")
 						: null;
 		this.memory = memory != null ? memory : ownedMemory;
+		this.valueCacheLimit = this.memory instanceof KernelRuntime.AggregateMemory account
+				? Math.min(MAX_VALUE_CACHE_BYTES, account.regularBudgetBytes() / VALUE_CACHE_BUDGET_DIVISOR)
+				: MAX_VALUE_CACHE_BYTES;
 		this.comparator.setStrict(strictCompare);
+	}
+
+	private boolean reserveValueCache(long bytes) {
+		return bytes >= 0L && bytes <= valueCacheLimit - valueCacheArrayBytes - retainedValueBytes
+				&& (memory == null || memory.tryReserve(bytes));
 	}
 
 	/** COUNT-only and other primitive routes never own an unused value-cache reservation. */
@@ -477,7 +489,7 @@ final class AggContext {
 			return false;
 		}
 		long bytes = valueCacheMemoryBytes(INITIAL_VALUE_CACHE_CAPACITY);
-		if (memory != null && !memory.tryReserve(bytes)) {
+		if (!reserveValueCache(bytes)) {
 			valueCacheUnavailable = true;
 			return false;
 		}
@@ -485,7 +497,7 @@ final class AggContext {
 			this.valueCacheIds = new long[INITIAL_VALUE_CACHE_CAPACITY];
 			this.valueCacheValues = new Value[INITIAL_VALUE_CACHE_CAPACITY];
 			this.valueCacheStates = new byte[INITIAL_VALUE_CACHE_CAPACITY];
-			this.valueCacheArrayBytes = this.memory == null ? 0L : bytes;
+			this.valueCacheArrayBytes = bytes;
 		} catch (RuntimeException | Error problem) {
 			if (this.memory != null) {
 				this.memory.release(bytes);
@@ -512,23 +524,16 @@ final class AggContext {
 		if (value == null) {
 			return null;
 		}
-		long retainedBytes = 0L;
-		boolean retained = false;
-		if (memory != null) {
-			retainedBytes = ownedValueBytes(value);
-			if (retainedBytes < 0L || !memory.tryReserve(retainedBytes)) {
-				// The caller still receives the exact value. An optional memo must not change expression semantics when
-				// its value graph cannot be bounded or the query ledger declines another retained object.
-				return value;
-			}
-			retained = retainedBytes > 0L;
+		long retainedBytes = ownedValueBytes(value);
+		if (!reserveValueCache(retainedBytes)) {
+			// The caller still receives the exact value when its footprint cannot be bounded or the memo is full.
+			return value;
 		}
+		retainedValueBytes += retainedBytes;
+		boolean cached = false;
 		try {
 			if (valueCacheSize >= valueCacheThreshold) {
 				if (!growValueCache()) {
-					if (retained) {
-						memory.release(retainedBytes);
-					}
 					return value;
 				}
 				slot = valueCacheSlot(id, bankState);
@@ -537,15 +542,15 @@ final class AggContext {
 			valueCacheValues[slot] = value;
 			valueCacheStates[slot] = bankState;
 			valueCacheSize++;
-			if (retained) {
-				retainedValueBytes = Math.addExact(retainedValueBytes, retainedBytes);
-			}
+			cached = true;
 			return value;
-		} catch (RuntimeException | Error problem) {
-			if (retained) {
-				memory.release(retainedBytes);
+		} finally {
+			if (!cached) {
+				retainedValueBytes -= retainedBytes;
+				if (memory != null) {
+					memory.release(retainedBytes);
+				}
 			}
-			throw problem;
 		}
 	}
 
@@ -576,7 +581,7 @@ final class AggContext {
 		byte[] oldStates = valueCacheStates;
 		int capacity = oldIds.length << 1;
 		long replacementBytes = valueCacheMemoryBytes(capacity);
-		if (memory != null && !memory.tryReserve(replacementBytes)) {
+		if (!reserveValueCache(replacementBytes)) {
 			return false;
 		}
 		long[] replacementIds;
@@ -607,8 +612,8 @@ final class AggContext {
 		valueCacheThreshold = capacity * 3 >>> 2;
 		if (memory != null) {
 			memory.release(valueCacheArrayBytes);
-			valueCacheArrayBytes = replacementBytes;
 		}
+		valueCacheArrayBytes = replacementBytes;
 		return true;
 	}
 
@@ -616,7 +621,7 @@ final class AggContext {
 	void releaseValueCache() {
 		valueCacheUnavailable = true;
 		long cacheBytes = retainedValueBytes + valueCacheArrayBytes;
-		if (cacheBytes > 0L) {
+		if (memory != null && cacheBytes > 0L) {
 			memory.release(cacheBytes);
 		}
 		if (ownedMemory != null) {
@@ -955,6 +960,16 @@ final class AggState {
 		if (boundedValues != null) {
 			boundedValues.releaseDecoded();
 		}
+	}
+
+	/** Reuses a lexical-only state after its group was emitted. Membership can only carry a last value. */
+	void resetLexicalLengths() {
+		assert concatLengths != null && boundedChannels == null && boundedRows == null
+				&& boundedValues == null && externalConcats == null;
+		Arrays.fill(concatLengths, 0L);
+		Arrays.fill(concatItems, 0L);
+		Arrays.fill(channelInitialized, false);
+		Arrays.fill(channelFresh, false);
 	}
 
 	void closeExternal() {

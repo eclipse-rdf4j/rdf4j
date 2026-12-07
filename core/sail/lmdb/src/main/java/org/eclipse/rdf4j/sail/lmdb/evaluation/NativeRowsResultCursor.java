@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -31,6 +32,9 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private final NativeExecutionPhaseEvent.InputOwner inputPhases;
 	private final NativeResultRow.Schema schema;
 	private final int[] targets;
+	private final NativeLogicalResultTransferPlan.AliasProjection aliasProjection;
+	private final Set<String> observedColumns;
+	private NativeResultCursor aliasInput;
 	private RowState row;
 	private RowCursor input;
 	private NativeResultRow repeated;
@@ -38,8 +42,11 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private boolean initialized, active, closeRequested, cleanupStarted, completed;
 
 	NativeRowsResultCursor(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base,
-			NativeExecutionContext context, boolean closeContext) {
+			NativeExecutionContext context, boolean closeContext,
+			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns) {
 		this.step = step;
+		this.aliasProjection = aliasProjection;
+		this.observedColumns = observedColumns;
 		this.source = source;
 		this.base = base;
 		this.context = context;
@@ -128,8 +135,15 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 			if (!LmdbNativeAggregateCompiler.initializeRow(row, base, source, step.layout)) {
 				return null;
 			}
-			input = step.arg.open(row);
+			if (aliasProjection == null) {
+				input = step.arg.open(row);
+			} else {
+				aliasInput = aliasProjection.open(row, observedColumns);
+			}
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, "nativePhysicalCells");
+		}
+		if (aliasInput != null) {
+			return aliasInput.next();
 		}
 		for (;;) {
 			cancellation.check();
@@ -205,6 +219,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	}
 
 	private Throwable cleanup(Throwable failure) {
+		failure = KernelRuntime.closeResource(aliasInput, failure);
 		failure = KernelRuntime.closeResource(input, failure);
 		if (row != null) {
 			failure = KernelRuntime.closeResource(row::closeDecodedInputs, failure);

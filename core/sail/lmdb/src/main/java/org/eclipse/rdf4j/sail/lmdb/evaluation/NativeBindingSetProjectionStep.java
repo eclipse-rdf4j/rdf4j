@@ -13,9 +13,12 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.function.Function;
 import java.util.function.IntSupplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
@@ -61,10 +64,39 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 		this.includeAllParentBindings = original.includeAllParentBindings;
 	}
 
+	/** A total, one-to-one projection can preserve order and cardinality while these sort bindings stay unchanged. */
+	QueryEvaluationStep rewriteOrderPreservingInput(String[] orderBindings,
+			Function<QueryEvaluationStep, QueryEvaluationStep> rewrite) {
+		for (String name : orderBindings) {
+			boolean present = false;
+			for (int index = 0; index < targetNames.length; index++) {
+				if (targetNames[index].equals(name)) {
+					if (!sourceNames[index].equals(name)) {
+						return null;
+					}
+					present = true;
+				}
+			}
+			if (!present) {
+				return null;
+			}
+		}
+		QueryEvaluationStep rewritten = rewrite.apply(arg);
+		return rewritten == null ? null : new NativeBindingSetProjectionStep(rewritten, this);
+	}
+
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
 		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
 				? nativeStep.physicalPlan(bindings)
+				: null;
+		return child == null ? null : physicalResult(child);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
+				? nativeStep.boundedLexicalPlan(bindings)
 				: null;
 		return child == null ? null : physicalResult(child);
 	}
@@ -76,14 +108,20 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 			if (includeAllParentBindings) {
 				mapped.putAll(evidence.columns());
 			}
+			Map<String, NativePhysicalOutputEvidence.Column> assignments = new LinkedHashMap<>();
 			for (int index = 0; index < sourceNames.length; index++) {
 				NativePhysicalOutputEvidence.Column column = evidence.column(sourceNames[index]);
 				if (column == null) {
 					evidence = null;
 					break;
 				}
-				mapped.put(targetNames[index], column);
+				NativePhysicalOutputEvidence.Column previous = assignments.putIfAbsent(targetNames[index], column);
+				if (previous != null && !previous.equals(column)) {
+					evidence = null;
+					break;
+				}
 			}
+			mapped.putAll(assignments);
 			if (evidence != null) {
 				evidence = evidence.withColumns(child.input(), mapped);
 			}
@@ -123,7 +161,23 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings);
+		return evaluateProjectedNative(bindings, null);
+	}
+
+	@Override
+	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns) {
+		NativeResultCursor delegate;
+		if (arg instanceof NativeResultStep nativeStep) {
+			Set<String> inputs = new HashSet<>();
+			for (int index = 0; index < sourceNames.length; index++) {
+				if (columns == null || columns.contains(targetNames[index])) {
+					inputs.add(sourceNames[index]);
+				}
+			}
+			delegate = nativeStep.evaluateProjectedNative(bindings, inputs);
+		} else {
+			delegate = NativeResultSteps.open(arg, bindings);
+		}
 		Map<String, Integer> indices = new LinkedHashMap<>();
 		if (includeAllParentBindings) {
 			bindings.getBindingNames().forEach(name -> indices.put(name, indices.size()));

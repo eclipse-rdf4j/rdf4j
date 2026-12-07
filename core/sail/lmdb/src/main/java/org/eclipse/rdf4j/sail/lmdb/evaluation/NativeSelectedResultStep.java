@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -52,6 +53,12 @@ final class NativeSelectedResultStep implements NativeResultStep, NativeSelected
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
 		publishRuntimeQuote();
 		return delegate.evaluateNative(bindings);
+	}
+
+	@Override
+	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns) {
+		publishRuntimeQuote();
+		return delegate.evaluateProjectedNative(bindings, columns);
 	}
 
 	@Override

@@ -46,7 +46,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 		}
 	}
 
-	record OutputProof(NativePhysicalOutputEvidence evidence, long outputMask, List<Integer> integerSlots) {
+	record OutputProof(NativePhysicalOutputEvidence evidence, long outputMask, List<Integer> integerSlots,
+			boolean primitiveLengthTransfer) {
 		OutputProof {
 			integerSlots = List.copyOf(integerSlots);
 		}
@@ -107,14 +108,18 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** Binds only proven independent lexical producers. The original AUTO plan remains a separate alternative. */
 	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row) {
+		return bindLexicalInputs(input, row, false);
+	}
+
+	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row, boolean boundedLexical) {
 		if (input instanceof NativeSubqueryPlan subquery) {
-			return subquery.withPhysicalPlan(row);
+			return subquery.withPhysicalPlan(row, boundedLexical);
 		}
 		if (input instanceof ExtensionPlan extension) {
-			SlotPlan child = bindLexicalInputs(extension.arg, row);
+			SlotPlan child = bindLexicalInputs(extension.arg, row, boundedLexical);
 			return child == null ? null : child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
 		}
-		return input;
+		return boundedLexical ? null : input;
 	}
 
 	/** Uses the already prepared worker callbacks and the selected physical order, never a new child ranking. */
@@ -153,6 +158,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 		STREAMING,
 		/** Exact input events pass through membership, encounter and output sorts, including resident runs. */
 		BOUNDED_EVENTS,
+		/** Mergeable per-key partials replace per-input events in resident and spilled storage. */
+		COMPACT_PARTIALS,
 		/** Reducer/key state grows or refuses its ledger claim; it never performs an external membership sort. */
 		RESIDENT_STATE,
 		/** Group states can remain resident; shared ledger pressure can require an external membership merge. */
@@ -161,13 +168,15 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	static NativeAggregatePhysicalPlan typed(NativeGroupResultCursor.GroupingPlan plan,
 			NativeGroupIteration iteration) {
-		Retention retention = plan.streaming() ? Retention.STREAMING
-				: NativeGroupTable.usesTypedEvents(iteration.groupSlots, iteration.aggregates)
-						? Retention.BOUNDED_EVENTS
-						: iteration.groupSlots.length == 0 && plan.channels().channelCount() == 0
-								? Retention.STREAMING
-								: Retention.RETAINED_GROUPS;
-		Producer producer = NativeTypedGroupingProducer.create(plan, iteration);
+		Retention retention = NativeGroupTable.directRetention(iteration.groupSlots, iteration.aggregates);
+		if (plan.streaming() || iteration.groupSlots.length == 0 && plan.channels().channelCount() == 0
+				&& retention == Retention.RETAINED_GROUPS) {
+			retention = Retention.STREAMING;
+		}
+		Producer producer = plan.lengthFold();
+		if (producer == null) {
+			producer = NativeTypedGroupingProducer.create(plan, iteration);
+		}
 		if (producer == null) {
 			producer = NativeSelectedResultProducer.create(plan, iteration);
 		}

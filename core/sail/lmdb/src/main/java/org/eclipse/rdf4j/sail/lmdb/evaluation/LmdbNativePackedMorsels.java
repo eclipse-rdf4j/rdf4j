@@ -135,7 +135,7 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	private record AggregateFootprint(long coordinator, long worker) {
+	private record AggregateFootprint(long coordinator, long workerRows, long workerReducer) {
 		static AggregateFootprint forPlan(RowState row, int[] groups, AggregateSpec[] aggregates) {
 			// Object shells and array headers plus slots, undo trail, and optional summary-cell references.
 			long rowBytes = 320L + 16L * row.slots.length + 20L * row.trailSlots.length;
@@ -147,11 +147,15 @@ final class LmdbNativePackedMorsels {
 				localReducer += 512L * (16L + 8L * (groups.length + aggregates.length));
 			}
 			// The coordinator holds one row; each worker holds a projected row and an active input plan.
-			return new AggregateFootprint(512L + rowBytes, 384L + 2L * rowBytes + localReducer);
+			return new AggregateFootprint(512L + rowBytes, 2L * rowBytes, localReducer);
+		}
+
+		long worker() {
+			return 384L + workerRows + workerReducer;
 		}
 
 		long bytes(int workers) {
-			return Math.addExact(coordinator, Math.multiplyExact(worker, workers));
+			return Math.addExact(coordinator, Math.multiplyExact(worker(), workers));
 		}
 	}
 
@@ -300,7 +304,10 @@ final class LmdbNativePackedMorsels {
 						} catch (ValueExprEvaluationException numericError) {
 							throw EncounterOrderFallback.numericReductionError();
 						}
-						combinedMemory.accountSums(combined);
+						table.close();
+						session.tables[worker] = null;
+						combinedMemory.releaseMergedTable(combined, session.workerMemory[worker]);
+						session.workerMemory[worker] = null;
 					}
 				}
 				if (combined == null)
@@ -801,38 +808,59 @@ final class LmdbNativePackedMorsels {
 		}
 	}
 
-	private static final class WorkerAggregateMemory implements KernelRuntime.MemoryAccount {
+	private static final class WorkerAggregateMemory {
 		private final LmdbQueryMemoryManager.Reservation reservation;
-		private long retainedState;
+		private final long reducerBytes;
+		private final long bytesPerGroup;
+		private long retainedGroupBytes;
+		private long retainedSumBytes;
 
-		WorkerAggregateMemory(LmdbQueryMemoryManager.Reservation reservation) {
+		WorkerAggregateMemory(LmdbQueryMemoryManager.Reservation reservation, long reducerBytes, int groups,
+				int aggregates) {
 			this.reservation = reservation;
+			this.reducerBytes = reducerBytes;
+			// Include key and count lanes and spare capacity during a hash/tuple resize.
+			bytesPerGroup = 384L + 48L * (groups + aggregates);
 		}
 
-		@Override
-		public boolean tryReserve(long bytes) {
-			return reservation.tryGrow(bytes);
-		}
-
-		@Override
-		public void release(long bytes) {
-			reservation.release(bytes);
+		void admitGroup() {
+			reserve(bytesPerGroup);
+			retainedGroupBytes = Math.addExact(retainedGroupBytes, bytesPerGroup);
 		}
 
 		void accountSums(NativeGroupTable table) {
-			if (table.single == null || table.single.sums == null) {
-				return;
+			if (table.single != null && table.single.sums != null) {
+				accountSums(table, retainedSumBytes);
 			}
+		}
+
+		void releaseMergedTable(NativeGroupTable table, WorkerAggregateMemory consumed) {
+			// New groups are already charged by the destination table. Reuse the consumed table's charge for
+			// any adopted sums and release the rest together once its backing arrays can be discarded.
+			long previous = retainedSumBytes + consumed.retainedSumBytes + consumed.retainedGroupBytes
+					+ consumed.reducerBytes;
+			accountSums(table, previous);
+		}
+
+		private void accountSums(NativeGroupTable table, long previous) {
 			long current = 0L;
-			for (int index = 0; index < table.aggregates.length; index++) {
-				current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+			if (table.single != null && table.single.sums != null) {
+				for (int index = 0; index < table.aggregates.length; index++) {
+					current = Math.addExact(current, AggContext.ownedValueBytes(table.single.sumValue(index)));
+				}
 			}
-			if (current > retainedState) {
-				reserve(current - retainedState);
-			} else if (current < retainedState) {
-				release(retainedState - current);
+			if (current > previous) {
+				reserve(current - previous);
+			} else if (current < previous) {
+				reservation.release(previous - current);
 			}
-			retainedState = current;
+			retainedSumBytes = current;
+		}
+
+		private void reserve(long bytes) {
+			if (!reservation.tryGrow(bytes)) {
+				throw new KernelRuntime.AllocationDeniedException();
+			}
 		}
 	}
 
@@ -856,6 +884,8 @@ final class LmdbNativePackedMorsels {
 		final NativeTypedGroupStore typedGroups;
 		final ArrayBlockingQueue<Page> free;
 		final LmdbQueryMemoryManager.Reservation outputMemory;
+		final AggregateFootprint aggregateFootprint;
+		final LmdbQueryMemoryManager.QueryLedger aggregateLedger;
 		boolean started;
 		boolean aggregateCompleted;
 		volatile boolean orderedInputMemoryRefused;
@@ -865,7 +895,8 @@ final class LmdbNativePackedMorsels {
 				NativeFilterLease owners, List<Job> jobs, NativeLmdbQuerySource.ParallelSource[] sources,
 				LmdbNativeParallelPipelines.TaskReservation reservation,
 				LmdbQueryMemoryManager.Reservation memory, int queuePages, int pageRows,
-				NativeTypedGroupStore typedGroups) {
+				NativeTypedGroupStore typedGroups, AggregateFootprint aggregateFootprint,
+				LmdbQueryMemoryManager.QueryLedger aggregateLedger) {
 			// The coordinator will immediately start overwriting its output row. Workers, including lazily
 			// initialized UNION jobs, must always seed from an immutable snapshot of the entry bindings.
 			this.parent = parent.fork();
@@ -879,6 +910,8 @@ final class LmdbNativePackedMorsels {
 			this.sources = sources;
 			this.reservation = reservation;
 			outputMemory = memory;
+			this.aggregateFootprint = aggregateFootprint;
+			this.aggregateLedger = aggregateLedger;
 			execution = new LmdbNativeMorselExecutor<>(sources.length, queuePages, parent.cancellation);
 			contexts = new AggContext[sources.length];
 			tables = new NativeGroupTable[sources.length];
@@ -926,10 +959,11 @@ final class LmdbNativePackedMorsels {
 				if (units < 2L || roots / 2L < floor)
 					return null;
 				int desired = (int) Math.min(units, workerLimit);
+				AggregateFootprint footprint = null;
+				LmdbQueryMemoryManager.QueryLedger ledger = null;
 				if (aggregate != null) {
-					AggregateFootprint footprint = AggregateFootprint.forPlan(row, aggregate.groups, aggregate.specs);
-					LmdbQueryMemoryManager.QueryLedger ledger = row.memoryScope
-							.ledger(LmdbNativeHashJoin.queryMemory());
+					footprint = AggregateFootprint.forPlan(row, aggregate.groups, aggregate.specs);
+					ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 					if (reservation != null) {
 						desired = Math.min(desired, reservation.grantedWorkers());
 					}
@@ -1004,7 +1038,7 @@ final class LmdbNativePackedMorsels {
 					if (source == null || source.idSpace() != row.source.idSpace())
 						return null;
 				Session session = new Session(row, columns, exact, aggregate, target, owners, jobs, sources,
-						reservation, memory, queuePages, pageRows, typedGroups);
+						reservation, memory, queuePages, pageRows, typedGroups, footprint, ledger);
 				transferred = true;
 				return session;
 			} catch (AdmissionDecline decline) {
@@ -1047,8 +1081,11 @@ final class LmdbNativePackedMorsels {
 				try (var noSpill = aggregate == null ? null : NativeExecutionContext.refuseAggregateSpill();
 						LmdbNativeProbeDeadline.Scope ignored = LmdbNativeProbeDeadline.inherit(probeDeadline);
 						NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent
-								.inputScope(execution.cancellation)) {
-					runWorker(index);
+								.inputScope(execution.cancellation);
+						KernelRuntime.AggregateMemory decodedValues = aggregate == null || typedGroups != null ? null
+								: KernelRuntime.AggregateMemory.forLedger(aggregateLedger,
+										"packed-worker-decoded-cache")) {
+					runWorker(index, decodedValues);
 					if (!execution.stopped()) {
 						inputPhases.complete();
 					}
@@ -1056,7 +1093,7 @@ final class LmdbNativePackedMorsels {
 			});
 		}
 
-		void runWorker(int index) throws IOException, InterruptedException {
+		void runWorker(int index, KernelRuntime.MemoryAccount decodedValues) throws IOException, InterruptedException {
 			WorkerPlan worker = null;
 			int workerJob = -1;
 			RowState projected = null;
@@ -1065,13 +1102,11 @@ final class LmdbNativePackedMorsels {
 			try {
 				if (aggregate != null) {
 					if (typedGroups == null) {
-						WorkerAggregateMemory memory = new WorkerAggregateMemory(outputMemory);
+						WorkerAggregateMemory memory = new WorkerAggregateMemory(outputMemory,
+								aggregateFootprint.workerReducer(), aggregate.groups.length, aggregate.specs.length);
 						workerMemory[index] = memory;
-						contexts[index] = new AggContext(sources[index], aggregate.strict, true, true, memory);
-						// Include key and count lanes and spare capacity during a hash/tuple resize.
-						long perGroup = 384L + 48L * (aggregate.groups.length + aggregate.specs.length);
-						Runnable beforeGroupInsert = aggregate.groups.length == 0 ? null
-								: () -> memory.reserve(perGroup);
+						contexts[index] = new AggContext(sources[index], aggregate.strict, true, true, decodedValues);
+						Runnable beforeGroupInsert = aggregate.groups.length == 0 ? null : memory::admitGroup;
 						tables[index] = NativeGroupTable.createParallel(aggregate.groups, aggregate.specs,
 								contexts[index], aggregate.membership, false, beforeGroupInsert);
 					}
@@ -1188,6 +1223,18 @@ final class LmdbNativePackedMorsels {
 						projected.closeDecodedInputs();
 				} catch (RuntimeException | Error problem) {
 					closing = addFailure(closing, problem);
+				}
+				if (aggregate != null) {
+					AggContext context = contexts[index];
+					if (context != null) {
+						// The reducer can retain this context; all later value lookups still use its live source.
+						closing = KernelRuntime.closeResource(context::releaseValueCache, closing);
+					}
+					try {
+						outputMemory.release(aggregateFootprint.workerRows());
+					} catch (RuntimeException | Error problem) {
+						closing = addFailure(closing, problem);
+					}
 				}
 				if (page != null)
 					recycle(page);

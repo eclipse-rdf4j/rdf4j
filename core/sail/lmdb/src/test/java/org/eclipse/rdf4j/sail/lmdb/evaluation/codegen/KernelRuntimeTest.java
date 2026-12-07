@@ -163,6 +163,17 @@ class KernelRuntimeTest {
 	}
 
 	@Test
+	void topKRetainsTheSameEncounterOrderAsFullSortWhenCutoffTies() {
+		long[] input = { 5L, 10L, 5L, 11L, 5L, 12L, 9L, 13L, 5L, 14L, 5L, 15L };
+		int[] keys = { 0 };
+		boolean[] descending = { true };
+		long[] sorted = input.clone();
+		KernelRuntime.sortRows(sorted, 6, 2, keys, descending, null);
+		assertEquals(3, KernelRuntime.topKRows(input, 6, 2, keys, descending, null, 3));
+		assertArrayEquals(Arrays.copyOf(sorted, 6), Arrays.copyOf(input, 6));
+	}
+
+	@Test
 	void topKMatchesFullSortPrefix() {
 		Random random = new Random(7);
 		int rowCount = 500;

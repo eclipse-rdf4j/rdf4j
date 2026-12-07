@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -536,6 +537,41 @@ class LmdbNativePackedMorselsTest {
 
 		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > parallelRuns, "must exercise parallel aggregation");
 		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get(), "a global integer SUM fits in one state per worker");
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedNumericPartialsLeaveRoomForTheCompletedResult(boolean weightedUnion) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI measure = values.createIRI(EX, "measure");
+			String highDigits = "9".repeat(160);
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(values.createIRI(EX, "s" + i), measure,
+						values.createLiteral(highDigits + (1000 + i), XSD.INTEGER));
+			}
+			connection.commit();
+		}
+		String input = "?s a ex:Root; ex:measure ?v .";
+		if (weightedUnion) {
+			String arm = "{ " + input + " ?s ex:p ?p . }";
+			input = arm + " UNION " + arm;
+		}
+		String query = "SELECT (SUM(?v) AS ?total) (AVG(?v) AS ?mean) (COUNT(*) AS ?n) WHERE { " + input + " }";
+		List<BindingSet> expected = generic(query, null);
+		assertEquals(weightedUnion ? 1022L : 128L, ((Literal) expected.getFirst().getValue("n")).longValue());
+		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(24L << 10, 24L << 10);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		long spillRuns = NativeSpillSort.SPILL_RUNS.get();
+		try {
+			assertEquals(canonical(expected), canonical(evaluate(query, "packedFtreeAggregate(parallel)", null)));
+			assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get());
+			assertEquals(0L, manager.usedBytes());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
 	}
 
 	@ParameterizedTest
