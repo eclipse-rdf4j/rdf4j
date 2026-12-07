@@ -96,6 +96,14 @@ final class NativeReducerCapabilities {
 		};
 	}
 
+	/** A producer that owns the whole group can export the final value without an order-changing merge. */
+	boolean supportsCompletedRange() {
+		return switch (mergeLaw) {
+		case EXACT_COUNT, EXACT_NUMERIC, EXTREMA_REPRESENTATIVE, ELIGIBLE_SAMPLE -> true;
+		default -> false;
+		};
+	}
+
 	boolean supportsMarginal() {
 		return supportsMarginal(false);
 	}

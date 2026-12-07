@@ -71,6 +71,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final boolean[][] numericErrors;
 	private final AggContext numericContext;
 	private final LmdbNativeKernelBindings.KernelGroupLayout groupLayout;
+	private NativeExecutionContext completedAggregateValues;
 	private final int[] columnSlots;
 	private final int[] outputSlots;
 	private final AggState[][] rowStates;
@@ -601,6 +602,34 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		return aggregate < groupLayout.outs.length
 				? scratch.layout.positionMask(groupLayout.outs[aggregate].spec.name)
 				: ValuePosition.NONE;
+	}
+
+	void completedAggregateValues(NativeExecutionContext values) {
+		completedAggregateValues = values;
+	}
+
+	Value numericOutputValue(int aggregate, long value) {
+		return completedAggregateValues == null ? numericResult(aggregate, Math.toIntExact(value))
+				: completedAggregateValues.valueOf(value);
+	}
+
+	Value rowOutputValue(int aggregate, long value) {
+		return completedAggregateValues == null ? rowAggregateResult(aggregate, Math.toIntExact(value))
+				: completedAggregateValues.valueOf(value);
+	}
+
+	@Override
+	public int compareOutputValues(long left, long right, int column) {
+		if (completedAggregateValues != null && column >= groupLayout.groupEngineSlots.length) {
+			int output = column - groupLayout.groupEngineSlots.length;
+			int encoding = groupLayout.outs[output].encoding;
+			if (encoding == LmdbNativeKernelBindings.ENC_ROW_STATE
+					|| encoding == LmdbNativeKernelBindings.ENC_EXACT_NUMERIC) {
+				return comparator.compare(completedAggregateValues.valueOf(left),
+						completedAggregateValues.valueOf(right));
+			}
+		}
+		return KernelHooks.super.compareOutputValues(left, right, column);
 	}
 
 	@Override

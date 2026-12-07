@@ -476,7 +476,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		OrderedInput orderedInput = orderedReplay ? new OrderedInput(aggregate, layout) : null;
 		boolean completeRanges = orderedInput == null
-				&& ownsCompletePackedRanges(lowered.kernel.pipeline, aggregate, rootProducer, rootAdjacency,
+				&& ownsCompletePackedRanges(lowered.kernel.pipeline, aggregate, layout, rootProducer, rootAdjacency,
 						partitionPlan, rootDomain, domains, row, emitter);
 		// DISTINCT channels move to the hook sidecar in the worker variant so the consumer can reach the per-partition
 		// id sets; the rewrite also drops the ordered-domain fast path, whose agO counter counts RUNS of equal values
@@ -527,12 +527,11 @@ final class LmdbNativeParallelKernelAggregate {
 
 	/** A preserved, unique producer key in GROUP BY puts every occurrence of its groups in one root window. */
 	private static boolean ownsCompletePackedRanges(List<LmdbNativeKernelIr.Node> pipeline, Aggregate aggregate,
-			LmdbNativeKernelIr.Node root, int rootAdjacency, LmdbNativeKernelPartitions.PartitionPlan partitions,
-			int rootDomain, LmdbNativeKernelBindings.BoundDomains domains, RowState row, NativeGroupIteration emitter) {
-		for (LmdbNativeKernelIr.AggregateOutput output : aggregate.outputs) {
-			if (!output.isCountKind() && output.kind != LmdbNativeKernelIr.AGG_MIN_ID
-					&& output.kind != LmdbNativeKernelIr.AGG_MAX_ID) {
-				// These encodings depend on a per-window hook state. The partial exchange detaches that state.
+			KernelGroupLayout layout, LmdbNativeKernelIr.Node root, int rootAdjacency,
+			LmdbNativeKernelPartitions.PartitionPlan partitions, int rootDomain,
+			LmdbNativeKernelBindings.BoundDomains domains, RowState row, NativeGroupIteration emitter) {
+		for (var output : layout.outs) {
+			if (!output.spec.reducer.supportsCompletedRange()) {
 				return false;
 			}
 		}
@@ -1492,19 +1491,59 @@ final class LmdbNativeParallelKernelAggregate {
 		private final Aggregate aggregate;
 		private final Runnable cancellationPoll;
 		private final TreeMap<Long, ArrayDeque<long[]>> ranges = new TreeMap<>();
+		private final KernelGroupLayout layout;
+		private final NativeExecutionContext values;
 		private final int width;
 		private long count;
 
-		private CompletedRanges(RowState row, Aggregate aggregate, Runnable cancellationPoll, int workers) {
+		private CompletedRanges(RowState row, Aggregate aggregate, KernelGroupLayout layout,
+				Runnable cancellationPoll, int workers) {
 			this.aggregate = aggregate;
+			this.layout = layout;
 			width = aggregate.stride();
 			this.cancellationPoll = cancellationPoll;
 			memory = PartialMemory.open(row.memoryScope, 0L);
 			try {
 				memory.reserveExchange(workers);
+				boolean hasSidecars = Arrays.stream(layout.outs)
+						.anyMatch(output -> output.encoding == LmdbNativeKernelBindings.ENC_EXACT_NUMERIC
+								|| output.encoding == LmdbNativeKernelBindings.ENC_ROW_STATE);
+				NativeExecutionContext owner = row.source instanceof SyntheticValueSource synthetic
+						? synthetic.executionContext()
+						: null;
+				values = hasSidecars ? NativeExecutionContext.memoryOnlyRuntimeValues(owner,
+						row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())) : null;
 			} catch (RuntimeException | Error problem) {
 				memory.close();
 				throw problem;
+			}
+		}
+
+		/** Finalize every sidecar under its worker's live scope, before publishing the reusable output buffer. */
+		void detach(long[] packed, int rows, LmdbNativeKernelHooks hooks, Runnable poll) {
+			if (values == null) {
+				return;
+			}
+			for (int row = 0; row < rows; row++) {
+				int base = row * width + layout.groupEngineSlots.length;
+				for (int output = 0; output < layout.outs.length; output++) {
+					if ((output & 1023) == 0) {
+						poll.run();
+					}
+					int column = base + output;
+					switch (layout.outs[output].encoding) {
+					case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC:
+						packed[column] = values.internGeneratedKey(hooks.numericResult(output,
+								Math.toIntExact(packed[column])));
+						break;
+					case LmdbNativeKernelBindings.ENC_ROW_STATE:
+						packed[column] = values.internGeneratedKey(hooks.sampleAt(output,
+								Math.toIntExact(packed[column])));
+						break;
+					default:
+						break;
+					}
+				}
 			}
 		}
 
@@ -1633,7 +1672,8 @@ final class LmdbNativeParallelKernelAggregate {
 		@Override
 		public void close() {
 			ranges.clear();
-			memory.close();
+			Throwable failure = KernelRuntime.closeResource(values, null);
+			rethrowCloseFailure(KernelRuntime.closeResource(memory, failure));
 		}
 	}
 
@@ -1708,7 +1748,10 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 				try {
 					if (completeRanges) {
-						completed = new CompletedRanges(row, aggregate, cancellationPoll, threads);
+						completed = new CompletedRanges(row, aggregate, layout, cancellationPoll, threads);
+						if (mergeHooks != null && completed.values != null) {
+							mergeHooks.completedAggregateValues(completed.values);
+						}
 					} else {
 						groups = new PartitionedGroups(row, emitter, aggregate, mergeHooks, threads);
 					}
@@ -1720,6 +1763,7 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 			}
 			PartialExchange exchange = collector == null ? new PartialExchange(threads, emitter.explainTarget) : null;
+			CompletedRanges workerCompletion = completed;
 			ArrayList<Future<?>> futures = new ArrayList<>(threads);
 			Throwable submissionFailure = null;
 			for (int w = 0; w < threads; w++) {
@@ -1746,7 +1790,7 @@ final class LmdbNativeParallelKernelAggregate {
 										domains, source, emitter, initialRanges[worker], initialScanPartitions[worker],
 										ranges, scanQueue, kernelFactory, failure, peerStop, worker, telemetry,
 										row.memoryScope, memory, workerKernel.stride(), collector, exchange,
-										completeRanges);
+										workerCompletion);
 								return null;
 							});
 							if (failure.get() == null && !peerStop.get()) {
@@ -2231,7 +2275,8 @@ final class LmdbNativeParallelKernelAggregate {
 			Queue<long[]> ranges, Queue<ScanTask> scanQueue, Supplier<JaninoKernel> kernelFactory,
 			AtomicReference<Throwable> failure, AtomicBoolean peerStop, int worker, ParallelTelemetry telemetry,
 			LmdbNativeQueryMemoryScope memoryScope, PartialMemory memory, int stride, OrderedCollector collector,
-			PartialExchange exchange, boolean completeRanges) throws IOException, InterruptedException {
+			PartialExchange exchange, CompletedRanges completion) throws IOException, InterruptedException {
+		boolean completeRanges = completion != null;
 		LmdbNativeKernelBindings bindings = lowered.bindings;
 		KernelGroupLayout layout = bindings.groupLayout;
 		boolean countOnly = plainCounts(aggregate);
@@ -2416,6 +2461,7 @@ final class LmdbNativeParallelKernelAggregate {
 									localOrdinal = Math.addExact(localOrdinal, 1L);
 								}
 							} else if (completeRanges) {
+								completion.detach(buffer, filled, hooks, cancellationPoll);
 								batch.packed = buffer;
 								batch.rows = filled;
 								batch.rootOrdinal = rootOrdinal;

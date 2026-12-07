@@ -2998,14 +2998,14 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						SimpleValueFactory.getInstance().createLiteral(BigInteger.valueOf(raw)));
 				break;
 			case LmdbNativeKernelBindings.ENC_ROW_STATE: {
-				Value value = hooks.rowAggregateResult(i, Math.toIntExact(raw));
+				Value value = hooks.rowOutputValue(i, raw);
 				if (value != null) {
 					result.addBinding(out.spec.name, value);
 				}
 				break;
 			}
 			case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC: {
-				Literal numeric = hooks.numericResult(i, Math.toIntExact(raw));
+				Value numeric = hooks.numericOutputValue(i, raw);
 				if (numeric != null) {
 					result.addBinding(out.spec.name, numeric);
 				}

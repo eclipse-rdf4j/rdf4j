@@ -480,6 +480,39 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void completeRootRangesFinalizeNumericAndSampleValues(boolean aliasRoot) {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 1_200_000L);
+		Group explain = new Group();
+		explain.setRuntimeTelemetryEnabled(true);
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			assertThat(runSyntheticGroups(manager, workers, 128, false, OutputMods.none(), 1, explain, 0,
+					aliasRoot, AggKind.SUM, AggKind.AVG, AggKind.SAMPLE))
+							.hasSize(128)
+							.doesNotHaveDuplicates()
+							.allSatisfy(mapping -> {
+								Value group = mapping.getValue("group");
+								assertThat(mapping.getValue("sample")).isEqualTo(group);
+								if (group instanceof Literal number) {
+									assertThat(((Literal) mapping.getValue("sum")).longValue())
+											.isEqualTo(number.longValue());
+									assertThat(((Literal) mapping.getValue("avg")).decimalValue())
+											.isEqualByComparingTo(number.decimalValue());
+								} else {
+									assertThat(mapping.hasBinding("sum")).isFalse();
+									assertThat(mapping.hasBinding("avg")).isFalse();
+								}
+							});
+			assertThat(explain.getStringMetricActual(LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+					.isEqualTo("completed-root-groups");
+			assertThat(explain.getLongMetricActual("nativeIrParallelExchangeRowsActual")).isEqualTo(128L);
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
 	@Test
 	void overlappingWorkersMergeExactNumericAndExtremaPartials() {
 		set("rdf4j.lmdb.parallel.threads", "2");
@@ -876,8 +909,11 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		LmdbNativeRowDetachmentTest.FakeStoreSource values = new LmdbNativeRowDetachmentTest.FakeStoreSource();
 		long[] roots = new long[groupCount];
+		boolean numericGroups = scanRoots == 0 && Arrays.asList(valueReducers).contains(AggKind.SUM);
 		for (int i = 0; i < roots.length; i++) {
-			roots[i] = values.add(SimpleValueFactory.getInstance().createIRI(EX, "group-" + i));
+			Value group = numericGroups && i % 17 != 0 ? SimpleValueFactory.getInstance().createLiteral(i + 1)
+					: SimpleValueFactory.getInstance().createIRI(EX, "group-" + i);
+			roots[i] = values.add(group);
 		}
 		long[] inputRoots = new long[scanRoots];
 		for (int i = 0; i < inputRoots.length; i++) {
@@ -917,11 +953,14 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				case AVG -> AggregateOutput.avg(argument);
 				case MIN -> AggregateOutput.minId(argument);
 				case MAX -> AggregateOutput.maxId(argument);
+				case SAMPLE -> AggregateOutput.rowState(new int[] { argument });
 				default -> throw new IllegalArgumentException("Unsupported fixture reducer " + kind);
 				};
-				bindingsOut[column] = new AggOut(specs[column], kind == AggKind.SUM || kind == AggKind.AVG
-						? LmdbNativeKernelBindings.ENC_EXACT_NUMERIC
-						: LmdbNativeKernelBindings.ENC_VALUE_ID);
+				bindingsOut[column] = new AggOut(specs[column], switch (kind) {
+				case SUM, AVG -> LmdbNativeKernelBindings.ENC_EXACT_NUMERIC;
+				case SAMPLE -> LmdbNativeKernelBindings.ENC_ROW_STATE;
+				default -> LmdbNativeKernelBindings.ENC_VALUE_ID;
+				});
 			}
 			NativeGroupIteration emitter = new NativeGroupIteration(source, SlotPlan.singleton(), layout, groups,
 					specs, false, base, null, null, false, explainTarget);
@@ -933,7 +972,7 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			LmdbNativeKernelBindings bindings = new LmdbNativeKernelBindings(
 					new LmdbNativeKernelBindings.AdjacencyRequest[0], new long[0], new int[0],
 					new LmdbNativeKernelBindings.DomainRequest[0], new LmdbNativeKernelBindings.FilterHook[0],
-					new int[0], List.of(), groupLayout, valueReducers.length > 0);
+					new int[0], List.of(), groupLayout, valueReducers.length > 0).withKernelColumns(new int[] { 0, 1 });
 			Kernel kernel;
 			TypeMatrixContext[] matrices = null;
 			if (typeMatrix) {
