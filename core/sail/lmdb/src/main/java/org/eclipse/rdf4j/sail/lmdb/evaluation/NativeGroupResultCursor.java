@@ -22,6 +22,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /** Physical grouping owner. Active advances retain all native resources until cancellation has been acknowledged. */
 final class NativeGroupResultCursor implements NativeResultCursor {
+	static final String FULL_VALUE_SUFFIX = "(fullValue)";
 	private final NativeGroupIteration iteration;
 	private final NativeGroupStep owner;
 	private final GroupingPlan fixedPlan;
@@ -279,9 +280,12 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			ownAlternative(fullAttempt);
 			fullAttempt.offer(offers, telemetry);
 		}
+		boolean retryGroupMemory = fullAttempt != null && fullAttempt.iteration.canRetryParallelGroupMemory();
 		LmdbNativeDispatchLoop<Void, NativeResultCursor> loop = new LmdbNativeDispatchLoop<>(
 				LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), iteration.explainTarget)
 						.label(iteration.decisionPoint())
+						.sharedRow(retryGroupMemory ? fullAttempt.row : null)
+						.parallelGroupMemoryRefusals(retryGroupMemory)
 						.forcing(iteration.forcedExecutionStrategy)
 						.advice(LmdbNativeAdvisoryLearner.scope(row, iteration.arg));
 		if (preview) {
@@ -606,7 +610,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			String tag = proposal.tag;
 			if (LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(tag)
 					|| LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS.equals(tag)) {
-				tag += "(fullValue)";
+				tag += FULL_VALUE_SUFFIX;
 			}
 			quotes.attach(proposal, tag);
 			String actualTag = tag;

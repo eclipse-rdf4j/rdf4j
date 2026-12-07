@@ -1079,7 +1079,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		@Override
 		public void reserve(long bytes) {
 			if (!tryReserve(bytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("kernel-hook-memory");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("kernel-hook-memory");
 			}
 		}
 
@@ -1095,7 +1095,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 		private void reserveOrThrow(long bytes, String reason) {
 			if (!tryReserve(bytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline(reason);
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory(reason);
 			}
 		}
 
@@ -1290,7 +1290,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		long previousBytes = numericSumBytes[aggregateId][groupId];
 		long replacementBytes = AggContext.ownedValueBytes(sum);
 		if (replacementBytes < 0L) {
-			throw new LmdbNativeKernelPartitions.ParallelKernelDecline("kernel-numeric-value-memory");
+			throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("kernel-numeric-value-memory");
 		}
 		long additionalBytes = replacementBytes > previousBytes ? replacementBytes - previousBytes : 0L;
 		if (additionalBytes > 0L) {

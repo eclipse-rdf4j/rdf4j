@@ -1056,6 +1056,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return false;
 	}
 
+	boolean canRetryParallelGroupMemory() {
+		// Packed proposals can share a typed store for full-row DISTINCT even when the general group path
+		// must keep one serial value authority.
+		return !containsSerialComputedValueCopy(arg) && SlotPlan.encounterOrderReplaySafe(arg)
+				&& !requiresOpaqueEncounterOrder();
+	}
+
 	void explainStrategies(RowState row) {
 		evaluateArbitrated(row, LmdbNativeAttemptMetrics.direct(), arg);
 	}
@@ -1738,14 +1745,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		try {
 			offerCandidates(row, metrics, originalArg, offers);
+			boolean retryParallelGroupMemory = canRetryParallelGroupMemory();
 			LmdbNativeDispatchLoop<Void, List<BindingSet>> loop = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.GROUP, offers.strategies(), explainTarget)
 							.label(decisionPoint())
 							.sharedRow(row)
 							.forcing(forcedExecutionStrategy)
 							.advice(LmdbNativeAdvisoryLearner.scope(row, originalArg))
-							.budgetRefusals(!requiresSerialDispatch() && !requiresOpaqueEncounterOrder()
-									&& SlotPlan.encounterOrderReplaySafe(arg))
+							.budgetRefusals(retryParallelGroupMemory && !AggregateSpec.anyFullRowDistinct(aggregates))
+							.parallelGroupMemoryRefusals(retryParallelGroupMemory)
 							.eager();
 			if (LmdbNativeStrategyPreview.active()) {
 				if (existsIntersection != null) {

@@ -240,6 +240,7 @@ final class LmdbNativePackedMorsels {
 			}
 		AggregateProgram program = new AggregateProgram(plan, groups, aggregates, owner);
 		int workerLimit = LmdbNativeParallelPipelines.configuredThreads();
+		boolean memoryRefused = false;
 		while (workerLimit >= 2) {
 			Session session;
 			try {
@@ -250,12 +251,13 @@ final class LmdbNativePackedMorsels {
 				return recordMemoryDecline(explainTarget);
 			}
 			if (session == null) {
-				return null;
+				return memoryRefused ? recordMemoryDecline(explainTarget) : null;
 			}
 			try {
 				return finishAggregate(session, row, owner);
 			} catch (KernelRuntime.AllocationDeniedException | EncounterOrderFallback control) {
 				checkRecoverableDecline(row, control);
+				memoryRefused = true;
 				workerLimit = session.sources.length - 1;
 				if (workerLimit < 2 || program.bounded && !session.orderedInputMemoryRefused) {
 					return recordMemoryDecline(explainTarget);
@@ -334,7 +336,7 @@ final class LmdbNativePackedMorsels {
 
 	private static List<BindingSet> recordMemoryDecline(TupleExpr explainTarget) {
 		LmdbNativeAttemptMetrics.recordDecline(explainTarget,
-				LmdbNativePackedFtree.AGGREGATE_PARALLEL, "aggregate-memory-budget");
+				LmdbNativePackedFtree.AGGREGATE_PARALLEL, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
 		return null;
 	}
 
@@ -931,6 +933,7 @@ final class LmdbNativePackedMorsels {
 					if (reservation != null) {
 						desired = Math.min(desired, reservation.grantedWorkers());
 					}
+					boolean memoryRefused = false;
 					while (desired >= 2) {
 						if (reservation != null && (reservation.grantedWorkers() != desired || !reservation.admit())) {
 							reservation.close();
@@ -956,12 +959,20 @@ final class LmdbNativePackedMorsels {
 								memory = null;
 							}
 						}
+						memoryRefused = true;
 						desired = reservation.grantedWorkers() - 1;
 						reservation.close();
 						reservation = null;
 					}
 					if (memory == null) {
-						throw new KernelRuntime.AllocationDeniedException();
+						if (memoryRefused) {
+							throw new KernelRuntime.AllocationDeniedException();
+						}
+						row.cancellation.check();
+						LmdbNativeProbeDeadline.poll(0);
+						LmdbNativeAttemptMetrics.recordDecline(target, LmdbNativePackedFtree.AGGREGATE_PARALLEL,
+								"task-budget");
+						return null;
 					}
 				} else {
 					if (reservation == null) {
