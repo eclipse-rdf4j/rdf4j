@@ -14221,6 +14221,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		int unresolvedCount = 0;
 		boolean[] cacheAfterLookup = new boolean[count];
 		boolean[] ownValues = new boolean[count];
+		// Format 8 writers create the namespaces of new IRIs together, see iriDataWithBatchNamespaces.
+		boolean batchNamespaces = format.usesHierarchicalNamespaces() && isWriteTransactionOwner();
+		int[] pendingIris = null;
+		int pendingIriCount = 0;
 
 		long stamp = isWriteTransactionOwner() ? 0L : revisionLock.readLock();
 		try {
@@ -14242,6 +14246,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					continue;
 				}
 
+				if (batchNamespaces && value.isIRI()) {
+					if (pendingIris == null) {
+						pendingIris = new int[count];
+					}
+					pendingIris[pendingIriCount++] = i;
+					cacheAfterLookup[i] = true;
+					continue;
+				}
 				byte[] data = value2data(value, true);
 				if (data != null) {
 					if (unresolvedData == null) {
@@ -14256,6 +14268,21 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					unresolvedIndexes[unresolvedCount] = i;
 					unresolvedCount++;
 					cacheAfterLookup[i] = true;
+				}
+			}
+
+			if (pendingIriCount > 0) {
+				byte[][] iriData = iriDataWithBatchNamespaces(values, pendingIris, pendingIriCount);
+				if (unresolvedData == null) {
+					unresolvedData = new byte[count][];
+					unresolvedCoreDatatypes = new CoreDatatype[count];
+					unresolvedIndexes = new int[count];
+				}
+				for (int k = 0; k < pendingIriCount; k++) {
+					unresolvedData[unresolvedCount] = iriData[k];
+					unresolvedCoreDatatypes[unresolvedCount] = CoreDatatype.NONE;
+					unresolvedIndexes[unresolvedCount] = pendingIris[k];
+					unresolvedCount++;
 				}
 			}
 
@@ -16947,31 +16974,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		WriterPublication publication = null;
 		if (isWriteTransactionOwner()) {
 			publication = writerPublication;
-			long transactionId = transactionNamespaceIds.getIfAbsent(namespace, LmdbValue.UNKNOWN_ID);
-			if (transactionId != LmdbValue.UNKNOWN_ID) {
-				rememberWriterNamespace(publication, namespace, transactionId);
-				return transactionId;
-			}
-			FreshValueSession freshSession = activeFreshValueSession;
-			if (isFreshValueSessionUsable(freshSession)) {
-				long freshId = freshSession.namespaceIds.getIfAbsent(namespace, LmdbValue.UNKNOWN_ID);
-				if (freshId != LmdbValue.UNKNOWN_ID) {
-					return freshId;
-				}
-			}
-			ReverseIdCache.State<NamespaceKey> writerState = writerNamespaceIDCache.state();
-			ValueStoreRevision writerRevision = revision;
-			ReverseIdCache.Entry<NamespaceKey> committed = writerNamespaceIDCache.get(writerState, namespace,
-					ValuePosition.NONE);
-			if (publication != null && writerPublication == publication && committed != null
-					&& sameRevision(committed.revision(), writerRevision) && sameRevision(writerRevision, revision)
-					&& writerNamespaceIDCache.isCurrent(writerState)) {
-				long id = committed.id();
-				if (transactionNamespaceIds.size() < transactionValueCacheLimit) {
-					transactionNamespaceIds.put(namespace, id);
-				}
-				rememberWriterNamespace(publication, namespace, id);
-				return id;
+			long writerId = writerNamespaceId(namespace, publication);
+			if (writerId != LmdbValue.UNKNOWN_ID) {
+				return writerId;
 			}
 		}
 
@@ -17005,20 +17010,124 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			id = findId(namespaceData, create, CoreDatatype.NONE, lookup);
 		}
 		if (id != LmdbValue.UNKNOWN_ID) {
-			if (isWriteTransactionOwner() && transactionNamespaceIds.size() < transactionValueCacheLimit) {
-				transactionNamespaceIds.put(namespace, id);
-			}
-			WriterPublication current = writerPublication;
-			if (publication != null && current != null && current.transaction == publication.transaction) {
-				// A capacity checkpoint can replace the native writer while retaining the logical transaction.
-				rememberWriterNamespace(current, namespace, id);
-			}
-			cacheNamespaceId(namespace, id, generation, cacheState);
+			rememberNamespaceId(namespace, id, publication, generation, cacheState);
 		} else if (lookup != null) {
 			lookup.missingNamespace(namespace, cacheState);
 		}
 
 		return id;
+	}
+
+	/** The ID that the writer owned by this thread knows for {@code namespace}, from its own or committed caches. */
+	private long writerNamespaceId(String namespace, WriterPublication publication) {
+		long transactionId = transactionNamespaceIds.getIfAbsent(namespace, LmdbValue.UNKNOWN_ID);
+		if (transactionId != LmdbValue.UNKNOWN_ID) {
+			rememberWriterNamespace(publication, namespace, transactionId);
+			return transactionId;
+		}
+		FreshValueSession freshSession = activeFreshValueSession;
+		if (isFreshValueSessionUsable(freshSession)) {
+			long freshId = freshSession.namespaceIds.getIfAbsent(namespace, LmdbValue.UNKNOWN_ID);
+			if (freshId != LmdbValue.UNKNOWN_ID) {
+				return freshId;
+			}
+		}
+		ReverseIdCache.State<NamespaceKey> writerState = writerNamespaceIDCache.state();
+		ValueStoreRevision writerRevision = revision;
+		ReverseIdCache.Entry<NamespaceKey> committed = writerNamespaceIDCache.get(writerState, namespace,
+				ValuePosition.NONE);
+		if (publication != null && writerPublication == publication && committed != null
+				&& sameRevision(committed.revision(), writerRevision) && sameRevision(writerRevision, revision)
+				&& writerNamespaceIDCache.isCurrent(writerState)) {
+			long id = committed.id();
+			if (transactionNamespaceIds.size() < transactionValueCacheLimit) {
+				transactionNamespaceIds.put(namespace, id);
+			}
+			rememberWriterNamespace(publication, namespace, id);
+			return id;
+		}
+		return LmdbValue.UNKNOWN_ID;
+	}
+
+	/** Records a namespace ID that was read or created in the transaction and caches it. */
+	private void rememberNamespaceId(String namespace, long id, WriterPublication publication, Object generation,
+			ReverseIdCache.State<NamespaceKey> cacheState) {
+		if (isWriteTransactionOwner() && transactionNamespaceIds.size() < transactionValueCacheLimit) {
+			transactionNamespaceIds.put(namespace, id);
+		}
+		WriterPublication current = writerPublication;
+		if (publication != null && current != null && current.transaction == publication.transaction) {
+			// A capacity checkpoint can replace the native writer while retaining the logical transaction.
+			rememberWriterNamespace(current, namespace, id);
+		}
+		cacheNamespaceId(namespace, id, generation, cacheState);
+	}
+
+	/**
+	 * Encodes the IRIs at {@code indexes} of {@code values} for storing, and creates their format 8 namespaces together
+	 * in the writer owned by this thread (GH-6565): the distinct namespaces that no cache knows are sorted and inserted
+	 * in one pass through the tree.
+	 */
+	private byte[][] iriDataWithBatchNamespaces(Value[] values, int[] indexes, int count) throws IOException {
+		IriStorageEncoding.Split[] splits = new IriStorageEncoding.Split[count];
+		int[] slots = new int[count];
+		Map<String, Integer> slotsByNamespace = new HashMap<>();
+		List<String> namespaces = new ArrayList<>();
+		for (int i = 0; i < count; i++) {
+			splits[i] = IriStorageEncoding.split((IRI) values[indexes[i]], format);
+			Integer slot = slotsByNamespace.putIfAbsent(splits[i].namespace(), namespaces.size());
+			if (slot == null) {
+				slot = namespaces.size();
+				namespaces.add(splits[i].namespace());
+			}
+			slots[i] = slot;
+		}
+
+		long[] namespaceIds = new long[namespaces.size()];
+		WriterPublication publication = writerPublication;
+		Object generation = valueLookupGeneration;
+		ReverseIdCache.State<NamespaceKey> cacheState = namespaceIDCache.state();
+		List<Integer> missing = new ArrayList<>();
+		for (int slot = 0; slot < namespaceIds.length; slot++) {
+			String namespace = namespaces.get(slot);
+			long id = writerNamespaceId(namespace, publication);
+			if (id == LmdbValue.UNKNOWN_ID && generation != null) {
+				ReverseIdCache.Entry<NamespaceKey> cached = namespaceIDCache.get(cacheState, namespace,
+						ValuePosition.NONE);
+				if (cached != null && cached.id() != LmdbValue.UNKNOWN_ID && sameRevision(cached.revision(), revision)
+						&& namespaceIDCache.isCurrent(cacheState) && valueLookupGeneration == generation) {
+					id = cached.id();
+				}
+			}
+			namespaceIds[slot] = id;
+			if (id == LmdbValue.UNKNOWN_ID) {
+				missing.add(slot);
+			}
+		}
+
+		if (!missing.isEmpty()) {
+			byte[][] utf8 = new byte[namespaces.size()][];
+			for (int slot : missing) {
+				utf8[slot] = namespaces.get(slot).getBytes(StandardCharsets.UTF_8);
+			}
+			missing.sort((a, b) -> Arrays.compareUnsigned(utf8[a], utf8[b]));
+			byte[][] sorted = new byte[missing.size()][];
+			for (int i = 0; i < sorted.length; i++) {
+				sorted[i] = utf8[missing.get(i)];
+			}
+			long[] created = insertSortedNamespaceNodes(sorted);
+			for (int i = 0; i < created.length; i++) {
+				int slot = missing.get(i);
+				namespaceIds[slot] = created[i];
+				rememberNamespaceId(namespaces.get(slot), created[i], publication, generation, cacheState);
+			}
+		}
+
+		byte[][] data = new byte[count][];
+		for (int i = 0; i < count; i++) {
+			data[i] = ValueStoreRecordCodec.iriData(splits[i], namespaceIds[slots[i]]);
+		}
+		return data;
 	}
 
 	/*-------------------------------------------------------------*
@@ -17142,12 +17251,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			E(mdb_cursor_open(writeTxn, namespaceEdgesDbi, cursorHandle));
 			long cursor = cursorHandle.get(0);
 			try {
-				NamespaceEdge edge = new NamespaceEdge();
-				int nextId = 0;
 				long parent;
 				int position;
-				boolean resumed = resume != null;
-				if (resumed) {
+				if (resume != null) {
 					parent = resume.parent();
 					position = resume.position();
 				} else {
@@ -17156,50 +17262,188 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					parent = start == null ? NamespaceTrie.ROOT_ID : start.id();
 					position = start == null ? 0 : start.end();
 				}
-				while (position < text.length) {
-					boolean found;
-					if (resumed) {
-						resumed = false;
-						found = resume.splitEdge() != null;
-						if (found) {
-							edge = resume.splitEdge();
-						}
-					} else {
-						found = findNamespaceEdge(stack, writeTxn, cursor, parent, text, position, text.length, edge);
-					}
-					if (!found) {
-						while (position < text.length) {
-							int labelEnd = NamespaceTrie.packLabelEnd(text, position, text.length);
-							long child = takeNamespaceId(ids, nextId++);
-							putNamespaceNode(stack, writeTxn, child, parent, text, position, labelEnd);
-							parent = child;
-							position = labelEnd;
-						}
-						break;
-					}
-					if (isLabelPrefix(edge, text, position, text.length)) {
-						parent = edge.childId;
-						position += edge.labelLength;
-						continue;
-					}
-					// Edge split: a new middle node takes the shared tokens; the child keeps its ID below it.
-					int shared = NamespaceTrie.sharedTokenPrefix(edge.label, 0, edge.labelLength, text, position,
-							text.length);
-					long middle = takeNamespaceId(ids, nextId++);
-					deleteNamespaceEdge(stack, writeTxn, parent, edge.label, 0, edge.labelLength);
-					// The middle node replaces the child below parent, so parent's count is unchanged.
-					writeNamespaceNode(stack, writeTxn, middle, parent, edge.label, 0, shared);
-					// The child moves from parent to middle, which gains one child.
-					rewriteNamespaceNode(stack, writeTxn, edge.childId, middle, edge.label, shared,
-							edge.labelLength);
-					parent = middle;
-					position += shared;
-				}
-				return parent;
+				int[] nextId = { 0 };
+				return descendNamespaceTree(stack, writeTxn, cursor, text, parent, position, resume,
+						new NamespaceEdge(), () -> takeNamespaceId(ids, nextId[0]++), null);
 			} finally {
 				mdb_cursor_close(cursor);
 			}
 		}
+	}
+
+	/** Supplies the IDs of new tree nodes. */
+	@FunctionalInterface
+	private interface NamespaceIdSource {
+		long next() throws IOException;
+	}
+
+	/**
+	 * Walks down from {@code parent}, whose text is {@code text[0..position)}, and inserts what is missing of
+	 * {@code text} in the writer. A {@code resume} walk that ran in this writer gives the first step: split its
+	 * {@code splitEdge}, or append the new chain. Nodes on the way are pushed to {@code path} unless it is
+	 * {@code null}. {@code edge} is scratch space.
+	 *
+	 * @return the node of {@code text}
+	 */
+	private long descendNamespaceTree(MemoryStack stack, long writeTxn, long cursor, byte[] text, long parent,
+			int position, NamespaceWalk resume, NamespaceEdge edge, NamespaceIdSource ids, NamespacePath path)
+			throws IOException {
+		boolean resumed = resume != null;
+		while (position < text.length) {
+			boolean found;
+			if (resumed) {
+				resumed = false;
+				found = resume.splitEdge() != null;
+				if (found) {
+					edge = resume.splitEdge();
+				}
+			} else {
+				found = findNamespaceEdge(stack, writeTxn, cursor, parent, text, position, text.length, edge);
+			}
+			if (!found) {
+				while (position < text.length) {
+					int labelEnd = NamespaceTrie.packLabelEnd(text, position, text.length);
+					long child = ids.next();
+					putNamespaceNode(stack, writeTxn, child, parent, text, position, labelEnd);
+					parent = child;
+					position = labelEnd;
+					if (path != null) {
+						path.push(position, parent);
+					}
+				}
+				break;
+			}
+			if (isLabelPrefix(edge, text, position, text.length)) {
+				parent = edge.childId;
+				position += edge.labelLength;
+			} else {
+				// Edge split: a new middle node takes the shared tokens; the child keeps its ID below it.
+				int shared = NamespaceTrie.sharedTokenPrefix(edge.label, 0, edge.labelLength, text, position,
+						text.length);
+				long middle = ids.next();
+				deleteNamespaceEdge(stack, writeTxn, parent, edge.label, 0, edge.labelLength);
+				// The middle node replaces the child below parent, so parent's count is unchanged.
+				writeNamespaceNode(stack, writeTxn, middle, parent, edge.label, 0, shared);
+				// The child moves from parent to middle, which gains one child.
+				rewriteNamespaceNode(stack, writeTxn, edge.childId, middle, edge.label, shared, edge.labelLength);
+				parent = middle;
+				position += shared;
+			}
+			if (path != null) {
+				path.push(position, parent);
+			}
+		}
+		return parent;
+	}
+
+	/**
+	 * Nodes on the path to the namespace that a sorted batch handled last, from the root down: the end of each node's
+	 * text and its ID. Node texts never change, so an entry stays valid while the batch runs.
+	 */
+	private static final class NamespacePath {
+		private int[] ends = new int[16];
+		private long[] ids = new long[16];
+		private int size = 1;
+
+		NamespacePath() {
+			ids[0] = NamespaceTrie.ROOT_ID;
+		}
+
+		void push(int end, long id) {
+			if (size == ends.length) {
+				ends = Arrays.copyOf(ends, size * 2);
+				ids = Arrays.copyOf(ids, size * 2);
+			}
+			ends[size] = end;
+			ids[size] = id;
+			size++;
+		}
+
+		/**
+		 * Keeps only the nodes that are ancestors of {@code text}, which shares its first {@code shared} bytes with the
+		 * previous namespace: their text must lie in the shared bytes and end on a token boundary of {@code text}. An
+		 * open last token, such as {@code ab} of {@code urn:x/ab}, is not a boundary of {@code urn:x/abc/}.
+		 */
+		void retainAncestorsOf(byte[] text, int shared) {
+			while (size > 1 && (ends[size - 1] > shared || !NamespaceTrie.isWholeTokens(text, 0, ends[size - 1]))) {
+				size--;
+			}
+		}
+
+		int lastEnd() {
+			return ends[size - 1];
+		}
+
+		long lastId() {
+			return ids[size - 1];
+		}
+	}
+
+	/**
+	 * Finds or inserts the nodes of {@code texts}, which are distinct and sorted by unsigned bytes, in the writer owned
+	 * by this thread. Capacity is reserved once; then one pass walks each namespace from the deepest node on the
+	 * previous namespace's path that is also its ancestor, so shared levels are read once per batch, and new node IDs
+	 * are allocated as they are needed.
+	 */
+	private long[] insertSortedNamespaceNodes(byte[][] texts) throws IOException {
+		readTransaction(env, (stack, txn) -> {
+			reserveNamespaceBatchCapacity(stack, txn, texts);
+			return null;
+		});
+		return writeTransaction((frame, writeTxn) -> {
+			try (MemoryStack stack = frame.push()) {
+				PointerBuffer cursorHandle = stack.mallocPointer(1);
+				E(mdb_cursor_open(writeTxn, namespaceEdgesDbi, cursorHandle));
+				long cursor = cursorHandle.get(0);
+				try {
+					long[] ids = new long[texts.length];
+					NamespacePath path = new NamespacePath();
+					NamespaceEdge edge = new NamespaceEdge();
+					NamespaceIdSource source = () -> nextId(NAMESPACE_NODE_VALUE);
+					byte[] previous = null;
+					for (int i = 0; i < texts.length; i++) {
+						byte[] text = texts[i];
+						// Sorted and distinct: the previous text is smaller, so the mismatch lies within both.
+						path.retainAncestorsOf(text, previous == null ? 0 : Arrays.mismatch(previous, text));
+						ids[i] = descendNamespaceTree(stack, writeTxn, cursor, text, path.lastId(), path.lastEnd(),
+								null, edge, source, path);
+						previous = text;
+					}
+					return ids;
+				} finally {
+					mdb_cursor_close(cursor);
+				}
+			}
+		});
+	}
+
+	/**
+	 * Reserves room for inserting {@code texts} as if none of their nodes existed: each new chain, plus one split node
+	 * and the rewrite of the split child.
+	 */
+	private void reserveNamespaceBatchCapacity(MemoryStack stack, long txn, byte[][] texts) throws IOException {
+		if (!autoGrow || texts.length == 0) {
+			return;
+		}
+		PreparedValueFootprint footprint = new PreparedValueFootprint();
+		for (byte[] text : texts) {
+			for (int position = 0; position < text.length;) {
+				int labelEnd = NamespaceTrie.packLabelEnd(text, position, text.length);
+				addNamespaceNodeFootprint(footprint, labelEnd - position);
+				position = labelEnd;
+			}
+			addNamespaceNodeFootprint(footprint, NamespaceTrie.MAX_LABEL_BYTES);
+			addNamespaceNodeFootprint(footprint, NamespaceTrie.MAX_LABEL_BYTES);
+		}
+		addNextIdFootprint(footprint);
+		addPendingRefCountFootprint(footprint);
+		resizeForAllocation(txn, preparedValueReservation(stack, txn, footprint));
+	}
+
+	private static void addNamespaceNodeFootprint(PreparedValueFootprint footprint, int labelBytes) {
+		footprint.addMainEntry(MAX_ID_KEY_BYTES, 1L + MAX_UNSIGNED_ID_BYTES + labelBytes);
+		footprint.addNamespaceEdge(MAX_UNSIGNED_ID_BYTES + labelBytes, MAX_UNSIGNED_ID_BYTES);
+		footprint.addReference();
 	}
 
 	/** Upper bound of token boundaries tried against the branch cache. */
