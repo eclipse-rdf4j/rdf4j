@@ -689,6 +689,13 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			} finally {
 				semaphore.unlock();
 			}
+			if (snapshotAcquisition != null && level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+				SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+				if (snapshot != null) {
+					// Registration covers later publications; the retained boundary supplies the earlier prefix.
+					snapshot.copyValidationTo(this, changeset);
+				}
+			}
 		} catch (RuntimeException | Error admissionFailure) {
 			Throwable cleanupFailure = closeResource(
 					admissionFailure instanceof StreamingWritePreflight.Unavailable ? null : admissionFailure,

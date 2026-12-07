@@ -55,12 +55,24 @@ public class SnapshotSailStore implements SailStore {
 		this.backingStore = backingStore;
 		explicitBacking = backingStore.getExplicitSailSource();
 		inferredBacking = backingStore.getInferredSailSource();
-		explicitAutoFlush = new SailSourceBranch(explicitBacking, modelFactory,
-				snapshotAcquisition,
-				(level, observe) -> datasetInSnapshot(false, level, observe));
-		inferredAutoFlush = new SailSourceBranch(inferredBacking, modelFactory,
-				snapshotAcquisition,
-				(level, observe) -> datasetInSnapshot(true, level, observe));
+		explicitAutoFlush = createRoot(explicitBacking, modelFactory, false);
+		inferredAutoFlush = createRoot(inferredBacking, modelFactory, true);
+	}
+
+	private SailSourceBranch createRoot(SailSource backing, ModelFactory modelFactory, boolean inferred) {
+		return new SailSourceBranch(backing, modelFactory, snapshotAcquisition,
+				(level, observe) -> datasetInSnapshot(inferred, level, observe)) {
+			@Override
+			public SailClosable beginDatasetAcquisition(IsolationLevel level) {
+				if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+					SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+					if (snapshot != null) {
+						retainSerializableHistory(snapshot, level);
+					}
+				}
+				return super.beginDatasetAcquisition(level);
+			}
+		};
 	}
 
 	@Override
@@ -123,6 +135,12 @@ public class SnapshotSailStore implements SailStore {
 			}
 			throw (Error) failure;
 		}
+	}
+
+	/** Register both boundaries before admission can pin either physical snapshot. */
+	void retainSerializableHistory(SailDatasetSnapshot snapshot, IsolationLevel level) {
+		snapshot.getOrCreate(explicitAutoFlush, () -> explicitAutoFlush.sink(level));
+		snapshot.getOrCreate(inferredAutoFlush, () -> inferredAutoFlush.sink(level));
 	}
 
 	/**

@@ -48,7 +48,7 @@ public final class SailDatasetSnapshot implements SailClosable {
 		return current == null ? new Scope(new SailDatasetSnapshot(), true) : new Scope(current, false);
 	}
 
-	/** The key must identify the backing store, rather than one of its logical statement sources. */
+	/** Retains one resource per identity key: a backing store's datasets or a source's validation history. */
 	synchronized <T extends SailClosable> T getOrCreate(Object key, Supplier<T> factory) {
 		ensureOpen();
 		@SuppressWarnings("unchecked")
@@ -59,6 +59,22 @@ public final class SailDatasetSnapshot implements SailClosable {
 			acquisitionOrder.add(resource);
 		}
 		return resource;
+	}
+
+	static SailDatasetSnapshot snapshotOf(SailSource source) {
+		return source instanceof SnapshotSource retained ? retained.snapshot : null;
+	}
+
+	/** A source first visited later must validate against the same boundary as its already pinned dataset. */
+	void copyValidationTo(SailSource source, SailSink destination) {
+		SailClosable resource;
+		synchronized (this) {
+			ensureOpen();
+			resource = resources.get(source);
+		}
+		if (resource instanceof Changeset history) {
+			history.copyValidationTo(destination);
+		}
 	}
 
 	/** Forks normally, retaining this context outside any decorators returned by the source. */

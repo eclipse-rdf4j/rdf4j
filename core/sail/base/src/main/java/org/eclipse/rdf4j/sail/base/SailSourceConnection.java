@@ -703,6 +703,14 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private <T> T withDatasetAcquisition(IsolationLevel level, DatasetAcquisitionOperation<T> operation,
 			boolean mutation) throws SailException {
+		if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE) && useTransactionReadBranch()
+				&& store instanceof SnapshotSailStore snapshotStore) {
+			SailDatasetSnapshot snapshot = SailDatasetSnapshot.snapshotOf(explicitOnlyBranch);
+			if (snapshot != null) {
+				// A store may pin its transaction view in beginDatasetAcquisition, before opening either source.
+				snapshotStore.retainSerializableHistory(snapshot, level);
+			}
+		}
 		int retries = 0;
 		while (true) {
 			SailClosable admission = mutation ? beginMutationDatasetAcquisition(level) : beginDatasetAcquisition(level);

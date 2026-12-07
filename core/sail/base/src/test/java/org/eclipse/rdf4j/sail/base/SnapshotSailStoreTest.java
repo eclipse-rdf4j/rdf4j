@@ -20,6 +20,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -1113,6 +1115,145 @@ public class SnapshotSailStoreTest {
 			}));
 		}
 		return tests;
+	}
+
+	@Test
+	public void serializableSnapshotDetectsChangesBeforeExplicitRead() {
+		var vf = SimpleValueFactory.getInstance();
+		Statement initial = vf.createStatement(RDF.TYPE, RDFS.LABEL, vf.createLiteral(0));
+		Statement incremented = vf.createStatement(RDF.TYPE, RDFS.LABEL, vf.createLiteral(1));
+		Model statements = new LinkedHashModel();
+		statements.add(initial);
+		try (SnapshotSailStore store = createOrderedSnapshotSailStore(statements, new AtomicInteger());
+				SailDatasetSnapshot snapshot = new SailDatasetSnapshot();
+				SailSource explicit = snapshot.fork(store.getExplicitSailSource());
+				SailSource inferred = snapshot.fork(store.getInferredSailSource())) {
+			// Acquiring either source pins both physical datasets for this transaction.
+			try (SailDataset dataset = inferred.dataset(IsolationLevels.SERIALIZABLE);
+					var result = dataset.getStatements(RDFS.CLASS, RDFS.LABEL, null)) {
+				assertFalse(result.hasNext());
+			}
+			try (SailDataset dataset = store.getExplicitSailSource().dataset(IsolationLevels.SERIALIZABLE);
+					var result = dataset.getStatements(RDF.TYPE, RDFS.LABEL, null)) {
+				assertEquals(initial, result.next());
+				assertFalse(result.hasNext());
+			}
+			try (SailSink writer = store.getExplicitSailSource().sink(IsolationLevels.SERIALIZABLE)) {
+				writer.deprecate(initial);
+				writer.approve(incremented);
+				writer.prepare();
+				writer.flush();
+			}
+			try (SailDataset dataset = explicit.dataset(IsolationLevels.SERIALIZABLE);
+					var result = dataset.getStatements(RDF.TYPE, RDFS.LABEL, null)) {
+				assertEquals(initial, result.next(), "The second source retains the original transaction snapshot");
+				assertFalse(result.hasNext());
+			}
+			try (SailSink writer = explicit.sink(IsolationLevels.SERIALIZABLE)) {
+				writer.deprecate(initial);
+				writer.approve(incremented);
+				writer.flush();
+			}
+			assertThrows(SailConflictException.class, explicit::prepare,
+					"A committed increment must conflict even when it precedes the first read of that source");
+		}
+	}
+
+	@Test
+	public void serializableSnapshotAllowsDisjointChangesAndReleasesHistory() {
+		AtomicInteger createdModels = new AtomicInteger();
+		AtomicInteger closedModels = new AtomicInteger();
+		try (SnapshotSailStore store = createSnapshotSailStore(level -> new TestSailSink(), () -> {
+			createdModels.incrementAndGet();
+			return new CloseCountingModel(closedModels);
+		});
+				SailDatasetSnapshot snapshot = new SailDatasetSnapshot();
+				SailSource explicit = snapshot.fork(store.getExplicitSailSource());
+				SailSource inferred = snapshot.fork(store.getInferredSailSource())) {
+			try (SailDataset dataset = inferred.dataset(IsolationLevels.SERIALIZABLE);
+					var result = dataset.getStatements(RDF.TYPE, RDFS.LABEL, null)) {
+				assertFalse(result.hasNext());
+			}
+			Value value = SimpleValueFactory.getInstance().createLiteral("disjoint");
+			approve(store.getExplicitSailSource(), RDFS.CLASS, value);
+			try (SailDataset dataset = explicit.dataset(IsolationLevels.SERIALIZABLE);
+					var result = dataset.getStatements(RDF.TYPE, RDFS.LABEL, null)) {
+				assertFalse(result.hasNext());
+			}
+			approve(explicit, RDF.TYPE, value);
+			explicit.prepare();
+			explicit.flush();
+		}
+		assertTrue(createdModels.get() > 0);
+		assertEquals(createdModels.get(), closedModels.get(), "Closing the snapshot must release its retained history");
+	}
+
+	@Test
+	public void serializableSnapshotHistoryPrecedesRawSourceAdmission() {
+		var vf = SimpleValueFactory.getInstance();
+		Statement initial = vf.createStatement(RDF.TYPE, RDFS.LABEL, vf.createLiteral(0));
+		Statement incremented = vf.createStatement(RDF.TYPE, RDFS.LABEL, vf.createLiteral(1));
+		Model committed = new LinkedHashModel();
+		committed.add(initial);
+		AtomicReference<Model> pinned = new AtomicReference<>();
+		AtomicReference<Runnable> onAdmission = new AtomicReference<>();
+		BackingSailSource explicitBacking = mock(BackingSailSource.class, CALLS_REAL_METHODS);
+		when(explicitBacking.dataset(any()))
+				.thenAnswer(invocation -> new OrderedTestDataset(pinned.get(), new AtomicInteger()));
+		when(explicitBacking.sink(any())).thenAnswer(invocation -> new TestSailSink() {
+			@Override
+			public void approve(Resource subj, IRI pred, Value obj, Resource ctx) {
+				committed.add(subj, pred, obj, ctx);
+			}
+
+			@Override
+			public void deprecate(Statement statement) {
+				committed.remove(statement);
+			}
+		});
+		doAnswer(invocation -> {
+			Runnable hook = onAdmission.getAndSet(null);
+			if (hook != null) {
+				pinned.set(new LinkedHashModel(committed));
+				hook.run();
+			}
+			return SailSource.DatasetAcquisition.wrap(() -> {
+			}, true);
+		}).when(explicitBacking).beginDatasetAcquisition(any());
+		BackingSailSource inferredBacking = mock(BackingSailSource.class, CALLS_REAL_METHODS);
+		when(inferredBacking.sink(any())).thenAnswer(invocation -> new TestSailSink());
+		when(inferredBacking.dataset(any()))
+				.thenAnswer(invocation -> new OrderedTestDataset(new LinkedHashModel(), new AtomicInteger()));
+		SailStore backing = mock(SailStore.class);
+		when(backing.getExplicitSailSource()).thenReturn(explicitBacking);
+		when(backing.getInferredSailSource()).thenReturn(inferredBacking);
+		try (SnapshotSailStore store = new SnapshotSailStore(backing, LinkedHashModel::new);
+				SailDatasetSnapshot snapshot = new SailDatasetSnapshot();
+				SailSource reader = snapshot.fork(store.getExplicitSailSource())) {
+			onAdmission.set(() -> {
+				try (SailSink writer = store.getExplicitSailSource().sink(IsolationLevels.SERIALIZABLE)) {
+					writer.deprecate(initial);
+					writer.approve(incremented);
+					writer.prepare();
+					writer.flush();
+				}
+				store.getExplicitSailSource().flush();
+			});
+			try (SailClosable admission = reader.beginDatasetAcquisition(IsolationLevels.SERIALIZABLE)) {
+				assertEquals(List.of(incremented), new ArrayList<>(committed));
+				try (SailDataset dataset = reader.dataset(IsolationLevels.SERIALIZABLE);
+						var result = dataset.getStatements(RDF.TYPE, RDFS.LABEL, null)) {
+					assertEquals(initial, result.next(), "The backing snapshot was pinned before the competing commit");
+					assertFalse(result.hasNext());
+				}
+			}
+			try (SailSink writer = reader.sink(IsolationLevels.SERIALIZABLE)) {
+				writer.deprecate(initial);
+				writer.approve(incremented);
+				writer.flush();
+			}
+			assertThrows(SailConflictException.class, reader::prepare);
+		}
 	}
 
 	@Test

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
@@ -29,11 +30,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.Iterations;
+import org.eclipse.rdf4j.common.transaction.IsolationLevel;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.sail.NotifyingSailConnection;
+import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
+import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
@@ -49,6 +56,79 @@ class LmdbPairedReadViewAdmissionTest {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final IRI SUBJECT = VF.createIRI("urn:paired:subject");
 	private static final IRI PREDICATE = VF.createIRI("urn:paired:predicate");
+
+	@Test
+	@Timeout(value = 30, unit = TimeUnit.SECONDS)
+	void serializableReadDetectsCommitAfterNativeSnapshotBeforeSourceAdmission(@TempDir File dataDir) {
+		ExecutorService executor = Executors.newSingleThreadExecutor();
+		AtomicReference<Runnable> afterSnapshot = new AtomicReference<>();
+		LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")) {
+			@Override
+			protected NotifyingSailConnection getConnectionInternal() {
+				return new LmdbStoreConnection(this) {
+					@Override
+					protected SailClosable beginDatasetAcquisition(IsolationLevel level) {
+						SailClosable admission = super.beginDatasetAcquisition(level);
+						try {
+							Runnable hook = afterSnapshot.getAndSet(null);
+							if (hook != null) {
+								// A different thread must acquire its own native read view.
+								executor.submit(hook).get(10, TimeUnit.SECONDS);
+							}
+							return admission;
+						} catch (Exception failure) {
+							if (failure instanceof InterruptedException) {
+								Thread.currentThread().interrupt();
+							}
+							try (admission) {
+								throw new SailException(failure);
+							}
+						} catch (Error failure) {
+							try (admission) {
+								throw failure;
+							}
+						}
+					}
+				};
+			}
+		};
+		store.init();
+		var zero = VF.createLiteral(0);
+		var one = VF.createLiteral(1);
+		Statement initial = VF.createStatement(SUBJECT, PREDICATE, zero);
+		try {
+			try (SailConnection seed = store.getConnection()) {
+				seed.begin();
+				seed.addStatement(SUBJECT, PREDICATE, zero);
+				seed.commit();
+			}
+			try (SailConnection reader = store.getConnection()) {
+				reader.begin(IsolationLevels.SERIALIZABLE);
+				afterSnapshot.set(() -> {
+					try (SailConnection writer = store.getConnection()) {
+						writer.begin(IsolationLevels.SERIALIZABLE);
+						assertEquals(List.of(initial),
+								Iterations.asList(writer.getStatements(SUBJECT, PREDICATE, null, false)));
+						writer.removeStatements(SUBJECT, PREDICATE, zero);
+						writer.addStatement(SUBJECT, PREDICATE, one);
+						writer.commit();
+					}
+				});
+				assertEquals(List.of(initial),
+						Iterations.asList(reader.getStatements(SUBJECT, PREDICATE, null, false)));
+				reader.removeStatements(SUBJECT, PREDICATE, zero);
+				reader.addStatement(SUBJECT, PREDICATE, one);
+				assertThrows(SailConflictException.class, reader::commit,
+						"Conflict history must begin before acquiring the native transaction snapshot");
+				reader.rollback();
+				assertEquals(List.of(VF.createStatement(SUBJECT, PREDICATE, one)),
+						Iterations.asList(reader.getStatements(SUBJECT, PREDICATE, null, false)));
+			}
+		} finally {
+			executor.shutdownNow();
+			store.shutDown();
+		}
+	}
 
 	@Test
 	@Timeout(value = 90, unit = TimeUnit.SECONDS)
