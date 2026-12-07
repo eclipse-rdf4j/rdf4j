@@ -286,10 +286,10 @@ final class NativePhysicalOutputEvidence {
 		return receipt.singlePass;
 	}
 
-	/** A ranked root can replace ordinary group dispatch only with a fully quoted streaming producer. */
+	/** Ranking consumes finalized rows. The reducer may have used a table or spill to finish them. */
 	boolean supportsRankedStream() {
-		return receipt.singlePass && receipt.retention == NativeAggregatePhysicalPlan.Retention.STREAMING
-				&& receipt.anchor != null && quotedInput.workEvidence().isComplete();
+		return receipt.singlePass && (receipt.anchor != null || !receipt.groups.isEmpty()
+				|| !receipt.aggregates.isEmpty());
 	}
 
 	NativeAggregatePhysicalPlan.ColdAnchor anchor() {

@@ -1560,6 +1560,9 @@ final class LmdbNativeParallelKernelAggregate {
 		NativeReplayBindingList.BindingRows rows(KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
 				NativeGroupIteration emitter) {
 			if (aggregate.mods.orderKeys != null) {
+				if (aggregate.mods.limit >= 0L) {
+					return rankedRows(layout, hooks, emitter);
+				}
 				if (count > Integer.MAX_VALUE / width) {
 					throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 				}
@@ -1609,6 +1612,22 @@ final class LmdbNativeParallelKernelAggregate {
 					return null;
 				}
 			};
+		}
+
+		private NativeReplayBindingList.BindingRows rankedRows(KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
+				NativeGroupIteration emitter) {
+			try (PackedGroupRank rank = new PackedGroupRank(aggregate.mods, width, hooks, emitter, memory)) {
+				long[] page;
+				while ((page = nextPage()) != null) {
+					for (int base = 0; base < page.length; base += width) {
+						cancellationPoll.run();
+						System.arraycopy(page, base, rank.scratch, 0, width);
+						rank.sink.add(rank.scratch);
+					}
+					memory.release(pageBytes(page.length));
+				}
+				return rank.finish(layout);
+			}
 		}
 
 		@Override
@@ -1940,6 +1959,9 @@ final class LmdbNativeParallelKernelAggregate {
 	private static NativeReplayBindingList.BindingRows orderedGroups(PartitionedGroups total,
 			Aggregate aggregate, KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
 			NativeGroupIteration emitter, Runnable cancellationPoll, DistinctPhase distinct) {
+		if (aggregate.mods.limit >= 0L && !needsGroupValueOrdinals(aggregate)) {
+			return rankMergedGroups(total, aggregate, layout, hooks, emitter, cancellationPoll, distinct);
+		}
 		int stride = layout.groupEngineSlots.length + layout.outs.length;
 		long elements = total.size * Math.max(stride, 1);
 		if (elements > Integer.MAX_VALUE) {
@@ -1962,6 +1984,92 @@ final class LmdbNativeParallelKernelAggregate {
 		distinct.complete();
 		distinct.close();
 		return sortCompletedRows(packed, count, stride, aggregate.mods, layout, hooks, emitter, cancellationPoll);
+	}
+
+	private static boolean needsGroupValueOrdinals(Aggregate aggregate) {
+		for (AggregateOutput output : aggregate.outputs) {
+			switch (output.kind) {
+			case LmdbNativeKernelIr.AGG_SUM, LmdbNativeKernelIr.AGG_AVG, LmdbNativeKernelIr.AGG_SUM_DISTINCT,
+					LmdbNativeKernelIr.AGG_AVG_DISTINCT, LmdbNativeKernelIr.AGG_ROW_STATE:
+				return true;
+			default:
+				break;
+			}
+		}
+		return false;
+	}
+
+	private static NativeReplayBindingList.BindingRows rankMergedGroups(PartitionedGroups total, Aggregate aggregate,
+			KernelGroupLayout layout, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
+			Runnable cancellationPoll, DistinctPhase distinct) {
+		int stride = layout.groupEngineSlots.length + layout.outs.length;
+		try (PackedGroupRank rank = new PackedGroupRank(aggregate.mods, stride, hooks, emitter, total.outputMemory)) {
+			PartialGroupCursor groups = new PartialGroupCursor(total);
+			Map.Entry<LongsKey, Partial> entry;
+			while ((entry = groups.next()) != null) {
+				Partial group = entry.getValue();
+				if (passesHaving(group, aggregate)) {
+					packGroup(entry.getKey(), group, aggregate, rank.scratch, 0, 0, true, hooks, cancellationPoll,
+							distinct);
+					rank.sink.add(rank.scratch);
+				}
+				groups.remove(entry, cancellationPoll);
+			}
+			distinct.complete();
+			distinct.close();
+			return rank.finish(layout);
+		}
+	}
+
+	private static final class PackedGroupRank implements AutoCloseable {
+		private final KernelOrderSink sink;
+		private final long[] scratch;
+		private final LmdbNativeKernelHooks hooks;
+		private final NativeGroupIteration emitter;
+		private final NativeExecutionPhaseEvent.Span phase;
+		private boolean transferred;
+
+		PackedGroupRank(OutputMods mods, int stride, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
+				PartialMemory memory) {
+			long capacity = NativeSliceMath.limitPlusOffset(mods.limit, mods.offset);
+			memory.reserve(KernelOrderSink.boundedWorkspace(stride, capacity));
+			memory.reserveArray(stride, Long.BYTES);
+			this.scratch = new long[stride];
+			this.hooks = hooks;
+			this.emitter = emitter;
+			this.sink = new KernelOrderSink(stride, mods.orderKeys, mods.descending, mods.valueOrder ? hooks : null,
+					LmdbNativeProbeDeadline.currentKernelCancellation(emitter.cancellation), mods.offset, mods.limit);
+			this.phase = NativeExecutionPhaseEvent.start("packed-group-top-k", emitter.cancellation);
+		}
+
+		NativeReplayBindingList.BindingRows finish(KernelGroupLayout layout) {
+			sink.finish();
+			phase.complete();
+			var results = new NativeReplayBindingList.BindingRows() {
+				@Override
+				public BindingSet next() {
+					return sink.fill(scratch, 1) == 0 ? null : emitter.kernelGroupRow(scratch, 0, layout, hooks);
+				}
+
+				@Override
+				public void close() {
+					sink.close();
+				}
+			};
+			transferred = true;
+			return results;
+		}
+
+		@Override
+		public void close() {
+			try {
+				phase.close();
+			} finally {
+				if (!transferred) {
+					sink.close();
+				}
+			}
+		}
 	}
 
 	private static NativeReplayBindingList.BindingRows sortCompletedRows(long[] packed, int count, int stride,

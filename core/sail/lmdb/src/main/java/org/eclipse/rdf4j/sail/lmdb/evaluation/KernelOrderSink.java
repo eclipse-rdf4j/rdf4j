@@ -117,11 +117,20 @@ public final class KernelOrderSink implements AutoCloseable {
 		}
 	}
 
+	private static long topKBytesPerRow(int stride) {
+		return 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
+	}
+
+	static long boundedWorkspace(int stride, long capacity) {
+		long maxBytes = NativeSpillSort.configuredMaxBytes();
+		long rowBytes = topKBytesPerRow(stride);
+		// Reserve the local workspace, including arena growth, heap and final sort scratch.
+		return capacity > maxBytes / rowBytes ? maxBytes : capacity * rowBytes;
+	}
+
 	private void initialize() {
 		long cap = limit < 0 ? Long.MAX_VALUE : NativeSliceMath.limitPlusOffset(limit, offset);
-		// Includes arena growth, heap and final sort scratch; cap arithmetic must never wrap.
-		long bytesPerRow = 2L * (stride + 1L) * Long.BYTES + 3L * Integer.BYTES;
-		long maxTop = Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), maxBytes / bytesPerRow);
+		long maxTop = Math.min((Integer.MAX_VALUE - 8L) / Math.max(1, stride), maxBytes / topKBytesPerRow(stride));
 		if (limit >= 0 && cap <= maxTop) {
 			top = new NativeTopKBuffer(stride, (int) cap, comparator);
 			if (cancellation != null) {

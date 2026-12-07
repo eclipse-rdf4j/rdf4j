@@ -140,7 +140,7 @@ class LmdbNativeAdjacencyTopKTest {
 	}
 
 	@Test
-	void rankingPreservesGroupDispatchWhenCompositeWorkIsUnproved() throws IOException {
+	void rankingConsumesFinalizedCompositeGroupsWithPartialWorkEvidence() throws IOException {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(false));
@@ -174,8 +174,7 @@ class LmdbNativeAdjacencyTopKTest {
 						.containsExactly(8L, 7L);
 			}
 			assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
-					.isNotEmpty()
-					.doesNotContain("physical-group-top-k");
+					.contains("physical-group-top-k");
 		} finally {
 			repository.shutDown();
 		}

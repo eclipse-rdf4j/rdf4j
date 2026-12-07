@@ -45,8 +45,12 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 	}
 
 	@FunctionalInterface
-	interface BindingRows {
+	interface BindingRows extends AutoCloseable {
 		BindingSet next() throws IOException;
+
+		@Override
+		default void close() {
+		}
 	}
 
 	/** Append while each source row/state is live; transfer only after the producer has closed successfully. */
@@ -153,7 +157,7 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 
 			@Override
 			public void close() {
-				// The enclosing materializer closes its accepted kernel and source after this synchronous drain.
+				rows.close();
 			}
 		}, owner, ledger, allowSpill, owner.terminalResultHandoff);
 	}

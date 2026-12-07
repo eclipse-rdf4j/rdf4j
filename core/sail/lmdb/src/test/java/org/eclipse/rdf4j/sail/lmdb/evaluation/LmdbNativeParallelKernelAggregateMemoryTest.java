@@ -15,7 +15,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -76,6 +78,9 @@ import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 
 /**
  * Guards byte admission for retained aggregate worker state. The test budget is deliberately between the historical
@@ -559,6 +564,27 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 							.containsExactlyElementsOf(expected);
 			assertThat(manager.usedBytes()).isZero();
 		}
+	}
+
+	@Test
+	void parallelRankingDrainsMergedGroupsIntoABoundedConsumer() throws IOException {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 4_000_000L);
+		var trace = dataDir.toPath().resolve("packed-top-k.jfr");
+		try (ExecutorService workers = Executors.newFixedThreadPool(2); Recording recording = new Recording()) {
+			var order = new OutputMods(new int[] { 1 }, null, false, 7L, 3L);
+			List<BindingSet> all = runSyntheticGroups(manager, workers, 512, false);
+			recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+			recording.start();
+			assertThat(runSyntheticGroups(manager, workers, 512, false, order))
+					.containsExactlyElementsOf(all.subList(3, 10));
+			recording.stop();
+			recording.dump(trace);
+			assertThat(manager.usedBytes()).isZero();
+		}
+		assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
+				.contains("packed-group-top-k");
 	}
 
 	@Test
