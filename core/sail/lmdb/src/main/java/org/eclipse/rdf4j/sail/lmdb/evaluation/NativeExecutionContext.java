@@ -499,6 +499,10 @@ final class NativeExecutionContext implements AutoCloseable {
 		return cancellation;
 	}
 
+	boolean ownsQueryMemory() {
+		return queryScopeOwner == this;
+	}
+
 	LmdbNativeQueryMemoryScope memoryScope() {
 		return queryScopeOwner == this ? memoryScope : queryScopeOwner.memoryScope();
 	}
