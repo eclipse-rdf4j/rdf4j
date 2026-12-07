@@ -332,6 +332,7 @@ public interface NativeLmdbQuerySource {
 	}
 
 	/** The immutable query policy carried by this source and its parallel snapshots. */
+	@InternalUseOnly
 	default QueryExecutionPolicy queryExecutionPolicy() {
 		return QueryExecutionPolicy.DEFAULT;
 	}

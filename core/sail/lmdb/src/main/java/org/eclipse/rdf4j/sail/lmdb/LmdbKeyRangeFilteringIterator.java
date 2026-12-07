@@ -19,8 +19,6 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class LmdbKeyRangeFilteringIterator implements RecordIterator {
 
 	private volatile RecordIterator delegate;
-	private String closedInputIndex;
-	private int closedInputPrefix;
 	private final long delegateGeneration;
 	private CursorCancellation cancellation;
 	private volatile boolean cancellationRequested;
@@ -115,18 +113,6 @@ final class LmdbKeyRangeFilteringIterator implements RecordIterator {
 	}
 
 	@Override
-	public String getIndexNameActual() {
-		RecordIterator current = delegate;
-		return current == null ? closedInputIndex : current.getIndexNameActual();
-	}
-
-	@Override
-	public int getMinIndexLookupBoundPrefixLengthActual() {
-		RecordIterator current = delegate;
-		return current == null ? closedInputPrefix : current.getMinIndexLookupBoundPrefixLengthActual();
-	}
-
-	@Override
 	public long getSourceRowsScannedActual() {
 		return scanned;
 	}
@@ -144,15 +130,9 @@ final class LmdbKeyRangeFilteringIterator implements RecordIterator {
 	@Override
 	public void close() {
 		RecordIterator owned = delegate;
+		delegate = null;
 		if (owned != null) {
-			try (owned) {
-				try {
-					closedInputPrefix = owned.getMinIndexLookupBoundPrefixLengthActual();
-					closedInputIndex = owned.getIndexNameActual();
-				} finally {
-					delegate = null;
-				}
-			}
+			owned.close();
 		}
 	}
 }

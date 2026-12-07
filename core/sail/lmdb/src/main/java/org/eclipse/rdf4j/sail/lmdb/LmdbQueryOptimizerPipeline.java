@@ -133,7 +133,7 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 						GraphPreparationSafety.from(tripleSource)),
 				StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER,
 				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted),
-				new RegexAsStringFunctionOptimizer(sourceValueFactory, sourceValueFactoryIsTrusted),
+				new RegexAsStringFunctionOptimizer(sourceValueFactory),
 				COMPARE_OPTIMIZER,
 				CONJUNCTIVE_CONSTRAINT_SPLITTER,
 				// DisjunctiveConstraintOptimizer is excluded: its split is not multiset-preserving for

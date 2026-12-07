@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -421,6 +422,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	@InternalUseOnly
 	public QueryExecutionPolicy queryExecutionPolicy() {
 		return queryExecutionPolicy;
 	}

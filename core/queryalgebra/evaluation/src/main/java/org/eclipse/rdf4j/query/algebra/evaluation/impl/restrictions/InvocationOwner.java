@@ -34,19 +34,22 @@ public final class InvocationOwner {
 	}
 
 	/** Only the direct operand of this retained inner join may publish keys supplied by its driver. */
+	@InternalUseOnly
 	public static InvocationOwner forInnerJoin(QueryEvaluationContext context) {
 		return new InvocationOwner(context.getExecutionIdentity(), true, false);
 	}
 
 	/** MINUS needs only the existence of an original right-domain witness. */
-	public static InvocationOwner forMinus(QueryEvaluationContext context) {
+	static InvocationOwner forMinus(QueryEvaluationContext context) {
 		return new InvocationOwner(context.getExecutionIdentity(), false, true);
 	}
 
+	@InternalUseOnly
 	public boolean observesWitnessExistence() {
 		return witnessExistence;
 	}
 
+	@InternalUseOnly
 	public boolean hasJoinedOutput() {
 		return joinedOutput;
 	}

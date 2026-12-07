@@ -15,6 +15,7 @@ import java.util.Locale;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.util.Literals;
 
 /**
@@ -43,6 +44,7 @@ public final class QueryExecutionPolicy {
 		PRESERVE;
 
 		/** Formats the language tag or the empty string returned for an untagged literal. */
+		@InternalUseOnly
 		public String format(String tag) {
 			return switch (this) {
 			case PRESERVE -> tag;
@@ -118,6 +120,7 @@ public final class QueryExecutionPolicy {
 	}
 
 	/** Selects the optimization profile and keeps the other settings. */
+	@InternalUseOnly
 	public QueryExecutionPolicy withExperimentalQueryOptimizations(boolean enabled) {
 		return enabled == experimentalQueryOptimizations ? this
 				: of(enabled).withGraphJoinOptimization(graphJoinOptimization).withLangTagCase(langTagCase);
@@ -142,12 +145,14 @@ public final class QueryExecutionPolicy {
 	 * The spelling that LANG returns: the {@link #LANG_TAG_CASE_PROPERTY} override when that system property is set,
 	 * otherwise the casing selected with {@link #withLangTagCase(LangTagCase)}.
 	 */
+	@Experimental
 	public LangTagCase langTagCase() {
 		LangTagCase override = LangTagCase.systemOverride();
 		return override == null ? langTagCase : override;
 	}
 
 	/** Selects the spelling that LANG returns in queries prepared under this policy. */
+	@Experimental
 	public QueryExecutionPolicy withLangTagCase(LangTagCase casing) {
 		if (langTagCase == casing) {
 			return this;

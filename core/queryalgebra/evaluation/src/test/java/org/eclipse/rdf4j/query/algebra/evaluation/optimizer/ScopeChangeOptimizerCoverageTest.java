@@ -12,12 +12,14 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.optimizer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.Iterations;
@@ -46,6 +48,7 @@ import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
@@ -93,6 +96,15 @@ class ScopeChangeOptimizerCoverageTest {
 		new ScopeChangeOptimizer(strategy, source, ScopeChangeOptimizer.EvaluationContract.UNKNOWN)
 				.optimize(root, null, EmptyBindingSet.getInstance());
 		assertThat(ScopeChangeOptimizer.restrictionSeekNames(result)).isEmpty();
+	}
+
+	@Test
+	void restrictionSeekNamesOneArgumentOverloadIsNotPublic() throws NoSuchMethodException {
+		assertThatThrownBy(() -> ScopeChangeOptimizer.class.getMethod("restrictionSeekNames", TupleExpr.class))
+				.isInstanceOf(NoSuchMethodException.class);
+		assertThat(ScopeChangeOptimizer.class.getMethod("restrictionSeekNames", TupleExpr.class,
+				EvaluationStrategy.class).isAnnotationPresent(InternalUseOnly.class))
+						.isTrue();
 	}
 
 	@Test

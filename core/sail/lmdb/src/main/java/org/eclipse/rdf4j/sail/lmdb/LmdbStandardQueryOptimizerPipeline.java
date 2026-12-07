@@ -39,6 +39,7 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 	private static final ReflexiveStarPathOptimizer REFLEXIVE_STAR_PATH_OPTIMIZER = new ReflexiveStarPathOptimizer();
 
 	private final StandardQueryOptimizerPipeline delegate;
+	private final ScopeChangeOptimizer scopeChangeOptimizer;
 	private final TripleSource tripleSource;
 	private final EvaluationStatistics evaluationStatistics;
 	private final EvaluationStrategy strategy;
@@ -80,7 +81,8 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 		this.nativeEngine = nativeEngine;
 		this.stableOrderDistinct = stableOrderDistinct;
 		this.delegate = new StandardQueryOptimizerPipeline(strategy, new LmdbOrderBlindTripleSource(tripleSource),
-				evaluationStatistics, scopeOptimizer(strategy, tripleSource));
+				evaluationStatistics);
+		this.scopeChangeOptimizer = scopeOptimizer(strategy, tripleSource);
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
 		this.strategy = strategy;
@@ -112,7 +114,9 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 		int afterJoinOrdering = -1;
 
 		for (QueryOptimizer optimizer : delegate.getOptimizers()) {
-			if (experimental && optimizer instanceof QueryJoinOptimizer && stableOrderDistinct) {
+			if (optimizer instanceof ScopeChangeOptimizer) {
+				optimizers.add(scopeChangeOptimizer);
+			} else if (experimental && optimizer instanceof QueryJoinOptimizer && stableOrderDistinct) {
 				optimizers.add(new LmdbDistinctAnchorJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(),
 						tripleSource, strategy.getQueryExecutionPolicy()));
 			} else if (experimental && optimizer instanceof QueryJoinOptimizer

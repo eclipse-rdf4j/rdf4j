@@ -156,6 +156,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean allowsGraphBodySpeculation() {
 		return context.allowsGraphBodySpeculation();
 	}
@@ -179,6 +180,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	}
 
 	@Override
+	@InternalUseOnly
 	public GraphCatalog getGraphCatalog() {
 		return context.getGraphCatalog();
 	}
