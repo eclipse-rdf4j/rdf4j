@@ -916,7 +916,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 
 		void add(NativeResultRow row, long rootOrdinal, long localOrdinal) {
-			ranker.add(row, names, rootOrdinal, localOrdinal);
+			order.add(ranker, row, execution, rootOrdinal, localOrdinal);
 		}
 
 		List<BindingSet> finish() {

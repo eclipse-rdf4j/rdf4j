@@ -551,13 +551,22 @@ final class NativeRootPipeline {
 		}
 
 		void add(NativeResultTopK ranker, NativeResultRow row, NativeExecutionContext execution) {
+			add(ranker, row, execution, -1L, 0L);
+		}
+
+		void add(NativeResultTopK ranker, NativeResultRow row, NativeExecutionContext execution, long rootOrdinal,
+				long localOrdinal) {
 			for (int index = filters.size() - 1; index >= 0; index--) {
 				if (!filters.get(index).acceptsRankRow(row)) {
 					return;
 				}
 			}
 			if (variables != null) {
-				ranker.add(row, variables);
+				if (rootOrdinal < 0L) {
+					ranker.add(row, variables);
+				} else {
+					ranker.add(row, variables, rootOrdinal, localOrdinal);
+				}
 				return;
 			}
 			BindingSet bindings = row.rdfBindings(keyInputs);
@@ -565,7 +574,11 @@ final class NativeRootPipeline {
 			for (int index = 0; index < keys.length; index++) {
 				candidate.term(index, keys[index].value(row, bindings, execution));
 			}
-			ranker.admit(row);
+			if (rootOrdinal < 0L) {
+				ranker.admit(row);
+			} else {
+				ranker.admit(row, rootOrdinal, localOrdinal);
+			}
 		}
 	}
 
