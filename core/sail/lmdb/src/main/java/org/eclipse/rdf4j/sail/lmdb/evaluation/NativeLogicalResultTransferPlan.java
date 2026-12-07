@@ -82,6 +82,14 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		if (input instanceof NativeLogicalResultTransferPlan closed) {
 			return closed.proof.evidence.validFor(source) ? closed.proof : null;
 		}
+		if (input instanceof ExclusiveInput exclusive) {
+			return prove(exclusive.lexical(), source);
+		}
+		if (input instanceof FilterPlan filter && filter.filter.capabilities()
+				.atPlacement(filter.filterMask)
+				.replaySafe()) {
+			return prove(filter.arg, source);
+		}
 		if (input instanceof NativeSubqueryPlan lexical) {
 			NativePhysicalOutputEvidence evidence = lexical.outputEvidence();
 			Map<Integer, NativePhysicalOutputEvidence.Column> columns = lexical.outputColumns();
@@ -177,6 +185,8 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		case ExclusiveInput exclusive -> exclusive.lexical().outputEvidence().anchor();
 		case FilterPlan filter -> exclusiveInputAnchor(filter.arg);
 		case ExtensionPlan extension -> exclusiveInputAnchor(extension.arg);
+		case LeftJoinPlan join -> exclusiveInputAnchor(join.left);
+		case JoinPlan join -> exclusiveInputAnchor(join.left);
 		case MultiJoinPlan join when join.children.length == 1 -> exclusiveInputAnchor(join.children[0]);
 		case UnionPlan union -> unionInputAnchor(union);
 		default -> null;
@@ -210,6 +220,7 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 				.allMatch(filter -> filter.filter.capabilities().atPlacement(filter.mask).replaySafe())
 				&& hasExclusiveInput(join.children[0]);
 		case JoinPlan join -> hasExclusiveInput(join.left);
+		case LeftJoinPlan join -> hasExclusiveInput(join.left);
 		case UnionPlan union -> hasExclusiveInput(union.left) || hasExclusiveInput(union.right);
 		default -> false;
 		};
@@ -251,6 +262,12 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		if (input instanceof JoinPlan join) {
 			SlotPlan left = bindExclusiveInput(join.left, row);
 			return left == null ? null : new JoinPlan(left, join.right);
+		}
+		if (input instanceof LeftJoinPlan join) {
+			SlotPlan left = bindExclusiveInput(join.left, row);
+			return left == null ? null
+					: new LeftJoinPlan(left, join.right, join.lexicalSharedSlots,
+							join.lexicalHashKeys, join.lexicalProblemSlots);
 		}
 		if (input instanceof UnionPlan union) {
 			SlotPlan left = bindExclusiveInput(union.left, row);
@@ -346,6 +363,9 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 	}
 
 	private static NativeSubqueryPlan lengthLanes(SlotPlan input, Map<Integer, Lane> lanes) {
+		if (input instanceof ExclusiveInput exclusive) {
+			input = exclusive.lexical();
+		}
 		if (input instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()) {
 			NativePhysicalOutputEvidence evidence = lexical.outputEvidence();
 			if (evidence == null) {

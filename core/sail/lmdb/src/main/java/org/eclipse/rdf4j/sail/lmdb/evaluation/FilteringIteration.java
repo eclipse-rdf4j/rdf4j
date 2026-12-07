@@ -521,11 +521,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private NativeResultCursor evaluateNativeDirect(BindingSet bindings) {
-		return evaluateNativeDirect(bindings, null, null);
+		return evaluateNativeDirect(bindings, null, null, false);
 	}
 
 	private NativeResultCursor evaluateNativeDirect(BindingSet bindings,
-			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns) {
+			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
+			boolean selectedInput) {
 		if (distinct || orderSlots.length != 0 || snapshotRows || hasOptionalOnlyBinding(bindings)) {
 			throw new IllegalStateException("An RDF mapping observer requires FULL_VALUE aggregate demand");
 		}
@@ -538,7 +539,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return new NativeRowsResultCursor(this, evaluation, bindings, owner,
 				evaluation != source && evaluation instanceof SyntheticValueSource synthetic
 						&& !SyntheticValueSource.inheritedEvaluation(synthetic),
-				aliasProjection, observedColumns);
+				aliasProjection, observedColumns, selectedInput);
 	}
 
 	@Override
@@ -567,7 +568,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (!initializeRow(row, bindings, planningSource, layout)) {
 				return null;
 			}
-			SlotPlan selected = NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row, boundedLexical);
+			SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);
+			SlotPlan selected = direct == null
+					? NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row, boundedLexical)
+					: direct;
 			SlotPlan input = selected == null && boundedLexical && !SlotPlan.requiresPhysicalCells(arg) ? arg
 					: selected;
 			NativeAggregateCostQuotes.Input quote = input == null ? null
@@ -586,13 +590,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 						targetNames);
 			}
 			NativeLogicalResultTransferPlan.AliasProjection aliases = null;
-			if (boundedLexical) {
+			if (boundedLexical && (evidence == null || !evidence.supportsSinglePass())) {
+				return null;
+			}
+			if (boundedLexical && !sliced) {
 				aliases = NativeLogicalResultTransferPlan.singlePassProjection(input, row, sourceSlots, targetNames);
-				if (evidence == null || !evidence.supportsSinglePass()
-						|| aliases == null && NativeLogicalResultTransferPlan.hasExclusiveInput(input)
-						|| aliases != null && sliced) {
-					return null;
-				}
 			}
 			return physicalResult(input, output, evidence, NativeEntryBindings.snapshot(bindings), aliases);
 		} catch (RuntimeException | Error problem) {
@@ -620,12 +622,12 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
 			public NativeResultCursor evaluateNative(BindingSet bindings) {
-				return bound.evaluateNativeDirect(bindings, aliases, null);
+				return bound.evaluateNativeDirect(bindings, aliases, null, true);
 			}
 
 			@Override
 			public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> observedColumns) {
-				return bound.evaluateNativeDirect(bindings, aliases, observedColumns);
+				return bound.evaluateNativeDirect(bindings, aliases, observedColumns, true);
 			}
 
 			@Override

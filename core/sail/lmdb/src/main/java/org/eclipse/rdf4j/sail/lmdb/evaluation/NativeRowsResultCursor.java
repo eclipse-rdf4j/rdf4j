@@ -34,6 +34,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private final int[] targets;
 	private final NativeLogicalResultTransferPlan.AliasProjection aliasProjection;
 	private final Set<String> observedColumns;
+	private final boolean selectedInput;
 	private NativeResultCursor aliasInput;
 	private RowState row;
 	private RowCursor input;
@@ -43,10 +44,12 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 
 	NativeRowsResultCursor(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base,
 			NativeExecutionContext context, boolean closeContext,
-			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns) {
+			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
+			boolean selectedInput) {
 		this.step = step;
 		this.aliasProjection = aliasProjection;
 		this.observedColumns = observedColumns;
+		this.selectedInput = selectedInput;
 		this.source = source;
 		this.base = base;
 		this.context = context;
@@ -136,7 +139,8 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 				return null;
 			}
 			if (aliasProjection == null) {
-				SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(step.arg, row);
+				SlotPlan direct = selectedInput ? step.arg
+						: NativeLogicalResultTransferPlan.bindExclusiveInput(step.arg, row);
 				input = (direct == null ? step.arg : direct).open(row);
 			} else {
 				aliasInput = aliasProjection.open(row, observedColumns);

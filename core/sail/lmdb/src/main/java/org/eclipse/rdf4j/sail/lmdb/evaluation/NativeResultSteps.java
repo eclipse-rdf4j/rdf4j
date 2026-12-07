@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.util.NoSuchElementException;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
@@ -88,12 +89,66 @@ final class NativeResultSteps {
 	}
 
 	static NativeResultCursor map(NativeResultCursor delegate, Function<NativeResultRow, NativeResultRow> mapper) {
+		return forward(delegate, cursor -> {
+			NativeResultRow row = cursor.next();
+			return row == null ? null : mapper.apply(row);
+		});
+	}
+
+	static NativeResultCursor filter(NativeResultCursor delegate, Predicate<NativeResultRow> predicate) {
+		return forward(delegate, cursor -> {
+			NativeResultRow row;
+			while ((row = cursor.next()) != null) {
+				cursor.cancellation().check();
+				if (predicate.test(row)) {
+					return row;
+				}
+			}
+			return null;
+		});
+	}
+
+	static NativeResultCursor slice(NativeResultCursor delegate, long offset, long limit) {
+		return forward(delegate, new Function<>() {
+			private long skip = offset;
+			private long remaining = limit;
+
+			@Override
+			public NativeResultRow apply(NativeResultCursor cursor) {
+				if (remaining == 0L) {
+					return null;
+				}
+				while (skip > 0L) {
+					if (cursor.next() == null) {
+						return null;
+					}
+					skip--;
+				}
+				NativeResultRow row = cursor.next();
+				if (row != null && remaining > 0L) {
+					remaining--;
+				}
+				return row;
+			}
+		});
+	}
+
+	private static NativeResultCursor forward(NativeResultCursor delegate,
+			Function<NativeResultCursor, NativeResultRow> pull) {
 		return new NativeResultCursor() {
+			private boolean closed;
+
 			@Override
 			public NativeResultRow next() {
+				if (closed) {
+					return null;
+				}
 				try {
-					NativeResultRow row = delegate.next();
-					return row == null ? null : mapper.apply(row);
+					NativeResultRow row = pull.apply(delegate);
+					if (row == null) {
+						close();
+					}
+					return row;
 				} catch (Throwable failure) {
 					NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
 					throw new AssertionError("unreachable");
@@ -117,7 +172,10 @@ final class NativeResultSteps {
 
 			@Override
 			public void close() {
-				delegate.close();
+				if (!closed) {
+					closed = true;
+					delegate.close();
+				}
 			}
 		};
 	}

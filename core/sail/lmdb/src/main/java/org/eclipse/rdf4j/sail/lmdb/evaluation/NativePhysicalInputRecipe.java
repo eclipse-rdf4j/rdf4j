@@ -136,6 +136,9 @@ final class NativePhysicalInputRecipe {
 		if (plan instanceof UnionPlan union) {
 			return composite(Kind.UNION, List.of(union.left, union.right), List.of());
 		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return capture(exclusive.lexical());
+		}
 		if (plan instanceof NativeSubqueryPlan lexical) {
 			return new NativePhysicalInputRecipe(Kind.LEXICAL, lexical.boundaryStructure(), null);
 		}

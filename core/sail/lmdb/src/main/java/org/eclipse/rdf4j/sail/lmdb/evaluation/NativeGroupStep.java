@@ -294,7 +294,10 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
 				for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
 						: boundedLexical ? List.of(ordered) : List.of(ordered, table)) {
-					SlotPlan input = NativeAggregatePhysicalPlan.bindLexicalInputs(candidate.input(), row);
+					SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(candidate.input(), row);
+					SlotPlan input = direct == null
+							? NativeAggregatePhysicalPlan.bindLexicalInputs(candidate.input(), row)
+							: direct;
 					if (input == null || NativeAggregateCostQuotes.describe(input, row, row.boundMask()) == null) {
 						continue;
 					}

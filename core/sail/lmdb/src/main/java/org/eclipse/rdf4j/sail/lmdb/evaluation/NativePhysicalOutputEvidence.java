@@ -119,7 +119,7 @@ final class NativePhysicalOutputEvidence {
 					summary ? Domain.LEXICAL_LENGTH : Domain.RDF_TERM, aggregate.resultDemand, STATES));
 		}
 		NativeCancellationToken cancellation = iteration.cancellation;
-		boolean singlePass = iteration.havingCondition == null && effectFreeInput(bound.input())
+		boolean singlePass = effectFreeInput(bound.input(), iteration.source)
 				&& NativeTypedGroupStore.supports(iteration.aggregates);
 		if (singlePass && anchor == null
 				&& (physical.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS
@@ -164,11 +164,16 @@ final class NativePhysicalOutputEvidence {
 				cancellation.evaluationId(), cancellation.ownerThreadId(), snapshot(source),
 				NativeEntryBindings.snapshot(bindings), List.of(), List.of(), List.of(), recipe,
 				NativeAggregatePhysicalPlan.Retention.STREAMING,
-				new Membership(List.of(), List.of(), List.of(), List.of()), null, effectFreeInput(input));
+				new Membership(List.of(), List.of(), List.of(), List.of()),
+				NativeLogicalResultTransferPlan.exclusiveInputAnchor(input), effectFreeInput(input, source));
 		return new NativePhysicalOutputEvidence(receipt, quote, columns);
 	}
 
-	private static boolean effectFreeInput(SlotPlan input) {
+	private static boolean effectFreeInput(SlotPlan input, NativeLmdbQuerySource source) {
+		if (input instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			NativePhysicalOutputEvidence evidence = exclusive.lexical().outputEvidence();
+			return evidence != null && evidence.supportsSinglePass() && evidence.validFor(source);
+		}
 		if (input instanceof ExtensionPlan extension) {
 			for (CopyBinding copy : extension.copies) {
 				NativeScalarPlan scalar = copy.scalarPlan();
@@ -177,11 +182,11 @@ final class NativePhysicalOutputEvidence {
 					return false;
 				}
 			}
-			return effectFreeInput(extension.arg);
+			return effectFreeInput(extension.arg, source);
 		}
 		if (input instanceof FilterPlan filter) {
 			return filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()
-					&& effectFreeInput(filter.arg);
+					&& effectFreeInput(filter.arg, source);
 		}
 		if (input instanceof MultiJoinPlan join) {
 			for (MaskedFilter filter : join.filters) {
@@ -189,16 +194,16 @@ final class NativePhysicalOutputEvidence {
 					return false;
 				}
 			}
-			return Arrays.stream(join.children).allMatch(NativePhysicalOutputEvidence::effectFreeInput);
+			return Arrays.stream(join.children).allMatch(child -> effectFreeInput(child, source));
 		}
 		if (input instanceof MergeOrderedJoinPlan merge) {
-			return effectFreeInput(merge.join) && effectFreeInput(merge.orderedFallback);
+			return effectFreeInput(merge.join, source) && effectFreeInput(merge.orderedFallback, source);
 		}
 		if (input instanceof JoinPlan join) {
-			return effectFreeInput(join.left) && effectFreeInput(join.right);
+			return effectFreeInput(join.left, source) && effectFreeInput(join.right, source);
 		}
 		if (input instanceof UnionPlan union) {
-			return effectFreeInput(union.left) && effectFreeInput(union.right);
+			return effectFreeInput(union.left, source) && effectFreeInput(union.right, source);
 		}
 		return input instanceof PatternPlan || input instanceof ValuesPlan
 				|| input instanceof SingletonPlan || input instanceof EmptyPlan;

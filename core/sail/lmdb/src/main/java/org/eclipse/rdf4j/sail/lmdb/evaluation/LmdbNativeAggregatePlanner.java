@@ -163,8 +163,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			return new NativeHavingStep(groupStep,
 					bindings -> nativeGroupStep.evaluateWithScopedHaving(bindings, descriptor));
 		}
-		Predicate<BindingSet> predicate = strategy.precompile(filter.getCondition(), context).asPredicate();
-		return new NativeHavingStep(groupStep,
+		Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
+		return NativeHavingStep.pure(groupStep, descriptor.pinnedExpr(), predicate,
 				bindings -> new FilteringIteration(groupStep.evaluate(bindings), predicate));
 	}
 
@@ -241,7 +241,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 				return new AggregateRootStack(step, arg.group);
 			}
 			Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
-			QueryEvaluationStep step = new NativeHavingStep(arg.step,
+			QueryEvaluationStep step = NativeHavingStep.pure(arg.step, descriptor.pinnedExpr(), predicate,
 					bindings -> new FilteringIteration(arg.step.evaluate(bindings), predicate));
 			return new AggregateRootStack(step, arg.group);
 		}
@@ -260,8 +260,80 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** HAVING changes the row observer, while the same native child still owns its physical alternatives. */
-	private record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator)
-			implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	private record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator,
+			ValueExpr condition, Set<String> inputs, Predicate<BindingSet> predicate)
+			implements NativeResultStep, LmdbNativePhysicalPlan {
+
+		NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator) {
+			this(arg, evaluator, null, Set.of(), null);
+		}
+
+		static NativeHavingStep pure(QueryEvaluationStep arg, ValueExpr condition, Predicate<BindingSet> predicate,
+				QueryEvaluationStep evaluator) {
+			return new NativeHavingStep(arg, evaluator, condition, Set.copyOf(VarNameCollector.process(condition)),
+					predicate);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			if (predicate == null) {
+				return NativeResultSteps.open(evaluator, bindings);
+			}
+			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings),
+					row -> predicate.test(row.rdfBindings(inputs)));
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return predicate != null && arg instanceof NativeResultStep nativeStep
+					&& nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, false);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, true);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once) {
+			if (predicate == null || !(arg instanceof NativeResultStep nativeStep)) {
+				return null;
+			}
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings)
+					: nativeStep.physicalPlan(bindings);
+			return child == null ? null : physicalResult(child);
+		}
+
+		private NativePhysicalResultPlan physicalResult(NativePhysicalResultPlan child) {
+			NativePhysicalOutputEvidence evidence = child.outputEvidence();
+			if (evidence == null) {
+				return null;
+			}
+			for (String input : inputs) {
+				NativePhysicalOutputEvidence.Column column = evidence.column(input);
+				if (column != null && column.kind() != NativeResultCell.Kind.RDF_TERM) {
+					return null;
+				}
+			}
+			var operations = LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.INTERPRETED_ROW,
+					1D, 1D, LmdbNativeCostQuote.UNBOUNDED_COUNT);
+			NativeAggregateCostQuotes.Input quote = child.input().filtered(operations);
+			return new NativePhysicalResultPlan(new NativeHavingStep(child.step(), evaluator, condition, inputs,
+					predicate), quote,
+					child.rebindRecipe() == null ? null : (prepared, worker, bindings) -> {
+						if (!(prepared instanceof NativeHavingStep actual)
+								|| !condition.equals(actual.condition)) {
+							return null;
+						}
+						NativePhysicalResultPlan rebound = child.rebind(actual.arg, worker, bindings);
+						return rebound == null ? null : actual.physicalResult(rebound);
+					}, "HAVING[" + child.physicalProperties() + "]", evidence.withColumns(quote, evidence.columns()));
+		}
+
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 			return evaluator.evaluate(bindings);

@@ -223,7 +223,7 @@ final class NativeRootPipeline {
 		return keys;
 	}
 
-	static final class PipelineStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	static final class PipelineStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep staged;
 		private final String physicalPlan;
 
@@ -235,6 +235,26 @@ final class NativeRootPipeline {
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 			return staged.evaluate(bindings);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return NativeResultSteps.open(staged, bindings);
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return staged instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.physicalPlan(bindings) : null;
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.boundedLexicalPlan(bindings) : null;
 		}
 
 		@Override
@@ -706,7 +726,7 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private static final class NativeSliceStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	private static final class NativeSliceStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 		private final long offset;
 		private final long limit;
@@ -721,6 +741,52 @@ final class NativeRootPipeline {
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
 			return new SliceIteration(delegate, offset, limit, NativeExecutionContextCarrier.contextOf(delegate));
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return NativeResultSteps.slice(NativeResultSteps.open(arg, bindings), offset, limit);
+		}
+
+		@Override
+		public boolean requiresPhysicalResults() {
+			return arg instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, false);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, true);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once) {
+			if (!(arg instanceof NativeResultStep nativeStep)) {
+				return null;
+			}
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings)
+					: nativeStep.physicalPlan(bindings);
+			return child == null ? null : physicalResult(child);
+		}
+
+		private NativePhysicalResultPlan physicalResult(NativePhysicalResultPlan child) {
+			NativePhysicalOutputEvidence evidence = child.outputEvidence();
+			if (evidence == null) {
+				return null;
+			}
+			NativeAggregateCostQuotes.Input quote = child.input().sliced(offset, limit);
+			return new NativePhysicalResultPlan(new NativeSliceStep(child.step(), offset, limit), quote,
+					child.rebindRecipe() == null ? null : (prepared, worker, bindings) -> {
+						if (!(prepared instanceof NativeSliceStep actual) || offset != actual.offset
+								|| limit != actual.limit) {
+							return null;
+						}
+						NativePhysicalResultPlan rebound = child.rebind(actual.arg, worker, bindings);
+						return rebound == null ? null : actual.physicalResult(rebound);
+					}, "SLICE[" + child.physicalProperties() + "]", evidence.withColumns(quote, evidence.columns()));
 		}
 
 		@Override
