@@ -584,7 +584,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				output = output.sliced(offset, limit);
 			}
 			NativePhysicalOutputEvidence evidence = NativeLogicalResultTransferPlan.projectedEvidence(input,
-					planningSource, sourceSlots, targetNames, output);
+					row, sourceSlots, targetNames, output);
 			if (evidence == null && !SlotPlan.requiresPhysicalCells(input)) {
 				evidence = NativePhysicalOutputEvidence.rdfRows(input, output, planningSource, bindings, sourceSlots,
 						targetNames);

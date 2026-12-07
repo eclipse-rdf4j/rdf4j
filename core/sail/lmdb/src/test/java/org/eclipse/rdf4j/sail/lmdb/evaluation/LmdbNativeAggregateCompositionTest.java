@@ -20,6 +20,8 @@ import java.util.stream.Stream;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
@@ -34,6 +36,8 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+
+import tools.jackson.databind.json.JsonMapper;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeAggregateCompositionTest {
@@ -95,6 +99,85 @@ class LmdbNativeAggregateCompositionTest {
 		long spills = NativeLazyResultReplay.SPILLS.get();
 		assertThat(evaluate(query, true, "nestedLoop")).containsExactlyElementsOf(expected);
 		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
+	}
+
+	@Test
+	void aProjectedUnionTransfersTypedLengthsFromBothArms() {
+		String query = """
+				SELECT (SUM(STRLEN(?text)) AS ?total) (COUNT(STRLEN(?text)) AS ?measured) (COUNT(*) AS ?rows) {
+				  { SELECT (?cat AS ?text) { %s UNION %s } }
+				}
+				""".formatted(concat("|"), concat("😀|"));
+		assertPrimitiveTransfer(query, 7163L, 2048L, 2048L);
+	}
+
+	@Test
+	void aProjectedUnionLeavesAnAbsentLengthUnbound() {
+		String query = """
+				SELECT (SUM(STRLEN(?text)) AS ?total) (COUNT(STRLEN(?text)) AS ?measured) (COUNT(*) AS ?rows) {
+				  { SELECT (?cat AS ?text) { %s UNION { VALUES ?s { <urn:absent:group> } } } }
+				}
+				""".formatted(concat("|"));
+		assertPrimitiveTransfer(query, 3070L, 1024L, 1025L);
+	}
+
+	@Test
+	void projectedDrivingOptionalPreservesTypedRowsAndRealMatches() {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var predicate = vf.createIRI(EX, "tag");
+			connection.begin();
+			for (int index = 0; index < GROUPS; index += 2) {
+				connection.add(vf.createIRI(EX, "source" + index), predicate, vf.createLiteral("first"));
+			}
+			connection.add(vf.createIRI(EX, "source0"), predicate, vf.createLiteral("second"));
+			connection.commit();
+		}
+		String query = """
+				SELECT (SUM(STRLEN(?text)) AS ?total) (COUNT(?tag) AS ?measured) (COUNT(*) AS ?rows) {
+				  { SELECT (?cat AS ?text) ?tag { %s OPTIONAL { ?s <%stag> ?tag } } }
+				}
+				""".formatted(concat("|"), EX);
+		assertPrimitiveTransfer(query, 3071L, 513L, 1025L);
+	}
+
+	private void assertPrimitiveTransfer(String query, long total, long measured, long rows) {
+		List<BindingSet> expected = evaluate(query, false, null);
+		assertThat(expected).hasSize(1);
+		BindingSet scalar = expected.getFirst();
+		assertThat(((Literal) scalar.getValue("total")).longValue()).isEqualTo(total);
+		assertThat(((Literal) scalar.getValue("measured")).longValue()).isEqualTo(measured);
+		assertThat(((Literal) scalar.getValue("rows")).longValue()).isEqualTo(rows);
+		long spills = NativeLazyResultReplay.SPILLS.get();
+		assertThat(evaluate(query, true, "nestedLoop")).containsExactlyElementsOf(expected);
+		assertThat(NativeLazyResultReplay.SPILLS.get()).as("the owned child does not publish replay").isEqualTo(spills);
+
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			var plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(hasPrimitiveLengthQuote(plan)).as(query).isTrue();
+		}
+	}
+
+	private static boolean hasPrimitiveLengthQuote(GenericPlanNode plan) {
+		String estimates = plan.getStringMetricActual(NativeAggregateCostQuotes.METRIC);
+		if (estimates != null) {
+			for (var quote : JsonMapper.builder().build().readTree(estimates)) {
+				if (quote.path("strategy").asText().equals("nestedLoop")
+						&& quote.path("physicalPlan").asText().contains("SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM")) {
+					return true;
+				}
+			}
+		}
+		return plan.getPlans() != null
+				&& plan.getPlans().stream().anyMatch(LmdbNativeAggregateCompositionTest::hasPrimitiveLengthQuote);
+	}
+
+	private static String concat(String separator) {
+		return """
+				{ SELECT ?s (GROUP_CONCAT(?v; SEPARATOR="%s") AS ?cat) { %s } GROUP BY ?s }
+				""".formatted(separator, INPUT);
 	}
 
 	@ParameterizedTest(name = "{0}")

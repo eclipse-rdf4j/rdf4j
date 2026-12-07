@@ -72,7 +72,8 @@ final class NativePhysicalOutputEvidence {
 			long owner, long snapshot, BindingSet bindings, List<Integer> groups, List<String> groupNames,
 			List<AggregateRecipe> aggregates, NativePhysicalInputRecipe input,
 			NativeAggregatePhysicalPlan.Retention retention, Membership membership,
-			NativeAggregatePhysicalPlan.ColdAnchor anchor, boolean singlePass) {
+			NativeAggregatePhysicalPlan.ColdAnchor anchor, boolean singlePass,
+			List<NativePhysicalOutputEvidence> producers) {
 	}
 
 	private static final List<NativeResultCell.State> STATES = List.of(NativeResultCell.State.BOUND,
@@ -133,17 +134,14 @@ final class NativePhysicalOutputEvidence {
 				cancellation.evaluationId(),
 				cancellation.ownerThreadId(), snapshot(iteration.source), NativeEntryBindings.snapshot(iteration.base),
 				Arrays.stream(iteration.groupSlots).boxed().toList(), List.copyOf(groupNames), List.copyOf(aggregates),
-				input, physical.retention(), Membership.of(bound.channels()), anchor, singlePass);
+				input, physical.retention(), Membership.of(bound.channels()), anchor, singlePass, List.of());
 		return new NativePhysicalOutputEvidence(receipt, output, columns);
 	}
 
 	/** Ordinary rows can prove RDF lanes without claiming a reduced-materialization or bounded-reducer anchor. */
 	static NativePhysicalOutputEvidence rdfRows(SlotPlan input, NativeAggregateCostQuotes.Input quote,
 			NativeLmdbQuerySource source, BindingSet bindings, int[] sourceSlots, String[] targetNames) {
-		NativePhysicalInputRecipe recipe = NativePhysicalInputRecipe.capture(input);
-		if (recipe == null || SlotPlan.requiresPhysicalCells(input)
-				|| !(source instanceof SyntheticValueSource synthetic)
-				|| synthetic.executionContext() == null) {
+		if (SlotPlan.requiresPhysicalCells(input)) {
 			return null;
 		}
 		Map<Integer, Column> definitions = new HashMap<>();
@@ -159,17 +157,54 @@ final class NativePhysicalOutputEvidence {
 				return null;
 			}
 		}
+		return rows(input, quote, source, bindings, columns, List.of());
+	}
+
+	/** A row transfer owns the actual composed recipe and its independently selected producers. */
+	static NativePhysicalOutputEvidence transferredRows(SlotPlan input, NativeAggregateCostQuotes.Input quote,
+			RowState row, Map<String, Column> columns, List<NativePhysicalOutputEvidence> producers) {
+		for (NativePhysicalOutputEvidence producer : producers) {
+			if (!producer.supportsSinglePass() || !producer.validFor(row.source)) {
+				return null;
+			}
+		}
+		return rows(input, quote, row.source, row.base, columns, producers);
+	}
+
+	private static NativePhysicalOutputEvidence rows(SlotPlan input, NativeAggregateCostQuotes.Input quote,
+			NativeLmdbQuerySource source, BindingSet bindings, Map<String, Column> columns,
+			List<NativePhysicalOutputEvidence> producers) {
+		NativePhysicalInputRecipe recipe = NativePhysicalInputRecipe.capture(input);
+		if (recipe == null || !(source instanceof SyntheticValueSource synthetic)
+				|| synthetic.executionContext() == null) {
+			return null;
+		}
+		boolean singlePass = effectFreeInput(input, source);
+		if (!singlePass && !producers.isEmpty()) {
+			return null;
+		}
 		NativeCancellationToken cancellation = synthetic.executionContext().cancellation();
 		Receipt receipt = new Receipt(new Object(), quote, source.idSpace(), backingSpace(source),
 				cancellation.evaluationId(), cancellation.ownerThreadId(), snapshot(source),
 				NativeEntryBindings.snapshot(bindings), List.of(), List.of(), List.of(), recipe,
 				NativeAggregatePhysicalPlan.Retention.STREAMING,
 				new Membership(List.of(), List.of(), List.of(), List.of()),
-				NativeLogicalResultTransferPlan.exclusiveInputAnchor(input), effectFreeInput(input, source));
+				NativeLogicalResultTransferPlan.exclusiveInputAnchor(input), singlePass, List.copyOf(producers));
 		return new NativePhysicalOutputEvidence(receipt, quote, columns);
 	}
 
-	private static boolean effectFreeInput(SlotPlan input, NativeLmdbQuerySource source) {
+	static Column alternativeColumn(Column left, Column right) {
+		if (left.kind != right.kind || left.demand != right.demand) {
+			return null;
+		}
+		if (left.equals(right)) {
+			return left;
+		}
+		Domain domain = left.domain == right.domain ? left.domain : Domain.RDF_TERM;
+		return new Column(new Object(), left.kind, domain, left.demand, STATES);
+	}
+
+	static boolean effectFreeInput(SlotPlan input, NativeLmdbQuerySource source) {
 		if (input instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
 			NativePhysicalOutputEvidence evidence = exclusive.lexical().outputEvidence();
 			return evidence != null && evidence.supportsSinglePass() && evidence.validFor(source);
@@ -204,6 +239,10 @@ final class NativePhysicalOutputEvidence {
 		}
 		if (input instanceof UnionPlan union) {
 			return effectFreeInput(union.left, source) && effectFreeInput(union.right, source);
+		}
+		if (input instanceof LeftJoinPlan optional) {
+			return optional.lexicalSharedSlots == null && optional.lexicalProblemSlots == null
+					&& effectFreeInput(optional.left, source) && effectFreeInput(optional.right, source);
 		}
 		return input instanceof PatternPlan || input instanceof ValuesPlan
 				|| input instanceof SingletonPlan || input instanceof EmptyPlan;
@@ -247,7 +286,15 @@ final class NativePhysicalOutputEvidence {
 			return false;
 		}
 		NativeCancellationToken cancellation = synthetic.executionContext().cancellation();
-		return cancellation.evaluationId() == receipt.evaluation && cancellation.ownerThreadId() == receipt.owner;
+		if (cancellation.evaluationId() != receipt.evaluation || cancellation.ownerThreadId() != receipt.owner) {
+			return false;
+		}
+		for (NativePhysicalOutputEvidence producer : receipt.producers) {
+			if (!producer.validFor(source)) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	boolean sourceFamilyMatches(NativeLmdbQuerySource source) {

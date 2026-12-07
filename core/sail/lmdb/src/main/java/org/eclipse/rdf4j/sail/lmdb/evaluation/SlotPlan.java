@@ -33,6 +33,9 @@ interface SlotPlan {
 		if (plan instanceof NativeLogicalResultTransferPlan) {
 			return false;
 		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return exclusive.lexical().requiresPhysicalResults();
+		}
 		if (plan instanceof NativeSubqueryPlan subquery) {
 			return subquery.requiresPhysicalResults();
 		}

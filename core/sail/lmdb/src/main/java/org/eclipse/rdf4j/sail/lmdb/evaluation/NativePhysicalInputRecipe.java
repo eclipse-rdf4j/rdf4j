@@ -27,6 +27,7 @@ final class NativePhysicalInputRecipe {
 		LEXICAL,
 		FILTER,
 		JOIN,
+		LEFT_JOIN,
 		MULTI_JOIN,
 		MERGE_JOIN,
 		UNION,
@@ -117,6 +118,10 @@ final class NativePhysicalInputRecipe {
 		}
 		if (plan instanceof JoinPlan join) {
 			return composite(Kind.JOIN, List.of(join.left, join.right), List.of());
+		}
+		if (plan instanceof LeftJoinPlan optional && optional.lexicalSharedSlots == null
+				&& optional.lexicalProblemSlots == null) {
+			return composite(Kind.LEFT_JOIN, List.of(optional.left, optional.right), List.of());
 		}
 		if (plan instanceof MultiJoinPlan join) {
 			List<FilterRecipe> filters = Arrays.stream(join.filters)
