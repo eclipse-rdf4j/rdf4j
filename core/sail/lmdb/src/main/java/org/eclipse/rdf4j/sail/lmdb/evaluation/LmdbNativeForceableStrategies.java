@@ -29,10 +29,10 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
  * The catalogue of execution-strategy names a caller may legally force onto the dispatch loop via
  * {@code LmdbNativeDispatchLoop#forcing(String)}, together with a short human-readable description of each.
  * <p>
- * This is a curated subset of {@link LmdbNativeAttemptMetrics#EXECUTION_PATH_VOCABULARY}, not the whole vocabulary.
- * Many vocabulary entries are internal, structural terminals recorded by a direct
- * {@code LmdbNativeExplain.recordExecutionPath} call with no competing candidate at all (for example {@code limitZero},
- * {@code orderedTopK}, {@code bareDirect}, or the internal representation labels
+ * This catalogue advertises selected families from {@link LmdbNativeAttemptMetrics#EXECUTION_PATH_VOCABULARY} and exact
+ * variants within some of those families. Many vocabulary entries are internal, structural terminals recorded by a
+ * direct {@code LmdbNativeExplain.recordExecutionPath} call with no competing candidate at all (for example
+ * {@code limitZero}, {@code orderedTopK}, {@code bareDirect}, or the internal representation labels
  * {@code hashGroups}/{@code singleSlotGroups}/{@code aggState}/etc.) — an arbiter never offers them, so a caller could
  * never legally force one. Two further tags, {@code mergeJoin} and {@code hashJoin} (see
  * {@link LmdbNativeAttemptMetrics#STRATEGY_MERGE_JOIN}/{@link LmdbNativeAttemptMetrics#STRATEGY_HASH_JOIN}), are
@@ -76,6 +76,13 @@ public final class LmdbNativeForceableStrategies {
 
 	private static final Map<String, String> DESCRIPTIONS = buildDescriptions();
 
+	/** Earlier callers can still request a family and let the dispatcher choose among its variants. */
+	private static final Map<String, String> FAMILY_ALIASES = Map.of(
+			LmdbNativeAttemptMetrics.PATH_PACKED_FTREE,
+			"Row production backed by the packed f-tree specialist structure.",
+			LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
+			"Aggregation backed by the packed f-tree specialist structure.");
+
 	private LmdbNativeForceableStrategies() {
 	}
 
@@ -87,8 +94,10 @@ public final class LmdbNativeForceableStrategies {
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT,
 				"Deduplicates using the natural order of an index scan instead of a hash-based DISTINCT.");
 		d.put(LmdbNativeAttemptMetrics.PATH_WCOJ, "Worst-case-optimal (leapfrog) join across multiple patterns.");
-		d.put(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE,
-				"Row production backed by the packed f-tree specialist structure.");
+		d.put(LmdbNativePackedFtree.ROWS_SERIAL,
+				"Produces rows with a serial packed f-tree traversal.");
+		d.put(LmdbNativePackedFtree.ROWS_PARALLEL,
+				"Produces rows with packed f-tree traversals split across parallel workers.");
 		d.put(LmdbNativeAttemptMetrics.PATH_FACTORIZED_ROWS,
 				"Factorized (non-materializing) row production for multi-pattern joins.");
 		d.put(LmdbNativeAttemptMetrics.PATH_BATCH, "Batched row production over one or more join patterns.");
@@ -140,8 +149,10 @@ public final class LmdbNativeForceableStrategies {
 		d.put(LmdbNativeAttemptMetrics.PATH_PREFIX_RUN_GROUPS, "GROUP BY answered via prefix-run enumeration.");
 		d.put(LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS,
 				"GROUP BY answered using an order-aware DISTINCT plan.");
-		d.put(LmdbNativeAttemptMetrics.PATH_PACKED_FTREE_AGGREGATE,
-				"Aggregation backed by the packed f-tree specialist structure.");
+		d.put(LmdbNativePackedFtree.AGGREGATE_SERIAL,
+				"Aggregates over a serial packed f-tree traversal.");
+		d.put(LmdbNativePackedFtree.AGGREGATE_PARALLEL,
+				"Aggregates over packed f-tree traversals split across parallel workers.");
 		d.put(LmdbNativeAttemptMetrics.PATH_FACTORIZED_TAIL,
 				"Factorized (non-materializing) aggregation over a multi-pattern join.");
 		d.put(LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, "Aggregation split across parallel workers.");
@@ -195,15 +206,14 @@ public final class LmdbNativeForceableStrategies {
 		return Collections.unmodifiableMap(d);
 	}
 
-	/** All forceable strategy names, excluding {@link #NOT_ACTIVATED}, in a stable presentation order. */
+	/** The advertised strategy names in a stable presentation order. */
 	public static Set<String> names() {
 		return DESCRIPTIONS.keySet();
 	}
 
 	/**
-	 * Every forceable strategy with its description, in a stable presentation order, for callers that render the
-	 * catalogue for a repository that supports native execution. {@link #NOT_ACTIVATED} is not included: it is the
-	 * absence of forcing, not a strategy, and belongs to the presentation layer.
+	 * The advertised strategies and descriptions for callers that render the catalogue. The {@link #NOT_ACTIVATED}
+	 * sentinel and compatibility aliases are omitted.
 	 */
 	public static List<Strategy> list() {
 		List<Strategy> strategies = new ArrayList<>(DESCRIPTIONS.size());
@@ -225,7 +235,8 @@ public final class LmdbNativeForceableStrategies {
 
 	/** A short, human-readable description of {@code tag}, or {@code null} when it is not a forceable strategy. */
 	public static String describe(String tag) {
-		return DESCRIPTIONS.get(tag);
+		String description = DESCRIPTIONS.get(tag);
+		return description == null && tag != null ? FAMILY_ALIASES.get(tag) : description;
 	}
 
 	/**
@@ -238,12 +249,12 @@ public final class LmdbNativeForceableStrategies {
 		if (tag == null) {
 			return false;
 		}
-		if (DESCRIPTIONS.containsKey(tag)) {
+		if (describe(tag) != null) {
 			return true;
 		}
 		int opening = tag.indexOf('(');
 		if (opening <= 0 || !tag.endsWith(")") || tag.substring(opening + 1, tag.length() - 1).isBlank()
-				|| !DESCRIPTIONS.containsKey(tag.substring(0, opening))) {
+				|| describe(tag.substring(0, opening)) == null) {
 			return false;
 		}
 		int depth = 0;
