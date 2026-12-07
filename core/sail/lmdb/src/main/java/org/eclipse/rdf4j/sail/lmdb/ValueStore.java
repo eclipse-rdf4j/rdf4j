@@ -12917,6 +12917,144 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		return getId(value, false);
 	}
 
+	/** Values that {@link #getIds} resolves in one read transaction. */
+	private static final int LOOKUP_CHUNK = 1024;
+
+	/**
+	 * Gets the IDs of {@code values[0..count)} into {@code ids}, with {@link LmdbValue#UNKNOWN_ID} for absent values,
+	 * as {@link #getId(Value)} would for each value. Outside a write transaction the values are resolved in chunks,
+	 * each in one read transaction; format 8 resolves the IRI namespaces of a chunk with one sorted walk through the
+	 * namespace tree, so shared levels are read once per chunk (GH-6565).
+	 */
+	public void getIds(Value[] values, long[] ids, int count) throws IOException {
+		if (isWriteTransactionOwner() || readContext.get().borrowedTxn != 0L || valueLookupGeneration == null) {
+			for (int i = 0; i < count; i++) {
+				ids[i] = getId(values[i]);
+			}
+			return;
+		}
+		for (int from = 0; from < count; from += LOOKUP_CHUNK) {
+			int chunkFrom = from;
+			int chunkEnd = Math.min(count, from + LOOKUP_CHUNK);
+			Object generation = valueLookupGeneration;
+			readTransaction(env, (stack, txn) -> {
+				lookUpChunk(stack, txn, values, ids, chunkFrom, chunkEnd, generation);
+				return null;
+			});
+		}
+	}
+
+	private void lookUpChunk(MemoryStack stack, long txn, Value[] values, long[] ids, int from, int end,
+			Object generation) throws IOException {
+		boolean treeNamespaces = format.usesHierarchicalNamespaces();
+		int[] pendingIris = new int[end - from];
+		int pendingCount = 0;
+		for (int i = from; i < end; i++) {
+			ids[i] = LmdbValue.UNKNOWN_ID;
+			if (treeNamespaces && values[i].isIRI()) {
+				pendingIris[pendingCount++] = i;
+			} else {
+				ids[i] = getId(values[i], false, ValuePosition.NONE, null);
+			}
+		}
+		if (pendingCount > 0) {
+			lookUpIris(stack, txn, values, ids, pendingIris, pendingCount, generation);
+		}
+	}
+
+	/** Format 8: resolves IRIs in a read transaction, with one sorted walk for their uncached namespaces. */
+	private void lookUpIris(MemoryStack stack, long txn, Value[] values, long[] ids, int[] indexes, int count,
+			Object generation) throws IOException {
+		IriStorageEncoding.Split[] splits = new IriStorageEncoding.Split[count];
+		int[] slots = new int[count];
+		Map<String, Integer> slotsByNamespace = new HashMap<>();
+		List<String> namespaces = new ArrayList<>();
+		long[] namespaceIds;
+		ReverseIdCache.State<NamespaceKey> namespaceState = namespaceIDCache.state();
+		ReverseIdCache.State<RdfTermKey> valueState = valueIDCache.state();
+		long stamp = revisionLock.readLock();
+		try {
+			for (int k = 0; k < count; k++) {
+				Value value = values[indexes[k]];
+				long known = getKnownOrInlineId(value, isOwnValue(value));
+				if (known != LmdbValue.UNKNOWN_ID) {
+					ids[indexes[k]] = known;
+					slots[k] = -1;
+					continue;
+				}
+				splits[k] = IriStorageEncoding.split((IRI) value, format);
+				Integer slot = slotsByNamespace.putIfAbsent(splits[k].namespace(), namespaces.size());
+				if (slot == null) {
+					slot = namespaces.size();
+					namespaces.add(splits[k].namespace());
+				}
+				slots[k] = slot;
+			}
+			namespaceIds = new long[namespaces.size()];
+			for (int slot = 0; slot < namespaceIds.length; slot++) {
+				ReverseIdCache.Entry<NamespaceKey> cached = namespaceIDCache.get(namespaceState, namespaces.get(slot),
+						ValuePosition.NONE);
+				namespaceIds[slot] = cached != null && cached.id() != LmdbValue.UNKNOWN_ID
+						&& sameRevision(cached.revision(), revision) && namespaceIDCache.isCurrent(namespaceState)
+						&& valueLookupGeneration == generation ? cached.id() : LmdbValue.UNKNOWN_ID;
+			}
+		} finally {
+			revisionLock.unlockRead(stamp);
+		}
+
+		List<Integer> missing = new ArrayList<>();
+		for (int slot = 0; slot < namespaceIds.length; slot++) {
+			if (namespaceIds[slot] == LmdbValue.UNKNOWN_ID) {
+				missing.add(slot);
+			}
+		}
+		boolean[] walked = new boolean[namespaceIds.length];
+		if (!missing.isEmpty()) {
+			byte[][] utf8 = new byte[namespaces.size()][];
+			for (int slot : missing) {
+				utf8[slot] = namespaces.get(slot).getBytes(StandardCharsets.UTF_8);
+			}
+			missing.sort((a, b) -> Arrays.compareUnsigned(utf8[a], utf8[b]));
+			byte[][] sorted = new byte[missing.size()][];
+			for (int i = 0; i < sorted.length; i++) {
+				sorted[i] = utf8[missing.get(i)];
+			}
+			long[] found = findSortedNamespaceNodes(stack, txn, sorted);
+			for (int i = 0; i < found.length; i++) {
+				namespaceIds[missing.get(i)] = found[i];
+				walked[missing.get(i)] = true;
+			}
+		}
+
+		long[] found = new long[count];
+		for (int k = 0; k < count; k++) {
+			found[k] = slots[k] < 0 || namespaceIds[slots[k]] == LmdbValue.UNKNOWN_ID ? LmdbValue.UNKNOWN_ID
+					: findId(ValueStoreRecordCodec.iriData(splits[k], namespaceIds[slots[k]]), false,
+							CoreDatatype.NONE, null);
+		}
+
+		stamp = revisionLock.readLock();
+		try {
+			// Results come from a snapshot taken after generation was read: cache them only if no mutation completed.
+			for (int slot = 0; slot < namespaceIds.length; slot++) {
+				if (walked[slot] && namespaceIds[slot] != LmdbValue.UNKNOWN_ID) {
+					cacheNamespaceId(namespaces.get(slot), namespaceIds[slot], generation, namespaceState);
+				}
+			}
+			for (int k = 0; k < count; k++) {
+				if (slots[k] >= 0) {
+					ids[indexes[k]] = found[k];
+					if (found[k] != LmdbValue.UNKNOWN_ID) {
+						Value value = values[indexes[k]];
+						cacheStoredId(value, found[k], isOwnValue(value), ValuePosition.NONE, generation, valueState);
+					}
+				}
+			}
+		} finally {
+			revisionLock.unlockRead(stamp);
+		}
+	}
+
 	/**
 	 * Identity of the current dictionary lookup view: both the read transaction and dictionary mutation generation.
 	 * Calls during ANY active dictionary mutation decline caching, not only calls from its write owner. getId also
@@ -13306,30 +13444,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				id = format.tryInline(literal);
 			}
 			if (id == LmdbValue.UNKNOWN_ID) {
-				if (value.isTripleTerm()) {
-					TripleTerm tripleTerm = (TripleTerm) value;
-					long subjectId = getId(tripleTerm.getSubject(), create, ValuePosition.SUBJECT, lookup);
-					long predicateId = getId(tripleTerm.getPredicate(), create, ValuePosition.PREDICATE, lookup);
-					long objectId = getId(tripleTerm.getObject(), create, ValuePosition.OBJECT, lookup);
-
-					if (subjectId == LmdbValue.UNKNOWN_ID || predicateId == LmdbValue.UNKNOWN_ID
-							|| objectId == LmdbValue.UNKNOWN_ID) {
-						id = LmdbValue.UNKNOWN_ID;
-					} else {
-						id = findTripleTermId(subjectId, predicateId, objectId, create, lookup);
-					}
-				} else {
-					// not inlined or ID not cached, search in index
-					byte[] data = value2data(value, create, lookup);
-					if (data != null) {
-						CoreDatatype coreDatatype = value instanceof Literal literal
-								? literal.getCoreDatatype()
-								: CoreDatatype.NONE;
-						id = findId(data, create, coreDatatype, lookup);
-					} else if (!format.usesCanonicalIriEncoding() && value instanceof IRI iri) {
-						id = findAlternativeIriId(iri, lookup);
-					}
-				}
+				id = findStoredId(value, create, lookup);
 			}
 
 			if (id != LmdbValue.UNKNOWN_ID) {
@@ -13355,6 +13470,34 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				revisionLock.unlockRead(stamp);
 			}
 		}
+	}
+
+	/** Looks a value up in the dictionary, or with {@code create} adds it; caches are not consulted. */
+	private long findStoredId(Value value, boolean create, ValueLookupContext lookup) throws IOException {
+		if (value.isTripleTerm()) {
+			TripleTerm tripleTerm = (TripleTerm) value;
+			long subjectId = getId(tripleTerm.getSubject(), create, ValuePosition.SUBJECT, lookup);
+			long predicateId = getId(tripleTerm.getPredicate(), create, ValuePosition.PREDICATE, lookup);
+			long objectId = getId(tripleTerm.getObject(), create, ValuePosition.OBJECT, lookup);
+
+			if (subjectId == LmdbValue.UNKNOWN_ID || predicateId == LmdbValue.UNKNOWN_ID
+					|| objectId == LmdbValue.UNKNOWN_ID) {
+				return LmdbValue.UNKNOWN_ID;
+			}
+			return findTripleTermId(subjectId, predicateId, objectId, create, lookup);
+		}
+		// not inlined or ID not cached, search in index
+		byte[] data = value2data(value, create, lookup);
+		if (data != null) {
+			CoreDatatype coreDatatype = value instanceof Literal literal
+					? literal.getCoreDatatype()
+					: CoreDatatype.NONE;
+			return findId(data, create, coreDatatype, lookup);
+		}
+		if (!format.usesCanonicalIriEncoding() && value instanceof IRI iri) {
+			return findAlternativeIriId(iri, lookup);
+		}
+		return LmdbValue.UNKNOWN_ID;
 	}
 
 	private boolean revisionIsCurrent(LmdbValue value) {
@@ -17415,6 +17558,46 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 		});
+	}
+
+	/**
+	 * Read-only counterpart of {@link #insertSortedNamespaceNodes}: the nodes of {@code texts} (distinct, sorted by
+	 * unsigned bytes) in {@code txn}, or {@link LmdbValue#UNKNOWN_ID} for absent ones. Each walk starts from the
+	 * deepest node on the previous namespace's path that is also an ancestor of the next one.
+	 */
+	private long[] findSortedNamespaceNodes(MemoryStack frame, long txn, byte[][] texts) throws IOException {
+		try (MemoryStack stack = frame.push()) {
+			PointerBuffer cursorHandle = stack.mallocPointer(1);
+			E(mdb_cursor_open(txn, namespaceEdgesDbi, cursorHandle));
+			long cursor = cursorHandle.get(0);
+			try {
+				long[] ids = new long[texts.length];
+				NamespacePath path = new NamespacePath();
+				NamespaceEdge edge = new NamespaceEdge();
+				byte[] previous = null;
+				for (int i = 0; i < texts.length; i++) {
+					byte[] text = texts[i];
+					path.retainAncestorsOf(text, previous == null ? 0 : Arrays.mismatch(previous, text));
+					long parent = path.lastId();
+					int position = path.lastEnd();
+					while (position < text.length) {
+						if (!findNamespaceEdge(stack, txn, cursor, parent, text, position, text.length, edge)
+								|| !isLabelPrefix(edge, text, position, text.length)) {
+							parent = LmdbValue.UNKNOWN_ID;
+							break;
+						}
+						parent = edge.childId;
+						position += edge.labelLength;
+						path.push(position, parent);
+					}
+					ids[i] = parent;
+					previous = text;
+				}
+				return ids;
+			} finally {
+				mdb_cursor_close(cursor);
+			}
+		}
 	}
 
 	/**

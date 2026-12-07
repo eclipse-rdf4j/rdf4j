@@ -59,7 +59,8 @@ import org.lwjgl.util.lmdb.MDBStat;
 
 /**
  * GH-6565 milestone 6: dictionary size, insert throughput and cold-cache lookup and decode throughput of format 7 (flat
- * namespace records) against format 8 (namespace prefix tree), through the regular ValueStore write path.
+ * namespace records) against format 8 (namespace prefix tree), through the regular ValueStore write path. Lookups are
+ * measured one value at a time ({@code getId}) and in batches of 10,000 ({@code getIds}).
  * <p>
  * Arguments: {@code output.csv [warmups=1] [repetitions=3] [datasets=all] [formats=7,8]}, where datasets is a
  * comma-separated list of dataset names. Java dictionary caches are cold for lookup and decode (each phase reopens the
@@ -82,7 +83,8 @@ public final class HierarchicalNamespaceStorageBenchmark {
 	}
 
 	private record Result(long dictionaryBytes, long mainBytes, long edgeBytes, long namespaceRecords,
-			long mainEntries, long mainLeafPages, long insertNanos, long lookupNanos, long decodeNanos) {
+			long mainEntries, long mainLeafPages, long insertNanos, long lookupNanos, long batchLookupNanos,
+			long decodeNanos) {
 	}
 
 	public static void main(String[] args) throws Exception {
@@ -112,7 +114,8 @@ public final class HierarchicalNamespaceStorageBenchmark {
 		}
 		try (BufferedWriter writer = Files.newBufferedWriter(output)) {
 			writer.write("dataset,iris,format,iteration,dictionary_bytes,main_bytes,edge_bytes,namespace_records,"
-					+ "main_entries,main_leaf_pages,insert_iris_per_s,lookup_iris_per_s,decode_iris_per_s");
+					+ "main_entries,main_leaf_pages,insert_iris_per_s,lookup_iris_per_s,batch_lookup_iris_per_s,"
+					+ "decode_iris_per_s");
 			writer.newLine();
 			for (Dataset dataset : datasets) {
 				for (int iteration = -warmups; iteration < repetitions; iteration++) {
@@ -122,12 +125,12 @@ public final class HierarchicalNamespaceStorageBenchmark {
 						Result result = run(dataset, format, iteration);
 						if (iteration >= 0) {
 							int n = dataset.iris().size();
-							writer.write(String.format(Locale.ROOT, "%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f",
+							writer.write(String.format(Locale.ROOT, "%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.0f,%.0f,%.0f,%.0f",
 									dataset.name(), n, format, iteration, result.dictionaryBytes(),
 									result.mainBytes(), result.edgeBytes(), result.namespaceRecords(),
 									result.mainEntries(), result.mainLeafPages(),
 									perSecond(n, result.insertNanos()), perSecond(n, result.lookupNanos()),
-									perSecond(n, result.decodeNanos())));
+									perSecond(n, result.batchLookupNanos()), perSecond(n, result.decodeNanos())));
 							writer.newLine();
 							writer.flush();
 						}
@@ -187,6 +190,29 @@ public final class HierarchicalNamespaceStorageBenchmark {
 				store.close();
 			}
 
+			long batchLookup;
+			store = new ValueStore(values.toFile(), properties(format), config());
+			try {
+				long start = System.nanoTime();
+				for (int from = 0; from < order.size(); from += BATCH) {
+					int count = Math.min(BATCH, order.size() - from);
+					Value[] batch = new Value[count];
+					for (int i = 0; i < count; i++) {
+						batch[i] = iris.get(order.get(from + i));
+					}
+					long[] batchIds = new long[count];
+					store.getIds(batch, batchIds, count);
+					for (int i = 0; i < count; i++) {
+						if (batchIds[i] != ids[order.get(from + i)]) {
+							throw new AssertionError("batch lookup mismatch for " + batch[i]);
+						}
+					}
+				}
+				batchLookup = System.nanoTime() - start;
+			} finally {
+				store.close();
+			}
+
 			long decode;
 			store = new ValueStore(values.toFile(), properties(format), config());
 			try {
@@ -203,7 +229,7 @@ public final class HierarchicalNamespaceStorageBenchmark {
 
 			long[] sizes = databaseBytes(values);
 			return new Result(sizes[0] + sizes[1] + sizes[2], sizes[0], sizes[1], sizes[3], sizes[4], sizes[5], insert,
-					lookup, decode);
+					lookup, batchLookup, decode);
 		} finally {
 			FileUtil.deleteDir(directory.toFile());
 		}
