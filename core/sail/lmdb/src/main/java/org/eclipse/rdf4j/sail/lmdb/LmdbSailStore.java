@@ -14336,6 +14336,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		@InternalUseOnly
 		public QueryExecutionPolicy queryExecutionPolicy() {
 			return queryExecutionPolicy;
 		}
@@ -16237,6 +16238,7 @@ class LmdbSailStore implements SailStore {
 		}
 
 		@Override
+		@InternalUseOnly
 		public QueryExecutionPolicy queryExecutionPolicy() {
 			return queryExecutionPolicy;
 		}

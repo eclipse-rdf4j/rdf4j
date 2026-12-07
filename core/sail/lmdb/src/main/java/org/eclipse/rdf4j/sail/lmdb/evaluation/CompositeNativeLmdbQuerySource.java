@@ -23,6 +23,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
@@ -172,6 +173,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	@InternalUseOnly
 	public QueryExecutionPolicy queryExecutionPolicy() {
 		return sources.get(0).queryExecutionPolicy();
 	}
@@ -1428,6 +1430,7 @@ final class CompositeNativeLmdbQuerySource implements NativeLmdbQuerySource {
 		}
 
 		@Override
+		@InternalUseOnly
 		public QueryExecutionPolicy queryExecutionPolicy() {
 			return delegate.queryExecutionPolicy();
 		}
