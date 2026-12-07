@@ -47,19 +47,27 @@ import java.util.stream.Collectors;
 
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
+import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.util.Values;
+import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
+import org.eclipse.rdf4j.sail.base.SailDatasetTripleTermSource;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -71,6 +79,7 @@ import org.eclipse.rdf4j.sail.lmdb.model.LmdbIRI;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.system.MemoryStack;
@@ -124,6 +133,148 @@ class LmdbStatementMatchesTest {
 	}
 
 	@ParameterizedTest
+	@CsvSource({
+			"false, ONE, 1, 1",
+			"true, ONE, 4, 1",
+			"false, TWO, 1, 2",
+			"true, TWO, 4, 2",
+			"false, PARTIAL, 1, 1",
+			"true, PARTIAL, 4, 1",
+			"false, ONE_MISSING, 1, 1",
+			"true, ONE_MISSING, 4, 1",
+			"false, MISSING, -1, 0",
+			"true, MISSING, -1, 0",
+			"true, MISS, 4, 0",
+			"false, ALL, 0, 4",
+			"true, ALL, 0, 3"
+	})
+	void reportsPrefixForPhysicalCspoLookups(boolean fullyBound, String selection, long prefix, long resultSize,
+			@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, false, "cspo");
+				var connection = fixture.repository.getConnection()) {
+			Value object = Values.literal("x");
+			IRI emptyForPattern = Values.iri("urn:empty-for-pattern");
+			connection.add(SUBJECT, PREDICATE, object, FIRST_GRAPH, SECOND_GRAPH, Values.iri("urn:unselected"));
+			connection.add(SUBJECT, PREDICATE, Values.literal("other"), emptyForPattern);
+			String select = switch (selection) {
+			case "ONE" -> " FROM <%s>".formatted(FIRST_GRAPH);
+			case "TWO", "PARTIAL" -> " FROM <%s> FROM <%s>".formatted(FIRST_GRAPH, SECOND_GRAPH);
+			case "ONE_MISSING" -> " FROM <%s> FROM <%s>".formatted(FIRST_GRAPH, MISSING);
+			case "MISSING" -> " FROM <%s>".formatted(MISSING);
+			case "MISS" -> " FROM <%s>".formatted(emptyForPattern);
+			default -> "";
+			};
+			String pattern = fullyBound ? ("<%s> <%s> \"x\"").formatted(SUBJECT, PREDICATE) : "?s ?p ?o";
+			String limit = "PARTIAL".equals(selection) ? " LIMIT 1" : "";
+			var query = connection.prepareTupleQuery("SELECT *" + select + " WHERE { " + pattern + " }" + limit);
+			GenericPlanNode root = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			GenericPlanNode statement = findStatement(root);
+			assertNotNull(statement, root::toString);
+			assertEquals(Long.valueOf(resultSize), root.getResultSizeActual(), root::toString);
+			if (prefix < 0) {
+				assertNull(
+						statement.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL),
+						root::toString);
+				assertNull(statement.getStringMetricActual(TelemetryMetricNames.INDEX_NAME), root::toString);
+			} else {
+				assertEquals(Long.valueOf(prefix),
+						statement.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL),
+						root::toString);
+				assertEquals("cspo", statement.getStringMetricActual(TelemetryMetricNames.INDEX_NAME), root::toString);
+				assertEquals(1L, statement.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL),
+						root::toString);
+				assertEquals(1L,
+						statement.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL),
+						root::toString);
+			}
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({
+			"false, false, false", "false, false, true", "false, true, false", "false, true, true",
+			"true, false, false", "true, false, true", "true, true, false", "true, true, true"
+	})
+	void preservesPrefixAcrossCorrelatedLookupsThatOpenNoCursor(boolean fullyBound, boolean missingGraph,
+			boolean missingFirst, @TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, false, "cspo")) {
+			fixture.add(FIRST_GRAPH);
+			try (SailDataset dataset = fixture.dataset()) {
+				var context = new QueryEvaluationContext.Minimal((Dataset) null);
+				var pattern = new StatementPattern(StatementPattern.Scope.NAMED_CONTEXTS,
+						Var.of("s"), Var.of("p"), Var.of("o"), Var.of("g"));
+				pattern.setRuntimeTelemetryEnabled(true);
+				var source = new SailDatasetTripleTermSource(fixture.repository.getValueFactory(), dataset);
+				var evaluate = new StatementPatternQueryEvaluationStep(pattern, context, source);
+				for (boolean missing : new boolean[] { missingFirst, !missingFirst }) {
+					var input = context.createBindingSet();
+					if (fullyBound) {
+						input.addBinding("s", SUBJECT);
+					}
+					input.addBinding("p", missing && !missingGraph ? MISSING : PREDICATE);
+					input.addBinding("o", OBJECT);
+					input.addBinding("g", missing && missingGraph ? MISSING : FIRST_GRAPH);
+					try (var rows = evaluate.evaluate(input)) {
+						if (!missing) {
+							assertEquals(SUBJECT, rows.next().getValue("s"));
+						}
+						assertFalse(rows.hasNext());
+					}
+				}
+				assertEquals(fullyBound ? 4L : 1L,
+						pattern.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL));
+				assertEquals(2L, pattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL));
+				assertEquals(1L,
+						pattern.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL));
+			}
+		}
+	}
+
+	@Test
+	void reportsPhysicalPrefixForDefaultContextAndInlineDouble(@TempDir File directory) {
+		Value object = Values.literal(-2.0);
+		try (Fixture fixture = new Fixture(directory, false, "cspo")) {
+			try (var connection = fixture.repository.getConnection()) {
+				connection.add(SUBJECT, PREDICATE, object);
+			}
+			try (SailDataset dataset = fixture.dataset()) {
+				long objectId = ((NativeLmdbQuerySource) dataset).idOf(object, ValuePosition.OBJECT);
+				assertTrue(objectId > 0L && ValueIds.isDouble(objectId));
+				try (var matches = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, object, (Resource) null)) {
+					assertNotNull(matches);
+					IndexReportingIterator reporting = (IndexReportingIterator) matches;
+					assertEquals(4, reporting.getMinIndexLookupBoundPrefixLengthActual());
+					assertSame(Boolean.TRUE, matches.next());
+					assertFalse(matches.hasNext());
+				}
+				try (var rows = dataset.getStatements(SUBJECT, PREDICATE, null, (Resource) null)) {
+					IndexReportingIterator reporting = (IndexReportingIterator) rows;
+					assertEquals(IndexReportingIterator.NO_INDEX_LOOKUPS,
+							reporting.getMinIndexLookupBoundPrefixLengthActual());
+					assertEquals(object, rows.next().getObject());
+					assertEquals(3, reporting.getMinIndexLookupBoundPrefixLengthActual());
+					assertFalse(rows.hasNext());
+				}
+			}
+		}
+	}
+
+	private static GenericPlanNode findStatement(GenericPlanNode node) {
+		if (node.getType().startsWith("StatementPattern")) {
+			return node;
+		}
+		if (node.getPlans() != null) {
+			for (GenericPlanNode child : node.getPlans()) {
+				GenericPlanNode candidate = findStatement(child);
+				if (candidate != null) {
+					return candidate;
+				}
+			}
+		}
+		return null;
+	}
+
+	@ParameterizedTest
 	@EnumSource(value = Explanation.Level.class, names = { "Executed", "Timed", "Telemetry" })
 	void executionPlansIdentifyTheIndexUsedForMultipleDefaultGraphs(Explanation.Level level,
 			@TempDir File directory) {
@@ -161,7 +312,11 @@ class LmdbStatementMatchesTest {
 				try (var firstMatch = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT, FIRST_GRAPH,
 						SECOND_GRAPH, MISSING)) {
 					assertEquals(0, fixture.graphLookups.get());
+					var reporting = (IndexReportingIterator) firstMatch;
+					assertEquals(IndexReportingIterator.NO_INDEX_LOOKUPS,
+							reporting.getMinIndexLookupBoundPrefixLengthActual());
 					assertSame(Boolean.TRUE, firstMatch.next());
+					assertEquals(4, reporting.getMinIndexLookupBoundPrefixLengthActual());
 					assertEquals(1, fixture.graphLookups.get());
 				}
 				assertEquals(1, fixture.graphLookups.get());
@@ -169,8 +324,8 @@ class LmdbStatementMatchesTest {
 				assertMatches(dataset, OBJECT, 0, MISSING);
 				assertNull(dataset.tryGetStatementMatches(SUBJECT, PREDICATE, null));
 				assertEquals(0, fixture.materializations.get());
-				assertPointMetrics(dataset, OBJECT, 1, direct ? "direct" : "spoc");
-				assertPointMetrics(dataset, OTHER_OBJECT, 0, direct ? "direct" : "spoc");
+				assertPointMetrics(dataset, OBJECT, 1, direct ? "direct-spoc" : "spoc");
+				assertPointMetrics(dataset, OTHER_OBJECT, 0, direct ? "direct-spoc" : "spoc");
 			}
 		}
 	}
@@ -313,10 +468,10 @@ class LmdbStatementMatchesTest {
 				try (var point = original.tryGetStatementMatches(SUBJECT, PREDICATE, OBJECT)) {
 					assertNotNull(point);
 					var reporting = (IndexReportingIterator) point;
-					assertEquals("direct", reporting.getIndexName());
+					assertEquals("direct-spoc", reporting.getIndexName());
 					assertSame(Boolean.TRUE, point.next());
 					assertFalse(point.hasNext());
-					assertEquals("direct", reporting.getIndexName());
+					assertEquals("direct-spoc", reporting.getIndexName());
 					assertEquals(1, reporting.getSourceRowsScannedActual());
 					assertEquals(1, reporting.getSourceRowsMatchedActual());
 					assertEquals(0, reporting.getSourceRowsFilteredActual());
@@ -489,6 +644,51 @@ class LmdbStatementMatchesTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void directLookupReportsOnlyTheKeyItReached(boolean matchesOnly, @TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, true)) {
+			IRI otherSubject = Values.iri("urn:statement-match:other-subject");
+			IRI otherPredicate = Values.iri("urn:statement-match:other-predicate");
+			try (var connection = fixture.repository.getConnection()) {
+				connection.add(SUBJECT, PREDICATE, OBJECT, FIRST_GRAPH);
+				connection.add(otherSubject, otherPredicate, OTHER_OBJECT, FIRST_GRAPH);
+			}
+			fixture.buildAdjacency();
+			try (SailDataset dataset = fixture.dataset()) {
+				for (IRI subject : List.of(SUBJECT, otherSubject)) {
+					try (var rows = matchesOnly
+							? dataset.tryGetStatementMatches(subject, PREDICATE, OTHER_OBJECT, FIRST_GRAPH)
+							: dataset.getStatements(subject, PREDICATE, OTHER_OBJECT, FIRST_GRAPH)) {
+						assertNotNull(rows);
+						assertFalse(rows.hasNext());
+						var reporting = (IndexReportingIterator) rows;
+						assertEquals(subject == SUBJECT ? 4 : 2, reporting.getMinIndexLookupBoundPrefixLengthActual());
+						assertEquals("direct-spoc", reporting.getIndexNameActual());
+					}
+				}
+			}
+		}
+	}
+
+	@Test
+	void contextOrderedStatementsReportTheInputLookupAfterClose(@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, true)) {
+			fixture.add(FIRST_GRAPH, SECOND_GRAPH);
+			fixture.buildAdjacency();
+			try (SailDataset dataset = fixture.dataset()) {
+				var rows = dataset.getStatements(StatementOrder.C, SUBJECT, PREDICATE, null);
+				var reporting = (IndexReportingIterator) rows;
+				try (rows) {
+					assertTrue(rows.hasNext());
+					assertEquals("direct-cspo", reporting.getIndexName());
+				}
+				assertEquals("direct-spoc", reporting.getIndexNameActual());
+				assertEquals(2, reporting.getMinIndexLookupBoundPrefixLengthActual());
+			}
+		}
+	}
+
 	private static void assertPointMetrics(SailDataset dataset, Value object, int expected, String index) {
 		try (var rows = dataset.tryGetStatementMatches(SUBJECT, PREDICATE, object, FIRST_GRAPH)) {
 			assertNotNull(rows);
@@ -508,7 +708,11 @@ class LmdbStatementMatchesTest {
 		private final SailRepository repository;
 
 		private Fixture(File directory, boolean direct) {
-			LmdbStoreConfig config = new LmdbStoreConfig("spoc,posc,ospc")
+			this(directory, direct, "spoc,posc,ospc");
+		}
+
+		private Fixture(File directory, boolean direct, String indexes) {
+			LmdbStoreConfig config = new LmdbStoreConfig(indexes)
 					.setNativeEvaluationEnabled(false)
 					.setDirectAdjacencyEnabled(direct)
 					.setDirectAdjacencyBuildOnStart(false)
@@ -578,35 +782,6 @@ class LmdbStatementMatchesTest {
 		@Override
 		public void close() {
 			repository.shutDown();
-		}
-	}
-
-	@Test
-	void telemetryKeepsGraphIndexNamesAndLookupCountWithoutPhysicalPrefixMetrics(@TempDir File directory) {
-		try (Fixture fixture = new Fixture(directory, false);
-				var connection = fixture.repository.getConnection()) {
-			Value selected = Values.literal("selected");
-			connection.add(SUBJECT, PREDICATE, selected, FIRST_GRAPH);
-			connection.add(SUBJECT, PREDICATE, Values.literal("other-graph"), SECOND_GRAPH);
-
-			var query = connection.prepareTupleQuery("""
-					SELECT ?o WHERE {
-					  GRAPH <%s> { <%s> <%s> ?o }
-					}
-					""".formatted(FIRST_GRAPH, SUBJECT, PREDICATE));
-			try (var rows = query.evaluate()) {
-				assertEquals(selected, rows.next().getValue("o"));
-				assertFalse(rows.hasNext());
-			}
-
-			var patterns = StatementPatternCollector
-					.process((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr());
-			assertEquals(1, patterns.size());
-			var statement = patterns.getFirst();
-			assertEquals("spoc", statement.getIndexName());
-			assertEquals(1L, statement.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL));
-			assertEquals(-1L, statement.getLongMetricActual("minIndexLookupBoundPrefixLengthActual"));
-			assertEquals(-1L, statement.getLongMetricActual("indexLookupWithIndexCountActual"));
 		}
 	}
 }

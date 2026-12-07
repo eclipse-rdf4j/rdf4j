@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -34,6 +35,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
+import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -591,23 +593,131 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 			statements = tripleSource.getStatements(subject, predicate, object, contexts);
 		}
 		try {
-			recordIndexName(statements);
-			return statements;
+			return trackStatementLookup(statements, subject, predicate, object, contexts);
 		} catch (Throwable failure) {
 			ExternalValuePreparation.closeWithSuppressed(statements, failure);
 			throw failure;
 		}
 	}
 
-	private void recordIndexName(CloseableIteration<?> source) {
+	private <T> CloseableIteration<T> trackStatementLookup(CloseableIteration<T> source, Value subject,
+			Value predicate, Value object, Resource[] contexts) {
 		if (source instanceof IndexReportingIterator reporting) {
+			if (source instanceof EmptyIteration<?>) {
+				return source;
+			}
 			setIndexName(reporting.getIndexName());
+			if (reportsLookupTelemetry()) {
+				int fields = lookupFields(subject, predicate, object, contexts);
+				reportActualIndex(reporting, fields, contexts.length > 1, false);
+				return new StatementLookupTelemetryIteration<>(source, reporting, fields, contexts.length > 1);
+			}
+		} else if (reportsLookupTelemetry()) {
+			recordIncompleteIndexPrefix();
+		}
+		return source;
+	}
+
+	private void recordIncompleteIndexPrefix() {
+		String metric = TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL;
+		statementPatternForMetrics.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
+		if (statementPattern != statementPatternForMetrics) {
+			statementPattern.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
 		}
 	}
 
 	private void setIndexName(String indexName) {
 		statementPattern.setIndexName(indexName);
 		statementPatternForMetrics.setIndexName(indexName);
+	}
+
+	private void reportActualIndex(IndexReportingIterator reporting, int fields, boolean multipleContexts,
+			boolean completed) {
+		int prefix = reporting.getMinIndexLookupBoundPrefixLengthActual();
+		if (prefix == IndexReportingIterator.NO_INDEX_LOOKUPS) {
+			return;
+		}
+		String indexName = reporting.getIndexNameActual();
+		if (indexName == null || indexName.isBlank()) {
+			if (completed) {
+				recordIncompleteIndexPrefix();
+			}
+			return;
+		}
+		String[] names = indexName.split(",", -1);
+		if (prefix == IndexReportingIterator.PREFIX_NOT_REPORTED) {
+			prefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
+			for (String name : names) {
+				prefix = IndexReportingIterator.mergeIndexLookupPrefixes(prefix,
+						boundPrefixLength(name.strip(), fields, multipleContexts));
+			}
+		}
+		if (prefix < 0 && !completed) {
+			return;
+		}
+		recordActualIndex(statementPatternForMetrics, indexName, names, prefix, completed);
+		if (statementPattern != statementPatternForMetrics) {
+			recordActualIndex(statementPattern, indexName, names, prefix, completed);
+		}
+	}
+
+	private static void recordActualIndex(StatementPattern pattern, String indexName, String[] names,
+			int boundPrefixLength, boolean completed) {
+		if (completed && boundPrefixLength >= 0) {
+			pattern.incrementLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL);
+		}
+		String first = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME);
+		String observed = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES);
+		if (first == null && observed == null && names.length == 1) {
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAME, indexName);
+		} else if (!indexName.equals(first) && !indexName.equals(observed)) {
+			Set<String> used = new LinkedHashSet<>();
+			if (observed != null) {
+				Collections.addAll(used, observed.split(", "));
+			} else if (first != null) {
+				used.add(first);
+			}
+			for (String name : names) {
+				used.add(name.strip());
+			}
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAMES, String.join(", ", used));
+		}
+
+		String metric = TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL;
+		long previous = pattern.getLongMetricActual(metric);
+		if (boundPrefixLength < 0) {
+			pattern.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
+		} else if (previous != IndexReportingIterator.INCOMPLETE_PREFIX
+				&& (previous < 0 || boundPrefixLength < previous)) {
+			pattern.setLongMetricActual(metric, boundPrefixLength);
+		}
+	}
+
+	private static int lookupFields(Value subject, Value predicate, Value object, Resource[] contexts) {
+		return (subject != null ? 1 : 0) | (predicate != null ? 2 : 0) | (object != null ? 4 : 0)
+				| (contexts.length == 1 ? 8 : 0);
+	}
+
+	private static int boundPrefixLength(String indexName, int lookupFields, boolean multipleContexts) {
+		int start = indexName.lastIndexOf('-') + 1;
+		if (indexName.length() - start != 4) {
+			return IndexReportingIterator.INCOMPLETE_PREFIX;
+		}
+		int prefix = 0;
+		int seen = 0;
+		for (int i = 0; i < 4; i++) {
+			int component = "spoc".indexOf(Character.toLowerCase(indexName.charAt(start + i)));
+			if (component < 0 || (seen & (1 << component)) != 0
+					|| prefix == i && component == 3 && multipleContexts) {
+				return IndexReportingIterator.INCOMPLETE_PREFIX;
+			}
+			int field = 1 << component;
+			seen |= field;
+			if (prefix == i && (lookupFields & field) != 0) {
+				prefix++;
+			}
+		}
+		return prefix;
 	}
 
 	@Override
@@ -785,7 +895,8 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 				if (matches != null) {
 					iteration = matches;
 					incrementIndexLookupCount();
-					recordIndexName(matches);
+					matches = trackStatementLookup(matches, subject, predicate, object, contexts);
+					iteration = matches;
 					if (matches instanceof EmptyIteration) {
 						return null;
 					}
@@ -1248,6 +1359,13 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 					+ 1L;
 		}
 		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+		if (next == 1L) {
+			statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL,
+					0L);
+			if (statementPattern != statementPatternForMetrics) {
+				statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL, 0L);
+			}
+		}
 	}
 
 	private boolean reportsLookupTelemetry() {
@@ -1567,6 +1685,87 @@ public class StatementPatternQueryEvaluationStep implements QueryEvaluationStep,
 		@Override
 		public long getSourceRowsFilteredActual() {
 			return indexReporter == null ? -1 : indexReporter.getSourceRowsFilteredActual();
+		}
+	}
+
+	private final class StatementLookupTelemetryIteration<T> extends IterationWrapper<T>
+			implements IndexReportingIterator, BufferedIteration {
+		private final IndexReportingIterator reporting;
+		private final int fields;
+		private final boolean multipleContexts;
+
+		private StatementLookupTelemetryIteration(CloseableIteration<T> source, IndexReportingIterator reporting,
+				int fields, boolean multipleContexts) {
+			super(source);
+			this.reporting = reporting;
+			this.fields = fields;
+			this.multipleContexts = multipleContexts;
+		}
+
+		@Override
+		public boolean hasNext() {
+			return !isClosed() && wrappedIter.hasNext();
+		}
+
+		@Override
+		public T next() {
+			return wrappedIter.next();
+		}
+
+		@Override
+		public void remove() {
+			wrappedIter.remove();
+		}
+
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return BufferedIteration.bufferedRowsSource(wrappedIter);
+		}
+
+		@Override
+		public boolean supportsSeek() {
+			return !isClosed() && wrappedIter.supportsSeek();
+		}
+
+		@Override
+		public void seek(Value minValue, boolean minInclusive, Value maxValue, boolean maxInclusive) {
+			wrappedIter.seek(minValue, minInclusive, maxValue, maxInclusive);
+		}
+
+		@Override
+		protected void handleClose() {
+			super.handleClose();
+			reportActualIndex(reporting, fields, multipleContexts, true);
+		}
+
+		@Override
+		public String getIndexName() {
+			return reporting.getIndexName();
+		}
+
+		@Override
+		public String getIndexNameActual() {
+			return reporting.getIndexNameActual();
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return reporting.getMinIndexLookupBoundPrefixLengthActual();
+		}
+
+		@Override
+		public long getSourceRowsScannedActual() {
+			return reporting.getSourceRowsScannedActual();
+		}
+
+		@Override
+		public long getSourceRowsMatchedActual() {
+			return reporting.getSourceRowsMatchedActual();
+		}
+
+		@Override
+		public long getSourceRowsFilteredActual() {
+			return reporting.getSourceRowsFilteredActual();
 		}
 	}
 
