@@ -278,7 +278,18 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		return null;
 	}
 
-	record SinglePassLengths(NativeSubqueryPlan lexical, List<String> inputs, Set<String> columns) {
+	enum PrimitiveInput {
+		ROW,
+		BOUND,
+		LEXICAL_LENGTH,
+		LENGTH_INTEGER
+	}
+
+	record SinglePassColumn(String name, PrimitiveInput kind) {
+	}
+
+	record SinglePassLengths(NativeSubqueryPlan lexical, List<SinglePassColumn> inputs, List<Integer> laneInputs,
+			Set<String> columns) {
 		NativeResultCursor open(RowState row) {
 			return lexical.openSinglePass(row, columns);
 		}
@@ -349,17 +360,35 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 		if (lexical == null) {
 			return null;
 		}
-		List<String> inputs = new ArrayList<>(aggregates.length);
+		Map<SinglePassColumn, Integer> inputs = new LinkedHashMap<>();
+		List<Integer> laneInputs = new ArrayList<>(aggregates.length);
 		Set<String> columns = new HashSet<>();
 		for (AggregateSpec aggregate : aggregates) {
-			Lane lane = lanes.get(aggregate.slot);
-			if (lane == null || !lane.measure) {
-				return null;
+			SinglePassColumn column;
+			if (aggregate.isWildcardCount()) {
+				column = new SinglePassColumn(null, PrimitiveInput.ROW);
+			} else {
+				Lane lane = lanes.get(aggregate.slot);
+				if (lane == null) {
+					return null;
+				}
+				PrimitiveInput kind;
+				if (lane.measure) {
+					kind = PrimitiveInput.LEXICAL_LENGTH;
+				} else if (lane.domain == NativePhysicalOutputEvidence.Domain.LENGTH_INTEGER) {
+					kind = PrimitiveInput.LENGTH_INTEGER;
+				} else if (aggregate.kind == AggKind.COUNT) {
+					kind = PrimitiveInput.BOUND;
+				} else {
+					return null;
+				}
+				column = new SinglePassColumn(lane.column, kind);
+				columns.add(lane.column);
 			}
-			inputs.add(lane.column);
-			columns.add(lane.column);
+			laneInputs.add(inputs.computeIfAbsent(column, ignored -> inputs.size()));
 		}
-		return new SinglePassLengths(lexical, List.copyOf(inputs), Set.copyOf(columns));
+		return new SinglePassLengths(lexical, List.copyOf(inputs.keySet()), List.copyOf(laneInputs),
+				Set.copyOf(columns));
 	}
 
 	private static NativeSubqueryPlan lengthLanes(SlotPlan input, Map<Integer, Lane> lanes) {

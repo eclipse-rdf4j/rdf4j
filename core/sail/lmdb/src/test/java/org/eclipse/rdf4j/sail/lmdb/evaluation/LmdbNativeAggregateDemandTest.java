@@ -330,6 +330,28 @@ class LmdbNativeAggregateDemandTest {
 	}
 
 	@Test
+	void selectedGroupedRowsShareLengthSumAverageAndCountLanes() {
+		String query = """
+				SELECT (SUM(?length) AS ?total) (AVG(?length) AS ?average)
+				       (COUNT(?length) AS ?measured) (COUNT(?s) AS ?keys) (COUNT(*) AS ?groups) {
+				  %s
+				  BIND(STRLEN(?cat) AS ?length)
+				}
+				""".formatted(GROUPED);
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(11L);
+		assertThat(((Literal) expected.getFirst().getValue("average")).decimalValue()).isEqualByComparingTo("5.5");
+		System.setProperty(NATIVE, "true");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			assertThat(QueryResults.asList(prepared.evaluate())).containsExactlyElementsOf(expected);
+			GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(physicalQuote(plan, "nestedLoop", "SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM")).isNotNull();
+		}
+	}
+
+	@Test
 	void fixedGlobalLengthQuoteDoesNotChargeAnRdfDecodeOrScalarExpression() {
 		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { " + GROUPED + " }";
 		System.setProperty(NATIVE, "true");
