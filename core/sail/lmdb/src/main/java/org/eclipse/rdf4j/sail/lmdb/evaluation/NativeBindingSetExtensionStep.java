@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -89,6 +90,23 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 	private NativeBindingSetExtensionStep(QueryEvaluationStep arg, Assignment[] assignments) {
 		this.arg = arg;
 		this.assignments = assignments;
+	}
+
+	/** Projection aliases are total row transfers and can run after ranking on other columns. */
+	QueryEvaluationStep rewriteOrderPreservingInput(String[] orderBindings,
+			UnaryOperator<QueryEvaluationStep> rewrite) {
+		for (Assignment assignment : assignments) {
+			if (!(assignment.expression() instanceof Var) && !(assignment.expression() instanceof ValueConstant)) {
+				return null;
+			}
+			for (String name : orderBindings) {
+				if (name.equals(assignment.name())) {
+					return null;
+				}
+			}
+		}
+		QueryEvaluationStep input = rewrite.apply(arg);
+		return input == null ? null : new NativeBindingSetExtensionStep(input, assignments);
 	}
 
 	@Override

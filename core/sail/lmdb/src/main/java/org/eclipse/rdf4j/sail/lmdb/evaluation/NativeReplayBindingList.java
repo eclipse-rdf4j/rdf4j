@@ -77,6 +77,10 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			}
 			owner.cancellation.poll(tick);
 			LmdbNativeProbeDeadline.poll(tick++);
+			if (owner.rankedOutput != null) {
+				owner.rankedOutput.add(row);
+				return;
+			}
 			if (replay == null) {
 				NativeExecutionContext context = owner.source instanceof SyntheticValueSource synthetic
 						? synthetic.executionContext()
@@ -103,6 +107,11 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			if (finished) {
 				throw new IllegalStateException("Aggregate output collection is finished");
 			}
+			if (owner.rankedOutput != null) {
+				List<BindingSet> result = owner.rankedOutput.finish();
+				finished = true;
+				return result;
+			}
 			finished = true;
 			if (replay == null) {
 				return List.of();
@@ -116,6 +125,9 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 
 		@Override
 		public void close() {
+			if (!finished && owner.rankedOutput != null) {
+				owner.rankedOutput.discard();
+			}
 			finished = true;
 			NativeResultReplay retained = replay;
 			replay = null;
@@ -175,6 +187,12 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 
 	private static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
 			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill, boolean completedResult) {
+		if (owner.rankedOutput != null) {
+			try (Builder result = owner.collectResults()) {
+				result.drain(input);
+				return result.finish();
+			}
+		}
 		NativeResultReplay replay = null;
 		Throwable failure = null;
 		try {

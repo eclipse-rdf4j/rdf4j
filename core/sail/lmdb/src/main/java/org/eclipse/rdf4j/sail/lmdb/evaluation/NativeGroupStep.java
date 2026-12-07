@@ -23,6 +23,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -57,6 +58,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.explanation.QueryExplanationContext;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
@@ -450,6 +452,11 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 
 	private CloseableIteration<BindingSet> evaluate(BindingSet bindings,
 			GenericSubplanDescriptor havingDescriptor) {
+		return evaluate(bindings, havingDescriptor, null);
+	}
+
+	private CloseableIteration<BindingSet> evaluate(BindingSet bindings, GenericSubplanDescriptor havingDescriptor,
+			RankedOrder ranked) {
 		if (havingDescriptor == null && hasExclusiveInput() && !hasOptionalOnlyBinding(bindings)
 				&& NativeRowSeeder.supports(bindings, layout, source)) {
 			return NativeResultSteps.rdf(evaluateNative(bindings));
@@ -493,8 +500,53 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		nativeIteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 		nativeIteration.typeMatrix = typeMatrix;
 		nativeIteration.alternatives = alternatives;
-		CloseableIteration<BindingSet> iteration = nativeIteration;
-		return applyScopedHaving(withContextLifetime(iteration, evalSource), evalSource, havingDescriptor);
+		CloseableIteration<BindingSet> iteration = withContextLifetime(nativeIteration, evalSource);
+		if (ranked != null) {
+			var comparator = new ValueComparator(queryExecutionPolicy());
+			comparator.setStrict(strictCompare);
+			NativeResultTopK ranker = NativeResultTopK.tryCreate((SyntheticValueSource) evalSource,
+					nativeIteration.cancellation, nativeIteration.resultLedger(), ranked.retained(), ranked.ascending(),
+					comparator, "grouped TopK");
+			if (ranker == null) {
+				iteration.close();
+				return ranked.fallback().evaluate(bindings);
+			}
+			nativeIteration.rankedOutput = new NativeGroupIteration.RankedOutput(ranker, ranked.names(),
+					ranked.offset());
+			nativeIteration.ownResultResource(ranker);
+		}
+		return applyScopedHaving(iteration, evalSource, havingDescriptor);
+	}
+
+	private record RankedOrder(String[] names, boolean[] ascending, int offset, int retained,
+			QueryEvaluationStep fallback) {
+	}
+
+	/** Ranks finalized group rows inside the ordinary GROUP dispatch when ORDER reads only group output names. */
+	QueryEvaluationStep rankCompletedGroups(String[] names, boolean[] ascending, int offset, int retained,
+			QueryEvaluationStep fallback) {
+		if (groupSlots.length == 0 || havingCondition != null || requiresPhysicalResults() || hasExclusiveInput()
+				|| offset == retained || !SlotPlan.encounterOrderReplaySafe(arg)
+				|| Arrays.stream(aggregates).anyMatch(aggregate -> aggregate.custom != null)) {
+			return null;
+		}
+		Set<String> output = new HashSet<>();
+		for (int slot : groupSlots) {
+			output.add(layout.slotName(slot));
+		}
+		for (AggregateSpec aggregate : aggregates) {
+			output.add(aggregate.name);
+		}
+		for (String name : names) {
+			if (!output.contains(name)) {
+				return null;
+			}
+		}
+		RankedOrder order = new RankedOrder(names.clone(), ascending.clone(), offset, retained, fallback);
+		return bindings -> bindings.isEmpty() && source instanceof SyntheticValueSource
+				&& LmdbNativeProbeDeadline.currentOrNull() == null
+						? evaluate(bindings, null, order)
+						: fallback.evaluate(bindings);
 	}
 
 	/** Offers a complete producer/consumer pair only for an unfiltered, fixed-plane grouped COUNT stream. */
@@ -534,6 +586,8 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 						if (result == null) {
 							return fallback.evaluate(bindings);
 						}
+						LmdbNativeExplain.recordExecutionPath(originalExpr,
+								LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE);
 						LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
 								LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 								"Bounded TopK over adjacency group counts");
@@ -851,6 +905,22 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	private List<AutoCloseable> resultResources;
 	/** Speculative plan wrappers borrow the outer iteration's result-resource lifetime. */
 	private NativeGroupIteration resultOwner;
+	RankedOutput rankedOutput;
+
+	record RankedOutput(NativeResultTopK ranker, String[] names, int offset) {
+		void add(NativeResultRow row) {
+			ranker.add(row, names);
+		}
+
+		List<BindingSet> finish() {
+			return ranker.bindings(offset);
+		}
+
+		void discard() {
+			ranker.discard();
+		}
+	}
+
 	static final AtomicLong LENGTH_SUMMARY_RESULTS = new AtomicLong();
 	volatile boolean closed;
 
@@ -1086,6 +1156,19 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("group", cancellation);
 				NativeExecutionPhaseEvent.InputScope inputPhases = NativeExecutionPhaseEvent.inputScope(cancellation)) {
 			List<BindingSet> results = evaluateAllUnmeasured();
+			if (rankedOutput != null) {
+				if (!NativeResultTopK.ranked(results)) {
+					// Empty or scalar producers can return directly without a completed-output collector.
+					try (var output = collectResults()) {
+						for (BindingSet row : results) {
+							output.add(row);
+						}
+						results = output.finish();
+					}
+				}
+				LmdbNativeDispatchLoop.logDirect(explainTarget, "ORDER BY dispatch",
+						LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K, "Bounded top-K over completed group rows");
+			}
 			inputPhases.complete();
 			phase.complete();
 			return results;
@@ -1110,7 +1193,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		try (LmdbFusedSipFactorizedRuntime.Scope ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
 			List<BindingSet> result = evaluateInitialized(row);
 			cancellation.check();
-			session.recordMaterializationBoundary(result.size());
+			session.recordMaterializationBoundary(NativeResultTopK.inputRows(result));
 			completed = true;
 			return result;
 		} finally {
@@ -1360,6 +1443,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
 		iteration.terminalResultHandoff = terminalResultHandoff;
+		iteration.rankedOutput = rankedOutput;
 		return iteration;
 	}
 
