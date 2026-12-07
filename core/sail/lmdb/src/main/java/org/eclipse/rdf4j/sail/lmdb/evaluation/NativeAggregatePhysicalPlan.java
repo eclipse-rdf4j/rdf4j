@@ -70,6 +70,9 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** Structural physical choices only: no cardinality, calibration sample, bound value or worker identity. */
 	static String inputProperties(SlotPlan input) {
+		if (input instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return "EXCLUSIVE[" + inputProperties(exclusive.lexical()) + ']';
+		}
 		if (input instanceof NativeSubqueryPlan lexical) {
 			return "LEXICAL[" + lexical.physicalProperties() + ']';
 		}
@@ -160,6 +163,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 		BOUNDED_EVENTS,
 		/** Mergeable per-key partials replace per-input events in resident and spilled storage. */
 		COMPACT_PARTIALS,
+		/** Serial reducers retain folded state and checkpoint it before spilling a following ordered suffix. */
+		CHECKPOINTED_STATE,
 		/** Reducer/key state grows or refuses its ledger claim; it never performs an external membership sort. */
 		RESIDENT_STATE,
 		/** Group states can remain resident; shared ledger pressure can require an external membership merge. */

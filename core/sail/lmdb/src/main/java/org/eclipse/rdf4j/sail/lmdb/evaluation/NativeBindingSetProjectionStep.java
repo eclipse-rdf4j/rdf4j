@@ -81,6 +81,11 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 				return null;
 			}
 		}
+		return rewriteInput(rewrite);
+	}
+
+	/** Projection emits one row per input and can wrap an already ordered and sliced child. */
+	QueryEvaluationStep rewriteInput(Function<QueryEvaluationStep, QueryEvaluationStep> rewrite) {
 		QueryEvaluationStep rewritten = rewrite.apply(arg);
 		return rewritten == null ? null : new NativeBindingSetProjectionStep(rewritten, this);
 	}

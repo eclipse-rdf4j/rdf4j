@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -143,6 +144,121 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 			columns.put(copy.targetSlot, output);
 		}
 		return new Proof(child.evidence, Map.copyOf(columns));
+	}
+
+	/** A physical lexical recipe whose consumer opens its input once. */
+	record ExclusiveInput(NativeSubqueryPlan lexical) implements SlotPlan {
+		@Override
+		public RowCursor open(RowState row) {
+			if (!lexical.outputEvidence().validFor(row.source)) {
+				throw new IllegalStateException("Exclusive lexical input belongs to a different query or snapshot");
+			}
+			return lexical.openSinglePassRows(row);
+		}
+
+		@Override
+		public long producedMask() {
+			return lexical.producedMask();
+		}
+
+		@Override
+		public double estimateRows(RowState row, long boundMask) {
+			return lexical.estimateRows(row, boundMask);
+		}
+
+		@Override
+		public LmdbNativeWork estimateWork(RowState row, long boundMask) {
+			return lexical.estimateWork(row, boundMask);
+		}
+	}
+
+	static NativeAggregatePhysicalPlan.ColdAnchor exclusiveInputAnchor(SlotPlan input) {
+		return switch (input) {
+		case ExclusiveInput exclusive -> exclusive.lexical().outputEvidence().anchor();
+		case FilterPlan filter -> exclusiveInputAnchor(filter.arg);
+		case ExtensionPlan extension -> exclusiveInputAnchor(extension.arg);
+		case MultiJoinPlan join when join.children.length == 1 -> exclusiveInputAnchor(join.children[0]);
+		case UnionPlan union -> unionInputAnchor(union);
+		default -> null;
+		};
+	}
+
+	private static NativeAggregatePhysicalPlan.ColdAnchor unionInputAnchor(UnionPlan union) {
+		NativeAggregatePhysicalPlan.ColdAnchor left = exclusiveInputAnchor(union.left);
+		NativeAggregatePhysicalPlan.ColdAnchor right = exclusiveInputAnchor(union.right);
+		if (left != null && right != null || left != null && isDirectRowSource(union.right)
+				|| right != null && isDirectRowSource(union.left)) {
+			return new NativeAggregatePhysicalPlan.ColdAnchor("Each UNION arm delivers its rows directly",
+					"UNION owns one active row cursor and its bounded producer state at a time");
+		}
+		return null;
+	}
+
+	private static boolean isDirectRowSource(SlotPlan input) {
+		return input instanceof PatternPlan || input instanceof ValuesPlan || input instanceof SingletonPlan
+				|| input instanceof EmptyPlan;
+	}
+
+	static boolean hasExclusiveInput(SlotPlan input) {
+		return switch (input) {
+		case NativeSubqueryPlan lexical -> lexical.independentOfOuterRow();
+		case FilterPlan filter -> filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()
+				&& hasExclusiveInput(filter.arg);
+		case ExtensionPlan extension -> Arrays.stream(extension.copies)
+				.allMatch(copy -> copy.encounterOrderReplaySafe) && hasExclusiveInput(extension.arg);
+		case MultiJoinPlan join when join.children.length > 0 -> Arrays.stream(join.filters)
+				.allMatch(filter -> filter.filter.capabilities().atPlacement(filter.mask).replaySafe())
+				&& hasExclusiveInput(join.children[0]);
+		case JoinPlan join -> hasExclusiveInput(join.left);
+		case UnionPlan union -> hasExclusiveInput(union.left) || hasExclusiveInput(union.right);
+		default -> false;
+		};
+	}
+
+	/**
+	 * Called by a consumer that opens the returned plan once. Preserve unary operators and their lexical reads,
+	 * including input bindings the consumer might compare or pass to an expression.
+	 */
+	static SlotPlan bindExclusiveInput(SlotPlan input, RowState row) {
+		if (LmdbNativeProbeDeadline.currentOrNull() != null || !hasExclusiveInput(input)) {
+			return null;
+		}
+		if (input instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()) {
+			NativeSubqueryPlan selected = lexical.withPhysicalPlan(row, true);
+			return selected != null && selected.outputEvidence() != null
+					&& selected.outputEvidence().validFor(row.source) && selected.outputEvidence().supportsSinglePass()
+							? new ExclusiveInput(selected)
+							: null;
+		}
+		if (input instanceof ExtensionPlan extension) {
+			SlotPlan child = bindExclusiveInput(extension.arg, row);
+			return child == null ? null : new ExtensionPlan(child, extension.copies);
+		}
+		if (input instanceof FilterPlan filter) {
+			SlotPlan child = bindExclusiveInput(filter.arg, row);
+			return child == null ? null
+					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (input instanceof MultiJoinPlan join && join.children.length > 0) {
+			SlotPlan child = bindExclusiveInput(join.children[0], row);
+			if (child == null) {
+				return null;
+			}
+			SlotPlan[] children = join.children.clone();
+			children[0] = child;
+			return new MultiJoinPlan(children, join.filters);
+		}
+		if (input instanceof JoinPlan join) {
+			SlotPlan left = bindExclusiveInput(join.left, row);
+			return left == null ? null : new JoinPlan(left, join.right);
+		}
+		if (input instanceof UnionPlan union) {
+			SlotPlan left = bindExclusiveInput(union.left, row);
+			SlotPlan right = bindExclusiveInput(union.right, row);
+			return left == null && right == null ? null
+					: new UnionPlan(left == null ? union.left : left, right == null ? union.right : right);
+		}
+		return null;
 	}
 
 	record SinglePassLengths(NativeSubqueryPlan lexical, List<String> inputs, Set<String> columns) {

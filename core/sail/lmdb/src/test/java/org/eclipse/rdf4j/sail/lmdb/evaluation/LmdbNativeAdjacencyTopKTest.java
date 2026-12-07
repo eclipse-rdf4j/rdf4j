@@ -17,23 +17,32 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
+import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.lmdb.AdjacencyEngagementTestAccess;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
 
 class LmdbNativeAdjacencyTopKTest {
+	private static final String MEMORY_USAGE = "org.eclipse.rdf4j.lmdb.NativeAggregateMemoryUsage";
 	private static final String Q49_PREFIX = "PREFIX dblp: <https://dblp.org/rdf/schema#> ";
 	private static final String Q49 = Q49_PREFIX
 			+ "SELECT ?object (COUNT(?subject) AS ?count) { ?subject dblp:hasSignature ?object . } "
@@ -48,6 +57,174 @@ class LmdbNativeAdjacencyTopKTest {
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void boundedOrderDoesNotSpillCompletedGroups(boolean outgoingDistinct) throws IOException {
+		verifyTopK(outgoingDistinct, false);
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void rdfTieBreakerWithOffsetDoesNotSpillCompletedGroups(boolean outgoingDistinct) throws IOException {
+		verifyTopK(outgoingDistinct, true);
+	}
+
+	@Test
+	void physicalGroupResultsFeedTheSameRankingWithoutAdjacency() throws IOException {
+		verifyPhysicalTopK(false);
+	}
+
+	@Test
+	void computedGroupOrderUsesHiddenKeyAndDoesNotSpill() throws IOException {
+		verifyPhysicalTopK(true);
+	}
+
+	@Test
+	void computedKeysAreEvaluatedOnceWhenRetainedRowsSpill() throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		var invocations = new AtomicInteger();
+		String suffix = "x".repeat(8192);
+		Function orderKey = new Function() {
+			@Override
+			public String getURI() {
+				return "urn:top-k:large-order-key";
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.VOLATILE;
+			}
+
+			@Override
+			@SuppressWarnings("deprecation")
+			public Value evaluate(ValueFactory values, Value... args) {
+				invocations.incrementAndGet();
+				return values.createLiteral(args[0].stringValue() + suffix);
+			}
+		};
+		var memory = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		repository.init();
+		FunctionRegistry.getInstance().add(orderKey);
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI("urn:top-k:value");
+			connection.begin();
+			for (int group = 10; group < 42; group++) {
+				connection.add(factory.createIRI("urn:top-k:group:" + group), predicate, factory.createLiteral(1));
+			}
+			connection.commit();
+			String query = "SELECT (?s AS ?resource) (COUNT(DISTINCT ?v) AS ?count) "
+					+ "WHERE { ?s <urn:top-k:value> ?v } GROUP BY ?s ORDER BY DESC(<" + orderKey.getURI()
+					+ ">(?s)) OFFSET 2 LIMIT 3";
+			Path trace = directory.resolve("top-k-order-keys.jfr");
+			try (Recording recording = new Recording()) {
+				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+				recording.start();
+				List<BindingSet> rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				recording.stop();
+				recording.dump(trace);
+				assertThat(rows.stream().map(row -> row.getValue("resource").stringValue())).containsExactly(
+						"urn:top-k:group:39", "urn:top-k:group:38", "urn:top-k:group:37");
+			}
+			assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
+					.contains("physical-group-top-k", "spill");
+			assertThat(invocations).hasValue(32);
+			assertThat(memory.usedBytes()).isZero();
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			FunctionRegistry.getInstance().remove(orderKey);
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void rankingPreservesGroupDispatchWhenCompositeWorkIsUnproved() throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var category = factory.createIRI("urn:top-k:category");
+			var signature = factory.createIRI("urn:top-k:signature");
+			connection.begin();
+			for (int group = 1; group <= 8; group++) {
+				for (int index = 0; index < group; index++) {
+					var subject = factory.createIRI("urn:top-k:group:" + group + ":" + index);
+					connection.add(subject, category, factory.createIRI("urn:top-k:category:" + group));
+					connection.add(subject, signature, factory.createLiteral(index));
+				}
+			}
+			connection.commit();
+			String query = "SELECT ?category (COUNT(?s) AS ?count) (MIN(?s) AS ?first) "
+					+ "(MAX(?s) AS ?last) (SAMPLE(?s) AS ?sample) "
+					+ "WHERE { ?s <urn:top-k:category> ?category; <urn:top-k:signature> ?signature } "
+					+ "GROUP BY ?category ORDER BY DESC(?count) LIMIT 2";
+			Path trace = directory.resolve("top-k-composite-source.jfr");
+			try (Recording recording = new Recording()) {
+				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+				recording.start();
+				List<BindingSet> rows = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+				recording.stop();
+				recording.dump(trace);
+				assertThat(rows.stream().map(row -> ((Literal) row.getValue("count")).longValue()))
+						.containsExactly(8L, 7L);
+			}
+			assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
+					.isNotEmpty()
+					.doesNotContain("physical-group-top-k");
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private void verifyPhysicalTopK(boolean computed) throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(false));
+		var repository = new SailRepository(store);
+		repository.init();
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI("urn:top-k:value");
+			connection.begin();
+			for (int group = 0; group < 1024; group++) {
+				connection.add(factory.createIRI("urn:top-k:group:" + group), predicate,
+						factory.createLiteral(group % 3));
+			}
+			connection.commit();
+			String query = "SELECT (?s AS ?resource) (COUNT(DISTINCT ?v) AS ?count) (SAMPLE(?v) AS ?sample) "
+					+ "WHERE { ?s <urn:top-k:value> ?v } GROUP BY ?s ORDER BY DESC(?sample)"
+					+ (computed ? " ASC(STR(?s))" : " ASC(?resource)");
+			List<BindingSet> complete = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
+			assertThat(complete).hasSize(1024);
+			System.setProperty(property, "16384");
+			Path trace = directory.resolve("physical-group-top-k.jfr");
+			try (Recording recording = new Recording()) {
+				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+				recording.enable(MEMORY_USAGE).withThreshold(Duration.ZERO);
+				recording.start();
+				List<BindingSet> bounded = QueryResults.asList(
+						connection.prepareTupleQuery(query + " OFFSET 3 LIMIT 10").evaluate());
+				recording.stop();
+				recording.dump(trace);
+				assertThat(bounded).containsExactlyElementsOf(complete.subList(3, 13));
+				assertThat(bounded).allSatisfy(row -> assertThat(row.getBindingNames())
+						.containsExactlyInAnyOrder("resource", "count", "sample"));
+			}
+			assertBoundedExecution(trace, "physical-group-top-k", "physical grouped TopK");
+		} finally {
+			repository.shutDown();
+			restoreProperty(property, previous);
+		}
+	}
+
+	private void verifyTopK(boolean outgoingDistinct, boolean rdfTieBreaker) throws IOException {
 		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
 				.setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyEnabled(true)
@@ -68,7 +245,13 @@ class LmdbNativeAdjacencyTopKTest {
 					if (outgoingDistinct) {
 						connection.add(root, predicate, neighbor);
 					} else {
-						connection.add(neighbor, predicate, root);
+						var object = rdfTieBreaker ? switch (group % 4) {
+						case 0 -> factory.createBNode("group-" + group);
+						case 1 -> factory.createLiteral(Integer.toString(group), "en");
+						case 2 -> factory.createLiteral(group);
+						default -> root;
+						} : root;
+						connection.add(neighbor, predicate, object);
 					}
 				}
 			}
@@ -80,7 +263,10 @@ class LmdbNativeAdjacencyTopKTest {
 						factory.createIRI("urn:top-k:delta"));
 			}
 			String query = outgoingDistinct ? DISTINCT : Q49;
-			int offset = outgoingDistinct ? 3 : 0;
+			if (rdfTieBreaker) {
+				query += outgoingDistinct ? " DESC(?subject)" : " ASC(?object)";
+			}
+			int offset = outgoingDistinct || rdfTieBreaker ? 3 : 0;
 			String boundedQuery = query + (offset == 0 ? "" : " OFFSET " + offset) + " LIMIT 10";
 			List<BindingSet> complete = QueryResults.asList(connection.prepareTupleQuery(query).evaluate());
 			assertThat(complete).hasSize(1024);
@@ -89,6 +275,7 @@ class LmdbNativeAdjacencyTopKTest {
 			List<BindingSet> bounded;
 			try (Recording recording = new Recording()) {
 				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+				recording.enable(MEMORY_USAGE).withThreshold(Duration.ZERO);
 				recording.start();
 				bounded = QueryResults.asList(connection.prepareTupleQuery(boundedQuery).evaluate());
 				recording.stop();
@@ -97,16 +284,35 @@ class LmdbNativeAdjacencyTopKTest {
 			assertThat(bounded).containsExactlyElementsOf(complete.subList(offset, offset + 10));
 			assertThat(bounded).allSatisfy(row -> assertThat(((Literal) row.getValue("count")).longValue())
 					.isEqualTo(outgoingDistinct ? 1 : 3));
-			assertThat(RecordingFile.readAllEvents(trace).stream().map(event -> event.getString("phase")).toList())
-					.contains("adjacency-group-top-k")
-					.doesNotContain("spill");
+			assertBoundedExecution(trace, "adjacency-group-top-k", "adjacency grouped TopK");
 		} finally {
 			repository.shutDown();
-			if (previous == null) {
-				System.clearProperty(property);
-			} else {
-				System.setProperty(property, previous);
-			}
+			restoreProperty(property, previous);
+		}
+	}
+
+	private static void assertBoundedExecution(Path trace, String phase, String owner) throws IOException {
+		List<RecordedEvent> events = RecordingFile.readAllEvents(trace);
+		assertThat(events.stream()
+				.filter(event -> event.hasField("phase"))
+				.map(event -> event.getString("phase"))
+				.toList())
+						.doesNotContain("spill")
+						.contains(phase);
+		assertThat(events.stream()
+				.filter(event -> event.getEventType().getName().equals(MEMORY_USAGE))
+				.filter(event -> event.getString("owner").equals(owner))
+				.map(event -> event.getLong("peakBytes"))
+				.toList())
+						.singleElement()
+						.satisfies(bytes -> assertThat(bytes).isPositive().isLessThan(32_768L));
+	}
+
+	private static void restoreProperty(String name, String previous) {
+		if (previous == null) {
+			System.clearProperty(name);
+		} else {
+			System.setProperty(name, previous);
 		}
 	}
 }

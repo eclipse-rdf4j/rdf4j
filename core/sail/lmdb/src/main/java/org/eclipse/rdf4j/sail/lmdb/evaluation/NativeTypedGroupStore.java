@@ -52,6 +52,14 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private long[] compactKeys, compactTerms, compactDeltas;
 	private long[] scratch, read, previous;
 	private NativeSpillSort membership, encounter, output;
+	private PrimitiveTupleTable recentMembership;
+	private int[] membershipKeyColumns;
+	private int recentMembershipCapacity;
+	private long recentMembershipBytes;
+	private boolean membershipCacheRefused;
+	private ResidentGroups resident;
+	private boolean acceptsResidentPrefix;
+	private long lastResidentOrdinal = -1L;
 	private Throwable terminalFailure;
 	private NativeSortedRows input, result;
 	private NativeResultRow.Schema schema;
@@ -114,9 +122,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		// Direct input retains one encounter ordinal. Shared parallel collectors supply root/local pairs
 		// and keep the ordered event route using allowSpill=false.
 		int partialWidth = finalAggregate == null && allowSpill
-				? partialWidth(groups.length, specs, false)
+				? serialPartialWidth(groups.length, specs)
 				: 0;
 		this.compactOnly = partialWidth > 0 && compactWidth(groups.length, specs) == partialWidth;
+		this.acceptsResidentPrefix = finalAggregate == null && allowSpill && !compactOnly;
 		try {
 			this.context = new AggContext(source, original.comparator.isStrict(), encounterOrderChanging,
 					false,
@@ -156,6 +165,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	static int compactWidth(int groupCount, AggregateSpec[] specs) {
 		return partialWidth(groupCount, specs, true);
+	}
+
+	static int serialPartialWidth(int groupCount, AggregateSpec[] specs) {
+		return partialWidth(groupCount, specs, false);
 	}
 
 	private static int partialWidth(int groupCount, AggregateSpec[] specs, boolean requireAll) {
@@ -240,16 +253,16 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	void add(RowState row, long weight, int[] selected) {
 		long ordinal = nextOrdinal;
 		nextOrdinal = Math.addExact(nextOrdinal, 1L);
-		addOrdered(row, weight, selected, ordinal, 0L);
+		addOrdered(row, weight, selected, ordinal, 0L, -1, true);
 	}
 
 	/** The pair is the logical root window followed by the emission position within that window. */
 	void addOrdered(RowState row, long weight, long rootOrdinal, long localOrdinal) {
-		addOrdered(row, weight, null, rootOrdinal, localOrdinal);
+		addOrdered(row, weight, null, rootOrdinal, localOrdinal, -1, false);
 	}
 
 	void addOrderedProjected(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal) {
-		addOrdered(row, weight, selected, rootOrdinal, localOrdinal);
+		addOrdered(row, weight, selected, rootOrdinal, localOrdinal, -1, false);
 	}
 
 	/** A structural branch proof establishes a nonempty COUNT argument without materializing its unused values. */
@@ -259,15 +272,11 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		}
 		long ordinal = nextOrdinal;
 		nextOrdinal = Math.addExact(nextOrdinal, 1L);
-		addOrdered(row, weight, selected, ordinal, 0L, index);
-	}
-
-	private void addOrdered(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal) {
-		addOrdered(row, weight, selected, rootOrdinal, localOrdinal, -1);
+		addOrdered(row, weight, selected, ordinal, 0L, index, true);
 	}
 
 	private void addOrdered(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal,
-			int provedCount) {
+			int provedCount, boolean directInput) {
 		// Peers can enter the shared reducer before the executor publishes the first worker failure.
 		if (terminalFailure != null) {
 			NativeContextClosingIteration.throwFailure(terminalFailure);
@@ -277,6 +286,14 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		}
 		try {
 			check();
+			if (!directInput) {
+				if (rootOrdinal <= lastResidentOrdinal) {
+					throw new IllegalStateException("Ordered input overlaps an already folded reducer prefix");
+				}
+				if (acceptsResidentPrefix) {
+					sealResidentPrefix();
+				}
+			}
 			if (compact != null) {
 				addCompact(row, weight, selected, provedCount);
 				if (compactOnly) {
@@ -294,8 +311,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			if (compact == null) {
 				// Retains empty/error-only groups and their first spelling. The compact store supplies this
 				// marker once per group when both encodings are in use.
-				membership.add(scratch, rootOrdinal);
+				addMembership(scratch, rootOrdinal, directInput);
 			}
+			AggState residentState = null;
 			for (int selectedIndex = 0; selectedIndex < (selected == null ? specs.length
 					: selected.length); selectedIndex++) {
 				poll();
@@ -309,7 +327,23 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				}
 				scratch[tagOffset] = index + 1L;
 				Arrays.fill(scratch, membershipOffset, ordinalOffset, 0L);
-				if (spec.distinct) {
+				boolean distinct = spec.reducer.membership != NativeReducerCapabilities.Membership.NONE;
+				if (acceptsResidentPrefix && residentLane(spec)) {
+					if (residentState == null) {
+						residentState = findResidentGroup();
+					}
+					if (residentState != null) {
+						try {
+							residentState.addExternal(index, spec.value(row), weight);
+							lastResidentOrdinal = rootOrdinal;
+							continue;
+						} catch (AggState.PrefixValueRefused pressure) {
+							// A refused replacement leaves the prior cell intact. The current update goes to replay.
+						}
+					}
+					sealResidentPrefix();
+				}
+				if (distinct) {
 					if (spec.rowSlots == null) {
 						scratch[membershipOffset] = canonical(spec.value(row));
 					} else {
@@ -319,14 +353,189 @@ final class NativeTypedGroupStore implements AutoCloseable {
 					}
 				}
 				scratch[valueOffset] = index == provedCount ? UNKNOWN : spec.value(row);
-				scratch[weightOffset] = spec.distinct ? 1L : weight;
-				membership.add(scratch, rootOrdinal);
+				scratch[weightOffset] = distinct ? 1L : weight;
+				if (distinct) {
+					addMembership(scratch, rootOrdinal, directInput);
+				} else {
+					membership.add(scratch, rootOrdinal);
+				}
 			}
 		} catch (IOException failure) {
 			fail(new UncheckedIOException(failure));
 		} catch (RuntimeException | Error failure) {
 			fail(failure);
 		}
+	}
+
+	/** Only implicit serial ordinals guarantee an already admitted member precedes a duplicate. */
+	private void addMembership(long[] record, long ordinal, boolean directInput) throws IOException {
+		if (directInput && !membershipCacheRefused) {
+			if (recentMembership == null) {
+				int capacity = membership.buffer.ordinals.length;
+				long claim = keyTableBytes(capacity, ordinalOffset) + 4L * ordinalOffset;
+				if (claim <= runBytes && memory.tryReserve(claim)) {
+					recentMembershipBytes = claim;
+					recentMembershipCapacity = capacity;
+					recentMembership = new PrimitiveTupleTable(ordinalOffset, capacity);
+					membershipKeyColumns = sequentialColumns(ordinalOffset);
+				} else {
+					membershipCacheRefused = true;
+				}
+			}
+			if (recentMembership != null) {
+				if (recentMembership.find(record, membershipKeyColumns, false) >= 0) {
+					return;
+				}
+				if (recentMembership.size == recentMembershipCapacity) {
+					recentMembership.clear();
+				}
+				recentMembership.findOrInsert(record, membershipKeyColumns, false);
+			}
+		}
+		membership.add(record, ordinal);
+	}
+
+	private static int[] sequentialColumns(int width) {
+		int[] columns = new int[width];
+		for (int index = 0; index < width; index++) {
+			columns[index] = index;
+		}
+		return columns;
+	}
+
+	/** Arrays preallocated by PrimitiveTupleTable, including the power-of-two bucket index. */
+	private static long keyTableBytes(int capacity, int keyWidth) {
+		long entries = Math.max(4, capacity);
+		long buckets = Math.max(4L, (long) Integer.highestOneBit(capacity * 2 - 1) * 2L);
+		return 256L + entries * (8L * keyWidth + Integer.BYTES) + buckets * (Integer.BYTES + 1L);
+	}
+
+	static boolean residentLane(AggregateSpec spec) {
+		if (spec.reducer.membership != NativeReducerCapabilities.Membership.NONE) {
+			return false;
+		}
+		return switch (spec.reducer.mergeLaw) {
+		case EXACT_NUMERIC, EXTREMA_REPRESENTATIVE, ELIGIBLE_SAMPLE -> true;
+		default -> false;
+		};
+	}
+
+	private AggState findResidentGroup() {
+		if (resident == null) {
+			int capacity = membership.buffer.ordinals.length;
+			int keyWidth = Math.max(1, groups.length);
+			boolean concat = Arrays.stream(specs).anyMatch(spec -> spec.kind == AggKind.GROUP_CONCAT);
+			long groupBytes = 384L + 8L * width + (concat ? 96L : 64L) * specs.length;
+			capacity = (int) Math.min(capacity, runBytes / (groupBytes + 16L * keyWidth));
+			if (capacity == 0) {
+				return null;
+			}
+			long claim = keyTableBytes(capacity, keyWidth) + capacity * 8L + 4L * keyWidth;
+			if (claim > runBytes || !memory.tryReserve(claim)) {
+				return null;
+			}
+			resident = new ResidentGroups(capacity, groupBytes, claim);
+		}
+		return resident.findOrCreate(scratch);
+	}
+
+	/** Convert the already folded prefix to one checkpoint per channel and replay any following events in order. */
+	private void sealResidentPrefix() throws IOException {
+		acceptsResidentPrefix = false;
+		if (resident == null) {
+			return;
+		}
+		for (int group = 0; group < resident.keys.size; group++) {
+			poll();
+			ResidentGroup prefix = resident.states[group];
+			long[] record = prefix.record();
+			AggState state = prefix.state();
+			for (int index = 0; index < specs.length; index++) {
+				poll();
+				AggregateSpec spec = specs[index];
+				if (!residentLane(spec)) {
+					continue;
+				}
+				boolean numeric = spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXACT_NUMERIC;
+				boolean error = numeric && state.typeErrors[index];
+				Literal subtotal = numeric ? state.sumValue(index) : null;
+				long value = numeric
+						? subtotal == null || error ? UNKNOWN : values.internGeneratedKey(subtotal)
+						: state.extremeIds[index];
+				if (value == UNKNOWN && !error) {
+					continue;
+				}
+				record[tagOffset] = -(specs.length + index + 1L);
+				record[valueOffset] = value;
+				record[weightOffset] = error ? -1L : numeric ? state.avgCounts[index] : 0L;
+				membership.add(record, record[ordinalOffset]);
+			}
+		}
+		memory.release(resident.bytes);
+		resident = null;
+	}
+
+	private void installCheckpoint(AggState state, int index, long[] record) {
+		if (record[weightOffset] < 0L) {
+			state.typeErrors[index] = true;
+		} else if (specs[index].reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXACT_NUMERIC) {
+			state.setSumValue(index, (Literal) values.valueOf(record[valueOffset]));
+			state.avgCounts[index] = record[weightOffset];
+		} else {
+			state.addExternal(index, record[valueOffset], 1L);
+		}
+	}
+
+	private final class ResidentGroups implements KernelRuntime.MemoryAccount {
+		private final PrimitiveTupleTable keys;
+		private final int[] columns;
+		private final long[] globalKey = { 0L };
+		private final ResidentGroup[] states;
+		private final long groupBytes;
+		private long bytes;
+
+		private ResidentGroups(int capacity, long groupBytes, long bytes) {
+			keys = new PrimitiveTupleTable(Math.max(1, groups.length), capacity);
+			columns = sequentialColumns(keys.width);
+			states = new ResidentGroup[capacity];
+			this.groupBytes = groupBytes;
+			this.bytes = bytes;
+		}
+
+		AggState findOrCreate(long[] record) {
+			long[] key = groups.length == 0 ? globalKey : record;
+			int group = keys.find(key, columns, false);
+			if (group >= 0) {
+				return states[group].state();
+			}
+			if (keys.size == states.length || !tryReserve(groupBytes)) {
+				return null;
+			}
+			group = keys.findOrInsert(key, columns, false);
+			AggState state = AggState.residentPrefix(specs, context, this);
+			states[group] = new ResidentGroup(record.clone(), state);
+			return state;
+		}
+
+		@Override
+		public boolean tryReserve(long extra) {
+			if (extra > runBytes - bytes || !memory.tryReserve(extra)) {
+				return false;
+			}
+			bytes += extra;
+			return true;
+		}
+
+		@Override
+		public void release(long released) {
+			if (released != 0L) {
+				memory.release(released);
+				bytes -= released;
+			}
+		}
+	}
+
+	private record ResidentGroup(long[] record, AggState state) {
 	}
 
 	private void addCompact(RowState row, long weight, int[] selected, int provedCount) {
@@ -496,6 +705,13 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			return;
 		}
 		check();
+		sealResidentPrefix();
+		if (recentMembership != null) {
+			recentMembership = null;
+			membershipKeyColumns = null;
+			memory.release(recentMembershipBytes);
+			recentMembershipBytes = 0L;
+		}
 		if (compact != null) {
 			if (compactOnly) {
 				context.releaseValueCache();
@@ -515,7 +731,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			while (input.next(read)) {
 				poll();
 				int tag = Math.toIntExact(read[tagOffset]);
-				boolean deduplicate = tag == 0 || tag > 0 && specs[tag - 1].distinct;
+				boolean deduplicate = tag == 0
+						|| tag > 0 && specs[tag - 1].reducer.membership != NativeReducerCapabilities.Membership.NONE;
 				if (tag != 0 && deduplicate) {
 					distinct.start();
 				}
@@ -557,7 +774,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 						System.arraycopy(read, 0, previous, 0, groups.length);
 					}
 					int tag = Math.toIntExact(read[tagOffset]);
-					if (tag < 0) {
+					if (tag < -specs.length) {
+						installCheckpoint(state, -1 - specs.length - tag, read);
+					} else if (tag < 0) {
 						applyPartial(state, -1 - tag, read[valueOffset], read[weightOffset]);
 					} else if (tag > 0) {
 						state.addExternal(tag - 1, read[valueOffset], read[weightOffset]);
@@ -833,6 +1052,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			return;
 		}
 		closed = true;
+		resident = null;
+		recentMembership = null;
+		membershipKeyColumns = null;
 		Throwable failure = KernelRuntime.closeResource(input, null);
 		failure = KernelRuntime.closeResource(result, failure);
 		failure = KernelRuntime.closeResource(membership, failure);

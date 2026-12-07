@@ -69,7 +69,7 @@ public final class NativeCountGroupStore implements AutoCloseable {
 	private NativeSpillSort partials, ordered;
 	private NativeSortedRows result, mergedInput;
 	private NativeExecutionPhaseEvent.Span mergePhase;
-	private boolean unorderedOutput, pendingPartial, mergedEof;
+	private boolean unorderedOutput, residentOnly, pendingPartial, mergedEof;
 	private long currentOrdinal;
 	private boolean finished, closed, emittedEmpty;
 	private int ticks;
@@ -124,6 +124,15 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		if (rowsSeen != 0L || finished || closed)
 			throw new IllegalStateException("Output mode is already in use");
 		unorderedOutput = true;
+		return this;
+	}
+
+	/** The retained arena owns the entire local budget when a private parallel attempt cannot spill. */
+	NativeCountGroupStore residentOnly() {
+		if (rowsSeen != 0L || finished || closed) {
+			throw new IllegalStateException("Storage mode is already in use");
+		}
+		residentOnly = true;
 		return this;
 	}
 
@@ -339,9 +348,13 @@ public final class NativeCountGroupStore implements AutoCloseable {
 		while (next < size + needed && next <= (Integer.MAX_VALUE - 8) / (2 * recordWidth))
 			next *= 2;
 		long bytes = arenaSize(next);
-		long ceiling = Math.max(arenaSize(Math.max(16, 2 * needed)), localBytes / 3L);
+		long ceiling = residentOnly ? localBytes - arenaBytes
+				: Math.max(arenaSize(Math.max(16, 2 * needed)), localBytes / 3L);
 		if (next >= size + needed && bytes <= ceiling && grow(next, bytes))
 			return;
+		if (residentOnly) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
 		if (capacity == 0) {
 			NativeExecutionContext.checkAggregateSpillAllowed();
 			throw refused("initial aggregation arena");

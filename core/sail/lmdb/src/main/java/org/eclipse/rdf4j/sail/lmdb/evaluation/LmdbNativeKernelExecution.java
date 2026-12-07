@@ -325,9 +325,9 @@ final class LmdbNativeKernelExecution {
 			NativeTermAuthority authority = row.keyAuthority();
 			boolean canonicalKeys = authority == null ? row.source.hasCanonicalIds()
 					: authority.supportsCanonicalTermKeys();
-			// Parallel DISTINCT channels move into hook-owned primitive sets, disabling KernelGroupSink in the
-			// worker variant. Its retained partial/merge maps cannot spill membership either. Only the serial
-			// boundedGroups kernel opens the shared spillable count-group sink.
+			// Overlapping parallel DISTINCT groups exchange exact membership under the regular budget. A
+			// complete, disjoint root range can retain the original packed output when that proof is available
+			// at binding. A parallel-only spill has no proven benefit; the serial count sink may spill.
 			NativeAggregatePhysicalPlan.Retention storage = orderedEvents
 					? NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS
 					: streaming ? NativeAggregatePhysicalPlan.Retention.STREAMING

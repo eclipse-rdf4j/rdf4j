@@ -313,6 +313,9 @@ interface SlotPlan {
 		if (plan instanceof JoinPlan join) {
 			return encounterOrderReplaySafe(join.left) && encounterOrderReplaySafe(join.right);
 		}
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			return encounterOrderReplaySafe(merge.join) && encounterOrderReplaySafe(merge.orderedFallback);
+		}
 		if (plan instanceof MultiJoinPlan multiJoin) {
 			for (SlotPlan child : multiJoin.children) {
 				if (!encounterOrderReplaySafe(child)) {

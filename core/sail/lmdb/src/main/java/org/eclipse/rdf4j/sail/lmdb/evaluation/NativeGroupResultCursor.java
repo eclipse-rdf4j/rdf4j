@@ -195,17 +195,30 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			this(input, channels, streaming, tag, null);
 		}
 
-		NativeGroupResultCursor open(NativeGroupIteration iteration, NativeExecutionContext context, RowState row) {
+		NativeGroupResultCursor open(NativeGroupIteration iteration, NativeExecutionContext context, RowState row,
+				boolean reserveStartup) {
 			KernelRuntime.AggregateMemory reserved = lengthFold == null ? null : lengthFold.tryReserveFold(row);
 			if (lengthFold != null && reserved == null) {
 				return null;
 			}
+			NativeGroupResultCursor result = null;
 			try {
-				NativeGroupResultCursor result = new NativeGroupResultCursor(null, iteration, context, false, this);
+				result = new NativeGroupResultCursor(null, iteration, context, false, this);
 				result.foldMemory = reserved;
+				if (lengthFold == null && reserveStartup) {
+					result.prepareStorage(streaming, row);
+				}
 				return result;
+			} catch (KernelRuntime.AllocationDeniedException refusal) {
+				// This cursor was never opened. Discard its private workspace without cancelling the
+				// group invocation that owns the other candidates.
+				Throwable retained = result == null ? refusal : result.cleanup(refusal);
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, refusal);
+				return null;
 			} catch (RuntimeException | Error failure) {
-				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(reserved, failure), failure);
+				Throwable retained = result == null ? KernelRuntime.closeResource(reserved, failure)
+						: result.cleanup(failure);
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(retained, failure);
 				throw failure;
 			}
 		}
@@ -249,6 +262,21 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		return null;
 	}
 
+	/** Claim the mandatory reducer workspace before any selected input can advance. */
+	private void prepareStorage(boolean ordered, RowState entry) {
+		if (ordered) {
+			if (streamingMemory == null) {
+				streamingMemory = KernelRuntime.AggregateMemory
+						.forLedger(entry.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), "ordered-group-state");
+				streamingMemory.reserve(512L + 128L * iteration.aggregates.length + 8L * iteration.groupSlots.length);
+			}
+		} else if (table == null) {
+			table = NativeGroupTable.create(iteration.groupSlots, iteration.aggregates, iteration.aggContext,
+					fixedPlan.channels(), true, false);
+			table.prepareTyped(entry);
+		}
+	}
+
 	private void initialize() throws Exception {
 		initialized = true;
 		if (fixedPlan == null || closeAggregateContext) {
@@ -279,16 +307,16 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		streaming = seeded && plan.streaming();
 		row.encounterOrderRequired |= !allowsReorderedGrouping(iteration);
 		if (streaming) {
-			streamingMemory = KernelRuntime.AggregateMemory
-					.forLedger(row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), "ordered-group-state");
-			streamingMemory.reserve(512L + 128L * iteration.aggregates.length + 8L * iteration.groupSlots.length);
+			prepareStorage(true, row);
 			reuseLexicalState = reusableLexicalState(iteration.aggregates, channels);
 			input = openInput(plan);
 			LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
 			return;
 		}
-		table = NativeGroupTable.create(iteration.groupSlots, iteration.aggregates, iteration.aggContext, channels,
-				true, false);
+		if (table == null) {
+			table = NativeGroupTable.create(iteration.groupSlots, iteration.aggregates, iteration.aggContext, channels,
+					true, false);
+		}
 		if (seeded) {
 			input = openInput(plan);
 			while (row.advance(input)) {
@@ -325,7 +353,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (ordered != null) {
 			offerGroupingPlan(offers, quotes, ordered, row);
 		}
-		NativeGroupStep full = owner.fullValueAlternative();
+		NativeGroupStep full = owner.requiresPhysicalResults() ? owner.fullValueAlternative() : owner;
 		FullAttempt fullAttempt = null;
 		if (full != null) {
 			fullAttempt = new FullAttempt(full, iteration);
@@ -372,25 +400,43 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		GroupingPlan bounded = bindBoundedConsumer(plan, row);
 		SlotPlan quotedInput = NativeAggregatePhysicalPlan.bindLexicalInputs(plan.input(), row);
 		SlotPlan ordinary = quotedInput == null ? plan.input() : quotedInput;
-		if (bounded == null) {
-			GroupingPlan actual = new GroupingPlan(ordinary, plan.channels(), plan.streaming(), plan.tag());
-			offers.offer(actual.tag(), () -> groupingProposal(quotes, actual, row));
-		} else {
-			offers.offer(bounded.tag(), () -> groupingProposal(quotes, bounded, row));
+		GroupingPlan actual = bounded == null
+				? new GroupingPlan(ordinary, plan.channels(), plan.streaming(), plan.tag())
+				: bounded;
+		offers.offer(actual.tag(), () -> groupingProposal(quotes, actual, row, true));
+
+		boolean deferredTypedTable = !plan.streaming()
+				&& NativeGroupTable.usesTypedEvents(iteration.groupSlots, iteration.aggregates);
+		if (bounded != null || deferredTypedTable) {
+			// An empty source needs no event table. After other legal candidates decline, keep the
+			// exact lazy group route so an optional reservation cannot veto an empty result.
+			String suffix = bounded == null ? "(deferredWorkspace)" : "(replayChild)";
 			GroupingPlan fallback = new GroupingPlan(ordinary, plan.channels(), plan.streaming(),
-					plan.tag() + "(replayChild)");
-			offers.terminalFallback(() -> groupingProposal(quotes, fallback, row));
+					plan.tag() + suffix);
+			offers.terminalFallback(() -> groupingProposal(quotes, fallback, row, !deferredTypedTable));
 		}
 	}
 
 	private LmdbNativeStrategyProposal<NativeResultCursor> groupingProposal(NativeAggregateCostQuotes quotes,
-			GroupingPlan plan, RowState row) {
-		return quotes.attach(new LmdbNativeStrategyProposal<NativeResultCursor>(
-				() -> plan.open(iteration, executionContext(), row),
+			GroupingPlan plan, RowState row, boolean reserveStartup) {
+		NativeAggregatePhysicalPlan physical = NativeAggregatePhysicalPlan.typed(plan, iteration);
+		LmdbNativeStrategyProposal<NativeResultCursor> proposal = new LmdbNativeStrategyProposal<>(
+				() -> plan.open(iteration, executionContext(), row, reserveStartup),
 				plan.input().estimateWork(row, row.boundMask()), LmdbNativeWork.ZERO,
 				iteration.groupSlots.length == 0 && iteration.havingCondition == null ? 1D : Double.NaN,
 				plan.tag(), () -> {
-				}).withAggregatePhysicalPlan(NativeAggregatePhysicalPlan.typed(plan, iteration)));
+				});
+		quotes.attach(proposal.withAggregatePhysicalPlan(physical));
+		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
+			NativeAggregatePhysicalPlan.ColdAnchor child = NativeLogicalResultTransferPlan
+					.exclusiveInputAnchor(plan.input());
+			if (child != null) {
+				proposal.withColdAnchor(new NativeAggregatePhysicalPlan.ColdAnchor(child.inputReductionProof()
+						+ "; the owning consumer reads completed rows directly",
+						child.retainedStateBoundProof() + "; one active parent reducer and no lexical replay"));
+			}
+		}
+		return proposal;
 	}
 
 	private void offerPreparedAlternatives(LmdbNativeOffers<NativeResultCursor> offers,
@@ -428,16 +474,18 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	private GroupingPlan bindBoundedConsumer(GroupingPlan plan, RowState row) {
-		if (!NativeSelectedResultProducer.canRequestSinglePass(plan, iteration)) {
-			return null;
+		if (NativeSelectedResultProducer.canRequestSinglePass(plan, iteration)) {
+			SlotPlan bounded = NativeAggregatePhysicalPlan.bindLexicalInputs(plan.input(), row, true);
+			if (bounded != null) {
+				GroupingPlan bound = new GroupingPlan(bounded, plan.channels(), plan.streaming(), plan.tag());
+				NativeSelectedResultProducer fold = NativeSelectedResultProducer.singlePass(bound, iteration, row);
+				if (fold != null) {
+					return new GroupingPlan(bounded, plan.channels(), plan.streaming(), plan.tag(), fold);
+				}
+			}
 		}
-		SlotPlan bounded = NativeAggregatePhysicalPlan.bindLexicalInputs(plan.input(), row, true);
-		if (bounded == null) {
-			return null;
-		}
-		GroupingPlan bound = new GroupingPlan(bounded, plan.channels(), plan.streaming(), plan.tag());
-		NativeSelectedResultProducer fold = NativeSelectedResultProducer.singlePass(bound, iteration, row);
-		return fold == null ? null : new GroupingPlan(bounded, plan.channels(), plan.streaming(), plan.tag(), fold);
+		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(plan.input(), row);
+		return direct == null ? null : new GroupingPlan(direct, plan.channels(), plan.streaming(), plan.tag());
 	}
 
 	private RowCursor openInput(GroupingPlan plan) throws Exception {

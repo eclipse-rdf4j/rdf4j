@@ -295,19 +295,32 @@ final class NativeAggregateCostQuotes {
 			}
 		}
 		boolean streaming = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING;
-		boolean events = actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
+		boolean checkpointed = actual != null
+				&& actual.retention() == NativeAggregatePhysicalPlan.Retention.CHECKPOINTED_STATE;
+		boolean events = checkpointed
+				|| actual != null && actual.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
 		boolean compact = actual != null
 				&& actual.retention() == NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS;
 		if (events) {
-			// The bounded typed store always sorts its membership events, even without an external run. Each row
-			// retains a group marker plus at most one eligible contribution per reducer. Eligibility and final group
-			// count remain unknown, so their intervals must not pretend that every value contributes or every row is
-			// a distinct group. The upper-bound working set includes the actual wider event schema.
-			double minimumEvents = description.lowRows;
-			double maximumEvents = multiply(rows, owner.aggregates.length + 1D);
-			double maximumEventsHigh = LmdbNativeCostVector.upperMultiply(description.highRows,
-					owner.aggregates.length + 1D);
-			double minimumSort = sortComparisons(minimumEvents);
+			int partialWidth = checkpointed
+					? NativeTypedGroupStore.serialPartialWidth(owner.groupSlots.length, owner.aggregates)
+					: 0;
+			int recordsPerInput = owner.aggregates.length + 1;
+			if (partialWidth > 0) {
+				// The compact stream owns the group markers and additive lanes. Only the other lanes need events.
+				addCompactPartialWork(total, description, partialWidth, false);
+				recordsPerInput = 0;
+				for (AggregateSpec aggregate : owner.aggregates) {
+					if (aggregate.reducer.additiveLongs() == 0) {
+						recordsPerInput++;
+					}
+				}
+			}
+			// Group cardinality, eligible members and the position of any pressure checkpoint are unknown.
+			// Keep the full event ceiling for the remaining lanes without charging a mandatory sort for a resident
+			// fold.
+			double maximumEvents = multiply(rows, recordsPerInput);
+			double maximumEventsHigh = LmdbNativeCostVector.upperMultiply(description.highRows, recordsPerInput);
 			double maximumSort = sortComparisons(maximumEvents);
 			double maximumSortHigh = upperSortComparisons(maximumEventsHigh);
 			long eventWidth = 2L * owner.groupSlots.length + 5L;
@@ -325,12 +338,13 @@ final class NativeAggregateCostQuotes {
 			// Membership and encounter sorting precede the at-most-one-row-per-group output sort. Spill merge
 			// passes extend the ceiling; expected charges the conservative all-eligible, all-distinct row case.
 			double expected = add(multiply(2D, maximumSort), sortComparisons(rows));
-			total.add(SORT_N_LOG2_N, Math.min(minimumSort, expected), expected,
+			total.add(SORT_N_LOG2_N, 0D, expected,
 					LmdbNativeCostVector.upperMultiply(1D + passes,
 							LmdbNativeCostVector.upperAdd(LmdbNativeCostVector.upperMultiply(2D, maximumSortHigh),
 									upperSortComparisons(description.highRows))));
 		} else if (compact) {
-			addCompactPartialWork(total, description);
+			addCompactPartialWork(total, description,
+					NativeTypedGroupStore.compactWidth(owner.groupSlots.length, owner.aggregates), true);
 		} else if (retainedGroups && !streaming
 				&& (actual == null || actual.retention() != NativeAggregatePhysicalPlan.Retention.RESIDENT_STATE)) {
 			double retainedRows = producerWork != null && Double.isFinite(producerWork.retainedRows())
@@ -413,22 +427,29 @@ final class NativeAggregateCostQuotes {
 		return new PhysicalQuote(estimate, anchor);
 	}
 
-	private void addCompactPartialWork(LmdbNativeCostVector.Builder total, Input input) {
-		// Count one possible group record and one membership record per exact term DISTINCT channel per input.
-		// Ordinary deltas update the marker in place. With no key distribution proof, charge the all-new case.
-		int lanes = NativeTypedGroupStore.compactWidth(owner.groupSlots.length, owner.aggregates);
+	private void addCompactPartialWork(LmdbNativeCostVector.Builder total, Input input, int lanes,
+			boolean restoreOrder) {
+		// One group record and at most one exact member per compact DISTINCT lane per input.
+		int memberships = 0;
+		for (AggregateSpec aggregate : owner.aggregates) {
+			if (aggregate.distinct && aggregate.reducer.additiveLongs() > 0) {
+				memberships++;
+			}
+		}
 		long entryBytes = 8L * (2L * owner.groupSlots.length + 4L + lanes);
-		double rows = multiply(input.rows, 1D + distinctChannels);
-		double maximum = LmdbNativeCostVector.upperMultiply(input.highRows, 1D + distinctChannels);
+		double rows = multiply(input.rows, 1D + memberships);
+		double maximum = LmdbNativeCostVector.upperMultiply(input.highRows, 1D + memberships);
 		long arena = Math.max(4096L, NativeCountGroupStore.configuredMaxBytes() / 3L);
 		double runs = Math.max(1D, Math.ceil(multiply(rows, entryBytes) / arena));
 		double maxRuns = Math.max(1D,
 				Math.ceil(LmdbNativeCostVector.upperMultiply(maximum, entryBytes) / arena));
 		double mergePasses = Math.ceil(Math.log(maxRuns) / Math.log(2D));
 		// A resident arena emits in first-encounter order. Only spill needs both partial merge and ordinal restore.
-		double expected = runs <= 1D ? 0D : add(sortComparisons(rows), sortComparisons(input.rows));
+		double expected = runs <= 1D ? 0D
+				: add(sortComparisons(rows), restoreOrder ? sortComparisons(input.rows) : 0D);
 		double high = LmdbNativeCostVector.upperMultiply(1D + mergePasses,
-				LmdbNativeCostVector.upperAdd(upperSortComparisons(maximum), upperSortComparisons(input.highRows)));
+				LmdbNativeCostVector.upperAdd(upperSortComparisons(maximum),
+						restoreOrder ? upperSortComparisons(input.highRows) : 0D));
 		total.add(SORT_N_LOG2_N, 0D, expected, high);
 	}
 
@@ -448,6 +469,9 @@ final class NativeAggregateCostQuotes {
 	static Input describe(SlotPlan plan, RowState row, long boundMask) {
 		if (plan instanceof NativeLogicalResultTransferPlan transfer) {
 			return describe(transfer.input, row, boundMask);
+		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput input) {
+			return input.lexical().physicalInput();
 		}
 		if (plan instanceof NativeSubqueryPlan subquery) {
 			return subquery.physicalInput();
@@ -489,12 +513,34 @@ final class NativeAggregateCostQuotes {
 									| (scalar.high(DECODED_ROW) == 0D ? 0L
 											: NativePhysicalWorkEvidence.bit(DECODED_ROW))));
 		}
+		if (plan instanceof FilterPlan filter) {
+			Input child = describe(filter.arg, row, boundMask);
+			if (child != null) {
+				NativeScalarCosts.ScalarWork scalar = filter.filter.scalarWork();
+				LmdbNativeCostVector perInput = scalar == null
+						? LmdbNativeCostVector.bounds(INTERPRETED_ROW, 1D, 1D, LmdbNativeCostQuote.UNBOUNDED_COUNT)
+						: scalar.features();
+				LmdbNativeCostVector filterWork = LmdbNativeCostVectors.repeated(perInput, child.rows,
+						new LmdbNativeWork.RowBounds(child.lowRows, child.highRows));
+				NativePhysicalWorkEvidence inherited = withoutOwnedTotals(child.workEvidence,
+						NativePhysicalWorkEvidence.bit(INTERPRETED_ROW) | NativePhysicalWorkEvidence.bit(DECODED_ROW));
+				if (scalar == null) {
+					inherited = NativePhysicalWorkEvidence.incomplete(inherited.fixedFacts(),
+							inherited.fullDrainFacts(),
+							"Filter callback work is unproved");
+				}
+				return new Input(child.rows, child.scanned, child.seeks, child.expressions, child.decoded,
+						0D, child.highRows, child.inherited.plus(filterWork), inherited);
+			}
+		}
 		// Composite inputs use the same execution profile as ordinary row execution. Its expected work is useful,
 		// but a grouped producer, correlated replay or unknown child may execute at a different physical grain.
 		// Retain its partial vector without claiming a complete physical-work proof.
 		if (plan instanceof JoinPlan || plan instanceof MultiJoinPlan || plan instanceof UnionPlan
 				|| plan instanceof FilterPlan || plan instanceof LeftJoinPlan || plan instanceof MinusPlan
-				|| plan instanceof LateralPlan || plan instanceof RowDistinctPlan || plan instanceof NativeAliasJoinPlan
+				|| plan instanceof LateralPlan || plan instanceof RowDistinctPlan
+				|| plan instanceof MergeOrderedJoinPlan
+				|| plan instanceof NativeAliasJoinPlan
 				|| plan instanceof NativeAliasJoinMemoPlan) {
 			double rows = LmdbNativeCostVectors.rows(plan, row, boundMask);
 			if (!finite(rows)) {
@@ -537,6 +583,15 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(highRows, count));
 			return new Input(rows, scanned, seeks, expressions, decoded, lowRows, highRows, inherited.plus(added),
 					withoutOwnedTotals(workEvidence, NativePhysicalWorkEvidence.bit(INTERPRETED_ROW)));
+		}
+
+		Input sliced(long offset, long limit) {
+			double capacity = limit < 0L ? Double.POSITIVE_INFINITY : limit;
+			long skipped = Math.max(0L, offset);
+			return new Input(Math.min(capacity, Math.max(0D, rows - skipped)), scanned, seeks, expressions, decoded,
+					Math.min(capacity, Math.max(0D, lowRows - skipped)),
+					Math.min(capacity, Math.max(0D, highRows - skipped)), inherited,
+					NativePhysicalWorkEvidence.incomplete("The result window can stop its input before exhaustion"));
 		}
 
 		void addTo(LmdbNativeCostVector.Builder target) {

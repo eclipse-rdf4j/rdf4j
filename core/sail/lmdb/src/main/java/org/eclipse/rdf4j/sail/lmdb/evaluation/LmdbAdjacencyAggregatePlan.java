@@ -19,16 +19,15 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.OptionalLong;
-import java.util.PriorityQueue;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -532,100 +531,81 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 	}
 
-	CountChannel[] directionalOrderChannels(String[] names) {
+	/** Map the selected RDF binding names to their slots in a completed directional group. */
+	int[] directionalOrderColumns(String groupName, String[] names) {
 		if (predicate == UNKNOWN || subject != UNKNOWN || object != UNKNOWN
 				|| groupField != TripleIndex.SUBJ_IDX && groupField != TripleIndex.OBJ_IDX) {
 			return null;
 		}
-		CountChannel[] keys = new CountChannel[names.length];
+		int[] columns = new int[names.length];
 		for (int index = 0; index < names.length; index++) {
-			for (CountChannel channel : channels) {
-				if (channel.name.equals(names[index])) {
-					keys[index] = channel;
-				}
+			if (groupName.equals(names[index])) {
+				columns[index] = -1;
+				continue;
 			}
-			if (keys[index] == null) {
+			int channel = 0;
+			while (channel < channels.length && !channels[channel].name.equals(names[index])) {
+				channel++;
+			}
+			if (channel == channels.length) {
 				return null;
 			}
+			columns[index] = channel;
 		}
-		return keys;
+		return columns;
 	}
 
-	List<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, CountChannel[] keys,
-			boolean[] ascending, int offset, int retained) {
+	List<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, int[] columns,
+			boolean[] ascending, ValueComparator comparator, int offset, int retained) {
 		row.cancellation.check();
 		if (!handles(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return null;
 		}
 		boolean outgoing = groupField == TripleIndex.SUBJ_IDX;
 		int neighbor = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		int position = row.positionMask(groupSlot);
 		try (KernelRuntime.AggregateMemory memory = KernelRuntime.AggregateMemory.forLedger(owner.resultLedger(),
 				"adjacency grouped TopK");
 				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("adjacency-group-top-k",
 						row.cancellation)) {
-			if (!memory.tryReserve(128L * retained)) {
+			if (!memory.tryReserve(NativeTopKSelection.fixedBytes(retained, columns.length, 40L))) {
 				return null;
 			}
-			Comparator<RankedGroup> bestFirst = (left, right) -> compareRanked(left, right, keys, ascending, neighbor);
-			PriorityQueue<RankedGroup> heap = new PriorityQueue<>(Math.min(retained, 1024), bestFirst.reversed());
-			RankedGroup candidate = new RankedGroup();
-			// A visible overlay may combine base and delta inside one root. Start with exact (root, neighbor)
-			// runs whenever a COUNT needs distinct neighbors; no root is replayed to repair missing metadata.
+			NativeTopKSelection<DirectionalGroup> best = new NativeTopKSelection<>(retained, ascending, comparator,
+					id -> owner.source.lazyValue(id, position), row.cancellation::check);
+			// Read exact (root, neighbor) runs when needed. A visible overlay can combine base and delta
+			// inside one root, so finer runs avoid restarting after an incomplete metadata answer.
 			boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
-				candidate.root = root;
-				candidate.rows = rows;
-				candidate.distinct = distinct;
-				candidate.ordinal++;
-				if (heap.size() < retained || bestFirst.compare(candidate, heap.peek()) < 0) {
-					RankedGroup entry = heap.size() == retained ? heap.remove() : new RankedGroup();
-					entry.root = root;
-					entry.rows = rows;
-					entry.distinct = distinct;
-					entry.ordinal = candidate.ordinal;
-					heap.add(entry);
+				var candidate = best.candidate();
+				for (int index = 0; index < columns.length; index++) {
+					int column = columns[index];
+					if (column < 0) {
+						candidate.storedTerm(index, root);
+					} else {
+						CountChannel channel = channels[column];
+						long count = !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
+						candidate.integer(index, count);
+					}
+				}
+				var accepted = best.admit();
+				if (accepted != null) {
+					best.releaseEvictedPayload();
+					accepted.payload = new DirectionalGroup(root, rows, distinct);
 				}
 			});
 			if (!scanned) {
 				return null;
 			}
-
-			row.cancellation.check();
-			List<RankedGroup> ordered = new ArrayList<>(heap);
-			ordered.sort(bestFirst);
-			List<BindingSet> result = new ArrayList<>(Math.max(0, ordered.size() - offset));
-			for (int i = offset; i < ordered.size(); i++) {
-				row.cancellation.poll(i);
-				RankedGroup entry = ordered.get(i);
-				result.add(binding(owner, entry.root, groupCounts(entry.rows, entry.distinct)));
-			}
+			List<BindingSet> results = best.results(offset,
+					group -> binding(owner, group.root, groupCounts(group.rows, group.distinct)));
 			phase.complete();
-			return result;
+			return results;
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
 		}
 	}
 
-	private static int compareRanked(RankedGroup left, RankedGroup right, CountChannel[] keys, boolean[] ascending,
-			int neighbor) {
-		for (int index = 0; index < keys.length; index++) {
-			CountChannel key = keys[index];
-			int comparison = Long.compare(left.count(key, neighbor), right.count(key, neighbor));
-			if (comparison != 0) {
-				return ascending[index] ? comparison : -comparison;
-			}
-		}
-		return Long.compare(left.ordinal, right.ordinal);
-	}
-
-	private static final class RankedGroup {
-		long root;
-		long rows;
-		long distinct;
-		long ordinal;
-
-		long count(CountChannel channel, int neighbor) {
-			return !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
-		}
+	private record DirectionalGroup(long root, long rows, long distinct) {
 	}
 
 	@FunctionalInterface

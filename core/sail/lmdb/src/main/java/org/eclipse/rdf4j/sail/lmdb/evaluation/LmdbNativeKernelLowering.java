@@ -2715,6 +2715,7 @@ final class LmdbNativeKernelLowering {
 			}
 			if (plan instanceof GeneralPathPlan || plan instanceof ZeroLengthPathPlan
 					|| plan instanceof NativeSubqueryPlan || plan instanceof NativeKeyedSubqueryJoinPlan
+					|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput
 					|| plan instanceof NativeGraphPlan || plan instanceof RowDistinctPlan
 					|| plan instanceof LateralPlan || plan instanceof TripleTermScanPlan) {
 				return lowerNativeOperator(plan);
@@ -6346,11 +6347,19 @@ final class LmdbNativeKernelLowering {
 					hooksRequired = true;
 					break;
 				case MIN:
+					if (spec.distinct) {
+						reason = "agg:extrema-distinct-membership";
+						return null;
+					}
 					outputs[i] = LmdbNativeKernelIr.AggregateOutput.minId(col);
 					outs[i] = new LmdbNativeKernelBindings.AggOut(spec, LmdbNativeKernelBindings.ENC_VALUE_ID);
 					hooksRequired = true;
 					break;
 				case MAX:
+					if (spec.distinct) {
+						reason = "agg:extrema-distinct-membership";
+						return null;
+					}
 					outputs[i] = LmdbNativeKernelIr.AggregateOutput.maxId(col);
 					outs[i] = new LmdbNativeKernelBindings.AggOut(spec, LmdbNativeKernelBindings.ENC_VALUE_ID);
 					hooksRequired = true;

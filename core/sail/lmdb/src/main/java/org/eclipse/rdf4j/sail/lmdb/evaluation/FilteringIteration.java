@@ -552,7 +552,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical) {
-		if (distinct || orderSlots.length != 0 || offset != 0L || limit >= 0L || snapshotRows
+		boolean sliced = offset != 0L || limit >= 0L;
+		if (distinct || orderSlots.length != 0 || !boundedLexical && sliced || snapshotRows
 				|| hasOptionalOnlyBinding(bindings)) {
 			return null;
 		}
@@ -566,13 +567,18 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			if (!initializeRow(row, bindings, planningSource, layout)) {
 				return null;
 			}
-			SlotPlan input = NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row, boundedLexical);
+			SlotPlan selected = NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row, boundedLexical);
+			SlotPlan input = selected == null && boundedLexical && !SlotPlan.requiresPhysicalCells(arg) ? arg
+					: selected;
 			NativeAggregateCostQuotes.Input quote = input == null ? null
 					: NativeAggregateCostQuotes.describe(input, row, row.boundMask());
 			if (quote == null) {
 				return null;
 			}
 			NativeAggregateCostQuotes.Input output = quote.expressions(sourceSlots.length);
+			if (sliced) {
+				output = output.sliced(offset, limit);
+			}
 			NativePhysicalOutputEvidence evidence = NativeLogicalResultTransferPlan.projectedEvidence(input,
 					planningSource, sourceSlots, targetNames, output);
 			if (evidence == null && !SlotPlan.requiresPhysicalCells(input)) {
@@ -582,7 +588,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			NativeLogicalResultTransferPlan.AliasProjection aliases = null;
 			if (boundedLexical) {
 				aliases = NativeLogicalResultTransferPlan.singlePassProjection(input, row, sourceSlots, targetNames);
-				if (aliases == null || evidence == null || !evidence.supportsSinglePass()) {
+				if (evidence == null || !evidence.supportsSinglePass()
+						|| aliases == null && NativeLogicalResultTransferPlan.hasExclusiveInput(input)
+						|| aliases != null && sliced) {
 					return null;
 				}
 			}
@@ -606,7 +614,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			NativePhysicalOutputEvidence evidence, BindingSet quotedBindings,
 			NativeLogicalResultTransferPlan.AliasProjection aliases) {
 		NativeRowsStep bound = new NativeRowsStep(source, input, layout, sourceSlots, targetNames, false,
-				orderSlots, orderAscending, 0L, -1L, strictCompare, strategy, originalExpr, context, Set.of(), null,
+				orderSlots, orderAscending, offset, limit, strictCompare, strategy, originalExpr, context, Set.of(),
+				null,
 				null);
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
@@ -637,8 +646,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 							if (!(prepared instanceof NativeRowsStep actual)
 									|| !Arrays.equals(sourceSlots, actual.sourceSlots)
 									|| !Arrays.equals(targetNames, actual.targetNames) || actual.distinct
-									|| actual.orderSlots.length != 0 || actual.snapshotRows || actual.offset != 0L
-									|| actual.limit >= 0L || strictCompare != actual.strictCompare
+									|| actual.orderSlots.length != 0 || actual.snapshotRows || actual.offset != offset
+									|| actual.limit != limit || strictCompare != actual.strictCompare
 									|| queryExecutionPolicy() != actual.queryExecutionPolicy()
 									|| !Set.copyOf(Arrays.asList(optionalOnlyNames))
 											.equals(Set.copyOf(Arrays.asList(actual.optionalOnlyNames)))
@@ -1693,6 +1702,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	private void offerUnorderedStrategies(RowState row, NativeTupleDistinctPlan distinctPlan, MultiJoinPlan multiJoin,
 			boolean correlatedEntry, int[] retainedSlots, LmdbNativeOffers<NativeUnorderedInput> arbiter)
 			throws IOException {
+		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row);
+		SlotPlan serialInput = direct == null ? arg : direct;
 		if (orderSlots.length == 0) {
 			// Emission strategy, never a sort input (the ORDER BY materializer callers all carry orderSlots).
 			arbiter.offer(() -> proposePrefixRun(row));
@@ -1748,9 +1759,9 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		arbiter.offer(() -> wrapCursorProposal(row,
 				LmdbNativeKernelExecution.proposeWildcardRows(arg, row, originalExpr, true), this::acceptKernel));
 		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(arg, row, originalExpr, false), this::acceptKernel));
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, false), this::acceptKernel));
 		arbiter.offer(() -> wrapCursorProposal(row,
-				LmdbNativeKernelExecution.proposeRows(arg, row, originalExpr, true), this::acceptKernel));
+				LmdbNativeKernelExecution.proposeRows(serialInput, row, originalExpr, true), this::acceptKernel));
 		if (distinct && orderSlots.length == 0) {
 			// The DISTINCT-sinking kernel replaces input AND dedup in one cursor; it competes here instead of
 			// capturing by ladder position (which starved factorized/batch and generated no cost evidence). The
@@ -1778,10 +1789,23 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				: planProposal(
 						() -> acceptAdaptive(row, LmdbNativeAdaptiveFilterPlacement.tryOpen(this, row), multiJoin),
 						LmdbNativeAttemptMetrics.PATH_ADAPTIVE_FILTER_PLACEMENT, arg, row));
-		arbiter.offer(() -> withOrdinaryRootDistinctTracker(
-				planProposal(() -> acceptNested(row, arg.open(row), multiJoin),
-						LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, arg, row),
-				row));
+		arbiter.offer(() -> {
+			LmdbNativeStrategyProposal<NativeUnorderedInput> proposal = planProposal(
+					() -> acceptNested(row, serialInput.open(row), multiJoin),
+					LmdbNativeAttemptMetrics.PATH_NESTED_LOOP, serialInput, row);
+			if (direct != null) {
+				NativeAggregateCostQuotes.Input physical = NativeAggregateCostQuotes.describe(direct, row,
+						row.boundMask());
+				if (physical != null) {
+					LmdbNativeCostVector.Builder work = LmdbNativeCostVector.builder();
+					physical.addTo(work);
+					work.add(LmdbNativeCostVector.Feature.OUTPUT_MATERIALIZATION, 0D, physical.rows(),
+							physical.highRows());
+					proposal.withCostQuote(LmdbNativeCostQuote.streaming(work.build(), physical.rows()));
+				}
+			}
+			return withOrdinaryRootDistinctTracker(proposal, row);
+		});
 		if (NativeExpressionDomainPolicy.hasCarrier(arg) && SlotPlan.encounterOrderReplaySafe(arg)) {
 			// Hash key construction, payload retention and possible spill I/O are not priced by the scalar
 			// compiler. Keep the complete alternative UNKNOWN; ordinary execution wins the static ladder.

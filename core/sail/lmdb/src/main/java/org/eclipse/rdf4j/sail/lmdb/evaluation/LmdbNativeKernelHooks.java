@@ -565,7 +565,7 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public boolean replacesWinner(long candidate, long incumbent, boolean min, int positionMask) {
-		int comparison = compareValues(candidate, positionMask, incumbent, positionMask);
+		int comparison = compareExtrema(candidate, positionMask, incumbent, positionMask);
 		if (comparison == 0 && candidate != incumbent && !sameRdfTerm(candidate, incumbent)) {
 			throw EncounterOrderFallback.distinctTermExtremaTie();
 		}
@@ -612,6 +612,15 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 
 	@Override
 	public int compareValues(long left, int leftPositionMask, long right, int rightPositionMask) {
+		return compareValues(left, leftPositionMask, right, rightPositionMask, false);
+	}
+
+	int compareExtrema(long left, int leftPositionMask, long right, int rightPositionMask) {
+		return compareValues(left, leftPositionMask, right, rightPositionMask, true);
+	}
+
+	private int compareValues(long left, int leftPositionMask, long right, int rightPositionMask,
+			boolean requireExtremaDomain) {
 		NativeTermAuthority authority = scratch.termAuthority();
 		NativeIdKind leftKind = idKind(authority, left);
 		NativeIdKind rightKind = idKind(authority, right);
@@ -621,15 +630,29 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 			if (ValueIds.isOrderedInteger(left) && ValueIds.isOrderedInteger(right)) {
 				return ValueIds.compareOrderedIntegers(left, right);
 			}
-			Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(codec.decode(left, leftPositionMask),
-					codec.decode(right, rightPositionMask));
-			if (decoded != null) {
-				return decoded;
+			var leftDecoded = codec.decode(left, leftPositionMask);
+			var rightDecoded = codec.decode(right, rightPositionMask);
+			if (!requireExtremaDomain
+					|| supportsUnorderedExtrema(leftDecoded) && supportsUnorderedExtrema(rightDecoded)) {
+				Integer decoded = LmdbNativeExpressionCompiler.compareDecoded(leftDecoded, rightDecoded);
+				if (decoded != null) {
+					return decoded;
+				}
 			}
 		}
 		Value leftValue = valueForComparison(left, authority, leftKind, leftPositionMask);
 		Value rightValue = valueForComparison(right, authority, rightKind, rightPositionMask);
+		if (requireExtremaDomain && (!NativeReducerCapabilities.supportsUnorderedExtrema(leftValue)
+				|| !NativeReducerCapabilities.supportsUnorderedExtrema(rightValue))) {
+			throw EncounterOrderFallback.extremaOrderUnproved();
+		}
 		return comparator.compare(leftValue, rightValue);
+	}
+
+	private static boolean supportsUnorderedExtrema(LmdbNativeValueCodec.DecodedValue value) {
+		return value.resource()
+				|| value.literal()
+						&& NativeReducerCapabilities.supportsUnorderedExtrema(value.coreDatatype(), value.label());
 	}
 
 	@Override

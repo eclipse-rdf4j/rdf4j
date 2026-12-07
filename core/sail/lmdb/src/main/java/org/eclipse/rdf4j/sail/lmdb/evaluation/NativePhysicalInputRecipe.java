@@ -25,6 +25,11 @@ final class NativePhysicalInputRecipe {
 		EXTENSION,
 		VALUES,
 		LEXICAL,
+		FILTER,
+		JOIN,
+		MULTI_JOIN,
+		MERGE_JOIN,
+		UNION,
 		SINGLETON,
 		EMPTY
 	}
@@ -44,6 +49,15 @@ final class NativePhysicalInputRecipe {
 
 	private record Assignment(int target, int source, long constant, boolean checked, boolean nullOnError,
 			boolean replaySafe, NativeScalarPlan scalar) {
+	}
+
+	private record FilterRecipe(NativeBooleanFilter predicate, long placement, int depth) {
+	}
+
+	private record JoinRecipe(List<NativePhysicalInputRecipe> inputs, List<FilterRecipe> filters) {
+	}
+
+	private record MergeRecipe(JoinRecipe inputs, List<Integer> keys) {
 	}
 
 	private record ValueRow(List<Integer> slots, List<Long> values) {
@@ -95,6 +109,33 @@ final class NativePhysicalInputRecipe {
 			}
 			return new NativePhysicalInputRecipe(Kind.VALUES, List.copyOf(rows), null);
 		}
+		if (plan instanceof FilterPlan filter) {
+			NativePhysicalInputRecipe input = capture(filter.arg);
+			return input == null ? null
+					: new NativePhysicalInputRecipe(Kind.FILTER,
+							new FilterRecipe(filter.filter, filter.filterMask, MaskedFilter.UNPLANNED_DEPTH), input);
+		}
+		if (plan instanceof JoinPlan join) {
+			return composite(Kind.JOIN, List.of(join.left, join.right), List.of());
+		}
+		if (plan instanceof MultiJoinPlan join) {
+			List<FilterRecipe> filters = Arrays.stream(join.filters)
+					.map(filter -> new FilterRecipe(filter.filter, filter.mask, filter.plannedDepth))
+					.toList();
+			return composite(Kind.MULTI_JOIN, Arrays.asList(join.children), filters);
+		}
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			NativePhysicalInputRecipe join = capture(merge.join);
+			NativePhysicalInputRecipe fallback = capture(merge.orderedFallback);
+			return join == null || fallback == null ? null
+					: new NativePhysicalInputRecipe(Kind.MERGE_JOIN,
+							new MergeRecipe(new JoinRecipe(List.of(join, fallback), List.of()),
+									Arrays.stream(merge.keySeqSlots).boxed().toList()),
+							null);
+		}
+		if (plan instanceof UnionPlan union) {
+			return composite(Kind.UNION, List.of(union.left, union.right), List.of());
+		}
 		if (plan instanceof NativeSubqueryPlan lexical) {
 			return new NativePhysicalInputRecipe(Kind.LEXICAL, lexical.boundaryStructure(), null);
 		}
@@ -107,6 +148,19 @@ final class NativePhysicalInputRecipe {
 		return null;
 	}
 
+	private static NativePhysicalInputRecipe composite(Kind kind, List<SlotPlan> inputs,
+			List<FilterRecipe> filters) {
+		List<NativePhysicalInputRecipe> children = new ArrayList<>(inputs.size());
+		for (SlotPlan input : inputs) {
+			NativePhysicalInputRecipe child = capture(input);
+			if (child == null) {
+				return null;
+			}
+			children.add(child);
+		}
+		return new NativePhysicalInputRecipe(kind, new JoinRecipe(List.copyOf(children), filters), null);
+	}
+
 	boolean matches(SlotPlan actual) {
 		return equalsRecipe(capture(actual));
 	}
@@ -117,7 +171,24 @@ final class NativePhysicalInputRecipe {
 		}
 		boolean same = kind == Kind.PATTERN
 				? ((OrderedPattern) description).semantics.equals(((OrderedPattern) actual.description).semantics)
-				: description.equals(actual.description);
+				: switch (description) {
+				case JoinRecipe join -> actual.description instanceof JoinRecipe other && sameJoin(join, other);
+				case MergeRecipe merge -> actual.description instanceof MergeRecipe other
+						&& merge.keys.equals(other.keys) && sameJoin(merge.inputs, other.inputs);
+				default -> description.equals(actual.description);
+				};
 		return same && (child == null ? actual.child == null : child.equalsRecipe(actual.child));
+	}
+
+	private static boolean sameJoin(JoinRecipe expected, JoinRecipe actual) {
+		if (expected.inputs.size() != actual.inputs.size() || !expected.filters.equals(actual.filters)) {
+			return false;
+		}
+		for (int index = 0; index < expected.inputs.size(); index++) {
+			if (!expected.inputs.get(index).equalsRecipe(actual.inputs.get(index))) {
+				return false;
+			}
+		}
+		return true;
 	}
 }

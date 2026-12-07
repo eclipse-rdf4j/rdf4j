@@ -371,6 +371,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return openScoped(row, frameBindings(row, owner.queryBase()), null, columns);
 	}
 
+	/** Adapt a producer with one owner to the same slot and binding checks as a shared reader. */
+	RowCursor openSinglePassRows(RowState row) {
+		return new NativeSubqueryCursor(this, row, openSinglePass(row, null), null);
+	}
+
 	private NativeLazyResultReplay frameFreeState(RowState row) {
 		NativeExecutionContext execution = executionContext(row);
 		return replayState(execution, this, () -> evaluateOnce(row, frameBindings(row, execution.queryBase())));

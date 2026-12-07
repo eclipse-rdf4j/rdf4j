@@ -162,6 +162,125 @@ class LmdbNativeAggregateDemandTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(strings = { "SUM(?count)", "AVG(?count)", "AVG(?average)", "SUM(STRLEN(?cat))" })
+	void singleUseOfGroupsFromTwoPatternsDoesNotSpillReplay(String expression) {
+		int groups = 1024;
+		boolean nestedAverage = expression.contains("?average");
+		addLengthGroups(groups);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var selected = factory.createIRI(EX, "selected");
+			var predicate = factory.createIRI(EX, "tag");
+			connection.begin();
+			for (int group = 0; group < groups; group++) {
+				var subject = factory.createIRI(EX, "stream-" + group);
+				connection.add(subject, predicate, selected);
+				if (nestedAverage && group % 2 == 0) {
+					connection.add(subject, factory.createIRI(EX, "value"), factory.createLiteral("long"));
+				}
+			}
+			connection.commit();
+		}
+		boolean lexical = expression.contains("?cat");
+		String reduction = lexical ? "(GROUP_CONCAT(?v; SEPARATOR=\"😀|\") AS ?cat)"
+				: nestedAverage ? "(AVG(STRLEN(?v)) AS ?average)" : "(COUNT(?v) AS ?count)";
+		String query = "SELECT (" + expression + " AS ?result) WHERE { { SELECT " + reduction
+				+ " WHERE { ?s <" + EX + "value> ?v . ?s <" + EX + "tag> <" + EX
+				+ "selected> } GROUP BY ?s }" + (expression.equals("AVG(?count)") ? " FILTER(?count > 1)" : "") + " }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1);
+		Literal result = (Literal) expected.getFirst().getValue("result");
+		if (nestedAverage) {
+			// Half the groups average two values and half average three. Flattening gives 2.
+			assertThat(result.doubleValue()).isBetween(1.9, 1.95);
+		} else {
+			long total = expression.startsWith("AVG") ? 2L : (lexical ? 5L : 2L) * groups;
+			assertThat(result.longValue()).isEqualTo(total);
+		}
+
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			long files = NativeLazyResultReplay.OPEN_FILES.get();
+			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+			assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("the only consumer should receive finalized groups without completed-group replay")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void projectionAndFilterConsumeGroupedRowsWithoutReplay() {
+		addLengthGroups(1024);
+		String query = "SELECT (?count AS ?result) WHERE { "
+				+ "{ SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX
+				+ "value> ?v } GROUP BY ?s } FILTER(?count > 1) }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1026);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("a projection and filter consume one traversal of completed groups")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void singleUseUnionArmDoesNotReplayGroupedRows() {
+		addLengthGroups(1024);
+		String query = "SELECT (SUM(?count) AS ?total) WHERE { "
+				+ "{ SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX
+				+ "value> ?v } GROUP BY ?s } UNION { VALUES ?count { 3 } } }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(2056L);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("each UNION arm is read once by the owning consumer")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void limitedLexicalRowsFeedOneConsumerWithoutReplay() {
+		addLengthGroups(1024);
+		String query = "SELECT ?value WHERE { { SELECT ?value WHERE { ?s <" + EX
+				+ "value> ?value } LIMIT 4096 } FILTER(BOUND(?value)) }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(2053);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("a sliced lexical row source has a single consumer")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
 	@Test
 	void lexicalAliasesKeepOneOrderedOpenPerPreparedEvaluation(@TempDir Path recordings) throws Exception {
 		addLengthGroups(1024);
@@ -231,7 +350,8 @@ class LmdbNativeAggregateDemandTest {
 	@Test
 	void repeatedLexicalInputRetainsSharedReplay() {
 		addLengthGroups(1024);
-		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { VALUES ?copy { 1 2 } " + GROUPED + " }";
+		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { VALUES ?copy { 1 2 } OPTIONAL { " + GROUPED
+				+ " } }";
 		List<BindingSet> expected = evaluate(query, false);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(2L * (5120L + 11L));
 		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;

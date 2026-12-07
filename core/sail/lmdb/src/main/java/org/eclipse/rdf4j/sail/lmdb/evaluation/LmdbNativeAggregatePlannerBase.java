@@ -951,10 +951,12 @@ abstract class LmdbNativeAggregatePlannerBase {
 				// of the hashed full row — treat duplicates as mattering so every visible binding survives
 				return true;
 			}
-			if (aggregate.kind == AggKind.MIN || aggregate.kind == AggKind.MAX
-					|| aggregate.kind == AggKind.SAMPLE) {
-				// extrema and SAMPLE ignore multiplicity
+			if (aggregate.kind == AggKind.SAMPLE) {
 				continue;
+			}
+			if (aggregate.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXTREMA_REPRESENTATIVE) {
+				// The input rewrite lacks a comparison-domain or encounter-order proof for extrema.
+				return true;
 			}
 			if (!aggregate.distinct && !(aggregate.kind == AggKind.COUNT
 					&& duplicateInsensitiveLowerBound(aggregate, havingCondition))) {

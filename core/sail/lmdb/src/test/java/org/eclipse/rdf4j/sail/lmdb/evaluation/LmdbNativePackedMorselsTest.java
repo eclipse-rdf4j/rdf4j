@@ -539,6 +539,48 @@ class LmdbNativePackedMorselsTest {
 		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get(), "a global integer SUM fits in one state per worker");
 	}
 
+	@Test
+	void packedWorkersCoalesceOverlappingCountsWithinTheQueryBudget() throws Exception {
+		int roots = 48;
+		int groups = 256;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI overlap = values.createIRI(EX, "overlap");
+			connection.begin();
+			for (int root = 0; root < roots; root++) {
+				IRI subject = values.createIRI(EX, "s" + root);
+				for (int group = 0; group < groups; group++) {
+					connection.add(subject, overlap, values.createIRI(EX, "common" + group));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+		String query = "SELECT ?key (COUNT(*) AS ?n) (COUNT(?r) AS ?nr) WHERE { "
+				+ "?s a ex:Root; ex:overlap ?key . OPTIONAL { ?s ex:r ?r } } GROUP BY ?key";
+		List<BindingSet> expected = generic(query, null);
+		assertEquals(groups, expected.size());
+		assertTrue(expected.stream()
+				.allMatch(row -> ((Literal) row.getValue("n")).longValue() == roots
+						&& ((Literal) row.getValue("nr")).longValue() == roots / 4L));
+		String forced = "packedFtreeAggregate(parallel)";
+		assertEquals(canonical(expected), canonical(evaluate(query, forced, null)));
+
+		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 180_000L);
+		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			assertEquals(canonical(expected), canonical(evaluate(query, forced, null)));
+			assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > runs);
+			assertEquals(spills, NativeSpillSort.SPILL_RUNS.get());
+			assertEquals(0L, manager.usedBytes());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
+	}
+
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
 	void packedNumericPartialsLeaveRoomForTheCompletedResult(boolean weightedUnion) {

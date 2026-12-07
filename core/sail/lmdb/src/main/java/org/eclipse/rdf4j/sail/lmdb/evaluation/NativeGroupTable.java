@@ -176,9 +176,14 @@ final class NativeGroupTable implements AutoCloseable {
 		if (!usesTypedEvents(groupSlots, aggregates)) {
 			return NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS;
 		}
-		return NativeTypedGroupStore.compactWidth(groupSlots.length, aggregates) > 0
-				? NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS
-				: NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
+		if (NativeTypedGroupStore.compactWidth(groupSlots.length, aggregates) > 0) {
+			return NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS;
+		}
+		if (NativeTypedGroupStore.serialPartialWidth(groupSlots.length, aggregates) > 0
+				|| Arrays.stream(aggregates).anyMatch(NativeTypedGroupStore::residentLane)) {
+			return NativeAggregatePhysicalPlan.Retention.CHECKPOINTED_STATE;
+		}
+		return NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS;
 	}
 
 	/** A live ordered prefix may contain arbitrarily many secondary groups; it must never expose an unbounded map. */
@@ -577,7 +582,7 @@ final class NativeGroupTable implements AutoCloseable {
 		return true;
 	}
 
-	private boolean prepareTyped(RowState row) {
+	boolean prepareTyped(RowState row) {
 		checkOpen();
 		if (!typedAllowed) {
 			return false;

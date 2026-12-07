@@ -136,7 +136,8 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 				return null;
 			}
 			if (aliasProjection == null) {
-				input = step.arg.open(row);
+				SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(step.arg, row);
+				input = (direct == null ? step.arg : direct).open(row);
 			} else {
 				aliasInput = aliasProjection.open(row, observedColumns);
 			}

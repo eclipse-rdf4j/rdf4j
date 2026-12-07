@@ -47,6 +47,7 @@ final class EncounterOrderFallback extends RuntimeException {
 		FLOATING_SUM_OR_AVG,
 		NUMERIC_REDUCTION_ERROR,
 		DISTINCT_TERM_EXTREMA_TIE,
+		EXTREMA_ORDER_UNPROVED,
 		GROUP_CONCAT_ORDER,
 		CUSTOM_AGGREGATE_ORDER
 	}
@@ -72,6 +73,10 @@ final class EncounterOrderFallback extends RuntimeException {
 
 	static EncounterOrderFallback distinctTermExtremaTie() {
 		return new EncounterOrderFallback(Reason.DISTINCT_TERM_EXTREMA_TIE);
+	}
+
+	static EncounterOrderFallback extremaOrderUnproved() {
+		return new EncounterOrderFallback(Reason.EXTREMA_ORDER_UNPROVED);
 	}
 
 	/** GROUP_CONCAT's declared order policy is input encounter order: order-changing strategies must replay. */
@@ -689,11 +694,7 @@ final class AggContext {
 	}
 
 	void preserveFloatingEncounterOrder(Literal literal) {
-		if (!encounterOrderChanging) {
-			return;
-		}
-		CoreDatatype.XSD datatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
-		if (datatype == CoreDatatype.XSD.FLOAT || datatype == CoreDatatype.XSD.DOUBLE) {
+		if (encounterOrderChanging && NativeReducerCapabilities.isFloating(literal)) {
 			throw EncounterOrderFallback.floatingSumOrAvg();
 		}
 	}
@@ -736,9 +737,11 @@ final class AggState {
 	NativeBoundedConcat[] externalConcats;
 	NativeBoundedDistinct[] boundedChannels, boundedRows;
 	NativeBoundedReducerValues boundedValues;
+	private KernelRuntime.MemoryAccount prefixValues;
 	/** Physical lexical summaries retain neither concatenated text nor a fabricated RDF value. */
 	long[] concatLengths;
 	long[] concatItems;
+	private LexicalLength[] orderedConcatLengths;
 	/** COUNT(DISTINCT *) full-row membership per spec; null unless DISTINCT and row slots are both present. */
 	NativeDistinctTracker[] rowDistinct;
 	/** Custom-aggregate per-group collectors; null unless a CUSTOM spec exists. Index-aligned with specs. */
@@ -830,6 +833,14 @@ final class AggState {
 		Arrays.fill(channels, -1);
 		return new AggState(specs, 0, context, new AggregateDistinctChannels(channels, new int[0], new long[0],
 				new NativeDistinctChannelMode[0]), true);
+	}
+
+	/** A checkpoint preserves the state of a group's encounter-order prefix. */
+	static AggState residentPrefix(AggregateSpec[] specs, AggContext context,
+			KernelRuntime.MemoryAccount prefixValues) {
+		AggState result = externalMembership(specs, context);
+		result.prefixValues = prefixValues;
+		return result;
 	}
 
 	static AggState externalMembership(AggregateSpec[] specs, AggContext context,
@@ -935,8 +946,9 @@ final class AggState {
 		return boundedValues == null ? sums == null ? null : sums[index] : (Literal) boundedValues.get(index);
 	}
 
-	private void setSumValue(int index, Literal value) {
+	void setSumValue(int index, Literal value) {
 		if (boundedValues == null) {
+			reservePrefixReplacement(sums[index], value);
 			sums[index] = value;
 		} else {
 			boundedValues.set(index, value);
@@ -944,6 +956,10 @@ final class AggState {
 	}
 
 	Value extremeValue(int index) {
+		if (prefixValues != null) {
+			long id = extremeIds[index];
+			return id == UNKNOWN ? null : ctx.value(id, specs[index].positionMask);
+		}
 		return boundedValues == null ? extremes == null ? null : extremes[index]
 				: boundedValues.get(specs.length + index);
 	}
@@ -953,6 +969,37 @@ final class AggState {
 			extremes[index] = value;
 		} else {
 			boundedValues.set(specs.length + index, value);
+		}
+	}
+
+	private void keepExtreme(int index, long id, Value value) {
+		if (prefixValues == null) {
+			setExtremeValue(index, value);
+		}
+		extremeIds[index] = value == null ? UNKNOWN : id;
+	}
+
+	private void reservePrefixReplacement(Value old, Value next) {
+		if (prefixValues == null || old == next) {
+			return;
+		}
+		long nextBytes = prefixValueBytes(next);
+		if (!prefixValues.tryReserve(nextBytes)) {
+			throw new PrefixValueRefused();
+		}
+		prefixValues.release(prefixValueBytes(old));
+	}
+
+	private static long prefixValueBytes(Value value) {
+		long bytes = AggContext.ownedValueBytes(value);
+		return bytes >= 0L ? bytes : NativeRuntimeValueTable.retainedValueBytes(value, 0);
+	}
+
+	static final class PrefixValueRefused extends RuntimeException {
+		private static final long serialVersionUID = 1L;
+
+		private PrefixValueRefused() {
+			super(null, null, false, false);
 		}
 	}
 
@@ -968,6 +1015,9 @@ final class AggState {
 				&& boundedValues == null && externalConcats == null;
 		Arrays.fill(concatLengths, 0L);
 		Arrays.fill(concatItems, 0L);
+		if (orderedConcatLengths != null) {
+			Arrays.fill(orderedConcatLengths, null);
+		}
 		Arrays.fill(channelInitialized, false);
 		Arrays.fill(channelFresh, false);
 	}
@@ -1109,9 +1159,8 @@ final class AggState {
 			addExtreme(i, value, false);
 			break;
 		case SAMPLE:
-			if (extremeValue(i) == null) {
-				// first eligible value of the group wins; materialization cost is once per group
-				setExtremeValue(i, ctx.value(value, specs[i].positionMask));
+			if (extremeIds[i] == UNKNOWN && extremeValue(i) == null) {
+				keepExtreme(i, value, ctx.value(value, specs[i].positionMask));
 			}
 			break;
 		case GROUP_CONCAT: {
@@ -1247,10 +1296,9 @@ final class AggState {
 
 	/**
 	 * Adds one bound value with a multiplicity weight — the factorized tail's entry point where the same solution row
-	 * appears {@code weight} times without being enumerated. COUNT adds the weight; SUM/AVG add value×weight (a bag of
-	 * {@code weight} equal terms, with the per-row numeric-promotion and type-error semantics — the weight is an exact
-	 * integer, so the product equals the repeated addition); MIN/MAX ignore the weight. DISTINCT specs must not use
-	 * this entry point: their contributions are multiplicity-free and flow into the distinct sets directly.
+	 * appears {@code weight} times without being enumerated. COUNT adds the weight; SUM/AVG fold exact arithmetic or
+	 * repeat additions after floating-point promotion. MIN/MAX ignore contiguous copies. DISTINCT contributions pass
+	 * through their membership test before reaching this entry point.
 	 */
 	void addWeighted(int i, long id, long weight) {
 		switch (specs[i].kind) {
@@ -1271,8 +1319,8 @@ final class AggState {
 			break;
 		case SAMPLE:
 			// any eligible value is a valid sample; weight is irrelevant
-			if (extremeValue(i) == null) {
-				setExtremeValue(i, ctx.value(id, specs[i].positionMask));
+			if (extremeIds[i] == UNKNOWN && extremeValue(i) == null) {
+				keepExtreme(i, id, ctx.value(id, specs[i].positionMask));
 			}
 			break;
 		case GROUP_CONCAT:
@@ -1318,17 +1366,74 @@ final class AggState {
 			return;
 		}
 		String text = value.stringValue();
-		long length = text.codePointCount(0, text.length());
-		long separators = concatItems[index] == 0L ? copies - 1L : copies;
-		long additional = Math.addExact(Math.multiplyExact(copies, length),
-				Math.multiplyExact(separators, specs[index].separatorCodePoints));
-		long totalLength = Math.addExact(concatLengths[index], additional);
+		AggregateSpec spec = specs[index];
 		long totalItems = Math.addExact(concatItems[index], copies);
-		concatLengths[index] = totalLength;
+		if (spec.reducer.canReorderInput()) {
+			long length = text.codePointCount(0, text.length());
+			long separators = concatItems[index] == 0L ? copies - 1L : copies;
+			long additional = Math.addExact(Math.multiplyExact(copies, length),
+					Math.multiplyExact(separators, spec.separatorCodePoints));
+			concatLengths[index] = Math.addExact(concatLengths[index], additional);
+		} else {
+			if (ctx.encounterOrderChanging) {
+				throw EncounterOrderFallback.groupConcatOrder();
+			}
+			addOrderedConcatLength(index, text, copies);
+		}
 		concatItems[index] = totalItems;
 	}
 
+	private void addOrderedConcatLength(int index, String text, long copies) {
+		if (orderedConcatLengths == null) {
+			orderedConcatLengths = new LexicalLength[specs.length];
+		}
+		LexicalLength term = LexicalLength.of(text);
+		LexicalLength separatedTerm = LexicalLength.of(String.valueOf(specs[index].separator)).append(term);
+		LexicalLength previous = orderedConcatLengths[index];
+		LexicalLength result = previous == null
+				? term.append(separatedTerm.repeat(copies - 1L))
+				: previous.append(separatedTerm.repeat(copies));
+		orderedConcatLengths[index] = result;
+		concatLengths[index] = result.codePoints();
+	}
+
+	/** A length plus the two boundary facts needed to count a surrogate pair when joining text. */
+	private record LexicalLength(long codePoints, boolean startsLow, boolean endsHigh) {
+		private static final LexicalLength EMPTY = new LexicalLength(0L, false, false);
+
+		static LexicalLength of(String text) {
+			return text.isEmpty() ? EMPTY
+					: new LexicalLength(text.codePointCount(0, text.length()),
+							Character.isLowSurrogate(text.charAt(0)),
+							Character.isHighSurrogate(text.charAt(text.length() - 1)));
+		}
+
+		LexicalLength append(LexicalLength right) {
+			if (codePoints == 0L) {
+				return right;
+			}
+			if (right.codePoints == 0L) {
+				return this;
+			}
+			long joinedPair = endsHigh && right.startsLow ? 1L : 0L;
+			return new LexicalLength(Math.addExact(codePoints, right.codePoints - joinedPair), startsLow,
+					right.endsHigh);
+		}
+
+		LexicalLength repeat(long copies) {
+			if (copies == 0L || codePoints == 0L) {
+				return EMPTY;
+			}
+			long joinedPair = startsLow && endsHigh ? 1L : 0L;
+			long repeated = Math.multiplyExact(copies - 1L, codePoints - joinedPair);
+			return new LexicalLength(Math.addExact(codePoints, repeated), startsLow, endsHigh);
+		}
+	}
+
 	private void mergeConcatSummary(int index, AggState other, NativeCancellationToken cancellation) {
+		if (!specs[index].reducer.canReorderInput()) {
+			throw EncounterOrderFallback.groupConcatOrder();
+		}
 		if (specs[index].distinct) {
 			concatLengths[index] = 0L;
 			concatItems[index] = 0L;
@@ -1404,10 +1509,7 @@ final class AggState {
 		Literal literal = (Literal) v;
 		CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 		if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-			ctx.preserveFloatingEncounterOrder(literal);
-			Literal current = sumValue(i);
-			Literal sum = current == null ? AggContext.INTEGER_ZERO : current;
-			setSumValue(i, MathUtil.compute(sum, weightedTerm(literal, weight), MathExpr.MathOp.PLUS));
+			addNumericCopies(i, literal, weight);
 		} else {
 			typeErrors[i] = true;
 		}
@@ -1422,10 +1524,7 @@ final class AggState {
 			Literal literal = (Literal) v;
 			CoreDatatype.XSD coreDatatype = literal.getCoreDatatype().asXSDDatatypeOrNull();
 			if (coreDatatype != null && coreDatatype.isNumericDatatype()) {
-				ctx.preserveFloatingEncounterOrder(literal);
-				Literal current = sumValue(i);
-				Literal sum = current == null ? AggContext.INTEGER_ZERO : current;
-				setSumValue(i, MathUtil.compute(sum, weightedTerm(literal, weight), MathExpr.MathOp.PLUS));
+				addNumericCopies(i, literal, weight);
 			} else {
 				typeErrors[i] = true;
 			}
@@ -1435,12 +1534,23 @@ final class AggState {
 		}
 	}
 
-	/** value × weight with SPARQL numeric promotion (integer weight, so the type of the term is preserved). */
-	private static Literal weightedTerm(Literal literal, long weight) {
-		if (weight == 1L) {
-			return literal;
+	private void addNumericCopies(int index, Literal addend, long copies) {
+		ctx.preserveFloatingEncounterOrder(addend);
+		Literal subtotal = sumValue(index);
+		if (copies == 1L) {
+			setSumValue(index, addNumeric(subtotal, addend));
+		} else if (specs[index].reducer.canFoldWeight(subtotal, addend, true)) {
+			Literal product = MathUtil.compute(addend, AggContext.integerLiteral(copies), MathExpr.MathOp.MULTIPLY);
+			setSumValue(index, addNumeric(subtotal, product));
+		} else {
+			// Once either operand is floating-point, each addition must be rounded separately.
+			for (long copy = 0L; copy < copies; copy++) {
+				ctx.cancellation.poll((int) copy);
+				LmdbNativeProbeDeadline.poll((int) copy);
+				subtotal = addNumeric(subtotal, addend);
+			}
+			setSumValue(index, subtotal);
 		}
-		return MathUtil.compute(literal, AggContext.integerLiteral(weight), MathExpr.MathOp.MULTIPLY);
 	}
 
 	void addAvg(int i, long id) {
@@ -1470,17 +1580,18 @@ final class AggState {
 			return;
 		}
 		Value v = ctx.value(id, specs[i].positionMask);
+		if (ctx.encounterOrderChanging && !NativeReducerCapabilities.supportsUnorderedExtrema(v)) {
+			throw EncounterOrderFallback.extremaOrderUnproved();
+		}
 		Value current = extremeValue(i);
 		if (current == null) {
-			setExtremeValue(i, v);
-			extremeIds[i] = id;
+			keepExtreme(i, id, v);
 			return;
 		}
 		int cmp = ctx.comparator.compare(v, current);
 		ctx.preserveExtremaRepresentative(v, current, cmp);
 		if (min ? cmp < 0 : cmp > 0) {
-			setExtremeValue(i, v);
-			extremeIds[i] = id;
+			keepExtreme(i, id, v);
 		}
 	}
 

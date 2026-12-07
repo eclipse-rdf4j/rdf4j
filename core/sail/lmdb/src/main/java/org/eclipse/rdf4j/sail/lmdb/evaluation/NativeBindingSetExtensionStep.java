@@ -93,6 +93,18 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, false);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, true);
+	}
+
+	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical) {
+		if (!(arg instanceof NativeResultStep nativeStep)) {
+			return null;
+		}
 		int operations = 0;
 		for (Assignment assignment : assignments) {
 			if (assignment.operations() < 0) {
@@ -100,9 +112,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			}
 			operations = Math.addExact(operations, assignment.operations());
 		}
-		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
-				? nativeStep.physicalPlan(bindings)
-				: null;
+		NativePhysicalResultPlan child = boundedLexical ? nativeStep.boundedLexicalPlan(bindings)
+				: nativeStep.physicalPlan(bindings);
 		return child == null ? null : physicalResult(child, operations);
 	}
 

@@ -1615,7 +1615,7 @@ public final class KernelRuntime {
 
 	/** Primitive insertion-ordered pair-to-count map used by structural type-matrix terminals. */
 	@Experimental
-	public static final class LongPairCounts {
+	public static final class LongPairCounts implements AutoCloseable {
 		private long[] firstKeys;
 		private long[] secondKeys;
 		private int[] ordinals;
@@ -1627,10 +1627,18 @@ public final class KernelRuntime {
 		private int threshold;
 		private int size;
 		private int lastSlot = -1;
+		private final MemoryAccount memory;
+		private long retained;
 
 		public LongPairCounts(int expected) {
+			this(expected, null);
+		}
+
+		public LongPairCounts(int expected, MemoryAccount memory) {
+			this.memory = memory;
 			int orderedCapacity = Math.max(4, expected);
 			int tableCapacity = tableSizeFor(Math.max(2, expected));
+			reserve(64L + tableBytes(tableCapacity) + orderedBytes(orderedCapacity));
 			firstKeys = new long[tableCapacity];
 			secondKeys = new long[tableCapacity];
 			ordinals = new int[tableCapacity];
@@ -1654,10 +1662,13 @@ public final class KernelRuntime {
 			int slot = findSlot(left, right);
 			if (!used[slot]) {
 				if (size == orderedFirst.length) {
-					int capacity = orderedFirst.length << 1;
+					int previous = orderedFirst.length;
+					int capacity = Math.multiplyExact(previous, 2);
+					reserve(orderedBytes(capacity));
 					orderedFirst = java.util.Arrays.copyOf(orderedFirst, capacity);
 					orderedSecond = java.util.Arrays.copyOf(orderedSecond, capacity);
 					orderedCounts = java.util.Arrays.copyOf(orderedCounts, capacity);
+					release(orderedBytes(previous));
 				}
 				used[slot] = true;
 				firstKeys[slot] = left;
@@ -1705,7 +1716,8 @@ public final class KernelRuntime {
 			long[] oldSecond = secondKeys;
 			int[] oldOrdinals = ordinals;
 			boolean[] oldUsed = used;
-			int capacity = oldFirst.length << 1;
+			int capacity = Math.multiplyExact(oldFirst.length, 2);
+			reserve(tableBytes(capacity));
 			firstKeys = new long[capacity];
 			secondKeys = new long[capacity];
 			ordinals = new int[capacity];
@@ -1723,6 +1735,41 @@ public final class KernelRuntime {
 				secondKeys[slot] = oldSecond[old];
 				ordinals[slot] = oldOrdinals[old];
 			}
+			release(tableBytes(oldFirst.length));
+		}
+
+		public void reset() {
+			Arrays.fill(used, false);
+			Arrays.fill(orderedCounts, 0, size, 0L);
+			size = 0;
+			lastSlot = -1;
+		}
+
+		private static long tableBytes(int capacity) {
+			return 64L + 21L * capacity;
+		}
+
+		private static long orderedBytes(int capacity) {
+			return 48L + 24L * capacity;
+		}
+
+		private void reserve(long bytes) {
+			if (memory != null) {
+				memory.reserve(bytes);
+				retained += bytes;
+			}
+		}
+
+		private void release(long bytes) {
+			if (memory != null) {
+				memory.release(bytes);
+				retained -= bytes;
+			}
+		}
+
+		@Override
+		public void close() {
+			release(retained);
 		}
 
 		private static long mix(long value) {

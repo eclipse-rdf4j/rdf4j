@@ -119,8 +119,16 @@ final class NativePhysicalOutputEvidence {
 					summary ? Domain.LEXICAL_LENGTH : Domain.RDF_TERM, aggregate.resultDemand, STATES));
 		}
 		NativeCancellationToken cancellation = iteration.cancellation;
-		boolean singlePass = anchor != null && physical.producer() instanceof NativeTypedGroupingProducer
-				&& iteration.havingCondition == null && effectFreeInput(bound.input());
+		boolean singlePass = iteration.havingCondition == null && effectFreeInput(bound.input())
+				&& NativeTypedGroupStore.supports(iteration.aggregates);
+		if (singlePass && anchor == null
+				&& (physical.retention() == NativeAggregatePhysicalPlan.Retention.BOUNDED_EVENTS
+						|| physical.retention() == NativeAggregatePhysicalPlan.Retention.COMPACT_PARTIALS
+						|| physical.retention() == NativeAggregatePhysicalPlan.Retention.CHECKPOINTED_STATE)) {
+			anchor = new NativeAggregatePhysicalPlan.ColdAnchor(
+					"the selected bounded group table exposes finalized rows to one owner",
+					"the query ledger owns reducer storage and any required ordered runs and only one result cursor advances");
+		}
 		Receipt receipt = new Receipt(new Object(), output, iteration.source.idSpace(), backingSpace(iteration.source),
 				cancellation.evaluationId(),
 				cancellation.ownerThreadId(), snapshot(iteration.source), NativeEntryBindings.snapshot(iteration.base),
@@ -156,7 +164,7 @@ final class NativePhysicalOutputEvidence {
 				cancellation.evaluationId(), cancellation.ownerThreadId(), snapshot(source),
 				NativeEntryBindings.snapshot(bindings), List.of(), List.of(), List.of(), recipe,
 				NativeAggregatePhysicalPlan.Retention.STREAMING,
-				new Membership(List.of(), List.of(), List.of(), List.of()), null, false);
+				new Membership(List.of(), List.of(), List.of(), List.of()), null, effectFreeInput(input));
 		return new NativePhysicalOutputEvidence(receipt, quote, columns);
 	}
 
@@ -170,6 +178,27 @@ final class NativePhysicalOutputEvidence {
 				}
 			}
 			return effectFreeInput(extension.arg);
+		}
+		if (input instanceof FilterPlan filter) {
+			return filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()
+					&& effectFreeInput(filter.arg);
+		}
+		if (input instanceof MultiJoinPlan join) {
+			for (MaskedFilter filter : join.filters) {
+				if (!filter.filter.capabilities().atPlacement(filter.mask).replaySafe()) {
+					return false;
+				}
+			}
+			return Arrays.stream(join.children).allMatch(NativePhysicalOutputEvidence::effectFreeInput);
+		}
+		if (input instanceof MergeOrderedJoinPlan merge) {
+			return effectFreeInput(merge.join) && effectFreeInput(merge.orderedFallback);
+		}
+		if (input instanceof JoinPlan join) {
+			return effectFreeInput(join.left) && effectFreeInput(join.right);
+		}
+		if (input instanceof UnionPlan union) {
+			return effectFreeInput(union.left) && effectFreeInput(union.right);
 		}
 		return input instanceof PatternPlan || input instanceof ValuesPlan
 				|| input instanceof SingletonPlan || input instanceof EmptyPlan;
@@ -250,6 +279,12 @@ final class NativePhysicalOutputEvidence {
 
 	boolean supportsSinglePass() {
 		return receipt.singlePass;
+	}
+
+	/** A ranked root can replace ordinary group dispatch only with a fully quoted streaming producer. */
+	boolean supportsRankedStream() {
+		return receipt.singlePass && receipt.retention == NativeAggregatePhysicalPlan.Retention.STREAMING
+				&& receipt.anchor != null && quotedInput.workEvidence().isComplete();
 	}
 
 	NativeAggregatePhysicalPlan.ColdAnchor anchor() {

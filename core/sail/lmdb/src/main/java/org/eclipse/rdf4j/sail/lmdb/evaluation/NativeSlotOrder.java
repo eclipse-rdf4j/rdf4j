@@ -268,16 +268,16 @@ final class AggregateDistinctChannels {
 		HashMap<DistinctArgument, Integer> indexes = new HashMap<>();
 		for (int i = 0; i < specs.length; i++) {
 			AggregateSpec spec = specs[i];
-			if (!spec.distinct || (spec.kind != AggKind.COUNT && spec.kind != AggKind.SUM
-					&& spec.kind != AggKind.AVG && spec.kind != AggKind.GROUP_CONCAT)) {
+			if (spec.reducer.membership != NativeReducerCapabilities.Membership.RDF_TERM || spec.custom != null) {
+				// Full-row DISTINCT and custom aggregates own their membership outside the term channels.
 				continue;
 			}
-			if (spec.rowSlots != null) {
-				// COUNT(DISTINCT *) dedups full rows through AggState's per-spec tracker, never through an id channel
-				// (a (slot=-1, NULL_CONTEXT_ID) channel would collapse every row into one)
-				continue;
-			}
-			DistinctArgument argument = new DistinctArgument(spec.slot, spec.constant);
+			// Factorized producers may submit reducers one at a time. Each extrema fold must see its own first
+			// occurrence even when COUNT or another extrema fold has already accepted the same term.
+			int consumer = spec.reducer.mergeLaw == NativeReducerCapabilities.MergeLaw.EXTREMA_REPRESENTATIVE
+					? i
+					: -1;
+			DistinctArgument argument = new DistinctArgument(spec.slot, spec.constant, consumer);
 			Integer channel = indexes.get(argument);
 			if (channel == null) {
 				channel = slots.size();
@@ -307,7 +307,7 @@ final class AggregateDistinctChannels {
 		return slots.length;
 	}
 
-	private record DistinctArgument(int slot, long constant) {
+	private record DistinctArgument(int slot, long constant, int consumer) {
 	}
 }
 
@@ -444,8 +444,17 @@ final class LmdbNativeOrderPlanner {
 		if (input instanceof MinusPlan minus) {
 			return currentOrder(minus.left, row);
 		}
-		if (input instanceof MultiJoinPlan multi && multi.children.length == 1 && multi.filters.length == 0) {
-			return currentOrder(multi.children[0], row);
+		if (input instanceof MergeOrderedJoinPlan merge) {
+			long[] positions = new long[merge.keySeqSlots.length];
+			for (int index = 0; index < positions.length; index++) {
+				positions[index] = 1L << merge.keySeqSlots[index];
+			}
+			return new NativeSlotOrder(positions, row.boundMask()).withBarrier();
+		}
+		if (input instanceof MultiJoinPlan multi && multi.children.length > 0) {
+			// Row-cursor execution keeps the prepared child order, regardless of adaptive filter placement.
+			NativeSlotOrder first = currentOrder(multi.children[0], row);
+			return multi.children.length == 1 ? first : first.withBarrier();
 		}
 		return NativeSlotOrder.NONE;
 	}
