@@ -17,16 +17,23 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.TupleQuery;
 import org.eclipse.rdf4j.query.TupleQueryResult;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.GenericPlanNode;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -34,11 +41,74 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbNativeScopedJoinPolicyParityTest {
 
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+
+	@ParameterizedTest
+	@CsvSource({ "false,false", "false,true", "true,false", "true,true" })
+	void exportedSubselectKeyDrivesActualLookup(boolean sketch, boolean nativeEnabled, @TempDir File directory)
+			throws InterruptedException {
+		var config = new LmdbStoreConfig().setNativeEvaluationEnabled(nativeEnabled).setSketchEstimatorEnabled(sketch);
+		var store = new LmdbStore(directory, config);
+		store.setExperimentalQueryOptimizations(sketch);
+		var repository = new SailRepository(store);
+		try {
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				var vf = connection.getValueFactory();
+				var predicate = vf.createIRI("urn:p");
+				var inside = vf.createIRI("urn:inside");
+				var selected = vf.createIRI("urn:0");
+				var outside = vf.createIRI("urn:outside");
+				connection.begin();
+				for (int i = 0; i < 128; i++) {
+					connection.add(vf.createIRI("urn:" + i), predicate, inside);
+				}
+				connection.commit();
+				if (sketch) {
+					assertTrue(store.awaitSketchesReady(10, TimeUnit.SECONDS));
+				}
+				String driver = "VALUES (?s ?hidden) { (<urn:0> <urn:outside>) (<urn:0> <urn:outside>) }";
+				String receiver = "{ SELECT DISTINCT ?s WHERE { ?s <urn:p> ?hidden } }";
+				var expected = new MapBindingSet();
+				expected.addBinding("s", selected);
+				expected.addBinding("hidden", outside);
+				for (String body : new String[] { driver + receiver, receiver + driver }) {
+					var query = connection.prepareTupleQuery("SELECT * WHERE { " + body + " }");
+					assertEquals(List.of(expected, expected), QueryResults.asList(query.evaluate()));
+					var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+					List<String> receiverSides = planNodes(plan)
+							.map(n -> n.getStringMetricPlanned("scopeRestrictionReceiver"))
+							.filter(Objects::nonNull)
+							.toList();
+					assertEquals(List.of("right"), receiverSides, plan::toString);
+					var scans = planNodes(plan).filter(n -> n.getType().startsWith("StatementPattern"))
+							.filter(n -> n.getSourceRowsScannedActual() != null)
+							.toList();
+					assertEquals(1, scans.size(), plan::toString);
+					var scan = scans.getFirst();
+					Long lookups = scan.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL);
+					assertTrue(lookups != null && lookups > 0 && lookups <= 2, plan::toString);
+					assertEquals(lookups, scan.getSourceRowsMatchedActual(), plan::toString);
+					// Each keyed lookup can inspect its one matching statement and the next record that ends its range.
+					assertTrue(scan.getSourceRowsScannedActual() <= 4, plan::toString);
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static Stream<GenericPlanNode> planNodes(GenericPlanNode node) {
+		return node.getPlans() == null ? Stream.of(node)
+				: Stream.concat(Stream.of(node),
+						node.getPlans().stream().flatMap(LmdbNativeScopedJoinPolicyParityTest::planNodes));
+	}
+
 	private static final Pattern NATIVE_EXECUTION = Pattern.compile("nativeInvocationsActual=[1-9][0-9]*");
 	private static final String INDEPENDENT_UNION = """
 			SELECT ?s WHERE {

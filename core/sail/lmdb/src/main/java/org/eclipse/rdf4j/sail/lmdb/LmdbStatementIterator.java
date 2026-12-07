@@ -798,6 +798,16 @@ class LmdbStatementIterator extends AbstractCloseableIteration<Statement>
 	}
 
 	@Override
+	public String getIndexNameActual() {
+		return recordIt.getIndexNameActual();
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return recordIt.getMinIndexLookupBoundPrefixLengthActual();
+	}
+
+	@Override
 	public long getSourceRowsScannedActual() {
 		return recordIt.getSourceRowsScannedActual();
 	}

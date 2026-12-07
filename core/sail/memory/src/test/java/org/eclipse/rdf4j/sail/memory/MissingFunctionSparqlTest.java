@@ -30,11 +30,15 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 class MissingFunctionSparqlTest {
 	private static final String PREFIX = "PREFIX ex: <urn:test:> ";
+	private static final String FAIL_ON_UNKNOWN_FUNCTION_PROPERTY = "org.eclipse.rdf4j.query.failOnUnknownFunction";
 	private final SailRepository repository = new SailRepository(new MemoryStore());
 	private RepositoryConnection connection;
 
@@ -55,6 +59,20 @@ class MissingFunctionSparqlTest {
 		}
 	}
 
+	private static void withUnknownFunctionFailureProperty(boolean enabled, Runnable test) {
+		String previous = System.getProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+		System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, Boolean.toString(enabled));
+		try {
+			test.run();
+		} finally {
+			if (previous == null) {
+				System.clearProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+			} else {
+				System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, previous);
+			}
+		}
+	}
+
 	@Test
 	void missingFunctionLeavesProjectionUnbound() {
 		assertThat(select("SELECT (ex:missing() AS ?v) WHERE {}"))
@@ -63,10 +81,87 @@ class MissingFunctionSparqlTest {
 	}
 
 	@Test
+	void unregisteredFunctionInDirectProjectionFailsWhenOptedIn() {
+		withUnknownFunctionFailureProperty(true, () -> {
+			assertThatThrownBy(() -> select("SELECT (ex:missing() AS ?v) WHERE {}"))
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("Unknown function 'urn:test:missing'");
+		});
+	}
+
+	@Test
+	void unregisteredAggregateInDistinctProjectionFailsWhenOptedIn() {
+		withUnknownFunctionFailureProperty(true, () -> {
+			assertThatThrownBy(
+					() -> select("SELECT (ex:missing(DISTINCT ?x) AS ?v) WHERE { VALUES ?x { 1 } }"))
+							.isInstanceOf(QueryEvaluationException.class)
+							.hasMessageContaining("Unknown aggregate function");
+		});
+	}
+
+	@Test
+	void unregisteredDistinctAggregateFailsOnEmptyInputWhenOptedIn() {
+		withUnknownFunctionFailureProperty(true, () -> {
+			assertThatThrownBy(() -> select("SELECT (ex:missing(DISTINCT ?x) AS ?v) WHERE { ?x ?p ?o }"))
+					.isInstanceOf(QueryEvaluationException.class)
+					.hasMessageContaining("Unknown aggregate function");
+		});
+	}
+
+	@Test
 	void coalesceRecoversFromMissingFunction() {
 		assertThat(select("SELECT (COALESCE(ex:missing(), 42) AS ?v) WHERE {}"))
 				.singleElement()
 				.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+	}
+
+	@Test
+	void legacyFilterWithMissingFunctionYieldsNoRows() {
+		withUnknownFunctionFailureProperty(true, () -> {
+			assertThat(select("SELECT ?x WHERE { VALUES ?x { 1 2 } FILTER(?x = 1 || ex:missing(?x)) }"))
+					.isEmpty();
+		});
+	}
+
+	@Test
+	void legacyCoalesceSkipsUnknownFunctionArgumentsButPropagatesRegisteredFailures() {
+		var calls = new AtomicInteger();
+		var callback = failingFunction("urn:test:legacy-coalesce-callback", calls,
+				new QueryEvaluationException("registered callback failure"));
+		var registry = FunctionRegistry.getInstance();
+		registry.add(callback);
+		try {
+			withUnknownFunctionFailureProperty(true, () -> {
+				String constantCallbackCall = "<" + callback.getURI() + ">()";
+				assertThat(select("SELECT (COALESCE(ex:missing(" + constantCallbackCall + "), 42) AS ?v) WHERE {}"))
+						.singleElement()
+						.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+				assertThat(calls).hasValue(0);
+				String variableCallbackCall = "<" + callback.getURI() + ">(?x)";
+				assertThatThrownBy(() -> select("SELECT ?x (COALESCE(" + variableCallbackCall
+						+ ", 42) AS ?v) WHERE { VALUES ?x { 1 2 } }"))
+								.hasStackTraceContaining("registered callback failure");
+				assertThat(calls).hasValue(1);
+			});
+		} finally {
+			registry.remove(callback);
+		}
+	}
+
+	@Test
+	void legacyCoalesceRecoversFromMissingDistinctAggregateInsideExists() {
+		withUnknownFunctionFailureProperty(true, () -> {
+			assertThat(select("""
+					SELECT ?v WHERE {
+					  BIND(COALESCE(EXISTS {
+					    SELECT (ex:missing(DISTINCT ?x) AS ?agg)
+					    WHERE { VALUES ?x { 1 } }
+					  }, 42) AS ?v)
+					}
+					"""))
+					.singleElement()
+					.satisfies(row -> assertThat(row.getValue("v").stringValue()).isEqualTo("42"));
+		});
 	}
 
 	@Test

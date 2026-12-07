@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Lateral;
@@ -54,6 +55,48 @@ final class PreparedValuesSnapshot {
 		try (QueryModelPreparation preparation = newPreparation()) {
 			return (TupleExpr) preparation.prepare(expression);
 		}
+	}
+
+	/** Freeze caller-owned collections in a private graph body before using their domains as execution facts. */
+	static TupleExpr snapshotGraphBody(Graph graph, boolean trackSteps) {
+		boolean[] needsCopy = { false };
+		boolean[] tracked = { trackSteps };
+		graph.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(BindingSetAssignment assignment) {
+				needsCopy[0] |= !(assignment
+						.getBindingSets() instanceof BindingSetAssignment.RepeatableBindingSetSource);
+				super.meet(assignment);
+			}
+
+			@Override
+			protected void meetNode(QueryModelNode node) {
+				tracked[0] |= node.isRuntimeTelemetryEnabled() || node.isExecutionSummaryEnabled();
+				super.meetNode(node);
+			}
+		});
+		if (!needsCopy[0]) {
+			return graph.getArg();
+		}
+		// Instrumented operators must report to the original algebra nodes; a live caller-owned bag has
+		// no immutable certificate there. Parsed VALUES and already owned sources take the path above.
+		if (tracked[0]) {
+			return null;
+		}
+		var invocation = graph.clone();
+		invocation.setParentNode(graph.getParentNode());
+		var snapshots = new IdentityHashMap<Iterable<BindingSet>, List<BindingSet>>();
+		invocation.getArg().visit(new AbstractQueryModelVisitor<RuntimeException>() {
+			@Override
+			public void meet(BindingSetAssignment assignment) {
+				Iterable<BindingSet> rows = assignment.getBindingSets();
+				if (!(rows instanceof BindingSetAssignment.RepeatableBindingSetSource)) {
+					assignment
+							.setBindingSets(snapshots.computeIfAbsent(rows, BindingSetAssignment::snapshotBindingSets));
+				}
+			}
+		});
+		return invocation.getArg();
 	}
 
 	static QueryModelPreparation newPreparation() {
@@ -409,7 +452,7 @@ final class PreparedValuesSnapshot {
 			// capture pass. Only the first preparation of a query finds anything else; the twenty-odd that follow,
 			// one per optimizer, then need no pass at all.
 			Iterable<BindingSet> source = assignment.getBindingSets();
-			if (source != null && !(source instanceof PreparedRows) && !isStableRowSource(source)) {
+			if (source != null && !isStableRowSource(source)) {
 				needed = true;
 			} else if (passed != null) {
 				passed.add(assignment);
@@ -487,7 +530,7 @@ final class PreparedValuesSnapshot {
 						return;
 					}
 					Iterable<BindingSet> source = assignment.getBindingSets();
-					if (source == null || source instanceof PreparedRows || isStableRowSource(source)) {
+					if (source == null || isStableRowSource(source)) {
 						// An already stable source needs no defensive copy.
 						preparedNodes.put(assignment, assignment);
 						return;
@@ -539,7 +582,6 @@ final class PreparedValuesSnapshot {
 		}
 	}
 
-	/** The marker prevents recursive precompile and cloned prepared trees from recapturing rows. */
 	/** Immutable rows (or a source that declares itself repeatable) are stable without a preparation copy. */
 	private static boolean isStableRowSource(Iterable<BindingSet> source) {
 		if (source instanceof BindingSetAssignment.RepeatableBindingSetSource) {
@@ -556,22 +598,14 @@ final class PreparedValuesSnapshot {
 		return true;
 	}
 
+	// Keep the serialized forms of prepared algebra written before snapshots moved into the query model.
 	private static final class PreparedRows extends AbstractList<BindingSet>
 			implements Serializable, BindingSetAssignment.RepeatableBindingSetSource {
 		private static final long serialVersionUID = 1L;
 		private final List<BindingSet> rows;
 
 		private PreparedRows(Iterable<BindingSet> source) {
-			List<BindingSet> captured = new ArrayList<>();
-			for (BindingSet row : source) {
-				List<String> names = new ArrayList<>(row.getBindingNames());
-				List<Value> values = new ArrayList<>(names.size());
-				for (String name : names) {
-					values.add(row.getValue(name));
-				}
-				captured.add(new SnapshotRow(names, values));
-			}
-			rows = Collections.unmodifiableList(captured);
+			rows = BindingSetAssignment.snapshotBindingSets(source);
 		}
 
 		@Override

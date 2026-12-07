@@ -88,6 +88,7 @@ public class LmdbNativeCustomAggregateTest {
 
 	private static final String EX = "http://example.com/";
 	private static final String NATIVE_FLAG = "rdf4j.lmdb.nativeQueryEngine.enabled";
+	private static final String FAIL_ON_UNKNOWN_FUNCTION_PROPERTY = "org.eclipse.rdf4j.query.failOnUnknownFunction";
 	private static final String PREFIX = "PREFIX ex: <" + EX + ">\n";
 	private static final String NARY_IRI = "http://example.com/aggregate#weightedSum";
 	private static final String NOW_IRI = "http://example.com/aggregate#recordNow";
@@ -383,6 +384,25 @@ public class LmdbNativeCustomAggregateTest {
 		assertThat(rows(query, true))
 				.as("native vs generic rows for:\n%s", query)
 				.containsExactlyInAnyOrderElementsOf(generic);
+	}
+
+	private void assertUnknownFunctionFailure(String query, String expectedMessage) {
+		String previous = System.getProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+		System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, "true");
+		try {
+			for (boolean nativeEnabled : List.of(false, true)) {
+				assertThatThrownBy(() -> rows(query, nativeEnabled))
+						.as("unknown-function failure with native engine enabled=%s", nativeEnabled)
+						.isInstanceOf(QueryEvaluationException.class)
+						.hasMessageContaining(expectedMessage);
+			}
+		} finally {
+			if (previous == null) {
+				System.clearProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY);
+			} else {
+				System.setProperty(FAIL_ON_UNKNOWN_FUNCTION_PROPERTY, previous);
+			}
+		}
 	}
 
 	@Test
@@ -813,6 +833,20 @@ public class LmdbNativeCustomAggregateTest {
 				+ "?s ex:value ?v . }";
 		assertThat(rows(query, false)).hasSizeGreaterThan(1).containsOnly("{}");
 		assertSameRows(query);
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredScalarProjection() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown function");
+	}
+
+	@Test
+	void failOnUnknownFunctionPropertyFailsForUnregisteredDistinctAggregate() {
+		String query = PREFIX + "SELECT (<http://example.com/aggregate#unknown>(DISTINCT ?v) AS ?x) WHERE { "
+				+ "?s ex:value ?v . }";
+		assertUnknownFunctionFailure(query, "Unknown aggregate function");
 	}
 
 	@Test

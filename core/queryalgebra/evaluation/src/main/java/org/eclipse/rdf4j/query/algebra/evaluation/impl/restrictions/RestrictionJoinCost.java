@@ -19,7 +19,9 @@ import java.util.Set;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment.RepeatableBindingSetSource;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Projection;
@@ -29,7 +31,9 @@ import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.GraphQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.impl.MapBindingSet;
 
 /** Prices a certified join in estimated row visits plus cursor opens. No estimate participates in proof admission. */
 @InternalUseOnly
@@ -39,28 +43,97 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 			EvaluationStatistics stats, QueryAlgebraBindingAnalysis bindingAnalysis) {
 		Graph graph = inner instanceof Graph g ? g : null;
 		StatementPattern leaf = graphLeaf(graph);
-		double innerRows = innerRows(inner, graph, leaf, stats);
+		boolean usesStoreCatalog = stats instanceof NamedGraphCosting.IndexStatistics
+				&& candidate.usesStoreGraphCatalog();
+		double innerRows = innerRows(inner, graph, leaf, stats, usesStoreCatalog);
 		if (outer instanceof BindingSetAssignment values
 				&& values.getBindingSets() instanceof Collection<?> collection) {
+			if (usesStoreCatalog && graph != null && GraphQueryEvaluationStep.hasLocalNamedQuadAccess(candidate)) {
+				var exact = NamedGraphCosting.compareValues(graph, candidate, values, stats);
+				if (exact != null) {
+					return namedQuadCost(exact, inner, innerRows, collection.size(), 1);
+				}
+				if (values.getClass() == BindingSetAssignment.class && collection instanceof RepeatableBindingSetSource
+						&& !values.getPossibleBindingNames().contains(graph.getGraphName().getName())) {
+					var average = NamedGraphCosting.compare(graph, candidate, values.getAssuredBindingNames(), stats);
+					if (average != null) {
+						return namedQuadCost(average, inner, innerRows, collection.size(), collection.size());
+					}
+				}
+			}
 			return priceValues(values, collection.size(), candidate, leaf, graph, innerRows, stats, inner);
 		}
-		double outerRows = rows(outer, stats);
+		double outerRows = rows(outer, stats, usesStoreCatalog);
 		double independent = independentWork(innerRows, outerRows);
+		if (graph != null && !graph.getGraphName().hasValue() && outerRows > 1
+				&& outer.getBindingNames().contains(graph.getGraphName().getName())) {
+			var facts = bindingAnalysis.outputFacts(outer, bindingAnalysis.rootContext());
+			BindingSet uniform = uniformFrame(candidate.layout(), facts);
+			if (uniform != null && uniform.hasBinding(graph.getGraphName().getName())
+					&& GraphBodyMembership.of(graph.getArg()) != GraphBodyMembership.UNSUPPORTED) {
+				double matched = leaf == null ? Math.sqrt(innerRows)
+						: cardinality(stats, leaf, graph.getGraphName(), uniform);
+				long keyBytes = RestrictionResultCache.keyBytes(candidate.layout().capture(uniform, null));
+				if (keyBytes >= 0 && keyBytes + matched
+						* cachedRowBytes(candidate.layout().size()) <= RestrictionResultCache.MAX_ACCOUNTED_BYTES) {
+					// Price the one reusable frame, regardless of supplier order. Execution still probes and
+					// caches by the actual row, so a prepared estimate never substitutes a semantic binding.
+					return choose(true, true, 1, 1 + matched, independent, 1 + Math.min(1, matched), innerRows, inner);
+				}
+			}
+		}
 		// A possible output name does not imply a bound key on every row (notably after OPTIONAL).
 		// Without an assured seek, price each probe as an unrestricted read of the original relation.
-		boolean assuredSeek = !Collections.disjoint(outer.getAssuredBindingNames(), candidate.seekNames());
+		Set<String> assured = outer.getAssuredBindingNames();
+		boolean assuredSeek = !Collections.disjoint(assured, candidate.seekNames());
 		if (!assuredSeek) {
 			// TupleExpr's structural assurance deliberately omits BIND targets. Use the scoped expression analysis
 			// only when the structural check cannot prove a key; unknown or error-prone expressions stay nullable.
 			// Each physical orientation starts from the join-entry frame. The original right child's context can
 			// include left-row bindings, which are not available when that child becomes the probe's outer side.
 			var facts = bindingAnalysis.outputFacts(outer, bindingAnalysis.rootContext());
-			assuredSeek = facts.guaranteedOutputsKnown()
-					&& !Collections.disjoint(facts.guaranteedOutputs(), candidate.seekNames());
+			if (facts.guaranteedOutputsKnown()) {
+				assured = facts.guaranteedOutputs();
+				assuredSeek = !Collections.disjoint(assured, candidate.seekNames());
+			}
+		}
+		if (usesStoreCatalog && assuredSeek && graph != null && !graph.getGraphName().hasValue()
+				&& !outer.getBindingNames().contains(graph.getGraphName().getName())) {
+			var access = NamedGraphCosting.compare(graph, candidate, assured, stats);
+			if (access != null) {
+				return namedQuadCost(access, inner, innerRows, outerRows, outerRows);
+			}
 		}
 		double workPerProbe = 1 + (assuredSeek ? Math.sqrt(innerRows) : innerRows);
 		double probe = outerRows * workPerProbe;
 		return choose(assuredSeek, false, outerRows, probe, independent, workPerProbe, innerRows, inner);
+	}
+
+	private static RestrictionJoinCost namedQuadCost(NamedGraphCosting.Work access, TupleExpr inner, double innerRows,
+			double outerRows, double probeInvocations) {
+		// Independent evaluation can also use cross-graph quad access when local VALUES supply a key. Add the
+		// join work to the physical cost of reading one copy of that relation.
+		double independent = access.independentWork() + innerRows + outerRows;
+		return choose(true, false, probeInvocations * access.opens(), probeInvocations * access.quadWork(), independent,
+				1 + Math.min(1, access.quadWork()), innerRows, inner);
+	}
+
+	private static BindingSet uniformFrame(RestrictionLayout layout, QueryAlgebraBindingAnalysis.OutputFacts facts) {
+		if (!facts.possibleOutputsKnown() || !facts.guaranteedOutputsKnown()) {
+			return null;
+		}
+		MapBindingSet frame = new MapBindingSet();
+		for (int i = 0; i < layout.size(); i++) {
+			String name = layout.name(i);
+			if (facts.possibleOutputs().contains(name)) {
+				Value value = facts.fixedValues().get(name);
+				if (value == null || !facts.guaranteedOutputs().contains(name)) {
+					return null;
+				}
+				frame.addBinding(name, value);
+			}
+		}
+		return frame;
 	}
 
 	/**
@@ -76,7 +149,7 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 				|| firstOnly(graph)) {
 			return false;
 		}
-		double innerRows = innerRows(graph, graph, graphLeaf(graph), stats);
+		double innerRows = innerRows(graph, graph, graphLeaf(graph), stats, false);
 		Set<String> outputNames = graph.getBindingNames();
 		// A cache key must distinguish a broad frame from any frame that has a bound seek name.
 		if (!Double.isFinite(innerRows) || !outputNames.containsAll(seekNames)
@@ -188,11 +261,21 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 				: null;
 	}
 
-	private static double innerRows(TupleExpr inner, Graph graph, StatementPattern leaf, EvaluationStatistics stats) {
-		return leaf == null ? rows(inner, stats) : cardinality(stats, leaf, graph.getGraphName(), null);
+	private static double innerRows(TupleExpr inner, Graph graph, StatementPattern leaf, EvaluationStatistics stats,
+			boolean usesStoreCatalog) {
+		return leaf == null ? rows(inner, stats, usesStoreCatalog)
+				: cardinality(stats, leaf, graph.getGraphName(), null);
 	}
 
-	private static double rows(TupleExpr expression, EvaluationStatistics stats) {
+	private static double rows(TupleExpr expression, EvaluationStatistics stats, boolean usesStoreCatalog) {
+		// The generic statistics do not apply the graph scopes assigned by explicit VALUES, and a join of
+		// subselects sharing assured output keys is cheaper than the product of store-wide statement counts.
+		if (usesStoreCatalog) {
+			double scoped = NamedGraphCosting.scopedRows(expression, stats);
+			if (Double.isFinite(scoped)) {
+				return Math.max(1, scoped);
+			}
+		}
 		double estimate = expression.getResultSizeEstimate();
 		if (estimate < 0 || !Double.isFinite(estimate)) {
 			estimate = stats.getCardinality(expression instanceof Graph graph ? graph.getArg() : expression);
@@ -216,10 +299,24 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 	}
 
 	public void explain(Join join) {
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedOpens", opens);
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedFullWork", fullProbeWork);
-		join.setDoubleMetricPlanned("graphIndependentEstimatedFullWork", independentWork);
-		join.setDoubleMetricPlanned("graphRestrictionEstimatedStartupWork", firstProbeWork);
-		join.setDoubleMetricPlanned("graphIndependentEstimatedStartupWork", independentStartupWork);
+		explain((BinaryTupleOperator) join);
+	}
+
+	public void explain(BinaryTupleOperator join) {
+		explain(join, true);
+	}
+
+	public void explain(BinaryTupleOperator join, boolean graph) {
+		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedOpens" : "scopeRestrictionEstimatedOpens", opens);
+		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedFullWork" : "scopeRestrictionEstimatedFullWork",
+				fullProbeWork);
+		join.setDoubleMetricPlanned(graph ? "graphIndependentEstimatedFullWork" : "scopeIndependentEstimatedFullWork",
+				independentWork);
+		join.setDoubleMetricPlanned(
+				graph ? "graphRestrictionEstimatedStartupWork" : "scopeRestrictionEstimatedStartupWork",
+				firstProbeWork);
+		join.setDoubleMetricPlanned(
+				graph ? "graphIndependentEstimatedStartupWork" : "scopeIndependentEstimatedStartupWork",
+				independentStartupWork);
 	}
 }

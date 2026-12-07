@@ -58,8 +58,17 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 	@InternalUseOnly
 	@Override
 	public String getIndexName() {
-		String first = indexReporter1 == null ? null : indexReporter1.getIndexName();
-		String second = indexReporter2 == null ? null : indexReporter2.getIndexName();
+		return joinIndexNames(indexReporter1 == null ? null : indexReporter1.getIndexName(),
+				indexReporter2 == null ? null : indexReporter2.getIndexName());
+	}
+
+	@Override
+	public String getIndexNameActual() {
+		return joinIndexNames(IndexReportingIterator.observedIndexName(indexReporter1),
+				IndexReportingIterator.observedIndexName(indexReporter2));
+	}
+
+	private static String joinIndexNames(String first, String second) {
 		if (first == null || first.isEmpty()) {
 			return second == null ? "" : second;
 		}
@@ -67,6 +76,13 @@ public class DualUnionIteration<E> implements CooperativeCancellation, Closeable
 			return first;
 		}
 		return first + ", " + second;
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return IndexReportingIterator.mergeIndexLookupPrefixes(
+				indexReporter1 == null ? INCOMPLETE_PREFIX : indexReporter1.getMinIndexLookupBoundPrefixLengthActual(),
+				indexReporter2 == null ? INCOMPLETE_PREFIX : indexReporter2.getMinIndexLookupBoundPrefixLengthActual());
 	}
 
 	@InternalUseOnly

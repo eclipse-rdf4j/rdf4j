@@ -35,6 +35,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -122,6 +123,7 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean fetchNext = false;
 
 	private boolean exactKeyFound = false;
+	private boolean scanStarted;
 
 	private static final int SKIP_MIN_RUN = 4;
 	private int consecutiveFiltered;
@@ -388,6 +390,7 @@ class LmdbRecordIterator implements RecordIterator {
 						// still be positioned wherever its previous iterator left it
 						lastResult = readCandidate(MDB_FIRST);
 					}
+					scanStarted = true;
 				}
 
 				while (lastResult == MDB_SUCCESS) {
@@ -589,14 +592,15 @@ class LmdbRecordIterator implements RecordIterator {
 		if (fetchNext) {
 			lastResult = readCandidate(MDB_NEXT);
 			fetchNext = false;
-		} else if (minKeyBuf != null) {
-			// set cursor to min key
-			LmdbUtil.setMDBValData(keyData, minKeyBuf);
-			lastResult = readCandidate(MDB_SET_RANGE);
 		} else {
-			// set cursor to first item; MDB_FIRST (not MDB_NEXT) because a pooled cursor may
-			// still be positioned wherever its previous iterator left it
-			lastResult = readCandidate(MDB_FIRST);
+			if (minKeyBuf != null) {
+				LmdbUtil.setMDBValData(keyData, minKeyBuf);
+				lastResult = readCandidate(MDB_SET_RANGE);
+			} else {
+				// A pooled cursor may still be positioned wherever its previous iterator left it.
+				lastResult = readCandidate(MDB_FIRST);
+			}
+			scanStarted = true;
 		}
 
 		int rows = 0;
@@ -873,6 +877,7 @@ class LmdbRecordIterator implements RecordIterator {
 				this.fetchNext = false;
 				this.resumeExclusive = null;
 				this.exactKeyFound = false;
+				this.scanStarted = false;
 				this.consecutiveFiltered = 0;
 				this.index = index;
 				// reset() re-derives the pattern's natural (inclusive) bounds; any injected exclusive bound is gone
@@ -1061,6 +1066,11 @@ class LmdbRecordIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return index.toString();
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return exactKeySearch || scanStarted ? rangePrefixLength : IndexReportingIterator.NO_INDEX_LOOKUPS;
 	}
 
 	@Override
