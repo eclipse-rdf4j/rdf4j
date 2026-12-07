@@ -31,6 +31,7 @@ To see it working: run the benchmark `TransactionOverheadBenchmark.readOnly` des
 
 - [x] (2026-12-07 19:10Z) A review of pull request 6579 reported two regressions in the lean branch's automatic flush and one gap in test coverage. All three were reproduced: `AutomaticFlushContentionTest` failed 4 of 4 on `898515c917`, and on the parent commit `3ff563507c` only for a source without streaming preflight, which MemoryStore and NativeStore are not.
 - [x] (2026-12-07 19:35Z) Fixed in the lean `SailSourceBranch` only: one publication attempt per branch at a time, and no waiting for an ancestor during an automatic flush. `SailSourceBranchSnapshotLeaseTest` now creates every branch through `kind()`, and `CoordinatedSnapshotSailStoreTest` runs the 211 snapshot-store tests on the coordinating branch as well. See `Surprises & Discoveries` and `Decision Log`. Verified with targeted classes only: base 627 tests, memory 140, nativerdf 140, all green. MemoryStore `readOnly` after the fix: SNAPSHOT 2,536 B/op (unchanged), SERIALIZABLE 7,440 to 7,520 B/op over three builds of the fix against 7,272 in the one run before it; whether that 2 to 3 percent is the fix or build-to-build JIT variation was not isolated.
+- [x] (2026-12-07 21:20Z) Issue 6568 (SERIALIZABLE read-then-write transactions lose committed increments on NativeStore and LmdbStore) was still present on this branch: a scratch copy of the issue's reproducer (8 threads, 50 increments each, three runs per scenario) ended at 309 to 380 of 400 on NativeStore and 331 to 383 on LmdbStore. The fix from pull request 6572 (head `d5dd447c48`) was ported onto this branch, to both branch classes. Afterwards every scenario ended at 400 on all three stores; `GH6568*AdversarialTest` went from 1 failure of 5 to green on NativeStore and LmdbStore; targeted classes green: base 759, memory 146, nativerdf 146, lmdb 197. Allocation was not re-measured after this port.
 
 ## Surprises & Discoveries
 
@@ -157,6 +158,14 @@ To see it working: run the benchmark `TransactionOverheadBenchmark.readOnly` des
 
 - Decision: the coordinated classes are not changed by these fixes.
   Rationale: `AutomaticFlushContentionTest` passes against them when the source supports streaming preflight, which LmdbStore's does, so the frame still provides both protections there. For a coordinated source that declines streaming preflight both problems exist on `main` as well, no store is in that position, and it is outside this pull request.
+  Date/Author: 2026-12-07 / Claude
+
+- Decision: pull request 6572's change to `SailSourceBranch` is applied to both `CoordinatedSailSourceBranch` (verbatim) and the plain `SailSourceBranch` (without the parts that concern suspended writes and frozen flush batches, which the plain class does not have). The three entry points other classes need, `serializableSink`, `establishSerializableBoundary` and `copyValidation`, are declared on `RootBranch`, and `SailDatasetSnapshot` keys its retained histories by `RootBranch`.
+  Rationale: the lost update is not in the coordination protocol. It comes from a transaction's datasets being pinned before its validation sink is registered with the root, which happens on any store behind `SnapshotSailStore`, so NativeStore on the plain branch needs the same fix as LmdbStore on the coordinating one. Going through the interface keeps either class from naming the other.
+  Date/Author: 2026-12-07 / Claude
+
+- Decision: in 6572 each root retains the conflict history in an override of `beginDatasetAcquisition`. Here `SailBranches.rootBranch` installs that override on a coordinated root only, and `SnapshotSailStore.acquireDatasetPair` retains the history itself before it takes the datasets.
+  Rationale: a plain root has no reader admission, so nothing calls that hook on it; the first point at which a plain store can pin a dataset is the acquisition of the pair. A coordinated store may pin its view when admission begins, so there the override has to stay. The one test of 6572 whose fixture pins in `beginDatasetAcquisition` (`serializableSnapshotHistoryPrecedesRawSourceAdmission`) now declares that its sources require coordination, as every other fixture that implements a coordination hook does.
   Date/Author: 2026-12-07 / Claude
 
 ## Outcomes & Retrospective
@@ -461,3 +470,5 @@ Revision note, 2026-12-07 (sixth): recorded the pull request's CI result and the
 Revision note, 2026-12-07 (seventh): recorded the repository owner's decisions to accept Milestone 4 as closed at its gate and to leave the unrelated `slow-tests` failure alone. With these, the plan is complete.
 
 Revision note, 2026-12-07 (eighth): recorded the three findings of the pull request review, corrected the observation they contradict (uncoordinated sources did enter preflight frames, and relied on them for exclusion and for non-blocking ancestor admission), and recorded the fixes and why they take the shape they do.
+
+Revision note, 2026-12-07 (ninth): recorded that issue 6568 was reproduced on this branch and fixed by porting pull request 6572 to both branch classes, and the two decisions that port required.

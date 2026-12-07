@@ -462,13 +462,20 @@ class SailSourceBranch implements RootBranch {
 			}
 		};
 		changeset.setSinkIsolationLevel(level);
-		try {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			lockForPublisher();
 			try {
 				if (closed) {
 					throw new SailException("SailSourceBranch is closed");
 				}
 				pending.add(changeset);
+				if (snapshotAcquisition != null && level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+					SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+					if (snapshot != null) {
+						// Copy under the same guard as registration of publications.
+						snapshot.copyHistoryTo(this, changeset);
+					}
+				}
 			} finally {
 				semaphore.unlock();
 			}
@@ -482,6 +489,43 @@ class SailSourceBranch implements RootBranch {
 			throw admissionFailure;
 		}
 		return changeset;
+	}
+
+	@Override
+	public SailSink serializableSink(IsolationLevel level) {
+		SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+		if (snapshotAcquisition != null && snapshot != null) {
+			lockForPublisher();
+			try {
+				if (closed) {
+					throw new SailException("SailSourceBranch is closed");
+				}
+				Changeset retained = snapshot.claimHistory(this);
+				if (retained != null) {
+					return retained;
+				}
+			} finally {
+				semaphore.unlock();
+			}
+		}
+		return sink(level);
+	}
+
+	/** Called with the paired root acquisition guard held. */
+	@Override
+	public void establishSerializableBoundary(SailDatasetSnapshot snapshot) {
+		snapshot.establishHistoryBoundary(this,
+				statementBufferSource == null ? -1 : statementBufferSource.serializableSnapshotVersion());
+	}
+
+	@Override
+	public void copyValidation(Changeset carrier, SailSink replacement) {
+		semaphore.lock();
+		try {
+			carrier.copyValidationTo(replacement);
+		} finally {
+			semaphore.unlock();
+		}
 	}
 
 	@Override
@@ -552,7 +596,8 @@ class SailSourceBranch implements RootBranch {
 				}
 				generation = snapshotGeneration;
 				if (observe && level.isCompatibleWith(IsolationLevels.SERIALIZABLE) && serializable == null) {
-					serializable = backingSource.sink(level);
+					serializable = backingSource instanceof RootBranch branch ? branch.serializableSink(level)
+							: backingSource.sink(level);
 					serializableIsolationLevel = level;
 				}
 				if (snapshot != null) {
@@ -1411,7 +1456,11 @@ class SailSourceBranch implements RootBranch {
 		releasePreparation(previous);
 		SailSink replacement = backingSource.sink(serializableIsolationLevel);
 		try {
-			carrier.copyValidationTo(replacement);
+			if (backingSource instanceof RootBranch branch) {
+				branch.copyValidation(carrier, replacement);
+			} else {
+				carrier.copyValidationTo(replacement);
+			}
 		} catch (RuntimeException | Error validationFailure) {
 			rethrow(closeResource(validationFailure, replacement));
 		}
@@ -1623,9 +1672,11 @@ class SailSourceBranch implements RootBranch {
 			changes.add(incoming);
 			// Reusable carriers remain pending until close so that intervening publications are still validated.
 			// Publish the exact incoming generation before compression can combine it with any older prefix.
-			for (Changeset other : pending) {
-				if (other != change) {
-					other.prepend(incoming);
+			if (incoming.hasStatementChanges()) {
+				for (Changeset other : pending) {
+					if (other != change) {
+						other.prepend(incoming);
+					}
 				}
 			}
 			compressChanges();

@@ -1867,7 +1867,7 @@ class LmdbSailStore implements SailStore {
 			}
 		}
 
-		private ReadView reservedEpoch(ReadAttemptLease attempt) {
+		private ReadView reservedEpoch(ReadAttemptLease attempt, boolean requireCurrent) {
 			if (attempt == null) {
 				return null;
 			}
@@ -1879,7 +1879,19 @@ class LmdbSailStore implements SailStore {
 				if (attempt.closed || attempt.reservedEpoch == null) {
 					return null;
 				}
-				if (attempt.operationScoped) {
+				if (requireCurrent && !attempt.operationScoped) {
+					// A restarted SERIALIZABLE branch may have registered after the replacement epoch was
+					// reserved. Never expose that epoch if a publication could be missing from its history.
+					long version = publicationVersion;
+					if (attempt.reservedEpoch.capturedPublicationVersion != version || (version & 1L) != 0L
+							|| publicationFinalizing || pendingDictionaryCheckpointGeneration != 0L) {
+						stale = attempt.reservedEpoch;
+						attempt.reservedEpoch = null;
+						reserved = null;
+					} else {
+						reserved = attempt.reservedEpoch.retain();
+					}
+				} else if (attempt.operationScoped) {
 					// A result replay starts a new operation snapshot when its caller resumes. The growth worker
 					// reserves before reopening admission, so a later committed writer may already have superseded
 					// that pair. Transfer this one-use owner reference; nested acquisitions use the admitted view.
@@ -5254,6 +5266,12 @@ class LmdbSailStore implements SailStore {
 		return createReadView(observer, readAttempt);
 	}
 
+	ReadView createTransactionReadView(MapGrowthObserver observer, ReadAttemptLease readAttempt, boolean serializable)
+			throws SailException {
+		ReadView reserved = mapGrowthCoordinator.reservedEpoch(readAttempt, serializable);
+		return reserved == null ? createFreshReadView(observer, readAttempt) : reserved;
+	}
+
 	ReadAttemptLease registerReadAttempt(MapGrowthObserver observer) throws SailException {
 		return mapGrowthCoordinator.registerAttempt(null, Objects.requireNonNull(observer, "observer"));
 	}
@@ -6738,7 +6756,7 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private ReadView createReadView(MapGrowthObserver observer, ReadAttemptLease readAttempt) throws SailException {
-		ReadView reserved = mapGrowthCoordinator.reservedEpoch(readAttempt);
+		ReadView reserved = mapGrowthCoordinator.reservedEpoch(readAttempt, false);
 		return reserved == null ? createFreshReadView(observer, readAttempt) : reserved;
 	}
 
@@ -10356,6 +10374,22 @@ class LmdbSailStore implements SailStore {
 				return new NoneMutationDataset(explicit, writerOwner);
 			}
 			return datasetForReadView(explicit, level);
+		}
+
+		@Override
+		protected long serializableSnapshotVersion() {
+			ReadView view = activeReadView.get();
+			if (view == null) {
+				return -1;
+			}
+			return view.isCurrentForStatistics() ? Long.MAX_VALUE : view.capturedPublicationVersion;
+		}
+
+		@Override
+		protected long serializablePublicationVersion() {
+			long version = publicationVersion;
+			// Only frozen suffixes staged within a physical publication have this certification.
+			return publicationContext.get() != null && (version & 1L) != 0L ? version + 1 : -1;
 		}
 
 		/** Every dataset but a NONE writer's own reads through a pinned pair of native snapshots. */

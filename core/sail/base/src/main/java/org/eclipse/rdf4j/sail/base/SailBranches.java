@@ -12,9 +12,11 @@
 package org.eclipse.rdf4j.sail.base;
 
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevel;
+import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.ModelFactory;
 
 /**
@@ -39,15 +41,32 @@ final class SailBranches {
 	/**
 	 * A long-lived, automatically flushing branch between a store's backing source and its transactions.
 	 *
-	 * @param lock                the guard shared by the roots of one store
-	 * @param snapshotAcquisition acquires this root's dataset as part of a snapshot that spans every root of the store
+	 * @param lock                      the guard shared by the roots of one store
+	 * @param snapshotAcquisition       acquires this root's dataset as part of a snapshot that spans every root of the
+	 *                                  store
+	 * @param retainSerializableHistory registers the store's SERIALIZABLE conflict history in a snapshot. A coordinated
+	 *                                  root runs it when reader admission begins, because a coordinated store may pin
+	 *                                  its view there; a plain root has no reader admission, and the store runs it
+	 *                                  itself before it acquires the datasets
 	 */
 	static RootBranch rootBranch(SailSource backing, ModelFactory modelFactory, ReentrantLock lock,
-			BiFunction<IsolationLevel, Boolean, SailDataset> snapshotAcquisition) {
+			BiFunction<IsolationLevel, Boolean, SailDataset> snapshotAcquisition,
+			BiConsumer<SailDatasetSnapshot, IsolationLevel> retainSerializableHistory) {
 		if (!backing.requiresWriteCoordination()) {
 			return new SailSourceBranch(backing, modelFactory, lock, snapshotAcquisition);
 		}
-		return new CoordinatedSailSourceBranch(backing, modelFactory, lock, snapshotAcquisition);
+		return new CoordinatedSailSourceBranch(backing, modelFactory, lock, snapshotAcquisition) {
+			@Override
+			public SailClosable beginDatasetAcquisition(IsolationLevel level) {
+				if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+					SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+					if (snapshot != null) {
+						retainSerializableHistory.accept(snapshot, level);
+					}
+				}
+				return super.beginDatasetAcquisition(level);
+			}
+		};
 	}
 
 	/**

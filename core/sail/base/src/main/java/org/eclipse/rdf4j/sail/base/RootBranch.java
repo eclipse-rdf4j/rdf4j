@@ -28,4 +28,20 @@ interface RootBranch extends SailSource {
 
 	/** Acquires a dataset that keeps this root's snapshot and buffered changes but registers no observations. */
 	SailDataset datasetWithoutObservations(IsolationLevel level);
+
+	/**
+	 * The sink through which a SERIALIZABLE branch on top of this one validates. For a root this is the conflict
+	 * history that the calling thread's {@link SailDatasetSnapshot} retained before its datasets were admitted, when
+	 * there is one to claim; otherwise an ordinary sink.
+	 */
+	SailSink serializableSink(IsolationLevel level) throws SailException;
+
+	/**
+	 * Drops from the conflict history retained in {@code snapshot} what the datasets just admitted already contain.
+	 * Called with the guard held that the roots of one store share.
+	 */
+	void establishSerializableBoundary(SailDatasetSnapshot snapshot);
+
+	/** Copies a validation carrier's observations and history to its replacement, under this branch's guard. */
+	void copyValidation(Changeset carrier, SailSink replacement);
 }
