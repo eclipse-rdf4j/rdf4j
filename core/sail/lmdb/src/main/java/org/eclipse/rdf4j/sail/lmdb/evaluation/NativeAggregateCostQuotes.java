@@ -624,6 +624,23 @@ final class NativeAggregateCostQuotes {
 					withoutOwnedTotals(workEvidence, changed));
 		}
 
+		LmdbNativeCostVector reread(int columns, double opens, LmdbNativeWork.RowBounds bounds) {
+			long fittingRows = NativeLazyResultReplay.residentCapacity()
+					/ NativeLazyResultReplay.minimumRetainedBytes(columns);
+			// Every later opener visits the already-published rows. Each visit may read encoded cells from
+			// disk, but an in-memory replay still pays for cursor traversal and adapting the replayed row.
+			LmdbNativeCostVector reader = LmdbNativeCostVector.builder()
+					.add(INTERPRETED_ROW, lowRows, rows, highRows)
+					.add(REPLAY_READ_CELL,
+							lowRows > fittingRows ? multiply(lowRows, columns) : 0D,
+							rows > fittingRows ? multiply(rows, columns) : 0D,
+							LmdbNativeCostVector.upperMultiply(highRows, columns))
+					.build();
+			return LmdbNativeCostVectors.repeated(reader, Math.max(0D, opens - 1D),
+					new LmdbNativeWork.RowBounds(Math.max(0D, bounds.low() - 1D),
+							Math.max(0D, bounds.high() - 1D)));
+		}
+
 		Input filtered(LmdbNativeCostVector perInput) {
 			LmdbNativeCostVector work = LmdbNativeCostVectors.repeated(perInput, rows,
 					new LmdbNativeWork.RowBounds(lowRows, highRows));
