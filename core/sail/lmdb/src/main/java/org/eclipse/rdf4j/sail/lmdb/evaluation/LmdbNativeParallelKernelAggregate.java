@@ -531,6 +531,12 @@ final class LmdbNativeParallelKernelAggregate {
 						rootNodeDomainIntersection, rootScan,
 						partitionPlan, domains, rootKeys, scanPartitions, sources, threads, row, emitter, workerFactory,
 						workerExecutor);
+			} catch (LmdbNativeKernelPartitions.ParallelKernelDecline decline) {
+				if (decline.memoryRefusal && realFailureInControlGraph(decline) == null) {
+					return debugDecline(explainTarget, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+				}
+				primaryFailure = decline;
+				throw decline;
 			} catch (RuntimeException | Error problem) {
 				primaryFailure = problem;
 				throw problem;
@@ -740,7 +746,7 @@ final class LmdbNativeParallelKernelAggregate {
 			workerFailures.add(parentCancellation(row, emitter, interrupted));
 			Throwable firstProblem = workerFailures.selected();
 			if (firstProblem != null) {
-				return recoverOrRethrow(firstProblem);
+				return recoverOrRethrow(firstProblem, explainTarget);
 			}
 			telemetry.beginMerge();
 			mergeMemory = PartialMemory.open(row.memoryScope, 0, 0);
@@ -805,10 +811,7 @@ final class LmdbNativeParallelKernelAggregate {
 				primaryFailure = realFailure;
 				throwFailure(realFailure);
 			}
-			if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
-				System.err.println("[ir-aggregate-parallel] fallback: " + decline);
-			}
-			return null;
+			return reportMemoryDecline(explainTarget, decline);
 		} catch (RuntimeException | Error problem) {
 			primaryFailure = problem;
 			throw problem;
@@ -1150,7 +1153,7 @@ final class LmdbNativeParallelKernelAggregate {
 					primaryFailure = realFailure;
 					throwFailure(realFailure);
 				}
-				return null;
+				return reportMemoryDecline(emitter.explainTarget, decline);
 			}
 			if (orderedInput != null) {
 				orderedCollector = new OrderedCollector(orderedInput, (Aggregate) lowered.kernel.terminal, row,
@@ -1238,7 +1241,7 @@ final class LmdbNativeParallelKernelAggregate {
 			workerFailures.add(parentCancellation(row, emitter, interrupted));
 			Throwable firstProblem = workerFailures.selected();
 			if (firstProblem != null) {
-				return recoverOrRethrow(firstProblem);
+				return recoverOrRethrow(firstProblem, emitter.explainTarget);
 			}
 			telemetry.beginMerge();
 			if (orderedCollector != null) {
@@ -1312,10 +1315,7 @@ final class LmdbNativeParallelKernelAggregate {
 					primaryFailure = realFailure;
 					throwFailure(realFailure);
 				}
-				if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
-					System.err.println("[ir-aggregate-parallel] fallback: " + decline);
-				}
-				return null;
+				return reportMemoryDecline(emitter.explainTarget, decline);
 			}
 			int groupLength = layout.groupEngineSlots.length;
 			if (total.isEmpty() && groupLength == 0) {
@@ -2076,6 +2076,10 @@ final class LmdbNativeParallelKernelAggregate {
 	 * programming error reaches the caller after all workers have joined.
 	 */
 	static List<BindingSet> recoverOrRethrow(Throwable problem) {
+		return recoverOrRethrow(problem, null);
+	}
+
+	private static List<BindingSet> recoverOrRethrow(Throwable problem, TupleExpr explainTarget) {
 		LmdbNativeJaninoCodegen.rethrowValidationFailure(problem);
 		// Control signals can carry a real cleanup failure in their suppressed chain. A normal worker failure may
 		// itself
@@ -2095,13 +2099,22 @@ final class LmdbNativeParallelKernelAggregate {
 			}
 		}
 		if (isParallelDecline(problem) || EncounterOrderFallback.find(problem) != null) {
-			if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
-				System.err.println("[ir-aggregate-parallel] fallback: " + problem);
-			}
-			return null;
+			return reportMemoryDecline(explainTarget, problem);
 		}
 		throwFailure(problem);
 		throw new AssertionError("parallel failure did not throw");
+	}
+
+	private static List<BindingSet> reportMemoryDecline(TupleExpr explainTarget, Throwable problem) {
+		var declined = causeOf(problem, LmdbNativeKernelPartitions.ParallelKernelDecline.class);
+		if (EncounterOrderFallback.find(problem) == null && (declined != null && declined.memoryRefusal
+				|| causeOf(problem, KernelRuntime.AllocationDeniedException.class) != null)) {
+			return debugDecline(explainTarget, LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+		}
+		if (Boolean.getBoolean("rdf4j.lmdb.janinoCodegen.debug")) {
+			System.err.println("[ir-aggregate-parallel] fallback: " + problem);
+		}
+		return null;
 	}
 
 	private static boolean isParallelDecline(Throwable problem) {
@@ -2535,7 +2548,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		long retained = AggContext.ownedValueBytes(candidate);
 		if (retained < 0L) {
-			throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-sample-value-memory");
+			throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-sample-value-memory");
 		}
 		memory.reserve(retained);
 		partial.samples[output] = candidate;
@@ -2965,23 +2978,23 @@ final class LmdbNativeParallelKernelAggregate {
 			fixed = add(fixed, add(arrayBytes(bufferElements, Long.BYTES), arrayBytes(slotCount, 32L)));
 			LmdbQueryMemoryManager.Reservation reservation = ledger.reserve(fixed, null);
 			if (reservation == null) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-budget");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-budget");
 			}
 			return new PartialMemory(reservation);
 		}
 
 		void retainGroup(LongsKey key, int outputCount) {
 			if (key == null || outputCount < 0 || groupCount == Integer.MAX_VALUE) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
 			if (key.valueBytes < 0L) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-key-value-memory");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-key-value-memory");
 			}
 			int needed = groupCount + 1;
 			int desired = mapCapacity == 0 ? 16 : mapCapacity;
 			while (needed > desired - (desired >> 2)) {
 				if (desired >= 1 << 30) {
-					throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+					throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 				}
 				desired <<= 1;
 			}
@@ -2995,7 +3008,7 @@ final class LmdbNativeParallelKernelAggregate {
 
 		KernelRuntime.LongHashSet newDistinctSet(int expected, KernelHooks semantics) {
 			if (expected < 0 || closed) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
 			KernelRuntime.LongHashSet set = new KernelRuntime.LongHashSet(expected, semantics, this);
 			try {
@@ -3023,7 +3036,7 @@ final class LmdbNativeParallelKernelAggregate {
 					desired = DISTINCT_REGISTRY_INITIAL_CAPACITY;
 				} else {
 					if (currentCapacity > Integer.MAX_VALUE / 2) {
-						throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+						throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 					}
 					desired = currentCapacity << 1;
 				}
@@ -3059,7 +3072,7 @@ final class LmdbNativeParallelKernelAggregate {
 			long previousBytes = partial.sumBytes[out];
 			long replacementBytes = AggContext.ownedValueBytes(value);
 			if (replacementBytes < 0L) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-numeric-value-memory");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-numeric-value-memory");
 			}
 			long additionalBytes = replacementBytes > previousBytes ? replacementBytes - previousBytes : 0L;
 			if (additionalBytes > 0L) {
@@ -3094,7 +3107,7 @@ final class LmdbNativeParallelKernelAggregate {
 		@Override
 		public void reserve(long bytes) {
 			if (!tryReserve(bytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-budget");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-budget");
 			}
 		}
 
@@ -3139,21 +3152,21 @@ final class LmdbNativeParallelKernelAggregate {
 		private static long arrayBytes(long elements, long elementBytes) {
 			if (elements < 0L || elementBytes < 0L
 					|| elements > (Long.MAX_VALUE - ARRAY_HEADER_BYTES) / Math.max(1L, elementBytes)) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
 			return ARRAY_HEADER_BYTES + elements * elementBytes;
 		}
 
 		private static int bufferLength(int stride) {
 			if (stride < 0 || (long) stride > Integer.MAX_VALUE / FILL_ROWS) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
 			return stride * FILL_ROWS;
 		}
 
 		private static long add(long left, long right) {
 			if (right > 0L && left > Long.MAX_VALUE - right) {
-				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-overflow");
+				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 			}
 			return left + right;
 		}

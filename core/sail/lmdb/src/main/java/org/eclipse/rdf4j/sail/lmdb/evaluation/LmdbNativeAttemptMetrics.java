@@ -91,6 +91,7 @@ public final class LmdbNativeAttemptMetrics {
 	 */
 	static final String PATH_IR_KERNEL_PARALLEL = "irKernelParallel";
 	static final String PATH_IR_AGGREGATE_PARALLEL = "irAggregateParallel";
+	static final String AGGREGATE_MEMORY_REFUSAL = "aggregate-memory-budget";
 	static final String PATH_IR_KERNEL_PARALLEL_INTERPRETED = "irKernelParallelInterpreted";
 	static final String PATH_IR_AGGREGATE_PARALLEL_INTERPRETED = "irAggregateParallelInterpreted";
 	static final String PATH_IR_KERNEL_DISTINCT_PARALLEL = "irKernelDistinctParallel";
@@ -246,6 +247,32 @@ public final class LmdbNativeAttemptMetrics {
 	private static final ThreadLocal<Map<String, String>> DECLINE_CAPTURE = new ThreadLocal<>();
 	private static final ThreadLocal<DeclineRoute> DECLINE_ROUTE = new ThreadLocal<>();
 
+	private static final ThreadLocal<GroupMemoryRefusal> GROUP_MEMORY_CAPTURE = new ThreadLocal<>();
+
+	/** Captures a clean memory refusal from this exact operator and strategy for one opener. */
+	static final class GroupMemoryRefusal implements AutoCloseable {
+		private final TupleExpr target;
+		private final String strategy;
+		private final GroupMemoryRefusal previous;
+		boolean declined;
+
+		GroupMemoryRefusal(TupleExpr target, String strategy) {
+			this.target = target;
+			this.strategy = strategy;
+			this.previous = GROUP_MEMORY_CAPTURE.get();
+			GROUP_MEMORY_CAPTURE.set(this);
+		}
+
+		@Override
+		public void close() {
+			if (previous == null) {
+				GROUP_MEMORY_CAPTURE.remove();
+			} else {
+				GROUP_MEMORY_CAPTURE.set(previous);
+			}
+		}
+	}
+
 	private record DeclineRoute(String implementation, String selected) {
 	}
 
@@ -283,6 +310,12 @@ public final class LmdbNativeAttemptMetrics {
 		DeclineRoute route = DECLINE_ROUTE.get();
 		if (route != null && route.implementation.equals(strategy)) {
 			strategy = route.selected;
+		}
+		if (AGGREGATE_MEMORY_REFUSAL.equals(reason)) {
+			GroupMemoryRefusal memory = GROUP_MEMORY_CAPTURE.get();
+			if (memory != null && target == memory.target && memory.strategy.equals(strategy)) {
+				memory.declined = true;
+			}
 		}
 		Map<String, String> capture = DECLINE_CAPTURE.get();
 		if (LmdbNativeStrategyPreview.active()) {
