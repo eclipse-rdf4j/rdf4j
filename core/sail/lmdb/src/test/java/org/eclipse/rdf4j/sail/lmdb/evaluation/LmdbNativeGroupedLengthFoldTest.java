@@ -31,10 +31,17 @@ import java.util.OptionalLong;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.vocabulary.FN;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
+import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
-import org.eclipse.rdf4j.query.algebra.SingletonSet;
+import org.eclipse.rdf4j.query.algebra.GroupConcat;
+import org.eclipse.rdf4j.query.algebra.GroupElem;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.Sum;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
@@ -104,6 +111,125 @@ class LmdbNativeGroupedLengthFoldTest {
 			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
 			assertThat(total(evaluate(connection, QUERY, false))).isEqualTo(9L);
 			assertThat(phases(connection, QUERY)).contains(FOLD, WEIGHTED).doesNotContain("spill");
+		}
+	}
+
+	@Test
+	void mixedReducersShareOneExactGroupedStatementFold() throws IOException {
+		try (var connection = repository.getConnection()) {
+			addUnicodeGroups(connection);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT (SUM(?size) AS ?total) (AVG(?size) AS ?average) (SUM(?size2) AS ?secondTotal)
+					       (SUM(?perGroup) AS ?rows) (AVG(?perGroup) AS ?perGroupAverage)
+					       (COUNT(?perGroup) AS ?boundGroups) (COUNT(*) AS ?groups) (COUNT(DISTINCT ?key) AS ?keys)
+					       (COUNT(DISTINCT *) AS ?mappings) (SUM(?keysPerGroup) AS ?keyTotal) {
+					  { SELECT ?key (?length AS ?size) ?size2 ?perGroup ?keysPerGroup {
+					    { SELECT ?key (STRLEN(GROUP_CONCAT(?value; SEPARATOR="😀|")) AS ?length)
+					             (STRLEN(GROUP_CONCAT(?value; SEPARATOR="-")) AS ?size2)
+					             (COUNT(*) AS ?perGroup) (COUNT(DISTINCT ?key) AS ?keysPerGroup) {
+					        ?key <%s> ?value
+					      } GROUP BY ?key }
+					  } }
+					}
+					""".formatted(PREDICATE);
+			var expected = evaluate(connection, query, false).getFirst();
+			assertThat(((Literal) expected.getValue("total")).longValue()).isEqualTo(9L);
+			assertThat(((Literal) expected.getValue("average")).decimalValue()).isEqualByComparingTo("4.5");
+			assertThat(((Literal) expected.getValue("secondTotal")).longValue()).isEqualTo(7L);
+			assertThat(((Literal) expected.getValue("rows")).longValue()).isEqualTo(4L);
+			assertThat(phases(connection, query)).containsOnlyOnce(FOLD, WEIGHTED).doesNotContain("spill");
+		}
+	}
+
+	@Test
+	void equivalentUnionArmsShareOneScanButPreserveBagMultiplicity() throws IOException {
+		try (var connection = repository.getConnection()) {
+			addUnicodeGroups(connection);
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String arm = """
+					{ SELECT ?key (STRLEN(GROUP_CONCAT(?value; SEPARATOR="😀|")) AS ?length) {
+					    ?key <%s> ?value
+					  } GROUP BY ?key }
+					""".formatted(PREDICATE);
+			String aliased = "{ SELECT (?other AS ?key) ?length { " + arm.replace("?key", "?other") + " } }";
+			String query = "SELECT (SUM(?length) AS ?total) (AVG(?length) AS ?average)"
+					+ " (COUNT(*) AS ?rows) (COUNT(DISTINCT ?key) AS ?keys) (COUNT(DISTINCT *) AS ?mappings) { "
+					+ arm + " UNION { " + aliased + " UNION " + arm + " } }";
+			var expected = evaluate(connection, query, false).getFirst();
+			assertThat(((Literal) expected.getValue("total")).longValue()).isEqualTo(27L);
+			assertThat(((Literal) expected.getValue("rows")).longValue()).isEqualTo(6L);
+			assertThat(((Literal) expected.getValue("keys")).longValue()).isEqualTo(2L);
+			assertThat(((Literal) expected.getValue("mappings")).longValue()).isEqualTo(2L);
+			assertThat(phases(connection, query)).containsOnlyOnce(FOLD, WEIGHTED);
+		}
+	}
+
+	@Test
+	void unionScopesOnlyCombineDistinctMappingsWithKnownIdentity() throws IOException {
+		try (var connection = repository.getConnection()) {
+			addUnicodeGroups(connection);
+			var factory = connection.getValueFactory();
+			String otherPredicate = "urn:group-length:other-predicate";
+			connection.add(factory.createIRI("urn:group-length:first"), factory.createIRI(otherPredicate),
+					factory.createLiteral("abcd"));
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String arm = """
+					{ SELECT ?key (STRLEN(GROUP_CONCAT(?value; SEPARATOR="😀|")) AS ?length) {
+					    ?key <%s> ?value
+					  } GROUP BY ?key }
+					""".formatted(PREDICATE);
+			String disjoint = "{ SELECT ?key (?key AS ?extra) ?length { "
+					+ arm.replace(PREDICATE, otherPredicate) + " } }";
+			String query = "SELECT (SUM(?length) AS ?total) (COUNT(DISTINCT *) AS ?mappings) { "
+					+ arm + " UNION " + disjoint + " }";
+			var expected = evaluate(connection, query, false).getFirst();
+			assertThat(((Literal) expected.getValue("total")).longValue()).isEqualTo(13L);
+			assertThat(((Literal) expected.getValue("mappings")).longValue()).isEqualTo(3L);
+			assertThat(phases(connection, query).stream().filter(FOLD::equals).count()).isEqualTo(2L);
+			assertThat(phases(connection, query.replace("DISTINCT *", "DISTINCT ?key"))).doesNotContain(FOLD);
+			assertThat(phases(connection, query.replace("(?key AS ?extra) ", ""))).doesNotContain(FOLD);
+		}
+	}
+
+	@Test
+	void datasetRestrictedFoldCountsOnlyVisibleRowsAndUsesIntegerZeroOnEmpty() throws IOException {
+		try (var connection = repository.getConnection()) {
+			addUnicodeGroups(connection);
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI(PREDICATE);
+			var first = factory.createIRI("urn:group-length:first");
+			var graph = factory.createIRI("urn:group-length:chosen");
+			var empty = factory.createIRI("urn:group-length:without-members");
+			connection.begin();
+			connection.add(first, predicate, factory.createLiteral("a😀"), graph);
+			connection.add(first, predicate, factory.createLiteral(""), graph);
+			connection.add(first, factory.createIRI("urn:group-length:other-predicate"), factory.createLiteral(""),
+					empty);
+			connection.commit();
+			assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			String query = """
+					SELECT (AVG(STRLEN(?joined)) AS ?average) (AVG(?size) AS ?averageSize)
+					       (SUM(?size) AS ?total) (COUNT(STRLEN(?joined)) AS ?groups)
+					FROM <urn:group-length:chosen> {
+					  { SELECT (COUNT(*) AS ?size) (GROUP_CONCAT(?value; SEPARATOR="😀|") AS ?joined) {
+					      ?key <%s> ?value
+					    } GROUP BY ?key }
+					}
+					""".formatted(PREDICATE);
+			var scoped = evaluate(connection, query, false).getFirst();
+			assertThat(((Literal) scoped.getValue("average")).decimalValue()).isEqualByComparingTo("4");
+			assertThat(((Literal) scoped.getValue("averageSize")).decimalValue()).isEqualByComparingTo("2");
+			assertThat(((Literal) scoped.getValue("total")).longValue()).isEqualTo(2L);
+			assertThat(phases(connection, query)).containsOnlyOnce(FOLD).doesNotContain(WEIGHTED);
+			String noGroups = query.replace(graph.stringValue(), empty.stringValue());
+			for (var binding : evaluate(connection, noGroups, false).getFirst()) {
+				assertThat((Literal) binding.getValue()).satisfies(value -> {
+					assertThat(value.getDatatype()).isEqualTo(XSD.INTEGER);
+					assertThat(value.longValue()).isZero();
+				});
+			}
+			phases(connection, noGroups);
 		}
 	}
 
@@ -226,10 +352,16 @@ class LmdbNativeGroupedLengthFoldTest {
 		assertThat(KernelQueryCancelledException.INSTANCE.getSuppressed()).isEmpty();
 	}
 
-	private static LmdbNativeGroupedLengthFold lengthFold() {
-		var plane = new LmdbNativeGroupedFold.Plane(SimpleValueFactory.getInstance().createIRI(PREDICATE), true);
-		return new LmdbNativeGroupedLengthFold(new Group(new SingletonSet()), "total", plane,
-				ContextConstraint.UNRESTRICTED, 1);
+	private static NativeAggregateAlternative lengthFold() {
+		var predicate = SimpleValueFactory.getInstance().createIRI(PREDICATE);
+		var pattern = new StatementPattern(Var.of("key"), Var.of("predicate", predicate), Var.of("value"));
+		var grouped = new Group(pattern, List.of("key"),
+				List.of(new GroupElem("cat", new GroupConcat(Var.of("value")))));
+		var length = new FunctionCall(FN.STRING_LENGTH.stringValue(), Var.of("cat"));
+		var outer = new Group(grouped, List.of(), List.of(new GroupElem("total", new Sum(length))));
+		return (NativeAggregateAlternative) LmdbNativeGroupedFold
+				.tryCreate(outer, ignored -> ContextConstraint.UNRESTRICTED)
+				.step();
 	}
 
 	private static RowState exactCountedRuns(boolean immutableIncoming) throws IOException {

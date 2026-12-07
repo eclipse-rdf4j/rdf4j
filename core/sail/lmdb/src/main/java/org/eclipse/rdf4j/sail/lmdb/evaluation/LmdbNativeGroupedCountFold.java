@@ -12,47 +12,40 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import java.io.IOException;
-import java.util.OptionalLong;
+import java.math.BigInteger;
 
-import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.SingletonIteration;
-import org.eclipse.rdf4j.query.BindingSet;
-import org.eclipse.rdf4j.query.QueryEvaluationException;
-import org.eclipse.rdf4j.query.algebra.Group;
-import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Demand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Plane;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.PreparedScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.ScopeReader;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Summary;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.PreparedPredicateCount;
 
-/** Counts the complete partition's rows or its nonempty groups using exact metadata from the read snapshot. */
-final class LmdbNativeGroupedCountFold implements NativeAggregateAlternative.PreparedOnly {
+/** Counts a complete partition's rows, nonempty groups, or both using metadata from the exact read snapshot. */
+final class LmdbNativeGroupedCountFold {
 	static final String PATH = "groupedCountFold";
 	private static final String PHASE = "adjacency-group-count-fold";
 
-	private final Group target;
-	private final String output;
-	private final LmdbNativeGroupedFold.Plane plane;
-	private final boolean countGroups;
-
-	LmdbNativeGroupedCountFold(Group target, String output, LmdbNativeGroupedFold.Plane plane, boolean countGroups) {
-		this.target = target;
-		this.output = output;
-		this.plane = plane;
-		this.countGroups = countGroups;
+	private LmdbNativeGroupedCountFold() {
 	}
 
-	@Override
-	public Prepared prepare(RowState row) {
-		long predicate = plane.predicateId(row);
-		if (predicate <= 0L) {
+	static PreparedScope empty() {
+		return new Recipe(false, -1L, null, 0D, 0D, 0D);
+	}
+
+	static PreparedScope prepare(RowState row, long predicate, Plane plane, Demand demand) {
+		boolean outgoing = plane.groupBySubject();
+		long groups = demand.groups() ? row.source.adjacencyKeyDomainCardinality(predicate, outgoing).orElse(-1L)
+				: -1L;
+		if (demand.groups() && groups < 0L) {
 			return null;
 		}
-		if (countGroups) {
-			OptionalLong count = row.source.adjacencyKeyDomainCardinality(predicate, plane.groupBySubject());
-			return count.isEmpty() ? null : new Recipe(row, 1D, 1D, 1D, () -> {
-				LmdbPrefixRunPlan.recordDirectionalMetadataCount(plane.groupBySubject());
-				return count;
-			});
+		double groupLookup = demand.groups() ? 1D : 0D;
+		if (!demand.rows()) {
+			return new Recipe(outgoing, groups, null, groupLookup, groupLookup, groupLookup);
 		}
-		NativeLmdbQuerySource.PreparedPredicateCount count = row.source.prepareExactPredicateCount(predicate);
+		PreparedPredicateCount count = row.source.prepareExactPredicateCount(predicate);
 		if (count == null || count.metadataLookups().isEmpty()) {
 			return null;
 		}
@@ -60,84 +53,46 @@ final class LmdbNativeGroupedCountFold implements NativeAggregateAlternative.Pre
 		double expected = count.workUnits();
 		double high = count.workUnitsHigh();
 		return low >= 0D && expected >= low && high >= expected && Double.isFinite(high)
-				? new Recipe(row, low, expected, high, count::execute)
+				? new Recipe(outgoing, groups, count, low + groupLookup, expected + groupLookup, high + groupLookup)
 				: null;
 	}
 
-	@FunctionalInterface
-	private interface ExactCount {
-		OptionalLong execute() throws IOException;
-	}
-
-	private final class Recipe implements Prepared {
-		private final RowState row;
-		private final double low;
-		private final double expected;
-		private final double high;
-		private final ExactCount read;
-
-		Recipe(RowState row, double low, double expected, double high, ExactCount read) {
-			this.row = row;
-			this.low = low;
-			this.expected = expected;
-			this.high = high;
-			this.read = read;
-		}
-
+	private record Recipe(boolean outgoing, long groups, PreparedPredicateCount count, double low, double expected,
+			double high) implements PreparedScope {
 		@Override
 		public LmdbNativeWork estimateWork() {
 			return LmdbNativeWork.between(low, high);
 		}
 
 		@Override
-		public NativeAggregatePhysicalPlan.Retention retention() {
-			return NativeAggregatePhysicalPlan.Retention.STREAMING;
-		}
-
-		@Override
-		public NativeAggregatePhysicalPlan.Work quote(RowState request) {
-			if (request != row) {
-				return null;
-			}
-			LmdbNativeCostVector metadata = LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.INDEX_SEEK,
-					low, expected, high);
-			return new NativeAggregatePhysicalPlan.Work(
-					new NativeAggregateCostQuotes.Input(0D, 0D, 0D, 0D, 0D), metadata);
-		}
-
-		@Override
-		public NativeAggregatePhysicalPlan.ColdAnchor coldAnchor(RowState request,
-				NativeAggregatePhysicalPlan.Work work) {
-			return request != row || work == null ? null
-					: new NativeAggregatePhysicalPlan.ColdAnchor(
-							"snapshot metadata counts the complete grouped relation at the required grain",
-							"one scalar result with no intermediate group mappings or payload decodes");
+		public LmdbNativeCostVector costs() {
+			return LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.INDEX_SEEK, low, expected, high);
 		}
 
 		@Override
 		public String properties() {
-			return "GROUPED_COUNT_FOLD[grain=" + (countGroups ? "GROUP_KEYS" : "STATEMENT_ROWS") + ", output=SCALAR]";
+			String grain = groups < 0L ? count == null ? "EMPTY" : "STATEMENT_ROWS"
+					: count == null ? "GROUP_KEYS" : "GROUP_KEYS_AND_STATEMENT_ROWS";
+			return "GROUPED_COUNT_FOLD[grain=" + grain + ", output=SCALAR]";
 		}
 
 		@Override
-		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
-			if (!LmdbNativeGroupedFold.sameInvocation(row, bindings, owner)) {
-				return NativeAggregateAlternative.decline(target, PATH, "Native scalar invocation changed");
-			}
-			try (var phase = NativeExecutionPhaseEvent.startNested(PHASE, owner)) {
+		public ScopeReader open(NativeCancellationToken cancellation) throws IOException {
+			try (var phase = NativeExecutionPhaseEvent.startNested(PHASE, cancellation)) {
 				LmdbNativeProbeDeadline.poll(0);
-				OptionalLong count = read.execute();
-				owner.check();
+				long rows = count == null ? 0L : count.execute().orElse(-1L);
+				cancellation.check();
 				LmdbNativeProbeDeadline.poll(0);
-				if (count.isEmpty()) {
-					return NativeAggregateAlternative.decline(target, PATH, "Exact grouped cardinality unavailable");
+				if (rows < 0L) {
+					return null;
 				}
-				var binding = new QueryBindingSet(1);
-				binding.addBinding(output, AggContext.integerLiteral(count.getAsLong()));
+				if (groups >= 0L) {
+					LmdbPrefixRunPlan.recordDirectionalMetadataCount(outgoing);
+				}
+				var summary = count == null && groups < 0L ? Summary.EMPTY
+						: new Summary(Math.max(groups, 0L), rows, BigInteger.ZERO);
 				phase.complete();
-				return new SingletonIteration<>(binding);
-			} catch (IOException e) {
-				throw new QueryEvaluationException(e);
+				return ignored -> summary;
 			}
 		}
 	}

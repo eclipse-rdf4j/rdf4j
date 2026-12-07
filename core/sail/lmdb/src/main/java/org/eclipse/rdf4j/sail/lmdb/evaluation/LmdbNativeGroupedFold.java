@@ -13,15 +13,28 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
+import java.io.IOException;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.vocabulary.FN;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.Avg;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
@@ -34,18 +47,43 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElem;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
+import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
-/** Proves that an exhaustive scalar aggregate can consume one grouped statement relation directly. */
-final class LmdbNativeGroupedFold {
-	private enum Column {
+/** Exhaustive scalar reductions over proved grouped statement relations. */
+final class LmdbNativeGroupedFold implements NativeAggregateAlternative.PreparedOnly {
+	private enum ColumnKind {
 		KEY,
 		CONCAT,
 		LENGTH,
-		ROW_COUNT,
-		GROUP_COUNT
+		ROWS,
+		ONE
+	}
+
+	private record Column(ColumnKind kind, int separatorLength) {
+		static final Column KEY = new Column(ColumnKind.KEY, 0);
+		static final Column ROWS = new Column(ColumnKind.ROWS, 0);
+		static final Column ONE = new Column(ColumnKind.ONE, 0);
+
+		boolean numeric() {
+			return kind == ColumnKind.LENGTH || kind == ColumnKind.ROWS || kind == ColumnKind.ONE;
+		}
+
+		void add(NativeExactIntegerSum sum, Summary summary) {
+			switch (kind) {
+			case LENGTH -> {
+				sum.add(summary.codePoints());
+				sum.addProduct(separatorLength, summary.rows() - summary.groups());
+			}
+			case ROWS -> sum.add(summary.rows());
+			case ONE -> sum.add(summary.groups());
+			default -> throw new AssertionError(kind);
+			}
+		}
 	}
 
 	record Plane(IRI predicate, boolean groupBySubject) {
@@ -59,139 +97,236 @@ final class LmdbNativeGroupedFold {
 		}
 	}
 
-	private record Input(Plane plane, StatementPattern pattern, GroupElem reduction, Map<String, Column> columns) {
-		Input withColumns(Map<String, Column> newColumns) {
-			return new Input(plane, pattern, reduction, newColumns);
+	private record Scope(Plane plane, List<Long> contexts) {
+		long[] contextIds() {
+			return contexts == null ? null : contexts.stream().mapToLong(Long::longValue).toArray();
 		}
 	}
 
-	private LmdbNativeGroupedFold() {
+	record Demand(boolean groups, boolean rows, boolean length) {
+		Demand plus(Demand other) {
+			return new Demand(groups || other.groups, rows || other.rows, length || other.length);
+		}
+	}
+
+	record Summary(long groups, long rows, BigInteger codePoints) {
+		static final Summary EMPTY = new Summary(0L, 0L, BigInteger.ZERO);
+	}
+
+	interface PreparedScope {
+		LmdbNativeWork estimateWork();
+
+		LmdbNativeCostVector costs();
+
+		String properties();
+
+		ScopeReader open(NativeCancellationToken cancellation) throws IOException;
+	}
+
+	@FunctionalInterface
+	interface ScopeReader extends AutoCloseable {
+		Summary read(NativeCancellationToken cancellation) throws IOException;
+
+		@Override
+		default void close() {
+		}
+	}
+
+	private record Input(Plane plane, StatementPattern pattern, Map<String, GroupElem> definitions,
+			Map<String, Column> columns) {
+	}
+
+	private record Arm(Scope scope, Map<String, Column> columns) {
+	}
+
+	private record Term(Scope scope, Column column) {
+	}
+
+	private record Lane(String name, AggKind kind, List<Term> terms) {
+	}
+
+	private final Group target;
+	private final List<Lane> lanes;
+	private final Map<Scope, Demand> demands;
+	private final String path;
+
+	private LmdbNativeGroupedFold(Group target, List<Lane> lanes) {
+		this.target = target;
+		this.lanes = List.copyOf(lanes);
+		this.demands = new LinkedHashMap<>();
+		boolean length = false;
+		for (Lane lane : lanes) {
+			for (Term term : lane.terms) {
+				ColumnKind kind = term.column.kind;
+				Demand need = new Demand(kind != ColumnKind.ROWS || lane.kind == AggKind.AVG,
+						kind != ColumnKind.ONE, kind == ColumnKind.LENGTH);
+				demands.merge(term.scope, need, Demand::plus);
+				length |= need.length;
+			}
+		}
+		path = length ? LmdbNativeGroupedLengthFold.PATH : LmdbNativeGroupedCountFold.PATH;
 	}
 
 	static NativeGroupStep.Alternative tryCreate(Group outer, Function<StatementPattern, ContextConstraint> contexts) {
-		if (!outer.getGroupBindingNames().isEmpty() || outer.getGroupElements().size() != 1) {
+		if (!outer.getGroupBindingNames().isEmpty() || outer.getGroupElements().isEmpty()) {
 			return null;
 		}
-		GroupElem result = outer.getGroupElements().getFirst();
-		Class<?> operator = result.getOperator().getClass();
-		if (operator != Sum.class && operator != Count.class) {
+		List<Input> inputs = new ArrayList<>();
+		if (!inputs(outer.getArg(), inputs)) {
 			return null;
 		}
-		Input input = input(outer.getArg());
-		if (input == null) {
-			return null;
-		}
-		Column contribution = contribution(result, input);
-		if (contribution == null) {
-			return null;
-		}
-		ContextConstraint context = contexts.apply(input.pattern);
-		if (contribution == Column.LENGTH) {
-			return lengthFold(outer, result, input, context);
-		}
-		if (context.isFixed()) {
-			// The root-domain and predicate-total statistics refer to the whole plane.
-			return null;
-		}
-		return new NativeGroupStep.Alternative(new LmdbNativeGroupedCountFold(outer, result.getName(), input.plane,
-				contribution == Column.GROUP_COUNT), LmdbNativeGroupedCountFold.PATH);
-	}
-
-	private static Column contribution(GroupElem result, Input input) {
-		if (result.getOperator() instanceof Sum sum && !sum.isDistinct()) {
-			Column column = column(sum.getArg(), input.columns);
-			return column == Column.LENGTH || column == Column.ROW_COUNT || column == Column.GROUP_COUNT
-					? column
-					: null;
-		}
-		if (!(result.getOperator() instanceof Count count)
-				|| input.reduction != null && input.reduction.getOperator() instanceof GroupConcat) {
-			return null;
-		}
-		Column argument = column(count.getArg(), input.columns);
-		boolean assured = count.getArg() == null || argument == Column.KEY || argument == Column.ROW_COUNT
-				|| argument == Column.GROUP_COUNT;
-		boolean distinctGroups = argument == Column.KEY
-				|| count.getArg() == null && input.columns.containsValue(Column.KEY);
-		return assured && (!count.isDistinct() || distinctGroups) ? Column.GROUP_COUNT : null;
-	}
-
-	private static NativeGroupStep.Alternative lengthFold(Group outer, GroupElem result, Input input,
-			ContextConstraint context) {
-		GroupConcat concat = (GroupConcat) input.reduction.getOperator();
-		String separator = LmdbNativeAggregatePlannerBase.groupConcatSeparator(concat);
-		if (separator == null || separator.isEmpty() || Character.isLowSurrogate(separator.charAt(0))
-				|| Character.isHighSurrogate(separator.charAt(separator.length() - 1))) {
-			// A separating code unit prevents code points from forming across adjacent variable-width terms.
-			return null;
-		}
-		if (context.isEmpty() || hasRepeatedContext(context.ids)) {
-			return null;
-		}
-		return new NativeGroupStep.Alternative(new LmdbNativeGroupedLengthFold(outer, result.getName(), input.plane,
-				context, separator.codePointCount(0, separator.length())), LmdbNativeGroupedLengthFold.PATH);
-	}
-
-	private static boolean hasRepeatedContext(long[] contexts) {
-		if (contexts == null || contexts.length < 2) {
-			return false;
-		}
-		var seen = new HashSet<Long>();
-		for (long context : contexts) {
-			if (!seen.add(context)) {
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static Input input(TupleExpr node) {
-		if (node instanceof Group group && group.getArg() instanceof StatementPattern pattern) {
-			return group(group, pattern);
-		}
-		if (node instanceof Projection projection) {
-			if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null) {
+		List<Arm> arms = new ArrayList<>(inputs.size());
+		for (Input input : inputs) {
+			ContextConstraint context = contexts.apply(input.pattern);
+			List<Long> ids = context.ids == null ? null : Arrays.stream(context.ids).sorted().boxed().toList();
+			if (ids != null && new HashSet<>(ids).size() != ids.size()) {
+				// Dataset aliases can repeat one physical graph. A set filter would lose their row multiplicity.
 				return null;
 			}
-			Input child = input(projection.getArg());
-			if (child == null) {
+			arms.add(new Arm(new Scope(input.plane, ids), input.columns));
+		}
+		List<Lane> lanes = new ArrayList<>(outer.getGroupElements().size());
+		for (GroupElem result : outer.getGroupElements()) {
+			Lane lane = contribution(result, arms);
+			if (lane == null) {
 				return null;
 			}
-			Map<String, Column> output = new HashMap<>();
-			for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
-				Column column = child.columns.get(element.getName());
-				if (column == null || element.getLegacyGraphContextDepth() != 0
-						|| output.putIfAbsent(element.getProjectionAlias().orElse(element.getName()), column) != null) {
+			lanes.add(lane);
+		}
+		var fold = new LmdbNativeGroupedFold(outer, lanes);
+		return new NativeGroupStep.Alternative(fold, fold.path);
+	}
+
+	private static Lane contribution(GroupElem result, List<Arm> arms) {
+		var operator = result.getOperator();
+		Class<?> type = operator.getClass();
+		AggKind kind;
+		ValueExpr argument;
+		if (type == Sum.class) {
+			kind = AggKind.SUM;
+			argument = ((Sum) operator).getArg();
+		} else if (type == Avg.class) {
+			kind = AggKind.AVG;
+			argument = ((Avg) operator).getArg();
+		} else if (type == Count.class) {
+			kind = AggKind.COUNT;
+			argument = ((Count) operator).getArg();
+		} else {
+			return null;
+		}
+		if (operator.isDistinct() && kind != AggKind.COUNT) {
+			return null;
+		}
+		List<Term> terms = new ArrayList<>(arms.size());
+		Map<Set<String>, Arm> distinctMappings = new HashMap<>();
+		Scope distinctKeyScope = null;
+		for (Arm arm : arms) {
+			Column column = column(argument, arm.columns);
+			if (kind == AggKind.COUNT) {
+				if (argument != null && column == null) {
 					return null;
 				}
-			}
-			return child.withColumns(output);
-		}
-		if (!(node instanceof Extension extension)) {
-			return null;
-		}
-		Input child = input(extension.getArg());
-		if (child == null) {
-			return null;
-		}
-		Map<String, Column> output = new HashMap<>(child.columns);
-		for (ExtensionElem element : extension.getElements()) {
-			Column previous = output.get(element.getName());
-			if (isAggregateClone(element, child.reduction)
-					&& (previous == Column.CONCAT || previous == Column.ROW_COUNT || previous == Column.GROUP_COUNT)) {
-				continue;
-			}
-			Column column = column(element.getExpr(), output);
-			if (column == null) {
+				if (operator.isDistinct()) {
+					if (argument == null) {
+						if (!arm.columns.containsValue(Column.KEY)) {
+							return null;
+						}
+						// All projected columns are bound. Mappings with different binding names are disjoint.
+						Arm previous = distinctMappings.putIfAbsent(arm.columns.keySet(), arm);
+						if (previous != null) {
+							if (!sameMappings(previous, arm)) {
+								return null;
+							}
+							continue;
+						}
+					} else {
+						if (column != Column.KEY) {
+							return null;
+						}
+						if (distinctKeyScope != null) {
+							if (!distinctKeyScope.equals(arm.scope)) {
+								return null;
+							}
+							continue;
+						}
+						distinctKeyScope = arm.scope;
+					}
+				}
+				column = Column.ONE;
+			} else if (column == null || !column.numeric()) {
 				return null;
 			}
-			output.put(element.getName(), column);
+			terms.add(new Term(arm.scope, column));
 		}
-		return child.withColumns(output);
+		return new Lane(result.getName(), kind, List.copyOf(terms));
+	}
+
+	private static boolean sameMappings(Arm left, Arm right) {
+		// A concatenated term can depend on encounter order. Every other recognized column is determined by
+		// the mapping's key and the exact statement relation.
+		return left.equals(right)
+				&& left.columns.values().stream().noneMatch(column -> column.kind == ColumnKind.CONCAT);
+	}
+
+	private static boolean inputs(TupleExpr node, List<Input> result) {
+		if (node instanceof Union union) {
+			return inputs(union.getLeftArg(), result) && inputs(union.getRightArg(), result);
+		}
+		if (node instanceof Group group && group.getArg() instanceof StatementPattern pattern) {
+			Input input = group(group, pattern);
+			if (input == null) {
+				return false;
+			}
+			result.add(input);
+			return true;
+		}
+		int first = result.size();
+		if (node instanceof Projection projection) {
+			if (projection.getProjectionContext() != null || projection.getInheritedGraphParameter() != null
+					|| !inputs(projection.getArg(), result)) {
+				return false;
+			}
+			for (int index = first; index < result.size(); index++) {
+				Input child = result.get(index);
+				Map<String, Column> output = new HashMap<>();
+				for (ProjectionElem element : projection.getProjectionElemList().getElements()) {
+					Column column = child.columns.get(element.getName());
+					if (column == null || element.getLegacyGraphContextDepth() != 0
+							|| output.putIfAbsent(element.getProjectionAlias().orElse(element.getName()),
+									column) != null) {
+						return false;
+					}
+				}
+				result.set(index, new Input(child.plane, child.pattern, Map.of(), output));
+			}
+			return true;
+		}
+		if (!(node instanceof Extension extension) || !inputs(extension.getArg(), result)) {
+			return false;
+		}
+		for (int index = first; index < result.size(); index++) {
+			Input child = result.get(index);
+			Map<String, Column> output = new HashMap<>(child.columns);
+			Map<String, GroupElem> definitions = new HashMap<>(child.definitions);
+			for (ExtensionElem element : extension.getElements()) {
+				String name = element.getName();
+				if (isAggregateClone(element, definitions.get(name))) {
+					continue;
+				}
+				Column column = column(element.getExpr(), output);
+				if (column == null) {
+					return false;
+				}
+				definitions.remove(name);
+				output.put(name, column);
+			}
+			result.set(index, new Input(child.plane, child.pattern, definitions, output));
+		}
+		return true;
 	}
 
 	private static Input group(Group group, StatementPattern pattern) {
-		if (group.getGroupBindingNames().size() != 1 || group.getGroupElements().size() > 1
+		if (group.getGroupBindingNames().size() != 1
 				|| pattern.getScope() != StatementPattern.Scope.DEFAULT_CONTEXTS || pattern.getContextVar() != null
 				|| !(pattern.getPredicateVar().getValue() instanceof IRI predicate)) {
 			return null;
@@ -207,23 +342,35 @@ final class LmdbNativeGroupedFold {
 		}
 		boolean bySubject = key.equals(subject);
 		Plane plane = new Plane(predicate, bySubject);
-		if (group.getGroupElements().isEmpty()) {
-			return new Input(plane, pattern, null, Map.of(key, Column.KEY));
-		}
-		GroupElem reduction = group.getGroupElements().getFirst();
 		String neighbor = bySubject ? object : subject;
-		Column aggregate = aggregate(reduction, key, neighbor);
-		if (aggregate == null || key.equals(reduction.getName())) {
-			return null;
+		Map<String, Column> columns = new HashMap<>();
+		Map<String, GroupElem> definitions = new HashMap<>();
+		columns.put(key, Column.KEY);
+		for (GroupElem reduction : group.getGroupElements()) {
+			Column column = aggregate(reduction, key, neighbor);
+			if (column == null || columns.putIfAbsent(reduction.getName(), column) != null) {
+				return null;
+			}
+			definitions.put(reduction.getName(), reduction);
 		}
-		return new Input(plane, pattern, reduction, Map.of(key, Column.KEY, reduction.getName(), aggregate));
+		return new Input(plane, pattern, definitions, columns);
 	}
 
 	private static Column aggregate(GroupElem reduction, String key, String neighbor) {
 		var operator = reduction.getOperator();
 		if (operator.getClass() == GroupConcat.class) {
 			var concat = (GroupConcat) operator;
-			return !concat.isDistinct() && neighbor.equals(variable(concat.getArg())) ? Column.CONCAT : null;
+			if (concat.isDistinct() || !neighbor.equals(variable(concat.getArg()))) {
+				return null;
+			}
+			String separator = LmdbNativeAggregatePlannerBase.groupConcatSeparator(concat);
+			if (separator == null) {
+				return null;
+			}
+			int length = NativeReducerCapabilities.separatesCodePoints(separator)
+					? separator.codePointCount(0, separator.length())
+					: -1;
+			return new Column(ColumnKind.CONCAT, length);
 		}
 		if (operator.getClass() != Count.class) {
 			return null;
@@ -231,16 +378,14 @@ final class LmdbNativeGroupedFold {
 		var count = (Count) operator;
 		String argument = variable(count.getArg());
 		if (count.isDistinct()) {
-			// There is exactly one distinct value of the grouping key in each nonempty group. Distinct neighbors
-			// may repeat across contexts, so their occurrence count does not prove the number of distinct pairs.
-			return key.equals(argument) ? Column.GROUP_COUNT : null;
+			// Distinct neighbors may repeat across contexts. Each nonempty group has one distinct grouping key.
+			return key.equals(argument) ? Column.ONE : null;
 		}
-		return count.getArg() == null || key.equals(argument) || neighbor.equals(argument) ? Column.ROW_COUNT : null;
+		return count.getArg() == null || key.equals(argument) || neighbor.equals(argument) ? Column.ROWS : null;
 	}
 
 	private static boolean isAggregateClone(ExtensionElem extension, GroupElem definition) {
-		if (definition == null || !extension.getName().equals(definition.getName())
-				|| !extension.getExpr().equals(definition.getOperator())) {
+		if (definition == null || !extension.getExpr().equals(definition.getOperator())) {
 			return false;
 		}
 		return !(extension.getExpr() instanceof GroupConcat copy)
@@ -251,18 +396,250 @@ final class LmdbNativeGroupedFold {
 		if (expression instanceof FunctionCall function && FN.STRING_LENGTH.stringValue().equals(function.getURI())
 				&& function.getArgs().size() == 1 && LmdbNativeFunctionLibrary.entry(function) != null) {
 			String argument = variable(function.getArgs().getFirst());
-			return argument != null && input.get(argument) == Column.CONCAT ? Column.LENGTH : null;
+			Column column = argument == null ? null : input.get(argument);
+			return column != null && column.kind == ColumnKind.CONCAT && column.separatorLength >= 0
+					? new Column(ColumnKind.LENGTH, column.separatorLength)
+					: null;
 		}
 		String name = variable(expression);
 		return name == null ? null : input.get(name);
 	}
 
 	private static String variable(ValueExpr expression) {
-		return expression instanceof Var var && !var.hasValue() ? var.getName() : null;
+		return expression instanceof Var var && !var.hasValue() && !var.isConstant() ? var.getName() : null;
 	}
 
-	static boolean sameInvocation(RowState row, BindingSet bindings, NativeCancellationToken owner) {
-		owner.check();
-		return bindings.getBindingNames().isEmpty() && owner.evaluationId() == row.cancellation.evaluationId();
+	@Override
+	public Prepared prepare(RowState row) throws IOException {
+		Map<Scope, PreparedScope> prepared = new LinkedHashMap<>();
+		for (var entry : demands.entrySet()) {
+			Scope scope = entry.getKey();
+			Demand demand = entry.getValue();
+			long predicate = scope.plane.predicateId(row);
+			if (predicate <= 0L) {
+				return null;
+			}
+			PreparedScope input = !demand.length && scope.contexts == null
+					? LmdbNativeGroupedCountFold.prepare(row, predicate, scope.plane, demand)
+					: LmdbNativeGroupedLengthFold.prepare(row, predicate, scope.plane, scope.contextIds(), demand);
+			if (input == null) {
+				return null;
+			}
+			prepared.put(scope, input);
+		}
+		return new Recipe(row, prepared);
+	}
+
+	private final class Recipe implements Prepared {
+		private final RowState row;
+		private final Map<Scope, PreparedScope> scopes;
+
+		Recipe(RowState row, Map<Scope, PreparedScope> scopes) {
+			this.row = row;
+			this.scopes = scopes;
+		}
+
+		@Override
+		public LmdbNativeWork estimateWork() {
+			LmdbNativeWork work = LmdbNativeWork.ZERO;
+			for (PreparedScope scope : scopes.values()) {
+				work = work.plus(scope.estimateWork());
+			}
+			for (Lane lane : lanes) {
+				work = work.plus(LmdbNativeWork.exact(lane.terms.size()));
+			}
+			return work;
+		}
+
+		@Override
+		public NativeAggregatePhysicalPlan.Retention retention() {
+			return NativeAggregatePhysicalPlan.Retention.STREAMING;
+		}
+
+		@Override
+		public NativeAggregatePhysicalPlan.Work quote(RowState request) {
+			if (request != row) {
+				return null;
+			}
+			var work = LmdbNativeCostVector.builder();
+			for (PreparedScope scope : scopes.values()) {
+				work.add(scope.costs());
+			}
+			for (Lane lane : lanes) {
+				work.add(LmdbNativeCostVector.Feature.GROUP_UPDATE, lane.terms.size());
+			}
+			return new NativeAggregatePhysicalPlan.Work(new NativeAggregateCostQuotes.Input(0D, 0D, 0D, 0D, 0D),
+					work.build(), 1D);
+		}
+
+		@Override
+		public NativeAggregatePhysicalPlan.ColdAnchor coldAnchor(RowState request,
+				NativeAggregatePhysicalPlan.Work work) {
+			return request != row || work == null ? null
+					: new NativeAggregatePhysicalPlan.ColdAnchor(
+							"one exact metadata or counted-run summary per distinct statement relation",
+							"a fixed scalar summary per statement relation and no intermediate group rows or payloads");
+		}
+
+		@Override
+		public String properties() {
+			return String.join(";", scopes.values().stream().map(PreparedScope::properties).toList());
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
+			owner.check();
+			if (!bindings.getBindingNames().isEmpty() || owner.evaluationId() != row.cancellation.evaluationId()) {
+				return NativeAggregateAlternative.decline(target, path, "Native scalar invocation changed");
+			}
+			var cancellation = new NativeCancellationToken(owner);
+			var memory = KernelRuntime.AggregateMemory.forLedger(
+					row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), path);
+			var opened = new Opened(new ScopeReader[scopes.size()], memory);
+			boolean handedOff = false;
+			Throwable primary = null;
+			try {
+				long bytes = 256L + 256L * scopes.size() + 192L * lanes.size();
+				if (!memory.tryReserve(bytes)) {
+					return NativeAggregateAlternative.decline(target, path, "Scalar accumulator reservation refused");
+				}
+				int index = 0;
+				for (PreparedScope scope : scopes.values()) {
+					ScopeReader reader = scope.open(cancellation);
+					if (reader == null) {
+						return NativeAggregateAlternative.decline(target, path, "Exact grouped scope unavailable");
+					}
+					opened.inputs[index++] = reader;
+				}
+				var result = new FoldIteration(opened, this, cancellation);
+				handedOff = true;
+				return result;
+			} catch (IOException failure) {
+				var converted = new QueryEvaluationException(failure);
+				primary = converted;
+				throw converted;
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				if (!handedOff) {
+					KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(opened, primary),
+							primary);
+				}
+			}
+		}
+
+		BindingSet fold(Opened input, NativeCancellationToken cancellation) throws IOException {
+			var summaries = new HashMap<Scope, Summary>();
+			int index = 0;
+			for (Scope scope : scopes.keySet()) {
+				cancellation.check();
+				summaries.put(scope, input.inputs[index++].read(cancellation));
+			}
+			var result = new QueryBindingSet(lanes.size());
+			for (Lane lane : lanes) {
+				var total = new NativeExactIntegerSum();
+				long groups = 0L;
+				for (Term term : lane.terms) {
+					cancellation.check();
+					Summary summary = summaries.get(term.scope);
+					if (lane.kind != AggKind.SUM) {
+						groups = FactorizedTail.addCounts(groups, summary.groups());
+					}
+					if (lane.kind != AggKind.COUNT) {
+						term.column.add(total, summary);
+					}
+				}
+				result.addBinding(lane.name, switch (lane.kind) {
+				case COUNT -> AggContext.integerLiteral(groups);
+				case AVG -> total.average(groups);
+				case SUM -> total.literal();
+				default -> throw new AssertionError(lane.kind);
+				});
+			}
+			cancellation.check();
+			LmdbNativeProbeDeadline.poll(0);
+			return result;
+		}
+	}
+
+	private record Opened(ScopeReader[] inputs, KernelRuntime.AggregateMemory memory)
+			implements AutoCloseable {
+		@Override
+		public void close() {
+			Throwable failure = null;
+			for (ScopeReader reader : inputs) {
+				failure = KernelRuntime.closeResource(reader, failure);
+			}
+			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(memory, failure));
+		}
+	}
+
+	/** Transfer the scans to the reader before native access. Concurrent close can only request cancellation. */
+	private static final class FoldIteration implements CloseableIteration<BindingSet>, CooperativeCancellation {
+		private final AtomicReference<Opened> input;
+		private final Recipe recipe;
+		private final NativeCancellationToken cancellation;
+		private volatile boolean finished;
+
+		FoldIteration(Opened input, Recipe recipe, NativeCancellationToken cancellation) {
+			this.input = new AtomicReference<>(input);
+			this.recipe = recipe;
+			this.cancellation = cancellation;
+		}
+
+		@Override
+		public boolean hasNext() {
+			if (input.get() == null) {
+				return false;
+			}
+			cancellation.check();
+			return true;
+		}
+
+		@Override
+		public BindingSet next() {
+			Opened acquired = input.getAndSet(null);
+			if (acquired == null) {
+				throw new NoSuchElementException();
+			}
+			Throwable primary = null;
+			try {
+				cancellation.check();
+				return recipe.fold(acquired, cancellation);
+			} catch (IOException failure) {
+				var converted = new QueryEvaluationException(failure);
+				primary = converted;
+				throw converted;
+			} catch (RuntimeException | Error failure) {
+				primary = failure;
+				throw failure;
+			} finally {
+				Throwable failure = KernelRuntime.closeResource(acquired, primary);
+				finished = true;
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(failure, primary);
+			}
+		}
+
+		@Override
+		public boolean requestCancellation() {
+			if (finished) {
+				return false;
+			}
+			cancellation.requestCancellation();
+			return true;
+		}
+
+		@Override
+		public void close() {
+			Opened closing = input.getAndSet(null);
+			if (closing != null) {
+				try (closing) {
+					finished = true;
+				}
+			} else if (!finished) {
+				requestCancellation();
+			}
+		}
 	}
 }

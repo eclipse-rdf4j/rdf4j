@@ -12,158 +12,112 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.DECODED_ROW;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.GROUP_UPDATE;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.INDEX_SEEK;
+import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeCostVector.Feature.SCANNED_ROW;
 
 import java.io.IOException;
-import java.math.BigInteger;
-import java.util.NoSuchElementException;
-import java.util.concurrent.atomic.AtomicReference;
 
-import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
-import org.eclipse.rdf4j.model.Literal;
-import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
-import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
-import org.eclipse.rdf4j.query.algebra.Group;
-import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValuePosition;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Demand;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Plane;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.PreparedScope;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.ScopeReader;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeGroupedFold.Summary;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
-/**
- * Exhaustive SUM of string lengths over nonempty groups of one fixed-predicate statement relation. No group result,
- * group key table or concatenated string is observable. The separator contributes once per item after the first.
- */
-final class LmdbNativeGroupedLengthFold implements NativeAggregateAlternative.PreparedOnly {
-
+/** Reads exact nonempty groups, rows, and optionally the total neighbor code points of a statement relation. */
+final class LmdbNativeGroupedLengthFold {
 	static final String PATH = "groupedLengthFold";
 	private static final String PHASE = "adjacency-group-length-fold";
 	private static final String WEIGHTED_PHASE = "adjacency-group-length-weighted";
-	private static final long SCALAR_BYTES = 512L;
 
-	private final Group target;
-	private final String output;
-	private final LmdbNativeGroupedFold.Plane plane;
-	private final long[] contexts;
-	private final int separatorLength;
-
-	LmdbNativeGroupedLengthFold(Group target, String output, LmdbNativeGroupedFold.Plane plane,
-			ContextConstraint contexts, int separatorLength) {
-		this.target = target;
-		this.output = output;
-		this.plane = plane;
-		this.contexts = contexts.ids == null ? null : contexts.ids.clone();
-		this.separatorLength = separatorLength;
+	private LmdbNativeGroupedLengthFold() {
 	}
 
-	@Override
-	public Prepared prepare(RowState row) throws IOException {
-		NativeLmdbQuerySource source = row.source;
-		long id = plane.predicateId(row);
-		if (id <= 0L) {
-			return null;
+	static PreparedScope prepare(RowState row, long predicate, Plane plane, long[] contexts, Demand demand)
+			throws IOException {
+		if (contexts != null && contexts.length == 0) {
+			return LmdbNativeGroupedCountFold.empty();
 		}
-		long quads = source.exactPredicateCount(id).orElse(-1L);
-		long groups = source.adjacencyKeyDomainCardinality(id, plane.groupBySubject()).orElse(-1L);
-		long values = source.adjacencyKeyDomainCardinality(id, !plane.groupBySubject()).orElse(-1L);
+		NativeLmdbQuerySource source = row.source;
+		long quads = source.exactPredicateCount(predicate).orElse(-1L);
+		long groups = source.adjacencyKeyDomainCardinality(predicate, plane.groupBySubject()).orElse(-1L);
+		long values = source.adjacencyKeyDomainCardinality(predicate, !plane.groupBySubject()).orElse(-1L);
 		if (quads <= 0L || groups <= 0L || values <= 0L || groups > quads || values > quads) {
 			return null;
 		}
 		int groupField = plane.groupBySubject() ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int valueField = plane.groupBySubject() ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
-		LmdbPrefixRunPlan ordered = source.prefixRunPlan(new int[] { groupField, valueField }, UNKNOWN, id, UNKNOWN,
-				UNKNOWN);
+		LmdbPrefixRunPlan ordered = source.prefixRunPlan(new int[] { groupField, valueField }, UNKNOWN, predicate,
+				UNKNOWN, UNKNOWN);
 		Scan orderedScan = null;
-		if (ordered != null && ordered.usesAdjacency() && immutablePageView(row, id, plane.groupBySubject())) {
+		if (ordered != null && ordered.usesAdjacency() && immutablePageView(row, predicate, plane.groupBySubject())) {
 			if (contexts != null) {
 				ordered = ordered.withContextFilter(contexts, false);
 			}
-			// The pair cursor visits roots and decodes neighboring entries to count each pair. Context filtering can
-			// skip neighbors, or inspect one extra context per quad when the page's contexts do not agree.
+			// Context filtering can skip neighbors or inspect one extra context per quad.
 			double visits = (double) groups + quads + (contexts == null ? 0D : quads);
 			double visitFloor = contexts == null ? visits : groups;
 			double pairFloor = contexts == null ? Math.max(groups, values) : 0D;
-			orderedScan = new Scan(ordered, false, visitFloor, visits, pairFloor, quads, 0L, 0L);
+			orderedScan = new Scan(ordered, false, visitFloor, visits, pairFloor, quads, 0L, 0L, demand.length());
 		}
 		if (contexts == null) {
-			LmdbPrefixRunPlan weighted = source.prefixRunPlan(new int[] { valueField }, UNKNOWN, id, UNKNOWN, UNKNOWN);
+			LmdbPrefixRunPlan weighted = source.prefixRunPlan(new int[] { valueField }, UNKNOWN, predicate, UNKNOWN,
+					UNKNOWN);
 			if (weighted != null && weighted.usesAdjacency()) {
-				Scan weightedScan = new Scan(weighted, true, values, values, values, values, groups, quads);
+				Scan weightedScan = new Scan(weighted, true, values, values, values, values, groups, quads, true);
 				if ((orderedScan == null || weightedScan.work().beats(orderedScan.work()))
-						&& immutablePageView(row, id, !plane.groupBySubject())) {
-					return new Recipe(row, id, groupField, valueField, weightedScan);
+						&& immutablePageView(row, predicate, !plane.groupBySubject())) {
+					return new Recipe(row, predicate, groupField, valueField, plane, weightedScan);
 				}
 			}
 		}
-		return orderedScan == null ? null : new Recipe(row, id, groupField, valueField, orderedScan);
+		return orderedScan == null ? null : new Recipe(row, predicate, groupField, valueField, plane, orderedScan);
 	}
 
 	private static boolean immutablePageView(RowState row, long predicate, boolean bySubject) throws IOException {
 		try (var probe = row.source.newProbe(row.cursorCancellation());
 				var adjacency = probe.adjacency(predicate, bySubject)) {
-			// A merged overlay may have to reconstruct entire runs before it can even enumerate the visible domain.
-			// Its logical cardinality does not bound the physical work quoted for this fixed-state recipe.
+			// A merged overlay can reconstruct entire runs even to enumerate their domain.
 			return adjacency != null && adjacency.pageCount() >= 0L;
 		}
 	}
 
 	private record Scan(LmdbPrefixRunPlan plan, boolean weighted, double lowVisits, double highVisits,
-			double lowRuns, double highRuns, long groups, long quads) {
+			double lowRuns, double highRuns, long groups, long rows, boolean lengths) {
 		LmdbNativeWork work() {
-			// Per run: one dictionary decode and one arithmetic update. The weighted correction reads group metadata.
 			double startup = weighted ? 1D : 0D;
-			return LmdbNativeWork.between(startup + lowVisits + 2D * lowRuns, startup + highVisits + 2D * highRuns);
+			double perRun = lengths ? 2D : 1D;
+			return LmdbNativeWork.between(startup + lowVisits + perRun * lowRuns,
+					startup + highVisits + perRun * highRuns);
 		}
 	}
 
-	private final class Recipe implements Prepared {
-		private final RowState row;
-		private final long predicateId;
-		private final int groupField;
-		private final int valueField;
-		private final Scan scan;
-
-		Recipe(RowState row, long predicateId, int groupField, int valueField, Scan scan) {
-			this.row = row;
-			this.predicateId = predicateId;
-			this.groupField = groupField;
-			this.valueField = valueField;
-			this.scan = scan;
-		}
-
+	private record Recipe(RowState row, long predicate, int groupField, int valueField, Plane plane, Scan scan)
+			implements PreparedScope {
 		@Override
 		public LmdbNativeWork estimateWork() {
 			return scan.work();
 		}
 
 		@Override
-		public NativeAggregatePhysicalPlan.Retention retention() {
-			return NativeAggregatePhysicalPlan.Retention.STREAMING;
-		}
-
-		@Override
-		public NativeAggregatePhysicalPlan.Work quote(RowState request) {
-			if (request != row) {
-				return null;
+		public LmdbNativeCostVector costs() {
+			var work = LmdbNativeCostVector.builder()
+					.add(SCANNED_ROW, scan.lowVisits, scan.highVisits, scan.highVisits)
+					.add(GROUP_UPDATE, scan.lowRuns, scan.highRuns, scan.highRuns);
+			if (scan.lengths) {
+				work.add(DECODED_ROW, scan.lowRuns, scan.highRuns, scan.highRuns);
 			}
-			LmdbNativeCostVector visits = LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.SCANNED_ROW,
-					scan.lowVisits, scan.highVisits, scan.highVisits);
-			return new NativeAggregatePhysicalPlan.Work(
-					new NativeAggregateCostQuotes.Input(scan.highRuns, 0D, scan.weighted ? 1D : 0D, 0D, 0D,
-							scan.lowRuns, scan.highRuns, visits),
-					LmdbNativeCostVector.zero(), 1D);
-		}
-
-		@Override
-		public NativeAggregatePhysicalPlan.ColdAnchor coldAnchor(RowState request,
-				NativeAggregatePhysicalPlan.Work work) {
-			return request != row || work == null ? null
-					: new NativeAggregatePhysicalPlan.ColdAnchor(
-							scan.weighted ? "one exact occurrence count and one lexical decode per measured endpoint"
-									: "one lexical decode per accepted endpoint pair with its exact multiplicity",
-							"one bounded scalar accumulator and one adjacency prefix cursor, with no intermediate group results");
+			if (scan.weighted) {
+				work.add(INDEX_SEEK, 1D);
+			}
+			return work.build();
 		}
 
 		@Override
@@ -173,191 +127,79 @@ final class LmdbNativeGroupedLengthFold implements NativeAggregateAlternative.Pr
 		}
 
 		@Override
-		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeCancellationToken owner) {
-			if (!LmdbNativeGroupedFold.sameInvocation(row, bindings, owner)) {
-				return NativeAggregateAlternative.decline(target, PATH, "Native scalar invocation changed");
+		public ScopeReader open(NativeCancellationToken cancellation) throws IOException {
+			var cursor = row.source.prefixRuns(scan.plan, UNKNOWN, predicate, UNKNOWN, UNKNOWN, true, null,
+					NativeLmdbQuerySource.captureCursorCancellation(cancellation));
+			if (cursor == null) {
+				return null;
 			}
-			NativeCancellationToken cancellation = new NativeCancellationToken(owner);
-			var memory = KernelRuntime.AggregateMemory.forLedger(
-					row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()),
-					"grouped-length-fold");
-			LmdbPrefixRunCursor cursor = null;
-			boolean handedOff = false;
-			Throwable primary = null;
 			try {
-				if (!memory.tryReserve(SCALAR_BYTES)) {
-					return NativeAggregateAlternative.decline(target, PATH, "Scalar accumulator reservation refused");
-				}
-				cursor = row.source.prefixRuns(scan.plan, UNKNOWN, predicateId, UNKNOWN, UNKNOWN, true, null,
-						NativeLmdbQuerySource.captureCursorCancellation(cancellation));
-				if (cursor == null) {
-					return NativeAggregateAlternative.decline(target, PATH, "Adjacency prefix cursor unavailable");
-				}
-				var result = new FoldIteration(new Opened(cursor, memory), this, cancellation);
-				handedOff = true;
-				return result;
-			} catch (IOException failure) {
-				var converted = new QueryEvaluationException(failure);
-				primary = converted;
-				throw converted;
+				return new Reader(cursor, this);
 			} catch (RuntimeException | Error failure) {
-				primary = failure;
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(cursor, failure), failure);
 				throw failure;
-			} finally {
-				if (!handedOff) {
-					Throwable cleanup = KernelRuntime.closeResource(cursor, primary);
-					cleanup = KernelRuntime.closeResource(memory, cleanup);
-					KernelRuntime.rethrowCloseFailureIfNotPrimary(cleanup, primary);
-				}
 			}
 		}
 
-		BindingSet fold(LmdbPrefixRunCursor cursor, NativeCancellationToken cancellation) throws IOException {
+		Summary fold(LmdbPrefixRunCursor cursor, NativeCancellationToken cancellation) throws IOException {
 			try (var phase = NativeExecutionPhaseEvent.startNested(PHASE, cancellation)) {
-				var state = new LengthSum();
+				Summary result;
 				if (scan.weighted) {
-					try (var weightedPhase = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, cancellation)) {
-						foldRuns(cursor, cancellation, state);
-						// Every occurrence contributed one separator. Exactly one must be removed per nonempty group.
+					try (var weighted = NativeExecutionPhaseEvent.startNested(WEIGHTED_PHASE, cancellation)) {
+						result = foldRuns(cursor, cancellation);
 						LmdbPrefixRunPlan.recordDirectionalMetadataCount(plane.groupBySubject());
-						state.add(-separatorLength, scan.groups);
-						weightedPhase.complete();
+						weighted.complete();
 					}
 				} else {
-					foldRuns(cursor, cancellation, state);
+					result = foldRuns(cursor, cancellation);
 				}
 				cancellation.check();
 				LmdbNativeProbeDeadline.poll(0);
-				var binding = new QueryBindingSet(1);
-				binding.addBinding(output, state.literal());
 				phase.complete();
-				return binding;
+				return result;
 			}
 		}
 
-		private void foldRuns(LmdbPrefixRunCursor cursor, NativeCancellationToken cancellation, LengthSum state)
-				throws IOException {
+		private Summary foldRuns(LmdbPrefixRunCursor cursor, NativeCancellationToken cancellation) throws IOException {
 			int position = plane.groupBySubject() ? ValuePosition.OBJECT : ValuePosition.SUBJECT;
 			long previousGroup = UNKNOWN;
-			long count = 0L;
+			long groups = scan.groups;
+			long rows = 0L;
+			var codePoints = new NativeExactIntegerSum();
 			int tick = 0;
 			while (cursor.next()) {
 				cancellation.poll(tick);
 				LmdbNativeProbeDeadline.poll(tick++);
 				long copies = cursor.runRowCount();
-				String label = row.source.lazyValue(cursor.prefixValue(valueField), position).stringValue();
-				state.add((long) label.codePointCount(0, label.length()) + separatorLength, copies);
-				if (scan.weighted) {
-					count = Math.addExact(count, copies);
-				} else {
+				rows = Math.addExact(rows, copies);
+				if (scan.lengths) {
+					String label = row.source.lazyValue(cursor.prefixValue(valueField), position).stringValue();
+					codePoints.addProduct(label.codePointCount(0, label.length()), copies);
+				}
+				if (!scan.weighted) {
 					long group = cursor.prefixValue(groupField);
 					if (group != previousGroup) {
-						state.add(-separatorLength, 1L);
+						groups++;
 						previousGroup = group;
 					}
 				}
 			}
-			if (scan.weighted && count != scan.quads) {
+			if (scan.weighted && rows != scan.rows) {
 				throw new QueryEvaluationException("Adjacency grouped-length fold did not cover its counted predicate");
 			}
+			return new Summary(groups, rows, codePoints.integer());
 		}
 	}
 
-	private record Opened(LmdbPrefixRunCursor cursor, KernelRuntime.AggregateMemory memory) implements AutoCloseable {
+	private record Reader(LmdbPrefixRunCursor cursor, Recipe recipe) implements ScopeReader {
 		@Override
-		public void close() {
-			Throwable failure = KernelRuntime.closeResource(cursor, null);
-			KernelRuntime.rethrowCloseFailure(KernelRuntime.closeResource(memory, failure));
-		}
-	}
-
-	/** Transfer the only scan to the reader. Concurrent cancellation never closes a cursor during native access. */
-	private static final class FoldIteration implements CloseableIteration<BindingSet>, CooperativeCancellation {
-		private final AtomicReference<Opened> input;
-		private final Recipe recipe;
-		private final NativeCancellationToken cancellation;
-		private volatile boolean finished;
-
-		FoldIteration(Opened input, Recipe recipe, NativeCancellationToken cancellation) {
-			this.input = new AtomicReference<>(input);
-			this.recipe = recipe;
-			this.cancellation = cancellation;
-		}
-
-		@Override
-		public boolean hasNext() {
-			if (input.get() == null) {
-				return false;
-			}
-			cancellation.check();
-			return true;
-		}
-
-		@Override
-		public BindingSet next() {
-			Opened acquired = input.getAndSet(null);
-			if (acquired == null) {
-				throw new NoSuchElementException();
-			}
-			Throwable primary = null;
-			try {
-				cancellation.check();
-				return recipe.fold(acquired.cursor, cancellation);
-			} catch (IOException failure) {
-				var converted = new QueryEvaluationException(failure);
-				primary = converted;
-				throw converted;
-			} catch (RuntimeException | Error failure) {
-				primary = failure;
-				throw failure;
-			} finally {
-				Throwable failure = KernelRuntime.closeResource(acquired, primary);
-				finished = true;
-				KernelRuntime.rethrowCloseFailureIfNotPrimary(failure, primary);
-			}
-		}
-
-		@Override
-		public boolean requestCancellation() {
-			if (finished) {
-				return false;
-			}
-			cancellation.requestCancellation();
-			return true;
+		public Summary read(NativeCancellationToken cancellation) throws IOException {
+			return recipe.fold(cursor, cancellation);
 		}
 
 		@Override
 		public void close() {
-			Opened closing = input.getAndSet(null);
-			if (closing != null) {
-				try (closing) {
-					finished = true;
-				}
-			} else if (!finished) {
-				requestCancellation();
-			}
-		}
-	}
-
-	private static final class LengthSum {
-		private long value;
-		private BigInteger wide;
-
-		void add(long length, long copies) {
-			if (wide == null) {
-				try {
-					value = Math.addExact(value, Math.multiplyExact(length, copies));
-					return;
-				} catch (ArithmeticException overflow) {
-					wide = BigInteger.valueOf(value);
-				}
-			}
-			wide = wide.add(BigInteger.valueOf(length).multiply(BigInteger.valueOf(copies)));
-		}
-
-		Literal literal() {
-			return wide == null ? AggContext.integerLiteral(value)
-					: SimpleValueFactory.getInstance().createLiteral(wide);
+			cursor.close();
 		}
 	}
 }
