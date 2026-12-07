@@ -48,14 +48,21 @@ public final class KernelOrderSink implements AutoCloseable {
 
 	public KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
 			KernelCancellation cancellation, long offset, long limit) {
+		this(stride, keys, descending, hooks, cancellation, offset, limit, false);
+	}
+
+	/** Range ordinal and position within the range occupy the final two packed columns. */
+	KernelOrderSink(int stride, int[] keys, boolean[] descending, KernelHooks hooks,
+			KernelCancellation cancellation, long offset, long limit, boolean rangeOrdinals) {
 		if (stride < 0 || offset < 0 || limit < -1)
 			throw new IllegalArgumentException("Invalid ordered slice");
 		int[] columns = Objects.requireNonNull(keys, "keys").clone();
 		boolean[] reverse = descending == null ? null : descending.clone();
 		if (reverse != null && reverse.length != columns.length)
 			throw new IllegalArgumentException("Order arity mismatch");
+		int outputWidth = rangeOrdinals ? stride - 2 : stride;
 		for (int key : columns)
-			if (key < 0 || key >= stride)
+			if (key < 0 || key >= outputWidth)
 				throw new IllegalArgumentException("Order key outside row");
 		this.stride = stride;
 		this.offset = offset;
@@ -73,7 +80,11 @@ public final class KernelOrderSink implements AutoCloseable {
 				if (cmp != 0)
 					return reverse != null && reverse[k] ? (cmp < 0 ? 1 : -1) : (cmp < 0 ? -1 : 1);
 			}
-			return 0;
+			if (!rangeOrdinals) {
+				return 0;
+			}
+			int range = Long.compare(left[lo + outputWidth], right[ro + outputWidth]);
+			return range == 0 ? Long.compare(left[lo + outputWidth + 1], right[ro + outputWidth + 1]) : range;
 		};
 	}
 

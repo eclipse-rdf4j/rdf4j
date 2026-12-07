@@ -1287,8 +1287,10 @@ final class LmdbNativeParallelKernelAggregate {
 		final PartialMemory memory;
 		final Semaphore consumed = new Semaphore(0);
 		long[] packed;
+		Value[] values;
+		long valueBytes;
 		int rows;
-		long rootOrdinal;
+		long rootOrdinal, localOrdinal;
 
 		private PartialBatch(PartialMemory memory, boolean completeRanges) {
 			this.memory = memory;
@@ -1670,7 +1672,7 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 	}
 
-	/** Packed completed groups need only one row archive, ordered by the producer's physical range. */
+	/** Ranks owned completed groups during exchange, or archives ranges when a later consumer needs every row. */
 	private static final class CompletedRanges implements PartialConsumer, AutoCloseable {
 		private static final long RANGE_BYTES = 160L;
 		private static final long PAGE_BYTES = 40L;
@@ -1680,34 +1682,194 @@ final class LmdbNativeParallelKernelAggregate {
 		private final TreeMap<Long, ArrayDeque<long[]>> ranges = new TreeMap<>();
 		private final KernelGroupLayout layout;
 		private final NativeExecutionContext values;
+		private final NativeExecutionContext valueOwner;
+		private final NativeGroupIteration emitter;
+		private final LmdbNativeKernelHooks mergeHooks;
+		private final PackedGroupRank packedRank;
+		private final NativeResultTopK rdfRank;
+		private final NativeGroupIteration.RankedOutput outerRank;
+		private final long[] rdfScratch;
+		private final Supplier<NativeResultRow> render;
+		private final boolean batchSidecars;
 		private final int width;
 		private long count;
+		private boolean outerRankFinished;
 
 		private CompletedRanges(RowState row, Aggregate aggregate, KernelGroupLayout layout,
-				Runnable cancellationPoll, int workers) {
+				NativeGroupIteration emitter, LmdbNativeKernelHooks mergeHooks, Runnable cancellationPoll,
+				int workers) {
 			this.aggregate = aggregate;
 			this.layout = layout;
+			this.emitter = emitter;
+			this.mergeHooks = mergeHooks;
 			width = aggregate.stride();
 			this.cancellationPoll = cancellationPoll;
+			var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+			valueOwner = row.source instanceof SyntheticValueSource synthetic ? synthetic.executionContext() : null;
 			memory = PartialMemory.open(row.memoryScope, 0L);
+			NativeResultTopK acquiredRdf = null;
+			PackedGroupRank acquiredPacked = null;
 			try {
 				memory.reserveExchange(workers);
-				boolean hasSidecars = Arrays.stream(layout.outs)
-						.anyMatch(output -> output.encoding == LmdbNativeKernelBindings.ENC_EXACT_NUMERIC
-								|| output.encoding == LmdbNativeKernelBindings.ENC_ROW_STATE);
-				NativeExecutionContext owner = row.source instanceof SyntheticValueSource synthetic
-						? synthetic.executionContext()
+				boolean hasSidecars = needsGroupValueOrdinals(aggregate);
+				OutputMods mods = aggregate.mods;
+				outerRank = mods.orderKeys == null && mods.limit < 0L && mods.offset == 0L ? emitter.rankedOutput
 						: null;
-				values = hasSidecars ? NativeExecutionContext.memoryOnlyRuntimeValues(owner,
-						row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory())) : null;
+				long capacity = NativeSliceMath.limitPlusOffset(mods.limit, mods.offset);
+				if (mods.orderKeys != null && mods.limit >= 0L) {
+					if (!hasSidecars && KernelOrderSink.fitsTopK(width + 2, capacity)) {
+						acquiredPacked = new PackedGroupRank(mods, width + 2, mergeHooks, emitter, memory, true);
+					} else if (hasSidecars && row.source instanceof SyntheticValueSource source
+							&& KernelOrderSink.fitsTopK(width, capacity)
+							&& (mods.valueOrder || !Arrays.stream(mods.orderKeys)
+									.anyMatch(column -> usesGroupOrdinal(layout, column)))) {
+						boolean[] ascending = new boolean[mods.orderKeys.length];
+						for (int index = 0; index < ascending.length; index++) {
+							ascending[index] = mods.descending == null || !mods.descending[index];
+						}
+						acquiredRdf = NativeResultTopK.tryCreate(source, emitter.cancellation, ledger, (int) capacity,
+								ascending, emitter.aggContext.comparator, "parallel completed RDF top-K");
+					}
+				}
+				packedRank = acquiredPacked;
+				rdfRank = acquiredRdf;
+				boolean usesRdfRanking = outerRank != null || rdfRank != null;
+				if (usesRdfRanking) {
+					memory.reserveArray(width, Long.BYTES);
+					rdfScratch = new long[width];
+					render = () -> NativeResultRow.fromBindingSet(emitter.physicalSchema(),
+							emitter.kernelGroupRow(rdfScratch, 0, layout, mergeHooks));
+				} else {
+					rdfScratch = null;
+					render = null;
+				}
+				batchSidecars = hasSidecars && usesRdfRanking;
+				values = hasSidecars && !usesRdfRanking
+						? NativeExecutionContext.memoryOnlyRuntimeValues(valueOwner, ledger)
+						: null;
 			} catch (RuntimeException | Error problem) {
-				memory.close();
+				KernelRuntime.closeResource(acquiredPacked, problem);
+				KernelRuntime.closeResource(acquiredRdf, problem);
+				KernelRuntime.closeResource(memory, problem);
 				throw problem;
 			}
 		}
 
+		void publish(PartialExchange exchange, PartialBatch batch, long[] packed, int rows, long rootOrdinal,
+				long localOrdinal, LmdbNativeKernelHooks hooks, Runnable poll) throws InterruptedException {
+			batch.packed = packed;
+			batch.rows = rows;
+			batch.rootOrdinal = rootOrdinal;
+			batch.localOrdinal = localOrdinal;
+			if (batchSidecars) {
+				prepareRankValues(batch, hooks, poll);
+			} else {
+				detachToArchive(packed, rows, hooks, poll);
+			}
+			exchange.publish(batch, poll);
+			// An acknowledgement means the coordinator is finished borrowing this immutable batch.
+			// On failure workerMemory owns the charge until the coordinator has joined the worker.
+			if (batchSidecars) {
+				Arrays.fill(batch.values, 0, rows * layout.outs.length, null);
+				batch.memory.release(batch.valueBytes);
+				batch.valueBytes = 0L;
+			}
+		}
+
+		private void prepareRankValues(PartialBatch batch, LmdbNativeKernelHooks hooks, Runnable poll) {
+			int outputs = layout.outs.length;
+			if (batch.values == null) {
+				int size = PartialMemory.bufferLength(outputs);
+				batch.memory.reserveArray(size, Long.BYTES);
+				batch.values = new Value[size];
+			}
+			for (int row = 0; row < batch.rows; row++) {
+				poll.run();
+				int base = row * width + layout.groupEngineSlots.length;
+				for (int output = 0; output < outputs; output++) {
+					if ((output & 1023) == 0) {
+						poll.run();
+					}
+					Value value = switch (layout.outs[output].encoding) {
+					case LmdbNativeKernelBindings.ENC_EXACT_NUMERIC ->
+						hooks.numericResult(output, Math.toIntExact(batch.packed[base + output]));
+					case LmdbNativeKernelBindings.ENC_ROW_STATE ->
+						hooks.sampleAt(output, Math.toIntExact(batch.packed[base + output]));
+					default -> null;
+					};
+					if (value != null) {
+						long bytes = NativeBoundedReducerValues.ownedBytes(value);
+						batch.memory.reserve(bytes);
+						batch.valueBytes = Math.addExact(batch.valueBytes, bytes);
+						Value detached = NativeRuntimeValueTable.detachFromSnapshot(value);
+						batch.values[row * outputs + output] = valueOwner == null ? detached
+								: valueOwner.authoritativeQueryScopedValue(detached);
+					}
+				}
+			}
+		}
+
+		private void rank(PartialBatch batch) {
+			try {
+				for (int row = 0; row < batch.rows; row++) {
+					cancellationPoll.run();
+					int base = row * width;
+					Having having = aggregate.having;
+					if (having != null && !havingHolds(batch.packed[base + aggregate.groupCols.length
+							+ having.outputIndex], having.op, having.threshold)) {
+						continue;
+					}
+					long local = Math.addExact(batch.localOrdinal, row);
+					if (packedRank != null) {
+						System.arraycopy(batch.packed, base, packedRank.scratch, 0, width);
+						packedRank.scratch[width] = batch.rootOrdinal;
+						packedRank.scratch[width + 1] = local;
+						packedRank.sink.add(packedRank.scratch);
+					} else {
+						System.arraycopy(batch.packed, base, rdfScratch, 0, width);
+						if (batchSidecars) {
+							mergeHooks.completedRankValues(batch.values, row * layout.outs.length);
+						}
+						if (outerRank != null) {
+							outerRank.add(render.get(), batch.rootOrdinal, local);
+						} else {
+							rankPhysicalRow(batch.rootOrdinal, local);
+						}
+					}
+				}
+			} finally {
+				if (batchSidecars) {
+					mergeHooks.completedRankValues(null, 0);
+				}
+			}
+		}
+
+		private void rankPhysicalRow(long rootOrdinal, long localOrdinal) {
+			OutputMods mods = aggregate.mods;
+			var candidate = rdfRank.candidate();
+			for (int index = 0; index < mods.orderKeys.length; index++) {
+				int column = mods.orderKeys[index];
+				if (mods.valueOrder) {
+					candidate.term(index, emitter.kernelGroupOrderValue(rdfScratch, column, layout, mergeHooks));
+				} else {
+					candidate.integer(index, rdfScratch[column] ^ Long.MIN_VALUE);
+				}
+			}
+			rdfRank.admitRendered(render, rootOrdinal, localOrdinal);
+		}
+
+		void publishMetrics(TupleExpr target) {
+			LmdbNativeExplain.setRuntimeMetric(target, "nativeIrParallelCompletedArchiveRowsActual", count);
+		}
+
+		List<BindingSet> finishOuterRank() {
+			List<BindingSet> results = outerRank.finish();
+			outerRankFinished = true;
+			return results;
+		}
+
 		/** Finalize every sidecar under its worker's live scope, before publishing the reusable output buffer. */
-		void detach(long[] packed, int rows, LmdbNativeKernelHooks hooks, Runnable poll) {
+		void detachToArchive(long[] packed, int rows, LmdbNativeKernelHooks hooks, Runnable poll) {
 			if (values == null) {
 				return;
 			}
@@ -1736,6 +1898,10 @@ final class LmdbNativeParallelKernelAggregate {
 
 		@Override
 		public void accept(PartialBatch batch, DistinctPhase distinct) {
+			if (packedRank != null || rdfRank != null || outerRank != null) {
+				rank(batch);
+				return;
+			}
 			ArrayDeque<long[]> range = ranges.get(batch.rootOrdinal);
 			if (range == null) {
 				memory.reserve(RANGE_BYTES);
@@ -1785,11 +1951,23 @@ final class LmdbNativeParallelKernelAggregate {
 
 		NativeReplayBindingList.BindingRows rows(KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
 				NativeGroupIteration emitter) {
+			if (packedRank != null) {
+				return packedRank.finish(layout);
+			}
+			if (rdfRank != null) {
+				int offset = (int) Math.min(aggregate.mods.offset, Integer.MAX_VALUE);
+				var rows = rdfRank.bindings(offset);
+				return new NativeReplayBindingList.BindingRows() {
+					private int next;
+
+					@Override
+					public BindingSet next() {
+						cancellationPoll.run();
+						return next < rows.size() ? rows.get(next++) : null;
+					}
+				};
+			}
 			if (aggregate.mods.orderKeys != null) {
-				if (aggregate.mods.limit >= 0L && KernelOrderSink.fitsTopK(width,
-						NativeSliceMath.limitPlusOffset(aggregate.mods.limit, aggregate.mods.offset))) {
-					return rankedRows(layout, hooks, emitter);
-				}
 				if (count > Integer.MAX_VALUE / width) {
 					throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-overflow");
 				}
@@ -1841,26 +2019,15 @@ final class LmdbNativeParallelKernelAggregate {
 			};
 		}
 
-		private NativeReplayBindingList.BindingRows rankedRows(KernelGroupLayout layout, LmdbNativeKernelHooks hooks,
-				NativeGroupIteration emitter) {
-			try (PackedGroupRank rank = new PackedGroupRank(aggregate.mods, width, hooks, emitter, memory)) {
-				long[] page;
-				while ((page = nextPage()) != null) {
-					for (int base = 0; base < page.length; base += width) {
-						cancellationPoll.run();
-						System.arraycopy(page, base, rank.scratch, 0, width);
-						rank.sink.add(rank.scratch);
-					}
-					memory.release(pageBytes(page.length));
-				}
-				return rank.finish(layout);
-			}
-		}
-
 		@Override
 		public void close() {
 			ranges.clear();
 			Throwable failure = KernelRuntime.closeResource(values, null);
+			failure = KernelRuntime.closeResource(packedRank, failure);
+			failure = KernelRuntime.closeResource(rdfRank, failure);
+			if (outerRank != null && !outerRankFinished) {
+				failure = KernelRuntime.closeResource(outerRank::discard, failure);
+			}
 			rethrowCloseFailure(KernelRuntime.closeResource(memory, failure));
 		}
 	}
@@ -1936,7 +2103,8 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 				try {
 					if (completeRanges) {
-						completed = new CompletedRanges(row, aggregate, layout, cancellationPoll, threads);
+						completed = new CompletedRanges(row, aggregate, layout, emitter, mergeHooks,
+								cancellationPoll, threads);
 						if (mergeHooks != null && completed.values != null) {
 							mergeHooks.completedAggregateValues(completed.values);
 						}
@@ -2045,7 +2213,7 @@ final class LmdbNativeParallelKernelAggregate {
 			try (DistinctPhase distinct = new DistinctPhase(emitter.cancellation)) {
 				NativeReplayBindingList.BindingRows completedRows;
 				if (completed != null) {
-					completedRows = completed.rows(layout, mergeHooks, emitter);
+					completedRows = completed.outerRank == null ? completed.rows(layout, mergeHooks, emitter) : null;
 				} else if (aggregate.mods.orderKeys == null) {
 					completedRows = unorderedGroups(groups, aggregate, layout, mergeHooks, emitter, cancellationPoll,
 							distinct);
@@ -2055,8 +2223,9 @@ final class LmdbNativeParallelKernelAggregate {
 				}
 				try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render",
 						emitter.cancellation)) {
-					results = NativeReplayBindingList.copyCompleted(completedRows, emitter,
-							row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false);
+					results = completedRows == null ? completed.finishOuterRank()
+							: NativeReplayBindingList.copyCompleted(completedRows, emitter,
+									row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), false);
 					retainedResults = results;
 					checkCoordinator(row, emitter);
 					distinct.complete();
@@ -2076,6 +2245,9 @@ final class LmdbNativeParallelKernelAggregate {
 			PARALLEL_RUNS.incrementAndGet();
 			telemetry.publish(emitter.explainTarget,
 					completeRanges ? "completed-root-groups" : "canonical-group-partials");
+			if (completed != null) {
+				completed.publishMetrics(emitter.explainTarget);
+			}
 			exchange.publishMetrics(emitter.explainTarget);
 			return results;
 		} catch (RuntimeException | Error problem) {
@@ -2374,6 +2546,11 @@ final class LmdbNativeParallelKernelAggregate {
 
 		PackedGroupRank(OutputMods mods, int stride, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
 				PartialMemory memory) {
+			this(mods, stride, hooks, emitter, memory, false);
+		}
+
+		PackedGroupRank(OutputMods mods, int stride, LmdbNativeKernelHooks hooks, NativeGroupIteration emitter,
+				PartialMemory memory, boolean rangeOrdinals) {
 			long capacity = NativeSliceMath.limitPlusOffset(mods.limit, mods.offset);
 			memory.reserve(KernelOrderSink.boundedWorkspace(stride, capacity));
 			memory.reserveArray(stride, Long.BYTES);
@@ -2381,9 +2558,13 @@ final class LmdbNativeParallelKernelAggregate {
 			this.hooks = hooks;
 			this.emitter = emitter;
 			this.sink = new KernelOrderSink(stride, mods.orderKeys, mods.descending, mods.valueOrder ? hooks : null,
-					LmdbNativeProbeDeadline.currentKernelCancellation(emitter.cancellation), mods.offset, mods.limit);
-			this.sort = NativeExecutionPhaseEvent.start("sort", emitter.cancellation);
-			this.phase = NativeExecutionPhaseEvent.start("packed-group-top-k", emitter.cancellation);
+					LmdbNativeProbeDeadline.currentKernelCancellation(emitter.cancellation), mods.offset, mods.limit,
+					rangeOrdinals);
+			this.sort = rangeOrdinals ? NativeExecutionPhaseEvent.startDetached("sort", emitter.cancellation)
+					: NativeExecutionPhaseEvent.start("sort", emitter.cancellation);
+			this.phase = rangeOrdinals
+					? NativeExecutionPhaseEvent.startDetached("packed-group-top-k", emitter.cancellation)
+					: NativeExecutionPhaseEvent.start("packed-group-top-k", emitter.cancellation);
 		}
 
 		NativeReplayBindingList.BindingRows finish(KernelGroupLayout layout) {
@@ -2769,11 +2950,9 @@ final class LmdbNativeParallelKernelAggregate {
 									localOrdinal = Math.addExact(localOrdinal, 1L);
 								}
 							} else if (completeRanges) {
-								completion.detach(buffer, filled, hooks, cancellationPoll);
-								batch.packed = buffer;
-								batch.rows = filled;
-								batch.rootOrdinal = rootOrdinal;
-								exchange.publish(batch, cancellationPoll);
+								completion.publish(exchange, batch, buffer, filled, rootOrdinal, localOrdinal, hooks,
+										cancellationPoll);
+								localOrdinal = Math.addExact(localOrdinal, filled);
 							} else {
 								try (NativeExecutionPhaseEvent.Span merge = NativeExecutionPhaseEvent.start("merge",
 										emitter.cancellation);

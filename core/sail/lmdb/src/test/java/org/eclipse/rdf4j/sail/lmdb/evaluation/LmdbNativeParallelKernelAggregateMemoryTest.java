@@ -708,6 +708,59 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 	}
 
 	@Test
+	void completedRangeRankingKeepsOnlyTheSelectedPackedGroups() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		int groups = 16_384;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 380_000L);
+		Group explain = new Group();
+		explain.setRuntimeTelemetryEnabled(true);
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			var order = new OutputMods(new int[] { 1 }, null, false, 7L, 3L);
+			assertThat(runSyntheticGroups(manager, workers, groups, false, order, 1, explain))
+					.as("bounded worker arenas and ten ranking candidates fit the ledger")
+					.extracting(mapping -> mapping.getValue("group").stringValue())
+					.containsExactly(EX + "group-3", EX + "group-4", EX + "group-5", EX + "group-6",
+							EX + "group-7", EX + "group-8", EX + "group-9");
+			assertThat(explain.getStringMetricActual(LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+					.isEqualTo("completed-root-groups");
+			assertThat(explain.getLongMetricActual("nativeIrParallelExchangeRowsActual")).isEqualTo(groups);
+			assertThat(explain.getLongMetricActual("nativeIrParallelCompletedArchiveRowsActual")).isZero();
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void completedRangeRankingKeepsOnlySelectedNumericValues() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		int groups = 8_192;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(5_000_000L, 2_800_000L);
+		Group explain = new Group();
+		explain.setRuntimeTelemetryEnabled(true);
+		List<Integer> expected = new ArrayList<>();
+		int skipped = 0;
+		for (int group = groups; expected.size() < 7; group--) {
+			if ((group - 1) % 17 != 0 && skipped++ >= 3) {
+				expected.add(group);
+			}
+		}
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			var order = new OutputMods(new int[] { 2 }, new boolean[] { true }, true, 7L, 3L);
+			assertThat(runSyntheticGroups(manager, workers, groups, false, order, 1, explain, 0,
+					false, AggKind.SUM))
+							.as("rejected exact numeric cells must not consume the result ledger")
+							.extracting(mapping -> ((Literal) mapping.getValue("sum")).intValue())
+							.containsExactlyElementsOf(expected);
+			assertThat(explain.getStringMetricActual(LmdbNativeParallelKernelAggregate.REDUCTION_METRIC))
+					.isEqualTo("completed-root-groups");
+			assertThat(explain.getLongMetricActual("nativeIrParallelExchangeRowsActual")).isEqualTo(groups);
+			assertThat(explain.getLongMetricActual("nativeIrParallelCompletedArchiveRowsActual")).isZero();
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void parallelRankingDrainsMergedGroupsIntoABoundedConsumer() throws IOException {
 		set("rdf4j.lmdb.parallel.threads", "2");
 		set("rdf4j.lmdb.parallel.maxTasks", "2");

@@ -72,6 +72,8 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 	private final AggContext numericContext;
 	private final LmdbNativeKernelBindings.KernelGroupLayout groupLayout;
 	private NativeExecutionContext completedAggregateValues;
+	private Value[] completedRankValues;
+	private int completedRankOffset;
 	private final int[] columnSlots;
 	private final int[] outputSlots;
 	private final AggState[][] rowStates;
@@ -608,12 +610,23 @@ final class LmdbNativeKernelHooks implements KernelHooks {
 		completedAggregateValues = values;
 	}
 
+	void completedRankValues(Value[] values, int offset) {
+		completedRankValues = values;
+		completedRankOffset = offset;
+	}
+
 	Value numericOutputValue(int aggregate, long value) {
+		if (completedRankValues != null) {
+			return completedRankValues[completedRankOffset + aggregate];
+		}
 		return completedAggregateValues == null ? numericResult(aggregate, Math.toIntExact(value))
 				: completedAggregateValues.valueOf(value);
 	}
 
 	Value rowOutputValue(int aggregate, long value) {
+		if (completedRankValues != null) {
+			return completedRankValues[completedRankOffset + aggregate];
+		}
 		return completedAggregateValues == null ? rowAggregateResult(aggregate, Math.toIntExact(value))
 				: completedAggregateValues.valueOf(value);
 	}

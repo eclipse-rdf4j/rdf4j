@@ -73,12 +73,23 @@ final class NativeResultTopK implements AutoCloseable {
 
 	synchronized void add(NativeResultRow row, String[] columns) {
 		checkMutable();
+		prepareKeys(row, columns);
+		admitPrepared(row, null);
+	}
+
+	synchronized void add(NativeResultRow row, String[] columns, long rootOrdinal, long localOrdinal) {
+		checkMutable();
+		prepareKeys(row, columns);
+		pollAdmission();
+		retain(row, null, selection.admit(rootOrdinal, localOrdinal));
+	}
+
+	private void prepareKeys(NativeResultRow row, String[] columns) {
 		var candidate = selection.candidate();
 		for (int index = 0; index < columns.length; index++) {
 			NativeResultCell cell = row.cell(columns[index]);
 			candidate.term(index, cell.state() == NativeResultCell.State.BOUND ? cell.value() : null);
 		}
-		admitPrepared(row, null);
 	}
 
 	synchronized void admit(NativeResultRow row) {
@@ -91,10 +102,30 @@ final class NativeResultTopK implements AutoCloseable {
 		admitPrepared(null, render);
 	}
 
+	synchronized void admit(NativeResultRow row, long rootOrdinal, long localOrdinal) {
+		checkMutable();
+		pollAdmission();
+		retain(row, null, selection.admit(rootOrdinal, localOrdinal));
+	}
+
+	synchronized void admitRendered(Supplier<NativeResultRow> render, long rootOrdinal, long localOrdinal) {
+		checkMutable();
+		pollAdmission();
+		retain(null, render, selection.admit(rootOrdinal, localOrdinal));
+	}
+
 	private void admitPrepared(NativeResultRow row, Supplier<NativeResultRow> render) {
+		pollAdmission();
+		retain(row, render, selection.admit());
+	}
+
+	private void pollAdmission() {
 		LmdbNativeProbeDeadline.poll((int) inputRows);
 		inputRows++;
-		var admitted = selection.admit();
+	}
+
+	private void retain(NativeResultRow row, Supplier<NativeResultRow> render,
+			NativeTopKSelection.Entry<NativeResultRow> admitted) {
 		if (admitted == null) {
 			return;
 		}

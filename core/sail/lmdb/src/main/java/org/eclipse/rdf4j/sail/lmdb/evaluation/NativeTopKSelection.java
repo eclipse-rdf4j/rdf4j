@@ -34,7 +34,7 @@ final class NativeTopKSelection<T> {
 		private final byte[] kinds;
 		private final long[] primitives;
 		private final Value[] terms;
-		private long ordinal;
+		private long ordinal, localOrdinal;
 		T payload;
 		long payloadBytes;
 		NativeTopKRdfSpill.Row spilled;
@@ -139,8 +139,15 @@ final class NativeTopKSelection<T> {
 
 	/** Promote the current keys and recycle the heap's worst entry. The payload is set only after admission. */
 	Entry<T> admit() {
-		candidate.ordinal = nextOrdinal++;
+		return admit(nextOrdinal++, 0L);
+	}
+
+	Entry<T> admit(long ordinal, long localOrdinal) {
+		candidate.ordinal = ordinal;
+		candidate.localOrdinal = localOrdinal;
 		if (capacity == 0 || heap.size() == capacity && compare(candidate, heap.element()) >= 0) {
+			// A rejected candidate may have borrowed terms from a worker batch that now releases its memory.
+			Arrays.fill(candidate.terms, null);
 			return null;
 		}
 		Entry<T> admitted = candidate;
@@ -188,6 +195,7 @@ final class NativeTopKSelection<T> {
 				return ascending[index] ? comparison : -Integer.signum(comparison);
 			}
 		}
-		return Long.compare(left.ordinal, right.ordinal);
+		int order = Long.compare(left.ordinal, right.ordinal);
+		return order == 0 ? Long.compare(left.localOrdinal, right.localOrdinal) : order;
 	}
 }
