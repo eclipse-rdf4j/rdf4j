@@ -35,6 +35,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.eclipse.rdf4j.model.IRI;
@@ -68,6 +70,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.Operand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.OutputMods;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeKernelIr.TypeMatrixAggregate;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.JaninoKernel;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.TypeMatrixContext;
 import org.junit.jupiter.api.AfterEach;
@@ -515,6 +518,110 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 	}
 
 	@Test
+	void overlappingGroupPartitionsSpillAndReleaseTheirRuns() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "262144");
+		int groups = 2_048;
+		long budget = 680_000L;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, budget);
+		Group explain = new Group();
+		explain.setRuntimeTelemetryEnabled(true);
+		long spilled = NativeSpillSort.SPILL_RUNS.get();
+		long deleted = NativeSpillSort.DELETED_RUNS.get();
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			List<BindingSet> rows = runSyntheticGroups(manager, workers, groups, false, OutputMods.none(),
+					1, explain, 24);
+			assertThat(rows)
+					.as("coordinator runs %s and peak bytes %s", NativeSpillSort.SPILL_RUNS.get() - spilled,
+							manager.peakUsedBytes())
+					.hasSize(groups)
+					.doesNotHaveDuplicates()
+					.allSatisfy(mapping -> assertThat(mapping.getValue("count").stringValue()).isEqualTo("24"));
+			assertThat(explain.getLongMetricActual("nativeIrParallelWorkersStartedActual")).isEqualTo(2L);
+			assertThat(NativeSpillSort.SPILL_RUNS.get()).isGreaterThan(spilled);
+			assertThat(NativeSpillSort.DELETED_RUNS.get() - deleted)
+					.isEqualTo(NativeSpillSort.SPILL_RUNS.get() - spilled);
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void cancellationDuringSpilledOutputReleasesRunsBeforeCleanRetry() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "262144");
+		int groups = 2_048;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 680_000L);
+		long spilled = NativeSpillSort.SPILL_RUNS.get();
+		long deleted = NativeSpillSort.DELETED_RUNS.get();
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			assertThatThrownBy(() -> runSyntheticGroups(manager, workers, groups, false, OutputMods.none(),
+					1, null, 24, false, token -> {
+						if (NativeSpillSort.SPILL_RUNS.get() > spilled) {
+							token.requestCancellation();
+						}
+					})).isInstanceOf(KernelQueryCancelledException.class);
+			assertThat(NativeSpillSort.SPILL_RUNS.get()).isGreaterThan(spilled);
+			assertThat(NativeSpillSort.DELETED_RUNS.get() - deleted)
+					.isEqualTo(NativeSpillSort.SPILL_RUNS.get() - spilled);
+			assertThat(manager.usedBytes()).isZero();
+
+			assertThat(runSyntheticGroups(manager, workers, groups, false, OutputMods.none(), 1, null, 24))
+					.hasSize(groups)
+					.allSatisfy(mapping -> assertThat(mapping.getValue("count").stringValue()).isEqualTo("24"));
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void aSingleOverlappingGroupCanSpillItsExactMembership() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "262144");
+		int distinct = 16_384;
+		int roots = distinct + distinct / 2;
+		// The per-partition arena is still bounded by maxBytes. Give the sibling kernels room for their
+		// numeric decode caches so this fixture exercises oversized coordinator membership.
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(16_000_000L, 8_000_000L);
+		Group explain = new Group();
+		explain.setRuntimeTelemetryEnabled(true);
+		long spilled = NativeSpillSort.SPILL_RUNS.get();
+		long deleted = NativeSpillSort.DELETED_RUNS.get();
+		long merged = NativeSpillSort.MERGED_RUNS.get();
+		long deletedMerged = NativeSpillSort.DELETED_MERGED_RUNS.get();
+		try (ExecutorService workers = Executors.newFixedThreadPool(2)) {
+			List<BindingSet> rows = runSyntheticGroups(manager, workers, 1, false, OutputMods.none(), 1, explain, roots,
+					false, AggKind.COUNT, AggKind.SUM, AggKind.AVG, AggKind.MIN, AggKind.MAX, AggKind.SAMPLE);
+			assertThat(rows)
+					.as("coordinator runs %s and peak bytes %s", NativeSpillSort.SPILL_RUNS.get() - spilled,
+							manager.peakUsedBytes())
+					.singleElement()
+					.satisfies(mapping -> {
+						assertThat(((Literal) mapping.getValue("count")).intValue()).isEqualTo(roots);
+						assertThat(((Literal) mapping.getValue("distinctCount")).intValue())
+								.isEqualTo(distinct);
+						long repeated = roots - distinct;
+						long sum = (long) distinct * (distinct + 1) / 2 + repeated * (repeated + 1) / 2;
+						assertThat(((Literal) mapping.getValue("sum")).longValue()).isEqualTo(sum);
+						assertThat(((Literal) mapping.getValue("avg")).doubleValue())
+								.isEqualTo((double) sum / roots);
+						assertThat(((Literal) mapping.getValue("min")).intValue()).isEqualTo(1);
+						assertThat(((Literal) mapping.getValue("max")).intValue()).isEqualTo(distinct);
+						assertThat(((Literal) mapping.getValue("sample")).intValue()).isBetween(1, distinct);
+					});
+			assertThat(explain.getLongMetricActual("nativeIrParallelWorkersStartedActual")).isEqualTo(2L);
+			assertThat(NativeSpillSort.SPILL_RUNS.get()).isGreaterThan(spilled);
+			assertThat(NativeSpillSort.DELETED_RUNS.get() - deleted)
+					.isEqualTo(NativeSpillSort.SPILL_RUNS.get() - spilled);
+			assertThat(NativeSpillSort.MERGED_RUNS.get()).isGreaterThan(merged);
+			assertThat(NativeSpillSort.DELETED_MERGED_RUNS.get() - deletedMerged)
+					.isEqualTo(NativeSpillSort.MERGED_RUNS.get() - merged);
+			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
 	void overlappingWorkersMergeExactNumericAndExtremaPartials() {
 		set("rdf4j.lmdb.parallel.threads", "2");
 		set("rdf4j.lmdb.parallel.maxTasks", "2");
@@ -943,6 +1050,13 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 	private List<BindingSet> runSyntheticGroups(LmdbQueryMemoryManager manager, ExecutorService workers,
 			int groupCount, boolean typeMatrix, OutputMods mods, int countColumns, Group explainTarget, int scanRoots,
 			boolean aliasRoot, AggKind... valueReducers) {
+		return runSyntheticGroups(manager, workers, groupCount, typeMatrix, mods, countColumns, explainTarget,
+				scanRoots, aliasRoot, null, valueReducers);
+	}
+
+	private List<BindingSet> runSyntheticGroups(LmdbQueryMemoryManager manager, ExecutorService workers,
+			int groupCount, boolean typeMatrix, OutputMods mods, int countColumns, Group explainTarget, int scanRoots,
+			boolean aliasRoot, Consumer<NativeCancellationToken> coordinatorLookup, AggKind... valueReducers) {
 		LmdbNativeHashJoin.queryMemoryOverride = manager;
 		LmdbNativeRowDetachmentTest.FakeStoreSource values = new LmdbNativeRowDetachmentTest.FakeStoreSource();
 		long[] roots = new long[groupCount];
@@ -953,18 +1067,28 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			roots[i] = values.add(group);
 		}
 		long[] inputRoots = new long[scanRoots];
-		for (int i = 0; i < inputRoots.length; i++) {
+		// A domain spanning many worker windows may replay the same RDF term. Use the same dictionary ID
+		// for repeated terms so the fixture still advertises its true canonical storage behavior.
+		int distinctRoots = Arrays.asList(valueReducers).contains(AggKind.COUNT) ? scanRoots * 2 / 3 : scanRoots;
+		for (int i = 0; i < distinctRoots; i++) {
 			Value root = valueReducers.length == 0
 					? SimpleValueFactory.getInstance().createIRI(EX, "root-" + i)
 					: SimpleValueFactory.getInstance().createLiteral(i + 1);
 			inputRoots[i] = values.add(root);
 		}
+		for (int i = distinctRoots; i < scanRoots; i++) {
+			inputRoots[i] = inputRoots[i - distinctRoots];
+		}
 		long predicate = values.add(SimpleValueFactory.getInstance().createIRI(EX, "matrix-edge"));
 		NativeLmdbQuerySource.NativeAdjacency runs = typeMatrix && scanRoots > 0
 				? new MatrixFixtureAdjacency(inputRoots, roots)
 				: new MatrixFixtureAdjacency(roots, null);
-		SyntheticValueSource source = new SyntheticValueSource(new NumericParallelSource(values, new Object(), runs),
-				PlanValueCatalog.EMPTY).forEvaluation();
+		AtomicReference<NativeCancellationToken> cancellation = new AtomicReference<>();
+		Runnable observer = coordinatorLookup == null ? null : () -> coordinatorLookup.accept(cancellation.get());
+		SyntheticValueSource source = new SyntheticValueSource(
+				new NumericParallelSource(values, new Object(), runs, observer), PlanValueCatalog.EMPTY)
+						.forEvaluation();
+		cancellation.set(source.executionContext().cancellation());
 		try {
 			NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "predicate", 1), null);
 			layout.freeze(List.of("group", "predicate"));
@@ -983,9 +1107,11 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			for (int index = 0; index < valueReducers.length; index++) {
 				int column = countColumns + index;
 				AggKind kind = valueReducers[index];
-				specs[column] = AggregateSpec.slot(kind.name().toLowerCase(Locale.ROOT), argument,
-						false, kind);
+				boolean distinct = kind == AggKind.COUNT;
+				specs[column] = AggregateSpec.slot(distinct ? "distinctCount" : kind.name().toLowerCase(Locale.ROOT),
+						argument, distinct, kind);
 				outputs[column] = switch (kind) {
+				case COUNT -> AggregateOutput.countDistinct(argument);
 				case SUM -> AggregateOutput.sum(argument);
 				case AVG -> AggregateOutput.avg(argument);
 				case MIN -> AggregateOutput.minId(argument);
@@ -994,6 +1120,7 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 				default -> throw new IllegalArgumentException("Unsupported fixture reducer " + kind);
 				};
 				bindingsOut[column] = new AggOut(specs[column], switch (kind) {
+				case COUNT -> LmdbNativeKernelBindings.ENC_LONG_COUNT;
 				case SUM, AVG -> LmdbNativeKernelBindings.ENC_EXACT_NUMERIC;
 				case SAMPLE -> LmdbNativeKernelBindings.ENC_ROW_STATE;
 				default -> LmdbNativeKernelBindings.ENC_VALUE_ID;
@@ -1188,6 +1315,7 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		private final LmdbNativeRowDetachmentTest.FakeStoreSource values;
 		private final Object idSpace;
 		private final NativeLmdbQuerySource.NativeAdjacency adjacency;
+		private final Runnable beforeLookup;
 
 		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values) {
 			this(values, new Object(), null);
@@ -1195,9 +1323,15 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 
 		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values, Object idSpace,
 				NativeLmdbQuerySource.NativeAdjacency adjacency) {
+			this(values, idSpace, adjacency, null);
+		}
+
+		private NumericParallelSource(LmdbNativeRowDetachmentTest.FakeStoreSource values, Object idSpace,
+				NativeLmdbQuerySource.NativeAdjacency adjacency, Runnable beforeLookup) {
 			this.values = values;
 			this.idSpace = idSpace;
 			this.adjacency = adjacency;
+			this.beforeLookup = beforeLookup;
 		}
 
 		@Override
@@ -1235,6 +1369,9 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 
 		@Override
 		public Value lazyValue(long id) {
+			if (beforeLookup != null) {
+				beforeLookup.run();
+			}
 			return values.lazyValue(id);
 		}
 

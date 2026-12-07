@@ -16,6 +16,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -674,7 +675,7 @@ final class LmdbNativeParallelKernelAggregate {
 						memoryRefused ? LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL : "task-budget");
 			}
 			int workers = reservation.grantedWorkers();
-			try (var noSpill = NativeExecutionContext.refuseAggregateSpill()) {
+			try {
 				return attempt.apply(reservation);
 			} catch (MemoryRefusal | LmdbNativeKernelPartitions.ParallelKernelDecline
 					| KernelRuntime.AllocationDeniedException decline) {
@@ -1376,17 +1377,42 @@ final class LmdbNativeParallelKernelAggregate {
 		private final Runnable cancellationPoll;
 		private final PartialMemory outputMemory;
 		private final GroupPartition[] partitions;
+		private final NativeGroupIteration emitter;
+		private final KernelGroupLayout layout;
+		private final AggregateSpec[] specs;
+		private final long runBytes;
+		private final long spillBytes;
+		private final long partitionBytes;
+		private KernelRuntime.AggregateMemory spillReserve;
+		private NativeTypedGroupStore spilled;
 		private long size;
 
 		private PartitionedGroups(RowState row, NativeGroupIteration emitter, Aggregate aggregate,
 				LmdbNativeKernelHooks hooks, int workers) {
+			this(row, emitter, aggregate, hooks, workers, null);
+		}
+
+		private PartitionedGroups(RowState row, NativeGroupIteration emitter, Aggregate aggregate,
+				LmdbNativeKernelHooks hooks, int workers, KernelGroupLayout layout) {
 			this.row = row;
+			this.emitter = emitter;
+			this.layout = layout;
+			this.specs = layout == null ? null
+					: Arrays.stream(layout.outs)
+							.map(out -> out.spec)
+							.toArray(AggregateSpec[]::new);
+			// A bounded initial run sized like an exchange page leaves the rest of the ledger to workers and maps.
+			long localBytes = layout == null ? Long.MAX_VALUE : NativeCountGroupStore.configuredMaxBytes();
+			runBytes = Math.min(localBytes, Math.max(4096L, FILL_ROWS * 8L * (aggregate.groupCols.length + 3L)));
+			spillBytes = layout == null || !NativeExecutionContext.aggregateSpillAllowed() ? 0L
+					: NativeTypedGroupStore.startupBytes(layout.groupEngineSlots, specs, row, runBytes);
 			this.aggregate = aggregate;
 			countOnly = plainCounts(aggregate);
 			this.distinctSemantics = row.keyAuthority() == null ? null : new AuthorityTermSemantics(row.keyAuthority());
 			this.hooks = hooks;
 			this.cancellationPoll = () -> checkCoordinator(row, emitter);
 			int partitionCount = aggregate.groupCols.length == 0 ? 1 : Integer.highestOneBit(workers - 1) << 1;
+			partitionBytes = localBytes / partitionCount;
 			PartialMemory memory = PartialMemory.open(row.memoryScope, 0L);
 			try {
 				memory.reserveExchange(workers);
@@ -1404,7 +1430,10 @@ final class LmdbNativeParallelKernelAggregate {
 			int index = (hash ^ (hash >>> 16)) & (partitions.length - 1);
 			GroupPartition partition = partitions[index];
 			if (partition == null) {
-				partition = new GroupPartition(PartialMemory.open(row.memoryScope, 0L));
+				// Coordinator retention shares one local allowance. Spooling before a partition consumes more
+				// than its share gives live workers room to allocate their next window.
+				long available = spillBytes == 0L ? Long.MAX_VALUE : partitionBytes;
+				partition = new GroupPartition(PartialMemory.open(row.memoryScope, 0L, available));
 				partitions[index] = partition;
 			}
 			return partition;
@@ -1430,18 +1459,162 @@ final class LmdbNativeParallelKernelAggregate {
 				// Resolve the recorded representative in the query thread's id authority. No sibling transaction
 				// or per-window hook is used across the exchange.
 				LongsKey key = entry.getKey().normalize(row.keyAuthority(), cancellationPoll);
-				GroupPartition partition = partition(key);
-				mergePartial(group(partition, key), entry.getValue(), aggregate, hooks, distinctSemantics,
-						partition.memory,
-						cancellationPoll, distinct);
+				acceptGroup(key, entry.getValue(), distinct);
 				entries.remove();
 				batch.memory.releaseGroup(entry.getKey(), entry.getValue(), cancellationPoll);
+			}
+			reserveAsPartitionsGrow();
+		}
+
+		private void reserveAsPartitionsGrow() {
+			if (spillBytes == 0L || spillReserve != null || spilled != null) {
+				return;
+			}
+			// Protect the sorter workspace once the map occupies at least that much memory. Small exchanges
+			// never need a second owner's workspace, and the consumed batch has already released its charges.
+			long remaining = spillBytes;
+			for (GroupPartition partition : partitions) {
+				if (partition != null) {
+					remaining -= partition.memory.bytes();
+					if (remaining <= 0L) {
+						reserveSpill();
+						return;
+					}
+				}
+			}
+		}
+
+		private boolean reserveSpill() {
+			if (spillReserve != null) {
+				return true;
+			}
+			if (spillBytes == 0L) {
+				return false;
+			}
+			KernelRuntime.AggregateMemory reserve = KernelRuntime.AggregateMemory.forLedger(
+					row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), "parallel-aggregate-spill");
+			if (reserve.tryReserve(spillBytes)) {
+				spillReserve = reserve;
+				return true;
+			}
+			reserve.close();
+			return false;
+		}
+
+		private void acceptGroup(LongsKey key, Partial from, DistinctPhase distinct) {
+			int channel = 0;
+			if (spilled == null) {
+				try {
+					GroupPartition partition = partition(key);
+					Partial into = group(partition, key);
+					into.observe(from.rootOrdinal, from.localOrdinal);
+					for (; channel < aggregate.outputs.length; channel++) {
+						cancellationPoll.run();
+						mergePartialChannel(into, from, channel, aggregate, hooks, distinctSemantics,
+								partition.memory, cancellationPoll, distinct);
+					}
+					return;
+				} catch (LmdbNativeKernelPartitions.ParallelKernelDecline pressure) {
+					if (!isMemoryRefusal(pressure) || !reserveSpill()) {
+						throw pressure;
+					}
+					try {
+						spillPartitions();
+					} catch (IOException failure) {
+						throw new UncheckedIOException(failure);
+					}
+					// A DISTINCT union may have admitted some of this channel's membership. Reapplying it to the
+					// sorted spill is idempotent. Numeric/sample allocations are reserved before mutating their
+					// channel.
+				}
+			}
+			try {
+				writeFragment(key, from, channel);
+			} catch (IOException failure) {
+				throw new UncheckedIOException(failure);
+			}
+		}
+
+		void releaseUnusedSpillReserve() {
+			if (spillReserve != null) {
+				spillReserve.close();
+				spillReserve = null;
+			}
+		}
+
+		private void spillPartitions() throws IOException {
+			try {
+				NativeExecutionContext.checkAggregateSpillAllowed();
+			} catch (KernelRuntime.AllocationDeniedException pressure) {
+				throw new MemoryRefusal(pressure, false);
+			}
+			spilled = NativeTypedGroupStore.forExchangedPartials(layout.groupEngineSlots, specs, emitter.aggContext,
+					row, aggregate, runBytes, spillReserve);
+			spillReserve = null;
+			for (int partitionIndex = 0; partitionIndex < partitions.length; partitionIndex++) {
+				GroupPartition partition = partitions[partitionIndex];
+				if (partition == null) {
+					continue;
+				}
+				Iterator<Map.Entry<LongsKey, Partial>> groups = partition.groups.entrySet().iterator();
+				while (groups.hasNext()) {
+					cancellationPoll.run();
+					Map.Entry<LongsKey, Partial> entry = groups.next();
+					writeFragment(entry.getKey(), entry.getValue(), 0);
+					groups.remove();
+					partition.memory.releaseGroup(entry.getKey(), entry.getValue(), cancellationPoll);
+				}
+				partitions[partitionIndex] = null;
+				partition.memory.close();
+			}
+		}
+
+		private void writeFragment(LongsKey key, Partial partial, int firstChannel) throws IOException {
+			spilled.beginExchangedGroup(key.ids, partial.rootOrdinal, partial.localOrdinal);
+			for (int channel = firstChannel; channel < specs.length; channel++) {
+				cancellationPoll.run();
+				NativeReducerCapabilities reducer = specs[channel].reducer;
+				if (reducer.membership == NativeReducerCapabilities.Membership.RDF_TERM
+						&& aggregate.outputs[channel].isDistinctKind()) {
+					KernelRuntime.LongHashSet members = partial.distinctIds[channel];
+					if (members != null) {
+						int output = channel;
+						members.forEach(id -> {
+							try {
+								spilled.addExchangedTerm(output, id);
+							} catch (IOException failure) {
+								throw new UncheckedIOException(failure);
+							}
+						}, cancellationPoll);
+					}
+					continue;
+				}
+				switch (reducer.mergeLaw) {
+				case EXACT_COUNT:
+					spilled.addExchangedCount(channel, partial.counts[channel]);
+					break;
+				case EXACT_NUMERIC:
+					spilled.addExchangedSummary(channel, partial.sums[channel], partial.avgCounts[channel],
+							partial.errors[channel]);
+					break;
+				case EXTREMA_REPRESENTATIVE:
+					if (partial.hasWinner[channel]) {
+						spilled.addExchangedTerm(channel, partial.winners[channel]);
+					}
+					break;
+				case ELIGIBLE_SAMPLE:
+					spilled.addExchangedSummary(channel, partial.samples[channel], 0L, false);
+					break;
+				default:
+					throw new IllegalStateException("Unsupported parallel partial " + reducer.description());
+				}
 			}
 		}
 
 		@Override
 		public void close() {
-			Throwable failure = null;
+			Throwable failure = KernelRuntime.closeResource(spilled, null);
+			failure = KernelRuntime.closeResource(spillReserve, failure);
 			for (GroupPartition partition : partitions) {
 				if (partition != null) {
 					failure = KernelRuntime.closeResource(partition.memory, failure);
@@ -1768,7 +1941,7 @@ final class LmdbNativeParallelKernelAggregate {
 							mergeHooks.completedAggregateValues(completed.values);
 						}
 					} else {
-						groups = new PartitionedGroups(row, emitter, aggregate, mergeHooks, threads);
+						groups = new PartitionedGroups(row, emitter, aggregate, mergeHooks, threads, layout);
 					}
 				} catch (LmdbNativeKernelPartitions.ParallelKernelDecline decline) {
 					if (isMemoryRefusal(decline)) {
@@ -1843,6 +2016,23 @@ final class LmdbNativeParallelKernelAggregate {
 				PARALLEL_RUNS.incrementAndGet();
 				telemetry.publish(emitter.explainTarget, "ordered-input-events");
 				return results;
+			}
+			if (groups != null) {
+				groups.releaseUnusedSpillReserve();
+				if (groups.spilled != null) {
+					try {
+						List<BindingSet> results = NativeReplayBindingList.copyCompleted(groups.spilled.cursor(emitter),
+								emitter, groups.spilled.ledger(), true);
+						retainedResults = results;
+						checkCoordinator(row, emitter);
+						PARALLEL_RUNS.incrementAndGet();
+						telemetry.publish(emitter.explainTarget, "canonical-group-partials");
+						exchange.publishMetrics(emitter.explainTarget);
+						return results;
+					} catch (EncounterOrderFallback fallback) {
+						return recoverOrRethrow(fallback, emitter.explainTarget, false);
+					}
+				}
 			}
 			if (groups != null && groups.size == 0 && layout.groupEngineSlots.length == 0) {
 				// A global aggregate over no input still emits COUNT 0, SUM/AVG 0 and no extrema.
@@ -2590,8 +2780,9 @@ final class LmdbNativeParallelKernelAggregate {
 										DistinctPhase distinct = new DistinctPhase(emitter.cancellation)) {
 									for (int r = 0; r < filled; r++) {
 										mergeRow(batch.groups, buffer, r * stride, layout, aggregate, hooks,
-												keyAuthority,
-												workerKeySemantics, memory, cancellationPoll, distinct, countOnly);
+												keyAuthority, workerKeySemantics, memory, cancellationPoll,
+												distinct, countOnly, rootOrdinal, localOrdinal);
+										localOrdinal = Math.addExact(localOrdinal, 1L);
 										if (batch.groups.size() == PARTIAL_BATCH_GROUPS) {
 											exchange.publish(batch, cancellationPoll);
 										}
@@ -3320,7 +3511,8 @@ final class LmdbNativeParallelKernelAggregate {
 	private static void mergeRow(HashMap<LongsKey, Partial> merged, long[] buffer, int base, KernelGroupLayout layout,
 			Aggregate aggregate, LmdbNativeKernelHooks hooks, NativeTermAuthority keyAuthority,
 			KernelHooks keySemantics,
-			PartialMemory memory, Runnable cancellationPoll, DistinctPhase distinct, boolean countOnly) {
+			PartialMemory memory, Runnable cancellationPoll, DistinctPhase distinct, boolean countOnly,
+			long rootOrdinal, long localOrdinal) {
 		cancellationPoll.run();
 		int groupLength = layout.groupEngineSlots.length;
 		LongsKey key = LongsKey.from(Arrays.copyOfRange(buffer, base, base + groupLength), keyAuthority,
@@ -3331,6 +3523,7 @@ final class LmdbNativeParallelKernelAggregate {
 			partial = new Partial(layout.outs.length, countOnly);
 			merged.put(key, partial);
 		}
+		partial.observe(rootOrdinal, localOrdinal);
 		int offset = base + groupLength;
 		for (int i = 0; i < layout.outs.length; i++) {
 			if ((i & 1023) == 0) {
@@ -3391,37 +3584,31 @@ final class LmdbNativeParallelKernelAggregate {
 		ids.forEach(id -> targetSet.add(id, cancellationPoll), cancellationPoll);
 	}
 
-	private static void mergePartial(Partial into, Partial from, Aggregate aggregate, LmdbNativeKernelHooks hooks,
-			KernelHooks distinctSemantics, PartialMemory memory, Runnable cancellationPoll, DistinctPhase distinct) {
-		for (int i = 0; i < into.counts.length; i++) {
-			if ((i & 1023) == 0) {
-				cancellationPoll.run();
+	private static void mergePartialChannel(Partial into, Partial from, int index, Aggregate aggregate,
+			LmdbNativeKernelHooks hooks, KernelHooks distinctSemantics, PartialMemory memory,
+			Runnable cancellationPoll, DistinctPhase distinct) {
+		AggregateOutput output = aggregate.outputs[index];
+		if (output.isDistinctKind()) {
+			unionDistinct(into, index, from.distinctIds[index], distinctSemantics, memory, cancellationPoll, distinct);
+			return;
+		}
+		switch (output.kind) {
+		case LmdbNativeKernelIr.AGG_COUNT_STAR:
+		case LmdbNativeKernelIr.AGG_COUNT:
+			into.counts[index] = FactorizedTail.addCounts(into.counts[index], from.counts[index]);
+			break;
+		case LmdbNativeKernelIr.AGG_SUM:
+		case LmdbNativeKernelIr.AGG_AVG:
+			mergeNumeric(into, index, from.sums[index], from.avgCounts[index], from.errors[index], memory);
+			break;
+		case LmdbNativeKernelIr.AGG_ROW_STATE:
+			mergeSample(into, index, from.samples[index], memory);
+			break;
+		default: // AGG_MIN_ID / AGG_MAX_ID
+			if (from.hasWinner[index]) {
+				mergeWinner(into, index, from.winners[index], hooks, output.kind == LmdbNativeKernelIr.AGG_MIN_ID);
 			}
-			if (aggregate.outputs[i].isDistinctKind()) {
-				// exactly the interpreted engine's rule: distinct channels union, and nothing is counted or summed
-				// until the union across every partition is complete
-				unionDistinct(into, i, from.distinctIds[i], distinctSemantics, memory, cancellationPoll, distinct);
-				continue;
-			}
-			switch (aggregate.outputs[i].kind) {
-			case LmdbNativeKernelIr.AGG_COUNT_STAR:
-			case LmdbNativeKernelIr.AGG_COUNT:
-				into.counts[i] = FactorizedTail.addCounts(into.counts[i], from.counts[i]);
-				break;
-			case LmdbNativeKernelIr.AGG_SUM:
-			case LmdbNativeKernelIr.AGG_AVG:
-				mergeNumeric(into, i, from.sums[i], from.avgCounts[i], from.errors[i], memory);
-				break;
-			case LmdbNativeKernelIr.AGG_ROW_STATE:
-				mergeSample(into, i, from.samples[i], memory);
-				break;
-			default: // AGG_MIN_ID / AGG_MAX_ID
-				if (from.hasWinner[i]) {
-					mergeWinner(into, i, from.winners[i], hooks,
-							aggregate.outputs[i].kind == LmdbNativeKernelIr.AGG_MIN_ID);
-				}
-				break;
-			}
+			break;
 		}
 	}
 
@@ -3843,25 +4030,35 @@ final class LmdbNativeParallelKernelAggregate {
 		private static final long OWNER_OBJECT_BYTES = 64L;
 		private static final long PARTIAL_OBJECT_BYTES = 128L;
 		private final LmdbQueryMemoryManager.Reservation reservation;
+		private final long localBytes;
 		private int mapCapacity;
 		private int groupCount;
 		private boolean closed;
 
-		private PartialMemory(LmdbQueryMemoryManager.Reservation reservation) {
+		private PartialMemory(LmdbQueryMemoryManager.Reservation reservation, long localBytes) {
 			this.reservation = reservation;
+			this.localBytes = localBytes;
 		}
 
 		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes) {
+			return open(memoryScope, workerScratchBytes, Long.MAX_VALUE);
+		}
+
+		static PartialMemory open(LmdbNativeQueryMemoryScope memoryScope, long workerScratchBytes, long localBytes) {
 			if (memoryScope == null) {
 				throw new LmdbNativeKernelPartitions.ParallelKernelDecline("aggregate-memory-scope-unavailable");
 			}
 			LmdbQueryMemoryManager.QueryLedger ledger = memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
 			long fixed = add(MAP_OBJECT_BYTES + OWNER_OBJECT_BYTES, workerScratchBytes);
-			LmdbQueryMemoryManager.Reservation reservation = ledger.reserve(fixed, null);
+			LmdbQueryMemoryManager.Reservation reservation = fixed <= localBytes ? ledger.reserve(fixed, null) : null;
 			if (reservation == null) {
 				throw LmdbNativeKernelPartitions.ParallelKernelDecline.memory("aggregate-memory-budget");
 			}
-			return new PartialMemory(reservation);
+			return new PartialMemory(reservation, localBytes);
+		}
+
+		long bytes() {
+			return reservation.bytes();
 		}
 
 		private static long workerScratchBytes(int stride, int slotCount) {
@@ -3950,7 +4147,8 @@ final class LmdbNativeParallelKernelAggregate {
 			if (bytes == 0L) {
 				return true;
 			}
-			return !closed && reservation.tryGrow(bytes);
+			return !closed && (localBytes == Long.MAX_VALUE || bytes <= localBytes - reservation.bytes())
+					&& reservation.tryGrow(bytes);
 		}
 
 		@Override
@@ -4049,6 +4247,14 @@ final class LmdbNativeParallelKernelAggregate {
 		final Value[] samples;
 		/** Merged DISTINCT ids per output; null until that channel sees its first value. */
 		final KernelRuntime.LongHashSet[] distinctIds;
+		long rootOrdinal = Long.MAX_VALUE, localOrdinal;
+
+		void observe(long root, long local) {
+			if (root < rootOrdinal || root == rootOrdinal && local < localOrdinal) {
+				rootOrdinal = root;
+				localOrdinal = local;
+			}
+		}
 
 		Partial(int outs, boolean countOnly) {
 			counts = new long[outs];

@@ -92,6 +92,24 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	NativeTypedGroupStore(int[] groups, AggregateSpec[] specs, AggContext original, RowState row,
 			Aggregate finalAggregate, boolean encounterOrderChanging, boolean allowSpill) {
+		this(groups, specs, original, row, finalAggregate, encounterOrderChanging, allowSpill,
+				runBytes(NativeCountGroupStore.configuredMaxBytes()), null);
+	}
+
+	static long startupBytes(int[] groups, AggregateSpec[] specs, RowState row, long runBytes) {
+		int width = 2 * groups.length + membershipWidth(specs) + 5;
+		return startupBytes(groups.length, specs.length, width, row.base.size(), runBytes);
+	}
+
+	static NativeTypedGroupStore forExchangedPartials(int[] groups, AggregateSpec[] specs, AggContext context,
+			RowState row, Aggregate aggregate, long runBytes, KernelRuntime.AggregateMemory preclaimed) {
+		// The IR worker has already enforced the exact-order guards on its partial arithmetic and extrema.
+		return new NativeTypedGroupStore(groups, specs, context, row, aggregate, true, true, runBytes, preclaimed);
+	}
+
+	private NativeTypedGroupStore(int[] groups, AggregateSpec[] specs, AggContext original, RowState row,
+			Aggregate finalAggregate, boolean encounterOrderChanging, boolean allowSpill, long runBytes,
+			KernelRuntime.AggregateMemory preclaimed) {
 		this.groups = groups;
 		this.allowSpill = allowSpill;
 		this.specs = specs;
@@ -104,7 +122,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.backing = store;
 		this.cancellation = row.cancellation;
 		this.ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger, "typed-group-state");
+		this.memory = preclaimed == null ? KernelRuntime.AggregateMemory.forLedger(ledger, "typed-group-state")
+				: preclaimed;
 		NativeExecutionContext owner = source instanceof SyntheticValueSource synthetic ? synthetic.executionContext()
 				: null;
 		this.values = allowSpill ? owner == null ? new NativeExecutionContext() : new NativeExecutionContext(owner)
@@ -118,7 +137,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.weightOffset = valueOffset + 1;
 		this.width = weightOffset + 1;
 		long localBytes = NativeCountGroupStore.configuredMaxBytes();
-		this.runBytes = runBytes(localBytes);
+		this.runBytes = runBytes;
 		// Direct input retains one encounter ordinal. Shared parallel collectors supply root/local pairs
 		// and keep the ordered event route using allowSpill=false.
 		int partialWidth = finalAggregate == null && allowSpill
@@ -148,7 +167,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 						}
 					});
 			if (!compactOnly) {
-				memory.reserve(startupBytes(groups.length, specs.length, width, row.base.size(), runBytes));
+				if (preclaimed == null) {
+					memory.reserve(startupBytes(groups.length, specs.length, width, row.base.size(), runBytes));
+				}
 				this.scratch = new long[width];
 				this.read = new long[width];
 				this.previous = new long[width];
@@ -289,6 +310,43 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			fail(new UncheckedIOException(failure));
 		} catch (RuntimeException | Error failure) {
 			fail(failure);
+		}
+	}
+
+	// The coordinator owns the canonical key and the reusable encoder until the fragment has been written.
+	void beginExchangedGroup(long[] key, long root, long local) throws IOException {
+		checkWritable();
+		check();
+		preparePartialKey(key, root, local);
+		membership.add(scratch, root);
+	}
+
+	void addExchangedCount(int channel, long count) throws IOException {
+		poll();
+		appendAdditive(channel, count, 0L);
+	}
+
+	void addExchangedTerm(int channel, long term) throws IOException {
+		poll();
+		if (term == UNKNOWN) {
+			return;
+		}
+		scratch[tagOffset] = channel + 1L;
+		scratch[membershipOffset] = specs[channel].reducer.membership == NativeReducerCapabilities.Membership.RDF_TERM
+				? canonical(term)
+				: 0L;
+		scratch[valueOffset] = term;
+		scratch[weightOffset] = 1L;
+		membership.add(scratch, scratch[ordinalOffset]);
+	}
+
+	void addExchangedSummary(int channel, Value value, long count, boolean error) throws IOException {
+		poll();
+		if (value != null || error) {
+			scratch[tagOffset] = -(2L * specs.length + channel + 1L);
+			scratch[valueOffset] = values.internGeneratedKey(value);
+			scratch[weightOffset] = error ? -1L : count;
+			membership.add(scratch, scratch[ordinalOffset]);
 		}
 	}
 
@@ -528,6 +586,22 @@ final class NativeTypedGroupStore implements AutoCloseable {
 			state.avgCounts[index] = record[weightOffset];
 		} else {
 			state.addExternal(index, record[valueOffset], 1L);
+		}
+	}
+
+	private void mergeExchangedSummary(AggState state, int index, long[] record) {
+		NativeReducerCapabilities.MergeLaw law = specs[index].reducer.mergeLaw;
+		long count = record[weightOffset];
+		if (law == NativeReducerCapabilities.MergeLaw.ELIGIBLE_SAMPLE) {
+			if (state.extremeValue(index) == null) {
+				state.setExtremeValue(index, values.valueOf(record[valueOffset]));
+			}
+		} else if (count < 0L) {
+			state.typeErrors[index] = true;
+		} else if (!state.typeErrors[index]) {
+			Literal sum = (Literal) values.valueOf(record[valueOffset]);
+			state.setSumValue(index, AggState.addNumeric(state.sumValue(index), sum));
+			state.avgCounts[index] = FactorizedTail.addCounts(state.avgCounts[index], count);
 		}
 	}
 
@@ -820,7 +894,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 						System.arraycopy(read, 0, previous, 0, groups.length);
 					}
 					int tag = Math.toIntExact(read[tagOffset]);
-					if (tag < -specs.length) {
+					if (tag < -2 * specs.length) {
+						mergeExchangedSummary(state, -1 - 2 * specs.length - tag, read);
+					} else if (tag < -specs.length) {
 						installCheckpoint(state, -1 - specs.length - tag, read);
 					} else if (tag < 0) {
 						applyPartial(state, -1 - tag, read[valueOffset], read[weightOffset]);
