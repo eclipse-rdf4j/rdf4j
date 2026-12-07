@@ -46,7 +46,9 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
@@ -704,6 +706,29 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 					new OutputMods(new int[] { 1 }, null, false, 7L, 3L)))
 							.containsExactlyElementsOf(expected);
 			assertThat(manager.usedBytes()).isZero();
+		}
+	}
+
+	@Test
+	void completedRangeRankingAppliesHavingAndComputedOrderWithEncounterTies() {
+		initializeRepository();
+		String group = "SELECT ?s (SUM(?o) AS ?sum) WHERE { ?s <" + EX + "numeric> ?o } GROUP BY ?s";
+		String ranked = group + " HAVING (SUM(?o) < 140) ORDER BY IF(?sum >= 120, 0, 1) OFFSET 3 LIMIT 25";
+		String parallel = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			List<BindingSet> encounter = QueryResults.asList(forced(connection, group, parallel).evaluate());
+			assertThat(encounter).hasSize(ROWS);
+			List<BindingSet> expected = encounter.stream()
+					.filter(row -> ((Literal) row.getValue("sum")).intValue() < 140)
+					.sorted(Comparator.comparingInt(row -> ((Literal) row.getValue("sum")).intValue() >= 120 ? 0 : 1))
+					.skip(3)
+					.limit(25)
+					.toList();
+			SailTupleQuery prepared = forced(connection, ranked, parallel);
+			assertThat(QueryResults.asList(prepared.evaluate())).containsExactlyElementsOf(expected);
+			String plan = prepared.explain(Explanation.Level.Telemetry).toJson();
+			assertThat(plan).containsPattern("\"nativeIrParallelReductionActual\"\\s*:\\s*\"completed-root-groups\"");
+			assertThat(plan).containsPattern("\"nativeIrParallelCompletedArchiveRowsActual\"\\s*:\\s*0\\b");
 		}
 	}
 
