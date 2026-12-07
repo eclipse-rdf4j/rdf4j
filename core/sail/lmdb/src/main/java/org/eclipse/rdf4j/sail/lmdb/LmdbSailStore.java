@@ -10302,6 +10302,12 @@ class LmdbSailStore implements SailStore {
 	}
 
 	private final class LmdbSailSource extends BackingSailSource {
+		@Override
+		public boolean requiresWriteCoordination() {
+			// A write must be sized against the mapped files, and may have to grow them, before it is published.
+			return true;
+		}
+
 		private boolean belongsTo(LmdbSailStore store, Object owner) {
 			return LmdbSailStore.this == store && (writerOwner == null || writerOwner == owner);
 		}

@@ -1186,7 +1186,7 @@ public abstract class Changeset implements SailSink, ModelFactory {
 	}
 
 	/** Atomically hands off this generation and its admission lease without consuming the reusable writer. */
-	Transfer transfer(SailSourceBranch branch) {
+	Transfer transfer(SailSource branch) {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			Changeset copy = null;
 			boolean published = false;

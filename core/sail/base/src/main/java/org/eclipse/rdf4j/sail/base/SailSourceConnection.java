@@ -860,7 +860,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			transactionExplicitRoot = store.getExplicitSailSource();
 			transactionInferredRoot = store.getInferredSailSource();
 			try {
-				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
+				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)
+						&& SailBranches.sharesDatasetSnapshot(transactionExplicitRoot, transactionInferredRoot)) {
 					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot()) {
 						explicitOnlyBranch = snapshot.fork(transactionExplicitRoot, this);
 						inferredOnlyBranch = snapshot.fork(transactionInferredRoot, this);
@@ -869,7 +870,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					explicitOnlyBranch = transactionExplicitRoot.fork(this);
 					inferredOnlyBranch = transactionInferredRoot.fork(this);
 				}
-				includeInferredBranch = new UnionSailSource(inferredOnlyBranch, explicitOnlyBranch);
+				includeInferredBranch = SailBranches.union(inferredOnlyBranch, explicitOnlyBranch);
 			} catch (RuntimeException | Error failure) {
 				SourceClosingSailDataset.closeAfterFailure(failure, explicitOnlyBranch, inferredOnlyBranch);
 				explicitOnlyBranch = null;
@@ -1107,9 +1108,9 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					// IsolationLevels.NONE
 					SailSource explicit = getExplicitSailSource();
 					SailSource inferred = getInferredSailSource();
-					source = new UnionSailSource(explicit, inferred);
+					source = SailBranches.union(explicit, inferred);
 				} else if (op.isIncludeInferred()) {
-					source = new UnionSailSource(explicitOnlyBranch, inferredOnlyBranch);
+					source = SailBranches.union(explicitOnlyBranch, inferredOnlyBranch);
 				} else {
 					source = branch(IncludeInferred.explicitOnly);
 				}
@@ -1609,7 +1610,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	private SailSource branch(IncludeInferred includeinferred) throws SailException {
 		if (!useTransactionReadBranch()) {
 			SailSource retainedSource = switch (includeinferred) {
-			case all -> new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			case all -> SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 			case inferredOnly -> getInferredSailSource();
 			case explicitOnly -> getExplicitSailSource();
 			};
@@ -1629,7 +1630,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return new DelegatingSailSource(explicitOnlyBranch, false);
 		} else if (includeinferred == IncludeInferred.all && active) {
 			// don't actually branch source
-			return new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			return SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 		} else if (includeinferred == IncludeInferred.inferredOnly && active) {
 			// don't actually branch source
 			return getInferredSailSource();
@@ -1638,7 +1639,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return getExplicitSailSource();
 		} else if (includeinferred == IncludeInferred.all) {
 			// create a new branch for read operation
-			return new UnionSailSource(getInferredSailSource().fork(), getExplicitSailSource().fork());
+			return SailBranches.union(getInferredSailSource().fork(), getExplicitSailSource().fork());
 		} else if (includeinferred == IncludeInferred.inferredOnly) {
 			// create a new branch for read operation
 			return getInferredSailSource().fork();

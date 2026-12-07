@@ -345,6 +345,20 @@ public interface SailSource extends SailClosable {
 		return this;
 	}
 
+	/**
+	 * Indicates whether branches of this source must use the write-coordination protocol: write intents, preflight
+	 * estimates, prepared-write and publication reservations, dataset admission and retained flush batches. A source
+	 * that returns {@code false} implements none of those hooks and is never called through them.
+	 * <p>
+	 * The default is {@code true} so that a source of unknown kind, such as a decorator that does not forward this
+	 * method, keeps the complete protocol. {@link BackingSailSource} answers {@code false}; a store that implements any
+	 * of the hooks overrides that. A decorator should forward the answer of the source it wraps.
+	 */
+	@InternalUseOnly
+	default boolean requiresWriteCoordination() {
+		return true;
+	}
+
 	/** Explicit opt-in; unknown implementations keep the complete legacy list-preflight protocol. */
 	@InternalUseOnly
 	default boolean supportsStreamingWritePreflight() {
@@ -576,6 +590,18 @@ public interface SailSource extends SailClosable {
 	 */
 	@InternalUseOnly
 	default boolean hasPendingWriteChanges() {
+		return false;
+	}
+
+	/**
+	 * Indicates that {@link #prepare()} and {@link #flush()} would currently have no effect: nothing is buffered,
+	 * frozen, prepared or suspended in this source. A source that adds behaviour of its own to preparation or
+	 * publication keeps the default.
+	 *
+	 * @return {@code true} only if preparation and publication can be skipped
+	 */
+	@InternalUseOnly
+	default boolean hasNothingToPublish() {
 		return false;
 	}
 

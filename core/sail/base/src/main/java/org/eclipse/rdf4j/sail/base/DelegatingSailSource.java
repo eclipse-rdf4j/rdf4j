@@ -93,6 +93,11 @@ class DelegatingSailSource implements SailSource, FrozenFlush {
 	}
 
 	@Override
+	public boolean requiresWriteCoordination() {
+		return delegate.requiresWriteCoordination();
+	}
+
+	@Override
 	public boolean supportsStreamingWritePreflight() {
 		// Subclasses can override legacy admission. Opt in explicitly before bypassing that boundary.
 		return getClass() == DelegatingSailSource.class && delegate.supportsStreamingWritePreflight();
@@ -258,6 +263,12 @@ class DelegatingSailSource implements SailSource, FrozenFlush {
 	@Override
 	public boolean hasPendingWriteChanges() {
 		return delegate.hasPendingWriteChanges();
+	}
+
+	@Override
+	public boolean hasNothingToPublish() {
+		// A subclass may add work to prepare or flush. Opt in explicitly before letting callers skip them.
+		return getClass() == DelegatingSailSource.class && delegate.hasNothingToPublish();
 	}
 
 	@Override
