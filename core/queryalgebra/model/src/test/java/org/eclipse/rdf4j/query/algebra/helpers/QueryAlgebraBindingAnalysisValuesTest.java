@@ -121,6 +121,7 @@ class QueryAlgebraBindingAnalysisValuesTest {
 		StatementPattern scan = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("label"));
 		OutputFacts scanFacts = analyze(new Filter(scan, new SameTerm(Var.of("label"), new ValueConstant(constant))));
 		assertThat(scanFacts.guaranteedOutputs()).contains("label");
+		assertThat(scanFacts.valueKinds()).containsEntry("label", Set.of(ValueKind.LITERAL));
 		assertThat(scanFacts.fixedValues()).doesNotContainKey("label");
 
 		MapBindingSet row = new MapBindingSet();

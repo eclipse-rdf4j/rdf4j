@@ -77,6 +77,11 @@ final class SlotAwareQueryEvaluationContext implements QueryEvaluationContext {
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return delegate.getBlankNodeAllocationScope();
 	}
@@ -84,6 +89,11 @@ final class SlotAwareQueryEvaluationContext implements QueryEvaluationContext {
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return delegate.getActiveGraph();
+	}
+
+	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
 	}
 
 	@Override

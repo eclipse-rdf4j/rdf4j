@@ -2994,7 +2994,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 			bindingSets.add(bindingSet);
 		}
 
-		bsa.setBindingSets(bindingSets);
+		bsa.setBindingSets(BindingSetAssignment.snapshotBindingSets(bindingSets));
 
 		graphPattern.addRequiredTE(bsa);
 		return bsa;
@@ -3026,7 +3026,7 @@ public class TupleExprBuilder extends AbstractASTVisitor {
 			bindingSets.add(bindingSet);
 		}
 
-		bsa.setBindingSets(bindingSets);
+		bsa.setBindingSets(BindingSetAssignment.snapshotBindingSets(bindingSets));
 
 		return bsa;
 	}
