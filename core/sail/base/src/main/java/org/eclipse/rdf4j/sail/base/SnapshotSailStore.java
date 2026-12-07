@@ -108,6 +108,11 @@ public class SnapshotSailStore implements SailStore {
 				try {
 					explicit = explicitAutoFlush.datasetDirect(level, observe);
 					inferredDataset = inferredAutoFlush.datasetDirect(level, observe);
+					if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+						SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+						explicitAutoFlush.establishSerializableBoundary(snapshot);
+						inferredAutoFlush.establishSerializableBoundary(snapshot);
+					}
 				} catch (RuntimeException | Error acquisitionFailure) {
 					failure = acquisitionFailure;
 				} finally {
@@ -139,8 +144,8 @@ public class SnapshotSailStore implements SailStore {
 
 	/** Register both boundaries before admission can pin either physical snapshot. */
 	void retainSerializableHistory(SailDatasetSnapshot snapshot, IsolationLevel level) {
-		snapshot.getOrCreate(explicitAutoFlush, () -> explicitAutoFlush.sink(level));
-		snapshot.getOrCreate(inferredAutoFlush, () -> inferredAutoFlush.sink(level));
+		snapshot.retainHistory(explicitAutoFlush, level);
+		snapshot.retainHistory(inferredAutoFlush, level);
 	}
 
 	/**

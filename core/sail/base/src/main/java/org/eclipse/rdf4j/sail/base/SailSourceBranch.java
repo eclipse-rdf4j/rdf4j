@@ -679,22 +679,22 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			}
 		};
 		changeset.setSinkIsolationLevel(level);
-		try {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			lockSinkAdmission();
 			try {
 				if (closed) {
 					throw new SailException("SailSourceBranch is closed");
 				}
 				pending.add(changeset);
+				if (snapshotAcquisition != null && level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
+					SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+					if (snapshot != null) {
+						// Copy under the same guard as registration and cancellation of staged publications.
+						snapshot.copyHistoryTo(this, changeset);
+					}
+				}
 			} finally {
 				semaphore.unlock();
-			}
-			if (snapshotAcquisition != null && level.isCompatibleWith(IsolationLevels.SERIALIZABLE)) {
-				SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
-				if (snapshot != null) {
-					// Registration covers later publications; the retained boundary supplies the earlier prefix.
-					snapshot.copyValidationTo(this, changeset);
-				}
 			}
 		} catch (RuntimeException | Error admissionFailure) {
 			Throwable cleanupFailure = closeResource(
@@ -706,6 +706,46 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			throw admissionFailure;
 		}
 		return changeset;
+	}
+
+	private SailSink serializableSink(IsolationLevel level) {
+		SailDatasetSnapshot snapshot = SailDatasetSnapshot.current();
+		if (snapshotAcquisition != null && snapshot != null) {
+			lockSinkAdmission();
+			try {
+				checkWriteNotSuspended();
+				if (closed) {
+					throw new SailException("SailSourceBranch is closed");
+				}
+				Changeset retained = snapshot.claimHistory(this);
+				if (retained != null) {
+					return retained;
+				}
+			} finally {
+				semaphore.unlock();
+			}
+		}
+		return sink(level);
+	}
+
+	/** Called with the paired root acquisition guard held. */
+	void establishSerializableBoundary(SailDatasetSnapshot snapshot) {
+		long version = statementBufferSource == null ? -1 : statementBufferSource.serializableSnapshotVersion();
+		if (version == Long.MAX_VALUE
+				&& (suspendedWrites != 0 || frozenBatch != null && !frozenBatch.staged.isEmpty())) {
+			// A suspended write or staged suffix may not be represented by the newly admitted dataset.
+			version = -1;
+		}
+		snapshot.establishHistoryBoundary(this, version);
+	}
+
+	private void copyValidation(Changeset carrier, SailSink replacement) {
+		semaphore.lock();
+		try {
+			carrier.copyValidationTo(replacement);
+		} finally {
+			semaphore.unlock();
+		}
 	}
 
 	@Override
@@ -789,7 +829,8 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 					}
 					generation = snapshotGeneration;
 					if (observe && level.isCompatibleWith(IsolationLevels.SERIALIZABLE) && serializable == null) {
-						serializable = backingSource.sink(level);
+						serializable = backingSource instanceof SailSourceBranch branch ? branch.serializableSink(level)
+								: backingSource.sink(level);
 						serializableIsolationLevel = level;
 					}
 					if (snapshot != null) {
@@ -2099,7 +2140,11 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 		releasePreparation(previous);
 		SailSink replacement = backingSource.sink(serializableIsolationLevel);
 		try {
-			carrier.copyValidationTo(replacement);
+			if (backingSource instanceof SailSourceBranch branch) {
+				branch.copyValidation(carrier, replacement);
+			} else {
+				carrier.copyValidationTo(replacement);
+			}
 		} catch (RuntimeException | Error validationFailure) {
 			rethrow(closeResource(validationFailure, replacement));
 		}
@@ -2310,10 +2355,14 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 				}
 				adopted = true;
 				batch.enlist(context);
+				long version = snapshotAcquisition != null && statementBufferSource != null
+						? statementBufferSource.serializablePublicationVersion() : -1;
 				for (Changeset change : staged) {
-					for (Changeset other : pending) {
-						if (other != validationCarrier && !context.ownsValidationCarrier(other)) {
-							other.prepend(change);
+					if (change.hasStatementChanges()) {
+						for (Changeset other : pending) {
+							if (other != validationCarrier && !context.ownsValidationCarrier(other)) {
+								other.prepend(change, version);
+							}
 						}
 					}
 				}
@@ -2792,9 +2841,11 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 			}
 			// Reusable carriers remain pending until close so that intervening publications are still validated.
 			// Publish the exact incoming generation before compression can combine it with any older prefix.
-			for (Changeset other : pending) {
-				if (other != change) {
-					other.prepend(incoming);
+			if (incoming.hasStatementChanges()) {
+				for (Changeset other : pending) {
+					if (other != change) {
+						other.prepend(incoming);
+					}
 				}
 			}
 			compressChanges();

@@ -869,7 +869,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			transactionInferredRoot = store.getInferredSailSource();
 			try {
 				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
-					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot()) {
+					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot(true)) {
 						explicitOnlyBranch = snapshot.fork(transactionExplicitRoot, this);
 						inferredOnlyBranch = snapshot.fork(transactionInferredRoot, this);
 					}

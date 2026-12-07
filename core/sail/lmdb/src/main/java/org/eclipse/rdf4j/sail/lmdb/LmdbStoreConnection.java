@@ -772,7 +772,8 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 					synchronized (readViewLock) {
 						if (transactionReadView == null) {
 							transactionReadView = lmdbStore.getBackingStore()
-									.createTransactionReadView(mapGrowthObserver, readAttemptLease);
+									.createTransactionReadView(mapGrowthObserver, readAttemptLease,
+											level.isCompatibleWith(IsolationLevels.SERIALIZABLE));
 						}
 						readView = transactionReadView;
 					}

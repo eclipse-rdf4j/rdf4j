@@ -46,6 +46,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * A reader pairs one statement snapshot with one dictionary snapshot. The two must belong to the same publication, and
@@ -127,6 +129,98 @@ class LmdbPairedReadViewAdmissionTest {
 		} finally {
 			executor.shutdownNow();
 			store.shutDown();
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void serializableHistoryDistinguishesPublicationsBeforeAndAfterPin(boolean observeLate, @TempDir File dataDir) {
+		IRI later = VF.createIRI("urn:paired:later");
+		AtomicReference<Runnable> beforePin = new AtomicReference<>();
+		AtomicReference<Runnable> afterPin = new AtomicReference<>();
+		try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+			LmdbStore store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc")) {
+				@Override
+				protected NotifyingSailConnection getConnectionInternal() {
+					return new LmdbStoreConnection(this) {
+						@Override
+						protected SailClosable beginDatasetAcquisition(IsolationLevel level) {
+							Runnable before = beforePin.getAndSet(null);
+							if (before == null) {
+								return super.beginDatasetAcquisition(level);
+							}
+							publish(before);
+							SailClosable admission = super.beginDatasetAcquisition(level);
+							try {
+								publish(afterPin.getAndSet(null));
+								return admission;
+							} catch (RuntimeException | Error failure) {
+								try (admission) {
+									throw failure;
+								}
+							}
+						}
+
+						private void publish(Runnable action) {
+							try {
+								executor.submit(action).get(10, TimeUnit.SECONDS);
+							} catch (InterruptedException interrupted) {
+								Thread.currentThread().interrupt();
+								throw new SailException(interrupted);
+							} catch (Exception failure) {
+								throw new SailException(failure);
+							}
+						}
+					};
+				}
+			};
+			store.init();
+			var zero = VF.createLiteral(0);
+			var one = VF.createLiteral(1);
+			var two = VF.createLiteral(2);
+			try {
+				try (SailConnection seed = store.getConnection()) {
+					seed.begin();
+					seed.addStatement(SUBJECT, PREDICATE, zero);
+					seed.addStatement(later, PREDICATE, zero);
+					seed.commit();
+				}
+				try (SailConnection reader = store.getConnection()) {
+					reader.begin(IsolationLevels.SERIALIZABLE);
+					beforePin.set(() -> replaceCounter(store, SUBJECT));
+					afterPin.set(() -> replaceCounter(store, later));
+					assertEquals(List.of(VF.createStatement(SUBJECT, PREDICATE, one)),
+							Iterations.asList(reader.getStatements(SUBJECT, PREDICATE, null, false)));
+					if (observeLate) {
+						assertEquals(List.of(VF.createStatement(later, PREDICATE, zero)),
+								Iterations.asList(reader.getStatements(later, PREDICATE, null, false)));
+					}
+					reader.removeStatements(SUBJECT, PREDICATE, one);
+					reader.addStatement(SUBJECT, PREDICATE, two);
+					if (observeLate) {
+						assertThrows(SailConflictException.class, reader::commit);
+						reader.rollback();
+					} else {
+						reader.commit();
+					}
+					assertEquals(List.of(VF.createStatement(SUBJECT, PREDICATE, observeLate ? one : two)),
+							Iterations.asList(reader.getStatements(SUBJECT, PREDICATE, null, false)));
+					assertEquals(List.of(VF.createStatement(later, PREDICATE, one)),
+							Iterations.asList(reader.getStatements(later, PREDICATE, null, false)));
+				}
+			} finally {
+				store.shutDown();
+			}
+		}
+	}
+
+	private static void replaceCounter(LmdbStore store, IRI subject) {
+		try (SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SNAPSHOT_READ);
+			writer.removeStatements(subject, PREDICATE, VF.createLiteral(0));
+			writer.addStatement(subject, PREDICATE, VF.createLiteral(1));
+			writer.commit();
 		}
 	}
 

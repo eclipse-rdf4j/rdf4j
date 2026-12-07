@@ -143,9 +143,11 @@ class LmdbMapGrowthReplayLifecycleTest {
 		}
 	}
 
-	@Test
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
 	@Timeout(value = 30, unit = TimeUnit.SECONDS)
-	void serializableReplayRetainsObservationForPrepareValidation(@TempDir Path dataDirectory) throws Exception {
+	void serializableReplayRetainsObservationForPrepareValidation(boolean publishBeforeConsumption,
+			@TempDir Path dataDirectory) throws Exception {
 		LmdbStore store = newStore(dataDirectory);
 		store.init();
 		IRI observedSubject = VF.createIRI("urn:lmdb:replay-lifecycle:observed-subject");
@@ -181,9 +183,24 @@ class LmdbMapGrowthReplayLifecycleTest {
 					assertTrue(mapSize(tripleStore) > initialMapSize,
 							"the unobserved SERIALIZABLE result must span actual TripleStore growth");
 
-					assertTrue(results.hasNext(), "the replayed statement pattern must find its seeded row");
-					assertEquals("seed", results.next().getObject().stringValue());
-					assertFalse(results.hasNext());
+					if (publishBeforeConsumption) {
+						// The growth worker reserved its replacement epoch before reopening admission.
+						// This publication must not be missed by a newly registered SERIALIZABLE validator.
+						try (SailConnection writer = store.getConnection()) {
+							writer.begin(IsolationLevels.SNAPSHOT);
+							writer.addStatement(observedSubject, FIRST_PREDICATE, VF.createLiteral("after-reservation"));
+							writer.commit();
+						}
+					}
+					List<String> observed = new ArrayList<>();
+					while (results.hasNext()) {
+						observed.add(results.next().getObject().stringValue());
+					}
+					if (publishBeforeConsumption) {
+						assertThat(observed).containsExactlyInAnyOrder("seed", "after-reservation");
+					} else {
+						assertEquals(List.of("seed"), observed);
+					}
 				}
 
 				reader.addStatement(localWriteSubject, localWritePredicate, VF.createLiteral("reader-write"));

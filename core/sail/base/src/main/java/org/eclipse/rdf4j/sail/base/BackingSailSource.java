@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.sail.SailException;
@@ -38,6 +39,25 @@ public abstract class BackingSailSource implements SailSource {
 			contextConsumer.accept(statement.getContext());
 		}
 		return Collections.unmodifiableList(buffered);
+	}
+
+	/**
+	 * Validation boundary of the admitted physical snapshot, while the root branches are guarded.
+	 * Return -1 for an unknown boundary, the admitted publication version for a versioned source, or
+	 * {@link Long#MAX_VALUE} when all preceding logical publications are represented by the acquired dataset.
+	 */
+	@InternalUseOnly
+	protected long serializableSnapshotVersion() {
+		return -1;
+	}
+
+	/**
+	 * Earliest physical snapshot version that can include a successfully published frozen batch.
+	 * Return -1 when the backing source cannot certify such a version. Aborted batches must still be removed.
+	 */
+	@InternalUseOnly
+	protected long serializablePublicationVersion() {
+		return -1;
 	}
 
 	@Override

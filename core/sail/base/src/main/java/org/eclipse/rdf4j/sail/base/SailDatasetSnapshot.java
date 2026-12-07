@@ -33,9 +33,17 @@ public final class SailDatasetSnapshot implements SailClosable {
 
 	private final Map<Object, SailClosable> resources = new IdentityHashMap<>();
 	private final List<SailClosable> acquisitionOrder = new ArrayList<>();
+	// Lookups under a root branch guard must not enter the snapshot's resource monitor.
+	private volatile Map<SailSourceBranch, History> histories = Map.of();
+	private final boolean connectionOwned;
 	private int references = 1;
 
 	SailDatasetSnapshot() {
+		this(false);
+	}
+
+	SailDatasetSnapshot(boolean connectionOwned) {
+		this.connectionOwned = connectionOwned;
 	}
 
 	public static SailDatasetSnapshot current() {
@@ -65,15 +73,65 @@ public final class SailDatasetSnapshot implements SailClosable {
 		return source instanceof SnapshotSource retained ? retained.snapshot : null;
 	}
 
-	/** A source first visited later must validate against the same boundary as its already pinned dataset. */
-	void copyValidationTo(SailSource source, SailSink destination) {
-		SailClosable resource;
-		synchronized (this) {
-			ensureOpen();
-			resource = resources.get(source);
+	void retainHistory(SailSourceBranch source, IsolationLevel level) {
+		getOrCreate(source, () -> {
+			History history = new History((Changeset) source.sink(level));
+			Map<SailSourceBranch, History> updated = new IdentityHashMap<>(histories);
+			updated.put(source, history);
+			histories = updated;
+			return history;
+		});
+	}
+
+	/** All History mutations below are guarded by the corresponding root branch's publication lock. */
+	void copyHistoryTo(SailSourceBranch source, Changeset destination) {
+		History history = histories.get(source);
+		if (history != null && (!history.claimed || !history.established)) {
+			history.carrier.copyHistoryTo(destination);
+			if (!history.established) {
+				history.earlyValidators.add(destination);
+			}
 		}
-		if (resource instanceof Changeset history) {
-			history.copyValidationTo(destination);
+	}
+
+	Changeset claimHistory(SailSourceBranch source) {
+		History history = histories.get(source);
+		if (!connectionOwned || history == null || history.claimed) {
+			return null;
+		}
+		// A connection has one persistent validation carrier per root. Raw snapshots may fork repeatedly.
+		history.claimed = true;
+		return history.carrier;
+	}
+
+	void establishHistoryBoundary(SailSourceBranch source, long version) {
+		History history = histories.get(source);
+		if (history != null && !history.established) {
+			history.carrier.discardHistoryThrough(version);
+			for (Changeset validator : history.earlyValidators) {
+				validator.discardHistoryThrough(version);
+			}
+			history.earlyValidators.clear();
+			history.established = true;
+		}
+	}
+
+	private static final class History implements SailClosable {
+		private final Changeset carrier;
+		private final List<Changeset> earlyValidators = new ArrayList<>();
+		private boolean established;
+		private boolean claimed;
+
+		private History(Changeset carrier) {
+			this.carrier = carrier;
+		}
+
+		@Override
+		public void close() {
+			earlyValidators.clear();
+			if (!claimed) {
+				carrier.close();
+			}
 		}
 	}
 
@@ -112,6 +170,7 @@ public final class SailDatasetSnapshot implements SailClosable {
 			toClose = new ArrayList<>(acquisitionOrder.reversed());
 			resources.clear();
 			acquisitionOrder.clear();
+			histories = Map.of();
 		}
 		Throwable failure = null;
 		for (SailClosable resource : toClose) {
