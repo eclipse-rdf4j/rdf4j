@@ -53,7 +53,6 @@ final class LmdbNativeValueCodec {
 	private static final byte LITERAL_VALUE = 1;
 	private static final byte BNODE_VALUE = 2;
 	private static final byte NAMESPACE_VALUE = 4;
-	private static final int NO_TIMEZONE_BITS = 0x7F;
 	private static final int CACHE_SIZE = 1 << 11;
 	private static final int MAX_UTF8_SCRATCH_BYTES = 64 << 10;
 	/** Shared across codec instances, retaining only bounded byte storage per decoding thread. */
@@ -399,68 +398,8 @@ final class LmdbNativeValueCodec {
 		if (valueStore != null && valueStore.getFormat().isLegacy()) {
 			return fromValue(valueStore.getFormat().unpackLiteral(id, SimpleValueFactory.getInstance()));
 		}
-		return DecodedValue.literal(formatDateTime(ValueIds.getValue(id), datatype), null,
+		return DecodedValue.literal(Dates.formatDateTime(ValueIds.getValue(id), datatype), null,
 				datatype.getIri().stringValue(), datatype);
-	}
-
-	private static String formatDateTime(long bits, CoreDatatype datatype) {
-		int year = (int) (bits & 0x1FFF);
-		int month = (int) ((bits >>> 13) & 0x0F);
-		int day = (int) ((bits >>> 17) & 0x1F);
-		int hour = (int) ((bits >>> 22) & 0x1F);
-		int minute = (int) ((bits >>> 27) & 0x3F);
-		int second = (int) ((bits >>> 33) & 0x3F);
-		int fractionPrecision = Dates.fractionalSecondPrecision(bits);
-		int tzBits = (int) ((bits >>> 49) & 0x7F);
-
-		StringBuilder builder = new StringBuilder(32);
-		appendPadded(builder, year, 4);
-		builder.append('-');
-		appendPadded(builder, month, 2);
-		builder.append('-');
-		appendPadded(builder, day, 2);
-		if (datatype != CoreDatatype.XSD.DATE) {
-			builder.append('T');
-			appendPadded(builder, hour, 2);
-			builder.append(':');
-			appendPadded(builder, minute, 2);
-			builder.append(':');
-			appendPadded(builder, second, 2);
-			if (fractionPrecision > 0) {
-				builder.append('.');
-				appendPadded(builder, Dates.fractionalSecondMillis(bits), fractionPrecision);
-			}
-		}
-		appendTimezone(builder, tzBits);
-		return builder.toString();
-	}
-
-	private static void appendTimezone(StringBuilder builder, int tzBits) {
-		if (tzBits == NO_TIMEZONE_BITS) {
-			return;
-		}
-		int offsetMinutes = (tzBits - 64) * 15;
-		if (offsetMinutes == 0) {
-			builder.append('Z');
-			return;
-		}
-		if (offsetMinutes < 0) {
-			builder.append('-');
-			offsetMinutes = -offsetMinutes;
-		} else {
-			builder.append('+');
-		}
-		appendPadded(builder, offsetMinutes / 60, 2);
-		builder.append(':');
-		appendPadded(builder, offsetMinutes % 60, 2);
-	}
-
-	private static void appendPadded(StringBuilder builder, int value, int width) {
-		String text = Integer.toString(value);
-		for (int i = text.length(); i < width; i++) {
-			builder.append('0');
-		}
-		builder.append(text);
 	}
 
 	private DecodedValue decodeStoredLiteral(StoredPayload data) throws IOException {

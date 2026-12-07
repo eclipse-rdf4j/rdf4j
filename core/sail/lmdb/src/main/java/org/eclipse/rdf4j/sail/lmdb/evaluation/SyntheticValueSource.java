@@ -15,12 +15,14 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import static org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregateCompiler.UNKNOWN;
 
 import java.io.IOException;
+import java.util.Objects;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -74,7 +76,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Compile-scoped carrier: catalog resolution only, no runtime interning. */
 	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog) {
-		this(delegate, catalog, QueryExecutionPolicy.DEFAULT);
+		this(delegate, catalog, fallbackPolicy(delegate));
 	}
 
 	SyntheticValueSource(NativeLmdbQuerySource delegate, PlanValueCatalog catalog, QueryExecutionPolicy policy) {
@@ -151,11 +153,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Returns the active source for a nested raw-source operator, or creates an empty-catalog evaluation source. */
 	static SyntheticValueSource forEvaluation(NativeLmdbQuerySource source) {
-		SyntheticValueSource active = ACTIVE_EVALUATION.get();
-		QueryExecutionPolicy policy = source instanceof SyntheticValueSource synthetic
-				? synthetic.queryExecutionPolicy
-				: active == null ? QueryExecutionPolicy.DEFAULT : active.queryExecutionPolicy;
-		return forEvaluation(source, policy);
+		return forEvaluation(source, invocationPolicy(source));
 	}
 
 	static SyntheticValueSource forEvaluation(NativeLmdbQuerySource source, QueryExecutionPolicy policy) {
@@ -177,11 +175,22 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	static SyntheticValueSource forInvocation(NativeLmdbQuerySource source, BindingSet bindings) {
+		return forInvocation(source, invocationPolicy(source), bindings);
+	}
+
+	private static QueryExecutionPolicy invocationPolicy(NativeLmdbQuerySource source) {
+		if (source instanceof SyntheticValueSource synthetic) {
+			return synthetic.queryExecutionPolicy;
+		}
 		SyntheticValueSource active = ACTIVE_EVALUATION.get();
-		QueryExecutionPolicy policy = source instanceof SyntheticValueSource synthetic
-				? synthetic.queryExecutionPolicy
-				: active == null ? QueryExecutionPolicy.DEFAULT : active.queryExecutionPolicy;
-		return forInvocation(source, policy, bindings);
+		if (active != null && (active.delegate == source || active.delegate.idSpace() == source.idSpace())) {
+			return active.queryExecutionPolicy;
+		}
+		return fallbackPolicy(source);
+	}
+
+	private static QueryExecutionPolicy fallbackPolicy(NativeLmdbQuerySource source) {
+		return Objects.requireNonNullElse(source.queryExecutionPolicy(), QueryExecutionPolicy.DEFAULT);
 	}
 
 	/** Activate once, before evaluation: no first-batch guesses, property changes or mutable plan flags. */
@@ -410,6 +419,12 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 		// Synthetic ids are resolved by this facade, but stored ids still need the worker's backing dictionary codec.
 		// Delegate once here so WorkerContext.forSource can bind every worker evaluator to its own sibling codec.
 		return delegate.nativeValueCodec();
+	}
+
+	@Override
+	@InternalUseOnly
+	public QueryExecutionPolicy queryExecutionPolicy() {
+		return queryExecutionPolicy;
 	}
 
 	@Override

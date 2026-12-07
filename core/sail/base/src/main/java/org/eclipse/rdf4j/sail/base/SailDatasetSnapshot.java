@@ -35,6 +35,9 @@ public final class SailDatasetSnapshot implements SailClosable {
 	private final List<SailClosable> acquisitionOrder = new ArrayList<>();
 	private int references = 1;
 
+	SailDatasetSnapshot() {
+	}
+
 	public static SailDatasetSnapshot current() {
 		return CURRENT.get();
 	}
@@ -46,7 +49,7 @@ public final class SailDatasetSnapshot implements SailClosable {
 	}
 
 	/** The key must identify the backing store, rather than one of its logical statement sources. */
-	public synchronized <T extends SailClosable> T getOrCreate(Object key, Supplier<T> factory) {
+	synchronized <T extends SailClosable> T getOrCreate(Object key, Supplier<T> factory) {
 		ensureOpen();
 		@SuppressWarnings("unchecked")
 		T resource = (T) resources.get(key);
@@ -146,17 +149,17 @@ public final class SailDatasetSnapshot implements SailClosable {
 	}
 
 	/** Owns both initial leases; each borrower receives an independently closeable reference. */
-	public static final class DatasetPair implements SailClosable {
+	static final class DatasetPair implements SailClosable {
 		private final SharedDataset first;
 		private final SharedDataset second;
 		private final AtomicBoolean closed = new AtomicBoolean();
 
-		public DatasetPair(SailDataset first, SailDataset second) {
+		DatasetPair(SailDataset first, SailDataset second) {
 			this.first = new SharedDataset(first);
 			this.second = new SharedDataset(second);
 		}
 
-		public SailDataset borrow(boolean first) {
+		SailDataset borrow(boolean first) {
 			return (first ? this.first : second).borrow();
 		}
 

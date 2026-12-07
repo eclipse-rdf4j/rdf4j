@@ -89,6 +89,22 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	}
 
 	@Override
+	@InternalUseOnly
+	protected boolean usesStandardGraphBodyEvaluation() {
+		return true;
+	}
+
+	@Override
+	protected boolean usesStandardGroupMemberCallbacks() {
+		return true;
+	}
+
+	@Override
+	protected boolean supportsUnexposedTermFilterRows() {
+		return true;
+	}
+
+	@Override
 	protected Runnable fixedGraphBodyReuseValidator() {
 		return pinnedStatementSource ? statementSource.stableGraphRestrictionValidator() : null;
 	}

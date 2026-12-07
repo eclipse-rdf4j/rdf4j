@@ -44,22 +44,14 @@ public class Replace implements Function {
 			throw new ValueExprEvaluationException("Incorrect number of arguments for REPLACE: " + args.length);
 		}
 
-		try {
-			Literal arg = (Literal) args[0];
-			Literal pattern = (Literal) args[1];
-			Literal replacement = (Literal) args[2];
-			Literal flags = null;
-			if (args.length == 4) {
-				flags = (Literal) args[3];
-			}
-
-			checkText(arg);
-			checkSimpleLiteral(pattern);
-			checkSimpleLiteral(replacement);
-			return compile(pattern, flags).replace(valueFactory, arg, replacement);
-		} catch (ClassCastException e) {
-			throw new ValueExprEvaluationException("literal operands expected", e);
-		}
+		Literal arg = requireLiteral(args[0]);
+		Literal pattern = requireLiteral(args[1]);
+		Literal replacement = requireLiteral(args[2]);
+		Literal flags = args.length == 4 && args[3] != null ? requireLiteral(args[3]) : null;
+		checkText(arg);
+		checkSimpleLiteral(pattern);
+		checkSimpleLiteral(replacement);
+		return compile(pattern, flags).replace(valueFactory, arg, replacement);
 	}
 
 	/** Prepare a fixed pattern. Invalid constants follow the ordinary row-time error and operand-validation path. */
@@ -77,8 +69,10 @@ public class Replace implements Function {
 	}
 
 	private static Prepared compile(Literal regex, Literal flags) {
+		String source = regex.getLabel();
+		int mask = replaceFlags(flags);
 		try {
-			return new Prepared(RegexCache.compile(regex.getLabel(), replaceFlags(flags)));
+			return new Prepared(RegexCache.compile(source, mask));
 		} catch (PatternSyntaxException e) {
 			throw new ValueExprEvaluationException("FORX0002: " + e.getMessage(), e);
 		}
@@ -94,15 +88,11 @@ public class Replace implements Function {
 		}
 
 		public Literal evaluate(ValueFactory factory, Value text, Value replacement) {
-			try {
-				Literal arg = (Literal) text;
-				Literal substitute = (Literal) replacement;
-				checkText(arg);
-				checkSimpleLiteral(substitute);
-				return replace(factory, arg, substitute);
-			} catch (ClassCastException e) {
-				throw new ValueExprEvaluationException("literal operands expected", e);
-			}
+			Literal arg = requireLiteral(text);
+			Literal substitute = requireLiteral(replacement);
+			checkText(arg);
+			checkSimpleLiteral(substitute);
+			return replace(factory, arg, substitute);
 		}
 
 		private Literal replace(ValueFactory factory, Literal text, Literal replacement) {
@@ -153,6 +143,13 @@ public class Replace implements Function {
 
 	private static boolean hasDigit(String text, int index) {
 		return index < text.length() && text.charAt(index) >= '0' && text.charAt(index) <= '9';
+	}
+
+	private static Literal requireLiteral(Value value) {
+		if (value instanceof Literal literal) {
+			return literal;
+		}
+		throw new ValueExprEvaluationException("literal operands expected");
 	}
 
 	private static void checkText(Literal text) {

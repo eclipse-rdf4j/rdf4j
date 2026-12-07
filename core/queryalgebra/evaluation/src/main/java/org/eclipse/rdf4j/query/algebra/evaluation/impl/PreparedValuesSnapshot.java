@@ -409,7 +409,7 @@ final class PreparedValuesSnapshot {
 			// capture pass. Only the first preparation of a query finds anything else; the twenty-odd that follow,
 			// one per optimizer, then need no pass at all.
 			Iterable<BindingSet> source = assignment.getBindingSets();
-			if (source != null && !(source instanceof PreparedRows) && !isStableRowSource(source)) {
+			if (source != null && !isStableRowSource(source)) {
 				needed = true;
 			} else if (passed != null) {
 				passed.add(assignment);
@@ -454,14 +454,18 @@ final class PreparedValuesSnapshot {
 
 	/** One preparation phase owns node aliases and captures a producer only once, including optimizer additions. */
 	private static final class CaptureSession implements QueryModelPreparation {
-		private final Map<QueryModelNode, QueryModelNode> preparedNodes = new IdentityHashMap<>();
-		private final Map<Iterable<BindingSet>, PreparedRows> capturedRows = new IdentityHashMap<>();
+		// The preparation check can finish without using either identity table.
+		private Map<QueryModelNode, QueryModelNode> preparedNodes;
+		private Map<Iterable<BindingSet>, PreparedRows> capturedRows;
 		private boolean closed;
 
 		@Override
 		public QueryModelNode prepare(QueryModelNode expression) {
 			if (closed) {
 				return expression;
+			}
+			if (preparedNodes == null) {
+				preparedNodes = new IdentityHashMap<>();
 			}
 			QueryModelNode known = preparedNodes.get(expression);
 			if (known != null) {
@@ -483,10 +487,13 @@ final class PreparedValuesSnapshot {
 						return;
 					}
 					Iterable<BindingSet> source = assignment.getBindingSets();
-					if (source == null || source instanceof PreparedRows || isStableRowSource(source)) {
+					if (source == null || isStableRowSource(source)) {
 						// An already stable source needs no defensive copy.
 						preparedNodes.put(assignment, assignment);
 						return;
+					}
+					if (capturedRows == null) {
+						capturedRows = new IdentityHashMap<>();
 					}
 					PreparedRows rows = capturedRows.computeIfAbsent(source, PreparedRows::new);
 					BindingSetAssignment prepared = assignment.clone();
@@ -507,13 +514,15 @@ final class PreparedValuesSnapshot {
 		@Override
 		public void invalidate(QueryModelNode changedNode) {
 			for (QueryModelNode current = changedNode; current != null; current = current.getParentNode()) {
-				preparedNodes.remove(current);
+				if (preparedNodes != null) {
+					preparedNodes.remove(current);
+				}
 			}
 		}
 
 		@Override
 		public void resetTraversal() {
-			if (!preparedNodes.isEmpty()) {
+			if (preparedNodes != null && !preparedNodes.isEmpty()) {
 				preparedNodes.clear();
 			}
 		}
@@ -521,16 +530,15 @@ final class PreparedValuesSnapshot {
 		@Override
 		public void close() {
 			closed = true;
-			if (!preparedNodes.isEmpty()) {
+			if (preparedNodes != null && !preparedNodes.isEmpty()) {
 				preparedNodes.clear();
 			}
-			if (!capturedRows.isEmpty()) {
+			if (capturedRows != null && !capturedRows.isEmpty()) {
 				capturedRows.clear();
 			}
 		}
 	}
 
-	/** The marker prevents recursive precompile and cloned prepared trees from recapturing rows. */
 	/** Immutable rows (or a source that declares itself repeatable) are stable without a preparation copy. */
 	private static boolean isStableRowSource(Iterable<BindingSet> source) {
 		if (source instanceof BindingSetAssignment.RepeatableBindingSetSource) {
@@ -547,22 +555,14 @@ final class PreparedValuesSnapshot {
 		return true;
 	}
 
+	// Keep the serialized forms of prepared algebra written before snapshots moved into the query model.
 	private static final class PreparedRows extends AbstractList<BindingSet>
 			implements Serializable, BindingSetAssignment.RepeatableBindingSetSource {
 		private static final long serialVersionUID = 1L;
 		private final List<BindingSet> rows;
 
 		private PreparedRows(Iterable<BindingSet> source) {
-			List<BindingSet> captured = new ArrayList<>();
-			for (BindingSet row : source) {
-				List<String> names = new ArrayList<>(row.getBindingNames());
-				List<Value> values = new ArrayList<>(names.size());
-				for (String name : names) {
-					values.add(row.getValue(name));
-				}
-				captured.add(new SnapshotRow(names, values));
-			}
-			rows = Collections.unmodifiableList(captured);
+			rows = BindingSetAssignment.snapshotBindingSets(source);
 		}
 
 		@Override

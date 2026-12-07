@@ -59,6 +59,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -365,6 +366,55 @@ class LmdbDatasetStatementCursorReuseTest {
 		}
 	}
 
+	@Test
+	void retainedCursorKeepsPrefetchModeAfterAnEmptyBatch(@TempDir File directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory); SailDataset dataset = fixture.dataset()) {
+			try (var rows = dataset.getStatements(node(0), BRANCH, null, GRAPH)) {
+				assertTrue(rows.hasNext());
+				rows.next();
+				assertTrue(rows.hasNext());
+				rows.next();
+				assertFalse(rows.hasNext());
+			}
+			assertEquals(1, fixture.cursors.size());
+			LmdbRecordIterator cursor = fixture.cursors.getFirst();
+			clearInvocations(cursor);
+			try (var rows = dataset.getStatements(node(5), PREDICATE, null, GRAPH)) {
+				assertSingle(rows, node(5), node(6));
+			}
+			assertEquals(1, fixture.cursors.size());
+			verify(cursor, times(0)).next();
+		}
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "0,0", "1,0", "2,0", "3,4", "6,4", "10,4", "11,64", "70,64" })
+	void unretainedStatementLookupsAllocateStagingForRowsTheyRead(int statements, int stagingCapacity,
+			@TempDir File directory) throws Exception {
+		try (Fixture fixture = new Fixture(directory, statements);
+				SailDataset dataset = fixture.dataset();
+				var rows = dataset.getStatements(node(EDGES), null, null, GRAPH)) {
+			var expected = new HashSet<Value>();
+			for (int i = 0; i < statements; i++) {
+				expected.add(node(EDGES + i + 1));
+			}
+			Set<Value> actual = new HashSet<>();
+			while (rows.hasNext()) {
+				Statement row = rows.next();
+				assertEquals(node(EDGES), row.getSubject());
+				assertEquals(PREDICATE, row.getPredicate());
+				assertEquals(GRAPH, row.getContext());
+				assertTrue(actual.add(row.getObject()));
+			}
+			assertEquals(expected, actual);
+			assertEquals(1, fixture.unretainedCursors.size());
+			LmdbRecordIterator cursor = fixture.unretainedCursors.getFirst();
+			assertEquals(statements, cursor.getSourceRowsMatchedActual());
+			// A zero-row request inspects the allocated capacity without growing it.
+			assertEquals(stagingCapacity, cursor.stagingBatch(0).length / 4);
+		}
+	}
+
 	private static void assertSingle(CloseableIteration<? extends Statement> rows, IRI subject, IRI object) {
 		assertTrue(rows.hasNext());
 		Statement row = rows.next();
@@ -393,6 +443,7 @@ class LmdbDatasetStatementCursorReuseTest {
 
 	private static final class Fixture implements AutoCloseable {
 		private final List<LmdbRecordIterator> cursors = new ArrayList<>();
+		private final List<LmdbRecordIterator> unretainedCursors = new ArrayList<>();
 		private final AtomicBoolean interruptReset = new AtomicBoolean();
 		private final AtomicReference<RuntimeException> resetFailure = new AtomicReference<>();
 		private final AtomicReference<RuntimeException> wrapperConstructionFailure = new AtomicReference<>();
@@ -400,6 +451,10 @@ class LmdbDatasetStatementCursorReuseTest {
 		private final TripleStore triples;
 
 		private Fixture(File directory) throws IOException {
+			this(directory, 0);
+		}
+
+		private Fixture(File directory, int extraStatements) throws IOException {
 			// Seed without instrumentation. The measured fixture then opens an ordinary, read-only store view.
 			LmdbStore writer = new LmdbStore(directory, config());
 			writer.init();
@@ -410,6 +465,9 @@ class LmdbDatasetStatementCursorReuseTest {
 				}
 				connection.addStatement(node(0), BRANCH, node(2), GRAPH);
 				connection.addStatement(node(0), BRANCH, node(4), GRAPH);
+				for (int i = 0; i < extraStatements; i++) {
+					connection.addStatement(node(EDGES), PREDICATE, node(EDGES + i + 1), GRAPH);
+				}
 				connection.commit();
 			} finally {
 				writer.shutDown();
@@ -430,6 +488,7 @@ class LmdbDatasetStatementCursorReuseTest {
 				assertSame(TripleStore.class, triples.getClass(),
 						"Inline observation must preserve exact-class eligibility and real index behavior");
 				cursors.clear();
+				unretainedCursors.clear();
 				clearInvocations(triples);
 			} catch (RuntimeException | Error failure) {
 				try {
@@ -482,6 +541,10 @@ class LmdbDatasetStatementCursorReuseTest {
 							}));
 					cursors.add(cursor);
 					return cursor;
+				}
+				if (method.equals("getTriples") && invocation.getArguments().length == 7
+						&& result instanceof LmdbRecordIterator cursor) {
+					unretainedCursors.add(cursor);
 				}
 				return result;
 			}));

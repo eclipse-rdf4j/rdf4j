@@ -16,12 +16,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.model.base.DelegatingValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -135,6 +137,84 @@ class DatesTest {
 			assertThatThrownBy(() -> Dates.decodeFromLong(invalid, CoreDatatype.XSD.DATETIME))
 					.isInstanceOf(IllegalArgumentException.class);
 		}
+	}
+
+	@Test
+	void packedDateLexicalsMatchTheCalendarDecoderIncludingRawFieldBoundaries() {
+		long valid = ValueIds.getValue(Values.packLiteral(vf.createLiteral("2000-02-29T12:34:56.120Z", XSD.DATETIME)));
+		long[] payloads = {
+				valid,
+				withField(valid, 0x1FFF, 0, 0),
+				withField(valid, 0x1FFF, 0, 1),
+				withField(valid, 0x1FFF, 0, 99),
+				withField(valid, 0x1FFF, 0, 1900),
+				withField(valid, 0x1FFF, 0, 8191),
+				withField(valid, 0xF, 13, 0),
+				withField(valid, 0xF, 13, 13),
+				withField(valid, 0x1F, 17, 0),
+				withField(valid, 0x1F, 17, 30),
+				withField(valid, 0x1F, 22, 24),
+				withField(valid, 0x1F, 22, 31),
+				withField(valid, 0x3F, 27, 63),
+				withField(valid, 0x3F, 33, 60),
+				withField(valid, 0x3F, 33, 63),
+				withField(valid, 0x3FF, 39, 0),
+				withField(valid, 0x3FF, 39, 1000),
+				withField(valid, 0x3FF, 39, 1001),
+				withField(valid, 0x3FF, 39, 1002),
+				withField(valid, 0x3FF, 39, 1022),
+				withField(valid, 0x3FF, 39, 1023),
+				withField(valid, 0x7F, 49, 7),
+				withField(valid, 0x7F, 49, 8),
+				withField(valid, 0x7F, 49, 63),
+				withField(valid, 0x7F, 49, 65),
+				withField(valid, 0x7F, 49, 120),
+				withField(valid, 0x7F, 49, 121),
+				withField(valid, 0x7F, 49, 127)
+		};
+		for (long bits : payloads) {
+			assertUnpackedLexical(bits, ValueIds.T_DATE, CoreDatatype.XSD.DATE);
+			assertUnpackedLexical(bits, ValueIds.T_DATETIME, CoreDatatype.XSD.DATETIME);
+			assertUnpackedLexical(bits, ValueIds.T_DATETIMESTAMP, CoreDatatype.XSD.DATETIMESTAMP);
+		}
+	}
+
+	@Test
+	void packedDatePassesTheOriginalLexicalAndDatatypeToTheSuppliedFactory() {
+		Literal date = vf.createLiteral("0099-02-27+14:00", XSD.DATE);
+		Literal answer = vf.createLiteral("supplied factory result");
+		var calls = new ArrayList<Literal>();
+		var recordingFactory = new DelegatingValueFactory(vf) {
+			@Override
+			public Literal createLiteral(String label, CoreDatatype datatype) {
+				calls.add(vf.createLiteral(label, datatype));
+				return answer;
+			}
+		};
+
+		long packed = Values.packLiteral(date);
+		assertThat(packed).isNotZero();
+		assertThat(Values.unpackLiteral(packed, recordingFactory)).isSameAs(answer);
+		assertThat(calls).containsExactly(date);
+	}
+
+	private void assertUnpackedLexical(long bits, int valueType, CoreDatatype.XSD datatype) {
+		long id = ValueIds.createId(valueType, bits);
+		String expected;
+		try {
+			expected = Dates.decodeFromLong(bits, datatype).toXMLFormat();
+		} catch (IllegalArgumentException | IllegalStateException failure) {
+			assertThatThrownBy(() -> Values.unpackLiteral(id, vf)).isExactlyInstanceOf(failure.getClass())
+					.hasMessage(failure.getMessage());
+			return;
+		}
+		Literal actual = Values.unpackLiteral(id, vf);
+		assertThat(actual.getCoreDatatype()).isSameAs(datatype);
+		assertThat(actual.getLabel()).as("payload %s with type %s", bits, datatype).isEqualTo(expected);
+	}
+
+	private static long withField(long bits, long mask, int shift, int value) {
+		return (bits & ~(mask << shift)) | ((long) value << shift);
 	}
 
 	@Test

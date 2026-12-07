@@ -59,12 +59,12 @@ public class RDFVersionsConversionContext {
 		return null;
 	}
 
-	public BNode getOrCreate(Resource context, TripleTerm tt, Supplier<BNode> gen) {
+	BNode getOrCreate(Resource context, TripleTerm tt, Supplier<BNode> gen) {
 		Map<TripleTerm, BNode> graphMap = tripleTermToBNodePerGraph.computeIfAbsent(context, _ -> new HashMap<>());
 		return graphMap.computeIfAbsent(tt, _ -> gen.get());
 	}
 
-	public BNode getBNodeForTripleTerm(Resource context, TripleTerm tt) {
+	BNode getBNodeForTripleTerm(Resource context, TripleTerm tt) {
 		Map<TripleTerm, BNode> graphMap = tripleTermToBNodePerGraph.get(context);
 		return graphMap == null ? null : graphMap.get(tt);
 	}

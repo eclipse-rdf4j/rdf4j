@@ -130,6 +130,7 @@ import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.BNodeIdResolver;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.PureValueFactoryTermConstruction;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.StoredBNodeIdResolver;
@@ -142,6 +143,7 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.util.Literals;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.OwnedValueCapturer;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailException;
@@ -182,6 +184,7 @@ import org.slf4j.LoggerFactory;
  */
 @Experimental
 @InternalUseOnly
+@PureValueFactoryTermConstruction
 public class ValueStore extends AbstractValueFactory implements BNodeIdResolver, StoredBNodeIdResolver {
 	@Override
 	public boolean hasStoredBNodeId(String id) {
@@ -1207,7 +1210,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * Writers, the owning writer's borrowed reads, cleanup identity reservations and close hold it exclusively. A
 	 * thread that holds it shared must not reach an exclusive section.
 	 */
-	private final ReentrantReadWriteLock associationGate = new ReentrantReadWriteLock();
+	private final ValueAssociationGate associationGate;
 	private long writerFirstAppendedId;
 	private final Set<Long> writerReusedIds = new HashSet<>();
 	private volatile ValueStoreRevision.Lazy lazyRevision;
@@ -1274,6 +1277,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		boolean writerCapture;
 		// The thread's LWJGL stack, looked up once per borrowed context and reused by nested native reads.
 		MemoryStack stack;
+		ByteBuffer idKeyBuffer;
 	}
 
 	private final ThreadLocal<ReadContext> readContext = ThreadLocal.withInitial(ReadContext::new);
@@ -1301,6 +1305,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	@InternalUseOnly
 	public ValueStore(File dir, LmdbStoreConfig config) throws IOException {
 		this(dir, StoreProperties.forDictionary(dir), config);
+	}
+
+	ValueStore(File dir, LmdbStoreConfig config, ValueAssociationGate associationGate) throws IOException {
+		this(dir, StoreProperties.forDictionary(dir), config, associationGate);
+	}
+
+	private ValueStore(File dir, StoreProperties properties, LmdbStoreConfig config,
+			ValueAssociationGate associationGate) throws IOException {
+		this(dir, properties, config, false, null, LmdbStoreFormat.resolveDictionary(dir, properties, config),
+				false, null, associationGate);
 	}
 
 	ValueStore(File dir, StoreProperties properties, LmdbStoreConfig config) throws IOException {
@@ -1333,6 +1347,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			Runnable duringValueOverlayWarmupScanForTest, LmdbStoreFormat format,
 			boolean deferPersistedUnusedRecovery, Supplier<? extends CollectionFactory> legacyCollections)
 			throws IOException {
+		this(dir, properties, config, deferAuxiliaryDatabases, duringValueOverlayWarmupScanForTest, format,
+				deferPersistedUnusedRecovery, legacyCollections, new ValueAssociationGate());
+	}
+
+	private ValueStore(File dir, StoreProperties properties, LmdbStoreConfig config, boolean deferAuxiliaryDatabases,
+			Runnable duringValueOverlayWarmupScanForTest, LmdbStoreFormat format,
+			boolean deferPersistedUnusedRecovery, Supplier<? extends CollectionFactory> legacyCollections,
+			ValueAssociationGate associationGate) throws IOException {
+		this.associationGate = Objects.requireNonNull(associationGate);
 		this.legacyCollections = legacyCollections;
 		this.duringValueOverlayWarmupScanForTest = duringValueOverlayWarmupScanForTest;
 		this.dir = dir;
@@ -3842,7 +3865,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			throw new IllegalStateException("ValueStore startup initialization is incomplete");
 		}
 		termIndexMaintenanceReady = true;
-		txnManager.setReaderRetirementListener(this::signalTermIndexMaintenance);
+		txnManager.setReaderRetirementListener(this::signalTermIndexCleanupOnReaderRetirement);
 		startTermIndexMaintenanceWorker();
 	}
 
@@ -3932,6 +3955,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		Consumer<String> observer = termIndexMaintenanceObserver;
 		if (observer != null) {
 			observer.accept(phase);
+		}
+	}
+
+	private void signalTermIndexCleanupOnReaderRetirement() {
+		TermIndexBuild build = termIndexBuild;
+		// Cleanup is the only maintenance phase that can wait for a reader to retire.
+		if (build != null && build.phase() == TermIndexBuild.CLEANUP) {
+			signalTermIndexMaintenance();
 		}
 	}
 
@@ -4877,7 +4908,16 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	protected ByteBuffer id2data(ByteBuffer bb, long id) {
-		bb.put(ValueStoreRecordCodec.idKey(id));
+		ReadContext context = readContext.get();
+		ByteBuffer key = context.idKeyBuffer;
+		if (key == null) {
+			key = ByteBuffer.allocate(2 + Long.BYTES);
+			key.put(0, ID_KEY);
+			context.idKeyBuffer = key;
+		}
+		key.position(1);
+		Varint.writeUnsigned(key, id);
+		bb.put(key.array(), 0, key.position());
 		return bb;
 	}
 
@@ -4956,7 +4996,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** Called only by the owning writer, before reclaiming records or exposing an unresolved writer-assigned ID. */
 	private void ensurePendingValueAssociation() {
 		if (pendingValueAssociation == null) {
-			associationGate.writeLock().lock();
+			associationGate.write();
 			try {
 				ValueStoreRevision.Lazy predecessor = valueIdentity.lazy;
 				NativeValueAssociation pending = new NativeValueAssociation(mdb_txn_id(writeTxn), environmentGeneration,
@@ -4971,7 +5011,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				lazyRevisions.retireCurrentEpoch();
 				setNewRevision();
 			} finally {
-				associationGate.writeLock().unlock();
+				associationGate.unlockWrite();
 			}
 			clearCaches();
 		}
@@ -5069,12 +5109,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private ValueResolutionScope openValueResolutionScope(boolean oldestProtected, boolean admittedWriter) {
 		boolean borrowedRevision = readContext.get().borrowedRevision != null;
-		if (!admittedWriter) {
-			try {
-				acquireAssociationGate();
-			} catch (IOException failure) {
-				throw new SailException(failure);
-			}
+		int gateToken;
+		try {
+			gateToken = admittedWriter ? 0 : acquireAssociationGate();
+		} catch (IOException failure) {
+			throw new SailException(failure);
 		}
 		try {
 			// A closing store sets shuttingDown and then takes the association gate exclusively before it closes the
@@ -5092,8 +5131,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return captureResolutionScope(oldestProtected, borrowedRevision);
 			}
 		} finally {
-			if (!admittedWriter) {
-				associationGate.readLock().unlock();
+			if (gateToken != 0) {
+				associationGate.unlockRead(gateToken);
 			}
 		}
 	}
@@ -5152,7 +5191,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	CleanupReservation reserveCleanupIdentity(boolean mayWait) throws IOException {
 		if (mayWait) {
 			acquireExclusiveAssociationGate();
-		} else if (!associationGate.writeLock().tryLock()) {
+		} else if (!associationGate.tryWrite()) {
 			throw new IOException("Cannot reserve cleanup identity while dictionary publication is active");
 		}
 		try {
@@ -5165,19 +5204,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				return reservation;
 			}
 		} finally {
-			associationGate.writeLock().unlock();
+			associationGate.unlockWrite();
 		}
 	}
 
 	/** Returns no guard on publication contention; no numeric candidate may be captured until writer activation. */
 	CleanupReservation tryReserveCleanupIdentity() throws IOException {
-		if (!associationGate.writeLock().tryLock()) {
+		if (!associationGate.tryWrite()) {
 			return null;
 		}
 		try {
 			return reserveCleanupIdentity(false);
 		} finally {
-			associationGate.writeLock().unlock();
+			associationGate.unlockWrite();
 		}
 	}
 
@@ -5298,7 +5337,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	/** A query time limit or cancellation ends the wait by interrupting it. */
 	private void acquireExclusiveAssociationGate() throws IOException {
 		try {
-			associationGate.writeLock().lockInterruptibly();
+			associationGate.writeInterruptibly();
 		} catch (InterruptedException failure) {
 			Thread.currentThread().interrupt();
 			throw new IOException("Interrupted while capturing dictionary identity", failure);
@@ -5309,9 +5348,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * Admits a reader that captures the dictionary identity or starts a native reader bound to it. Readers do not
 	 * exclude each other; a query time limit or cancellation ends the wait for a writer by interrupting it.
 	 */
-	private void acquireAssociationGate() throws IOException {
+	private int acquireAssociationGate() throws IOException {
 		try {
-			associationGate.readLock().lockInterruptibly();
+			return associationGate.readInterruptibly();
 		} catch (InterruptedException failure) {
 			Thread.currentThread().interrupt();
 			throw new IOException("Interrupted while capturing dictionary identity", failure);
@@ -5333,7 +5372,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** Waits only after a failed admission has released native barriers, snapshot handles and reader permits. */
 	void awaitValueReaderAdmission() throws IOException {
-		acquireAssociationGate();
+		int gateToken = acquireAssociationGate();
 		try {
 			synchronized (writerAdmission) {
 				if (shuttingDown || env == 0) {
@@ -5341,13 +5380,13 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				}
 			}
 		} finally {
-			associationGate.readLock().unlock();
+			associationGate.unlockRead(gateToken);
 		}
 	}
 
-	private boolean tryAcquireAssociationGate() throws IOException {
+	private int tryAcquireAssociationGate() throws IOException {
 		try {
-			return associationGate.readLock().tryLock(0L, TimeUnit.NANOSECONDS);
+			return associationGate.tryReadInterruptibly();
 		} catch (InterruptedException failure) {
 			Thread.currentThread().interrupt();
 			throw new IOException("Interrupted while capturing dictionary identity", failure);
@@ -5434,7 +5473,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		private final ValueStoreRevision.Lazy requested;
 		private final boolean retained;
 		private ValueStoreRevision.Lazy captured;
-		private boolean gateHeld;
+		private int gateToken;
 		private EpochReservation reservation;
 
 		private ValueReadScope(ValueStoreRevision.Lazy requested) {
@@ -5467,10 +5506,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					}
 				}
 			}
-			if (!tryAcquireAssociationGate()) {
+			gateToken = tryAcquireAssociationGate();
+			if (gateToken == 0) {
 				throw new ValueReadAdmissionException();
 			}
-			gateHeld = true;
 			boolean capturedIdentity = false;
 			try {
 				while (true) {
@@ -5493,7 +5532,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							reservation.close();
 						}
 					} finally {
-						associationGate.readLock().unlock();
+						close();
 					}
 				}
 			}
@@ -5502,9 +5541,10 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		@Override
 		public void close() {
 			// Native start releases only the association gate. The caller owns the epoch through decode.
-			if (gateHeld) {
-				gateHeld = false;
-				associationGate.readLock().unlock();
+			int token = gateToken;
+			if (token != 0) {
+				gateToken = 0;
+				associationGate.unlockRead(token);
 			}
 		}
 
@@ -5546,7 +5586,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							transaction);
 				}
 			} finally {
-				associationGate.writeLock().unlock();
+				associationGate.unlockWrite();
 			}
 		}
 		long borrowed = readContext.get().borrowedTxn;
@@ -5870,7 +5910,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** Optional hash lookup never waits while a value monitor is held and validates the association at access. */
 	int getStoredHash(long id, long revisionId) {
-		if (!associationGate.readLock().tryLock()) {
+		int gateToken = associationGate.tryRead();
+		if (gateToken == 0) {
 			return 0;
 		}
 		try {
@@ -5878,7 +5919,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					? getStoredHashUnchecked(id)
 					: 0;
 		} finally {
-			associationGate.readLock().unlock();
+			associationGate.unlockRead(gateToken);
 		}
 	}
 
@@ -5917,7 +5958,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	/** A stale or contended optional hash update is omitted; lexical hashing remains authoritative. */
 	void storeHash(long id, int hash, long revisionId) {
-		if (!associationGate.readLock().tryLock()) {
+		int gateToken = associationGate.tryRead();
+		if (gateToken == 0) {
 			return;
 		}
 		try {
@@ -5925,7 +5967,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				storeHashUnchecked(id, hash);
 			}
 		} finally {
-			associationGate.readLock().unlock();
+			associationGate.unlockRead(gateToken);
 		}
 	}
 
@@ -7082,14 +7124,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (!naked) {
 			valueRevision = currentReadRevision(id);
 		} else {
-			associationGate.writeLock().lock();
+			associationGate.write();
 			try {
 				do {
 					valueRevision = currentReadRevision(id);
 				} while (!lazyRevisions.retainLegacy(valueRevision, cleaner));
 				ensureAssociationReadable(valueRevision);
 			} finally {
-				associationGate.writeLock().unlock();
+				associationGate.unlockWrite();
 			}
 		}
 		LmdbValue value;
@@ -8520,7 +8562,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private long retryProjectedBytes(WriterTransaction transaction, long requiredSize) {
-		associationGate.writeLock().lock();
+		associationGate.write();
 		try {
 			WriterPublication publication = writerPublication;
 			if (publication != null && publication.transaction == transaction && writeTxn != 0L
@@ -8531,7 +8573,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// neither a later writer's pointer nor a smaller committed footprint describes the failed transaction.
 			return saturatedEstimateAdd(mapSize, requiredSize);
 		} finally {
-			associationGate.writeLock().unlock();
+			associationGate.unlockWrite();
 		}
 	}
 
@@ -11199,7 +11241,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/** One dictionary view's preparation service; models retain only its metadata-only owner and generation. */
-	private final class ValuePreparer implements Function<Value, Value> {
+	private final class ValuePreparer implements StatementInputLookup {
 		private volatile ReadSnapshot snapshot;
 		private final OwnedValueCapturer capturer = new OwnedValueCapturer() {
 			@Override
@@ -11209,6 +11251,12 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 			@Override
 			public boolean canOmitUnusedStatementBindings() {
+				return true;
+			}
+
+			@Override
+			@InternalUseOnly
+			public boolean allowsGraphBodySpeculation() {
 				return true;
 			}
 
@@ -11225,6 +11273,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					return prepared.state().owner == current.preparationOwner;
 				}
 				return isNativeOfSnapshot(current, value);
+			}
+
+			@Override
+			public boolean preservesRdfTerms() {
+				return true;
 			}
 
 			@Override
@@ -14978,11 +15031,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				if (writeTxn != 0) {
 					// Preparation failed before native consumption. The owning writer can still roll back or
 					// retry growth; shutdown must not wait for a consumer that has already unwound.
-					associationGate.writeLock().lock();
+					associationGate.write();
 					try {
 						publication.consumer = null;
 					} finally {
-						associationGate.writeLock().unlock();
+						associationGate.unlockWrite();
 					}
 				} else {
 					try {
@@ -15030,7 +15083,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private boolean endWriterTransaction(WriterPublication publication, boolean commit, boolean autoGrow)
 			throws IOException {
-		associationGate.writeLock().lock();
+		associationGate.write();
 		try {
 			if (writerPublication != publication || writeTxn == 0 || publication.consumer != null) {
 				if (commit) {
@@ -15042,7 +15095,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			// drain the winning consumer's complete publication, including native high-water refresh.
 			publication.consumer = Thread.currentThread();
 		} finally {
-			associationGate.writeLock().unlock();
+			associationGate.unlockWrite();
 		}
 		if (writeTxn != 0) {
 			if (commit && publication.transaction.skipsUnchanged() && writerChangedNothing()) {
@@ -15086,7 +15139,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				boolean invalidatesCaches = !writerChangedNothing();
 				refCountsTxCache.clear();
 				Throwable rollbackFailure = null;
-				associationGate.writeLock().lock();
+				associationGate.write();
 				try {
 					long transaction = nativeWriteTransaction(publication);
 					abortWriteTransaction(transaction);
@@ -15097,7 +15150,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 						settleValueAssociation(false);
 					} finally {
 						releaseNativeWriteTransactionOwnership(publication);
-						associationGate.writeLock().unlock();
+						associationGate.unlockWrite();
 					}
 					releaseWriteTransactionState();
 					droppedTermIndexDbis.clear();
@@ -15156,19 +15209,19 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	private void abortUnchangedWriter(WriterPublication publication) throws IOException {
 		lastNativeCommitSucceeded = true;
 		publication.transaction.commitSkipped();
-		associationGate.writeLock().lock();
+		associationGate.write();
 		try {
 			abortWriteTransaction(nativeWriteTransaction(publication));
 		} finally {
 			releaseNativeWriteTransactionOwnership(publication);
-			associationGate.writeLock().unlock();
+			associationGate.unlockWrite();
 		}
 		discardCompressedValueMutation();
 		releaseWriteTransactionState();
 	}
 
 	private long nativeWriteTransaction(WriterPublication publication) throws IOException {
-		assert associationGate.isWriteLockedByCurrentThread();
+		assert associationGate.isWriteOwner();
 		if (writerPublication != publication || publication.consumer != Thread.currentThread() || writeTxn == 0) {
 			throw new IOException("ValueStore write transaction was already consumed");
 		}
@@ -15176,7 +15229,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private void releaseNativeWriteTransactionOwnership(WriterPublication publication) {
-		assert associationGate.isWriteLockedByCurrentThread();
+		assert associationGate.isWriteOwner();
 		synchronized (writerAdmission) {
 			if (writerPublication == publication) {
 				writeTxn = 0;
@@ -15238,7 +15291,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		long priorNativeId = lastTransactionId();
 		try {
 			int result;
-			associationGate.writeLock().lock();
+			associationGate.write();
 			try {
 				long transaction = nativeWriteTransaction(publication);
 				try {
@@ -15252,7 +15305,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					releaseNativeWriteTransactionOwnership(publication);
 				}
 			} finally {
-				associationGate.writeLock().unlock();
+				associationGate.unlockWrite();
 			}
 			if (result == MDB_SUCCESS) {
 				lastNativeCommitSucceeded = true;
@@ -16107,8 +16160,8 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		}
 		// A borrowed writer can need the native exclusive barrier to resize. Drain its association ownership
 		// before taking either that barrier or the store monitor, which its checkpoint may also need.
-		associationGate.writeLock().lock();
-		associationGate.writeLock().unlock();
+		associationGate.write();
+		associationGate.unlockWrite();
 	}
 
 	/** Rechecks after taking the store monitor, since another clear may have reopened writer admission. */
@@ -16156,7 +16209,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			try (TxnManager.CloseBarrier ignored = txnManager.acquireCloseBarrier()) {
 				nativeQuiesced = true;
 				if (env != 0) {
-					if (!associationGate.writeLock().tryLock()) {
+					if (!associationGate.tryWrite()) {
 						// Release the exclusive barrier and monitor before waiting for a borrowed writer to finish.
 						return false;
 					}
@@ -16173,7 +16226,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 							return false;
 						}
 					} finally {
-						associationGate.writeLock().unlock();
+						associationGate.unlockWrite();
 					}
 					try {
 						sharedLazyValues.freezeForMaterialization();
@@ -16556,15 +16609,15 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbIRI data2uri(ReadSnapshot snapshot, long txn, long id, byte[] data, LmdbIRI value)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		bb.get();
-		long nsID = Varint.readUnsignedHeap(bb);
+		int lead = Varint.readUnsignedByte(data, 1);
+		long nsID = Varint.readUnsignedHeap(data, 1, lead);
+		int localNameOffset = 1 + Varint.firstToLength(lead);
 		byte[] namespaceData = getData(txn, nsID);
 		if (namespaceData == null) {
 			return null;
 		}
 		String namespace = data2namespace(namespaceData);
-		String localName = new String(data, bb.position(), bb.remaining(), StandardCharsets.UTF_8);
+		String localName = new String(data, localNameOffset, data.length - localNameOffset, StandardCharsets.UTF_8);
 		if (value == null) {
 			return new LmdbIRI(snapshot.completedRevision(), namespace, localName, id);
 		}
@@ -16583,9 +16636,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbLiteral data2literal(ReadSnapshot snapshot, long txn, long id, byte[] data, LmdbLiteral value)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		bb.get();
-		long datatypeID = Varint.readUnsignedHeap(bb);
+		int datatypeLead = Varint.readUnsignedByte(data, 1);
+		long datatypeID = Varint.readUnsignedHeap(data, 1, datatypeLead);
+		int payloadOffset = 1 + Varint.firstToLength(datatypeLead);
 		CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		IRI datatype = null;
 		if (coreDatatype == CoreDatatype.NONE && datatypeID > 0) {
@@ -16601,22 +16654,24 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					: "Core literal tag " + coreDatatype + " does not match stored datatype of id " + id;
 		}
 
-		int directionAndLangLength = bb.get() & 0xFF;
+		int directionAndLangLength = Varint.readUnsignedByte(data, payloadOffset++);
 		int directionValue = directionAndLangLength >> 6;
 		int langLength;
 		if (directionValue == 3) {
 			directionValue = directionAndLangLength & 0x3F;
-			langLength = (int) Varint.readUnsignedHeap(bb);
+			int languageLead = Varint.readUnsignedByte(data, payloadOffset);
+			langLength = (int) Varint.readUnsignedHeap(data, payloadOffset, languageLead);
+			payloadOffset += Varint.firstToLength(languageLead);
 		} else {
 			langLength = directionAndLangLength & 0x3F;
 		}
-		String lang = langLength > 0 ? new String(data, bb.position(), langLength, StandardCharsets.UTF_8) : null;
+		String lang = langLength > 0 ? new String(data, payloadOffset, langLength, StandardCharsets.UTF_8) : null;
 		Literal.BaseDirection baseDirection = switch (directionValue) {
 		case 1 -> Literal.BaseDirection.LTR;
 		case 2 -> Literal.BaseDirection.RTL;
 		default -> Literal.BaseDirection.NONE;
 		};
-		String label = new String(data, bb.position() + langLength, data.length - bb.position() - langLength,
+		String label = new String(data, payloadOffset + langLength, data.length - payloadOffset - langLength,
 				StandardCharsets.UTF_8);
 
 		if (value == null) {
@@ -16647,12 +16702,11 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	private LmdbIRI data2uri(long id, byte[] data, LmdbIRI value, ValueStoreRevision valueRevision) throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		// skip type marker
-		bb.get();
-		long nsID = Varint.readUnsignedHeap(bb);
+		int lead = Varint.readUnsignedByte(data, 1);
+		long nsID = Varint.readUnsignedHeap(data, 1, lead);
+		int localNameOffset = 1 + Varint.firstToLength(lead);
 		String namespace = getNamespace(nsID);
-		String localName = new String(data, bb.position(), bb.remaining(), StandardCharsets.UTF_8);
+		String localName = new String(data, localNameOffset, data.length - localNameOffset, StandardCharsets.UTF_8);
 
 		if (value == null) {
 			return new LmdbIRI(completedRevision(valueRevision), namespace, localName, id);
@@ -16675,11 +16729,9 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 
 	private LmdbLiteral data2literal(long id, byte[] data, LmdbLiteral value, ValueStoreRevision valueRevision)
 			throws IOException {
-		ByteBuffer bb = ByteBuffer.wrap(data);
-		// skip type marker
-		bb.get();
-		// Get datatype
-		long datatypeID = Varint.readUnsignedHeap(bb);
+		int datatypeLead = Varint.readUnsignedByte(data, 1);
+		long datatypeID = Varint.readUnsignedHeap(data, 1, datatypeLead);
+		int payloadOffset = 1 + Varint.firstToLength(datatypeLead);
 		CoreDatatype coreDatatype = ValueIds.coreDatatypeOfCoreLiteral(id);
 		IRI datatype = null;
 		// literal without a datatype
@@ -16693,12 +16745,14 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					: "Core literal tag " + coreDatatype + " does not match stored datatype of id " + id;
 		}
 
-		int directionAndLangLength = bb.get() & 0xFF;
+		int directionAndLangLength = Varint.readUnsignedByte(data, payloadOffset++);
 		int directionValue = directionAndLangLength >> 6;
 		int langLength;
 		if (directionValue == 3) {
 			directionValue = directionAndLangLength & 0x3F;
-			langLength = (int) Varint.readUnsignedHeap(bb);
+			int languageLead = Varint.readUnsignedByte(data, payloadOffset);
+			langLength = (int) Varint.readUnsignedHeap(data, payloadOffset, languageLead);
+			payloadOffset += Varint.firstToLength(languageLead);
 		} else {
 			langLength = directionAndLangLength & 0x3F;
 		}
@@ -16706,7 +16760,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		// Get language tag
 		String lang = null;
 		if (langLength > 0) {
-			lang = new String(data, bb.position(), langLength, StandardCharsets.UTF_8);
+			lang = new String(data, payloadOffset, langLength, StandardCharsets.UTF_8);
 		}
 
 		Literal.BaseDirection baseDirection = switch (directionValue) {
@@ -16716,7 +16770,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		};
 
 		// Get label
-		String label = new String(data, bb.position() + langLength, data.length - bb.position() - langLength,
+		String label = new String(data, payloadOffset + langLength, data.length - payloadOffset - langLength,
 				StandardCharsets.UTF_8);
 
 		if (value == null) {
