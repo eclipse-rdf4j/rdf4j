@@ -153,10 +153,7 @@ public class QueryModelTreeToGenericPlanNode extends AbstractQueryModelVisitor<R
 		genericPlanNode.setSourceRowsMatchedActual(runtimeTelemetryMetric(node.getSourceRowsMatchedActual()));
 		genericPlanNode.setSourceRowsFilteredActual(runtimeTelemetryMetric(node.getSourceRowsFilteredActual()));
 		if (level.includesRuntimeTelemetry()) {
-			LinkedHashMap<String, Long> longMetrics = new LinkedHashMap<>(node.getLongMetricsActual());
-			longMetrics.computeIfPresent(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL,
-					(name, prefix) -> prefix < 0 ? null : prefix);
-			genericPlanNode.setLongMetricsActual(longMetrics);
+			genericPlanNode.setLongMetricsActual(new LinkedHashMap<>(node.getLongMetricsActual()));
 			genericPlanNode.setDoubleMetricsActual(new LinkedHashMap<>(node.getDoubleMetricsActual()));
 			LinkedHashMap<String, String> stringMetrics = new LinkedHashMap<>(node.getStringMetricsActual());
 			stringMetrics.remove(TelemetryMetricNames.RUNTIME_PHYSICAL_PLAN);
