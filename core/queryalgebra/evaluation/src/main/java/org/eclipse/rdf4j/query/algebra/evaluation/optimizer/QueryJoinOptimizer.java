@@ -28,6 +28,7 @@ import java.util.Set;
 import java.util.function.BiFunction;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.BNode;
@@ -299,6 +300,7 @@ public class QueryJoinOptimizer implements QueryOptimizer {
 		 * Allows a certified restriction to choose an alternative to priority-subselect ordering. Custom visitors
 		 * retain their ordering policy unless they explicitly opt into this alternative.
 		 */
+		@InternalUseOnly
 		protected boolean supportsScopeAwareJoinOrdering() {
 			return getClass() == JoinVisitor.class;
 		}

@@ -82,10 +82,12 @@ public final class PreparedRestrictionPlan {
 	}
 
 	/** A probe whose rows follow the original operand's encounter order for every frame. */
+	@InternalUseOnly
 	public PreparedRestrictionPlan orderedVariant() {
 		return orderedVariant;
 	}
 
+	@InternalUseOnly
 	public PreparedRestrictionPlan withOrderedVariant(PreparedRestrictionPlan ordered) {
 		return ordered == null ? this
 				: new PreparedRestrictionPlan(blueprint, layout, context, seekNames, opener, ordered);

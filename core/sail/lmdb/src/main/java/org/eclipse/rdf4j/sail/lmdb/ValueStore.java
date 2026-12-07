@@ -11255,6 +11255,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 
 			@Override
+			@InternalUseOnly
 			public boolean allowsGraphBodySpeculation() {
 				return true;
 			}

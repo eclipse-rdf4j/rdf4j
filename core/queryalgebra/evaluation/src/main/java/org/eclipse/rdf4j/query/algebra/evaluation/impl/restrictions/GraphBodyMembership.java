@@ -30,14 +30,11 @@ public enum GraphBodyMembership {
 	WITNESSED;
 
 	/** A source-independent cost estimate assuming ordinary term construction. */
-	public static GraphBodyMembership of(TupleExpr body) {
-		return of(body, true);
+	static GraphBodyMembership of(TupleExpr body) {
+		return of(body, GraphPreparationSafety.assumingNoPreparer(true));
 	}
 
-	public static GraphBodyMembership of(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
-		return of(body, GraphPreparationSafety.assumingNoPreparer(sourceValueFactoryIsTrusted));
-	}
-
+	@InternalUseOnly
 	public static GraphBodyMembership of(TupleExpr body, GraphPreparationSafety preparation) {
 		var safety = QueryEvaluationUtility.querySafetySnapshot(body, QueryExecutionPolicy.EXPERIMENTAL);
 		if (!safety.isRepeatable(body) || safety.mayRaiseQueryFatalError(body)) {

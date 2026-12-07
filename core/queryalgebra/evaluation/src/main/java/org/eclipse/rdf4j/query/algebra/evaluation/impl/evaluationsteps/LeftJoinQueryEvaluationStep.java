@@ -130,8 +130,9 @@ public final class LeftJoinQueryEvaluationStep implements QueryEvaluationStep {
 						|| minusObservesInjectedBindings(rightArg, leftNames));
 		QueryEvaluationStep standard = supplyStandard(strategy, leftJoin, context, left, right, rightRaw,
 				graphInputs, independent, replay, checkReplaySnapshot, captureReplayValue);
+		// An independent OPTIONAL can probe compatible buckets only with stable bag consumers.
 		if (!RestrictionCompiler.enabled(strategy, context)
-				|| independent && !RestrictionModifierRules.canProbeIndependentOptional(leftJoin)
+				|| independent && !RestrictionModifierRules.hasStableBagConsumers(leftJoin)
 				|| !QueryEvaluationUtility.canDiscardWithoutEvaluation(leftJoin)
 				|| leftJoin.hasCondition() && !RestrictionCompiler.movable(leftJoin.getCondition())
 				|| GraphFrameMapping.forSubqueries(leftJoin.getRightArg(), leftJoin.getLeftArg()).length > 0) {

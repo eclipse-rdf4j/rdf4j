@@ -49,6 +49,7 @@ public final class ScopeJoinOrdering {
 	}
 
 	/** Returns null when the current optimization root offers no certified receivers or observes join order. */
+	@InternalUseOnly
 	public static ScopeJoinOrdering classify(TupleExpr root, TripleSource source, GraphJoinOptimization mode) {
 		if (!ScopeChangeOptimizer.hasRestrictionAccess(root)) {
 			return null;
@@ -61,6 +62,7 @@ public final class ScopeJoinOrdering {
 	 * Returns an order to build as a left-deep prefix, or an empty list to retain the existing planner. Preparation
 	 * owns the decision whether to use the restricted evaluator for each final join.
 	 */
+	@InternalUseOnly
 	public List<TupleExpr> order(Join join, List<TupleExpr> operands, QueryAlgebraBindingAnalysis bindings,
 			EvaluationStatistics statistics) {
 		List<Set<String>> seekNames = new ArrayList<>(operands.size());
@@ -135,6 +137,7 @@ public final class ScopeJoinOrdering {
 	}
 
 	/** Rebuilds a validated order as a prefix without substituting any semantic bindings. */
+	@InternalUseOnly
 	public static Join build(Join original, List<TupleExpr> order, QueryAlgebraBindingAnalysis bindings,
 			EvaluationStatistics statistics) {
 		var input = bindings.contextAt(original);
@@ -172,11 +175,13 @@ public final class ScopeJoinOrdering {
 	}
 
 	/** Reversing this edge could replay an earlier restricted prefix or undo its supplier order. */
+	@InternalUseOnly
 	public static boolean hasPlannedDirection(Join join) {
 		return currentEdge(join) != null;
 	}
 
 	/** The current edge was costed for a restricted right side. Physical preparation verifies its own contract. */
+	@InternalUseOnly
 	public static boolean prefersRestrictedRight(Join join) {
 		PlannedEdge edge = currentEdge(join);
 		return edge != null && !edge.seeks().isEmpty()
@@ -273,20 +278,20 @@ public final class ScopeJoinOrdering {
 
 	private record Operand(TupleExpr expression, Set<String> outputs, Set<String> assured, Set<String> seeks,
 			double rows) {
-		double independentWork() {
+		private double independentWork() {
 			return 1 + rows;
 		}
 
-		double probeWork(double prefixRows) {
+		private double probeWork(double prefixRows) {
 			return prefixRows * (1 + Math.sqrt(rows));
 		}
 
-		double work(Set<String> prefix, double prefixRows) {
+		private double work(Set<String> prefix, double prefixRows) {
 			return Collections.disjoint(prefix, seeks) ? independentWork()
 					: Math.min(independentWork(), probeWork(prefixRows));
 		}
 
-		boolean prefersProbe(Set<String> prefix, double prefixRows) {
+		private boolean prefersProbe(Set<String> prefix, double prefixRows) {
 			return work(prefix, prefixRows) < independentWork();
 		}
 	}

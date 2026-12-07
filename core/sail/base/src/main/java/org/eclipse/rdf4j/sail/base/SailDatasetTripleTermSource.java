@@ -99,6 +99,7 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean statementContextsWitnessGraphMembership() {
 		// SailDataset enumerates all contexts used to store statements. Require the same materialized read view
 		// for the lookup, including every branch of a union, and exclude adapters that replace either operation.
@@ -106,11 +107,13 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	}
 
 	@Override
+	@InternalUseOnly
 	public boolean supportsNamedQuadGraphAccess() {
 		return hasStableStatementRelation();
 	}
 
 	@Override
+	@InternalUseOnly
 	public SailDatasetTripleTermSource scopeJoinOrderingOwner() {
 		return hasStableStatementRelation() ? this : null;
 	}

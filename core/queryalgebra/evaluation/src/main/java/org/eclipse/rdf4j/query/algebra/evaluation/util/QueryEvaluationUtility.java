@@ -590,17 +590,20 @@ public class QueryEvaluationUtility {
 	 */
 	@InternalUseOnly
 	public record GraphPreparationSafety(boolean pureValueFactory, boolean noValuePreparer) {
+		@InternalUseOnly
 		public static GraphPreparationSafety from(TripleSource source) {
 			var preparer = source.getValuePreparer();
 			return new GraphPreparationSafety(supportsPureValueFactoryTermConstruction(source.getValueFactory()),
 					preparer == null || preparer instanceof StatementInputLookup);
 		}
 
+		@InternalUseOnly
 		public static GraphPreparationSafety assumingNoPreparer(boolean pureValueFactory) {
 			return new GraphPreparationSafety(pureValueFactory, true);
 		}
 
 		/** {@link PureValueFactoryTermConstruction} covers copying IRI and literal constants. */
+		@InternalUseOnly
 		public boolean canCopyStatementConstant(Value value) {
 			return pureValueFactory && (value instanceof IRI || value instanceof Literal);
 		}
@@ -1271,6 +1274,7 @@ public class QueryEvaluationUtility {
 		}
 
 		/** Whether a changed invocation could call the supplied value factory. */
+		@InternalUseOnly
 		public boolean mayUseSourceValueFactory(QueryModelNode node) {
 			return summaries.get(ensureNode(node)).mayUseSourceValueFactory;
 		}
@@ -1279,16 +1283,14 @@ public class QueryEvaluationUtility {
 		 * Classifies a repeatable GRAPH body for a source whose statements certify named graph membership. Preparation
 		 * runs before any row is read. Runtime effects can instead be protected by a statement witness.
 		 */
-		public GraphBodySafety graphBodySafety(TupleExpr body, boolean sourceValueFactoryIsTrusted) {
-			return graphBodySafety(body, GraphPreparationSafety.assumingNoPreparer(sourceValueFactoryIsTrusted));
-		}
-
+		@InternalUseOnly
 		public GraphBodySafety graphBodySafety(TupleExpr body, GraphPreparationSafety preparation) {
 			int effects = graphEffects(ensureNode(body), preparation);
 			return new GraphBodySafety((effects & MEMBERSHIP_REQUIREMENTS) != 0,
 					(effects & OUTPUT_WITNESSES_MEMBERSHIP) != 0);
 		}
 
+		@InternalUseOnly
 		public record GraphBodySafety(boolean requiresMembershipBeforeEvaluation, boolean outputWitnessesMembership) {
 		}
 

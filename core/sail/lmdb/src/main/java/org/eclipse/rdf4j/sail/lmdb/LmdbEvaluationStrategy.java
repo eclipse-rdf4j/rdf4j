@@ -89,6 +89,7 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	}
 
 	@Override
+	@InternalUseOnly
 	protected boolean usesStandardGraphBodyEvaluation() {
 		return true;
 	}

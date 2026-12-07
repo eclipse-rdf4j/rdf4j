@@ -61,7 +61,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.ActiveGraphQueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext.ActiveGraph;
@@ -99,16 +98,12 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 	public record NamedQuadAccessShape(StatementPattern statement, BindingSetAssignment localValues) {
 	}
 
-	/** Recognizes the algebra shape without reading VALUES or certifying the evaluator and read view. */
+	/** Returns the shape of an operand prepared to seek original quads without enumerating the catalog. */
 	@InternalUseOnly
-	public static NamedQuadAccessShape namedQuadAccessShape(Graph graph) {
-		return NamedGraphQuadAccess.shape(graph);
-	}
-
-	/** Whether the exact prepared operand can seek original quads without enumerating the graph catalog. */
-	@InternalUseOnly
-	public static boolean hasNamedQuadAccess(PreparedRestrictionPlan plan) {
-		return plan != null && (plan.blueprint() == NAMED_QUAD_BLUEPRINT || hasLocalNamedQuadAccess(plan));
+	public static NamedQuadAccessShape namedQuadAccessShape(Graph graph, PreparedRestrictionPlan plan) {
+		return plan != null && (plan.blueprint() == NAMED_QUAD_BLUEPRINT || hasLocalNamedQuadAccess(plan))
+				? NamedGraphQuadAccess.shape(graph)
+				: null;
 	}
 
 	/** Whether the graph can also make selective quad reads from local VALUES alone. */
@@ -306,7 +301,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return isMember(graphName, sharedCatalog());
 	}
 
-	private boolean isMember(Resource graphName, GraphCatalog shared) {
+	private boolean isMember(Resource graphName, SelectedBodies shared) {
 		if (namedGraphs != null) {
 			return graphName instanceof IRI ? namedGraphs.contains(graphName)
 					: namedGraphs.stream().anyMatch(candidate -> sameGraphIdentity(graphName, candidate));
@@ -328,13 +323,12 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		return false;
 	}
 
-	private GraphCatalog sharedCatalog() {
-		GraphCatalog shared = context.getGraphCatalog();
-		return shared != null && shared.source() == source ? shared : null;
+	private SelectedBodies sharedCatalog() {
+		return context.getGraphCatalog() instanceof SelectedBodies shared && shared.source() == source ? shared : null;
 	}
 
 	private CloseableIteration<? extends Resource> openCatalog() {
-		GraphCatalog shared = sharedCatalog();
+		SelectedBodies shared = sharedCatalog();
 		return shared == null ? source.getContextIDs() : shared.openReader();
 	}
 
@@ -408,7 +402,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 						|| namedGraphs.stream().anyMatch(name -> !(name instanceof IRI) || isDefaultAlias(name)))) {
 			return null;
 		}
-		NamedQuadAccessShape shape = namedQuadAccessShape(graph);
+		NamedQuadAccessShape shape = NamedGraphQuadAccess.shape(graph);
 		if (shape == null) {
 			return null;
 		}
@@ -541,7 +535,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 		private final RestrictionLayout layout;
 		private final int graphSlot;
 		private final int[] candidateSlots;
-		private final GraphCatalog childCatalog;
+		private final SelectedBodies childCatalog;
 		private final boolean orderedMembers;
 		private final NamedGraphQuadAccess quads;
 		private final LinkedHashMap<GraphSelection, PreparedBody> reusable = new LinkedHashMap<>(16, 0.75f, true);
@@ -578,7 +572,7 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			this.layout = layout;
 			this.graphSlot = graph.getGraphName().isConstant() ? -1 : layout.slot(graph.getGraphName().getName());
 			this.candidateSlots = seekNames.stream().mapToInt(layout::slot).filter(slot -> slot >= 0).toArray();
-			GraphCatalog shared = sharedCatalog();
+			SelectedBodies shared = sharedCatalog();
 			this.childCatalog = shared == null && bodyMayOpenCatalog ? this : shared;
 		}
 
@@ -627,18 +621,15 @@ public final class GraphQueryEvaluationStep implements QueryEvaluationStep, Rest
 			return selected == null ? new EmptyIteration<>() : new SingletonIteration<>(selected);
 		}
 
-		@Override
-		public TripleSource source() {
+		private TripleSource source() {
 			return source;
 		}
 
-		@Override
-		public boolean contains(IRI name) {
+		private boolean contains(IRI name) {
 			return findCatalogName(name) != null;
 		}
 
-		@Override
-		public CloseableIteration<Resource> openReader() {
+		private CloseableIteration<Resource> openReader() {
 			return new LookAheadIteration<>() {
 				private int index;
 

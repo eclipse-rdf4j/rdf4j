@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
@@ -37,6 +38,7 @@ final class LmdbOrderBlindTripleSource implements TripleSource {
 	}
 
 	@Override
+	@InternalUseOnly
 	public TripleSource scopeJoinOrderingOwner() {
 		return delegate.scopeJoinOrderingOwner();
 	}

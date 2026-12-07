@@ -52,10 +52,12 @@ public final class RestrictionModifierRules {
 		return wholeGroups(group, false);
 	}
 
+	@InternalUseOnly
 	public static boolean containsSum(Group group) {
 		return group.getGroupElements().stream().anyMatch(element -> element.getOperator().getClass() == Sum.class);
 	}
 
+	@InternalUseOnly
 	public static boolean wholeGroups(Group group, boolean orderedMembers) {
 		// COUNT is insensitive to member encounter order. SAMPLE, concatenation, floating point sums,
 		// comparator ties and arbitrary custom aggregates need a coherent original choice or replay.
@@ -74,18 +76,15 @@ public final class RestrictionModifierRules {
 								&& !group.getGroupBindingNames().contains(element.getName()));
 	}
 
+	@InternalUseOnly
 	public static boolean hasBagConsumers(QueryModelNode first) {
 		return hasBagConsumers(first, null, false);
 	}
 
 	/** Bag consumers whose scalar reads and sibling evaluations can be reordered. */
+	@InternalUseOnly
 	public static boolean hasStableBagConsumers(QueryModelNode first) {
 		return hasBagConsumers(first, null, true);
-	}
-
-	/** A scoped OPTIONAL visits compatible hash buckets. Probing its right side only preserves the joined bag. */
-	public static boolean canProbeIndependentOptional(LeftJoin optional) {
-		return hasBagConsumers(optional, null, true);
 	}
 
 	private static boolean hasBagConsumers(QueryModelNode first, QueryModelNode child, boolean checkExpressions) {

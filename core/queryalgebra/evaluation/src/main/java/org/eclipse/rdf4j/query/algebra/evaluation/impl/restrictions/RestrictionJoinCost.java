@@ -302,10 +302,11 @@ public record RestrictionJoinCost(boolean preferProbes, boolean cacheResults, do
 		explain((BinaryTupleOperator) join);
 	}
 
-	public void explain(BinaryTupleOperator join) {
+	void explain(BinaryTupleOperator join) {
 		explain(join, true);
 	}
 
+	@InternalUseOnly
 	public void explain(BinaryTupleOperator join, boolean graph) {
 		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedOpens" : "scopeRestrictionEstimatedOpens", opens);
 		join.setDoubleMetricPlanned(graph ? "graphRestrictionEstimatedFullWork" : "scopeRestrictionEstimatedFullWork",

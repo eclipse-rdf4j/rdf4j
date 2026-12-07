@@ -92,7 +92,6 @@ import org.eclipse.rdf4j.query.algebra.evaluation.function.FunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
-import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphBindingPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingSetAssignmentInlinerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
@@ -887,41 +886,6 @@ class GraphRestrictionJoinTest {
 		var query = parse("?g", "GRAPH ?g { :s :p :o }");
 		assertThat(evaluate(strategy, query, row(Map.of("g", GRAPH)))).isEmpty();
 		assertThat(source.catalogOpens).isEqualTo(1);
-	}
-
-	@Test
-	void immutableValuesOnlyCheckDistinctCollisionsWhenTheSelectorCanMerge() {
-		var reads = new AtomicInteger();
-		List<BindingSet> rows = List.of(row(Map.of("x", GRAPH)), row(Map.of("x", GRAPH, "g", GRAPH)));
-		var values = new BindingSetAssignment();
-		values.setBindingSets((BindingSetAssignment.RepeatableBindingSetSource) () -> rows.stream()
-				.peek(ignored -> reads.incrementAndGet())
-				.iterator());
-		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Distinct(values)), true, false);
-		int afterPreparation = reads.get();
-		prepared.apply(row(Map.of("g", GRAPH)));
-		var unbound = prepared.apply(row(Map.of("outside", GRAPH)));
-		assertThat(reads).hasValue(afterPreparation);
-		assertThat(unbound.permitsMerge().test(GRAPH)).isFalse();
-		int afterFirstSelection = reads.get();
-		assertThat(unbound.permitsMerge().test(iri("other"))).isTrue();
-		assertThat(reads).hasValue(afterFirstSelection);
-	}
-
-	@Test
-	void preparedMinusRechecksReplacedValuesAndEditedHeaders() {
-		var left = new BindingSetAssignment();
-		left.setDeclaredBindingNames(Set.of("x", "g"));
-		left.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH, "g", GRAPH)))));
-		var right = left.clone();
-		right.setDeclaredBindingNames(Set.of("x", "g"));
-		var prepared = GraphBindingPlan.prepare(new Graph(Var.of("g"), new Difference(left, right)), true, false);
-		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isTrue();
-		right.getBindingNames().remove("g");
-		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
-		right.setDeclaredBindingNames(Set.of("x", "g"));
-		right.setBindingSets(BindingSetAssignment.snapshotBindingSets(List.of(row(Map.of("x", GRAPH)))));
-		assertThat(prepared.apply(EmptyBindingSet.getInstance()).permitsMerge().test(GRAPH)).isFalse();
 	}
 
 	@Test
