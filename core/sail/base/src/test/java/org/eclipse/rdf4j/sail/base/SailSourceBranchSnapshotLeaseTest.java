@@ -45,7 +45,7 @@ class SailSourceBranchSnapshotLeaseTest {
 	@Test
 	void closeDefersSnapshotUntilLastObserverCloses() {
 		AtomicInteger closeCount = new AtomicInteger();
-		SailSource branch = backingSource(closeCount).fork();
+		SailSource branch = kind().create(backingSource(closeCount));
 		SailDataset first = branch.dataset(IsolationLevels.SNAPSHOT);
 		SailDataset second = branch.dataset(IsolationLevels.SNAPSHOT);
 
@@ -62,7 +62,7 @@ class SailSourceBranchSnapshotLeaseTest {
 	@Test
 	void closeReleasesSnapshotWithoutObservers() {
 		AtomicInteger closeCount = new AtomicInteger();
-		SailSource branch = backingSource(closeCount).fork();
+		SailSource branch = kind().create(backingSource(closeCount));
 		SailDataset observer = branch.dataset(IsolationLevels.SNAPSHOT);
 		observer.close();
 
@@ -89,7 +89,7 @@ class SailSourceBranchSnapshotLeaseTest {
 				return new CloseCountingDataset(closeCount);
 			}
 		};
-		SailSource branch = backing.fork();
+		SailSource branch = kind().create(backing);
 		SailDataset oldFirst = branch.dataset(IsolationLevels.SNAPSHOT);
 		SailDataset oldSecond = branch.dataset(IsolationLevels.SNAPSHOT);
 
@@ -169,7 +169,7 @@ class SailSourceBranchSnapshotLeaseTest {
 				return new CloseCountingDataset(closeCount, new SailException("snapshot close"));
 			}
 		};
-		SailSource branch = backing.fork();
+		SailSource branch = kind().create(backing);
 		SailDataset observer = branch.dataset(IsolationLevels.SNAPSHOT);
 
 		branch.close();
@@ -200,7 +200,7 @@ class SailSourceBranchSnapshotLeaseTest {
 						: new CloseCountingDataset(snapshotCloseCount);
 			}
 		};
-		SailSource branch = backing.fork();
+		SailSource branch = kind().create(backing);
 		SailDataset failingObserver = branch.dataset(IsolationLevels.NONE);
 
 		SailException failure = assertThrows(SailException.class, failingObserver::close);

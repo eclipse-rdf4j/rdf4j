@@ -1824,7 +1824,15 @@ public class SnapshotSailStoreTest {
 	}
 
 	/** Set by a test of the write-coordination protocol before it creates its store. */
-	private boolean coordinatedBacking;
+	private boolean coordinatedBacking = coordinatedByDefault();
+
+	/**
+	 * Whether the backing sources of this class's stores require write coordination, which selects the branch
+	 * implementation under test. None of them implements a coordination hook, so every test holds for both.
+	 */
+	boolean coordinatedByDefault() {
+		return false;
+	}
 
 	private SnapshotSailStore createSnapshotSailStore(Function<IsolationLevel, SailSink> sinkFactory) {
 		return createSnapshotSailStore(sinkFactory, LinkedHashModel::new);

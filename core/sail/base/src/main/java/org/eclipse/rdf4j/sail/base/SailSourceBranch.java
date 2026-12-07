@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
@@ -55,6 +56,14 @@ class SailSourceBranch implements RootBranch {
 	private static final Logger logger = LoggerFactory.getLogger(SailSourceBranch.class);
 	private static final int MAX_DATASET_ACQUISITION_RETRY_BACKOFF_SHIFT = 10;
 	private static final int MAX_DATASET_ACQUISITION_RETRIES = 1000;
+	private static final AtomicReferenceFieldUpdater<SailSourceBranch, Thread> PUBLISHER = AtomicReferenceFieldUpdater
+			.newUpdater(SailSourceBranch.class, Thread.class, "publisher");
+	/**
+	 * How many automatic flushes the thread is running, one nested in another. Such a flush is opportunistic, so the
+	 * thread must not wait for a branch it publishes into: see {@link #lockForPublisher()}. A counter that stays with
+	 * the thread, instead of a value that is set and removed, keeps an automatic flush from allocating a map entry.
+	 */
+	private static final ThreadLocal<int[]> OPPORTUNISTIC_PUBLICATIONS = ThreadLocal.withInitial(() -> new int[1]);
 
 	/**
 	 * Used to prevent changes to this object's field from multiple threads.
@@ -204,6 +213,13 @@ class SailSourceBranch implements RootBranch {
 		this.semaphore = semaphore;
 		this.snapshotAcquisition = snapshotAcquisition;
 	}
+
+	/**
+	 * The thread whose publication attempt is in progress. An attempt prepares the backing sink without holding the
+	 * branch guard, so the guard alone cannot keep a second attempt from interleaving with it; see
+	 * {@link #tryBeginPublicationAttempt()}.
+	 */
+	private volatile Thread publisher;
 
 	@Override
 	public void close() throws SailException {
@@ -447,7 +463,7 @@ class SailSourceBranch implements RootBranch {
 		};
 		changeset.setSinkIsolationLevel(level);
 		try {
-			semaphore.lock();
+			lockForPublisher();
 			try {
 				if (closed) {
 					throw new SailException("SailSourceBranch is closed");
@@ -457,7 +473,12 @@ class SailSourceBranch implements RootBranch {
 				semaphore.unlock();
 			}
 		} catch (RuntimeException | Error admissionFailure) {
-			rethrow(closeResource(admissionFailure, changeset));
+			// A busy signal is control flow: a failure to dispose of the rejected sink must not hide behind it.
+			Throwable cleanupFailure = closeResource(admissionFailure instanceof Busy ? null : admissionFailure,
+					changeset);
+			if (cleanupFailure != null) {
+				rethrow(cleanupFailure);
+			}
 			throw admissionFailure;
 		}
 		return changeset;
@@ -1061,7 +1082,12 @@ class SailSourceBranch implements RootBranch {
 			return;
 		}
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
-			prepareForPublication(true, false);
+			boolean attemptOwned = beginPublicationAttempt();
+			try {
+				prepareForPublication(true, false);
+			} finally {
+				endPublicationAttempt(attemptOwned);
+			}
 		}
 	}
 
@@ -1070,9 +1096,68 @@ class SailSourceBranch implements RootBranch {
 		return backingSource.requiresWriteCoordination();
 	}
 
-	/** Control flow for an opportunistic flush that found this branch busy; it is never reported to a caller. */
+	/**
+	 * Control flow for an opportunistic flush that found this branch or one it publishes into busy; it is never
+	 * reported to a caller.
+	 */
 	private static final class Busy extends RuntimeException {
 		private static final long serialVersionUID = 1L;
+	}
+
+	private static final int ATTEMPT_BUSY = -1;
+	private static final int ATTEMPT_NESTED = 0;
+	private static final int ATTEMPT_OWNED = 1;
+
+	/**
+	 * Admits one publication attempt at a time, from preparation through validation to application or cancellation.
+	 * Preparing the backing sink happens outside the branch guard, so without this a second attempt could prepare the
+	 * same carrier again, or publish a preparation that the first attempt is still validating.
+	 *
+	 * @return {@link #ATTEMPT_OWNED} when the calling thread now owns the attempt and has to end it,
+	 *         {@link #ATTEMPT_NESTED} when it is inside an attempt it already owns, {@link #ATTEMPT_BUSY} when another
+	 *         thread's attempt is in progress
+	 */
+	private int tryBeginPublicationAttempt() {
+		Thread current = Thread.currentThread();
+		if (publisher == current) {
+			return ATTEMPT_NESTED;
+		}
+		return PUBLISHER.compareAndSet(this, null, current) ? ATTEMPT_OWNED : ATTEMPT_BUSY;
+	}
+
+	/**
+	 * An explicit publication reports a conflict instead of waiting for the attempt in progress: its caller may hold
+	 * the very guard that attempt needs to finish.
+	 *
+	 * @return whether the calling thread has to end the attempt
+	 */
+	private boolean beginPublicationAttempt() {
+		int attempt = tryBeginPublicationAttempt();
+		if (attempt == ATTEMPT_BUSY) {
+			throw new SailConflictException("Concurrent publication of the same buffered source");
+		}
+		return attempt == ATTEMPT_OWNED;
+	}
+
+	private void endPublicationAttempt(boolean owned) {
+		if (owned) {
+			publisher = null;
+		}
+	}
+
+	/**
+	 * Takes the branch guard for a sink that a branch above this one publishes through. A thread running an
+	 * opportunistic flush retains the guard of the branch being flushed, so it must not wait here: a prepared sink
+	 * keeps this guard until it is released, which can take arbitrarily long. Contention makes that flush skip before
+	 * it has applied anything.
+	 */
+	private void lockForPublisher() {
+		if (!semaphore.tryLock()) {
+			if (OPPORTUNISTIC_PUBLICATIONS.get()[0] > 0) {
+				throw new Busy();
+			}
+			semaphore.lock();
+		}
 	}
 
 	/** A thread that already retains a branch or model guard must not wait for another branch. */
@@ -1357,35 +1442,45 @@ class SailSourceBranch implements RootBranch {
 			return;
 		}
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
-			PublicationPreparation preparation = null;
-			boolean applicationStarted = false;
-			Throwable publicationFailure = null;
+			boolean attemptOwned = beginPublicationAttempt();
 			try {
-				preparation = prepareForPublication(false, false);
-				// Empty preparation has already linearized. A later child publication stays queued.
-				if (!preparation.isEmpty()) {
-					semaphore.lock();
-					try {
-						preparation.validate();
-						applicationStarted = true;
-						try {
-							flushLocked();
-						} catch (Throwable failure) {
-							rethrow(cleanupFailedFlush(failure));
-						}
-					} finally {
-						semaphore.unlock();
-					}
-				}
-			} catch (RuntimeException | Error failure) {
-				publicationFailure = failure;
-				throw failure;
+				publish();
 			} finally {
-				if (!applicationStarted && preparation != null) {
-					Throwable failure = preparation.cancel(publicationFailure);
-					if (failure != null && failure != publicationFailure) {
-						rethrow(failure);
+				endPublicationAttempt(attemptOwned);
+			}
+		}
+	}
+
+	/** Caller owns the publication attempt. */
+	private void publish() throws SailException {
+		PublicationPreparation preparation = null;
+		boolean applicationStarted = false;
+		Throwable publicationFailure = null;
+		try {
+			preparation = prepareForPublication(false, false);
+			// Empty preparation has already linearized. A later child publication stays queued.
+			if (!preparation.isEmpty()) {
+				semaphore.lock();
+				try {
+					preparation.validate();
+					applicationStarted = true;
+					try {
+						flushLocked();
+					} catch (Throwable failure) {
+						rethrow(cleanupFailedFlush(failure));
 					}
+				} finally {
+					semaphore.unlock();
+				}
+			}
+		} catch (RuntimeException | Error failure) {
+			publicationFailure = failure;
+			throw failure;
+		} finally {
+			if (!applicationStarted && preparation != null) {
+				Throwable failure = preparation.cancel(publicationFailure);
+				if (failure != null && failure != publicationFailure) {
+					rethrow(failure);
 				}
 			}
 		}
@@ -1506,7 +1601,7 @@ class SailSourceBranch implements RootBranch {
 
 	/** A prepared sink retains the branch guard until {@link #closeChangeset(Changeset)}. */
 	void preparedChangeset(Changeset changeset) {
-		semaphore.lock();
+		lockForPublisher();
 	}
 
 	void merge(Changeset change) {
@@ -1654,48 +1749,65 @@ class SailSourceBranch implements RootBranch {
 			if (!eligible) {
 				return;
 			}
-			boolean applicationStarted = false;
-			try {
-				PublicationPreparation preparation = null;
-				Throwable preparationFailure = null;
-				try {
-					preparation = prepareForPublication(false, true);
-					if (!preparation.isEmpty() && semaphore.tryLock()) {
-						try {
-							if (observers.isEmpty()) {
-								preparation.validate();
-								applicationStarted = true;
-								try {
-									flushLocked();
-								} catch (Throwable failure) {
-									rethrow(cleanupFailedFlush(failure));
-								}
-							}
-						} finally {
-							semaphore.unlock();
-						}
-					}
-				} catch (RuntimeException | Error failure) {
-					preparationFailure = failure;
-					throw failure;
-				} finally {
-					if (!applicationStarted && preparation != null) {
-						Throwable failure = preparation.cancel(preparationFailure);
-						if (failure != null && failure != preparationFailure) {
-							rethrow(failure);
-						}
-					}
-				}
-			} catch (Busy busy) {
-				if (applicationStarted) {
-					throw busy;
-				}
-				Throwable primary = preApplicationFailure(busy);
-				if (primary != busy) {
-					rethrow(primary);
-				}
-				// Only an unapplied reader cleanup may skip a busy branch.
+			int attempt = tryBeginPublicationAttempt();
+			if (attempt == ATTEMPT_BUSY) {
+				// The attempt in progress publishes these changes, or leaves them for a later flush.
+				return;
 			}
+			int[] opportunisticPublications = OPPORTUNISTIC_PUBLICATIONS.get();
+			opportunisticPublications[0]++;
+			try {
+				publishOpportunistically();
+			} finally {
+				opportunisticPublications[0]--;
+				endPublicationAttempt(attempt == ATTEMPT_OWNED);
+			}
+		}
+	}
+
+	/** Caller owns the publication attempt. Gives up, before applying anything, on a busy branch or ancestor. */
+	private void publishOpportunistically() throws SailException {
+		boolean applicationStarted = false;
+		try {
+			PublicationPreparation preparation = null;
+			Throwable preparationFailure = null;
+			try {
+				preparation = prepareForPublication(false, true);
+				if (!preparation.isEmpty() && semaphore.tryLock()) {
+					try {
+						if (observers.isEmpty()) {
+							preparation.validate();
+							applicationStarted = true;
+							try {
+								flushLocked();
+							} catch (Throwable failure) {
+								rethrow(cleanupFailedFlush(failure));
+							}
+						}
+					} finally {
+						semaphore.unlock();
+					}
+				}
+			} catch (RuntimeException | Error failure) {
+				preparationFailure = failure;
+				throw failure;
+			} finally {
+				if (!applicationStarted && preparation != null) {
+					Throwable failure = preparation.cancel(preparationFailure);
+					if (failure != null && failure != preparationFailure) {
+						rethrow(failure);
+					}
+				}
+			}
+		} catch (Busy busy) {
+			if (applicationStarted) {
+				throw busy;
+			}
+			Throwable primary = preApplicationFailure(busy);
+			if (primary != busy) {
+				rethrow(primary);
+			}
+			// Only an unapplied reader cleanup may skip a busy branch.
 		}
 	}
 
