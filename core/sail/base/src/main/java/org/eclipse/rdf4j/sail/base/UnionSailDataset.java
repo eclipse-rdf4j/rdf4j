@@ -423,11 +423,11 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 
 	private static <T> CloseableIteration<? extends T> preserveReporting(CloseableIteration<? extends T> union,
 			CloseableIteration<?> first, CloseableIteration<?> second) {
-		// With one empty branch the union is the other branch itself. When that branch is the only reporter it
-		// already offers everything the wrapper would forward, so an index probe gets no extra layer.
-		if (union instanceof IndexReportingIterator
-				&& (union == first && !(second instanceof IndexReportingIterator)
-						|| union == second && !(first instanceof IndexReportingIterator))) {
+		// The factory can omit an empty branch. Its rows are known empty, but its physical work is known
+		// absent only when its source explicitly reported that.
+		CloseableIteration<?> omitted = union == first ? second : union == second ? first : null;
+		if (omitted != null
+				&& IndexReportingIterator.observedIndexPrefix(omitted) == IndexReportingIterator.NO_INDEX_LOOKUPS) {
 			return union;
 		}
 		List<IndexReportingIterator> reporters = new ArrayList<>();
@@ -436,7 +436,7 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 		if (reporters.isEmpty()) {
 			return union;
 		}
-		return new UnionReportingIteration<>(union, reporters);
+		return new UnionReportingIteration<>(union, reporters, omitted != null);
 	}
 
 	private static void addReporters(CloseableIteration<?> iteration, List<IndexReportingIterator> reporters) {
@@ -450,10 +450,13 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 	private static final class UnionReportingIteration<T> extends SailClosingIteration<T>
 			implements StatementFieldSelection {
 		private final List<IndexReportingIterator> reporters;
+		private final boolean omittedUnknown;
 
-		private UnionReportingIteration(CloseableIteration<? extends T> union, List<IndexReportingIterator> reporters) {
+		private UnionReportingIteration(CloseableIteration<? extends T> union, List<IndexReportingIterator> reporters,
+				boolean omittedUnknown) {
 			super(union);
 			this.reporters = List.copyOf(reporters);
+			this.omittedUnknown = omittedUnknown;
 		}
 
 		@Override
@@ -487,6 +490,11 @@ class UnionSailDataset implements SailDataset, TreeOwnedDataset, SailDatasetRead
 				}
 			}
 			return String.join(", ", indexNames);
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return omittedUnknown ? INCOMPLETE_PREFIX : super.getMinIndexLookupBoundPrefixLengthActual();
 		}
 
 		@Override

@@ -13,6 +13,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,6 +37,7 @@ import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
+import org.eclipse.rdf4j.common.iteration.IterationWrapper;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
@@ -95,11 +97,14 @@ public class StatementPatternQueryEvaluationStep
 	private final TripleSource tripleSource;
 	private final boolean emptyGraph;
 	private final Function<Value, Resource[]> contextSup;
+	private final Predicate<Statement> namedQuadReadFilter;
 	private BiConsumer<MutableBindingSet, Statement> converter;
 	private BiConsumer<MutableBindingSet, Statement> convertStatementConverter;
 	/** Every statement field resolves on its first read, so a field no converter or filter reads is never created. */
 	private static final StatementFieldSelection.Demand ALL_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(
 			StatementFieldSelection.SUBJECT | StatementFieldSelection.PREDICATE | StatementFieldSelection.OBJECT);
+	private static final StatementFieldSelection.Demand ALL_QUAD_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(
+			ALL_FIELDS_ON_DEMAND.deferredFields(), 0, true);
 	private static final StatementFieldSelection.Demand NO_FIELDS_ON_DEMAND = new StatementFieldSelection.Demand(0);
 	// Resolved on first use; the value only depends on final state, so a racing second resolution is harmless.
 	private StatementFieldSelection.Demand privateScanDemand;
@@ -149,11 +154,27 @@ public class StatementPatternQueryEvaluationStep
 		this(statementPattern, context, tripleSource, null, null);
 	}
 
+	@InternalUseOnly
 	public StatementPatternQueryEvaluationStep(StatementPattern statementPattern, QueryEvaluationContext context,
 			TripleSource tripleSource, StatementRestrictionSourceProvider restrictionProvider,
 			Supplier<CollectionFactory> collections) {
+		this(statementPattern, context, tripleSource, restrictionProvider, collections, null);
+	}
+
+	static StatementPatternQueryEvaluationStep namedQuad(StatementPattern physical, StatementPattern original,
+			QueryEvaluationContext context, TripleSource source, Set<Resource> namedGraphs) {
+		return new StatementPatternQueryEvaluationStep(physical, context, source, null, null,
+				new NamedQuadContext(original, namedGraphs));
+	}
+
+	private record NamedQuadContext(StatementPattern original, Set<Resource> namedGraphs) {
+	}
+
+	private StatementPatternQueryEvaluationStep(StatementPattern statementPattern, QueryEvaluationContext context,
+			TripleSource tripleSource, StatementRestrictionSourceProvider restrictionProvider,
+			Supplier<CollectionFactory> collections, NamedQuadContext namedQuad) {
 		super();
-		this.statementPatternForMetrics = statementPattern;
+		this.statementPatternForMetrics = namedQuad == null ? statementPattern : namedQuad.original();
 		this.producedNames = Set.copyOf(statementPattern.getBindingNames());
 		this.inheritedContextName = statementPattern.isContextBindingOriginInherited()
 				? statementPattern.getContextVar().getName()
@@ -169,13 +190,23 @@ public class StatementPatternQueryEvaluationStep
 		this.context = context;
 		this.tripleSource = tripleSource;
 		this.valuePreparer = tripleSource.getValuePreparer();
+		Set<Resource> namedReadSet = namedQuad == null ? null : namedQuad.namedGraphs();
+		// A multi-context lookup may open one physical cursor per context. Seek the quad range once and check the
+		// declared read set on stored contexts before converting any row.
+		this.namedQuadReadFilter = namedReadSet != null && namedReadSet.size() > 1 ? statement -> {
+			Resource graph = statement.getContext();
+			return graph != null && namedReadSet.contains(graph);
+		} : null;
 		Set<Resource> graphs = null;
 		// If the graph part is empty we do not need to check this
 		// in the conversion etc.
 		Dataset dataset = context.getDataset();
 		QueryEvaluationContext.ActiveGraph activeGraph = context.getActiveGraph();
 		boolean activeDefault = activeGraph != null && statementPattern.getScope() == Scope.DEFAULT_CONTEXTS;
-		if (activeDefault) {
+		if (namedQuad != null) {
+			graphs = namedQuadReadFilter == null ? namedReadSet : null;
+			emptyGraph = namedReadSet != null && namedReadSet.isEmpty();
+		} else if (activeDefault) {
 			emptyGraph = false;
 		} else if (dataset != null) {
 			if (statementPattern.getScope() == Scope.DEFAULT_CONTEXTS) {
@@ -231,7 +262,8 @@ public class StatementPatternQueryEvaluationStep
 		// JoinStatementWithBindingSetIterator. If there are duplicate vars, for instance ?v1 as both subject and
 		// context then we still need to bind the value from ?v1 in the subject and context arguments of
 		// getStatement(...).
-		getContextVar = makeGetVarValue(conVar, context);
+		// A quad probe enumerates its context. A bound GRAPH selector retains the original GRAPH preparation.
+		getContextVar = namedQuad == null ? makeGetVarValue(conVar, context) : null;
 		getSubjectVar = makeGetVarValue(subjVar, context);
 		getPredicateVar = makeGetVarValue(predVar, context);
 		getObjectVar = makeGetVarValue(objVar, context);
@@ -283,7 +315,7 @@ public class StatementPatternQueryEvaluationStep
 		getContextBinding = directBindingReads ? makeGetValuedVarBinding(conVar, context) : null;
 
 		unboundTest = getUnboundTest(context, normalizedSubjectVar, normalizedPredicateVar, normalizedObjectVar,
-				normalizedContextVar);
+				namedQuad == null ? normalizedContextVar : null);
 		if (valuePreparer == null) {
 			preparedBindingAccess = null;
 		} else {
@@ -485,6 +517,7 @@ public class StatementPatternQueryEvaluationStep
 		return context.getValue(var.getName());
 	}
 
+	@InternalUseOnly
 	@Override
 	public PreparedRestrictionPlan restrictionPlan() {
 		return restrictionPlan;
@@ -540,7 +573,7 @@ public class StatementPatternQueryEvaluationStep
 		return variable == null || variable.hasValue() ? -1 : layout.slot(variable.getName());
 	}
 
-	private CloseableIteration<BindingSet> evaluateRestricted(BindingSet bindings, RestrictionFrame frame,
+	CloseableIteration<BindingSet> evaluateRestricted(BindingSet bindings, RestrictionFrame frame,
 			int subjectSlot, int predicateSlot, int objectSlot) {
 		if (frame.isUnrestricted()) {
 			return evaluate(bindings);
@@ -635,23 +668,131 @@ public class StatementPatternQueryEvaluationStep
 			statements = tripleSource.getStatements(statementPatternForMetrics, subject, predicate, object, contexts);
 		}
 		try {
-			recordIndexName(statements);
-			return statements;
+			return trackStatementLookup(statements, subject, predicate, object, contexts);
 		} catch (Throwable failure) {
 			ExternalValuePreparation.closeWithSuppressed(statements, failure);
 			throw failure;
 		}
 	}
 
-	private void recordIndexName(CloseableIteration<?> source) {
+	private <T> CloseableIteration<T> trackStatementLookup(CloseableIteration<T> source, Value subject,
+			Value predicate, Value object, Resource[] contexts) {
 		if (source instanceof IndexReportingIterator reporting) {
+			if (source instanceof EmptyIteration<?>) {
+				return source;
+			}
 			setIndexName(reporting.getIndexName());
+			if (reportsLookupTelemetry()) {
+				int fields = lookupFields(subject, predicate, object, contexts);
+				reportActualIndex(reporting, fields, contexts.length > 1, false);
+				return new StatementLookupTelemetryIteration<>(source, reporting, fields, contexts.length > 1);
+			}
+		} else if (reportsLookupTelemetry()) {
+			recordIncompleteIndexPrefix();
+		}
+		return source;
+	}
+
+	private void recordIncompleteIndexPrefix() {
+		String metric = TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL;
+		statementPatternForMetrics.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
+		if (statementPattern != statementPatternForMetrics) {
+			statementPattern.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
 		}
 	}
 
 	private void setIndexName(String indexName) {
 		statementPattern.setIndexName(indexName);
 		statementPatternForMetrics.setIndexName(indexName);
+	}
+
+	private void reportActualIndex(IndexReportingIterator reporting, int fields, boolean multipleContexts,
+			boolean completed) {
+		int prefix = reporting.getMinIndexLookupBoundPrefixLengthActual();
+		if (prefix == IndexReportingIterator.NO_INDEX_LOOKUPS) {
+			return;
+		}
+		String indexName = reporting.getIndexNameActual();
+		if (indexName == null || indexName.isBlank()) {
+			if (completed) {
+				recordIncompleteIndexPrefix();
+			}
+			return;
+		}
+		String[] names = indexName.split(",", -1);
+		if (prefix == IndexReportingIterator.PREFIX_NOT_REPORTED) {
+			prefix = IndexReportingIterator.NO_INDEX_LOOKUPS;
+			for (String name : names) {
+				prefix = IndexReportingIterator.mergeIndexLookupPrefixes(prefix,
+						boundPrefixLength(name.strip(), fields, multipleContexts));
+			}
+		}
+		if (prefix < 0 && !completed) {
+			return;
+		}
+		recordActualIndex(statementPatternForMetrics, indexName, names, prefix, completed);
+		if (statementPattern != statementPatternForMetrics) {
+			recordActualIndex(statementPattern, indexName, names, prefix, completed);
+		}
+	}
+
+	private static void recordActualIndex(StatementPattern pattern, String indexName, String[] names,
+			int boundPrefixLength, boolean completed) {
+		if (completed && boundPrefixLength >= 0) {
+			pattern.incrementLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL);
+		}
+		String first = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAME);
+		String observed = pattern.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES);
+		if (first == null && observed == null && names.length == 1) {
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAME, indexName);
+		} else if (!indexName.equals(first) && !indexName.equals(observed)) {
+			Set<String> used = new LinkedHashSet<>();
+			if (observed != null) {
+				Collections.addAll(used, observed.split(", "));
+			} else if (first != null) {
+				used.add(first);
+			}
+			for (String name : names) {
+				used.add(name.strip());
+			}
+			pattern.setStringMetricActual(TelemetryMetricNames.INDEX_NAMES, String.join(", ", used));
+		}
+
+		String metric = TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL;
+		long previous = pattern.getLongMetricActual(metric);
+		if (boundPrefixLength < 0) {
+			pattern.setLongMetricActual(metric, IndexReportingIterator.INCOMPLETE_PREFIX);
+		} else if (previous != IndexReportingIterator.INCOMPLETE_PREFIX
+				&& (previous < 0 || boundPrefixLength < previous)) {
+			pattern.setLongMetricActual(metric, boundPrefixLength);
+		}
+	}
+
+	private static int lookupFields(Value subject, Value predicate, Value object, Resource[] contexts) {
+		return (subject != null ? 1 : 0) | (predicate != null ? 2 : 0) | (object != null ? 4 : 0)
+				| (contexts.length == 1 ? 8 : 0);
+	}
+
+	private static int boundPrefixLength(String indexName, int lookupFields, boolean multipleContexts) {
+		int start = indexName.lastIndexOf('-') + 1;
+		if (indexName.length() - start != 4) {
+			return IndexReportingIterator.INCOMPLETE_PREFIX;
+		}
+		int prefix = 0;
+		int seen = 0;
+		for (int i = 0; i < 4; i++) {
+			int component = "spoc".indexOf(Character.toLowerCase(indexName.charAt(start + i)));
+			if (component < 0 || (seen & (1 << component)) != 0
+					|| prefix == i && component == 3 && multipleContexts) {
+				return IndexReportingIterator.INCOMPLETE_PREFIX;
+			}
+			int field = 1 << component;
+			seen |= field;
+			if (prefix == i && (lookupFields & field) != 0) {
+				prefix++;
+			}
+		}
+		return prefix;
 	}
 
 	@Override
@@ -699,6 +840,12 @@ public class StatementPatternQueryEvaluationStep
 	public QueryEvaluationStep forGroup(Group group, Set<String> required, BindingSet bindings) {
 		return bindings == EmptyBindingSet.getInstance() && !ScopedUnionInput.tracksClearedSiblingInputs()
 				&& canSelectFields(group.getArg()) ? selectFields(required) : this;
+	}
+
+	/** Prepare a group's private scan with the certified requirements at this statement pattern. */
+	QueryEvaluationStep forGroupMembers(TupleExpr input, Set<String> required, BindingSet bindings) {
+		return bindings == EmptyBindingSet.getInstance() && !ScopedUnionInput.tracksClearedSiblingInputs()
+				&& canSelectFields(input) ? selectFields(required) : this;
 	}
 
 	private QueryEvaluationStep selectFields(Set<String> sources) {
@@ -787,6 +934,14 @@ public class StatementPatternQueryEvaluationStep
 				|| iteration instanceof DirectLookupBindingSetIteration directLookup && directLookup.converter != null;
 	}
 
+	/** The stock empty-input statement converter neither retains nor reuses the row it returns. */
+	@InternalUseOnly
+	public static QueryEvaluationContext freshBindingSetFactory(CloseableIteration<BindingSet> iteration) {
+		return iteration instanceof ConvertStatementToBindingSetIterator converter
+				? converter.context.freshBindingSetFactory()
+				: null;
+	}
+
 	private CloseableIteration<BindingSet> getIteration(BindingSet bindings) {
 		final Value contextValue = getContextVar != null ? getContextVar.apply(bindings) : null;
 
@@ -816,13 +971,14 @@ public class StatementPatternQueryEvaluationStep
 		CloseableIteration<?> iteration = null;
 		try {
 			if (reuseBindings && getClass() == StatementPatternQueryEvaluationStep.class
-					&& filterContextOrEqualVariables(statementPattern, subject, predicate, object, contexts) == null) {
+					&& lookupFilter(contexts, subject, predicate, object) == null) {
 				CloseableIteration<Boolean> matches = tripleSource.tryGetStatementMatches((Resource) subject,
 						(IRI) predicate, object, contexts);
 				if (matches != null) {
 					iteration = matches;
 					incrementIndexLookupCount();
-					recordIndexName(matches);
+					matches = trackStatementLookup(matches, subject, predicate, object, contexts);
+					iteration = matches;
 					if (matches instanceof EmptyIteration) {
 						return null;
 					}
@@ -889,8 +1045,7 @@ public class StatementPatternQueryEvaluationStep
 		Value object = getObjectVar != null ? getObjectVar.apply(bindings) : null;
 		try {
 			incrementIndexLookupCount();
-			Predicate<Statement> filter = filterContextOrEqualVariables(statementPattern, (Resource) subject,
-					(IRI) predicate, object, contexts);
+			Predicate<Statement> filter = lookupFilter(contexts, subject, predicate, object);
 			if (filter == null) {
 				return tripleSource.hasStatements((Resource) subject, (IRI) predicate, object, contexts);
 			}
@@ -994,7 +1149,7 @@ public class StatementPatternQueryEvaluationStep
 				// A repeated variable: the source may skip statements that cannot pass the filter added below.
 				scanDemand = new StatementFieldSelection.Demand(statementPatternForMetrics,
 						scanDemand == null ? 0 : scanDemand.deferredFields(),
-						sameTermFields);
+						sameTermFields, scanDemand != null && scanDemand.defersContext());
 			}
 			iteration = openStatements((Resource) subject, (IRI) predicate, object, contexts, scanDemand);
 
@@ -1023,11 +1178,16 @@ public class StatementPatternQueryEvaluationStep
 	private StatementFieldSelection.Demand privateScanDemand() {
 		StatementFieldSelection.Demand demand = privateScanDemand;
 		if (demand == null) {
-			demand = getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
-					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null
-							? new StatementFieldSelection.Demand(statementPatternForMetrics,
-									ALL_FIELDS_ON_DEMAND.deferredFields(), 0)
-							: NO_FIELDS_ON_DEMAND;
+			demand = NO_FIELDS_ON_DEMAND;
+			if (getClass() == StatementPatternQueryEvaluationStep.class && order == null && !emptyGraph
+					&& context.canOmitUnusedStatementBindings() && context.getActiveGraph() == null) {
+				StatementFieldSelection.Demand all = statementPattern.getScope() == Scope.DEFAULT_CONTEXTS
+						&& statementPattern.getContextVar() == null
+								? ALL_QUAD_FIELDS_ON_DEMAND
+								: ALL_FIELDS_ON_DEMAND;
+				demand = new StatementFieldSelection.Demand(statementPatternForMetrics, all.deferredFields(), 0,
+						all.defersContext());
+			}
 			privateScanDemand = demand;
 		}
 		return demand == NO_FIELDS_ON_DEMAND ? null : demand;
@@ -1094,8 +1254,7 @@ public class StatementPatternQueryEvaluationStep
 			Resource subject, IRI predicate, Value object,
 			CloseableIteration<? extends Statement> iteration) {
 
-		Predicate<Statement> filter = filterContextOrEqualVariables(statementPattern, subject, predicate, object,
-				contexts);
+		Predicate<Statement> filter = lookupFilter(contexts, subject, predicate, object);
 
 		if (filter != null) {
 			// Only if there is filter code to execute do we make this filter iteration.
@@ -1103,6 +1262,11 @@ public class StatementPatternQueryEvaluationStep
 		} else {
 			return iteration;
 		}
+	}
+
+	private Predicate<Statement> lookupFilter(Resource[] contexts, Value subject, Value predicate, Value object) {
+		return namedQuadReadFilter == null ? filterContextOrEqualVariables(statementPattern, subject, predicate, object,
+				contexts) : filterSameVariable(statementPattern, subject, predicate, object, namedQuadReadFilter);
 	}
 
 	/**
@@ -1300,6 +1464,13 @@ public class StatementPatternQueryEvaluationStep
 		long next = current > Long.MAX_VALUE - increment ? Long.MAX_VALUE : current + increment;
 		statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
 		statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL, next);
+		if (next == 1L) {
+			statementPatternForMetrics.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL,
+					0L);
+			if (statementPattern != statementPatternForMetrics) {
+				statementPattern.setLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL, 0L);
+			}
+		}
 	}
 
 	private boolean reportsLookupTelemetry() {
@@ -1643,6 +1814,87 @@ public class StatementPatternQueryEvaluationStep
 		@Override
 		public long getSourceRowsFilteredActual() {
 			return indexReporter == null ? -1 : indexReporter.getSourceRowsFilteredActual();
+		}
+	}
+
+	private final class StatementLookupTelemetryIteration<T> extends IterationWrapper<T>
+			implements IndexReportingIterator, BufferedIteration {
+		private final IndexReportingIterator reporting;
+		private final int fields;
+		private final boolean multipleContexts;
+
+		private StatementLookupTelemetryIteration(CloseableIteration<T> source, IndexReportingIterator reporting,
+				int fields, boolean multipleContexts) {
+			super(source);
+			this.reporting = reporting;
+			this.fields = fields;
+			this.multipleContexts = multipleContexts;
+		}
+
+		@Override
+		public boolean hasNext() {
+			return !isClosed() && wrappedIter.hasNext();
+		}
+
+		@Override
+		public T next() {
+			return wrappedIter.next();
+		}
+
+		@Override
+		public void remove() {
+			wrappedIter.remove();
+		}
+
+		@Override
+		public IntSupplier bufferedRowsSource() {
+			return BufferedIteration.bufferedRowsSource(wrappedIter);
+		}
+
+		@Override
+		public boolean supportsSeek() {
+			return !isClosed() && wrappedIter.supportsSeek();
+		}
+
+		@Override
+		public void seek(Value minValue, boolean minInclusive, Value maxValue, boolean maxInclusive) {
+			wrappedIter.seek(minValue, minInclusive, maxValue, maxInclusive);
+		}
+
+		@Override
+		protected void handleClose() {
+			super.handleClose();
+			reportActualIndex(reporting, fields, multipleContexts, true);
+		}
+
+		@Override
+		public String getIndexName() {
+			return reporting.getIndexName();
+		}
+
+		@Override
+		public String getIndexNameActual() {
+			return reporting.getIndexNameActual();
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return reporting.getMinIndexLookupBoundPrefixLengthActual();
+		}
+
+		@Override
+		public long getSourceRowsScannedActual() {
+			return reporting.getSourceRowsScannedActual();
+		}
+
+		@Override
+		public long getSourceRowsMatchedActual() {
+			return reporting.getSourceRowsMatchedActual();
+		}
+
+		@Override
+		public long getSourceRowsFilteredActual() {
+			return reporting.getSourceRowsFilteredActual();
 		}
 	}
 

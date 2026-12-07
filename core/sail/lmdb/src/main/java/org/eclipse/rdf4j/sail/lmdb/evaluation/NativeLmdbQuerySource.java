@@ -25,6 +25,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
@@ -344,6 +345,11 @@ public interface NativeLmdbQuerySource {
 	default LmdbNativeValueCodec nativeValueCodec() {
 		Object idSpace = idSpace();
 		return idSpace instanceof ValueStore ? new LmdbNativeValueCodec((ValueStore) idSpace) : null;
+	}
+
+	/** The immutable query policy carried by this source and its parallel snapshots. */
+	default QueryExecutionPolicy queryExecutionPolicy() {
+		return QueryExecutionPolicy.DEFAULT;
 	}
 
 	/**

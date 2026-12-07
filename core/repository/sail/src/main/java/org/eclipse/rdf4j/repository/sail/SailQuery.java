@@ -71,7 +71,7 @@ public abstract class SailQuery extends AbstractParserQuery {
 	}
 
 	/** Captures one execution before the store evaluates it, while HTTP and tracing scopes are still active. */
-	protected SlowQueryContextHolder.SlowQueryContext beginSlowQueryContext() {
+	SlowQueryContextHolder.SlowQueryContext beginSlowQueryContext() {
 		return beginSlowQueryContext(null, 0);
 	}
 
@@ -173,7 +173,7 @@ public abstract class SailQuery extends AbstractParserQuery {
 		return lmdbResultCacheRequested;
 	}
 
-	protected BlankNodeAllocationScope createBlankNodeAllocationScope() {
+	BlankNodeAllocationScope createBlankNodeAllocationScope() {
 		BlankNodeAllocationScope scope = new BlankNodeAllocationScope();
 		scope.bindLocalValueFactory(con.getValueFactory());
 		getParsedQuery().getReservedBNodeIDs().forEach(scope::reserve);

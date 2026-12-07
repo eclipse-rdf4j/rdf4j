@@ -34,6 +34,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class NativeTypedGroupStore implements AutoCloseable {
 	private static final int IO_BYTES = 512;
 	private final int[] groups;
+	private final boolean allowSpill;
 	private final AggregateSpec[] specs;
 	private AggContext context;
 	private final NativeCancellationToken cancellation;
@@ -47,6 +48,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	private final long runBytes;
 	private long[] scratch, read, previous;
 	private NativeSpillSort membership, encounter, output;
+	private Throwable terminalFailure;
 	private NativeSortedRows input, result;
 	private NativeResultRow.Schema schema;
 	private long nextOrdinal, resultCount;
@@ -73,7 +75,13 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	NativeTypedGroupStore(int[] groups, AggregateSpec[] specs, AggContext original, RowState row,
 			Aggregate finalAggregate, boolean encounterOrderChanging) {
+		this(groups, specs, original, row, finalAggregate, encounterOrderChanging, true);
+	}
+
+	NativeTypedGroupStore(int[] groups, AggregateSpec[] specs, AggContext original, RowState row,
+			Aggregate finalAggregate, boolean encounterOrderChanging, boolean allowSpill) {
 		this.groups = groups;
+		this.allowSpill = allowSpill;
 		this.specs = specs;
 		this.finalAggregate = finalAggregate;
 		this.source = original.source;
@@ -87,14 +95,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
 		NativeExecutionContext owner = source instanceof SyntheticValueSource synthetic ? synthetic.executionContext()
 				: null;
-		this.values = owner == null ? new NativeExecutionContext() : new NativeExecutionContext(owner);
-		int distinctWidth = 1;
-		for (AggregateSpec spec : specs) {
-			if (spec.distinct && spec.rowSlots != null) {
-				distinctWidth = Math.max(distinctWidth, spec.rowSlots.length);
-			}
-		}
-		this.membershipWidth = distinctWidth;
+		this.values = allowSpill ? owner == null ? new NativeExecutionContext() : new NativeExecutionContext(owner)
+				: NativeExecutionContext.memoryOnlyRuntimeValues(owner, ledger);
+		this.membershipWidth = membershipWidth(specs);
 		this.tagOffset = groups.length;
 		this.membershipOffset = tagOffset + 1;
 		this.ordinalOffset = membershipOffset + membershipWidth;
@@ -103,12 +106,9 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		this.weightOffset = valueOffset + 1;
 		this.width = weightOffset + 1;
 		long localBytes = NativeCountGroupStore.configuredMaxBytes();
-		this.runBytes = Math.max(4096L, localBytes / 3L);
+		this.runBytes = runBytes(localBytes);
 		try {
-			// At most two sorters merge concurrently; include the wider physical output schema and fixed scratch.
-			long maxWidth = Math.max(width, 2L + 2L * (groups.length + specs.length + row.base.size()));
-			long overhead = 2L * (17L * IO_BYTES + 16L * (8L * maxWidth + 256L)) + 4096L;
-			memory.reserve(Math.addExact(overhead, Math.multiplyExact(2L, runBytes)));
+			memory.reserve(startupBytes(groups.length, specs.length, width, row.base.size(), runBytes));
 			this.scratch = new long[width];
 			this.read = new long[width];
 			this.previous = new long[width];
@@ -139,9 +139,36 @@ final class NativeTypedGroupStore implements AutoCloseable {
 		}
 	}
 
+	static long startupBytes(int[] groups, AggregateSpec[] specs, RowState row) {
+		int width = 2 * groups.length + membershipWidth(specs) + 5;
+		return startupBytes(groups.length, specs.length, width, row.base.size(),
+				runBytes(NativeCountGroupStore.configuredMaxBytes()));
+	}
+
+	private static int membershipWidth(AggregateSpec[] specs) {
+		int width = 1;
+		for (AggregateSpec spec : specs) {
+			if (spec.distinct && spec.rowSlots != null) {
+				width = Math.max(width, spec.rowSlots.length);
+			}
+		}
+		return width;
+	}
+
+	private static long runBytes(long localBytes) {
+		return Math.max(4096L, localBytes / 3L);
+	}
+
+	private static long startupBytes(int groups, int specs, int width, int entryBindings, long runBytes) {
+		// At most two sorters are live. Include the wider physical output schema and fixed scratch.
+		long maxWidth = Math.max(width, 2L + 2L * (groups + (long) specs + entryBindings));
+		long overhead = 2L * (17L * IO_BYTES + 16L * (8L * maxWidth + 256L)) + 4096L;
+		return Math.addExact(overhead, Math.multiplyExact(2L, runBytes));
+	}
+
 	private NativeSpillSort sorter(int rowWidth, PackedRowComparator comparator, long runBytes) {
 		return new NativeSpillSort(rowWidth, rowWidth, comparator, -1, LmdbNativeAttemptMetrics.direct(), runBytes,
-				this::check, IO_BYTES);
+				this::check, IO_BYTES, allowSpill);
 	}
 
 	void add(RowState row, long weight) {
@@ -179,6 +206,10 @@ final class NativeTypedGroupStore implements AutoCloseable {
 
 	private void addOrdered(RowState row, long weight, int[] selected, long rootOrdinal, long localOrdinal,
 			int provedCount) {
+		// Peers can enter the shared reducer before the executor publishes the first worker failure.
+		if (terminalFailure != null) {
+			NativeContextClosingIteration.throwFailure(terminalFailure);
+		}
 		if (closed || finished || weight <= 0L) {
 			throw new IllegalStateException("Invalid reducer input or closed grouping store");
 		}
@@ -362,7 +393,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 							emit(renderer, key, state, true, firstOrdinal, firstLocalOrdinal, render);
 							state.closeExternal();
 						}
-						state = AggState.externalMembership(specs, context, cancellation, ledger);
+						state = AggState.externalMembership(specs, context, cancellation, ledger, allowSpill);
 						key = groups.length == 0 ? null
 								: new GroupKey(Arrays.copyOfRange(read, originalOffset, valueOffset));
 						firstOrdinal = read[ordinalOffset];
@@ -377,7 +408,7 @@ final class NativeTypedGroupStore implements AutoCloseable {
 				if (state != null) {
 					emit(renderer, key, state, true, firstOrdinal, firstLocalOrdinal, render);
 				} else if (groups.length == 0) {
-					state = AggState.externalMembership(specs, context, cancellation, ledger);
+					state = AggState.externalMembership(specs, context, cancellation, ledger, allowSpill);
 					emit(renderer, null, state, false, 0L, 0L, render);
 				}
 				check();
@@ -615,7 +646,8 @@ final class NativeTypedGroupStore implements AutoCloseable {
 	}
 
 	private void fail(Throwable failure) {
-		NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(this, failure));
+		terminalFailure = KernelRuntime.closeResource(this, failure);
+		NativeContextClosingIteration.throwFailure(terminalFailure);
 	}
 
 	@Override

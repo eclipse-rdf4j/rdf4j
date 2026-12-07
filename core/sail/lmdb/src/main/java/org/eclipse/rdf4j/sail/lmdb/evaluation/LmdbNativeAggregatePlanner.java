@@ -128,6 +128,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	 * is therefore evaluated per distinct outer value) even though this scope binds nothing for it.
 	 */
 	Set<String> inheritedLateralFrameInputNames = Set.of();
+	/** Identity of the aggregate that feeds the outer result without buffering another operator's input. */
+	Group terminalResultGroup;
 
 	NativePrimitiveInputSemantics inheritedInputSemantics;
 	private boolean replayableGroupInputRequested;
@@ -510,6 +512,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			groupStep.consumerRequest = LmdbNativeInteriorPlans.request(arg, stepSource, layout,
 					NativeTupleFacts.of(group.getArg()));
 		}
+		groupStep.terminalResultHandoff = group == terminalResultGroup;
 		NativeValuePositionAnalysis positions = strategy.valuePositionSnapshot();
 		if (groupStep.requiresPhysicalResults()
 				&& (positions == null || !positions.requiresFullAggregateValues())) {
@@ -1578,6 +1581,28 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new NativeKeyedSubqueryJoinPlan(compiledProbe, subPlan, keyedProvider(subArg, key, subPlan), slot(key),
 				assured, join, subIsLeft, LmdbKeyedSubqueryProgram.selected(join, shape, subArg));
+	}
+
+	/** Lets the native compiler validate the physical operands of an eligible keyed join before choosing a host. */
+	static boolean mayCompileKeyedSubqueryJoin(Join join) {
+		TupleExpr left = join.getLeftArg();
+		TupleExpr right = join.getRightArg();
+		boolean usesGraphFrame = GraphFrameMapping.forSubqueries(right, left).length > 0
+				|| GraphFrameMapping.forSubqueries(left, right).length > 0;
+		return keyedSubqueryJoinShape(join, left, right, usesGraphFrame,
+				Boolean.getBoolean("rdf4j.lmdb.nativeQueryEngine.forceInteriorIslands")) != null;
+	}
+
+	private static KeyedSubqueryJoinShape keyedSubqueryJoinShape(Join join, TupleExpr left, TupleExpr right,
+			boolean usesGraphFrame, boolean forceIslands) {
+		if (usesGraphFrame || forceIslands || join.isMergeJoin() || !LmdbKeyedSubqueryProgram.enabled()) {
+			return null;
+		}
+		var shape = LmdbSubqueryKeyShapes.joinKey(left, right);
+		return shape == null ? null : new KeyedSubqueryJoinShape(shape.name(), shape.subqueryFirst());
+	}
+
+	private record KeyedSubqueryJoinShape(String key, boolean subIsLeft) {
 	}
 
 	/**

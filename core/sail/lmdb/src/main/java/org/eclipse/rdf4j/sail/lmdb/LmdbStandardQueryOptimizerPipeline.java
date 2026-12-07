@@ -27,7 +27,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.OrderLimitOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ParentReferenceChecker;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer.EvaluationContract;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 
 @Experimental
 @InternalUseOnly
@@ -77,10 +80,20 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 		this.nativeEngine = nativeEngine;
 		this.stableOrderDistinct = stableOrderDistinct;
 		this.delegate = new StandardQueryOptimizerPipeline(strategy, new LmdbOrderBlindTripleSource(tripleSource),
-				evaluationStatistics);
+				evaluationStatistics, scopeOptimizer(strategy, tripleSource));
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
 		this.strategy = strategy;
+	}
+
+	static ScopeChangeOptimizer scopeOptimizer(EvaluationStrategy strategy, TripleSource tripleSource) {
+		if (strategy instanceof LmdbEvaluationStrategy) {
+			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.STANDARD_ROWS);
+		}
+		if (strategy instanceof LmdbNativeEvaluationStrategy) {
+			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.RESTRICTIONS_ONLY);
+		}
+		return new ScopeChangeOptimizer(strategy, tripleSource);
 	}
 
 	@Override

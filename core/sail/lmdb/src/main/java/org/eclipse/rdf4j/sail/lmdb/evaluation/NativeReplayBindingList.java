@@ -123,9 +123,9 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 		}
 	}
 
-	/** Drain while the renderer's kernel, hooks and value authority are still owned by its caller. */
-	static List<BindingSet> copy(BindingRows rows, NativeGroupIteration owner,
-			LmdbQueryMemoryManager.QueryLedger ledger) {
+	/** Drain a completed aggregate while its kernel, hooks and value authority are still owned by its caller. */
+	static List<BindingSet> copyCompleted(BindingRows rows, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
 		return copy(new NativeResultCursor() {
 			private int tick;
 
@@ -157,44 +157,63 @@ final class NativeReplayBindingList extends AbstractList<BindingSet> implements 
 			public void close() {
 				// The enclosing materializer closes its accepted kernel and source after this synchronous drain.
 			}
-		}, owner, ledger);
+		}, owner, ledger, allowSpill, owner.terminalResultHandoff);
 	}
 
 	static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
 			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return copy(input, owner, ledger, true, false);
+	}
+
+	/** Use only after the aggregate's input and reduction have completed. */
+	static List<BindingSet> copyCompleted(NativeResultCursor input, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill) {
+		return copy(input, owner, ledger, allowSpill, owner.terminalResultHandoff);
+	}
+
+	private static List<BindingSet> copy(NativeResultCursor input, NativeGroupIteration owner,
+			LmdbQueryMemoryManager.QueryLedger ledger, boolean allowSpill, boolean completedResult) {
 		NativeResultReplay replay = null;
 		Throwable failure = null;
 		try {
 			NativeResultRow row = input.next();
-			if (row == null) {
-				return List.of();
+			if (row != null) {
+				NativeExecutionContext context = input.executionContext();
+				NativeExecutionContext enclosingOwner = owner.source instanceof SyntheticValueSource synthetic
+						? synthetic.executionContext()
+						: null;
+				replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
+						Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), enclosingOwner, allowSpill,
+						completedResult)
+								.resolvingStoreTermsWith(owner.source);
+				int tick = 0;
+				do {
+					owner.cancellation.poll(tick);
+					LmdbNativeProbeDeadline.poll(tick++);
+					replay.append(row);
+				} while ((row = input.next()) != null);
+				replay.finish();
 			}
-			NativeExecutionContext context = input.executionContext();
-			NativeExecutionContext enclosingOwner = owner.source instanceof SyntheticValueSource synthetic
-					? synthetic.executionContext()
-					: null;
-			replay = new NativeResultReplay(row.schema(), context, owner.cancellation, ledger,
-					Math.max(8192L, NativeCountGroupStore.configuredMaxBytes()), enclosingOwner)
-							.resolvingStoreTermsWith(owner.source);
-			int tick = 0;
-			do {
-				owner.cancellation.poll(tick);
-				LmdbNativeProbeDeadline.poll(tick++);
-				replay.append(row);
-			} while ((row = input.next()) != null);
-			replay.finish();
+		} catch (Throwable problem) {
+			failure = problem;
+		}
+		failure = KernelRuntime.closeResource(input, failure);
+		if (failure != null) {
+			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(replay, failure));
+		}
+		if (replay == null) {
+			return List.of();
+		}
+		try {
+			owner.cancellation.check();
+			LmdbNativeProbeDeadline.poll(0);
 			NativeReplayBindingList result = new NativeReplayBindingList(replay, owner.cancellation);
 			owner.ownResultResource(result);
 			return result;
 		} catch (Throwable problem) {
-			failure = KernelRuntime.closeResource(replay, problem);
-		} finally {
-			failure = KernelRuntime.closeResource(input, failure);
-			if (failure != null) {
-				NativeContextClosingIteration.throwFailure(failure);
-			}
+			NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(replay, problem));
+			throw new AssertionError("unreachable");
 		}
-		throw new AssertionError("unreachable");
 	}
 
 	@Override

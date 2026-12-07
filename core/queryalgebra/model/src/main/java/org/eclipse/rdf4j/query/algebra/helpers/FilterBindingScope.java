@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.query.algebra.helpers;
 import java.util.Set;
 import java.util.function.Function;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
@@ -24,6 +25,7 @@ import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 
 /** Structural FILTER condition visibility shared by binding analysis, optimizers and evaluators. */
+@InternalUseOnly
 public final class FilterBindingScope {
 	private FilterBindingScope() {
 	}
@@ -85,7 +87,7 @@ public final class FilterBindingScope {
 	}
 
 	/** Resolves a prospective gate without adding it to the tree or changing any parent links. */
-	public static ConditionBindingScope forGate(Filter filter, TupleExpr argument, boolean scopeChange,
+	static ConditionBindingScope forGate(Filter filter, TupleExpr argument, boolean scopeChange,
 			Function<TupleExpr, Set<String>> bindingNames) {
 		ConditionBindingScope explicit = filter.getConditionBindingScope();
 		if (!explicit.isAuto()) {

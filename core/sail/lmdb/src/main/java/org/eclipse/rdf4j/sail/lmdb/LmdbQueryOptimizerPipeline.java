@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.Query;
@@ -59,6 +60,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.Pack
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.packed.PackedPlanDecisionSummary;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.sail.base.SailClosable;
 import org.eclipse.rdf4j.sail.base.SailDatasetReadComposition;
@@ -704,11 +706,14 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 	private List<QueryOptimizer> requestBoundOptimizerList() {
 		List<QueryOptimizer> optimizers = new ArrayList<>();
 		optimizers.add(BINDING_ASSIGNER);
-		optimizers
-				.add(new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(), LmdbValueIdFilter::copySemanticKinds));
+		ValueFactory sourceValueFactory = tripleSource.getValueFactory();
+		boolean sourceValueFactoryIsTrusted = QueryEvaluationUtility
+				.supportsPureValueFactoryTermConstruction(sourceValueFactory);
+		optimizers.add(new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(),
+				GraphPreparationSafety.from(tripleSource), LmdbValueIdFilter::copySemanticKinds));
 		optimizers.add(StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER);
-		optimizers.add(new ConstantOptimizer(strategy, EmptyBindingSet.getInstance()));
-		optimizers.add(new RegexAsStringFunctionOptimizer(tripleSource.getValueFactory()));
+		optimizers.add(new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted));
+		optimizers.add(new RegexAsStringFunctionOptimizer(sourceValueFactory, sourceValueFactoryIsTrusted));
 		Optional<LmdbPlannerServices> services = LmdbPlannerServices.from(invocationStatistics);
 		if (services.isPresent() && services.get().valueStore() != null) {
 			optimizers.add(new LmdbValueLookupOptimizer(services.get().valueStore()));

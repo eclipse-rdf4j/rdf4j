@@ -76,8 +76,8 @@ preserves an absent or historical one-byte marker. If a previous opener wrote re
 disabled mode removes that metadata without declaring the counts repaired, so an earlier repair reader sees an absent
 marker and performs its own atomic reconstruction. Unknown metadata schemas are rejected.
 
-Format-6 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
-this setting. This option does not change a store's persisted format or make format 6 readable by earlier versions.
+Format-7 stores always retain reference-count repair, integrity validation, and dictionary reclamation regardless of
+this setting. This option does not change the persisted format or let RDF4J 6.1.0 open a format-7 store.
 
 ## Map sizing and reader lifetime
 
@@ -214,7 +214,9 @@ applies because they are separate LMDB environments.
 
 `forceSync` remains `false` by default. In that mode the LMDB environments use `MDB_NOSYNC` and `MDB_NOMETASYNC`, so
 ordinary acknowledged commits have weaker power-loss durability. Backup journaling is disabled by default; full
-snapshots remain available. Explicitly opting in with `backupJournalEnabled=true` requires a fresh full baseline.
+snapshots remain available. Take a fresh full backup before relying on incrementals after first enabling
+`backupJournalEnabled=true` or re-enabling it after a disabled interval. See [Backup and restore](../lmdb-store/#backup-and-restore)
+for upgrade and retention requirements.
 Journaled backup commits additionally force
 dictionary state before the authoritative triples commit and force both environments before external publication can
 acknowledge the change, even with `forceSync=false`. Set `forceSync=true` when synchronous commit behavior is required

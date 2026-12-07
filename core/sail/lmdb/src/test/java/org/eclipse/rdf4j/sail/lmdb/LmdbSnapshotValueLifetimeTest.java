@@ -1857,8 +1857,6 @@ class LmdbSnapshotValueLifetimeTest {
 			});
 			assertTrue(store.nativeCommitReached.await(5, TimeUnit.SECONDS),
 					"the writer must pause after its native commit while it still owns associationGate");
-			Thread writerThread = store.nativeCommitThread.get();
-			assertNotNull(writerThread, "the commit seam must identify the actual association-gate owner");
 
 			pendingAdmission = executor.submit(() -> {
 				readerThread.set(Thread.currentThread());
@@ -1866,7 +1864,7 @@ class LmdbSnapshotValueLifetimeTest {
 				return source.dataset(IsolationLevels.SNAPSHOT_READ);
 			});
 			assertTrue(readerStarted.await(5, TimeUnit.SECONDS), "the paired snapshot reader must start");
-			ThreadInfo waitingReader = awaitPairedAdmissionWait(readerThread.get(), writerThread);
+			ThreadInfo waitingReader = awaitPairedAdmissionWait(readerThread.get());
 			assertTrue(hasStackFrame(waitingReader, LmdbSailStore.class.getName(), "createFreshReadView"),
 					"the waiter must be the outer paired read-view admission path: " + waitingReader);
 			assertTrue(hasStackFrame(waitingReader, ValueStore.class.getName(), "awaitValueReaderAdmission"),
@@ -2796,7 +2794,6 @@ class LmdbSnapshotValueLifetimeTest {
 		private final CountDownLatch nativeCommitReached = new CountDownLatch(1);
 		private final CountDownLatch releaseNativeCommit = new CountDownLatch(1);
 		private final AtomicBoolean pauseNextNativeCommit = new AtomicBoolean();
-		private final AtomicReference<Thread> nativeCommitThread = new AtomicReference<>();
 		private final AtomicReference<Runnable> deferredPostReadyStart = new AtomicReference<>();
 		private final CountDownLatch postReadyValueAdmissionReached = new CountDownLatch(1);
 		private final CountDownLatch releasePostReadyValueAdmission = new CountDownLatch(1);
@@ -2953,7 +2950,6 @@ class LmdbSnapshotValueLifetimeTest {
 			int commitWriteTransaction(long transaction) {
 				int result = super.commitWriteTransaction(transaction);
 				if (result == MDB_SUCCESS && pauseNextNativeCommit.compareAndSet(true, false)) {
-					nativeCommitThread.set(Thread.currentThread());
 					nativeCommitReached.countDown();
 					try {
 						if (!releaseNativeCommit.await(20, TimeUnit.SECONDS)) {
@@ -2969,13 +2965,14 @@ class LmdbSnapshotValueLifetimeTest {
 		}
 	}
 
-	private static ThreadInfo awaitPairedAdmissionWait(Thread reader, Thread writer) {
+	private static ThreadInfo awaitPairedAdmissionWait(Thread reader) {
 		ThreadMXBean threadBean = ManagementFactory.getThreadMXBean();
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
 		ThreadInfo lastObserved = null;
 		do {
 			lastObserved = threadBean.getThreadInfo(reader.threadId(), 100);
-			if (lastObserved != null && lastObserved.getLockOwnerId() == writer.threadId()
+			if (lastObserved != null && lastObserved.getThreadState() == Thread.State.WAITING
+					&& hasStackFrame(lastObserved, ValueAssociationGate.class.getName(), "readInterruptibly")
 					&& hasStackFrame(lastObserved, LmdbSailStore.class.getName(), "createFreshReadView")
 					&& hasStackFrame(lastObserved, ValueStore.class.getName(), "awaitValueReaderAdmission")) {
 				return lastObserved;

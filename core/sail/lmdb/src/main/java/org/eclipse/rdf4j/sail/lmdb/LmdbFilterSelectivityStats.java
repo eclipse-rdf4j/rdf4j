@@ -48,6 +48,8 @@ import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy;
+import org.eclipse.rdf4j.query.QueryExecutionPolicy.LangTagCase;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.CompareAll;
@@ -107,6 +109,7 @@ class LmdbFilterSelectivityStats
 
 	private final TripleStore tripleStore;
 	private final ValueStore valueStore;
+	private QueryExecutionPolicy samplingQueryExecutionPolicy = QueryExecutionPolicy.DEFAULT;
 	private final Path sidecarPath;
 	private final EstimatorSidecar alternateFilterSlot;
 	private boolean alternateFilterFailureLogged;
@@ -281,6 +284,11 @@ class LmdbFilterSelectivityStats
 	/** Installed before publication by the store that owns the paired native read views. */
 	void setSamplingViewSupplier(Supplier<LmdbSailStore.DatasetAdmission> samplingViewSupplier) {
 		this.samplingViewSupplier = Objects.requireNonNull(samplingViewSupplier, "samplingViewSupplier");
+	}
+
+	/** Installed before publication to match the query runtime's expression semantics. */
+	void setSamplingLangTagCase(LangTagCase casing) {
+		this.samplingQueryExecutionPolicy = QueryExecutionPolicy.DEFAULT.withLangTagCase(casing);
 	}
 
 	/**
@@ -2187,7 +2195,7 @@ class LmdbFilterSelectivityStats
 	}
 
 	private DefaultEvaluationStrategy samplingStrategy() {
-		return new DefaultEvaluationStrategy(new TripleSource() {
+		DefaultEvaluationStrategy strategy = new DefaultEvaluationStrategy(new TripleSource() {
 			@Override
 			public CloseableIteration<? extends Statement> getStatements(Resource subj, IRI pred, Value obj,
 					Resource... contexts) throws QueryEvaluationException {
@@ -2205,6 +2213,8 @@ class LmdbFilterSelectivityStats
 				return valueStore;
 			}
 		}, null);
+		strategy.setQueryExecutionPolicy(samplingQueryExecutionPolicy);
+		return strategy;
 	}
 
 	private boolean supportsSampling(Filter filter, StatementPattern pattern) {

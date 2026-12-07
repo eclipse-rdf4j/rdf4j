@@ -16,6 +16,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy.GraphJoinOptimization;
@@ -26,6 +27,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.StrictEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /**
@@ -48,8 +50,6 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 	/** Shared constant-graph lowering for pipelines without automatic GRAPH restriction probes. */
 	public static final GraphScopeOptimizer GRAPH_SCOPE_OPTIMIZER = new GraphScopeOptimizer(
 			QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.OFF));
-	private static final GraphScopeOptimizer AUTOMATIC_GRAPH_SCOPE_OPTIMIZER = new GraphScopeOptimizer(
-			QueryExecutionPolicy.DEFAULT.withGraphJoinOptimization(GraphJoinOptimization.AUTO));
 	public static final TupleFunctionMagicPropertyOptimizer TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER = new TupleFunctionMagicPropertyOptimizer();
 	public static final BindingSetAssignmentInlinerOptimizer BINDING_SET_ASSIGNMENT_INLINER = new BindingSetAssignmentInlinerOptimizer();
 	public static final CompareOptimizer COMPARE_OPTIMIZER = new CompareOptimizer();
@@ -65,12 +65,21 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 	private final EvaluationStatistics evaluationStatistics;
 	private final TripleSource tripleSource;
 	private final EvaluationStrategy strategy;
+	private final ScopeChangeOptimizer scopeChangeOptimizer;
 
 	public StandardQueryOptimizerPipeline(EvaluationStrategy strategy, TripleSource tripleSource,
 			EvaluationStatistics evaluationStatistics) {
+		this(strategy, tripleSource, evaluationStatistics, new ScopeChangeOptimizer(strategy, tripleSource));
+	}
+
+	/** Backends can supply the actual evaluation source when they wrap the source used for statistics and ordering. */
+	@InternalUseOnly
+	public StandardQueryOptimizerPipeline(EvaluationStrategy strategy, TripleSource tripleSource,
+			EvaluationStatistics evaluationStatistics, ScopeChangeOptimizer scopeChangeOptimizer) {
 		this.strategy = strategy;
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
+		this.scopeChangeOptimizer = scopeChangeOptimizer;
 	}
 
 	/** Returns the standard safe exact-filter rewrite without exposing its package-private implementation type. */
@@ -80,6 +89,7 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 		return FILTER_IN_VALUES_OPTIMIZER;
 	}
 
+	@InternalUseOnly
 	@Override
 	public BindingSet getOptimizerInputBindings(QueryOptimizer optimizer, BindingSet initialBindings) {
 		return preparedPlanInputBindings(optimizer, initialBindings);
@@ -100,19 +110,18 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 	 */
 	@Override
 	public Iterable<QueryOptimizer> getOptimizers() {
+		ValueFactory sourceValueFactory = tripleSource.getValueFactory();
+		GraphPreparationSafety preparation = GraphPreparationSafety.from(tripleSource);
+		boolean sourceValueFactoryIsTrusted = preparation.pureValueFactory();
 		QueryExecutionPolicy policy = strategy.getQueryExecutionPolicy();
-		GraphScopeOptimizer graphScopeOptimizer = switch (policy.graphJoinOptimization()) {
-		case OFF -> GRAPH_SCOPE_OPTIMIZER;
-		case AUTO -> AUTOMATIC_GRAPH_SCOPE_OPTIMIZER;
-		default -> new GraphScopeOptimizer(policy);
-		};
+		GraphScopeOptimizer graphScopeOptimizer = new GraphScopeOptimizer(policy, preparation);
 		List<QueryOptimizer> optimizers = List.of(
 				BINDING_ASSIGNER,
 				graphScopeOptimizer,
 				TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER,
 				BINDING_SET_ASSIGNMENT_INLINER,
-				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance()),
-				new RegexAsStringFunctionOptimizer(tripleSource.getValueFactory()),
+				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted),
+				new RegexAsStringFunctionOptimizer(sourceValueFactory, sourceValueFactoryIsTrusted),
 				COMPARE_OPTIMIZER,
 				CONJUNCTIVE_CONSTRAINT_SPLITTER,
 				DISJUNCTIVE_CONSTRAINT_OPTIMIZER,
@@ -120,13 +129,14 @@ public class StandardQueryOptimizerPipeline implements QueryOptimizerPipeline {
 				UNION_SCOPE_CHANGE_OPTIMIZER,
 				QUERY_MODEL_NORMALIZER,
 				PROJECTION_REMOVAL_OPTIMIZER, // Make sure this is after the UnionScopeChangeOptimizer
+				scopeChangeOptimizer,
 				new QueryJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(), tripleSource,
 						strategy.getQueryExecutionPolicy()),
 				ITERATIVE_EVALUATION_OPTIMIZER,
 				// Localize filters after join ordering so placement cannot distort the selected factor order.
-				new FilterOptimizer(evaluationStatistics, false, false, strategy),
+				new FilterOptimizer(evaluationStatistics, false, false, strategy, sourceValueFactoryIsTrusted),
 				FILTER_IN_VALUES_OPTIMIZER,
-				new FilterOptimizer(evaluationStatistics, true, true, strategy),
+				new FilterOptimizer(evaluationStatistics, true, true, strategy, sourceValueFactoryIsTrusted),
 				ORDER_LIMIT_OPTIMIZER
 		);
 

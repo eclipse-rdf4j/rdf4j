@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.function.LongConsumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
@@ -73,12 +74,14 @@ public class ServiceJoinIterator extends JoinExecutorBase<BindingSet> {
 		this(leftIter, service, bindings, strategy, input -> strategy.evaluate(service, input));
 	}
 
+	@InternalUseOnly
 	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
 			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight)
 			throws QueryEvaluationException {
 		this(leftIter, service, bindings, strategy, scalarRight, BlankNodeAllocationScope.currentOrNew());
 	}
 
+	@InternalUseOnly
 	public ServiceJoinIterator(CloseableIteration<BindingSet> leftIter, Service service,
 			BindingSet bindings, EvaluationStrategy strategy, QueryEvaluationStep scalarRight,
 			BlankNodeAllocationScope allocation) {

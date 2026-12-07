@@ -196,6 +196,7 @@ public final class LateralQueryEvaluationStep implements QueryEvaluationStep {
 	 * Selects the lexical meaning of newly supplied LATERAL inputs. Native callers use the same preparation once per
 	 * original input domain; neither evaluator may confuse those inputs with pre-existing API or EXISTS bindings.
 	 */
+	@InternalUseOnly
 	public static TupleExpr prepareRightScope(TupleExpr rightArg, Set<String> rightInputBindingNames,
 			Set<String> originalBindingNames) {
 		Set<String> lateralBindingNames = newLateralBindingNames(rightInputBindingNames, originalBindingNames);

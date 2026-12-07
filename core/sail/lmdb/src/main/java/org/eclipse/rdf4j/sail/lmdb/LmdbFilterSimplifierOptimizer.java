@@ -139,8 +139,9 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		Set<String> incomingBindingNames = bindings == null || bindings.isEmpty()
 				? Set.of()
 				: Set.copyOf(bindings.getBindingNames());
+		boolean preserveLanguageSpelling = QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr);
 		try (QueryOptimizationScopeProvider.QueryOptimizationScope ignored = beginQueryOptimizationScope()) {
-			optimizeScope(tupleExpr, incomingBindingNames);
+			optimizeScope(tupleExpr, incomingBindingNames, preserveLanguageSpelling);
 		}
 	}
 
@@ -150,7 +151,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 				: QueryOptimizationScopeProvider.NO_OP_SCOPE;
 	}
 
-	private void optimizeScope(TupleExpr expr, Set<String> incomingBindingNames) {
+	private void optimizeScope(TupleExpr expr, Set<String> incomingBindingNames, boolean preserveLanguageSpelling) {
 		expr.visit(new AbstractQueryModelVisitor<>() {
 			final TupleExpr current = expr;
 
@@ -158,22 +159,25 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			protected void meetNode(QueryModelNode node) {
 				if (node != current && node instanceof TupleExpr && node instanceof VariableScopeChange
 						&& ((VariableScopeChange) node).isVariableScopeChange()) {
-					optimizeScope((TupleExpr) node, incomingBindingNames);
+					optimizeScope((TupleExpr) node, incomingBindingNames, preserveLanguageSpelling);
 				} else {
 					super.meetNode(node);
 				}
 			}
 		});
 
-		expr.visit(new FilterMerger(incomingBindingNames));
+		expr.visit(new FilterMerger(incomingBindingNames, preserveLanguageSpelling));
 	}
 
 	private final class FilterMerger extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 		private final Set<String> incomingBindingNames;
 
-		private FilterMerger(Set<String> incomingBindingNames) {
+		private final boolean preserveLanguageSpelling;
+
+		private FilterMerger(Set<String> incomingBindingNames, boolean preserveLanguageSpelling) {
 			super(false);
 			this.incomingBindingNames = incomingBindingNames;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 		}
 
 		@Override
@@ -214,7 +218,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			if (rewriteRedundantPositiveExists(filter)) {
 				return;
 			}
-			if (!rewriteSmallLiteralFilterAnchors(filter, outerVisibleBindingNames)) {
+			if (!rewriteSmallLiteralFilterAnchors(filter, outerVisibleBindingNames, preserveLanguageSpelling)) {
 				annotateFilter(filter);
 			}
 		}
@@ -366,7 +370,8 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		return new And(rightCondition.clone(), leftCondition.clone());
 	}
 
-	private boolean rewriteSmallLiteralFilterAnchors(Filter filter, Set<String> outerVisibleBindingNames) {
+	private boolean rewriteSmallLiteralFilterAnchors(Filter filter, Set<String> outerVisibleBindingNames,
+			boolean preserveLanguageSpelling) {
 		if (isVariableScopeChange(filter) || !QueryEvaluationUtility.isRepeatable(filter.getCondition())
 				|| !FilterBindingScope.allowsAllConditionBindings(filter)) {
 			return false;
@@ -381,7 +386,7 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 		Set<String> mandatoryOptionalAnchorBindings = new HashSet<>();
 		Set<String> removableMandatoryOptionalAnchorBindings = new HashSet<>();
 		TupleExpr mandatoryArg = makeUnboundRejectingOptionalsMandatory(arg, conditions, outerVisibleBindingNames,
-				mandatoryOptionalAnchorBindings, removableMandatoryOptionalAnchorBindings);
+				mandatoryOptionalAnchorBindings, removableMandatoryOptionalAnchorBindings, preserveLanguageSpelling);
 		if (mandatoryArg != arg) {
 			arg = mandatoryArg;
 			filter.setArg(arg);
@@ -401,6 +406,14 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 			if (anchor == null) {
 				materializedAnchor = materializedValuesVariableFilterAnchor(filter, condition, assignmentValues,
 						assuredBindings);
+			}
+			if (preserveLanguageSpelling
+					&& (anchor != null && QueryEvaluationUtility.containsLanguageTaggedLiteral(anchor)
+							|| materializedAnchor != null
+									&& QueryEvaluationUtility.containsLanguageTaggedLiteral(materializedAnchor))) {
+				// A VALUES anchor would supply its own spelling of the language tag in place of the stored term's.
+				remainingConditions.add(condition);
+				continue;
 			}
 			if (shouldDropMandatoryOptionalFilter(anchor, mandatoryOptionalAnchorBindings,
 					removableMandatoryOptionalAnchorBindings)) {
@@ -551,10 +564,11 @@ final class LmdbFilterSimplifierOptimizer implements QueryOptimizer {
 
 	private static TupleExpr makeUnboundRejectingOptionalsMandatory(TupleExpr arg, List<ValueExpr> conditions,
 			Set<String> outerVisibleBindingNames, Set<String> mandatoryOptionalAnchorBindings,
-			Set<String> removableMandatoryOptionalAnchorBindings) {
+			Set<String> removableMandatoryOptionalAnchorBindings, boolean preserveLanguageSpelling) {
 		TupleExpr current = arg;
 		for (ValueExpr condition : conditions) {
-			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition);
+			BindingSetAssignment anchor = LmdbJoinPlanSupport.smallLiteralFilterAnchor(condition,
+					preserveLanguageSpelling);
 			String bindingName = singleBindingName(anchor);
 			if (bindingName == null) {
 				continue;

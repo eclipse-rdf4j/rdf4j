@@ -29,6 +29,7 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.FilterIteration;
 import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
@@ -47,6 +48,10 @@ import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.ExtensionElem;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Filter.ConditionBindingScope;
+import org.eclipse.rdf4j.query.algebra.IsBNode;
+import org.eclipse.rdf4j.query.algebra.IsLiteral;
+import org.eclipse.rdf4j.query.algebra.IsTriple;
+import org.eclipse.rdf4j.query.algebra.IsURI;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.Not;
 import org.eclipse.rdf4j.query.algebra.Order;
@@ -61,6 +66,7 @@ import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.TupleFunctionCall;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
+import org.eclipse.rdf4j.query.algebra.UnaryValueOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
 import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
@@ -75,12 +81,14 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.PreparedBlankNodeExecution;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.UnregisteredFunctionException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.AdaptiveFilterEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.BatchCorrelatedJoinProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.MinusQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.RebindableQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.ScopedUnionInput;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.StatementPatternQueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.BindingAssignerOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.cascades.ScalarEvaluationEffects;
@@ -134,6 +142,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 	private long recordedPassedCount;
 	private long recordedFilteredCount;
 	private final BlankNodeAllocationScope allocation;
+	private final QueryEvaluationContext freshBindingSetFactory;
 	private final Object solutionBoundary = new Object();
 
 	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
@@ -143,6 +152,21 @@ public class FilterIterator extends FilterIteration<BindingSet>
 
 	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
 			QueryEvaluationContext context, EvaluationStatistics evaluationStatistics) {
+		return supply(filter, strategy, context, evaluationStatistics, false);
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
+			QueryEvaluationContext context, EvaluationStatistics evaluationStatistics,
+			boolean selectGroupMemberFields) {
+		return supply(filter, strategy, context, evaluationStatistics, selectGroupMemberFields, false);
+	}
+
+	/** The ownership option requires truth testing that does not expose a surviving input row. */
+	@InternalUseOnly
+	public static QueryEvaluationStep supply(Filter filter, EvaluationStrategy strategy,
+			QueryEvaluationContext context, EvaluationStatistics evaluationStatistics,
+			boolean selectGroupMemberFields, boolean allowOwnedRows) {
 		QueryEvaluationStep assuredSharedMinus = supplyAssuredSharedMinusAntiJoin(filter, strategy, context,
 				evaluationStatistics);
 		if (assuredSharedMinus != null) {
@@ -166,9 +190,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		QueryValueEvaluationStep ves;
 		try {
 			ves = strategy.precompile(condition, context);
-		} catch (QueryEvaluationException e) {
-			// If we have a failed compilation we always return false.
-			// Which means empty. so let's short circuit that.
+		} catch (ValueExprEvaluationException | UnregisteredFunctionException e) {
 			return QueryEvaluationStep.EMPTY;
 		}
 		Function<BindingSet, BindingSet> retain = FilterBindingScope.allowsAllConditionBindings(filter)
@@ -190,8 +212,19 @@ public class FilterIterator extends FilterIteration<BindingSet>
 						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics,
 						feedbackMode,
 						allocation);
-		QueryEvaluationStep prepared = RebindableQueryEvaluationStep.unary(filter, arg,
-				child -> input -> filterRows.apply(input, child.evaluate(inputBindings.apply(input))));
+		Set<String> bindingReads = selectGroupMemberFields ? QueryValueEvaluationStep.knownBindingReads(ves) : null;
+		boolean unexposedRows = allowOwnedRows && unexposedTermTest(condition, bindingReads, bindingScope);
+		QueryEvaluationStep prepared = RebindableQueryEvaluationStep.unary(filter, arg, child -> input -> {
+			var rows = child.evaluate(inputBindings.apply(input));
+			if (unexposedRows && input == EmptyBindingSet.getInstance()
+					&& !ScopedUnionInput.tracksClearedSiblingInputs()) {
+				var factory = StatementPatternQueryEvaluationStep.freshBindingSetFactory(rows);
+				return new FilterIterator(filter, rows, ves, strategy,
+						ScopedUnionInput.filterInput(filter, condition, input, retain), evaluationStatistics,
+						feedbackMode, allocation, factory);
+			}
+			return filterRows.apply(input, rows);
+		}, bindingReads);
 		var restriction = effects.isEmpty() && RestrictionCompiler.enabled(strategy, context)
 				&& RestrictionCompiler.movable(condition)
 						? RestrictionCompiler.unary("filter/original-condition-input", filter, context, arg,
@@ -769,6 +802,25 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		return contains[0];
 	}
 
+	private static boolean unexposedTermTest(ValueExpr condition, Set<String> bindingReads,
+			ConditionBindingScope scope) {
+		Class<?> type = condition.getClass();
+		if ((type != IsLiteral.class && type != IsURI.class && type != IsBNode.class && type != IsTriple.class)
+				|| bindingReads == null || bindingReads.size() != 1 || condition.isRuntimeTelemetryEnabled()
+				|| condition.isExecutionSummaryEnabled()) {
+			return false;
+		}
+		var operand = ((UnaryValueOperator) condition).getArg();
+		return operand != null && operand.getClass() == Var.class && !operand.isRuntimeTelemetryEnabled()
+				&& !operand.isExecutionSummaryEnabled() && scope.allows(bindingReads.iterator().next());
+	}
+
+	/** Certifies the same fresh row factory as the ordinary statement input. */
+	@InternalUseOnly
+	public static QueryEvaluationContext freshBindingSetFactory(CloseableIteration<BindingSet> rows) {
+		return rows.getClass() == FilterIterator.class ? ((FilterIterator) rows).freshBindingSetFactory : null;
+	}
+
 	/**
 	 * Batch-correlated seam for FILTER (NOT) EXISTS (accumulate–semijoin–probe, SEMI/ANTI modes): instead of
 	 * re-evaluating the EXISTS subquery once per source row, a capable store may accumulate the source stream, sweep
@@ -875,7 +927,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		QueryValueEvaluationStep condition;
 		try {
 			condition = strategy.precompile(filter.getCondition(), context);
-		} catch (QueryEvaluationException e) {
+		} catch (ValueExprEvaluationException | UnregisteredFunctionException e) {
 			return QueryEvaluationStep.EMPTY;
 		}
 		var effects = condition.blankNodeEffects();
@@ -1020,6 +1072,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		this.recordFilterOutcomes = feedbackMode.collect();
 		this.recordLegacyFilterOutcomes = feedbackMode.legacy();
 		this.observedInput = iter;
+		this.freshBindingSetFactory = null;
 		this.allocation = condition.blankNodeEffects().usesSolutionOccurrence()
 				? BlankNodeAllocationScope.currentOrNew()
 				: null;
@@ -1043,7 +1096,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 			EvaluationStatistics evaluationStatistics, BlankNodeAllocationScope allocation)
 			throws QueryEvaluationException {
 		this(filterNode, new CompletionTrackingIteration<>(iter), condition, strategy, retain, evaluationStatistics,
-				feedbackMode(filterNode, evaluationStatistics), allocation);
+				feedbackMode(filterNode, evaluationStatistics), allocation, null);
 	}
 
 	private FilterIterator(Filter filterNode, CloseableIteration<BindingSet> iter,
@@ -1051,21 +1104,29 @@ public class FilterIterator extends FilterIteration<BindingSet>
 			EvaluationStatistics evaluationStatistics, FilterFeedbackMode feedbackMode)
 			throws QueryEvaluationException {
 		this(filterNode, new CompletionTrackingIteration<>(iter), condition, strategy, retain, evaluationStatistics,
-				feedbackMode, BlankNodeAllocationScope.currentOrNew());
+				feedbackMode, BlankNodeAllocationScope.currentOrNew(), null);
 	}
 
 	private FilterIterator(Filter filterNode, CloseableIteration<BindingSet> iter,
 			QueryValueEvaluationStep condition, EvaluationStrategy strategy, Function<BindingSet, BindingSet> retain,
 			EvaluationStatistics evaluationStatistics, FilterFeedbackMode feedbackMode,
 			BlankNodeAllocationScope allocation) throws QueryEvaluationException {
+		this(filterNode, iter, condition, strategy, retain, evaluationStatistics, feedbackMode, allocation, null);
+	}
+
+	private FilterIterator(Filter filterNode, CloseableIteration<BindingSet> iter,
+			QueryValueEvaluationStep condition, EvaluationStrategy strategy, Function<BindingSet, BindingSet> retain,
+			EvaluationStatistics evaluationStatistics, FilterFeedbackMode feedbackMode,
+			BlankNodeAllocationScope allocation, QueryEvaluationContext freshBindingSetFactory)
+			throws QueryEvaluationException {
 		this(filterNode, new CompletionTrackingIteration<>(iter), condition, strategy, retain, evaluationStatistics,
-				feedbackMode, allocation);
+				feedbackMode, allocation, freshBindingSetFactory);
 	}
 
 	private FilterIterator(Filter filterNode, CompletionTrackingIteration<BindingSet> iter,
 			QueryValueEvaluationStep condition, EvaluationStrategy strategy, Function<BindingSet, BindingSet> retain,
 			EvaluationStatistics evaluationStatistics, FilterFeedbackMode feedbackMode,
-			BlankNodeAllocationScope allocation) {
+			BlankNodeAllocationScope allocation, QueryEvaluationContext freshBindingSetFactory) {
 		super(iter);
 		this.filterNode = filterNode;
 		this.evaluationStatistics = evaluationStatistics;
@@ -1075,6 +1136,7 @@ public class FilterIterator extends FilterIteration<BindingSet>
 		this.recordFilterOutcomes = feedbackMode.collect();
 		this.recordLegacyFilterOutcomes = feedbackMode.legacy();
 		this.observedInput = iter;
+		this.freshBindingSetFactory = freshBindingSetFactory;
 		this.allocation = allocation;
 		this.condition = condition;
 		this.strategy = strategy;

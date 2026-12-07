@@ -40,6 +40,7 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings.MutableCarrier;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
+import org.eclipse.rdf4j.query.impl.MapBindingSet.CompactLayout.PackedShape;
 import org.eclipse.rdf4j.query.impl.SimpleBinding;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -168,14 +169,32 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 				size++;
 			}
 		}
-		this.empty = size == 0;
-		this.cachedSize = size;
-		if (sharedSortedBindingNamesCache != null) {
-			this.activeBindingMask = calculateActiveBindingMask();
-		}
+		initializeBindingCount(size);
 		assert !this.empty || size() == 0;
 		BindingSetOrigin.copy(toCopy, this);
+	}
 
+	private void initializeBindingCount(int size) {
+		empty = size == 0;
+		cachedSize = size;
+		if (sharedSortedBindingNamesCache != null) {
+			activeBindingMask = calculateActiveBindingMask();
+		}
+	}
+
+	/** Makes a row of this layout, taking ownership of the column values. */
+	@InternalUseOnly
+	public ArrayBindingSet copyFromOwnedValues(Value[] values) {
+		assert values.length == bindingNames.length;
+		var copy = new ArrayBindingSet(bindingNames, sharedSortedBindingNamesCache, values);
+		int size = 0;
+		for (Value value : values) {
+			if (isBoundValue(value)) {
+				size++;
+			}
+		}
+		copy.initializeBindingCount(size);
+		return copy;
 	}
 
 	public ArrayBindingSet(ArrayBindingSet toCopy, String... names) {
@@ -201,7 +220,8 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 			}
 		}
 		if (sharedSortedBindingNamesCache != null) {
-			this.activeBindingMask = toCopy.bindingNames == names ? toCopy.activeBindingMask
+			this.activeBindingMask = toCopy.bindingNames == names && toCopy.sharedSortedBindingNamesCache != null
+					? toCopy.activeBindingMask
 					: calculateActiveBindingMask();
 		}
 		assert !this.empty || size() == 0;
@@ -416,24 +436,35 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 	/** Bulk row construction using the exact layout and write policy of an evaluation context. */
 	@InternalUseOnly
 	public static final class IndexedLayout {
+		private static final int[] NO_DISCARDED_SLOTS = new int[0];
+
 		private final ArrayBindingSet template;
 		private final UnaryOperator<Value> capture;
 		private final Supplier<Object> replayOwnership;
+		private final boolean callbackFreeOwnership;
 
 		public IndexedLayout(ArrayBindingSet template) {
-			this(template, null, null);
+			this(template, null, null, false);
 		}
 
 		private IndexedLayout(ArrayBindingSet template, UnaryOperator<Value> capture,
-				Supplier<Object> replayOwnership) {
+				Supplier<Object> replayOwnership, boolean callbackFreeOwnership) {
 			this.template = template;
 			this.capture = capture;
 			this.replayOwnership = replayOwnership;
+			this.callbackFreeOwnership = callbackFreeOwnership;
 		}
 
 		/** A second capture layer must use the normal context setters to retain their composition. */
 		public IndexedLayout withCapture(UnaryOperator<Value> capture, Supplier<Object> replayOwnership) {
-			return this.capture == null ? new IndexedLayout(template, capture, replayOwnership) : null;
+			return this.capture == null ? new IndexedLayout(template, capture, replayOwnership, false) : null;
+		}
+
+		/** Uses the typed provider's callback-free replay token without changing the capture policy. */
+		@InternalUseOnly
+		public IndexedLayout withOwnedCapture(UnaryOperator<Value> capture, OwnedValueCapturer owner) {
+			return this.capture == null ? new IndexedLayout(template, capture, owner::replayOwnershipToken, true)
+					: null;
 		}
 
 		private boolean recognizesReplayOwner(Object owner) {
@@ -487,7 +518,7 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 
 		/** Maps slots in projection order to distinct target slots, or returns null for an incompatible input row. */
 		public ArrayBindingSet project(BindingSet row, int[] sources, int[] targets) {
-			return project(row, sources, targets, false);
+			return project(row, sources, targets, null);
 		}
 
 		/**
@@ -495,16 +526,78 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		 * the ordinary capture function remains necessary even when the existing container can be reused.
 		 */
 		public ArrayBindingSet projectOwnedIdentity(BindingSet row, int[] sources) {
-			return project(row, sources, sources, true);
+			return project(row, sources, sources, NO_DISCARDED_SLOTS);
 		}
 
-		private ArrayBindingSet project(BindingSet row, int[] sources, int[] targets, boolean ownsIdentityRow) {
+		/**
+		 * Prepares an identity projection that takes ownership of its input and removes any unselected slots. The
+		 * compiled projection supplies distinct valid layout indices in projection order.
+		 */
+		public Function<BindingSet, ArrayBindingSet> prepareOwnedIdentityProjection(int[] sources) {
+			boolean[] selected = new boolean[template.values.length];
+			for (int slot : sources) {
+				selected[slot] = true;
+			}
+			int[] discardedSlots = new int[selected.length - sources.length];
+			int discarded = 0;
+			for (int slot = 0; slot < selected.length; slot++) {
+				if (!selected[slot]) {
+					discardedSlots[discarded++] = slot;
+				}
+			}
+			if (callbackFreeOwnership && capture != null && template.sharedSortedBindingNamesCache != null
+					&& selected.length <= Long.SIZE) {
+				long projectionMask = 0;
+				for (int slot : sources) {
+					projectionMask |= 1L << slot;
+				}
+				long selectedSlots = projectionMask;
+				long layoutSlots = selected.length == Long.SIZE ? -1L : (1L << selected.length) - 1;
+				return row -> projectCertifiedIdentity(row, sources, discardedSlots, selectedSlots, layoutSlots);
+			}
+			return row -> project(row, sources, sources, discardedSlots);
+		}
+
+		private ArrayBindingSet projectCertifiedIdentity(BindingSet row, int[] sources, int[] discardedSlots,
+				long selectedSlots, long layoutSlots) {
 			if (!matches(row)) {
 				return null;
 			}
 			ArrayBindingSet source = (ArrayBindingSet) row;
+			long selectedBound = source.activeBindingMask & selectedSlots;
+			if ((selectedBound & ~source.replayOwnedSlots) != 0 || !recognizesReplayOwner(source.replayOwner)) {
+				return projectCompatible(source, sources, sources, discardedSlots);
+			}
+
+			// This exclusive row needs no capture callbacks or assignments to its certified slots. Normalize all
+			// remaining slots, including explicitly unbound ones selected by the projection.
+			Value[] values = source.values;
+			for (long clear = layoutSlots & ~selectedBound; clear != 0; clear &= clear - 1) {
+				int slot = Long.numberOfTrailingZeros(clear);
+				if (values[slot] != null) {
+					if (source.valuesShared) {
+						values = source.writableValues();
+					}
+					values[slot] = null;
+				}
+			}
+			source.clearCache();
+			source.activeBindingMask = selectedBound;
+			source.cachedSize = Long.bitCount(selectedBound);
+			source.empty = selectedBound == 0;
+			source.replayOwnedSlots = 0;
+			source.replayOwner = null;
+			return source;
+		}
+
+		private ArrayBindingSet project(BindingSet row, int[] sources, int[] targets, int[] discardedSlots) {
+			return matches(row) ? projectCompatible((ArrayBindingSet) row, sources, targets, discardedSlots) : null;
+		}
+
+		private ArrayBindingSet projectCompatible(ArrayBindingSet source, int[] sources, int[] targets,
+				int[] discardedSlots) {
 			// A reused container leaves this method as a new row would: with no certified slots.
-			boolean reuse = ownsIdentityRow;
+			boolean reuse = discardedSlots != null;
 			ArrayBindingSet result = reuse ? source
 					: new ArrayBindingSet(template.bindingNames, template.sharedSortedBindingNamesCache);
 			if (reuse) {
@@ -538,6 +631,9 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 				result.activeBindingMask = mask;
 			}
 			if (reuse) {
+				for (int slot : discardedSlots) {
+					result.writableValues()[slot] = null;
+				}
 				result.replayOwnedSlots = 0;
 				result.replayOwner = null;
 			}
@@ -591,9 +687,19 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 	/** A reusable conversion from this evaluation layout to detached, mutable repository rows. */
 	@InternalUseOnly
 	public static final class ResultSnapshotLayout {
+		private static final int MAX_CACHED_BINDINGS = 128;
+		private static final Value[] NO_VALUES = {};
+
 		private final String[] names;
 		private final MapBindingSet.CompactLayout layout;
+		private PackedShapes packedShapes;
 		private Value[] lastValues;
+		private Value[] resultValues;
+
+		/** Read-only values for readiness checks on the most recent successful {@link #snapshotForResult} call. */
+		public Value[] resultValues() {
+			return resultValues;
+		}
 
 		public ResultSnapshotLayout(ArrayBindingSet row) {
 			names = row.bindingNames;
@@ -629,51 +735,132 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 		}
 
 		/**
-		 * The values of the row that the most recent successful {@link #snapshot(ArrayBindingSet)} returned, in this
-		 * layout's order with null for an unbound name. The array is shared with that row and must not be modified.
-		 * Valid for the thread that took that snapshot.
+		 * The values of the most recent successful {@link #snapshot(ArrayBindingSet)}, in projection order with null
+		 * for every unbound name. The array is stable across source writes and must not be modified.
 		 */
 		public Value[] snapshotValues() {
 			return lastValues;
 		}
 
-		/**
-		 * A detached, mutable repository row with the bindings of {@code row}. The snapshot reads the row's own value
-		 * array and never writes into it; the row copies the array before its next write, so a source that reuses its
-		 * container for the following row leaves this snapshot as it was. Only a row that holds an explicitly unbound
-		 * slot is copied here.
-		 */
+		/** Makes an independently mutable row and exposes its full, stable projection via {@link #snapshotValues()}. */
 		public MapBindingSet snapshot(ArrayBindingSet row) {
+			return snapshot(row, true);
+		}
+
+		/**
+		 * Makes an independently mutable row without exposing the source's projection array. Packed results do not
+		 * share source storage, so a recycled input can still update its array in place.
+		 */
+		public synchronized MapBindingSet snapshotForResult(ArrayBindingSet row) {
+			return snapshot(row, false);
+		}
+
+		private MapBindingSet snapshot(ArrayBindingSet row, boolean retainProjection) {
 			if (layout == null || !matches(row) || row.getClass() != ArrayBindingSet.class) {
 				return null;
 			}
 			Value[] values = row.values;
-			int count = 0;
-			for (Value value : values) {
-				if (value == NULL_VALUE) {
-					return copy(values);
-				}
+			int size = 0;
+			boolean hasUnboundMarker = false;
+			// The cached count can be stale after a callback or deserialization. Use it only to bypass the shape census
+			// when packing is unlikely, then count and normalize from physical values on every path.
+			int hint = row.cachedSize;
+			boolean trackShape = !retainProjection && layout.canPack(1)
+					&& (hint < 0 || (hint > 0 && hint <= MAX_CACHED_BINDINGS && layout.canPack(hint)));
+			PackedShapes shapes = trackShape ? packedShapes(values.length) : null;
+			int[] boundSlots = shapes == null ? null : shapes.boundSlots;
+			int fingerprint = 0;
+			for (int slot = 0; slot < values.length; slot++) {
+				Value value = values[slot];
 				if (value != null) {
-					count++;
+					if (value == NULL_VALUE) {
+						hasUnboundMarker = true;
+					} else {
+						if (boundSlots != null && size < boundSlots.length) {
+							boundSlots[size] = slot;
+							fingerprint = 31 * fingerprint + slot;
+						}
+						size++;
+					}
 				}
 			}
-			row.valuesShared = true;
-			lastValues = values;
-			return layout.snapshot(values, count);
+			if (!retainProjection && layout.canPack(size)) {
+				Value[] packed = size == 0 ? NO_VALUES : new Value[size];
+				MapBindingSet result;
+				if (shapes != null && size > 0 && size <= boundSlots.length) {
+					long key = ((long) size << Integer.SIZE) | Integer.toUnsignedLong(fingerprint);
+					result = shapes.snapshot(layout, values, packed, key);
+				} else {
+					result = layout.snapshotPacked(values, packed, NULL_VALUE);
+				}
+				resultValues = packed;
+				return result;
+			}
+			if (hasUnboundMarker) {
+				Value[] normalized = new Value[values.length];
+				for (int slot = 0; slot < values.length; slot++) {
+					Value value = values[slot];
+					normalized[slot] = value == NULL_VALUE ? null : value;
+				}
+				values = normalized;
+			} else {
+				row.valuesShared = true;
+			}
+			if (retainProjection) {
+				lastValues = values;
+			} else {
+				resultValues = values;
+			}
+			return layout.snapshot(values, size);
 		}
 
-		private MapBindingSet copy(Value[] values) {
-			Value[] copy = new Value[values.length];
-			int count = 0;
-			for (int slot = 0; slot < copy.length; slot++) {
-				Value value = values[slot];
-				if (isBoundValue(value)) {
-					copy[slot] = value;
-					count++;
-				}
+		private PackedShapes packedShapes(int width) {
+			PackedShapes shapes = packedShapes;
+			if (shapes == null) {
+				shapes = new PackedShapes(Math.min(width, MAX_CACHED_BINDINGS));
+				packedShapes = shapes;
 			}
-			lastValues = copy;
-			return layout.snapshot(copy, count);
+			return shapes;
+		}
+
+		/** The producer remembers a few recurring shapes without retaining either rows or source storage. */
+		private static final class PackedShapes {
+			private static final int CAPACITY = 8;
+			private final int[] boundSlots;
+			private final long[] recentMisses = new long[CAPACITY];
+			private final Entry[] entries = new Entry[CAPACITY];
+			private int nextMiss;
+			private int nextEntry;
+
+			private record Entry(long key, PackedShape shape) {
+			}
+
+			PackedShapes(int maxBound) {
+				this.boundSlots = new int[maxBound];
+			}
+
+			MapBindingSet snapshot(MapBindingSet.CompactLayout layout, Value[] values, Value[] packed, long key) {
+				for (Entry entry : entries) {
+					if (entry != null && entry.key == key) {
+						MapBindingSet result = entry.shape.trySnapshot(values, packed, boundSlots);
+						if (result != null) {
+							return result;
+						}
+					}
+				}
+				for (int i = 0; i < recentMisses.length; i++) {
+					if (recentMisses[i] == key) {
+						recentMisses[i] = 0;
+						PackedShape shape = layout.preparePackedShape(values, packed, boundSlots);
+						entries[nextEntry] = new Entry(key, shape);
+						nextEntry = (nextEntry + 1) & (CAPACITY - 1);
+						return shape.snapshot(packed);
+					}
+				}
+				recentMisses[nextMiss] = key;
+				nextMiss = (nextMiss + 1) & (CAPACITY - 1);
+				return layout.snapshotPackedSlots(values, packed, boundSlots);
+			}
 		}
 	}
 
@@ -962,6 +1149,24 @@ public class ArrayBindingSet extends AbstractBindingSet implements MutableBindin
 
 	private static boolean isBoundValue(Value value) {
 		return value != null && value != NULL_VALUE;
+	}
+
+	/** Sums the hashes of the ordinary bindings for an internal DISTINCT key. */
+	@InternalUseOnly
+	public int sumBindingHashes() {
+		if (empty) {
+			return 0;
+		}
+		int hash = 0;
+		for (int slot = 0; slot < values.length; slot++) {
+			Value value = values[slot];
+			if (isBoundValue(value)) {
+				String name = bindingNames[slot];
+				assert name != null : "name must not be null";
+				hash += name.hashCode() ^ value.hashCode();
+			}
+		}
+		return hash;
 	}
 
 	@Override

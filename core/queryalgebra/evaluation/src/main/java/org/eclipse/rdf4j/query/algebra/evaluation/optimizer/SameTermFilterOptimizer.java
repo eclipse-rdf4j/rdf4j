@@ -46,6 +46,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.FilterBindingScope;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
+import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ValueKind;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 
 /**
@@ -65,15 +66,18 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 	public void optimize(TupleExpr tupleExpr, Dataset dataset, BindingSet bindings) {
 		QueryAlgebraBindingAnalysis bindingAnalysis = QueryAlgebraBindingAnalysis.withBindingValues(tupleExpr,
 				bindings);
-		tupleExpr.visit(new SameTermFilterVisitor(bindingAnalysis));
+		tupleExpr.visit(new SameTermFilterVisitor(bindingAnalysis,
+				QueryEvaluationUtility.observesPreservedLanguageTags(tupleExpr)));
 	}
 
 	private static class SameTermFilterVisitor extends AbstractSimpleQueryModelVisitor<RuntimeException> {
 		private final QueryAlgebraBindingAnalysis bindingAnalysis;
+		private final boolean preserveLanguageSpelling;
 
-		private SameTermFilterVisitor(QueryAlgebraBindingAnalysis bindingAnalysis) {
+		private SameTermFilterVisitor(QueryAlgebraBindingAnalysis bindingAnalysis, boolean preserveLanguageSpelling) {
 			super(false);
 			this.bindingAnalysis = bindingAnalysis;
+			this.preserveLanguageSpelling = preserveLanguageSpelling;
 		}
 
 		@Override
@@ -206,6 +210,11 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 				if (leftOuterVisible && rightOuterVisible) {
 					return;
 				}
+				if (preserveLanguageSpelling && !leftVar.equals(rightVar) && mayCarryLanguageTag(leftVar, context)
+						&& mayCarryLanguageTag(rightVar, context)) {
+					// Renaming would let one spelling of a language tag stand in for the other.
+					return;
+				}
 				Var renamedAway = rightOuterVisible ? leftVar : rightVar;
 				if (isIncomingVar(renamedAway, incoming)) {
 					return;
@@ -216,6 +225,12 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 					renameVar(rightVar, leftVar, filter);
 				}
 			}
+		}
+
+		private boolean mayCarryLanguageTag(Var var, QueryAlgebraBindingAnalysis.ReadOnlyContext context) {
+			Set<ValueKind> kinds = context.valueKinds().get(var.getName());
+			return kinds == null || kinds.isEmpty() || kinds.contains(ValueKind.LITERAL)
+					|| kinds.contains(ValueKind.TRIPLE) || kinds.contains(ValueKind.UNKNOWN);
 		}
 
 		private boolean isIncomingVar(ValueExpr expression, QueryAlgebraBindingAnalysis.ReadOnlyContext input) {
@@ -305,6 +320,9 @@ public class SameTermFilterOptimizer implements QueryOptimizer {
 		}
 
 		private void bindVar(Var var, Value value, boolean apiInputOrigin, Filter filter) {
+			if (preserveLanguageSpelling && QueryAlgebraBindingAnalysis.containsLanguageTaggedLiteral(value)) {
+				return;
+			}
 			// Set the value on all occurences of the variable
 			filter.getArg().visit(new VarBinder(var, value, apiInputOrigin));
 			bindingAnalysis.invalidate();

@@ -237,8 +237,8 @@ final class RepositoryValueIteration<T>
 			if (arraySnapshotLayout == null || !arraySnapshotLayout.matches(array)) {
 				arraySnapshotLayout = new ResultSnapshotLayout(array);
 			}
-			snapshot = arraySnapshotLayout.snapshot(array);
-			flatValues = snapshot == null ? null : arraySnapshotLayout.snapshotValues();
+			snapshot = arraySnapshotLayout.snapshotForResult(array);
+			flatValues = snapshot == null ? null : arraySnapshotLayout.resultValues();
 		} else if (!captured && extractor == SailResultValueExtractor.BINDING_SETS
 				&& sourceRow instanceof BindingSet bindings) {
 			// The repository snapshot exports only the mapping. Share the compact layout even when evaluation

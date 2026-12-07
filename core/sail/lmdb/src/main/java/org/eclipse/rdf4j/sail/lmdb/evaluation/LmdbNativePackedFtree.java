@@ -350,7 +350,8 @@ final class LmdbNativePackedFtree {
 				return null;
 		var union = owner == null || owner.groupProgram == null ? null : owner.groupProgram.unionPrices();
 		var planned = union != null && union.morsels() != null && union.accepts(owner, row) ? union.morsels() : null;
-		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, planned != null);
+		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, planned != null,
+				groups, aggregates);
 		if (capacity == null)
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
@@ -365,7 +366,7 @@ final class LmdbNativePackedFtree {
 		final var retainedPrice = quote == null ? null : planned;
 		if (quote == null) {
 			quote = parallelQuote(serial, input, row, capacity, groups,
-					LmdbNativePackedMorsels.usesSharedAggregateStore(aggregates), aggregates.length);
+					LmdbNativePackedMorsels.usesSharedAggregateStore(groups, aggregates), aggregates.length);
 		} else {
 			LmdbPhysicalExecutionReceipt.recordBoundPlanningOffer(owner.physicalGroup, AGGREGATE_PARALLEL);
 		}
@@ -7608,7 +7609,7 @@ final class LmdbNativePackedFtree {
 							.reserve(128L + 24L * plan.nodes.length, null)
 					: null;
 			if (orderedOccurrences && replayMemory == null) {
-				throw new QueryEvaluationException("Query memory limit cannot retain ordered packed cursor state");
+				throw new KernelRuntime.AllocationDeniedException();
 			}
 			try {
 				this.nodeRepeats = orderedOccurrences ? new long[plan.nodes.length] : null;

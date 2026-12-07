@@ -28,6 +28,7 @@ import java.lang.management.ThreadInfo;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -61,6 +62,81 @@ class ValueStoreTermBackgroundTest {
 	private static final String TARGET = "spoc,cspo,posc,opsc";
 	@TempDir(cleanup = CleanupMode.NEVER)
 	Path directory;
+
+	@Test
+	void idleReaderCloseDoesNotWaitForTermMaintenanceMonitor() throws Exception {
+		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory.toFile(), new LmdbStoreConfig());
+		seed(properties, 1);
+		CountDownLatch checkingStatus = new CountDownLatch(1);
+		CountDownLatch releaseStatus = new CountDownLatch(1);
+		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(), properties,
+				new LmdbStoreConfig().setTripleTermIndexes("spoc,cspo").setValueDBSize(32L * 1024 * 1024)) {
+			@Override
+			String indexRebuildStatus() {
+				checkingStatus.countDown();
+				await(releaseStatus);
+				return super.indexRebuildStatus();
+			}
+		}; var reader = store.getTxnManager().createReadTxnUntracked()) {
+			store.startIndexRebuildAfterStoreInitialization();
+			CompletableFuture<Boolean> idle = new CompletableFuture<>();
+			Thread waiter = new Thread(() -> {
+				try {
+					idle.complete(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
+				} catch (Exception failure) {
+					idle.completeExceptionally(failure);
+				}
+			});
+			waiter.start();
+			CountDownLatch closed = new CountDownLatch(1);
+			Thread closer = new Thread(() -> {
+				reader.close();
+				closed.countDown();
+			});
+			try {
+				assertTrue(checkingStatus.await(10L, TimeUnit.SECONDS));
+				closer.start();
+				assertTrue(closed.await(10L, TimeUnit.SECONDS),
+						"an idle reader close must not acquire the term maintenance monitor");
+			} finally {
+				releaseStatus.countDown();
+				assertTrue(closer.join(Duration.ofSeconds(10)));
+				assertTrue(waiter.join(Duration.ofSeconds(10)));
+			}
+			assertTrue(idle.get(10L, TimeUnit.SECONDS));
+		}
+	}
+
+	@Test
+	void lastOldReaderCanCloseBeforeCleanupWaits() throws Exception {
+		StoreProperties properties = LmdbOwningTestStoreMetadata.open(directory.toFile(), new LmdbStoreConfig());
+		seed(properties, 30);
+		try (ClosingValueStore initial = open(properties, "spoc,cspo,posc")) {
+			initial.startIndexRebuildAfterStoreInitialization();
+			assertTrue(initial.awaitIndexRebuild(20L, TimeUnit.SECONDS), initial.indexRebuildStatus());
+		}
+		CountDownLatch waitingForOldReader = new CountDownLatch(1);
+		CountDownLatch releaseCleanup = new CountDownLatch(1);
+		try (ClosingValueStore store = open(properties, "spoc,cspo,ospc");
+				var old = store.getTxnManager().createReadTxnUntracked()) {
+			assertEquals(30, termCount(store, old));
+			store.setTermIndexMaintenanceObserver(phase -> {
+				if (phase.equals("cleanup-readers") && waitingForOldReader.getCount() != 0L) {
+					waitingForOldReader.countDown();
+					await(releaseCleanup);
+				}
+			});
+			store.startIndexRebuildAfterStoreInitialization();
+			try {
+				assertTrue(waitingForOldReader.await(10L, TimeUnit.SECONDS));
+				old.close();
+			} finally {
+				releaseCleanup.countDown();
+			}
+			assertTrue(store.awaitIndexRebuild(10L, TimeUnit.SECONDS), store.indexRebuildStatus());
+			assertEquals(30, termCount(store));
+		}
+	}
 
 	@Test
 	void propertySaveDoesNotBlockOrLoseRealTermIndexPublication() throws Exception {
@@ -805,7 +881,7 @@ class ValueStoreTermBackgroundTest {
 		}
 	}
 
-	private static final class ClosingValueStore extends ValueStore implements AutoCloseable {
+	private static class ClosingValueStore extends ValueStore implements AutoCloseable {
 		ClosingValueStore(File directory, StoreProperties properties, LmdbStoreConfig config) throws IOException {
 			super(directory, properties, config);
 		}

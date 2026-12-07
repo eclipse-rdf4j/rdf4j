@@ -14,10 +14,13 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 import java.util.List;
 import java.util.Objects;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+
 /**
  * Structural restriction rule applied to one prepared scope. The child slot transfer stores a target slot for each
  * source slot, where -1 denotes a residual (or inapplicable) key.
  */
+@InternalUseOnly
 public record RestrictionBlueprint(String certificate, Realization realization, Demand demand,
 		List<List<Integer>> childSlotTransfers) {
 	public enum Realization {

@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -71,6 +72,42 @@ final class NativeExecutionContext implements AutoCloseable {
 	private static final WorkerContext NO_WORKER_CONTEXT = new WorkerContext(null, null);
 	private static final QueryExecutionContext.Activation NO_WORKER_ACTIVATION = () -> {
 	};
+
+	private static final ThreadLocal<SpillScope> SPILL_SCOPE = new ThreadLocal<>();
+
+	/** Forbids aggregate spill I/O on the current thread until the scope closes. */
+	static SpillScope refuseAggregateSpill() {
+		SpillScope scope = new SpillScope(SPILL_SCOPE.get());
+		SPILL_SCOPE.set(scope);
+		return scope;
+	}
+
+	static void checkAggregateSpillAllowed() {
+		if (SPILL_SCOPE.get() != null) {
+			throw new KernelRuntime.AllocationDeniedException();
+		}
+	}
+
+	static final class SpillScope implements AutoCloseable {
+		private final SpillScope previous;
+
+		private SpillScope(SpillScope previous) {
+			this.previous = previous;
+		}
+
+		@Override
+		public void close() {
+			if (SPILL_SCOPE.get() != this) {
+				throw new IllegalStateException(
+						"Aggregate spill scopes must close in order on their owning thread");
+			}
+			if (previous == null) {
+				SPILL_SCOPE.remove();
+			} else {
+				SPILL_SCOPE.set(previous);
+			}
+		}
+	}
 
 	/** Captures ownership before dispatch; capture holds no worker resources if submission is rejected. */
 	static WorkerContext captureWorkerContext() {
@@ -604,6 +641,9 @@ final class NativeExecutionContext implements AutoCloseable {
 	private final Object runtimeValuesLock = new Object();
 	/** One admission budget across the separately owned runtime-ID spaces of nested native roots. */
 	private volatile NativeRuntimeValueTable.Budget runtimeValueBudget;
+	private final boolean memoryOnlyRuntimeValues;
+	/** A private catalog without a query context borrows the calling operator's ledger. */
+	private final LmdbQueryMemoryManager.QueryLedger runtimeValueLedger;
 	private final LmdbNativeQueryMemoryScope memoryScope = new LmdbNativeQueryMemoryScope();
 	/** Query-scoped representatives (notably NOW), shared by nested native catalogs of this evaluation. */
 	private final ConcurrentHashMap<RdfTermKey, Value> queryScopedValues = new ConcurrentHashMap<>();
@@ -912,6 +952,11 @@ final class NativeExecutionContext implements AutoCloseable {
 	}
 
 	NativeExecutionContext(QueryExecutionPolicy policy) {
+		this(policy, false, null);
+	}
+
+	private NativeExecutionContext(QueryExecutionPolicy policy, boolean memoryOnlyRuntimeValues,
+			LmdbQueryMemoryManager.QueryLedger runtimeValueLedger) {
 		this.filterEvaluationThread = Thread.currentThread();
 		this.queryScopeOwner = this;
 		this.cancellation = new NativeCancellationToken();
@@ -919,19 +964,39 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.termOwner = this;
 		this.queryExecutionPolicy = policy;
 		this.valueResolutionCacheEnabled = !"false".equalsIgnoreCase(System.getProperty(NativeValueResolver.PROPERTY));
+		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
+		this.runtimeValueLedger = runtimeValueLedger;
 	}
 
 	NativeExecutionContext(NativeExecutionContext parent) {
+		this(parent, false);
+	}
+
+	private NativeExecutionContext(NativeExecutionContext parent, boolean memoryOnlyRuntimeValues) {
 		this.queryScopeOwner = parent.queryScopeOwner;
 		this.cancellation = new NativeCancellationToken(parent.cancellation);
 		this.queryFrameOwner = parent.queryFrameOwner;
 		this.termOwner = this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
+		this.memoryOnlyRuntimeValues = memoryOnlyRuntimeValues;
+		this.runtimeValueLedger = null;
+	}
+
+	/** Creates an independent ID space for an operator that declines if its catalog needs to spill. */
+	static NativeExecutionContext memoryOnlyRuntimeValues(NativeExecutionContext parent,
+			LmdbQueryMemoryManager.QueryLedger ledger) {
+		return parent == null
+				? new NativeExecutionContext(QueryExecutionPolicy.DEFAULT, true, Objects.requireNonNull(ledger))
+				: new NativeExecutionContext(parent, true);
 	}
 
 	NativeCancellationToken cancellation() {
 		return cancellation;
+	}
+
+	boolean ownsQueryMemory() {
+		return queryScopeOwner == this;
 	}
 
 	LmdbNativeQueryMemoryScope memoryScope() {
@@ -953,6 +1018,8 @@ final class NativeExecutionContext implements AutoCloseable {
 		this.termOwner = shareTermSpace ? parent.termOwner : this;
 		this.queryExecutionPolicy = parent.queryExecutionPolicy;
 		this.valueResolutionCacheEnabled = parent.valueResolutionCacheEnabled;
+		this.memoryOnlyRuntimeValues = false;
+		this.runtimeValueLedger = null;
 		this.queryBase = NativeEntryBindings.snapshot(input);
 	}
 
@@ -1356,7 +1423,7 @@ final class NativeExecutionContext implements AutoCloseable {
 				table = runtimeValues;
 				if (table == null) {
 					runtimeValues = table = new NativeRuntimeValueTable(nextId, runtimeValueBudget(), cancellation,
-							this::authoritativeQueryScopedValue);
+							this::authoritativeQueryScopedValue, memoryOnlyRuntimeValues);
 				}
 			}
 		}
@@ -1372,7 +1439,8 @@ final class NativeExecutionContext implements AutoCloseable {
 			synchronized (runtimeValuesLock) {
 				budget = runtimeValueBudget;
 				if (budget == null) {
-					runtimeValueBudget = budget = NativeRuntimeValueTable.Budget.configured(memoryLedger());
+					runtimeValueBudget = budget = NativeRuntimeValueTable.Budget
+							.configured(runtimeValueLedger == null ? memoryLedger() : runtimeValueLedger);
 				}
 			}
 		}

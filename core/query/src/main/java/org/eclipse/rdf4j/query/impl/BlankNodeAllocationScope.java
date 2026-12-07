@@ -185,7 +185,7 @@ public final class BlankNodeAllocationScope {
 	}
 
 	/** Stores original fixed roles only while the exact optimized local structure remains unchanged. */
-	public synchronized void rememberReferenceSnapshot(Object root, Set<String> ids, List<IdentityStamp> structure) {
+	private synchronized void rememberReferenceSnapshot(Object root, Set<String> ids, List<IdentityStamp> structure) {
 		rememberReferenceSnapshot(root, ids, ids, structure);
 	}
 

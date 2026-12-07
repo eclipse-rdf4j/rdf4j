@@ -80,6 +80,7 @@ import org.eclipse.rdf4j.query.algebra.ProjectionElemList;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
 import org.eclipse.rdf4j.query.algebra.Service;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
@@ -101,6 +102,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnLookup;
 
 /**
  * Invocation-local binding and scope facts shared by the standard query optimizers.
@@ -1642,10 +1644,12 @@ public final class QueryAlgebraBindingAnalysis {
 		// Count observed non-null cells once. Only columns covering every row are guaranteed by VALUES.
 		Map<String, AssignmentColumn> columns = new HashMap<>();
 		long rows = 0;
+		var lookup = new ColumnLookup();
 		for (BindingSet row : assignment.getBindingSets()) {
 			rows++;
+			lookup.select(row);
 			for (String name : row.getBindingNames()) {
-				Value value = row.getValue(name);
+				Value value = lookup.getValue(name);
 				if (value != null) {
 					AssignmentColumn column = columns.computeIfAbsent(name, ignored -> new AssignmentColumn(value));
 					if (column.rows != 0 && !column.varying) {
@@ -1777,26 +1781,35 @@ public final class QueryAlgebraBindingAnalysis {
 		Set<String> guaranteed = new HashSet<>(child.guaranteedOutputs);
 		Map<String, Value> fixed = new HashMap<>(child.fixedValues);
 		Map<String, Set<ValueKind>> kinds = new HashMap<>(child.valueKinds);
-		applyFilterFacts(condition, child.possibleOutputs, guaranteed, fixed, kinds);
+		applyFilterFacts(condition, child.possibleOutputs, guaranteed, fixed, kinds, input);
 		return OutputFacts.known(child.possibleOutputs, guaranteed, fixed, kinds, input, true,
 				child.retainedInputNames).withOverwrittenInputs(child.overwrittenInputNames);
 	}
 
-	/** Whether {@link #applyFilterFacts} can change anything for this condition: only BOUND and the type tests do. */
+	/**
+	 * Whether {@link #applyFilterFacts} can change anything for this condition: BOUND, exact term equality and type
+	 * tests can.
+	 */
 	private static boolean mayAddFilterFacts(ValueExpr expression) {
 		if (expression instanceof And and) {
 			return mayAddFilterFacts(and.getLeftArg()) || mayAddFilterFacts(and.getRightArg());
 		}
-		return expression instanceof Bound || expression instanceof IsBNode || expression instanceof IsLiteral
-				|| expression instanceof IsNumeric || expression instanceof IsResource || expression instanceof IsTriple
+		return expression instanceof Bound || expression instanceof SameTerm || expression instanceof IsBNode
+				|| expression instanceof IsLiteral || expression instanceof IsNumeric
+				|| expression instanceof IsResource || expression instanceof IsTriple
 				|| expression instanceof IsURI;
 	}
 
 	private void applyFilterFacts(ValueExpr expression, Set<String> possible, Set<String> guaranteed,
-			Map<String, Value> fixed, Map<String, Set<ValueKind>> kinds) {
+			Map<String, Value> fixed, Map<String, Set<ValueKind>> kinds, ReadOnlyContext input) {
 		if (expression instanceof And and) {
-			applyFilterFacts(and.getLeftArg(), possible, guaranteed, fixed, kinds);
-			applyFilterFacts(and.getRightArg(), possible, guaranteed, fixed, kinds);
+			applyFilterFacts(and.getLeftArg(), possible, guaranteed, fixed, kinds, input);
+			applyFilterFacts(and.getRightArg(), possible, guaranteed, fixed, kinds, input);
+			return;
+		}
+		if (expression instanceof SameTerm same) {
+			applySameTermFact(same.getLeftArg(), same.getRightArg(), possible, guaranteed, fixed, kinds, input);
+			applySameTermFact(same.getRightArg(), same.getLeftArg(), possible, guaranteed, fixed, kinds, input);
 			return;
 		}
 		if (expression instanceof Bound bound && bound.getArg() instanceof Var var && !var.hasValue()
@@ -1818,6 +1831,32 @@ public final class QueryAlgebraBindingAnalysis {
 				case IsURI ignored -> Set.of(ValueKind.IRI);
 				default -> Set.of();
 				});
+			}
+		}
+	}
+
+	private void applySameTermFact(ValueExpr operand, ValueExpr other, Set<String> possible,
+			Set<String> guaranteed, Map<String, Value> fixed, Map<String, Set<ValueKind>> kinds,
+			ReadOnlyContext input) {
+		if (!(operand instanceof Var variable) || variable.hasValue() || variable.isConstant()
+				|| !possible.contains(variable.getName())) {
+			return;
+		}
+		// A successful sameTerm must have evaluated both operands to RDF terms.
+		String name = variable.getName();
+		if (!guaranteed.contains(name) && (!input.bindingDomainKnown() || input.maybeBoundNames().contains(name))) {
+			// A scoped FILTER can read an invocation parameter without exporting it on the original row.
+			return;
+		}
+		guaranteed.add(name);
+		Value term = other instanceof ValueConstant literal ? literal.getValue()
+				: other instanceof Var v && v.isConstant() ? v.getValue() : null;
+		if (term != null) {
+			kinds.put(name, Set.of(valueKind(term)));
+			// Equal blank nodes and triple terms can have different representatives. Matching language tags can
+			// also differ in spelling.
+			if (term.isIRI() || term instanceof Literal literal && literal.getLanguage().isEmpty()) {
+				fixed.putIfAbsent(name, term);
 			}
 		}
 	}
@@ -2076,7 +2115,15 @@ public final class QueryAlgebraBindingAnalysis {
 				fixed.put(name, inputValue);
 			}
 		}
-		return OutputFacts.known(possible, guaranteed, fixed, kindsFromValues(fixed), input, true);
+		OutputFacts facts = OutputFacts.known(possible, guaranteed, fixed, kindsFromValues(fixed), input, true);
+		// Statement evaluation writes optimizer-assigned public variables back into each result row.
+		Set<String> assigned = new HashSet<>();
+		for (Var var : vars) {
+			if (var != null && var.hasValue() && !var.isConstant() && var.getName() != null) {
+				assigned.add(var.getName());
+			}
+		}
+		return assigned.isEmpty() ? facts : facts.withOverwrittenInputs(assigned);
 	}
 
 	private Set<String> variableNames(Iterable<Var> vars) {
@@ -2243,7 +2290,10 @@ public final class QueryAlgebraBindingAnalysis {
 			if (leftValue == null) {
 				continue;
 			}
-			if (!right.canProduceRows || !right.possibleOutputs.contains(name)) {
+			if (!right.overwrittenInputNames.contains(name) || !right.canProduceRows
+					|| !right.possibleOutputs.contains(name)) {
+				// A compatible OPTIONAL match retains the left term, as does its unmatched fallback. An
+				// RDF4J extension or projection that assigns the same name needs its own agreement proof.
 				result.put(name, leftValue);
 				continue;
 			}
@@ -2378,6 +2428,40 @@ public final class QueryAlgebraBindingAnalysis {
 			}
 		}
 		return result;
+	}
+
+	/**
+	 * Fixed values can be substituted into expressions. RDF term equality alone cannot prove that every occurrence
+	 * supplies the same spelling to LANG.
+	 */
+	private static boolean sameFixedValue(Value left, Value right) {
+		return left == right || left != null && right != null && left.equals(right)
+				&& sameLanguageTagSpelling(left, right);
+	}
+
+	private static boolean sameLanguageTagSpelling(Value left, Value right) {
+		if (left == right) {
+			return true;
+		}
+		if (left instanceof Literal leftLiteral && right instanceof Literal rightLiteral) {
+			return leftLiteral.getLanguage().equals(rightLiteral.getLanguage());
+		}
+		if (left instanceof TripleTerm leftTriple && right instanceof TripleTerm rightTriple) {
+			return sameLanguageTagSpelling(leftTriple.getSubject(), rightTriple.getSubject())
+					&& sameLanguageTagSpelling(leftTriple.getObject(), rightTriple.getObject());
+		}
+		return true;
+	}
+
+	/** Whether a term contains a literal whose tag spelling RDF equality does not guarantee. */
+	@InternalUseOnly
+	public static boolean containsLanguageTaggedLiteral(Value value) {
+		if (value instanceof Literal literal) {
+			return literal.getLanguage().isPresent();
+		}
+		return value instanceof TripleTerm triple
+				&& (containsLanguageTaggedLiteral(triple.getSubject())
+						|| containsLanguageTaggedLiteral(triple.getObject()));
 	}
 
 	private Map<String, Set<ValueKind>> joinKinds(OutputFacts left, OutputFacts right, Set<String> guaranteed) {

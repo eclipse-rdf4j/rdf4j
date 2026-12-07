@@ -48,7 +48,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.InterruptingTimeLimit;
@@ -375,16 +374,12 @@ class LmdbValueResolutionScopeTest {
 					assertTrue(scope.isOpen());
 				}
 			});
-			Field field = ValueStore.class.getDeclaredField("associationGate");
-			field.setAccessible(true);
-			ReentrantReadWriteLock gate = (ReentrantReadWriteLock) field.get(store);
 			long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
 			try {
-				while ((openingThread.get() == null || !gate.hasQueuedThread(openingThread.get()))
-						&& System.nanoTime() < limit) {
+				while (!waitingForAssociationGate(openingThread.get()) && System.nanoTime() < limit) {
 					Thread.onSpinWait();
 				}
-				assertTrue(openingThread.get() != null && gate.hasQueuedThread(openingThread.get()),
+				assertTrue(waitingForAssociationGate(openingThread.get()),
 						"scope admission must be waiting at the writer's association gate");
 			} finally {
 				releaseCommit.countDown();
@@ -392,6 +387,18 @@ class LmdbValueResolutionScopeTest {
 			writer.get(10, TimeUnit.SECONDS);
 			opener.get(10, TimeUnit.SECONDS);
 		}
+	}
+
+	private static boolean waitingForAssociationGate(Thread thread) {
+		if (thread == null || thread.getState() != Thread.State.WAITING) {
+			return false;
+		}
+		for (StackTraceElement frame : thread.getStackTrace()) {
+			if (frame.getClassName().equals(ValueAssociationGate.class.getName())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/**

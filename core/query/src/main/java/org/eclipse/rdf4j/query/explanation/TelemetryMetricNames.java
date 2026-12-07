@@ -67,7 +67,11 @@ public final class TelemetryMetricNames {
 	public static final String OVERLAP_ROWS_ACTUAL = "overlapRowsActual";
 
 	public static final String INDEX_LOOKUP_COUNT_ACTUAL = "indexLookupCountActual";
+	/** Number of statement lookup attempts with an executed index witness. */
+	public static final String INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL = "indexLookupWithIndexCountActual";
 	public static final String INDEX_HIT_RATE_ACTUAL = "indexHitRateActual";
+	/** Smallest number of leading fields supplied to an observed statement index lookup. */
+	public static final String MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL = "minIndexLookupBoundPrefixLengthActual";
 	public static final String INDEX_NAME = "indexName";
 	public static final String INDEX_NAMES = "indexNames";
 	public static final String DISTINCT_CURSOR_SKIP_COUNT_ACTUAL = "distinctCursorSkipCountActual";

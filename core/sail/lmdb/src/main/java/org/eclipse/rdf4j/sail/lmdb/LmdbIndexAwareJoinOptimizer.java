@@ -49,6 +49,10 @@ class LmdbIndexAwareJoinOptimizer extends QueryJoinOptimizer {
 	}
 
 	protected class IndexAwareJoinVisitor extends JoinVisitor {
+		@Override
+		protected boolean supportsScopeAwareJoinOrdering() {
+			return getClass() == IndexAwareJoinVisitor.class;
+		}
 
 		/**
 		 * The base cost of a statement pattern is discounted for every variable that is already bound: it assumes a

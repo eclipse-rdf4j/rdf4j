@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * Process-wide byte accounting for query-owned native structures. Each cursor owns a {@link QueryLedger}; closing that
@@ -29,6 +30,7 @@ public final class LmdbQueryMemoryManager {
 	public static final String PER_QUERY_MAX_BYTES_PROPERTY = "rdf4j.lmdb.queryMemory.perQueryMaxBytes";
 
 	private static final long ONE_GIBIBYTE = 1L << 30;
+	private static final long COMPLETED_RESULT_OVERFLOW_BYTES = 64L << 20;
 
 	private final long maxBytes;
 	private final long perQueryMaxBytes;
@@ -99,7 +101,7 @@ public final class LmdbQueryMemoryManager {
 				// Keep the admission decision tied to an open requester at the success boundary.
 				return !query.closed && (excluded == null || !excluded.closed);
 			}
-			boolean queryLimitExceeded = additionalBytes > perQueryMaxBytes - query.usedBytes;
+			boolean queryLimitExceeded = additionalBytes > perQueryMaxBytes - query.regularUsedBytes();
 			Reservation candidate = oldestReclaimable(queryLimitExceeded ? query : null, excluded);
 			if (candidate == null) {
 				return false;
@@ -115,7 +117,7 @@ public final class LmdbQueryMemoryManager {
 
 	private boolean fits(QueryLedger query, long additionalBytes) {
 		return additionalBytes <= maxBytes - usedBytes
-				&& additionalBytes <= perQueryMaxBytes - query.usedBytes;
+				&& additionalBytes <= perQueryMaxBytes - query.regularUsedBytes();
 	}
 
 	private Reservation oldestReclaimable(QueryLedger requiredOwner, Reservation excluded) {
@@ -129,10 +131,25 @@ public final class LmdbQueryMemoryManager {
 		return null;
 	}
 
-	private void account(QueryLedger query, long bytes) {
-		usedBytes += bytes;
-		query.usedBytes += bytes;
+	private void account(QueryLedger query, long bytes, long overflowBytes) {
+		long newUsedBytes = Math.addExact(usedBytes, bytes);
+		long newQueryUsedBytes = Math.addExact(query.usedBytes, bytes);
+		long newOverflowUsedBytes = Math.addExact(query.overflowUsedBytes, overflowBytes);
+
+		usedBytes = newUsedBytes;
+		query.usedBytes = newQueryUsedBytes;
+		query.overflowUsedBytes = newOverflowUsedBytes;
 		peakUsedBytes = Math.max(peakUsedBytes, usedBytes);
+	}
+
+	/** Returns the overflow charge, or -1 when either limit refuses the request. */
+	private long completedResultOverflow(QueryLedger query, long bytes) {
+		if (bytes > maxBytes - usedBytes) {
+			return -1L;
+		}
+		long regularBytes = Math.min(bytes, perQueryMaxBytes - query.regularUsedBytes());
+		long overflowBytes = bytes - regularBytes;
+		return overflowBytes <= COMPLETED_RESULT_OVERFLOW_BYTES - query.overflowUsedBytes ? overflowBytes : -1L;
 	}
 
 	private void touch(Reservation reservation) {
@@ -171,11 +188,18 @@ public final class LmdbQueryMemoryManager {
 
 		private final Set<Reservation> reservations = new LinkedHashSet<>();
 		private long usedBytes;
+		private long overflowUsedBytes;
 		private boolean closed;
 
 		/** One aggregate owner's lifecycle is serialized by the same authority as its byte claims. */
 		public AggregateReservation openAggregateReservation() {
-			return new AggregateReservation(this);
+			return new AggregateReservation(this, false);
+		}
+
+		/** An aggregate owner whose claims use the completed-result allowance and never reclaim other reservations. */
+		@InternalUseOnly
+		public AggregateReservation openCompletedResultAggregateReservation() {
+			return new AggregateReservation(this, true);
 		}
 
 		public Reservation reserve(long bytes, Reclaimable reclaimable) {
@@ -192,8 +216,32 @@ public final class LmdbQueryMemoryManager {
 				}
 				Reservation reservation = new Reservation(this, bytes, reclaimable);
 				reservations.add(reservation);
-				account(this, bytes);
+				account(this, bytes, 0L);
 				touch(reservation);
+				return reservation;
+			}
+		}
+
+		/**
+		 * Reserves memory for a fully completed query result. It may use the shared per-query overflow allowance after
+		 * this query's regular budget is consumed. This path never reclaims another reservation.
+		 */
+		@InternalUseOnly
+		public Reservation reserveCompletedResult(long bytes) {
+			if (bytes < 0L) {
+				throw new IllegalArgumentException("Reservation size must not be negative");
+			}
+			synchronized (LmdbQueryMemoryManager.this) {
+				if (closed) {
+					return null;
+				}
+				long resultOverflow = completedResultOverflow(this, bytes);
+				if (resultOverflow < 0L) {
+					return null;
+				}
+				Reservation reservation = new Reservation(this, bytes, resultOverflow, true, null);
+				reservations.add(reservation);
+				account(this, bytes, resultOverflow);
 				return reservation;
 			}
 		}
@@ -202,6 +250,18 @@ public final class LmdbQueryMemoryManager {
 			synchronized (LmdbQueryMemoryManager.this) {
 				return usedBytes;
 			}
+		}
+
+		/** The remaining capacity available to ordinary query-memory reservations. */
+		@InternalUseOnly
+		public long regularRemainingBytes() {
+			synchronized (LmdbQueryMemoryManager.this) {
+				return perQueryMaxBytes - regularUsedBytes();
+			}
+		}
+
+		private long regularUsedBytes() {
+			return usedBytes - overflowUsedBytes;
 		}
 
 		public long maxBytes() {
@@ -230,11 +290,13 @@ public final class LmdbQueryMemoryManager {
 	@Experimental
 	public final class AggregateReservation implements AutoCloseable {
 		private final QueryLedger owner;
+		private final boolean completedResult;
 		private Reservation reservation;
 		private boolean closed;
 
-		private AggregateReservation(QueryLedger owner) {
+		private AggregateReservation(QueryLedger owner, boolean completedResult) {
 			this.owner = owner;
+			this.completedResult = completedResult;
 		}
 
 		public boolean tryReserve(long bytes) {
@@ -252,7 +314,7 @@ public final class LmdbQueryMemoryManager {
 				if (claim == null) {
 					// A zero-byte anchor gives every fallible growth one stable identity. Reentrant owner
 					// close retires that anchor, so the existing post-reclaimer growth fence rejects it.
-					claim = owner.reserve(0L, null);
+					claim = completedResult ? owner.reserveCompletedResult(0L) : owner.reserve(0L, null);
 					if (claim == null) {
 						return false;
 					}
@@ -303,13 +365,22 @@ public final class LmdbQueryMemoryManager {
 	public final class Reservation implements AutoCloseable {
 
 		private final QueryLedger owner;
+		private final boolean completedResult;
 		private Reclaimable reclaimable;
 		private long bytes;
+		private long overflowBytes;
 		private boolean closed;
 
 		private Reservation(QueryLedger owner, long bytes, Reclaimable reclaimable) {
+			this(owner, bytes, 0L, false, reclaimable);
+		}
+
+		private Reservation(QueryLedger owner, long bytes, long overflowBytes, boolean completedResult,
+				Reclaimable reclaimable) {
 			this.owner = owner;
 			this.bytes = bytes;
+			this.overflowBytes = overflowBytes;
+			this.completedResult = completedResult;
 			this.reclaimable = reclaimable;
 		}
 
@@ -318,15 +389,31 @@ public final class LmdbQueryMemoryManager {
 				throw new IllegalArgumentException("Growth size must not be negative");
 			}
 			synchronized (LmdbQueryMemoryManager.this) {
-				if (closed || owner.closed || !makeRoom(owner, additionalBytes, this)) {
-					return false;
-				}
-				// Reclaimers can close this reservation or its owner before makeRoom returns.
 				if (closed || owner.closed) {
 					return false;
 				}
-				bytes += additionalBytes;
-				account(owner, additionalBytes);
+				if (completedResult) {
+					long resultOverflow = completedResultOverflow(owner, additionalBytes);
+					if (resultOverflow < 0L) {
+						return false;
+					}
+					long newBytes = Math.addExact(bytes, additionalBytes);
+					long newOverflowBytes = Math.addExact(overflowBytes, resultOverflow);
+					account(owner, additionalBytes, resultOverflow);
+					overflowBytes = newOverflowBytes;
+					bytes = newBytes;
+				} else {
+					if (!makeRoom(owner, additionalBytes, this)) {
+						return false;
+					}
+					// Reclaimers can close this reservation or its owner before makeRoom returns.
+					if (closed || owner.closed) {
+						return false;
+					}
+					long newBytes = Math.addExact(bytes, additionalBytes);
+					account(owner, additionalBytes, 0L);
+					bytes = newBytes;
+				}
 				touch(this);
 				return true;
 			}
@@ -371,30 +458,34 @@ public final class LmdbQueryMemoryManager {
 				return;
 			}
 			if (bytes == 0L) {
-				closed = true;
-				reclaimable = null;
-				reclaimableLru.remove(this);
-				owner.reservations.remove(this);
-				return;
+				closeEmpty();
+			} else {
+				releaseBytes(bytes);
 			}
-			releaseBytes(bytes);
 		}
 
 		private void releaseBytes(long releasedBytes) {
 			if (closed || releasedBytes == 0L) {
 				return;
 			}
+			long releasedOverflowBytes = Math.min(releasedBytes, overflowBytes);
+			overflowBytes -= releasedOverflowBytes;
+			owner.overflowUsedBytes -= releasedOverflowBytes;
 			bytes -= releasedBytes;
 			owner.usedBytes -= releasedBytes;
 			usedBytes -= releasedBytes;
 			if (bytes == 0L) {
-				closed = true;
-				reclaimable = null;
-				reclaimableLru.remove(this);
-				owner.reservations.remove(this);
+				closeEmpty();
 			} else {
 				touch(this);
 			}
+		}
+
+		private void closeEmpty() {
+			closed = true;
+			reclaimable = null;
+			reclaimableLru.remove(this);
+			owner.reservations.remove(this);
 		}
 	}
 

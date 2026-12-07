@@ -45,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.GroupElem;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Lang;
 import org.eclipse.rdf4j.query.algebra.Lateral;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.ListMemberOperator;
@@ -78,6 +79,20 @@ import org.junit.jupiter.api.Timeout;
 class LmdbFilterSimplifierOptimizerTest {
 
 	private static final SimpleValueFactory VF = SimpleValueFactory.getInstance();
+
+	@Test
+	void doesNotReplaceAnObservedLanguageTagWithTheFilterAnchor() {
+		Filter filter = new Filter(statementPatternWithPredicate("s", "http://example.com/theme/library/name", "o"),
+				listMemberValues("o", VF.createLiteral("x", "eN"), VF.createLiteral("y", "en")));
+		Extension projection = new Extension(filter, new ExtensionElem(new Lang(Var.of("o")), "tag"));
+		QueryRoot root = new QueryRoot(projection);
+
+		new LmdbFilterSimplifierOptimizer(new FixedFilterPassStatistics(0.50d)).optimize(root, null,
+				EmptyBindingSet.getInstance());
+
+		Filter retained = assertInstanceOf(Filter.class, projection.getArg());
+		assertInstanceOf(StatementPattern.class, retained.getArg());
+	}
 
 	@Test
 	void optimizerHoldsOneStatisticsScopeAcrossFilterAnnotations() {

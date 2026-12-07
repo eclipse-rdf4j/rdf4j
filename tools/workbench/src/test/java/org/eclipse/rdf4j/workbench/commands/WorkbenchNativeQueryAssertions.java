@@ -88,16 +88,20 @@ final class WorkbenchNativeQueryAssertions {
 		boolean pathNode = node.getType().startsWith("ArbitraryLengthPath");
 		Long lookups = node.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL);
 		if (statement && lookups != null && lookups > 0) {
-			String index = node.getStringMetricActual(TelemetryMetricNames.INDEX_NAME);
+			String index = node.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES);
 			if (index == null) {
-				index = node.getStringMetricActual(TelemetryMetricNames.INDEX_NAMES);
+				index = node.getStringMetricActual(TelemetryMetricNames.INDEX_NAME);
 			}
-			boolean restricted = boundIndexPrefix(index, children);
+			Long actualPrefix = node
+					.getLongMetricActual(TelemetryMetricNames.MIN_INDEX_LOOKUP_BOUND_PREFIX_LENGTH_ACTUAL);
+			Long witnessedLookups = node.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_WITH_INDEX_COUNT_ACTUAL);
+			boolean restricted = witnessedLookups == null ? boundIndexPrefix(index, children)
+					: witnessedLookups.equals(lookups) && actualPrefix != null && actualPrefix > 0;
 			if (index != null && !index.isBlank() && restricted) {
 				witnessed.add(node.getType() + ": " + index + " (" + lookups + " bound lookups)");
 			} else {
 				missing.add(node.getType() + ": index=" + index + ", lookups=" + lookups
-						+ ", restricted=" + restricted);
+						+ ", witnessedLookups=" + witnessedLookups + ", restricted=" + restricted);
 			}
 		} else if ((statement || pathNode) && !nativeParent && !nativeHere
 				&& node.getResultSizeActual() != null && node.getResultSizeActual() > 0) {

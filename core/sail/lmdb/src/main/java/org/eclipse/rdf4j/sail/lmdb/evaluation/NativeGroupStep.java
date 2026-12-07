@@ -106,6 +106,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	QueryEvaluationStep genericStep;
 	/** Root-host compiles only: one evaluate() is one query evaluation, so generic fallbacks may prepare per call. */
 	boolean rootEvaluationScoped;
+	boolean terminalResultHandoff;
 	private GenericSubplanDescriptor genericFallbackDescriptor;
 	NativePrimitiveInputSemantics inputSemantics = NativePrimitiveInputSemantics.NONE;
 	LmdbNativeInteriorPlans.Request consumerRequest;
@@ -252,6 +253,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				strictCompare, bindings, prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns,
 				prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate,
 				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
+		iteration.terminalResultHandoff = ownsTerminalResult(evaluation);
 		iteration.typeMatrix = typeMatrix;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
@@ -480,10 +482,11 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		}
 		if (variant != null) {
 			QueryEvaluationContext evaluationContext = evaluationContext(evalSource);
-			CloseableIteration<BindingSet> iteration = new NativeGroupIteration(evalSource, variant.wrap(arg), layout,
+			NativeGroupIteration iteration = new NativeGroupIteration(evalSource, variant.wrap(arg), layout,
 					groupSlots, aggregates,
 					strictCompare, variant.filteredBase, null, null, false, false, null, null, 0L, null,
 					null, havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext);
+			iteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 			return applyScopedHaving(
 					NativeGroupInvocationFrame.rdf(withContextLifetime(iteration, evalSource), bindings, producedNames),
 					evalSource, havingDescriptor);
@@ -495,6 +498,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, prefixRunFilter,
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				originalExpr, forcedExecutionStrategyName(), evaluationContext);
+		nativeIteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 		nativeIteration.typeMatrix = typeMatrix;
 		nativeIteration.consumerRequest = consumerRequest;
 		nativeIteration.alternatives = alternatives;
@@ -502,6 +506,12 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		return applyScopedHaving(
 				NativeGroupInvocationFrame.rdf(withContextLifetime(iteration, evalSource), bindings, producedNames),
 				evalSource, havingDescriptor);
+	}
+
+	private boolean ownsTerminalResult(NativeLmdbQuerySource evaluation) {
+		return terminalResultHandoff && evaluation instanceof SyntheticValueSource synthetic
+				&& synthetic.executionContext() != null && synthetic.executionContext().ownsQueryMemory()
+				&& !SyntheticValueSource.inheritedEvaluation(synthetic);
 	}
 
 	@Override
@@ -731,6 +741,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 final class NativeGroupIteration implements CloseableIteration<BindingSet>, CooperativeCancellation, BufferedIteration {
 	final long diagnosticBoundaryId = NativeAggregateExecutionEvent.nextBoundaryId();
 	private LmdbNativeQueryMemoryScope resultMemoryScope;
+	boolean terminalResultHandoff;
 	private static final Logger logger = LoggerFactory.getLogger(NativeGroupIteration.class);
 
 	static final AtomicLong PRIMITIVE_TUPLE_GROUP_ROWS = new AtomicLong();
@@ -1401,6 +1412,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		iteration.consumerInput = consumerInput == null ? null : consumerInput.borrow(filters);
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
+		iteration.terminalResultHandoff = terminalResultHandoff;
 		return iteration;
 	}
 

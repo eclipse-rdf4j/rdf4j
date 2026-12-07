@@ -47,6 +47,7 @@ public class TripleIndex {
 	private static final int BOUND_MASK_BITS = 4;
 	private static final int BOUND_PATTERN_COUNT = 1 << BOUND_MASK_BITS;
 	private static final StatementOrder[] STATEMENT_ORDERS = StatementOrder.values();
+	private static final int[] INDEX_ORDER = { 0, 1, 2, 3 };
 	private static final ConcurrentMap<String, IndexKeyWriters.KeyWriter> STATIC_KEY_WRITERS = new ConcurrentHashMap<>();
 
 	// triples are represented by 4 varints for subject, predicate, object and context
@@ -576,11 +577,27 @@ public class TripleIndex {
 			keyValues[i] = Varint.readUnsigned(fieldAddress, firstByte);
 			offset += Varint.firstToLength(firstByte);
 		}
+		return skipTargetFromValues(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext, keyValues,
+				INDEX_ORDER, targetQuad);
+	}
+
+	/**
+	 * Uses the prefix already decoded by the stock matcher. It populated every field through the first mismatch before
+	 * reporting KEY_FILTERED. Carry never moves past that mismatch, and later fields come from the bindings.
+	 */
+	int skipTargetFromDecoded(int rangePrefixLength, long matchSubj, long matchPred, long matchObj, long matchContext,
+			long[] decodedQuad, long[] targetQuad) {
+		return skipTargetFromValues(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext, decodedQuad,
+				indexMap, targetQuad);
+	}
+
+	private int skipTargetFromValues(int rangePrefixLength, long matchSubj, long matchPred, long matchObj,
+			long matchContext, long[] keyValues, int[] valueOrder, long[] targetQuad) {
 		int pos = -1;
 		long expectedAtPos = -1;
 		for (int i = rangePrefixLength; i < indexMap.length; i++) {
 			long expected = expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext);
-			if (expected != -1 && keyValues[i] != expected) {
+			if (expected != -1 && keyValues[valueOrder[i]] != expected) {
 				pos = i;
 				expectedAtPos = expected;
 				break;
@@ -591,7 +608,7 @@ public class TripleIndex {
 		}
 		int carry = pos;
 		// ids are unsigned varints compared bytewise by LMDB: all ordering here must be unsigned
-		if (Long.compareUnsigned(keyValues[pos], expectedAtPos) > 0) {
+		if (Long.compareUnsigned(keyValues[valueOrder[pos]], expectedAtPos) > 0) {
 			carry = -1;
 			for (int i = pos - 1; i >= rangePrefixLength; i--) {
 				if (expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext) == -1) {
@@ -604,7 +621,7 @@ public class TripleIndex {
 				// from here on: no later key in this range can match
 				return SKIP_EXHAUSTED;
 			}
-			if (keyValues[carry] == -1L) {
+			if (keyValues[valueOrder[carry]] == -1L) {
 				// unsigned max cannot be incremented
 				return SKIP_NONE;
 			}
@@ -612,9 +629,9 @@ public class TripleIndex {
 		for (int i = 0; i < indexMap.length; i++) {
 			long value;
 			if (i < carry) {
-				value = keyValues[i];
+				value = keyValues[valueOrder[i]];
 			} else if (i == carry) {
-				value = carry == pos ? expectedAtPos : keyValues[carry] + 1;
+				value = carry == pos ? expectedAtPos : keyValues[valueOrder[carry]] + 1;
 			} else {
 				long expected = expectedValue(indexMap[i], matchSubj, matchPred, matchObj, matchContext);
 				value = expected != -1 ? expected : 0L;

@@ -104,12 +104,19 @@ public final class KernelRuntime {
 		/** Legacy unbounded callers have no manager state; a volatile terminal bit is sufficient. */
 		private volatile boolean closed;
 
-		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger) {
-			managed = ledger == null ? null : ledger.openAggregateReservation();
+		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult) {
+			managed = ledger == null ? null
+					: completedResult ? ledger.openCompletedResultAggregateReservation()
+							: ledger.openAggregateReservation();
 		}
 
 		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger);
+			return new AggregateMemory(ledger, false);
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forCompletedResult(LmdbQueryMemoryManager.QueryLedger ledger) {
+			return new AggregateMemory(ledger, true);
 		}
 
 		@Override

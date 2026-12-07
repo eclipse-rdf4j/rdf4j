@@ -32,6 +32,12 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.SameTerm;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
+import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.OutputFacts;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ValueKind;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
@@ -110,6 +116,26 @@ class QueryAlgebraBindingAnalysisValuesTest {
 	}
 
 	@Test
+	void sameTermDoesNotSupplyLanguageSpelling() {
+		Value term = VF.createLiteral("x", "EN");
+		Value constant = VF.createLiteral("x", "eN");
+		StatementPattern scan = new StatementPattern(Var.of("s"), Var.of("p"), Var.of("label"));
+		OutputFacts scanFacts = analyze(new Filter(scan, new SameTerm(Var.of("label"), new ValueConstant(constant))));
+		assertThat(scanFacts.guaranteedOutputs()).contains("label");
+		assertThat(scanFacts.valueKinds()).containsEntry("label", Set.of(ValueKind.LITERAL));
+		assertThat(scanFacts.fixedValues()).doesNotContainKey("label");
+
+		MapBindingSet row = new MapBindingSet();
+		row.addBinding("label", term);
+		BindingSetAssignment values = new BindingSetAssignment();
+		values.setBindingSets(List.of(row));
+		OutputFacts valueFacts = analyze(
+				new Filter(values, new SameTerm(new ValueConstant(constant), Var.of("label"))));
+		assertThat(valueFacts.valueKinds()).containsEntry("label", Set.of(ValueKind.LITERAL));
+		assertThat(valueFacts.fixedValues().get("label")).isSameAs(term);
+	}
+
+	@Test
 	void readsRowsInOrderWithoutInvokingApplicationDefinedEquality() {
 		List<String> seen = new ArrayList<>();
 		Value first = new SimpleLiteral("first") {
@@ -165,7 +191,7 @@ class QueryAlgebraBindingAnalysisValuesTest {
 		assertThat(facts.valueKinds()).isEqualTo(kinds);
 	}
 
-	private static OutputFacts analyze(BindingSetAssignment input) {
+	private static OutputFacts analyze(TupleExpr input) {
 		return QueryAlgebraBindingAnalysis.withGuaranteedInputNames(input, Set.of()).outputFacts(input);
 	}
 

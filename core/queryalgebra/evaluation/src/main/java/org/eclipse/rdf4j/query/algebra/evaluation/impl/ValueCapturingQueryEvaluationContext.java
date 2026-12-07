@@ -54,9 +54,13 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 		this.capturer = capturer;
 		IndexedLayout layout = delegate.indexedBindingLayout();
 		OwnedValueCapturer owned = capturer instanceof OwnedValueCapturer ownership ? ownership : null;
-		this.indexedLayout = layout == null ? null
-				: layout.withCapture(value -> captureValue(value, owned),
-						owned == null ? null : owned::replayOwnershipToken);
+		if (layout == null) {
+			this.indexedLayout = null;
+		} else if (owned == null) {
+			this.indexedLayout = layout.withCapture(value -> captureValue(value, null), null);
+		} else {
+			this.indexedLayout = layout.withOwnedCapture(value -> captureValue(value, owned), owned);
+		}
 	}
 
 	@Override
@@ -97,6 +101,11 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return delegate.getSubstitutionBindingNames();
 	}
@@ -127,6 +136,12 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation()
+				&& capturer instanceof OwnedValueCapturer owned && owned.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public boolean allowsPathStepReuse() {
 		return delegate.allowsPathStepReuse();
 	}
@@ -150,6 +165,18 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	public boolean canOmitUnusedStatementBindings() {
 		return delegate.canOmitUnusedStatementBindings()
 				&& capturer instanceof OwnedValueCapturer owned && owned.canOmitUnusedStatementBindings();
+	}
+
+	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return capturer instanceof OwnedValueCapturer owned && owned.preservesRdfTerms()
+				&& owned.canOmitUnusedStatementBindings() ? delegate.freshBindingSetFactory() : null;
+	}
+
+	@Override
+	public boolean hasTransparentBinding(String name) {
+		return delegate.hasTransparentBinding(name)
+				&& capturer instanceof OwnedValueCapturer owned && owned.preservesRdfTerms();
 	}
 
 	@Override

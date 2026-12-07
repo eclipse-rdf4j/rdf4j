@@ -402,15 +402,54 @@ public final class Varint {
 			return a0;
 		} else if (a0 <= 248) {
 			int a1 = bb.get() & 0xFF;
-			return 240 + 256 * (a0 - 241) + a1;
+			return decodeTwoBytes(a0, a1);
 		} else if (a0 == 249) {
 			int a1 = bb.get() & 0xFF;
 			int a2 = bb.get() & 0xFF;
-			return 2288 + 256 * a1 + a2;
+			return decodeThreeBytes(a1, a2);
 		} else {
 			int bytes = a0 - 250 + 3;
 			return readSignificantBitsHeap(bb, bytes);
 		}
+	}
+
+	/** Reads an unsigned varint whose lead was fetched at offset by readUnsignedByte. */
+	static long readUnsignedHeap(byte[] data, int offset, int lead) {
+		if (lead <= 240) {
+			return lead;
+		}
+		int payloadBytes = VARINT_EXTRA_BYTES[lead];
+		int payloadStart = offset + 1;
+		if (payloadBytes > data.length - payloadStart) {
+			throw new BufferUnderflowException();
+		}
+		if (payloadBytes == 1) {
+			return decodeTwoBytes(lead, data[payloadStart] & 0xFF);
+		}
+		if (payloadBytes == 2) {
+			return decodeThreeBytes(data[payloadStart] & 0xFF, data[payloadStart + 1] & 0xFF);
+		}
+
+		long value = 0;
+		for (int i = payloadStart, end = payloadStart + payloadBytes; i < end; i++) {
+			value = (value << Byte.SIZE) | (data[i] & 0xFFL);
+		}
+		return value;
+	}
+
+	static int readUnsignedByte(byte[] data, int offset) {
+		if (offset >= data.length) {
+			throw new BufferUnderflowException();
+		}
+		return data[offset] & 0xFF;
+	}
+
+	private static int decodeTwoBytes(int lead, int second) {
+		return 240 + 256 * (lead - 241) + second;
+	}
+
+	private static int decodeThreeBytes(int second, int third) {
+		return 2288 + 256 * second + third;
 	}
 
 	/**

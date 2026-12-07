@@ -299,6 +299,7 @@ public interface SailDataset extends SailClosable {
 	 *
 	 * @return {@code true} if this dataset is compatible with the current admission
 	 */
+	@InternalUseOnly
 	default boolean isSnapshotCompatibleWithCurrentAdmission() {
 		return true;
 	}

@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.AbstractBindingSet;
@@ -71,6 +72,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 		this(strategy, order, cmp, context, false);
 	}
 
+	@InternalUseOnly
 	public OrderComparator(EvaluationStrategy strategy, Order order, ValueComparator cmp,
 			QueryEvaluationContext context, boolean snapshotExpressionRows) {
 		this.cmp = cmp;
@@ -132,6 +134,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 	}
 
 	/** Carries solution label state through the variable-only payload sort, including serialized spills. */
+	@InternalUseOnly
 	public BindingSet prepareRow(BindingSet input) {
 		if (input instanceof SortKeyBindingSet) {
 			return input;
@@ -141,6 +144,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 	}
 
 	/** Restores the same formal mapping's label state after an in-memory sort or a serialized spill. */
+	@InternalUseOnly
 	public BindingSet restoreRow(BindingSet row) {
 		if (row instanceof SortKeyBindingSet keyed) {
 			restoreLabels(keyed.row, keyed.labels);
@@ -196,14 +200,17 @@ public class OrderComparator implements Comparator<BindingSet> {
 	 * Variable-only orders can compare the payload directly. Expressions need a key for each occurrence, including
 	 * equal binding sets and repeated references to the very same binding set.
 	 */
+	@InternalUseOnly
 	public boolean requiresKeyCapture() {
 		return requiresKeyCapture;
 	}
 
+	@InternalUseOnly
 	public BlankNodeEffects blankNodeEffects() {
 		return effects;
 	}
 
+	@InternalUseOnly
 	public SortKey createSortKey(BindingSet bindings) {
 		if (!effects.usesSolutionOccurrence()) {
 			Value[] values = evaluateKeys(bindings);
@@ -229,6 +236,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 		return values;
 	}
 
+	@InternalUseOnly
 	public BindingSet restoreSortKey(SortKey key) {
 		restoreLabels(key.bindings, key.labels);
 		return key.bindings;
@@ -240,6 +248,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 		}
 	}
 
+	@InternalUseOnly
 	public int compareSortKeys(SortKey left, SortKey right) {
 		if (snapshotExpressionRows) {
 			// Keys of a non-repeatable expression were evaluated once per solution occurrence. A failing comparison of
@@ -276,6 +285,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 	}
 
 	/** Internal sort data, kept separate from query-visible bindings and serialized with each spill occurrence. */
+	@InternalUseOnly
 	public static final class SortKey implements Serializable {
 		private static final long serialVersionUID = 1L;
 

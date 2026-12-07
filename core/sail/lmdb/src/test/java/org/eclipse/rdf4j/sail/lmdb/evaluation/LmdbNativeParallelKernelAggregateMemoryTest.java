@@ -122,7 +122,8 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 			"rdf4j.lmdb.parallel.minWorkEstimate",
 			"rdf4j.lmdb.parallel.rangePartition.enabled",
 			"rdf4j.lmdb.parallel.startupWork",
-			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY };
+			LmdbNativeParallelKernelAggregate.ENABLED_PROPERTY,
+			NativeCountGroupStore.MAX_BYTES_PROPERTY };
 
 	@TempDir
 	File dataDir;
@@ -407,6 +408,29 @@ class LmdbNativeParallelKernelAggregateMemoryTest {
 		assertThat(constrained.usedBytes())
 				.as("the exact fallback must release every reservation")
 				.isZero();
+	}
+
+	@Test
+	void parallelResultReplayRefusalFallsBackToSerial() {
+		set("rdf4j.lmdb.parallel.threads", "2");
+		set("rdf4j.lmdb.parallel.maxTasks", "2");
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(128_000_000L, 128_000_000L);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, Long.toString(64L << 20));
+		long before = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+
+		List<BindingSet> expected = numericAggregates(PARALLEL_RUNG);
+
+		long completed = LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get();
+		assertThat(completed).isGreaterThan(before);
+		assertThat(manager.usedBytes()).isZero();
+
+		// Keep the same worker/merge ledger. The existing numeric fixture exceeds the replay cap with one row.
+		set(NativeCountGroupStore.MAX_BYTES_PROPERTY, "8192");
+		assertThat(numericAggregates(PARALLEL_THEN_SERIAL_RUNG))
+				.containsExactlyInAnyOrderElementsOf(expected);
+		assertThat(LmdbNativeParallelKernelAggregate.PARALLEL_RUNS.get()).isEqualTo(completed);
+		assertThat(manager.usedBytes()).isZero();
 	}
 
 	@Test

@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.DistinctIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.IRI;
@@ -132,6 +133,23 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 	public StatementRestrictionSourcePlan prepareGraphRestriction(Graph graph, QueryEvaluationContext context,
 			RestrictionLayout scope) {
 		return stableReadPlan();
+	}
+
+	@Override
+	public boolean statementContextsWitnessGraphMembership() {
+		// SailDataset enumerates all contexts used to store statements. Require the same materialized read view
+		// for the lookup, including every branch of a union, and exclude adapters that replace either operation.
+		return hasStableStatementRelation();
+	}
+
+	@Override
+	public boolean supportsNamedQuadGraphAccess() {
+		return hasStableStatementRelation();
+	}
+
+	@Override
+	public SailDatasetTripleTermSource scopeJoinOrderingOwner() {
+		return hasStableStatementRelation() ? this : null;
 	}
 
 	/** Whether this adapter certifies a stable statement relation and graph catalog for its whole dataset. */
@@ -383,8 +401,13 @@ public class SailDatasetTripleTermSource implements NativeTripleTermSource, Stat
 		CloseableIteration<? extends Boolean> matches = null;
 		try {
 			matches = dataset.tryGetStatementMatches(subj, pred, obj, contexts);
-			if (matches == null || matches instanceof EmptyIteration<?>) {
-				return matches == null ? null : EMPTY_MATCHES;
+			if (matches == null) {
+				return null;
+			}
+			if (matches instanceof EmptyIteration<?>) {
+				return IndexReportingIterator.observedIndexPrefix(matches) == IndexReportingIterator.NO_INDEX_LOOKUPS
+						? EmptyIteration.withoutIndexLookups()
+						: EMPTY_MATCHES;
 			}
 			return new TripleSourceIterationWrapper<>(matches);
 		} catch (RuntimeException | Error failure) {

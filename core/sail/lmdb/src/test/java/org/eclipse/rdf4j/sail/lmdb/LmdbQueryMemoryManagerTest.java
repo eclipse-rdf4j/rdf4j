@@ -26,6 +26,8 @@ import org.junit.jupiter.api.Test;
 
 class LmdbQueryMemoryManagerTest {
 
+	private static final long COMPLETED_RESULT_OVERFLOW_BYTES = 64L << 20;
+
 	@Test
 	void reservationsAreAccountedPerQueryAndReleasedOnCursorClose() {
 		LmdbQueryMemoryManager manager = new LmdbQueryMemoryManager(1_024L, 512L);
@@ -251,6 +253,135 @@ class LmdbQueryMemoryManagerTest {
 				() -> assertThat(secondVictimBytes[0]).isEqualTo(224L),
 				() -> assertThat(requestingBytes[0]).isZero(),
 				() -> assertThat(managerBytes).isZero());
+	}
+
+	@Test
+	void completedResultsUseRegularCapacityBeforeOverflowAndKeepTotalAccounting() {
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(
+				COMPLETED_RESULT_OVERFLOW_BYTES + 256L, 256L);
+
+		try (LmdbQueryMemoryManager.QueryLedger query = manager.openQuery()) {
+			assertThat(query.reserve(128L, null)).isNotNull();
+			LmdbQueryMemoryManager.Reservation result = query.reserveCompletedResult(129L);
+
+			assertThat(result).isNotNull();
+			assertThat(result.bytes()).isEqualTo(129L);
+			assertThat(query.regularRemainingBytes()).isZero();
+			assertThat(query.usedBytes()).isEqualTo(257L);
+			assertThat(manager.usedBytes()).isEqualTo(257L);
+			assertThat(query.reserve(1L, null)).isNull();
+		}
+
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void completedResultOverflowIsBoundedAndGrowthIsAllOrNothingWithoutReclaim() {
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(
+				COMPLETED_RESULT_OVERFLOW_BYTES + 17L, 16L);
+		List<String> actions = new ArrayList<>();
+
+		try (LmdbQueryMemoryManager.QueryLedger query = manager.openQuery()) {
+			assertThat(query.reserve(16L, new RecordingReclaimable("regular", actions, true, true))).isNotNull();
+			assertThat(query.reserveCompletedResult(COMPLETED_RESULT_OVERFLOW_BYTES + 1L)).isNull();
+			assertThat(query.usedBytes()).isEqualTo(16L);
+			assertThat(manager.usedBytes()).isEqualTo(16L);
+
+			LmdbQueryMemoryManager.Reservation result = query.reserveCompletedResult(COMPLETED_RESULT_OVERFLOW_BYTES);
+			assertThat(result).isNotNull();
+			assertThat(result.bytes()).isEqualTo(COMPLETED_RESULT_OVERFLOW_BYTES);
+			assertThat(query.reserveCompletedResult(1L)).isNull();
+			assertThat(actions).isEmpty();
+
+			assertThat(result.tryGrow(1L)).isFalse();
+			assertThat(result.tryGrow(Long.MAX_VALUE)).isFalse();
+			assertThat(result.bytes()).isEqualTo(COMPLETED_RESULT_OVERFLOW_BYTES);
+			assertThat(query.usedBytes()).isEqualTo(16L + COMPLETED_RESULT_OVERFLOW_BYTES);
+			assertThat(manager.usedBytes()).isEqualTo(16L + COMPLETED_RESULT_OVERFLOW_BYTES);
+			assertThat(actions).isEmpty();
+		}
+
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void completedResultGrowthUsesOverflowWithoutCallingReclaimers() {
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(128L, 16L);
+		List<String> actions = new ArrayList<>();
+
+		try (LmdbQueryMemoryManager.QueryLedger query = manager.openQuery()) {
+			assertThat(query.reserve(16L, new RecordingReclaimable("regular", actions, false, false))).isNotNull();
+			LmdbQueryMemoryManager.Reservation result = query.reserveCompletedResult(1L);
+
+			assertThat(result).isNotNull();
+			assertThat(actions).isEmpty();
+			assertThat(result.tryGrow(1L)).isTrue();
+			assertThat(result.bytes()).isEqualTo(2L);
+			assertThat(query.usedBytes()).isEqualTo(18L);
+			assertThat(manager.usedBytes()).isEqualTo(18L);
+			assertThat(actions).isEmpty();
+		}
+	}
+
+	@Test
+	void partialResultReleaseFreesOverflowBeforeRegularCapacity() {
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(
+				COMPLETED_RESULT_OVERFLOW_BYTES + 128L, 128L);
+
+		try (LmdbQueryMemoryManager.QueryLedger query = manager.openQuery()) {
+			assertThat(query.reserve(64L, null)).isNotNull();
+			LmdbQueryMemoryManager.Reservation result = query.reserveCompletedResult(128L);
+			assertThat(result).isNotNull();
+			assertThat(query.regularRemainingBytes()).isZero();
+
+			result.release(16L);
+
+			assertThat(result.bytes()).isEqualTo(112L);
+			assertThat(query.usedBytes()).isEqualTo(176L);
+			assertThat(query.regularRemainingBytes()).isZero();
+			assertThat(query.reserve(1L, null)).isNull();
+			assertThat(query.reserveCompletedResult(16L)).isNotNull();
+			assertThat(query.usedBytes()).isEqualTo(192L);
+		}
+	}
+
+	@Test
+	void completedResultOverflowIsSharedAcrossLedgersAndChargedToTheGlobalLimit() {
+		long perQueryBytes = 8L;
+		long ledgerBytes = COMPLETED_RESULT_OVERFLOW_BYTES + perQueryBytes;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(2L * ledgerBytes, perQueryBytes);
+		LmdbQueryMemoryManager.QueryLedger first = manager.openQuery();
+		LmdbQueryMemoryManager.QueryLedger second = manager.openQuery();
+		LmdbQueryMemoryManager.QueryLedger third = manager.openQuery();
+
+		assertThat(first.reserve(perQueryBytes, null)).isNotNull();
+		assertThat(first.reserveCompletedResult(COMPLETED_RESULT_OVERFLOW_BYTES)).isNotNull();
+		assertThat(second.reserve(perQueryBytes, null)).isNotNull();
+		assertThat(second.reserveCompletedResult(COMPLETED_RESULT_OVERFLOW_BYTES)).isNotNull();
+		assertThat(manager.usedBytes()).isEqualTo(2L * ledgerBytes);
+		assertThat(manager.peakUsedBytes()).isEqualTo(2L * ledgerBytes);
+		assertThat(third.reserveCompletedResult(1L)).isNull();
+
+		first.close();
+		assertThat(manager.usedBytes()).isEqualTo(ledgerBytes);
+		assertThat(third.reserveCompletedResult(1L)).isNotNull();
+		assertThat(manager.usedBytes()).isEqualTo(ledgerBytes + 1L);
+
+		second.close();
+		third.close();
+		assertThat(manager.usedBytes()).isZero();
+	}
+
+	@Test
+	void closingAnEmptyCompletedResultReservationPreventsLaterGrowth() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1_024L, 256L);
+		try (var query = manager.openQuery()) {
+			var reservation = query.reserveCompletedResult(0L);
+			assertThat(reservation).isNotNull();
+			reservation.close();
+			assertThat(reservation.tryGrow(1L)).isFalse();
+			assertThat(query.usedBytes()).isZero();
+		}
 	}
 
 	@Test

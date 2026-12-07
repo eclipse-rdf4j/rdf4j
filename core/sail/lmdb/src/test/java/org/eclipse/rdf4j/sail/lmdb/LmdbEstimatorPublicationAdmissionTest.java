@@ -67,8 +67,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 	@EnumSource(CallbackFailure.class)
 	void realConnectionCallbackFailureRestoresReadResourcesAndAllowsLaterLookup(CallbackFailure kind,
 			@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -141,8 +140,7 @@ class LmdbEstimatorPublicationAdmissionTest {
 
 	@Test
 	void observedIterationFailureRestoresItsReadResourceContext(@TempDir Path directory) throws Exception {
-		LmdbStore store = initializedStore(directory);
-		awaitReadAdmissionFixtureSetup(store);
+		LmdbStore store = readAdmissionFixture(directory);
 		LmdbSailStore backingStore = store.getBackingStore();
 		Object owner = new Object();
 		try (SailSource writeSource = backingStore.getExplicitSailSource(owner);
@@ -235,6 +233,20 @@ class LmdbEstimatorPublicationAdmissionTest {
 		LmdbStore store = new LmdbStore(directory.toFile(), new LmdbStoreConfig());
 		store.init();
 		return store;
+	}
+
+	private static LmdbStore readAdmissionFixture(Path directory) throws Exception {
+		// Even an idle cleanup worker borrows ordinary ValueStore readers.
+		LmdbStoreConfig config = new LmdbStoreConfig().setAsyncValueCleanup(false);
+		LmdbStore store = new LmdbStore(directory.toFile(), config);
+		store.init();
+		try {
+			awaitReadAdmissionFixtureSetup(store);
+			return store;
+		} catch (Exception | Error failure) {
+			LmdbTestUtil.cleanup(failure, store::shutDown);
+			throw failure;
+		}
 	}
 
 	private static void awaitReadAdmissionFixtureSetup(LmdbStore store) throws Exception {

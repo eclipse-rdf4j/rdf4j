@@ -17,6 +17,7 @@ import java.io.Closeable;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 
 /**
  * An iterator that iterates over records, for example those in a key-value database.
@@ -95,6 +96,16 @@ public interface RecordIterator extends Closeable, CooperativeCancellation {
 
 	default String getIndexName() {
 		return "";
+	}
+
+	/** Physical index already accessed, which may differ from this iterator's output ordering. */
+	default String getIndexNameActual() {
+		return getMinIndexLookupBoundPrefixLengthActual() == IndexReportingIterator.NO_INDEX_LOOKUPS ? ""
+				: getIndexName();
+	}
+
+	default int getMinIndexLookupBoundPrefixLengthActual() {
+		return IndexReportingIterator.PREFIX_NOT_REPORTED;
 	}
 
 	/**

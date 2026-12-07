@@ -35,6 +35,7 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.eclipse.rdf4j.common.concurrent.locks.StampedLongAdderLockManager;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.SailException;
 import org.eclipse.rdf4j.sail.lmdb.TxnManager.Txn;
@@ -53,6 +54,7 @@ import org.slf4j.LoggerFactory;
 class LmdbRecordIterator implements RecordIterator {
 	private static final Logger log = LoggerFactory.getLogger(LmdbRecordIterator.class);
 	private static final VarHandle CANCELLATION_STATE;
+	private static final long[] EMPTY_STAGING_BATCH = new long[0];
 
 	/**
 	 * Skip-scan (leapfrog step): after this many consecutive KEY_FILTERED keys, seek past the non-matching run with
@@ -128,6 +130,7 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean fetchNext = false;
 
 	private boolean exactKeyFound = false;
+	private boolean scanStarted;
 
 	private static final int SKIP_MIN_RUN = 4;
 
@@ -474,6 +477,7 @@ class LmdbRecordIterator implements RecordIterator {
 						// still be positioned wherever its previous iterator left it
 						lastResult = readCandidate(MDB_FIRST);
 					}
+					scanStarted = true;
 				}
 
 				while (lastResult == MDB_SUCCESS) {
@@ -531,16 +535,20 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
-	/** Whether an earlier use of this cursor left its staging buffers behind, so staging rows allocates nothing. */
-	boolean hasStagingBuffers() {
-		return stagingBatch != null;
+	/** Null until the first batched pull. An empty batch records that staging began without allocating row space. */
+	long[] stagingBatch() {
+		return stagingBatch;
 	}
 
-	/** A buffer for at least {@code rows} staged rows; only the wrapper that currently reads this cursor may use it. */
+	/** Reserves space for a staged batch while preserving the rows already collected. */
 	long[] stagingBatch(int rows) {
 		long[] buffer = stagingBatch;
 		if (buffer == null || buffer.length < rows * 4) {
+			long[] previous = buffer;
 			stagingBatch = buffer = new long[rows * 4];
+			if (previous != null && previous.length != 0) {
+				System.arraycopy(previous, 0, buffer, 0, previous.length);
+			}
 		}
 		return buffer;
 	}
@@ -554,16 +562,25 @@ class LmdbRecordIterator implements RecordIterator {
 		return row;
 	}
 
+	/** Uses the cursor's own buffer, allocating space only for rows that the scan actually finds. */
+	int fillStagingBatch(int maxRows) {
+		long[] buffer = stagingBatch;
+		if (buffer == null) {
+			stagingBatch = buffer = EMPTY_STAGING_BATCH;
+		}
+		return fillAt(buffer, 0, maxRows, maxRows, null, buffer.length / 4);
+	}
+
 	@Override
 	public int fill(long[] buffer, int maxRows) {
 		if (maxRows <= 0) {
 			return 0;
 		}
-		return fillAt(buffer, 0, maxRows, maxRows, null);
+		return fillAt(buffer, 0, maxRows, maxRows, null, -1);
 	}
 
 	static int fillAt(LmdbRecordIterator iterator, long[] buffer, int rowOffset, int maxRows) {
-		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null);
+		return iterator.fillAt(buffer, rowOffset, maxRows, maxRows, null, -1);
 	}
 
 	/** A read boundary that must not run user callbacks while the transaction is locked. */
@@ -573,10 +590,11 @@ class LmdbRecordIterator implements RecordIterator {
 
 	static int fillWithCheckpoints(LmdbRecordIterator iterator, long[] buffer, int maxRows, int interval,
 			ReadCheckpoint checkpoint) {
-		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint);
+		return iterator.fillAt(buffer, 0, maxRows, interval, checkpoint, -1);
 	}
 
-	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint) {
+	private int fillAt(long[] buffer, int rowOffset, int maxRows, int interval, ReadCheckpoint checkpoint,
+			int stagedCapacity) {
 		long readStamp;
 		try {
 			readStamp = txnLockManager.readLock();
@@ -596,18 +614,21 @@ class LmdbRecordIterator implements RecordIterator {
 						finish();
 						return 0;
 					}
+					if (stagedCapacity == 0) {
+						buffer = stagingBatch(maxRows);
+					}
 					System.arraycopy(record, 0, buffer, rowOffset * 4, 4);
 					return 1;
 				}
 
 				if (checkpoint == null) {
-					return fillQuads(buffer, rowOffset, maxRows);
+					return fillQuads(buffer, rowOffset, maxRows, stagedCapacity);
 				}
 
 				int rows = 0;
 				while (rows < maxRows) {
 					int demand = Math.min(interval, maxRows - rows);
-					int count = fillQuads(buffer, rowOffset + rows, demand);
+					int count = fillQuads(buffer, rowOffset + rows, demand, -1);
 					rows += count;
 					if (count < demand || (rows < maxRows && !checkpoint.mayContinueDuringRead())) {
 						break;
@@ -629,7 +650,8 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
-	private int fillQuads(long[] buffer, int rowOffset, int maxRows) throws IOException {
+	/** Staging tracks its capacity so the caller-supplied buffer is never replaced. */
+	private int fillQuads(long[] buffer, int rowOffset, int maxRows, int stagedCapacity) throws IOException {
 		int lastResult;
 		if (txnRefVersion != txnRef.version()) {
 			// a pinned SNAPSHOT transaction must fail here instead of silently rebinding to a newer snapshot
@@ -664,14 +686,15 @@ class LmdbRecordIterator implements RecordIterator {
 		if (fetchNext) {
 			lastResult = fetchNextCursorPosition();
 			fetchNext = false;
-		} else if (minKeyBuf != null) {
-			// set cursor to min key
-			LmdbUtil.setMDBValData(keyData, minKeyBuf);
-			lastResult = readCandidate(MDB_SET_RANGE);
 		} else {
-			// set cursor to first item; MDB_FIRST (not MDB_NEXT) because a pooled cursor may
-			// still be positioned wherever its previous iterator left it
-			lastResult = readCandidate(MDB_FIRST);
+			if (minKeyBuf != null) {
+				LmdbUtil.setMDBValData(keyData, minKeyBuf);
+				lastResult = readCandidate(MDB_SET_RANGE);
+			} else {
+				// A pooled cursor may still be positioned wherever its previous iterator left it.
+				lastResult = readCandidate(MDB_FIRST);
+			}
+			scanStarted = true;
 		}
 
 		int rows = 0;
@@ -698,6 +721,10 @@ class LmdbRecordIterator implements RecordIterator {
 				}
 				sourceRowsMatchedActual++;
 				consecutiveFiltered = 0;
+				if (rows == stagedCapacity) {
+					buffer = stagingBatch(maxRows);
+					stagedCapacity = maxRows;
+				}
 				System.arraycopy(quad, 0, buffer, (rowOffset + rows) * 4, 4);
 				rows++;
 				if (rows == maxRows) {
@@ -777,12 +804,21 @@ class LmdbRecordIterator implements RecordIterator {
 			return readCandidate(MDB_NEXT);
 		}
 		if (skipKeyBuf == null) {
-			skipKeyValues = new long[4];
 			skipTargetQuad = new long[4];
 			skipKeyBuf = txnRef.takeKeyBuffer();
 		}
-		int action = index.skipTarget(keyAddress, rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
-				skipKeyValues, skipTargetQuad);
+		int action;
+		if (index.getClass() == TripleIndex.class) {
+			action = index.skipTargetFromDecoded(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
+					quad, skipTargetQuad);
+		} else {
+			// An overriding matcher can reject a key without leaving the stock matcher's decoded prefix.
+			if (skipKeyValues == null) {
+				skipKeyValues = new long[4];
+			}
+			action = index.skipTarget(keyAddress, rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
+					skipKeyValues, skipTargetQuad);
+		}
 		if (action == TripleIndex.SKIP_EXHAUSTED) {
 			return MDB_NOTFOUND;
 		}
@@ -969,6 +1005,7 @@ class LmdbRecordIterator implements RecordIterator {
 				this.fetchNext = false;
 				this.resumeExclusive = null;
 				this.exactKeyFound = false;
+				this.scanStarted = false;
 				this.consecutiveFiltered = 0;
 				this.index = index;
 				// reset() re-derives the pattern's natural (inclusive) bounds; any injected exclusive bound is gone
@@ -1161,6 +1198,11 @@ class LmdbRecordIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return index.toString();
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		return exactKeySearch || scanStarted ? rangePrefixLength : IndexReportingIterator.NO_INDEX_LOOKUPS;
 	}
 
 	@Override

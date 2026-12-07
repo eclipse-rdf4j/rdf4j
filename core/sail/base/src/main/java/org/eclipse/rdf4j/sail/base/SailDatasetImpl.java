@@ -501,6 +501,16 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 		}
 
 		@Override
+		public String getIndexNameActual() {
+			return IndexReportingIterator.observedIndexName(reporter);
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return IndexReportingIterator.observedIndexPrefix(reporter);
+		}
+
+		@Override
 		public long getSourceRowsScannedActual() {
 			return reporter == null ? -1 : reporter.getSourceRowsScannedActual();
 		}
@@ -655,6 +665,16 @@ class SailDatasetImpl implements SailDataset, TreeOwnedDataset {
 		@Override
 		public String getIndexName() {
 			return reporter == null ? null : reporter.getIndexName();
+		}
+
+		@Override
+		public String getIndexNameActual() {
+			return IndexReportingIterator.observedIndexName(reporter);
+		}
+
+		@Override
+		public int getMinIndexLookupBoundPrefixLengthActual() {
+			return IndexReportingIterator.observedIndexPrefix(reporter);
 		}
 
 		@Override

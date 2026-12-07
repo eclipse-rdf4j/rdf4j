@@ -63,6 +63,7 @@ public final class ZeroLengthPathEvaluationStep implements QueryEvaluationStep {
 				false, false);
 	}
 
+	@InternalUseOnly
 	public ZeroLengthPathEvaluationStep(Var subjectVar, Var objVar, Var contextVar, QueryValueEvaluationStep subPrep,
 			QueryValueEvaluationStep objPrep, EvaluationStrategy strategy, QueryEvaluationContext context,
 			Scope scope) {

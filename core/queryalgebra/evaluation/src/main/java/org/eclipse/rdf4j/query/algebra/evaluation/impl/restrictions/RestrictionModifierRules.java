@@ -13,6 +13,9 @@ package org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions;
 
 import java.util.Collection;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.query.algebra.AbstractAggregateOperator;
+import org.eclipse.rdf4j.query.algebra.BinaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Count;
 import org.eclipse.rdf4j.query.algebra.Difference;
@@ -20,32 +23,104 @@ import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.EmptySet;
 import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
+import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Group;
+import org.eclipse.rdf4j.query.algebra.Intersection;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.LeftJoin;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.Projection;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.Sum;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.OrderedEvaluation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 
 /** Grouping, ordering and rank proofs on the original operand before applying any physical keys. */
+@InternalUseOnly
 public final class RestrictionModifierRules {
 	private RestrictionModifierRules() {
 	}
 
 	public static boolean wholeGroups(Group group) {
+		return wholeGroups(group, false);
+	}
+
+	public static boolean containsSum(Group group) {
+		return group.getGroupElements().stream().anyMatch(element -> element.getOperator().getClass() == Sum.class);
+	}
+
+	public static boolean wholeGroups(Group group, boolean orderedMembers) {
 		// COUNT is insensitive to member encounter order. SAMPLE, concatenation, floating point sums,
 		// comparator ties and arbitrary custom aggregates need a coherent original choice or replay.
 		return !group.getGroupBindingNames().isEmpty()
+				&& (!orderedMembers || hasBagConsumers(group.getParentNode(), group, true))
 				&& group.getGroupElements()
 						.stream()
-						.allMatch(element -> element.getOperator().getClass() == Count.class
+						.allMatch(element -> (element.getOperator().getClass() == Count.class
+								|| orderedMembers && element.getOperator().getClass() == Sum.class)
 								&& RestrictionCompiler.movable(element.getOperator())
+								&& (!orderedMembers
+										|| QueryEvaluationUtility.canSkipAggregateUpdate(element.getOperator())
+												&& element.getOperator() instanceof AbstractAggregateOperator aggregate
+												&& (aggregate.getArg() == null
+														|| RestrictionCompiler.canSkipScalar(aggregate.getArg())))
 								&& !group.getGroupBindingNames().contains(element.getName()));
+	}
+
+	public static boolean hasBagConsumers(QueryModelNode first) {
+		return hasBagConsumers(first, null, false);
+	}
+
+	/** Bag consumers whose scalar reads and sibling evaluations can be reordered. */
+	public static boolean hasStableBagConsumers(QueryModelNode first) {
+		return hasBagConsumers(first, null, true);
+	}
+
+	/** A scoped OPTIONAL visits compatible hash buckets. Probing its right side only preserves the joined bag. */
+	public static boolean canProbeIndependentOptional(LeftJoin optional) {
+		return hasBagConsumers(optional, null, true);
+	}
+
+	private static boolean hasBagConsumers(QueryModelNode first, QueryModelNode child, boolean checkExpressions) {
+		for (QueryModelNode node = first; node != null; child = node, node = node.getParentNode()) {
+			if (!(node instanceof TupleExpr tuple) || OrderedEvaluation.isRequired(tuple)
+					|| node instanceof Join inner && inner.isMergeJoin()) {
+				return false;
+			}
+			// Only these consumers have the bag-congruence contract. In particular, rank, ordered slices and
+			// order-sensitive aggregates need a stronger proof than preservation of their input multiset.
+			if (!(node instanceof QueryRoot || node instanceof Projection || node instanceof Distinct
+					|| node instanceof Join || node instanceof Graph || node instanceof LeftJoin
+					|| node instanceof Union || node instanceof Difference || node instanceof Intersection
+					|| node instanceof Filter || node instanceof Extension)) {
+				return false;
+			}
+			if (checkExpressions && (node instanceof Filter f && !RestrictionCompiler.canSkipScalar(f.getCondition())
+					|| node instanceof LeftJoin optional && optional.hasCondition()
+							&& !RestrictionCompiler.canSkipScalar(optional.getCondition())
+					|| node instanceof Extension extend && extend.getElements()
+							.stream()
+							.filter(TupleExprs::isEvaluatedExtensionElement)
+							.anyMatch(e -> !RestrictionCompiler.canSkipScalar(e.getExpr())))) {
+				return false;
+			}
+			if (checkExpressions && child != null && (node instanceof Join || node instanceof LeftJoin)) {
+				BinaryTupleOperator join = (BinaryTupleOperator) node;
+				TupleExpr sibling = child == join.getLeftArg() ? join.getRightArg() : join.getLeftArg();
+				if (!RestrictionCompiler.movable(sibling)
+						|| RestrictionCompiler.repeatableOperandGuard(sibling) == null) {
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	public static boolean sortedBag(Order order) {

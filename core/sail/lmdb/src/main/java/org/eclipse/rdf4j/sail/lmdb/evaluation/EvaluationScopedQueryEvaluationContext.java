@@ -168,6 +168,11 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return structural.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return queryScope.values.getBlankNodeAllocationScope();
 	}
@@ -175,6 +180,11 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return structural.getActiveGraph();
+	}
+
+	@Override
+	public GraphCatalog getGraphCatalog() {
+		return structural.getGraphCatalog();
 	}
 
 	@Override

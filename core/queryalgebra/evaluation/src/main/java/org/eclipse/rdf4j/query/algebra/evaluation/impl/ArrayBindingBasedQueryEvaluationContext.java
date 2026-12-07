@@ -60,6 +60,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ZeroLengthPathIterati
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet;
+import org.eclipse.rdf4j.query.impl.ListBindingSet.ColumnCopy;
 
 public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvaluationContext {
 
@@ -85,6 +87,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	private final BiConsumer<Value, MutableBindingSet>[] addBinding;
 	private final Comparator<Value> comparator;
 	private final ArrayBindingSet.SortedBindingNamesCache sortedBindingNamesCache;
+	private volatile ColumnCopy listColumnCopy;
 
 	private final boolean initialized;
 
@@ -130,6 +133,7 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getNow();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Value captureConstant(Value value, Function<Value, Value> capturer) {
 		return context.captureConstant(value, capturer);
@@ -140,41 +144,59 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.getDataset();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Object getExecutionIdentity() {
 		return context.getExecutionIdentity();
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return context.allowsDirectVariableReads();
 	}
 
 	@Override
+	public boolean allowsGraphBodySpeculation() {
+		return context.allowsGraphBodySpeculation();
+	}
+
+	@InternalUseOnly
+	@Override
 	public boolean allowsPathStepReuse() {
 		return context.allowsPathStepReuse();
 	}
 
+	@InternalUseOnly
 	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return context.getBlankNodeAllocationScope();
 	}
 
+	@InternalUseOnly
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return context.getActiveGraph();
 	}
 
 	@Override
+	public GraphCatalog getGraphCatalog() {
+		return context.getGraphCatalog();
+	}
+
+	@InternalUseOnly
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return context.getSubstitutionBindingNames();
 	}
 
+	@InternalUseOnly
 	@Override
 	public Set<String> getCorrelatedPathBindingNames() {
 		return context.getCorrelatedPathBindingNames();
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean hasEnclosingProjection() {
 		return context.hasEnclosingProjection();
@@ -190,11 +212,23 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return new ArrayBindingSet(allVariables, sortedBindingNamesCache);
 	}
 
+	@InternalUseOnly
 	@Override
 	public boolean canOmitUnusedStatementBindings() {
 		return true;
 	}
 
+	@Override
+	public QueryEvaluationContext freshBindingSetFactory() {
+		return this;
+	}
+
+	@Override
+	public boolean hasTransparentBinding(String name) {
+		return allowsDirectVariableReads() && name != null && allVariablesSet.contains(name);
+	}
+
+	@InternalUseOnly
 	@Override
 	public IndexedLayout indexedBindingLayout() {
 		return indexedLayout;
@@ -464,11 +498,24 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 			copy = ((ArrayBindingSet) bindings).copyFor(allVariables, sortedBindingNamesCache);
 		} else if (bindings == EmptyBindingSet.getInstance()) {
 			copy = createBindingSet();
+		} else if (bindings instanceof ListBindingSet list && ColumnCopy.supports(list, allVariables.length)) {
+			ColumnCopy columns = listColumnCopy;
+			if (columns == null) {
+				columns = initializeListColumnCopy();
+			}
+			copy = defaultArrayBindingSet.copyFromOwnedValues(columns.copy(list));
 		} else {
 			copy = new ArrayBindingSet(bindings, allVariablesSet, allVariables, sortedBindingNamesCache);
 		}
 		BindingSetOrigin.copy(original, copy);
 		return copy;
+	}
+
+	private synchronized ColumnCopy initializeListColumnCopy() {
+		if (listColumnCopy == null) {
+			listColumnCopy = new ColumnCopy(allVariables);
+		}
+		return listColumnCopy;
 	}
 
 	private ArrayBindingSet.SortedBindingNamesCache createSortedBindingNamesCache() {

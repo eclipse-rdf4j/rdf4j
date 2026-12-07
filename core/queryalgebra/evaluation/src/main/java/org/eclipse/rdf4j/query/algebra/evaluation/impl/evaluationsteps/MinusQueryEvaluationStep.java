@@ -101,6 +101,7 @@ public class MinusQueryEvaluationStep implements QueryEvaluationStep {
 		this(leftQes, rightQes, maxMaterializedRightRows());
 	}
 
+	@InternalUseOnly
 	public MinusQueryEvaluationStep(QueryEvaluationStep leftQes, QueryEvaluationStep rightQes,
 			TupleExpr leftArg, TupleExpr rightArg) {
 		this(leftQes, rightQes, maxMaterializedRightRows(), DEFAULT_MAX_BUFFERED_LEFT_ROWS,

@@ -57,7 +57,7 @@ public final class ProjectionQueryEvaluationStep implements QueryEvaluationStep 
 		try {
 			evaluate = qes.evaluate(withInheritedGraphInput(projection, bindings, context));
 			BindingSet parent = ScopedUnionInput.projectionParent(projection, bindings);
-			return new ProjectionIterator(projection, evaluate, parent, context,
+			return ProjectionIterator.forPrepared(projection, evaluate, parent, context,
 					parameterSources, ownsIdentityRows && bindings == EmptyBindingSet.getInstance());
 		} catch (Throwable t) {
 			if (evaluate != null) {

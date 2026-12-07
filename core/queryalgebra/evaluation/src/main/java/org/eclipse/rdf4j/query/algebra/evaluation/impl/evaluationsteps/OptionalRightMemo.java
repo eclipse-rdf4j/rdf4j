@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps.LeftJoinQueryEvaluationStep.ReplayValueCapturer;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator;
+import org.eclipse.rdf4j.query.algebra.evaluation.iterator.LeftJoinIterator.OwnedRightRows;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
@@ -552,7 +553,7 @@ final class OptionalRightMemo {
 		}
 	}
 
-	private final class Replay extends LookAheadIteration<BindingSet> {
+	private final class Replay extends LookAheadIteration<BindingSet> implements OwnedRightRows {
 		private final BindingSet left;
 		private final Object replayOwner;
 		private final BindingSetOrigin leftOrigin;
@@ -560,6 +561,7 @@ final class OptionalRightMemo {
 		private BindingSetOrigin replayOrigin;
 		private volatile List<CapturedRow> rows;
 		private int position;
+		private boolean ownsCurrentRow;
 
 		Replay(BindingSet left, Entry entry) {
 			this.left = left;
@@ -569,7 +571,13 @@ final class OptionalRightMemo {
 		}
 
 		@Override
+		public boolean ownsCurrentRow() {
+			return ownsCurrentRow;
+		}
+
+		@Override
 		protected BindingSet getNextElement() {
+			ownsCurrentRow = false;
 			List<CapturedRow> available = rows;
 			if (available == null || isCancellationRequested() || position == available.size()) {
 				return null;
@@ -579,7 +587,9 @@ final class OptionalRightMemo {
 			if (replayOwner != null) {
 				ArrayBindingSet merged = indexedLayout.replay(left, replaySlots, additions, replayOwner);
 				if (merged != null) {
-					return applyOrigin(merged, row);
+					BindingSet replayed = applyOrigin(merged, row);
+					ownsCurrentRow = replayed == merged;
+					return replayed;
 				}
 			}
 			MutableBindingSet merged = context.createBindingSet(left);

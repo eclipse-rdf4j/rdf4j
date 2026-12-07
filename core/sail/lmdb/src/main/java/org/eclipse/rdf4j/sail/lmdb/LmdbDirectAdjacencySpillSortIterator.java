@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.IndexReportingIterator;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.CursorCancellation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -37,6 +38,8 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	private static final int MAX_MERGE_FAN_IN = 64;
 
 	private volatile RecordIterator input;
+	private String closedInputIndex;
+	private int closedInputPrefix;
 	private final String indexName;
 	private final int[] sortComponents;
 	private final int maxRows;
@@ -78,6 +81,25 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 	@Override
 	public String getIndexName() {
 		return indexName;
+	}
+
+	@Override
+	public String getIndexNameActual() {
+		RecordIterator current = input;
+		return current == null ? closedInputIndex
+				: observedInputIndex(current, current.getMinIndexLookupBoundPrefixLengthActual());
+	}
+
+	private static String observedInputIndex(RecordIterator input, int prefix) {
+		return prefix == IndexReportingIterator.PREFIX_NOT_REPORTED ? "" : input.getIndexNameActual();
+	}
+
+	@Override
+	public int getMinIndexLookupBoundPrefixLengthActual() {
+		RecordIterator current = input;
+		int prefix = current == null ? closedInputPrefix : current.getMinIndexLookupBoundPrefixLengthActual();
+		// The requested sort order cannot establish how its input was accessed.
+		return prefix == IndexReportingIterator.PREFIX_NOT_REPORTED ? IndexReportingIterator.INCOMPLETE_PREFIX : prefix;
 	}
 
 	@Override
@@ -138,9 +160,7 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 			pollCancellation();
 			append(row);
 		}
-		RecordIterator exhausted = input;
-		input = null;
-		exhausted.close();
+		closeInput();
 		checkpointCancellation();
 		if (runs.isEmpty()) {
 			sortBuffer();
@@ -426,6 +446,20 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		KernelRuntime.rethrowCloseFailureIfNotPrimary(closeOwned(primary), primary);
 	}
 
+	private void closeInput() {
+		RecordIterator owned = input;
+		if (owned != null) {
+			try (owned) {
+				try {
+					closedInputPrefix = owned.getMinIndexLookupBoundPrefixLengthActual();
+					closedInputIndex = observedInputIndex(owned, closedInputPrefix);
+				} finally {
+					input = null;
+				}
+			}
+		}
+	}
+
 	private Throwable closeOwned(Throwable primary) {
 		if (closed) {
 			return primary;
@@ -433,9 +467,11 @@ final class LmdbDirectAdjacencySpillSortIterator implements RecordIterator {
 		request.close();
 		closed = true;
 		Throwable failure = primary;
-		RecordIterator owned = input;
-		input = null;
-		failure = KernelRuntime.closeResource(owned, failure);
+		try {
+			closeInput();
+		} catch (RuntimeException | Error closeFailure) {
+			failure = suppress(failure, closeFailure);
+		}
 		if (merger != null) {
 			try {
 				merger.close();
