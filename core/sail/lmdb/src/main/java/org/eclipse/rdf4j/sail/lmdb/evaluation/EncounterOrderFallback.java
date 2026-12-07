@@ -612,27 +612,26 @@ final class AggContext {
 		return true;
 	}
 
-	/** Releases optional cache arrays and retained values. Generic contexts have no owner and remain unchanged. */
-	void close() {
+	/** Releases the input memo. Deferred aggregate state can still resolve values through the source. */
+	void releaseValueCache() {
 		valueCacheUnavailable = true;
-		if (memory == null) {
-			return;
-		}
-		if (retainedValueBytes > 0L) {
-			memory.release(retainedValueBytes);
-			retainedValueBytes = 0L;
-		}
-		if (valueCacheArrayBytes > 0L) {
-			memory.release(valueCacheArrayBytes);
-			valueCacheArrayBytes = 0L;
+		long cacheBytes = retainedValueBytes + valueCacheArrayBytes;
+		if (cacheBytes > 0L) {
+			memory.release(cacheBytes);
 		}
 		if (ownedMemory != null) {
 			ownedMemory.close();
 		}
+		retainedValueBytes = 0L;
+		valueCacheArrayBytes = 0L;
 		valueCacheIds = null;
 		valueCacheValues = null;
 		valueCacheStates = null;
 		valueCacheSize = 0;
+	}
+
+	void close() {
+		releaseValueCache();
 		customFunctions = null;
 	}
 

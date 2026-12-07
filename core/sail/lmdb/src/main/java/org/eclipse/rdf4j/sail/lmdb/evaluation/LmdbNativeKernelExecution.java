@@ -773,7 +773,8 @@ final class LmdbNativeKernelExecution {
 			long[] buffer = new long[stride * FILL_ROWS];
 			JaninoKernel acceptedKernel = kernel;
 			LmdbNativeKernelHooks acceptedHooks = hooks;
-			List<BindingSet> results = NativeReplayBindingList.copy(new NativeReplayBindingList.BindingRows() {
+			// Aggregate kernels finish input and reduction before their first fill emits a row.
+			List<BindingSet> results = NativeReplayBindingList.copyCompleted(new NativeReplayBindingList.BindingRows() {
 				private int next, filled;
 
 				@Override
@@ -787,7 +788,7 @@ final class LmdbNativeKernelExecution {
 					}
 					return emitter.kernelGroupRow(buffer, next++ * stride, lowered.bindings.groupLayout, acceptedHooks);
 				}
-			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), true);
 			retainedResults = results;
 			AGG_OPENED.incrementAndGet();
 			AGG_ROWS.addAndGet(results.size());

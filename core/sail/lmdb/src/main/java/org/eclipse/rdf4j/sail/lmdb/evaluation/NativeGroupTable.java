@@ -834,12 +834,18 @@ final class NativeGroupTable implements AutoCloseable {
 	}
 
 	private List<BindingSet> results(NativeGroupIteration it, LmdbNativeAttemptMetrics metrics, boolean allowSpill) {
+		List<BindingSet> results = null;
 		try (NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("render", it.cancellation)) {
-			List<BindingSet> results = resultsUnmeasured(it, metrics, allowSpill);
+			results = resultsUnmeasured(it, metrics, allowSpill);
 			it.cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);
 			phase.complete();
 			return results;
+		} catch (RuntimeException | Error failure) {
+			if (results instanceof AutoCloseable replay) {
+				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(replay, failure));
+			}
+			throw failure;
 		}
 	}
 
@@ -849,7 +855,8 @@ final class NativeGroupTable implements AutoCloseable {
 		LmdbNativeProbeDeadline.poll(0);
 		checkOpen();
 		if (typedGroups != null) {
-			List<BindingSet> result = NativeReplayBindingList.copy(typedGroups.cursor(it), it, typedGroups.ledger(),
+			List<BindingSet> result = NativeReplayBindingList.copyCompleted(typedGroups.cursor(it), it,
+					typedGroups.ledger(),
 					allowSpill);
 			boundedConsumed = true;
 			commitRowMetrics(metrics);
@@ -859,7 +866,8 @@ final class NativeGroupTable implements AutoCloseable {
 			return groupSlots.length == 0 ? List.of(it.toCountBindingSet(new long[aggregates.length])) : List.of();
 		}
 		if (boundedCounts != null) {
-			List<BindingSet> results = NativeReplayBindingList.copy(physicalResults(it), it, countLedger, allowSpill);
+			List<BindingSet> results = NativeReplayBindingList.copyCompleted(physicalResults(it), it, countLedger,
+					allowSpill);
 			boundedConsumed = true;
 			commitRowMetrics(metrics);
 			return results;
@@ -872,7 +880,7 @@ final class NativeGroupTable implements AutoCloseable {
 		// obey the same payload and replay bound as direct-add spill tables. The physical cursor closes states only
 		// after their rows have been appended, so generated Values remain valid throughout that transfer.
 		commitRowMetrics(metrics);
-		return NativeReplayBindingList.copy(physicalResults(it), it, it.resultLedger(), allowSpill);
+		return NativeReplayBindingList.copyCompleted(physicalResults(it), it, it.resultLedger(), allowSpill);
 	}
 
 	private void commitRowMetrics(LmdbNativeAttemptMetrics metrics) {
