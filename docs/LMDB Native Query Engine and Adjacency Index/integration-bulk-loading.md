@@ -84,6 +84,28 @@ one resumable recorded run through its interactive recovery flow; detailed
 workspace eligibility and atomic publication/recovery contracts are in the
 [storage guide](storage-bulk-ingestion-recovery.md).
 
+`--verify-uri-syntax true|false` overrides URI syntax checking for Rio parsers
+that support it. For example, use `--verify-uri-syntax false` to retain a URI whose
+token can be parsed but whose host fails URI syntax validation. The fast N-Triples
+and N-Quads parser retains its own lexical checks. The loader reuses the last
+explicit URI setting if it must restage an unfinished load and no new value is
+supplied.
+
+By default the CLI writes malformed input to `rejected-input.jsonl` in the new
+store and prints the path. Each entry includes the source, parser location,
+diagnostic, recovery scope, and Base64 payload (`dataBase64`). N-Triples and
+N-Quads recover at the next line. The fast parser reports the original line
+bytes and Rio reports the decoded line text. Turtle and TriG reject a complete
+syntactic unit for recoverable URI validation errors. A structural failure sends
+the remaining decoded Turtle or TriG text to the report and loading resumes at
+the next input. Other Rio parsers can reject the original document bytes and
+resume at the next input. A load with rejections and zero accepted statements
+exits with a failure and retains the report in the unfinished-load workspace.
+When resuming, the loader reuses the original reject policy. An attempt that
+fails while reading inputs retains the earlier report. Once restaging finishes
+processing the inputs, the report reflects that attempt, even if every record
+was rejected.
+
 Plain progress labels each snapshot with its phase position in the current
 pipeline (for example, `Phase 8/10`) and reports configured statement and
 RDF-star term indexes by family, name, and position (for example, `SPOC 1/2`).

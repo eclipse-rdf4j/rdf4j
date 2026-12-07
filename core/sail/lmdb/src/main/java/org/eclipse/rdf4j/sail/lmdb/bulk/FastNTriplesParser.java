@@ -61,6 +61,7 @@ final class FastNTriplesParser {
 	private int termEnd;
 	private long lineNumber;
 	private byte[] blankNodeScope;
+	private LineRejectSink lineRejectSink;
 
 	FastNTriplesParser(RDFFormat format, BooleanSupplier cancellationSignal) {
 		if (!supports(format)) {
@@ -82,6 +83,10 @@ final class FastNTriplesParser {
 	/** Sets the prefix applied to blank node labels, or {@code null} to keep labels unchanged. */
 	void blankNodeScope(byte[] scope) {
 		this.blankNodeScope = scope;
+	}
+
+	void lineRejectSink(LineRejectSink sink) {
+		this.lineRejectSink = sink;
 	}
 
 	static boolean supports(RDFFormat format) {
@@ -191,6 +196,7 @@ final class FastNTriplesParser {
 		checkCancelled();
 		activeLine = bytes;
 		lineNumber++;
+		int recordStart = start;
 		if (lineNumber == 1L && end - start >= UTF8_BOM.length
 				&& bytes[start] == UTF8_BOM[0] && bytes[start + 1] == UTF8_BOM[1]
 				&& bytes[start + 2] == UTF8_BOM[2]) {
@@ -202,31 +208,42 @@ final class FastNTriplesParser {
 			throw error("Line too long", end);
 		}
 
-		int cursor = skipHorizontalWhitespace(start);
-		if (cursor == end || bytes[cursor] == '#') {
-			return 0;
-		}
-		if (startsWithVersionDirective(cursor)) {
-			parseVersionDirective(cursor);
-			return 0;
-		}
-		byte[] subject = parseSubject(cursor);
-		cursor = skipHorizontalWhitespace(termEnd);
-		byte[] predicate = parsePredicate(cursor);
-		cursor = skipHorizontalWhitespace(termEnd);
-		byte[] object = parseObject(cursor, 0);
-		cursor = skipHorizontalWhitespace(termEnd);
+		byte[] subject;
+		byte[] predicate;
+		byte[] object;
 		byte[] context = null;
-		if (parseQuads && canStartGraphLabel(cursor)) {
-			context = parseGraph(cursor);
+		try {
+			int cursor = skipHorizontalWhitespace(start);
+			if (cursor == end || bytes[cursor] == '#') {
+				return 0;
+			}
+			if (startsWithVersionDirective(cursor)) {
+				parseVersionDirective(cursor);
+				return 0;
+			}
+			subject = parseSubject(cursor);
 			cursor = skipHorizontalWhitespace(termEnd);
-		}
-		if (cursor >= end || bytes[cursor] != '.') {
-			throw error("Expected '.'", cursor);
-		}
-		cursor = skipHorizontalWhitespace(cursor + 1);
-		if (cursor < end && bytes[cursor] != '#') {
-			throw error("Unexpected content after '.'", cursor);
+			predicate = parsePredicate(cursor);
+			cursor = skipHorizontalWhitespace(termEnd);
+			object = parseObject(cursor, 0);
+			cursor = skipHorizontalWhitespace(termEnd);
+			if (parseQuads && canStartGraphLabel(cursor)) {
+				context = parseGraph(cursor);
+				cursor = skipHorizontalWhitespace(termEnd);
+			}
+			if (cursor >= end || bytes[cursor] != '.') {
+				throw error("Expected '.'", cursor);
+			}
+			cursor = skipHorizontalWhitespace(cursor + 1);
+			if (cursor < end && bytes[cursor] != '#') {
+				throw error("Unexpected content after '.'", cursor);
+			}
+		} catch (RDFParseException failure) {
+			if (lineRejectSink == null) {
+				throw failure;
+			}
+			lineRejectSink.reject(failure, bytes, recordStart, end - recordStart);
+			return 0;
 		}
 		sink.handleStatement(subject, predicate, object, context);
 		return 1;
@@ -789,5 +806,11 @@ final class FastNTriplesParser {
 	@FunctionalInterface
 	interface StatementSink {
 		void handleStatement(byte[] subject, byte[] predicate, byte[] object, byte[] context) throws IOException;
+	}
+
+	@FunctionalInterface
+	interface LineRejectSink {
+		/** The slice excludes the record delimiter and is valid only while this callback runs. */
+		void reject(RDFParseException failure, byte[] bytes, int offset, int length) throws IOException;
 	}
 }

@@ -86,6 +86,8 @@ e2e/test-results
 papers/
 /work/
 /core/sail/lmdb/work/
+/testsuites/benchmark/industry/work/
+/dblp.ttl.gz
 
 # Workbench front end (npm project in tools/workbench)
 tools/workbench/node_modules/

@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -26,6 +27,7 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -52,6 +54,10 @@ final class BulkLoadWorkspace implements AutoCloseable {
 	 */
 	private static final String STATE_VERSION = "3";
 	private static final String STORE_FORMAT_VERSION_KEY = "store.format.version";
+	private static final String QUARANTINE_INPUT_ERRORS = "loader.quarantine-input-errors";
+	private static final String STAGING_REJECTS_RETRY = BulkInputRejectFile.NAME + ".retry";
+	private static final String VERIFY_URI_SYNTAX = "loader.verify-uri-syntax";
+	private static final String STAGED_REJECTS_DIGEST = "stage.rejected-input.sha256";
 	private static final String COMPRESSION_KEY = "compression";
 	/**
 	 * Marks how the recorded {@link #COMPRESSION_KEY} token is to be read. Version 2 is the per-artifact grammar, where
@@ -198,6 +204,26 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		return BulkLoadSettings.restore(state);
 	}
 
+	void recordUriSyntaxOverride(Boolean verifyUriSyntax) {
+		if (verifyUriSyntax != null && !phaseComplete(BulkLoadPhase.STAGE_INPUTS)) {
+			state.setProperty(VERIFY_URI_SYNTAX, verifyUriSyntax.toString());
+		}
+	}
+
+	boolean quarantineInputErrors(boolean requested) {
+		String recorded = state.getProperty(QUARANTINE_INPUT_ERRORS);
+		if (recorded == null) {
+			state.setProperty(QUARANTINE_INPUT_ERRORS, Boolean.toString(requested));
+			return requested;
+		}
+		return Boolean.parseBoolean(recorded);
+	}
+
+	Boolean uriSyntaxOverride() {
+		String value = state.getProperty(VERIFY_URI_SYNTAX);
+		return value == null ? null : Boolean.valueOf(value);
+	}
+
 	/** Resolves every encoding stage from the admitted canonical-format workspace. */
 	LmdbStoreFormat format(LmdbStoreConfig config) throws IOException {
 		return LmdbStoreFormat.forBulkGeneration(storeFormatVersion(state), config);
@@ -338,12 +364,49 @@ final class BulkLoadWorkspace implements AutoCloseable {
 		persist();
 	}
 
+	Path stagingRejectReport() {
+		Path report = directory.resolve(BulkInputRejectFile.NAME);
+		// Keep the last report until the retry finishes processing its input.
+		return Files.exists(report) ? directory.resolve(STAGING_REJECTS_RETRY) : report;
+	}
+
+	void completeStagingRejectReport(Path attempt) throws IOException {
+		Path report = directory.resolve(BulkInputRejectFile.NAME);
+		if (!attempt.equals(report)) {
+			if (Files.exists(attempt)) {
+				moveAtomically(attempt, report);
+			} else {
+				Files.deleteIfExists(report);
+			}
+		}
+	}
+
 	void recordStagedInput(CanonicalStagedInput staged) throws IOException {
 		state.setProperty("stage.statements", Long.toString(staged.statements()));
 		state.setProperty("stage.inline-value-occurrences", Long.toString(staged.inlineValueOccurrences()));
 		state.setProperty("stage.partition-count", Integer.toString(staged.partitionCount()));
 		state.setProperty("stage.component-records", joinCounts(staged.componentRecordCounts()));
 		state.setProperty("stage.component-bytes", joinCounts(staged.componentByteCounts()));
+		Path rejects = directory.resolve(BulkInputRejectFile.NAME);
+		if (Files.exists(rejects)) {
+			MessageDigest digest = BulkArtifactIntegrity.newDigest();
+			try (var input = new DigestInputStream(Files.newInputStream(rejects), digest)) {
+				input.transferTo(OutputStream.nullOutputStream());
+			}
+			state.setProperty(STAGED_REJECTS_DIGEST, BulkArtifactIntegrity.finish(digest));
+		} else {
+			state.remove(STAGED_REJECTS_DIGEST);
+		}
+	}
+
+	void copyStagedRejects(Path generation) throws IOException {
+		String digest = state.getProperty(STAGED_REJECTS_DIGEST);
+		if (digest != null) {
+			Path rejects = directory.resolve(BulkInputRejectFile.NAME);
+			try (var input = BulkArtifactIntegrity.input(Files.newInputStream(rejects), rejects, digest)) {
+				Files.copy(input, generation.resolve(BulkInputRejectFile.NAME));
+			}
+		}
 	}
 
 	private static String joinCounts(long[] counts) {
@@ -767,7 +830,8 @@ final class BulkLoadWorkspace implements AutoCloseable {
 	private void deleteIncompletePhaseOutputs(BulkLoadPhase phase) throws IOException {
 		switch (phase) {
 		case STAGE_INPUTS -> deleteRelative(StagedComponentBuckets.DIRECTORY_NAME, "namespaces.lz4",
-				CanonicalStatementStager.PREDICATE_COUNTS_FILE_NAME, "value-buckets");
+				CanonicalStatementStager.PREDICATE_COUNTS_FILE_NAME, "value-buckets", STAGING_REJECTS_RETRY,
+				BulkInputRejectFile.SCRATCH_DIRECTORY);
 		case DISTINCT_AND_ANALYZE_VALUES -> deleteRelative("dependency-buckets");
 		case PLAN_VALUE_IDS -> deleteRelative("predicate-id-plan.bin", "predicate-occurrences.bin");
 		case BUILD_MAPPED_DICTIONARY -> deleteRelative("partition-dictionary", "dictionary-runs");

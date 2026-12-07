@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.lmdb.bulk;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.BufferedInputStream;
@@ -128,6 +129,58 @@ class FastNTriplesParserRegressionTest {
 
 			assertEquals(3L, failure.getLineNumber());
 		}
+	}
+
+	@Test
+	void rejectsMalformedRecordsAndContinuesAcrossRecordBoundaries() throws IOException {
+		for (RDFFormat format : List.of(RDFFormat.NTRIPLES, RDFFormat.NQUADS)) {
+			String first = statement("first", format);
+			String last = statement("last", format);
+			String bad = "  <urn:bad> <urn:p> malformed . # å";
+			String input = first + "\r\n" + bad + "\r\n" + last;
+			int badLength = bad.getBytes(UTF_8).length;
+			for (boolean block : List.of(false, true)) {
+				List<Statement> statements = new ArrayList<>();
+				List<byte[]> rejected = new ArrayList<>();
+				List<RDFParseException> failures = new ArrayList<>();
+				FastNTriplesParser parser = new FastNTriplesParser(format, () -> false);
+				parser.lineRejectSink((failure, bytes, offset, length) -> {
+					rejected.add(Arrays.copyOfRange(bytes, offset, offset + length));
+					failures.add(failure);
+				});
+				long count;
+				if (block) {
+					byte[] bytes = ("ignored" + input).getBytes(UTF_8);
+					count = parser.parseBlock(bytes, 7, bytes.length - 7, 41, statementSink(statements));
+				} else {
+					count = parser.parse(chunkedInput(input, first.length() + 1, badLength, 2, 1),
+							statementSink(statements));
+				}
+				assertEquals(2L, count);
+				assertEquals(rio(first + "\n" + last, format), statements);
+				assertEquals(1, rejected.size());
+				assertArrayEquals(bad.getBytes(UTF_8), rejected.getFirst());
+				assertEquals(block ? 42L : 2L, failures.getFirst().getLineNumber());
+				assertEquals(bad.indexOf("malformed") + 1L, failures.getFirst().getColumnNumber());
+			}
+		}
+	}
+
+	@Test
+	void propagatesStatementAndRejectHandlerFailures() {
+		FastNTriplesParser parser = new FastNTriplesParser(RDFFormat.NTRIPLES, () -> false);
+		RDFParseException sinkFailure = new RDFParseException("Statement callback failed");
+		IOException rejectFailure = new IOException("Reject callback failed");
+		parser.lineRejectSink((failure, bytes, offset, length) -> {
+			throw rejectFailure;
+		});
+		assertSame(sinkFailure, assertThrows(RDFParseException.class,
+				() -> parser.parse(chunkedInput(STATEMENT), (subject, predicate, object, context) -> {
+					throw sinkFailure;
+				})));
+		assertSame(rejectFailure, assertThrows(IOException.class,
+				() -> parser.parse(chunkedInput("<urn:s> <urn:p> malformed ."),
+						statementSink(new ArrayList<>()))));
 	}
 
 	@Test

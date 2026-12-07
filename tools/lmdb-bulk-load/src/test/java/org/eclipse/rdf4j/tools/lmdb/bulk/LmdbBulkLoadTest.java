@@ -50,6 +50,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.config.SailRepositoryConfig;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
+import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.bulk.BulkArtifact;
 import org.eclipse.rdf4j.sail.lmdb.bulk.BulkCapacityPolicy;
@@ -59,6 +60,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.PointerBuffer;
@@ -105,6 +108,109 @@ class LmdbBulkLoadTest {
 		assertThat(config.getAutoGrow()).isTrue();
 		assertThat(config.getPageCardinalityEstimator()).isTrue();
 		assertManagerCanOpenPreparedStore(managerBase, store, 1);
+	}
+
+	@Test
+	void canDisableUriSyntaxValidationForTurtle() throws Exception {
+		Path input = temporaryDirectory.resolve("input.ttl");
+		String rejectedIri = "https://10.5220/0000195100003967";
+		Files.writeString(input, "<urn:subject> <urn:predicate> <" + rejectedIri + "> .\n");
+		Path managerBase = temporaryDirectory.resolve("server");
+		Path store = managerBase.resolve("repositories/permissive-store");
+		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+
+		int exitCode = LmdbBulkLoad.run(new String[] {
+				"--store", store.toString(), "--input", input.toString(), "--partitions", "4",
+				"--verify-uri-syntax", "false", "--progress", "none"
+		}, new ByteArrayInputStream(new byte[0]), new PrintStream(new ByteArrayOutputStream()),
+				new PrintStream(standardError));
+
+		assertThat(exitCode).as(standardError.toString(StandardCharsets.UTF_8)).isZero();
+		assertThat(store.resolve("config.ttl")).isRegularFile();
+		assertThat(store.resolve(LmdbBulkLoader.REJECTED_INPUT_FILE_NAME)).doesNotExist();
+		LocalRepositoryManager manager = new LocalRepositoryManager(managerBase.toFile());
+		try {
+			manager.init();
+			try (var connection = manager.getRepository(store.getFileName().toString()).getConnection()) {
+				assertThat(connection.hasStatement(null, null, connection.getValueFactory().createIRI(rejectedIri),
+						false)).isTrue();
+			}
+		} finally {
+			manager.shutDown();
+		}
+	}
+
+	@Test
+	void resumesIncompleteTurtleStagingWithTheLastExplicitUriSyntaxSetting() throws Exception {
+		Path input = temporaryDirectory.resolve("input.ttl");
+		String rdf = "<urn:subject> <urn:predicate> <https://10.5220/0000195100003967> .\n";
+		Files.writeString(input, rdf);
+		Path managerBase = temporaryDirectory.resolve("server");
+		Path store = managerBase.resolve("repositories").resolve("store");
+		List<String> arguments = List.of("--store", store.toString(), "--input", input.toString(),
+				"--partitions", "4", "--progress", "none");
+		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+
+		assertThat(runWithOptions(arguments, standardError, "--verify-uri-syntax", "true")).isEqualTo(1);
+		assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("Invalid IPv4 address");
+
+		Files.writeString(input, "<urn:subject> <urn:predicate> <https://10.5220/0000195100003967> ;\n"
+				+ "  <urn:other> <urn:incomplete\n");
+		assertThat(runWithOptions(arguments, standardError, "--verify-uri-syntax", "false")).isEqualTo(1);
+		assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("Unexpected end of file");
+		assertThat(store.resolve("config.ttl")).doesNotExist();
+
+		Files.writeString(input, rdf);
+		assertThat(runWithOptions(arguments, standardError))
+				.as(standardError.toString(StandardCharsets.UTF_8))
+				.isZero();
+		assertManagerCanOpenPreparedStore(managerBase, store, 1);
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void uriSyntaxOptionOverridesRioSettingsOnlyWhenExplicit() throws Exception {
+		Path input = temporaryDirectory.resolve("input.ttl");
+		Files.writeString(input, "<urn:subject> <urn:predicate> <https://10.5220/0000195100003967> .\n");
+		Path store = temporaryDirectory.resolve("store");
+		List<String> arguments = List.of("--store", store.toString(), "--input", input.toString(),
+				"--partitions", "4", "--progress", "none");
+		ByteArrayOutputStream standardError = new ByteArrayOutputStream();
+		String property = BasicParserSettings.VERIFY_URI_SYNTAX.getKey();
+		String original = System.getProperty(property);
+
+		try {
+			System.clearProperty(property);
+			assertThat(runWithOptions(arguments, standardError, "--verify-uri-syntax", "invalid")).isEqualTo(2);
+			assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("--verify-uri-syntax");
+			assertThat(store).doesNotExist();
+			assertThat(runWithOptions(arguments, standardError)).isEqualTo(1);
+			assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("Invalid IPv4 address");
+
+			System.setProperty(property, "false");
+			assertThat(runWithOptions(arguments, standardError))
+					.as(standardError.toString(StandardCharsets.UTF_8))
+					.isZero();
+
+			List<String> strictArguments = new ArrayList<>(arguments);
+			strictArguments.set(1, temporaryDirectory.resolve("strict-store").toString());
+			assertThat(runWithOptions(strictArguments, standardError, "--verify-uri-syntax", "true")).isEqualTo(1);
+			assertThat(standardError.toString(StandardCharsets.UTF_8)).contains("Invalid IPv4 address");
+		} finally {
+			if (original == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, original);
+			}
+		}
+	}
+
+	private static int runWithOptions(List<String> arguments, ByteArrayOutputStream standardError, String... options) {
+		standardError.reset();
+		List<String> allArguments = new ArrayList<>(arguments);
+		allArguments.addAll(List.of(options));
+		return LmdbBulkLoad.run(allArguments.toArray(String[]::new), new ByteArrayInputStream(new byte[0]),
+				new PrintStream(new ByteArrayOutputStream()), new PrintStream(standardError));
 	}
 
 	@Test

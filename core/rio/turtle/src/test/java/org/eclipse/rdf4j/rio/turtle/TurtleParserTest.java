@@ -26,6 +26,7 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.math.BigInteger;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -51,6 +52,7 @@ import org.eclipse.rdf4j.rio.AbstractParserTest;
 import org.eclipse.rdf4j.rio.LanguageHandler;
 import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
+import org.eclipse.rdf4j.rio.RDFRecordRecovery;
 import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.eclipse.rdf4j.rio.helpers.StatementCollector;
 import org.eclipse.rdf4j.rio.languages.RFC3066LanguageHandler;
@@ -75,6 +77,70 @@ public class TurtleParserTest extends AbstractParserTest {
 	@Override
 	protected RDFParser createRDFParser() {
 		return new TurtleParser();
+	}
+
+	@Test
+	void recoversAfterADelimitedInvalidIriReference() throws IOException {
+		assertRecoversAfterADelimitedInvalidIriReference(true);
+	}
+
+	@Test
+	void recoversAfterADelimitedInvalidIriReferenceWithUriSyntaxChecksDisabled() throws IOException {
+		assertRecoversAfterADelimitedInvalidIriReference(false);
+	}
+
+	private void assertRecoversAfterADelimitedInvalidIriReference(boolean verifyUriSyntax) throws IOException {
+		String malformed = "<urn:bad> <urn:p> <urn:partial> ;\n  <urn:link> <:bad> .";
+		String data = "<urn:first> <urn:p> <urn:o> .\n" + malformed + "\n<urn:last> <urn:p> <urn:o> .\n";
+		parser.set(BasicParserSettings.VERIFY_URI_SYNTAX, verifyUriSyntax);
+		List<Statement> accepted = new ArrayList<>();
+		List<String> rejected = new ArrayList<>();
+		StringBuilder record = new StringBuilder();
+		((TurtleParser) parser).setRecordRecovery(new RDFRecordRecovery.Handler() {
+			@Override
+			public void readCharacter(char character) {
+				record.append(character);
+			}
+
+			@Override
+			public void discardLookahead(int count) {
+				record.setLength(record.length() - count);
+			}
+
+			@Override
+			public void acceptRecord() {
+				accepted.addAll(statementCollector.getStatements());
+				statementCollector.clear();
+				record.setLength(0);
+			}
+
+			@Override
+			public void rejectRecord(RDFParseException failure, Reader remainder) {
+				assertThat(remainder).as("the next Turtle statement can still be read").isNull();
+				assertThat(failure).hasMessageContaining("empty scheme / colon at start");
+				rejected.add(record.toString());
+				statementCollector.clear();
+				record.setLength(0);
+			}
+		});
+
+		parser.parse(new StringReader(data), baseURI);
+
+		assertThat(rejected).containsExactly(malformed);
+		assertThat(accepted).extracting(statement -> statement.getSubject().stringValue())
+				.containsExactly("urn:first", "urn:last");
+	}
+
+	@Test
+	void keepsAnInvalidIriReferenceFatalWithoutRecordRecovery() {
+		parser.set(BasicParserSettings.VERIFY_URI_SYNTAX, false);
+
+		RDFParseException failure = assertThrows(RDFParseException.class,
+				() -> parser.parse(new StringReader("<urn:s> <urn:p> <:bad> ."), baseURI));
+
+		assertThat(failure).hasMessageContaining("empty scheme / colon at start");
+		assertThat(errorCollector.getFatalErrors()).hasSize(1);
+		assertThat(statementCollector.getStatements()).isEmpty();
 	}
 
 	@Test

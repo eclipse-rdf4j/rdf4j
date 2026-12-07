@@ -15,6 +15,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -24,6 +25,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.HexFormat;
@@ -157,6 +159,106 @@ class LmdbBulkLoadPublicationRecoveryTest {
 		assertEquals(2L, result.storedStatements());
 		assertFalse(Files.exists(BulkLoadWorkspace.controlDirectory(target)));
 		assertEquals(EXPECTED, read(target));
+	}
+
+	@Test
+	void resumesWithExactlyTheRejectReportFromTheCompletedStagingPhase() throws Exception {
+		Path target = temporaryDirectory.resolve("staged-with-rejects");
+		AtomicBoolean staged = new AtomicBoolean();
+		assertThrows(CancellationException.class, () -> builder(target).quarantineInputErrors()
+				.progressListener(progress -> {
+					if (progress.phase() == BulkLoadPhase.STAGE_INPUTS && progress.phaseComplete()) {
+						staged.set(true);
+					}
+				})
+				.cancellationSignal(staged::get)
+				.build()
+				.load(new ByteArrayInputStream((INPUT + "malformed RDF\n").getBytes(UTF_8)), "urn:test:",
+						RDFFormat.NQUADS));
+		Path report = BulkLoadWorkspace.controlDirectory(target).resolve(BulkInputRejectFile.NAME);
+		String original = Files.readString(report);
+		assertEquals(1L, original.lines().count());
+		Files.writeString(report, "truncated\n");
+
+		assertThrows(IOException.class, () -> builder(target).quarantineInputErrors()
+				.build()
+				.load(new UnreadableInput(), "urn:must-not-be-read:", RDFFormat.NQUADS));
+		assertFalse(Files.exists(target.resolve(BulkInputRejectFile.NAME)));
+		Files.writeString(report, original);
+
+		LmdbBulkLoader.Result result = builder(target).quarantineInputErrors()
+				.build()
+				.load(new UnreadableInput(), "urn:must-not-be-read:", RDFFormat.NQUADS);
+		assertEquals(2L, result.storedStatements());
+		assertEquals(original, Files.readString(target.resolve(BulkInputRejectFile.NAME)));
+		assertEquals(EXPECTED, read(target));
+	}
+
+	@Test
+	void resumesWithTheRecordedQuarantinePolicyWhileRestaging() throws Exception {
+		Path target = temporaryDirectory.resolve("restage-with-rejects");
+		Path input = Files.writeString(temporaryDirectory.resolve("restage.nq"), "malformed RDF\n");
+		IOException failure = assertThrows(IOException.class, () -> builder(target).quarantineInputErrors()
+				.build()
+				.load(List.of(new LmdbBulkLoader.PathInput(input, RDFFormat.NQUADS, "urn:test:"))));
+		assertTrue(failure.getMessage().contains("No valid RDF statements remained"));
+
+		Files.writeString(input, INPUT + "malformed RDF\n");
+		LmdbBulkLoader.Result result = builder(target).build().resume();
+		assertEquals(2L, result.storedStatements());
+		assertEquals(1L, Files.readString(target.resolve(BulkInputRejectFile.NAME)).lines().count());
+		assertEquals(EXPECTED, read(target));
+	}
+
+	@Test
+	void restagingAnAllRejectedInputReportsTheCurrentAttempt() throws Exception {
+		Path target = temporaryDirectory.resolve("restage-all-rejected");
+		Path input = Files.writeString(temporaryDirectory.resolve("all-invalid.nq"), "first bad record\n");
+		Path report = BulkLoadWorkspace.controlDirectory(target).resolve(BulkInputRejectFile.NAME);
+		assertThrows(IOException.class, () -> builder(target).quarantineInputErrors()
+				.build()
+				.load(List.of(new LmdbBulkLoader.PathInput(input, RDFFormat.NQUADS, "urn:test:"))));
+		String original = Files.readString(report);
+
+		Files.writeString(input, "different bad record\n");
+		IOException failure = assertThrows(IOException.class, () -> builder(target).build().resume());
+		assertTrue(failure.getMessage().contains("No valid RDF statements remained"));
+		String restaged = Files.readString(report);
+		assertNotEquals(original, restaged);
+		assertEquals(1L, restaged.lines().count());
+	}
+
+	@Test
+	void anUnavailablePathDoesNotEraseItsPreviousRejectReport() throws Exception {
+		Path target = temporaryDirectory.resolve("restage-missing-input");
+		Path input = Files.writeString(temporaryDirectory.resolve("missing.nq"), "malformed RDF\n");
+		assertThrows(IOException.class, () -> builder(target).quarantineInputErrors()
+				.build()
+				.load(List.of(new LmdbBulkLoader.PathInput(input, RDFFormat.NQUADS, "urn:test:"))));
+		Path report = BulkLoadWorkspace.controlDirectory(target).resolve(BulkInputRejectFile.NAME);
+		String original = Files.readString(report);
+		Files.move(input, temporaryDirectory.resolve("moved.nq"));
+
+		assertThrows(NoSuchFileException.class, () -> builder(target).build().resume());
+		assertEquals(original, Files.readString(report));
+
+		Files.writeString(input, INPUT);
+		assertEquals(2L, builder(target).build().resume().storedStatements());
+		assertFalse(Files.exists(target.resolve(BulkInputRejectFile.NAME)));
+	}
+
+	@Test
+	void resumeWithoutTheCallerStreamKeepsItsPreviousRejectReport() throws Exception {
+		Path target = temporaryDirectory.resolve("restage-missing-stream");
+		assertThrows(IOException.class, () -> builder(target).quarantineInputErrors()
+				.build()
+				.load(new ByteArrayInputStream("malformed RDF\n".getBytes(UTF_8)), "urn:test:", RDFFormat.NQUADS));
+		Path report = BulkLoadWorkspace.controlDirectory(target).resolve(BulkInputRejectFile.NAME);
+		String original = Files.readString(report);
+
+		IOException failure = assertThrows(IOException.class, () -> builder(target).build().resume());
+		assertTrue(failure.getMessage().contains("caller-owned stream"));
+		assertEquals(original, Files.readString(report));
 	}
 
 	private static void interruptCompletedPublication(Path target) throws IOException {

@@ -175,10 +175,14 @@ public final class LmdbBulkLoad {
 
 			LmdbBulkLoader.Builder builder = LmdbBulkLoader.builder(options.store(), config)
 					.parserMode(options.parserMode())
+					.quarantineInputErrors()
 					.valueCapacity(valueCapacity)
 					.tripleCapacity(tripleCapacity)
 					.preparedGenerationWriter((generation, preparedConfig) -> writeRepositoryConfiguration(generation,
 							repositoryId, preparedConfig));
+			if (options.verifyUriSyntax() != null) {
+				builder.verifyUriSyntax(options.verifyUriSyntax());
+			}
 			// Without a compression option the loader picks its own default, which skips compressing the staged
 			// inputs when every input is read by the fast parser.
 			if (options.compression() != null) {
@@ -236,6 +240,7 @@ public final class LmdbBulkLoad {
 					result.parsedStatements(), result.storedStatements(), result.persistedValues(),
 					result.inlineValues(), result.temporaryBytes(), result.elapsedMillis(), compression.token(),
 					valueCapacity, tripleCapacity, options.store().resolve("config.ttl"));
+			printRejectFile(options.store(), error);
 			return SUCCESS;
 		} catch (CancellationException e) {
 			error.println("LMDB bulk load cancelled");
@@ -250,8 +255,22 @@ public final class LmdbBulkLoad {
 			return USAGE_ERROR;
 		} catch (Throwable failure) {
 			error.println("LMDB bulk load failed: " + failure.getMessage());
+			try {
+				UnfinishedBulkLoad.find(options.store())
+						.map(UnfinishedBulkLoad::controlDirectory)
+						.ifPresent(directory -> printRejectFile(directory, error));
+			} catch (IOException reportFailure) {
+				failure.addSuppressed(reportFailure);
+			}
 			failure.printStackTrace(error);
 			return LOAD_FAILURE;
+		}
+	}
+
+	private static void printRejectFile(Path directory, PrintStream error) {
+		Path rejects = directory.resolve(LmdbBulkLoader.REJECTED_INPUT_FILE_NAME);
+		if (Files.isRegularFile(rejects)) {
+			error.println("Rejected RDF input: " + rejects);
 		}
 	}
 
@@ -352,6 +371,7 @@ public final class LmdbBulkLoad {
 				  --input PATH|-                   RDF file, directory, or stdin; paths may repeat
 				  --format FORMAT                  RDF format name, extension, or MIME type
 				  --parser auto|fast|rio           Parser selection (default: auto)
+				  --verify-uri-syntax true|false   Override URI syntax checks for Rio parsers
 				  --base-uri URI                   Base URI; defaults to the input URI
 				  --statement-indexes SPEC         Comma-separated statement indexes
 				  --triple-term-indexes SPEC       Comma-separated RDF-star term indexes
@@ -376,6 +396,9 @@ public final class LmdbBulkLoad {
 				  --value-capacity POLICY          Capacity policy for the value store (default: default)
 				  --triple-capacity POLICY         Capacity policy for the triple store (default: default)
 				  --help                           Show this help
+
+				Malformed input is reported in rejected-input.jsonl. Recovery continues at the next safe
+				RDF record or input file. A load with only rejected data fails and prints the report location.
 
 				Capacity policies are independent for the two stores:
 				  default                          Add room for the smaller of 100,000 items and 10% of the
@@ -426,7 +449,7 @@ public final class LmdbBulkLoad {
 			Integer partitionCount, Integer maxOpenFiles, Integer workers, Integer queueBatches,
 			ProgressMode progressMode, Path temporaryDirectory, Boolean inlineLiterals, Boolean valueHashCache,
 			Integer writeTransactionRecords, Long writeTransactionBytes, BulkCapacityPolicy valueCapacity,
-			BulkCapacityPolicy tripleCapacity, BulkCompression compression,
+			BulkCapacityPolicy tripleCapacity, BulkCompression compression, Boolean verifyUriSyntax,
 			boolean resumeRecordedRun, boolean help) {
 
 		private static Options parse(String[] arguments, InputStream standardInput, PrintStream promptOutput,
@@ -474,7 +497,7 @@ public final class LmdbBulkLoad {
 			if (help) {
 				return new Options(null, List.of(), null, LmdbBulkLoader.ParserMode.AUTO, null, null, null, null,
 						null, null, null, null, ProgressMode.PLAIN, null, null, null, null, null,
-						null, null, BulkCompression.FASTEST, false, true);
+						null, null, BulkCompression.FASTEST, null, false, true);
 			}
 			boolean resumeRecordedRun = false;
 			if (interactive) {
@@ -505,7 +528,8 @@ public final class LmdbBulkLoad {
 					parseBytes(values.get("write-transaction-bytes"), "--write-transaction-bytes"),
 					parseCapacity(values.get("value-capacity"), "--value-capacity"),
 					parseCapacity(values.get("triple-capacity"), "--triple-capacity"),
-					parseCompression(values, compressionArtifacts), resumeRecordedRun, false);
+					parseCompression(values, compressionArtifacts),
+					parseBoolean(values.get("verify-uri-syntax"), "--verify-uri-syntax"), resumeRecordedRun, false);
 		}
 	}
 
@@ -985,6 +1009,7 @@ public final class LmdbBulkLoad {
 			Map.entry("input", true),
 			Map.entry("format", true),
 			Map.entry("parser", true),
+			Map.entry("verify-uri-syntax", true),
 			Map.entry("base-uri", true),
 			Map.entry("statement-indexes", true),
 			Map.entry("triple-term-indexes", true),

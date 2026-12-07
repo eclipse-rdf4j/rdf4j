@@ -22,6 +22,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStoreFormat;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -44,6 +45,8 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
  */
 @Experimental
 public final class LmdbBulkLoader {
+	@InternalUseOnly
+	public static final String REJECTED_INPUT_FILE_NAME = BulkInputRejectFile.NAME;
 
 	static final long MIB = 1024L * 1024L;
 	static final int DEFAULT_PARTITION_COUNT = 256;
@@ -60,6 +63,8 @@ public final class LmdbBulkLoader {
 	private final LmdbStoreConfig config;
 	private final LmdbStoreFormat format;
 	private final ParserMode parserMode;
+	private final Boolean verifyUriSyntax;
+	private final boolean quarantineInputErrors;
 	private final long memoryBudgetBytes;
 	private final int partitionCount;
 	private final int maxOpenFiles;
@@ -84,6 +89,8 @@ public final class LmdbBulkLoader {
 		config = builder.config;
 		format = LmdbStoreFormat.forNewStore(config);
 		parserMode = builder.parserMode;
+		verifyUriSyntax = builder.verifyUriSyntax;
+		quarantineInputErrors = builder.quarantineInputErrors;
 		memoryBudgetBytes = builder.memoryBudgetBytes;
 		partitionCount = builder.partitionCount;
 		maxOpenFiles = builder.maxOpenFiles;
@@ -201,6 +208,14 @@ public final class LmdbBulkLoader {
 
 	ParserMode parserMode() {
 		return parserMode;
+	}
+
+	Boolean verifyUriSyntax() {
+		return verifyUriSyntax;
+	}
+
+	boolean quarantineInputErrors() {
+		return quarantineInputErrors;
 	}
 
 	long memoryBudgetBytes() {
@@ -326,6 +341,8 @@ public final class LmdbBulkLoader {
 		private final Path target;
 		private final LmdbStoreConfig config;
 		private ParserMode parserMode = ParserMode.AUTO;
+		private Boolean verifyUriSyntax;
+		private boolean quarantineInputErrors;
 		private long memoryBudgetBytes = defaultMemoryBudgetBytes();
 		private int partitionCount = DEFAULT_PARTITION_COUNT;
 		private int maxOpenFiles = DEFAULT_MAX_OPEN_FILES;
@@ -353,6 +370,20 @@ public final class LmdbBulkLoader {
 
 		public Builder parserMode(ParserMode parserMode) {
 			this.parserMode = Objects.requireNonNull(parserMode, "parserMode");
+			return this;
+		}
+
+		/** Overrides URI syntax verification when staging inputs with Rio parsers that support the setting. */
+		@InternalUseOnly
+		public Builder verifyUriSyntax(boolean verifyUriSyntax) {
+			this.verifyUriSyntax = verifyUriSyntax;
+			return this;
+		}
+
+		/** Reports malformed input and continues when the parser can safely resume. */
+		@InternalUseOnly
+		public Builder quarantineInputErrors() {
+			quarantineInputErrors = true;
 			return this;
 		}
 

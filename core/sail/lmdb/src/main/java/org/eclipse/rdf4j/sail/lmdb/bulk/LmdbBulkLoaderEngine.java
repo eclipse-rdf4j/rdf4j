@@ -16,6 +16,8 @@ import java.io.BufferedInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.Channels;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -25,10 +27,14 @@ import java.util.zip.GZIPInputStream;
 
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.rio.RDFFormat;
+import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFHandlerException;
+import org.eclipse.rdf4j.rio.RDFParseException;
 import org.eclipse.rdf4j.rio.RDFParser;
+import org.eclipse.rdf4j.rio.RDFRecordRecovery;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.rio.helpers.AbstractRDFHandler;
+import org.eclipse.rdf4j.rio.helpers.BasicParserSettings;
 import org.eclipse.rdf4j.sail.lmdb.LmdbNativeBulkStore;
 
 final class LmdbBulkLoaderEngine {
@@ -38,13 +44,14 @@ final class LmdbBulkLoaderEngine {
 
 	static LmdbBulkLoader.Result load(LmdbBulkLoader loader, InputStream input, String baseUri, RDFFormat format)
 			throws IOException {
-		return load(loader, (workspace, scheduler) -> stage(loader, workspace, scheduler, input, baseUri, format),
+		return load(loader, (workspace, scheduler, rejects) -> stage(loader, workspace, scheduler, rejects,
+				input, baseUri, format),
 				BulkLoadInputs.ofStream(), List.of(format));
 	}
 
 	static LmdbBulkLoader.Result load(LmdbBulkLoader loader, List<LmdbBulkLoader.PathInput> inputs)
 			throws IOException {
-		return load(loader, (workspace, scheduler) -> stage(loader, workspace, scheduler, inputs),
+		return load(loader, (workspace, scheduler, rejects) -> stage(loader, workspace, scheduler, rejects, inputs),
 				BulkLoadInputs.ofPaths(inputs), inputs.stream().map(LmdbBulkLoader.PathInput::format).toList());
 	}
 
@@ -53,7 +60,7 @@ final class LmdbBulkLoaderEngine {
 	 * which case the run has to be re-read from the inputs it recorded for itself.
 	 */
 	static LmdbBulkLoader.Result resume(LmdbBulkLoader loader) throws IOException {
-		return load(loader, (workspace, scheduler) -> {
+		return load(loader, (workspace, scheduler, rejects) -> {
 			BulkLoadInputs recorded = workspace.recordedInputs();
 			if (recorded == null) {
 				throw new IOException("LMDB bulk load for " + loader.target()
@@ -64,7 +71,7 @@ final class LmdbBulkLoaderEngine {
 						+ " read a caller-owned stream that cannot be opened again, and stopped before that stream was"
 						+ " staged; resume it by supplying the same stream");
 			}
-			return stage(loader, workspace, scheduler, recorded.paths());
+			return stage(loader, workspace, scheduler, rejects, recorded.paths());
 		}, null, List.of());
 	}
 
@@ -83,6 +90,8 @@ final class LmdbBulkLoaderEngine {
 				BulkTaskScheduler scheduler = new BulkTaskScheduler(loader.workers(), loader.memoryBudgetBytes(),
 						Math.max(3, loader.maxOpenFiles()))) {
 			try {
+				workspace.recordUriSyntaxOverride(loader.verifyUriSyntax());
+				boolean quarantineInputErrors = workspace.quarantineInputErrors(loader.quarantineInputErrors());
 				if (inputs != null) {
 					// Recorded before the first phase persists, so an interruption anywhere after this knows what to
 					// read.
@@ -110,7 +119,19 @@ final class LmdbBulkLoaderEngine {
 					staged = workspace.stagedInput(loader.partitionCount());
 				} else {
 					workspace.startPhase(BulkLoadPhase.STAGE_INPUTS);
-					staged = stagingAction.stage(workspace, scheduler);
+					Path rejectReport = workspace.stagingRejectReport();
+					String firstRejection;
+					try (BulkInputRejectFile rejects = quarantineInputErrors
+							? new BulkInputRejectFile(rejectReport, loader.cancellationSignal())
+							: null) {
+						staged = stagingAction.stage(workspace, scheduler, rejects);
+						firstRejection = rejects == null ? null : rejects.firstMessage();
+					}
+					workspace.completeStagingRejectReport(rejectReport);
+					if (firstRejection != null && staged.statements() == 0L) {
+						throw new IOException("No valid RDF statements remained after rejecting malformed input: "
+								+ firstRejection);
+					}
 					workspace.recordStagedInput(staged);
 					workspace.completePhase(BulkLoadPhase.STAGE_INPUTS);
 				}
@@ -217,6 +238,7 @@ final class LmdbBulkLoaderEngine {
 						workspace.progressReporter());
 				checkCancelled(loader);
 				loader.preparedGenerationWriter().write(generation.directory(), writeResult.preparedConfig());
+				workspace.copyStagedRejects(generation.directory());
 				checkCancelled(loader);
 				LmdbNativeBulkStore.requirePreparedGeneration(generation.directory(),
 						writeResult.preparedConfig(), writeResult.validation());
@@ -250,7 +272,9 @@ final class LmdbBulkLoaderEngine {
 	}
 
 	private static CanonicalStagedInput stage(LmdbBulkLoader loader, BulkLoadWorkspace workspace,
-			BulkTaskScheduler scheduler, InputStream input, String baseUri, RDFFormat format) throws IOException {
+			BulkTaskScheduler scheduler, BulkInputRejectFile rejects, InputStream input, String baseUri,
+			RDFFormat format)
+			throws IOException {
 		if (ParallelStager.applicable(loader, List.of(format))) {
 			// The caller owns the stream: parallel staging must not close it.
 			InputStream callerOwned = new FilterInputStream(input) {
@@ -259,19 +283,20 @@ final class LmdbBulkLoaderEngine {
 				}
 			};
 			return ParallelStager.stage(loader, workspace, scheduler,
-					List.of(new ParallelStager.Input(() -> callerOwned, format, baseUri, null)));
+					List.of(new ParallelStager.Input(() -> callerOwned, format, baseUri, null)), rejects);
 		}
 		try (CanonicalStatementStager stager = new CanonicalStatementStager(workspace.directory(),
 				workspace.format(loader.config()),
 				loader.partitionCount(), loader.maxOpenFiles(), loader.memoryBudgetBytes(),
 				workspace.compression())) {
-			parse(loader, workspace, stager, input, baseUri, format, null);
+			parse(loader, workspace, stager, rejects, baseUri, input, null, baseUri, format, null);
 			return stager.stagedInput();
 		}
 	}
 
 	private static CanonicalStagedInput stage(LmdbBulkLoader loader, BulkLoadWorkspace workspace,
-			BulkTaskScheduler scheduler, List<LmdbBulkLoader.PathInput> inputs) throws IOException {
+			BulkTaskScheduler scheduler, BulkInputRejectFile rejects, List<LmdbBulkLoader.PathInput> inputs)
+			throws IOException {
 		if (ParallelStager.applicable(loader, inputs.stream().map(LmdbBulkLoader.PathInput::format).toList())) {
 			List<ParallelStager.Input> parallelInputs = new ArrayList<>(inputs.size());
 			for (int index = 0; index < inputs.size(); index++) {
@@ -280,7 +305,7 @@ final class LmdbBulkLoaderEngine {
 				parallelInputs.add(new ParallelStager.Input(() -> Files.newInputStream(path), input.format(),
 						path.toString(), inputs.size() > 1 ? FastNTriplesParser.blankNodeScope(index) : null));
 			}
-			return ParallelStager.stage(loader, workspace, scheduler, parallelInputs);
+			return ParallelStager.stage(loader, workspace, scheduler, parallelInputs, rejects);
 		}
 		try (CanonicalStatementStager stager = new CanonicalStatementStager(workspace.directory(),
 				workspace.format(loader.config()),
@@ -289,8 +314,9 @@ final class LmdbBulkLoaderEngine {
 			for (int index = 0; index < inputs.size(); index++) {
 				LmdbBulkLoader.PathInput input = inputs.get(index);
 				checkCancelled(loader);
-				try (InputStream stream = Files.newInputStream(input.path())) {
-					parse(loader, workspace, stager, stream, input.baseUri(), input.format(),
+				try (SeekableByteChannel channel = Files.newByteChannel(input.path())) {
+					parse(loader, workspace, stager, rejects, input.path().toString(), Channels.newInputStream(channel),
+							channel, input.baseUri(), input.format(),
 							inputs.size() > 1 ? FastNTriplesParser.blankNodeScope(index) : null);
 				}
 			}
@@ -299,10 +325,15 @@ final class LmdbBulkLoaderEngine {
 	}
 
 	private static void parse(LmdbBulkLoader loader, BulkLoadWorkspace workspace, CanonicalStatementStager stager,
-			InputStream input, String baseUri, RDFFormat format, byte[] blankNodeScope) throws IOException {
+			BulkInputRejectFile rejects, String source, InputStream input, SeekableByteChannel channel,
+			String baseUri, RDFFormat format, byte[] blankNodeScope) throws IOException {
 		if (useFastParser(loader, format)) {
 			FastNTriplesParser fastParser = new FastNTriplesParser(format, loader.cancellationSignal());
 			fastParser.blankNodeScope(blankNodeScope);
+			if (rejects != null) {
+				fastParser.lineRejectSink(
+						(failure, bytes, offset, length) -> rejects.write(source, failure, bytes, offset, length));
+			}
 			fastParser.parse(input, (subject, predicate, object, context) -> {
 				stager.writeCanonicalStatement(subject, predicate, object, context);
 				workspace.progress(1L, statementBytes(subject, predicate, object, context));
@@ -310,8 +341,12 @@ final class LmdbBulkLoaderEngine {
 			checkCancelled(loader);
 			return;
 		}
-		RDFParser parser = parser(loader, format);
-		parser.setRDFHandler(new AbstractRDFHandler() {
+		RDFParser parser = Rio.createParser(format);
+		Boolean verifyUriSyntax = workspace.uriSyntaxOverride();
+		if (verifyUriSyntax != null) {
+			parser.set(BasicParserSettings.VERIFY_URI_SYNTAX, verifyUriSyntax);
+		}
+		RDFHandler destination = new AbstractRDFHandler() {
 			@Override
 			public void handleNamespace(String prefix, String uri) throws RDFHandlerException {
 				checkCancelled(loader);
@@ -332,8 +367,26 @@ final class LmdbBulkLoaderEngine {
 					throw new RDFHandlerException(e);
 				}
 			}
-		});
-		parser.parse(decompressIfRequired(input), baseUri);
+		};
+		if (rejects == null) {
+			parser.setRDFHandler(destination);
+			parser.parse(decompressIfRequired(input), baseUri);
+		} else {
+			Path scratch = Files
+					.createDirectories(workspace.directory().resolve(BulkInputRejectFile.SCRATCH_DIRECTORY));
+			try (RdfUnitBuffer buffer = new RdfUnitBuffer(scratch, destination)) {
+				parser.setRDFHandler(buffer);
+				if (parser instanceof RDFRecordRecovery recovery) {
+					try (var records = new RdfRecordBuffer(source, scratch, buffer, rejects)) {
+						recovery.setRecordRecovery(records);
+						parser.parse(decompressIfRequired(input), baseUri);
+					}
+				} else if (UnframedRdfInput.parse(parser, rejects, input, channel, source, baseUri, scratch,
+						loader.cancellationSignal())) {
+					buffer.accept();
+				}
+			}
+		}
 		checkCancelled(loader);
 	}
 
@@ -348,7 +401,7 @@ final class LmdbBulkLoaderEngine {
 		return Math.addExact(count, records.valueHashes().rows());
 	}
 
-	private static InputStream decompressIfRequired(InputStream input) throws IOException {
+	static InputStream decompressIfRequired(InputStream input) throws IOException {
 		BufferedInputStream buffered = input instanceof BufferedInputStream existing
 				? existing
 				: new BufferedInputStream(input, 64 * 1024);
@@ -357,10 +410,6 @@ final class LmdbBulkLoaderEngine {
 		int second = buffered.read();
 		buffered.reset();
 		return first == 0x1f && second == 0x8b ? new GZIPInputStream(buffered, 64 * 1024) : buffered;
-	}
-
-	private static RDFParser parser(LmdbBulkLoader loader, RDFFormat format) throws IOException {
-		return Rio.createParser(format);
 	}
 
 	private static boolean useFastParser(LmdbBulkLoader loader, RDFFormat format) throws IOException {
@@ -385,6 +434,8 @@ final class LmdbBulkLoaderEngine {
 	@FunctionalInterface
 	private interface StagingAction {
 
-		CanonicalStagedInput stage(BulkLoadWorkspace workspace, BulkTaskScheduler scheduler) throws IOException;
+		CanonicalStagedInput stage(BulkLoadWorkspace workspace, BulkTaskScheduler scheduler,
+				BulkInputRejectFile rejects)
+				throws IOException;
 	}
 }
