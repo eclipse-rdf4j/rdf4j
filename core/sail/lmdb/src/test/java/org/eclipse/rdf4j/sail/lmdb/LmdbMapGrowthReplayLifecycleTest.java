@@ -188,7 +188,8 @@ class LmdbMapGrowthReplayLifecycleTest {
 						// This publication must not be missed by a newly registered SERIALIZABLE validator.
 						try (SailConnection writer = store.getConnection()) {
 							writer.begin(IsolationLevels.SNAPSHOT);
-							writer.addStatement(observedSubject, FIRST_PREDICATE, VF.createLiteral("after-reservation"));
+							writer.addStatement(observedSubject, FIRST_PREDICATE,
+									VF.createLiteral("after-reservation"));
 							writer.commit();
 						}
 					}

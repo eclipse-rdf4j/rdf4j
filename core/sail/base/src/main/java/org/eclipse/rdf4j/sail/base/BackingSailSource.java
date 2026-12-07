@@ -42,9 +42,9 @@ public abstract class BackingSailSource implements SailSource {
 	}
 
 	/**
-	 * Validation boundary of the admitted physical snapshot, while the root branches are guarded.
-	 * Return -1 for an unknown boundary, the admitted publication version for a versioned source, or
-	 * {@link Long#MAX_VALUE} when all preceding logical publications are represented by the acquired dataset.
+	 * Validation boundary of the admitted physical snapshot, while the root branches are guarded. Return -1 for an
+	 * unknown boundary, the admitted publication version for a versioned source, or {@link Long#MAX_VALUE} when all
+	 * preceding logical publications are represented by the acquired dataset.
 	 */
 	@InternalUseOnly
 	protected long serializableSnapshotVersion() {
@@ -52,8 +52,8 @@ public abstract class BackingSailSource implements SailSource {
 	}
 
 	/**
-	 * Earliest physical snapshot version that can include a successfully published frozen batch.
-	 * Return -1 when the backing source cannot certify such a version. Aborted batches must still be removed.
+	 * Earliest physical snapshot version that can include a successfully published frozen batch. Return -1 when the
+	 * backing source cannot certify such a version. Aborted batches must still be removed.
 	 */
 	@InternalUseOnly
 	protected long serializablePublicationVersion() {

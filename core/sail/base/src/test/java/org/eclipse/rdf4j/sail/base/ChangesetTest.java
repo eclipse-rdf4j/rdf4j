@@ -261,8 +261,10 @@ public class ChangesetTest {
 		IRI early = vf.createIRI("urn:early");
 		IRI late = vf.createIRI("urn:late");
 		IRI unknown = vf.createIRI("urn:unknown");
-		try (Changeset prefix = getChangeset(); Changeset suffix = getChangeset();
-				Changeset unversioned = getChangeset(); Changeset history = getChangeset();
+		try (Changeset prefix = getChangeset();
+				Changeset suffix = getChangeset();
+				Changeset unversioned = getChangeset();
+				Changeset history = getChangeset();
 				Changeset validator = getChangeset()) {
 			prefix.approve(vf.createStatement(early, RDF.TYPE, RDFS.RESOURCE));
 			suffix.approve(vf.createStatement(late, RDF.TYPE, RDFS.RESOURCE));
@@ -294,8 +296,10 @@ public class ChangesetTest {
 
 	@Test
 	void validationHistoryRetainsStatementChangesButNotObservationsOrNamespaces() {
-		try (Changeset observation = getChangeset(); Changeset namespace = getChangeset();
-				Changeset clear = getChangeset(); Changeset validator = getChangeset()) {
+		try (Changeset observation = getChangeset();
+				Changeset namespace = getChangeset();
+				Changeset clear = getChangeset();
+				Changeset validator = getChangeset()) {
 			observation.observe(null, RDF.TYPE, null);
 			namespace.setNamespace("ex", "urn:example:");
 			clear.clear();

@@ -2356,7 +2356,8 @@ class SailSourceBranch implements SailSource, FrozenFlush {
 				adopted = true;
 				batch.enlist(context);
 				long version = snapshotAcquisition != null && statementBufferSource != null
-						? statementBufferSource.serializablePublicationVersion() : -1;
+						? statementBufferSource.serializablePublicationVersion()
+						: -1;
 				for (Changeset change : staged) {
 					if (change.hasStatementChanges()) {
 						for (Changeset other : pending) {
