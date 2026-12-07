@@ -1,0 +1,8 @@
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$PreferredBeforeOrdinary
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$OrdinaryAfterPreferred
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$OrdinaryBeforePreferred
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$PreferredAfterOrdinary
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$FirstOrdinary
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$SecondOrdinary
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$FirstPreferred
+org.eclipse.rdf4j.common.lang.service.ServiceRegistryTest$SecondPreferred
