@@ -183,6 +183,11 @@ interface AdjacencySourceScanner extends AutoCloseable {
 		return null;
 	}
 
+	/** Counts ordered ranges approximately without visiting their statements. Null means unavailable. */
+	default long[] approximateRangeStatementCounts(int plane, ScanRange[] ranges) throws IOException {
+		return null;
+	}
+
 	/** Replays one planned source range, or the complete covered plane when {@code range} is null. */
 	default void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer)
 			throws IOException {

@@ -5585,6 +5585,46 @@ class TripleStore implements Closeable {
 		}
 	}
 
+	/** Estimates the work of disjoint ranges on a single ordered adjacency source index. */
+	long[] approximateAdjacencyRangeCounts(long snapshotId, boolean explicit,
+			AdjacencySourceScanner.ScanRange[] ranges) {
+		LmdbPageCardinalityEstimator estimator = pageEstimator;
+		if (estimator == null || ranges.length == 0) {
+			return null;
+		}
+		String index = ranges[0].keyRange().indexFieldSeq();
+		List<byte[]> boundaries = new ArrayList<>(2 * ranges.length);
+		for (AdjacencySourceScanner.ScanRange range : ranges) {
+			LmdbKeyRange keys = range.keyRange();
+			if (!index.equals(keys.indexFieldSeq())) {
+				return null;
+			}
+			if (keys.lowKey() != null) {
+				boundaries.add(keys.lowKey());
+			}
+			if (keys.highKeyExclusive() != null) {
+				boundaries.add(keys.highKeyExclusive());
+			}
+		}
+		try {
+			String dbName = TripleIndex.nativeDatabaseName(index, explicit);
+			long total = estimator.totalEntries(snapshotId, dbName);
+			long[] ranks = estimator.estimateEntryRanks(snapshotId, dbName, boundaries.toArray(byte[][]::new));
+			long[] counts = new long[ranges.length];
+			int boundary = 0;
+			for (int i = 0; i < ranges.length; i++) {
+				LmdbKeyRange keys = ranges[i].keyRange();
+				long low = keys.lowKey() == null ? 0 : ranks[boundary++];
+				long high = keys.highKeyExclusive() == null ? total : ranks[boundary++];
+				counts[i] = high - low;
+			}
+			return counts;
+		} catch (IOException e) {
+			logger.debug("Approximate adjacency range counts unavailable on index {}", index, e);
+			return null;
+		}
+	}
+
 	/**
 	 * Estimates the number of explicit and inferred statements matching the supplied value IDs.
 	 *
