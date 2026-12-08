@@ -107,12 +107,16 @@ final class LmdbNativeSelector {
 		LmdbNativeCandidate.PhysicalEvidence bestEvidence = LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
-			LmdbNativeCostVector vector = candidate.quote()
-					.forSlice(consumableRows(candidate.quote(), sliceRows, distinctConsumer));
+			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer);
 			double quotedWorkers = candidate.quote().startup().expected(LmdbNativeCostVector.Feature.WORKER_START);
 			candidateWorkers[i] = quotedWorkers > 0D ? Math.max(1, (int) Math.ceil(quotedWorkers))
 					: LmdbNativeCandidate.isParallel(candidate.id()) ? parallelWorkers : 0;
-			double fixed = LmdbNativeStaticPrior.fixedNanos(candidates.get(i).id());
+			// A cursor with a completed-group prefix quote already prices its startup and required work.
+			// The legacy strategy-name intercept was fitted to whole aggregate executions.
+			double fixed = sliceRows >= 0D
+					&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.GROUP_PREFIX
+							? 0D
+							: LmdbNativeStaticPrior.fixedNanos(candidate.id());
 			LmdbNativeWork priced = prior.price(vector);
 			nanos[i] = LmdbNativeWork.between(priced.low() + fixed, priced.high() + fixed);
 			expected[i] = prior.expected(vector) + fixed;
@@ -129,7 +133,8 @@ final class LmdbNativeSelector {
 			}
 			estimated[i] = estimatedInterval(expected[i], nanos[i], candidate.quote().inputSpread());
 			ordinary |= !candidates.get(i).lastResort();
-			if (physicalGroup && !candidate.lastResort() && candidate.physical().compareTo(bestEvidence) > 0
+			if (physicalGroup && sliceRows < 0D && !candidate.lastResort()
+					&& candidate.physical().compareTo(bestEvidence) > 0
 					&& (hasPrice[i] || candidate.physical() == LmdbNativeCandidate.PhysicalEvidence.BOUNDED)) {
 				bestEvidence = candidate.physical();
 			}
@@ -168,6 +173,10 @@ final class LmdbNativeSelector {
 			String base = LmdbNativeCandidate.baseId(id);
 			for (int j = 0; j < n; j++) {
 				if (j == i || !structurallyEligible[j]) {
+					continue;
+				}
+				if (sliceRows >= 0D
+						&& candidates.get(i).completion().boundary() != candidates.get(j).completion().boundary()) {
 					continue;
 				}
 				if (candidates.get(j).dominates().contains(id) || candidates.get(j).dominates().contains(base)) {

@@ -313,10 +313,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 		BindingSet input = frameBindings(row, execution.queryBase());
 		BindingSet body = NativeEntryBindings.preserve(input, projection == null ? input
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
+		NativeRowDemand demand = row.remainingDemand();
 		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation,
 				() -> {
-					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body)
-							: nativeStep.physicalPlan(body);
+					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body, demand)
+							: nativeStep.physicalPlan(body, demand);
 					if (selected != null && LmdbNativeStrategyPreview.active()) {
 						LmdbNativeStrategyPreview.inspect(selected.step());
 					}
@@ -391,12 +392,12 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return "NativeSubquery(frameInputs=" + Arrays.toString(frameInputNames) + ", step=" + nested + ")";
 	}
 
-	void explainStrategies() {
+	void explainStrategies(NativeRowDemand demand) {
 		if (frameInputNames.length == 0) {
-			LmdbNativeStrategyPreview.inspect(step);
+			LmdbNativeStrategyPreview.inspect(step, demand);
 		} else {
 			QueryExplanationContext.withRuntimeCondition("Outer-row values required for "
-					+ String.join(", ", frameInputNames), () -> LmdbNativeStrategyPreview.inspect(step));
+					+ String.join(", ", frameInputNames), () -> LmdbNativeStrategyPreview.inspect(step, demand));
 		}
 	}
 
@@ -591,10 +592,11 @@ final class NativeSubqueryPlan implements SlotPlan {
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
 		NativeLmdbQuerySource source = row.source;
 		NativeCancellationToken cancellation = row.cancellation;
+		NativeRowDemand demand = row.remainingDemand();
 		NativeResultCursor delegate = inLexicalScope(source, cancellation,
 				() -> columns != null && prepared instanceof NativeResultStep nativeStep
-						? nativeStep.evaluateProjectedNative(bodyInput, columns)
-						: NativeResultSteps.open(prepared, bodyInput));
+						? nativeStep.evaluateProjectedNative(bodyInput, columns, demand)
+						: NativeResultSteps.open(prepared, bodyInput, demand));
 		return new NativeResultCursor() {
 			@Override
 			public NativeResultRow next() {

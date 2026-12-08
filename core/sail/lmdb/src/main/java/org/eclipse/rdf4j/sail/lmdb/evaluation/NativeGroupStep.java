@@ -173,17 +173,34 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-		return evaluate(bindings, null);
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+		return usePrefixArbitration(bindings, demand) ? NativeResultSteps.rdf(evaluateNative(bindings, demand))
+				: evaluate(bindings, null, null);
+	}
+
+	private boolean usePrefixArbitration(BindingSet bindings, NativeRowDemand demand) {
+		return demand.bounded() && groupSlots.length != 0 && !hasOptionalOnlyBinding(bindings)
+				&& NativeRowSeeder.supports(bindings, layout, source);
 	}
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		return evaluateNative(bindings, null, null);
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+		return evaluateNative(bindings, null, null, demand);
 	}
 
 	private NativeResultCursor evaluateNative(BindingSet bindings, NativeGroupResultCursor.GroupingPlan fixedPlan,
-			Set<String> observedColumns) {
+			Set<String> observedColumns, NativeRowDemand demand) {
 		if (fixedPlan == null && !requiresPhysicalResults()
+				&& !usePrefixArbitration(bindings, demand)
 				&& (!hasExclusiveInput() || !NativeRowSeeder.supports(bindings, layout, source))) {
 			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
 		}
@@ -248,20 +265,31 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				throw new QueryEvaluationException(failure);
 			}
 		}
-		return new NativeGroupResultCursor(this, iteration, evaluation.executionContext(), closeContext);
+		return new NativeGroupResultCursor(this, iteration, evaluation.executionContext(), closeContext,
+				null, true, observedColumns, demand);
 	}
 
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-		return physicalPlan(bindings, false);
+		return physicalPlan(bindings, NativeRowDemand.ALL);
 	}
 
 	@Override
 	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-		return physicalPlan(bindings, true);
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
 	}
 
-	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical) {
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, false, demand);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, true, demand);
+	}
+
+	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical, NativeRowDemand demand) {
 		if (hasOptionalOnlyBinding(bindings) || !NativeRowSeeder.supports(bindings, layout, source)) {
 			return null;
 		}
@@ -291,7 +319,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			LmdbNativeOffers<NativeGroupResultCursor.GroupingPlan> offers = new LmdbNativeOffers<NativeGroupResultCursor.GroupingPlan>(
 					LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
 							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
-			NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row);
+			NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row, demand);
 			NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
 			for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
 					: List.of(ordered, table)) {
@@ -309,6 +337,9 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 						new LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>(() -> bound,
 								input.estimateWork(row, row.boundMask()), bound.tag(), () -> {
 								}).withAggregatePhysicalPlan(physical));
+				if (demand.bounded()) {
+					proposal.withCompletion(bound.completion(groupSlots, row));
+				}
 				NativePhysicalWorkQuote quote = proposal.typedQuote();
 				if (quote == null) {
 					quote = proposal.directTimingQuote();
@@ -325,7 +356,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				}
 				plans.put(bound.tag(), new OfferedGroup(bound, output, evidence));
 				offers.offer(bound.tag(), () -> proposal);
-				if (boundedLexical && bound.streaming()) {
+				if (boundedLexical && !demand.bounded() && bound.streaming()) {
 					// A bounded consumer can use the admitted complete-prefix reducer. A retaining table is needed
 					// only when that recipe cannot satisfy the handoff or the requested rows have no complete prefix.
 					break;
@@ -334,6 +365,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			LmdbNativeCandidate<NativeGroupResultCursor.GroupingPlan> choice = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), originalExpr)
 							.forcing(forcedExecutionStrategyName())
+							.demand(demand, false)
 							.quotedChoice(null);
 			OfferedGroup chosen = choice == null ? null : plans.get(choice.id());
 			return chosen == null ? null
@@ -367,17 +399,33 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
 			public NativeResultCursor evaluateNative(BindingSet input) {
-				return NativeGroupStep.this.evaluateNative(input, bound, null);
+				return evaluateNative(input, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public NativeResultCursor evaluateNative(BindingSet input, NativeRowDemand demand) {
+				return NativeGroupStep.this.evaluateNative(input, bound, null, demand);
 			}
 
 			@Override
 			public NativeResultCursor evaluateProjectedNative(BindingSet input, Set<String> columns) {
-				return NativeGroupStep.this.evaluateNative(input, bound, columns);
+				return evaluateProjectedNative(input, columns, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public NativeResultCursor evaluateProjectedNative(BindingSet input, Set<String> columns,
+					NativeRowDemand demand) {
+				return NativeGroupStep.this.evaluateNative(input, bound, columns, demand);
 			}
 
 			@Override
 			public CloseableIteration<BindingSet> evaluate(BindingSet input) {
-				return NativeResultSteps.rdf(evaluateNative(input));
+				return evaluate(input, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public CloseableIteration<BindingSet> evaluate(BindingSet input, NativeRowDemand demand) {
+				return NativeResultSteps.rdf(evaluateNative(input, demand));
 			}
 
 			@Override
@@ -440,7 +488,11 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	 * an early-pruning optimization; this predicate remains the authoritative HAVING evaluation.
 	 */
 	CloseableIteration<BindingSet> evaluateWithScopedHaving(BindingSet bindings,
-			GenericSubplanDescriptor havingDescriptor) {
+			GenericSubplanDescriptor havingDescriptor, NativeRowDemand demand) {
+		if (usePrefixArbitration(bindings, demand)) {
+			NativeResultCursor cursor = evaluateNative(bindings, demand);
+			return applyScopedHaving(NativeResultSteps.rdf(cursor), cursor.executionContext(), havingDescriptor);
+		}
 		return evaluate(bindings, havingDescriptor);
 	}
 
@@ -628,6 +680,11 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 
 	@Override
 	public void explainStrategies() {
+		explainStrategies(NativeRowDemand.ALL);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
 		NativeGroupIteration iteration = new NativeGroupIteration(source, arg, layout, groupSlots, aggregates,
 				strictCompare, QueryExplanationContext.bindings(), prefixPattern, prefixRunPlan, prefixCountRunRows,
 				prefixDistinctRuns, prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection,
@@ -636,8 +693,9 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		iteration.alternatives = alternatives;
 		RowState row = new RowState(source, layout, QueryExplanationContext.bindings(), originalExpr);
 		if (iteration.initialize(row)) {
-			if (requiresPhysicalResults() || hasExclusiveInput()) {
-				try (NativeGroupResultCursor owner = new NativeGroupResultCursor(this, iteration, null, false)) {
+			if (requiresPhysicalResults() || hasExclusiveInput() || usePrefixArbitration(iteration.base, demand)) {
+				try (NativeGroupResultCursor owner = new NativeGroupResultCursor(this, iteration, null, false,
+						null, true, null, demand)) {
 					owner.previewPhysicalSite(row);
 				} catch (IOException failure) {
 					throw new QueryEvaluationException(failure);
@@ -674,15 +732,21 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 
 	private CloseableIteration<BindingSet> applyScopedHaving(CloseableIteration<BindingSet> iteration,
 			NativeLmdbQuerySource evalSource, GenericSubplanDescriptor havingDescriptor) {
+		return applyScopedHaving(iteration,
+				evalSource instanceof SyntheticValueSource synthetic ? synthetic.executionContext() : null,
+				havingDescriptor);
+	}
+
+	private CloseableIteration<BindingSet> applyScopedHaving(CloseableIteration<BindingSet> iteration,
+			NativeExecutionContext executionContext, GenericSubplanDescriptor havingDescriptor) {
 		if (havingDescriptor == null) {
 			return iteration;
 		}
-		if (!(evalSource instanceof SyntheticValueSource)) {
+		if (executionContext == null) {
 			iteration.close();
 			throw new IllegalStateException("evaluation-scoped HAVING requires a native execution context");
 		}
 		try {
-			NativeExecutionContext executionContext = ((SyntheticValueSource) evalSource).executionContext();
 			NativeBindingSetValueEvaluator evaluator = executionContext.genericStep(havingDescriptor, () -> {
 				QueryEvaluationContext scoped = executionContext
 						.genericContext(context, strategy);

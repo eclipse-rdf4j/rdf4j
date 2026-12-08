@@ -161,11 +161,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 			}
 			NativeGroupStep nativeGroupStep = (NativeGroupStep) groupStep;
 			return new NativeHavingStep(groupStep,
-					bindings -> nativeGroupStep.evaluateWithScopedHaving(bindings, descriptor));
+					(bindings, demand) -> nativeGroupStep.evaluateWithScopedHaving(bindings, descriptor, demand));
 		}
 		Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
-		return NativeHavingStep.pure(groupStep, descriptor.pinnedExpr(), predicate,
-				bindings -> new FilteringIteration(groupStep.evaluate(bindings), predicate));
+		return NativeHavingStep.pure(groupStep, descriptor.pinnedExpr(), predicate);
 	}
 
 	QueryEvaluationStep compile(Group group) {
@@ -237,12 +236,12 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 						strategy,
 						descriptor.pinnedExpr(), context);
 				QueryEvaluationStep step = new NativeHavingStep(arg.step,
-						bindings -> new FilteringIteration(arg.step.evaluate(bindings), evaluator));
+						(bindings, demand) -> new FilteringIteration(
+								NativeResultSteps.evaluate(arg.step, bindings, demand), evaluator));
 				return new AggregateRootStack(step, arg.group);
 			}
 			Predicate<BindingSet> predicate = descriptor.precompileValue(strategy, context).asPredicate();
-			QueryEvaluationStep step = NativeHavingStep.pure(arg.step, descriptor.pinnedExpr(), predicate,
-					bindings -> new FilteringIteration(arg.step.evaluate(bindings), predicate));
+			QueryEvaluationStep step = NativeHavingStep.pure(arg.step, descriptor.pinnedExpr(), predicate);
 			return new AggregateRootStack(step, arg.group);
 		}
 		if (node instanceof Order order) {
@@ -260,17 +259,18 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 	}
 
 	/** HAVING changes the row observer, while the same native child still owns its physical alternatives. */
-	record NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator,
+	record NativeHavingStep(QueryEvaluationStep arg,
+			BiFunction<BindingSet, NativeRowDemand, CloseableIteration<BindingSet>> evaluator,
 			ValueExpr condition, Set<String> inputs, Predicate<BindingSet> predicate)
 			implements NativeResultStep, LmdbNativePhysicalPlan {
 
-		NativeHavingStep(QueryEvaluationStep arg, QueryEvaluationStep evaluator) {
+		NativeHavingStep(QueryEvaluationStep arg,
+				BiFunction<BindingSet, NativeRowDemand, CloseableIteration<BindingSet>> evaluator) {
 			this(arg, evaluator, null, Set.of(), null);
 		}
 
-		static NativeHavingStep pure(QueryEvaluationStep arg, ValueExpr condition, Predicate<BindingSet> predicate,
-				QueryEvaluationStep evaluator) {
-			return new NativeHavingStep(arg, evaluator, condition, Set.copyOf(VarNameCollector.process(condition)),
+		static NativeHavingStep pure(QueryEvaluationStep arg, ValueExpr condition, Predicate<BindingSet> predicate) {
+			return new NativeHavingStep(arg, null, condition, Set.copyOf(VarNameCollector.process(condition)),
 					predicate);
 		}
 
@@ -279,8 +279,7 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 
 		NativeHavingStep withRankInput(QueryEvaluationStep child) {
-			return new NativeHavingStep(child, bindings -> new FilteringIteration(child.evaluate(bindings), predicate),
-					condition, inputs, predicate);
+			return new NativeHavingStep(child, null, condition, inputs, predicate);
 		}
 
 		boolean acceptsRankRow(NativeResultRow row) {
@@ -289,10 +288,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return evaluateNative(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
 			if (predicate == null) {
-				return NativeResultSteps.open(evaluator, bindings);
+				return NativeResultSteps.open(input -> evaluator.apply(input, demand), bindings);
 			}
-			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings), this::acceptsRankRow);
+			return NativeResultSteps.filter(NativeResultSteps.open(arg, bindings, demand), this::acceptsRankRow);
 		}
 
 		@Override
@@ -303,20 +307,30 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 		@Override
 		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-			return physicalPlan(bindings, false);
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, false, demand);
 		}
 
 		@Override
 		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-			return physicalPlan(bindings, true);
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
 		}
 
-		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once) {
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, true, demand);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once, NativeRowDemand demand) {
 			if (predicate == null || !(arg instanceof NativeResultStep nativeStep)) {
 				return null;
 			}
-			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings)
-					: nativeStep.physicalPlan(bindings);
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings, demand)
+					: nativeStep.physicalPlan(bindings, demand);
 			return child == null ? null : physicalResult(child);
 		}
 
@@ -348,12 +362,23 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			return evaluator.evaluate(bindings);
+			return evaluate(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			return predicate == null ? evaluator.apply(bindings, demand)
+					: new FilteringIteration(NativeResultSteps.evaluate(arg, bindings, demand), predicate);
 		}
 
 		@Override
 		public void explainStrategies() {
 			LmdbNativeStrategyPreview.inspect(arg);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(arg, demand);
 		}
 
 		@Override
@@ -371,7 +396,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		NativeBindingSetValueEvaluator projected = compileProjectedValue(strategy, descriptor.pinnedExpr(), context,
 				scope);
 		return new NativeHavingStep(argument,
-				bindings -> new FilteringIteration(argument.evaluate(bindings), projected));
+				(bindings, demand) -> new FilteringIteration(
+						NativeResultSteps.evaluate(argument, bindings, demand), projected));
 	}
 
 	/** Compiles a root MultiProjection over any tuple argument admitted by the semantic native row floor. */

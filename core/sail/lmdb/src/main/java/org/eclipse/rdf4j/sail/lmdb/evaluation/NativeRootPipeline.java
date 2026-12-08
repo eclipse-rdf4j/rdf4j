@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.DelayedIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -44,6 +45,7 @@ import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
 import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
@@ -140,6 +142,8 @@ final class NativeRootPipeline {
 							+ ")";
 					topK = true;
 				}
+			} else if (wrapper instanceof Order order && compiledOrderKeys.get(order).length == 0) {
+				description = "Order(constant keys)";
 			} else if (wrapper instanceof Order order && i > 0 && wrappers.get(i - 1) instanceof Slice slice
 					&& boundedTopK(slice)) {
 				// ORDER BY directly under a bounded LIMIT: keep only the offset+limit best rows (stable among equal
@@ -195,23 +199,32 @@ final class NativeRootPipeline {
 	private static boolean boundedTopK(Slice slice) {
 		long limit = slice.getLimit();
 		long offset = Math.max(0L, slice.getOffset());
-		return limit >= 0L && limit <= MAX_TOP_K_ROWS - offset;
+		return limit > 0L && limit <= MAX_TOP_K_ROWS - offset;
+	}
+
+	static QueryEvaluationStep slice(QueryEvaluationStep arg, Slice node) {
+		return new NativeSliceStep(arg, node.getOffset(), node.getLimit());
 	}
 
 	static QueryEvaluationStep order(QueryEvaluationStep arg, Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
 		OrderKey[] keys = compileOrderKeys(order, strategy, context);
-		return keys == null ? null
+		if (keys == null) {
+			return null;
+		}
+		return keys.length == 0 ? arg
 				: new NativeOrderStep(arg, keys, strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
 						strategy.getQueryExecutionPolicy());
 	}
 
 	private static OrderKey[] compileOrderKeys(Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
-		OrderKey[] keys = new OrderKey[order.getElements().size()];
-		for (int i = 0; i < keys.length; i++) {
-			OrderElem element = order.getElements().get(i);
+		List<OrderKey> keys = new ArrayList<>(order.getElements().size());
+		for (OrderElem element : order.getElements()) {
 			ValueExpr expression = element.getExpr();
+			if (expression instanceof ValueConstant) {
+				continue;
+			}
 			if (expression instanceof FunctionCall functionCall) {
 				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
 				if (function instanceof OrderByHint hint) {
@@ -220,8 +233,8 @@ final class NativeRootPipeline {
 			}
 			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
 			if (variable != null) {
-				keys[i] = new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
-						element.isAscending(), variable, Set.of(variable));
+				keys.add(new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
+						element.isAscending(), variable, Set.of(variable)));
 			} else {
 				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
 				ValueExpr pinned = descriptor.pinnedExpr();
@@ -229,10 +242,10 @@ final class NativeRootPipeline {
 				NativeBindingSetValueEvaluator evaluator = inputs == null
 						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
 						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
-				keys[i] = new OrderKey(evaluator, element.isAscending(), null, inputs);
+				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs));
 			}
 		}
-		return keys;
+		return keys.toArray(OrderKey[]::new);
 	}
 
 	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
@@ -275,6 +288,16 @@ final class NativeRootPipeline {
 		}
 
 		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.evaluate(staged, bindings, demand);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.open(staged, bindings, demand);
+		}
+
+		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
 			return NativeResultSteps.open(staged, bindings);
 		}
@@ -286,17 +309,33 @@ final class NativeRootPipeline {
 
 		@Override
 		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-			return staged instanceof NativeResultStep nativeStep ? nativeStep.physicalPlan(bindings) : null;
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.physicalPlan(bindings, demand) : null;
 		}
 
 		@Override
 		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-			return staged instanceof NativeResultStep nativeStep ? nativeStep.boundedLexicalPlan(bindings) : null;
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.boundedLexicalPlan(bindings, demand)
+					: null;
 		}
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(staged);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(staged, demand);
 		}
 
 		@Override
@@ -773,13 +812,29 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+			return evaluate(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				return new EmptyIteration<>();
+			}
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, childDemand);
 			return new SliceIteration(delegate, offset, limit, NativeExecutionContextCarrier.contextOf(delegate));
 		}
 
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
-			return NativeResultSteps.slice(NativeResultSteps.open(arg, bindings), offset, limit);
+			return evaluateNative(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			return childDemand.empty() ? NativeResultSteps.open(QueryEvaluationStep.EMPTY, bindings)
+					: NativeResultSteps.slice(NativeResultSteps.open(arg, bindings, childDemand), offset, limit);
 		}
 
 		@Override
@@ -789,20 +844,34 @@ final class NativeRootPipeline {
 
 		@Override
 		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-			return physicalPlan(bindings, false);
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, false, demand);
 		}
 
 		@Override
 		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-			return physicalPlan(bindings, true);
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
 		}
 
-		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once) {
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, true, demand);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once, NativeRowDemand demand) {
 			if (!(arg instanceof NativeResultStep nativeStep)) {
 				return null;
 			}
-			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings)
-					: nativeStep.physicalPlan(bindings);
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				return null;
+			}
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings, childDemand)
+					: nativeStep.physicalPlan(bindings, childDemand);
 			return child == null ? null : physicalResult(child);
 		}
 
@@ -825,7 +894,17 @@ final class NativeRootPipeline {
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(arg);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				LmdbNativeStrategyPreview.empty("slice", "LIMIT 0 requires no input");
+			} else {
+				LmdbNativeStrategyPreview.inspect(arg, childDemand);
+			}
 		}
 
 		@Override
@@ -848,7 +927,7 @@ final class NativeRootPipeline {
 				NativeExecutionContext executionContext) {
 			this.delegate = delegate;
 			this.offsetRemaining = offset;
-			this.limitRemaining = limit < 0L ? Long.MAX_VALUE : limit;
+			this.limitRemaining = limit;
 			this.executionContext = executionContext;
 			this.lease = NativeExecutionContextCarrier.retain(delegate);
 		}
@@ -893,10 +972,11 @@ final class NativeRootPipeline {
 				throw new NoSuchElementException();
 			}
 			try {
-				if (limitRemaining != Long.MAX_VALUE) {
-					limitRemaining--;
+				BindingSet result = delegate.next();
+				if (limitRemaining > 0L && --limitRemaining == 0L) {
+					close();
 				}
-				return delegate.next();
+				return result;
 			} catch (RuntimeException | Error e) {
 				try {
 					close();
@@ -934,7 +1014,7 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private static final class NativeDistinctStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+	private static final class NativeDistinctStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		private final QueryEvaluationStep arg;
 
 		private NativeDistinctStep(QueryEvaluationStep arg) {
@@ -943,13 +1023,33 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+			return evaluate(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return evaluateNative(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.open(input -> evaluate(input, demand), bindings);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
 			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate));
 		}
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(arg);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(arg, demand);
 		}
 
 		@Override

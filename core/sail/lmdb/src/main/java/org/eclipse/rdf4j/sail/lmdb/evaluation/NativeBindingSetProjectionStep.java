@@ -92,16 +92,26 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
 		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
-				? nativeStep.physicalPlan(bindings)
+				? nativeStep.physicalPlan(bindings, demand)
 				: null;
 		return child == null ? null : physicalResult(child);
 	}
 
 	@Override
 	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
 		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
-				? nativeStep.boundedLexicalPlan(bindings)
+				? nativeStep.boundedLexicalPlan(bindings, demand)
 				: null;
 		return child == null ? null : physicalResult(child);
 	}
@@ -151,10 +161,15 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		if (requiresPhysicalResults()) {
-			return NativeResultSteps.rdf(evaluateNative(bindings));
+			return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 		}
-		CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+		CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
 		return new ProjectionIteration(delegate, bindings, sourceNames, targetNames, includeAllParentBindings,
 				NativeExecutionContextCarrier.contextOf(delegate));
 	}
@@ -166,11 +181,22 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		return evaluateProjectedNative(bindings, null);
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+		return evaluateProjectedNative(bindings, null, demand);
 	}
 
 	@Override
 	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns) {
+		return evaluateProjectedNative(bindings, columns, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns,
+			NativeRowDemand demand) {
 		NativeResultCursor delegate;
 		if (arg instanceof NativeResultStep nativeStep) {
 			Set<String> inputs = new HashSet<>();
@@ -179,7 +205,7 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 					inputs.add(sourceNames[index]);
 				}
 			}
-			delegate = nativeStep.evaluateProjectedNative(bindings, inputs);
+			delegate = nativeStep.evaluateProjectedNative(bindings, inputs, demand);
 		} else {
 			delegate = NativeResultSteps.open(arg, bindings);
 		}
@@ -216,6 +242,11 @@ final class NativeBindingSetProjectionStep implements NativeResultStep, LmdbNati
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(arg);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		LmdbNativeStrategyPreview.inspect(arg, demand);
 	}
 
 	private static boolean isOuterProjection(QueryModelNode node) {

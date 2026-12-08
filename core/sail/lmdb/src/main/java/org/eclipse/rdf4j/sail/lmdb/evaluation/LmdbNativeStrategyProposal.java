@@ -65,6 +65,7 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	private LmdbNativeParallelPipelines.TaskReservation parallelReservation;
 	private int mappedWorkers;
 	private LmdbNativeCostQuote costQuote;
+	private LmdbNativeCandidate.Completion completion = LmdbNativeCandidate.Completion.ROWS;
 	private Set<String> dominates = Set.of();
 
 	/** Changes only the result carrier; the original opener, quote, dominance and unopened release remain owned. */
@@ -89,10 +90,16 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 		result.coldAnchor = coldAnchor;
 		result.planningWork = planningWork;
 		result.costQuote = costQuote;
+		result.completion = completion;
 		result.parallelShape = parallelShape;
 		result.dominates = dominates;
 		result.mappedWorkers = parallelWorkers();
 		return result;
+	}
+
+	LmdbNativeStrategyProposal<T> withCompletion(LmdbNativeCandidate.Completion selected) {
+		completion = selected;
+		return this;
 	}
 
 	/** Attaches a fallback feature-count quote for a proposal without an executable physical quote. */
@@ -428,7 +435,9 @@ final class LmdbNativeStrategyProposal<T> implements AutoCloseable {
 	static <T> LmdbNativeCandidate<T> candidate(LmdbNativeStrategyProposal<T> proposal, LmdbNativeWork estimate) {
 		Ranking ranking = ranking(proposal, estimate);
 		LmdbNativeCandidate<T> candidate = LmdbNativeCandidate.of(proposal.tag, ranking.quote(),
-				proposal::open, proposal::close).withPhysicalEvidence(ranking.evidence());
+				proposal::open, proposal::close)
+				.withPhysicalEvidence(ranking.evidence())
+				.withCompletion(proposal.completion);
 		return proposal.dominates().isEmpty() ? candidate : candidate.dominating(proposal.dominates());
 	}
 

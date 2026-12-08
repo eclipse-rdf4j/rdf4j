@@ -17,6 +17,7 @@ import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
@@ -28,10 +29,23 @@ final class NativeResultSteps {
 	}
 
 	static NativeResultCursor open(QueryEvaluationStep step, BindingSet bindings) {
-		if (step instanceof NativeResultStep nativeStep) {
-			return nativeStep.evaluateNative(bindings);
+		return open(step, bindings, NativeRowDemand.ALL);
+	}
+
+	static CloseableIteration<BindingSet> evaluate(QueryEvaluationStep step, BindingSet bindings,
+			NativeRowDemand demand) {
+		if (demand.empty()) {
+			return new EmptyIteration<>();
 		}
-		CloseableIteration<BindingSet> delegate = step.evaluate(bindings);
+		return step instanceof NativeDemandStep nativeStep ? nativeStep.evaluate(bindings, demand)
+				: step.evaluate(bindings);
+	}
+
+	static NativeResultCursor open(QueryEvaluationStep step, BindingSet bindings, NativeRowDemand demand) {
+		if (!demand.empty() && step instanceof NativeResultStep nativeStep) {
+			return nativeStep.evaluateNative(bindings, demand);
+		}
+		CloseableIteration<BindingSet> delegate = evaluate(step, bindings, demand);
 		NativeExecutionContext context = NativeExecutionContextCarrier.contextOf(delegate);
 		return new NativeResultCursor() {
 			private final NativeCancellationToken cancellation = new NativeCancellationToken(

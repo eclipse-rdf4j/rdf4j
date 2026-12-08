@@ -27,6 +27,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	static final String FULL_VALUE_SUFFIX = "(fullValue)";
 	private final NativeGroupIteration iteration;
 	private final NativeGroupStep owner;
+	private final NativeRowDemand demand;
+	private final boolean measureInput;
 	private final GroupingPlan fixedPlan;
 	private final List<AutoCloseable> alternatives = new ArrayList<>();
 	private NativeResultCursor selectedResults;
@@ -57,6 +59,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	private int[] prefixSlots;
 	private long[] prefixValues;
 	private int probeTicks;
+	private long inputRows;
 	private NativeExecutionPhaseEvent.Span phase;
 	private Throwable terminalFailure;
 
@@ -82,7 +85,16 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 
 	NativeGroupResultCursor(NativeGroupStep owner, NativeGroupIteration iteration, NativeExecutionContext context,
 			boolean closeContext, GroupingPlan fixedPlan, boolean closeAggregateContext, Set<String> observedColumns) {
+		this(owner, iteration, context, closeContext, fixedPlan, closeAggregateContext, observedColumns,
+				NativeRowDemand.ALL);
+	}
+
+	NativeGroupResultCursor(NativeGroupStep owner, NativeGroupIteration iteration, NativeExecutionContext context,
+			boolean closeContext, GroupingPlan fixedPlan, boolean closeAggregateContext, Set<String> observedColumns,
+			NativeRowDemand demand) {
 		this.owner = owner;
+		this.demand = demand;
+		this.measureInput = LmdbNativeExplain.recordsRuntimeTelemetry(iteration.explainTarget);
 		this.fixedPlan = fixedPlan;
 		this.iteration = iteration;
 		this.context = context;
@@ -204,6 +216,100 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			this(input, channels, streaming, tag, lengthFold, null);
 		}
 
+		LmdbNativeCandidate.Completion completion(int[] groups, RowState row) {
+			long varying = NativeSlotOrder.mask(groups) & input.producedMask() & ~row.boundMask();
+			if (varying == 0L || !streaming && prefixSlots == null) {
+				return LmdbNativeCandidate.Completion.FULL_INPUT;
+			}
+			double inputRows = LmdbNativeWork.rowsOut(input, row, row.boundMask());
+			double groupsOut = keyPopulation(input, varying, row, inputRows);
+			double runs = streaming ? groupsOut
+					: keyPopulation(input, NativeSlotOrder.mask(prefixSlots) & varying, row, groupsOut);
+			double scanEstimate = disjointGroupProbeRows(input, varying, row);
+			double workFraction = inputRows > 0D && Double.isFinite(inputRows) && scanEstimate > 0D
+					&& Double.isFinite(scanEstimate) ? Math.min(1D, scanEstimate / inputRows) : 1D;
+			return LmdbNativeCandidate.Completion.groupPrefix(Math.min(inputRows, scanEstimate), groupsOut, runs,
+					workFraction);
+		}
+
+		/**
+		 * When the probe index binds the driving key in its prefix, ranges for different keys are disjoint. Start with
+		 * one sweep's worth of probe rows across the keys, then account for repeated driver rows (for example, the same
+		 * triple in different contexts). Use this for expected work and keep the original work ceiling for skewed keys
+		 * or prefixes that reject rows.
+		 */
+		private static double disjointGroupProbeRows(SlotPlan input, long keys, RowState row) {
+			if (input instanceof FilterPlan filter) {
+				return disjointGroupProbeRows(filter.arg, keys, row);
+			}
+			if (input instanceof ExtensionPlan extension) {
+				return disjointGroupProbeRows(extension.arg, keys, row);
+			}
+			if (input instanceof MultiJoinPlan join && join.children.length == 2) {
+				return disjointGroupProbeRows(join.children[0], join.children[1], keys, row);
+			}
+			if (input instanceof JoinPlan join) {
+				return disjointGroupProbeRows(join.left, join.right, keys, row);
+			}
+			return Double.POSITIVE_INFINITY;
+		}
+
+		private static double disjointGroupProbeRows(SlotPlan left, SlotPlan right, long keys, RowState row) {
+			if (!(left instanceof PatternPlan driver) || !(right instanceof PatternPlan probe)
+					|| (driver.producedMask() & ~row.boundMask()) != keys || (keys & probe.producedMask()) != keys
+					|| probe.accessProfile == null || probe.accessProfile.adjacencyPossible()) {
+				return Double.POSITIVE_INFINITY;
+			}
+			int contextMask = probe.contexts.isFixed() ? 8 : 0;
+			int staticMask = probe.physicalMask(row.boundMask()) | contextMask;
+			int boundMask = probe.physicalMask(row.boundMask() | keys) | contextMask;
+			int keyFields = boundMask & ~staticMask;
+			int indexPrefix = probe.accessProfile.prefixMask(probe.statementOrder, boundMask);
+			if (keyFields == 0 || indexPrefix < 0 || (indexPrefix & keyFields) != keyFields) {
+				return Double.POSITIVE_INFINITY;
+			}
+			double driveRows = LmdbNativeWork.rowsOut(driver, row, row.boundMask());
+			double driveKeys = keyPopulation(driver, keys, row, driveRows);
+			double visitsPerKey = Math.max(1D, driveRows / Math.max(1D, driveKeys));
+			return driveRows + probe.accessProfile.entries() * visitsPerKey;
+		}
+
+		private static double keyPopulation(SlotPlan plan, long keys, RowState row, double fallback) {
+			if ((keys & plan.producedMask()) != keys || Long.bitCount(keys) != 1) {
+				return fallback;
+			}
+			return switch (plan) {
+			case FilterPlan filter -> keyPopulation(filter.arg, keys, row, fallback);
+			case ExtensionPlan extension -> keyPopulation(extension.arg, keys, row, fallback);
+			case MultiJoinPlan join when join.children.length != 0 ->
+				keyPopulation(join.children[0], keys, row, fallback);
+			case JoinPlan join -> keyPopulation(join.left, keys, row, fallback);
+			case LeftJoinPlan join -> keyPopulation(join.left, keys, row, fallback);
+			case PatternPlan pattern -> patternKeyPopulation(pattern, keys, row, fallback);
+			default -> fallback;
+			};
+		}
+
+		private static double patternKeyPopulation(PatternPlan pattern, long keys, RowState row, double fallback) {
+			int slot = Long.numberOfTrailingZeros(keys);
+			if ((pattern.producedMask() & ~row.boundMask()) == keys) {
+				fallback = Math.min(fallback, LmdbNativeWork.rowsOut(pattern, row, row.boundMask()));
+				if (pattern.atMostOneQuadCanMatch(pattern.c.lookup(row.slots))) {
+					return fallback;
+				}
+			}
+			long predicate = pattern.p.lookup(row.slots);
+			if (predicate <= 0L || pattern.s.slot != slot && pattern.o.slot != slot) {
+				return fallback;
+			}
+			boolean subject = pattern.s.slot == slot;
+			double keysInPlane = row.source.adjacencyKeyDomainCardinality(predicate, subject).orElse(-1L);
+			if (keysInPlane < 0D) {
+				keysInPlane = row.source.distinctFanOutKeys(predicate, subject).orElse(fallback);
+			}
+			return Double.isFinite(fallback) ? Math.min(fallback, keysInPlane) : keysInPlane;
+		}
+
 		GroupingPlan withInput(SlotPlan selected) {
 			return new GroupingPlan(selected, channels, streaming, tag, lengthFold, prefixSlots);
 		}
@@ -214,13 +320,18 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 
 		NativeGroupResultCursor open(NativeGroupIteration iteration, NativeExecutionContext context, RowState row,
 				boolean reserveStartup) {
+			return open(iteration, context, row, reserveStartup, NativeRowDemand.ALL);
+		}
+
+		NativeGroupResultCursor open(NativeGroupIteration iteration, NativeExecutionContext context, RowState row,
+				boolean reserveStartup, NativeRowDemand demand) {
 			KernelRuntime.AggregateMemory reserved = lengthFold == null ? null : lengthFold.tryReserveFold(row);
 			if (lengthFold != null && reserved == null) {
 				return null;
 			}
 			NativeGroupResultCursor result = null;
 			try {
-				result = new NativeGroupResultCursor(null, iteration, context, false, this);
+				result = new NativeGroupResultCursor(null, iteration, context, false, this, false, null, demand);
 				result.foldMemory = reserved;
 				if (lengthFold == null && reserveStartup) {
 					result.prepareStorage(this, row);
@@ -247,6 +358,10 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	static GroupingPlan orderedPlan(NativeGroupIteration iteration, RowState row) {
+		return orderedPlan(iteration, row, NativeRowDemand.ALL);
+	}
+
+	static GroupingPlan orderedPlan(NativeGroupIteration iteration, RowState row, NativeRowDemand demand) {
 		if (iteration.groupSlots.length == 0 || !canonicalStoredDomain(iteration.source)) {
 			return null;
 		}
@@ -260,7 +375,17 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 					LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
 		}
 		if (!allowsReorderedGrouping(iteration)) {
-			return prefixPlan(iteration, current);
+			if (!demand.bounded()) {
+				return prefixPlan(iteration, current);
+			}
+			NativeAggregateDistinctPlan stable = LmdbNativeOrderPlanner.encounterGroupPrefix(iteration.arg,
+					iteration.groupSlots, row, current);
+			if (singleGroupState && LmdbNativeOrderPlanner.completeGroupPrefix(stable, iteration.groupSlots)
+					&& boundedMembership(stable.channels)) {
+				return new GroupingPlan(stable.arg, stable.channels, true,
+						LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS);
+			}
+			return prefixPlan(iteration, stable);
 		}
 		NativeAggregateDistinctPlan orderedDistinct = LmdbNativeOrderPlanner.aggregate(iteration.arg,
 				iteration.groupSlots, iteration.aggregates, row);
@@ -325,7 +450,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		}
 		GroupingPlan plan = fixedPlan;
 		if (plan == null) {
-			plan = seeded ? orderedPlan(iteration, row) : null;
+			plan = seeded ? orderedPlan(iteration, row, demand) : null;
 			if (plan == null) {
 				plan = tablePlan(iteration);
 			}
@@ -344,6 +469,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			reuseLexicalState = streaming && reusableLexicalState(iteration.aggregates, channels);
 			prefixSlots = plan.prefixSlots();
 			prefixValues = prefixSlots == null ? null : new long[prefixSlots.length];
+			row.demand = demand;
 			input = openInput(plan);
 			LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
 			return;
@@ -354,7 +480,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		}
 		if (seeded) {
 			input = openInput(plan);
-			while (row.advance(input)) {
+			while (advanceInput()) {
 				LmdbNativeProbeDeadline.poll(++probeTicks);
 				cancellation().check();
 				table.add(row, input instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L);
@@ -392,7 +518,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 						row);
 			}
 		}
-		GroupingPlan ordered = orderedPlan(iteration, row);
+		GroupingPlan ordered = orderedPlan(iteration, row, demand);
 		if (ordered != null) {
 			offerGroupingPlan(offers, quotes, ordered, row);
 		}
@@ -408,6 +534,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		LmdbNativeDispatchLoop<Void, NativeResultCursor> loop = new LmdbNativeDispatchLoop<>(
 				LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), iteration.explainTarget)
 						.label(iteration.decisionPoint())
+						.demand(demand, false)
 						.sharedRow(retryGroupMemory ? fullAttempt.row : null)
 						.parallelGroupMemoryRefusals(retryGroupMemory)
 						.forcing(iteration.forcedExecutionStrategy)
@@ -461,12 +588,15 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			GroupingPlan plan, RowState row, boolean reserveStartup) {
 		NativeAggregatePhysicalPlan physical = NativeAggregatePhysicalPlan.typed(plan, iteration);
 		LmdbNativeStrategyProposal<NativeResultCursor> proposal = new LmdbNativeStrategyProposal<>(
-				() -> plan.open(iteration, executionContext(), row, reserveStartup),
+				() -> plan.open(iteration, executionContext(), row, reserveStartup, demand),
 				plan.input().estimateWork(row, row.boundMask()), LmdbNativeWork.ZERO,
 				iteration.groupSlots.length == 0 && iteration.havingCondition == null ? 1D : Double.NaN,
 				plan.tag(), () -> {
 				});
 		quotes.attach(proposal.withAggregatePhysicalPlan(physical));
+		if (demand.bounded()) {
+			proposal.withCompletion(plan.completion(iteration.groupSlots, row));
+		}
 		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
 			NativeAggregatePhysicalPlan.ColdAnchor child = NativeLogicalResultTransferPlan
 					.exclusiveInputAnchor(plan.input());
@@ -507,7 +637,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 							iteration.groupSlots.length == 0 && iteration.havingCondition == null ? 1D : Double.NaN,
 							alternative.tag(), () -> {
 							}).withAggregatePhysicalPlan(
-									new NativeAggregatePhysicalPlan(iteration.arg, prepared.retention(), prepared)));
+									new NativeAggregatePhysicalPlan(iteration.arg, prepared.retention(), prepared)))
+							.withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
 				});
 			}
 		}
@@ -585,7 +716,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				results = null;
 				table = null;
 			}
-			if (inputDone || !pendingInput && !row.advance(input)) {
+			if (inputDone || !pendingInput && !advanceInput()) {
 				return null;
 			}
 			pendingInput = false;
@@ -598,7 +729,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				LmdbNativeProbeDeadline.poll(++probeTicks);
 				cancellation().check();
 				table.add(row, input instanceof FactorizedRowCursor factorized ? factorized.multiplicity() : 1L);
-				if (!row.advance(input)) {
+				if (!advanceInput()) {
 					inputDone = true;
 					break;
 				}
@@ -612,7 +743,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		if (inputDone) {
 			return null;
 		}
-		while (pendingInput || row.advance(input)) {
+		while (pendingInput || advanceInput()) {
 			LmdbNativeProbeDeadline.poll(++probeTicks);
 			cancellation().check();
 			pendingInput = false;
@@ -640,6 +771,16 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			return null;
 		}
 		return finishCurrentGroup();
+	}
+
+	private boolean advanceInput() throws IOException {
+		if (!row.advance(input)) {
+			return false;
+		}
+		if (measureInput) {
+			inputRows++;
+		}
+		return true;
 	}
 
 	private NativeResultRow finishCurrentGroup() {
@@ -726,6 +867,9 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 	}
 
 	private Throwable cleanup(Throwable failure) {
+		if (measureInput && inputRows != 0L) {
+			LmdbNativeExplain.addRuntimeMetric(iteration.explainTarget, "nativeGroupInputRowsActual", inputRows);
+		}
 		foldedResult = null;
 		failure = KernelRuntime.closeResource(foldMemory, failure);
 		foldMemory = null;
@@ -874,7 +1018,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			}
 			String tag = proposal.tag;
 			if (LmdbNativeAttemptMetrics.PATH_NESTED_LOOP.equals(tag)
-					|| LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS.equals(tag)) {
+					|| LmdbNativeAttemptMetrics.PATH_ORDERED_DISTINCT_GROUPS.equals(tag)
+					|| LmdbNativeAttemptMetrics.PATH_ORDERED_PREFIX_GROUPS.equals(tag)) {
 				tag += FULL_VALUE_SUFFIX;
 			}
 			quotes.attach(proposal, tag);
@@ -885,7 +1030,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				NativeResultCursor cursor = cursor(rows);
 				selected = true;
 				return cursor;
-			}, tag);
+			}, tag).withCompletion(LmdbNativeCandidate.Completion.FULL_INPUT);
 		}
 
 		private NativeResultCursor cursor(List<BindingSet> rows) {

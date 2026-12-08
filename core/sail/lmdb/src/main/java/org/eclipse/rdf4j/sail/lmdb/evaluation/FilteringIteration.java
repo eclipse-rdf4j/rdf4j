@@ -487,8 +487,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		if (requiresPhysicalResults()) {
-			return NativeResultSteps.rdf(evaluateNative(bindings));
+			return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 		}
 		NativeLmdbQuerySource evalSource = evaluationSource(bindings);
 		initializeQueryBase(evalSource, bindings);
@@ -507,12 +512,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (!NativeRowSeeder.supports(nativeBindings, layout, evalSource)) {
 			return genericFallback(bindings, evalSource, false, "unrepresentableEntry");
 		}
-		return nativeStep.evaluateNative(nativeBindings, evalSource);
+		return nativeStep.evaluateRows(nativeBindings, evalSource, demand);
 	}
 
-	private CloseableIteration<BindingSet> evaluateNative(BindingSet bindings, NativeLmdbQuerySource evalSource) {
+	private CloseableIteration<BindingSet> evaluateRows(BindingSet bindings, NativeLmdbQuerySource evalSource,
+			NativeRowDemand demand) {
 		if (orderSlots.length == 0) {
-			return withContextLifetime(new NativeRowsIteration(this, evalSource, bindings), evalSource);
+			return withContextLifetime(new NativeRowsIteration(this, evalSource, bindings, demand), evalSource);
 		}
 		return withContextLifetime(new NativeOrderedRowsIteration(this, evalSource, bindings), evalSource);
 	}
@@ -524,19 +530,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		if (!requiresPhysicalResults()) {
-			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
-		}
-		return evaluateNativeDirect(bindings);
+		return evaluateNative(bindings, NativeRowDemand.ALL);
 	}
 
-	private NativeResultCursor evaluateNativeDirect(BindingSet bindings) {
-		return evaluateNativeDirect(bindings, null, null, null, false);
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+		if (!requiresPhysicalResults()) {
+			return NativeResultSteps.open(input -> evaluate(input, demand), bindings);
+		}
+		return evaluateNativeDirect(bindings, null, null, null, false, demand);
 	}
 
 	private NativeResultCursor evaluateNativeDirect(BindingSet bindings,
 			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
-			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput) {
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput, NativeRowDemand demand) {
 		if (distinct && !selectedInput || orderSlots.length != 0 || snapshotRows
 				|| hasOptionalOnlyBinding(bindings)) {
 			throw new IllegalStateException("An RDF mapping observer requires FULL_VALUE aggregate demand");
@@ -550,20 +557,30 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return new NativeRowsResultCursor(this, evaluation, bindings, owner,
 				evaluation != source && evaluation instanceof SyntheticValueSource synthetic
 						&& !SyntheticValueSource.inheritedEvaluation(synthetic),
-				aliasProjection, observedColumns, predicateSet, selectedInput);
+				aliasProjection, observedColumns, predicateSet, selectedInput, demand);
 	}
 
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
-		return physicalPlan(bindings, false);
+		return physicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, false, demand);
 	}
 
 	@Override
 	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
-		return physicalPlan(bindings, true);
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
 	}
 
-	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical) {
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, true, demand);
+	}
+
+	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical, NativeRowDemand demand) {
 		boolean sliced = offset != 0L || limit >= 0L;
 		if (orderSlots.length != 0 || !boundedLexical && sliced || snapshotRows
 				|| hasOptionalOnlyBinding(bindings)) {
@@ -576,6 +593,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		try {
 			RowState row = new RowState(planningSource, layout, bindings);
 			acquiredRow = row;
+			row.demand = inputDemand(demand);
 			if (!initializeRow(row, bindings, planningSource, layout)) {
 				return null;
 			}
@@ -654,17 +672,33 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
 			public NativeResultCursor evaluateNative(BindingSet bindings) {
-				return bound.evaluateNativeDirect(bindings, aliases, null, predicateSet, true);
+				return evaluateNative(bindings, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+				return bound.evaluateNativeDirect(bindings, aliases, null, predicateSet, true, demand);
 			}
 
 			@Override
 			public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> observedColumns) {
-				return bound.evaluateNativeDirect(bindings, aliases, observedColumns, predicateSet, true);
+				return evaluateProjectedNative(bindings, observedColumns, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> observedColumns,
+					NativeRowDemand demand) {
+				return bound.evaluateNativeDirect(bindings, aliases, observedColumns, predicateSet, true, demand);
 			}
 
 			@Override
 			public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-				return NativeResultSteps.rdf(evaluateNative(bindings));
+				return evaluate(bindings, NativeRowDemand.ALL);
+			}
+
+			@Override
+			public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+				return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 			}
 
 			@Override
@@ -971,6 +1005,10 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 			return 0;
 		};
+		SlotPlan orderedPrefix = orderedPrefix(row);
+		if (orderedPrefix != null) {
+			return evaluateOrderedPrefix(row, orderedPrefix, values, comparator, emitCap);
+		}
 		// ORDER BY specialists compete before the general engine sort. In particular, the generated terminal must not
 		// intercept a factorized sort merely because its call happened to appear first: factorization removes Cartesian
 		// rows, while the kernel only makes those rows cheaper. DISTINCT stays out because the kernel LIMIT would trim
@@ -1040,6 +1078,67 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			}
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
+		}
+	}
+
+	private SlotPlan orderedPrefix(RowState row) {
+		if (limit < 0L || orderSlots.length == 0 || !orderAscending[0] || forcedExecutionStrategyName() != null
+				|| !topKDistinctSafe()) {
+			return null;
+		}
+		return LmdbNativeOrderPlanner.ascendingIntegerKey(arg, orderSlots[0], row);
+	}
+
+	private List<BindingSet> evaluateOrderedPrefix(RowState row, SlotPlan ordered, AggContext values,
+			PackedRowComparator comparator, long emitCap) {
+		LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch", "orderedValuePrefix",
+				"An ascending integer key completes each leading-key run");
+		LmdbNativeExplain.recordExecutionPath(originalExpr, "orderedValuePrefix");
+		var results = new ArrayList<BindingSet>();
+		NativeDistinctTracker seen = distinct ? new NativeDistinctTracker(sortLayout.sourceSlots, row.keyAuthority())
+				: null;
+		try (RowCursor cursor = LmdbNativeFactorAlgebra.logical(LmdbNativeFactorAlgebra.openOrdered(ordered, row),
+				row)) {
+			boolean available = row.advance(cursor);
+			long[] packed = new long[sortLayout.liveToPlan.length];
+			while (available && results.size() < emitCap) {
+				row.cancellation.check();
+				if (orderSlots.length == 1) {
+					sortLayout.pack(row.slots, packed);
+					emitOrderedResult(packed, values, seen, results);
+					available = results.size() < emitCap && row.advance(cursor);
+					continue;
+				}
+				long key = row.slots[orderSlots[0]];
+				try (var run = new NativeSpillSort(packed.length, sortLayout.keyWidth, comparator)) {
+					run.cancellationPoll(row.cancellation::check);
+					long ordinal = 0L;
+					do {
+						sortLayout.pack(row.slots, packed);
+						run.add(packed, ordinal++);
+						available = row.advance(cursor);
+					} while (available && ValueIds.compareOrderedIntegers(row.slots[orderSlots[0]], key) == 0);
+					try (NativeSortedRows sorted = run.sortedRows()) {
+						while (results.size() < emitCap && sorted.next(packed)) {
+							row.cancellation.check();
+							emitOrderedResult(packed, values, seen, results);
+						}
+					}
+				}
+			}
+			return slice(results);
+		} catch (IOException e) {
+			throw new QueryEvaluationException(e);
+		} finally {
+			if (seen != null) {
+				seen.commitMetrics();
+			}
+		}
+	}
+
+	private void emitOrderedResult(long[] packed, AggContext values, NativeDistinctTracker seen, List<BindingSet> out) {
+		if (seen == null || seen.add(packed)) {
+			out.add(project(packed, values, sortProjectionLayout));
 		}
 	}
 
@@ -1602,7 +1701,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		{
 			LmdbNativeDispatchLoop.Selection<NativeUnorderedInput> selection = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
-							.slice(consumableRows(), distinct)
+							.demand(row.demand, distinct)
 							.sharedRow(row)
 							.forcing(forcedStrategy)
 							.advice(LmdbNativeAdvisoryLearner.scope(row, arg))
@@ -1873,10 +1972,15 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	@Override
 	public void explainStrategies() {
-		explainStrategies(QueryExplanationContext.bindings());
+		explainStrategies(NativeRowDemand.ALL);
 	}
 
-	private void explainStrategies(BindingSet bindings) {
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		explainStrategies(QueryExplanationContext.bindings(), demand);
+	}
+
+	private void explainStrategies(BindingSet bindings, NativeRowDemand demand) {
 		if (hasOptionalOnlyBinding(bindings)) {
 			NativeEntryBindingVariant variant = NativeEntryBindingVariant.tryCreate(source, layout, bindings,
 					optionalOnlyNames);
@@ -1885,12 +1989,13 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 						LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK,
 						"An optional-only binding cannot be represented in the native ID space", null);
 			} else {
-				withEntryBindingVariant(variant).explainStrategies(variant.filteredBase);
+				withEntryBindingVariant(variant).explainStrategies(variant.filteredBase, demand);
 			}
 			return;
 		}
 		RowState row = new RowState(source, layout, bindings, originalExpr);
-		if (limit == 0L) {
+		row.demand = inputDemand(demand);
+		if (row.demand.empty()) {
 			LmdbNativeStrategyPreview.empty("row/join dispatch", "LIMIT 0 requires no execution strategy");
 			return;
 		}
@@ -1900,6 +2005,11 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		}
 		if (constantFalseFor(bindings)) {
 			LmdbNativeStrategyPreview.empty("row/join dispatch", "A filter requires an entry binding that is absent");
+			return;
+		}
+		if (orderedPrefix(row) != null) {
+			LmdbNativeStrategyPreview.direct("ORDER BY dispatch", "orderedValuePrefix",
+					"An ascending integer key completes each leading-key run", null);
 			return;
 		}
 		if (orderSlots.length != 0 && !distinct && !NativeGroupIteration.containsComputedValueCopy(arg)) {
@@ -1947,7 +2057,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 				}
 			}
 			new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.ROW, offers.strategies(), originalExpr)
-					.slice(consumableRows(), distinct)
+					.demand(row.demand, distinct)
 					.label(orderSlots.length == 0 ? "row/join dispatch" : "row/join dispatch (ORDER BY fallback input)")
 					.forcing(forcedExecutionStrategyName())
 					.advice(LmdbNativeAdvisoryLearner.scope(row, arg))
@@ -1955,7 +2065,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		} catch (IOException e) {
 			throw new QueryEvaluationException(e);
 		}
-		LmdbNativeStrategyPreview.inspect(arg);
+		LmdbNativeStrategyPreview.inspect(arg, row.demand);
 	}
 
 	private LmdbNativeStrategyProposal<NativeUnorderedInput> proposeFactorized(RowState row,
@@ -2005,7 +2115,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			return null;
 		}
 		// Effectful expressions must follow pull demand, including early close and short-circuit consumers.
-		int capacity = replaySafe ? NativeBatch.configuredRows() : 1;
+		int capacity = replaySafe ? NativeBatch.rowsForDemand(row.remainingDemand()) : 1;
 		MultiJoinPlan batchJoin = multiJoin;
 		if (batchJoin == null && distinct && arg instanceof PatternPlan pattern) {
 			batchJoin = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
@@ -2075,7 +2185,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		if (orderSlots.length != 0) {
 			return quote;
 		}
-		double demand = consumableRows();
+		double demand = row.demand.rows();
 		if (!distinct && demand >= 0D && demand < quote.outputRows()) {
 			// A complete-run COUNT average does not locate its multiplicities within a requested slice. Retain
 			// the logical-row expectation: every returned row can need its own BindingSet, even the first replay.
@@ -2548,11 +2658,8 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	 * crediting it with the slice would pick a strategy that cannot deliver the right answer. That is why this consults
 	 * {@code orderSlots} rather than {@code limit} alone.
 	 */
-	private double consumableRows() {
-		if (orderSlots.length != 0 || limit < 0L) {
-			return -1D;
-		}
-		return (double) NativeSliceMath.limitPlusOffset(limit, offset);
+	NativeRowDemand inputDemand(NativeRowDemand demand) {
+		return orderSlots.length == 0 ? demand.throughSlice(offset, limit) : NativeRowDemand.ALL;
 	}
 
 	private NativeUnorderedInput acceptBatch(RowState row, BatchCursor candidate, int capacity, String strategy) {
@@ -2726,7 +2833,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 }
 
 @Experimental
-final class NativeBareRowsStep implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+final class NativeBareRowsStep implements NativeDemandStep, LmdbNativePhysicalPlan {
 	final NativeLmdbQuerySource source;
 	final SlotPlan arg;
 	final NativeSlotLayout layout;
@@ -2744,28 +2851,38 @@ final class NativeBareRowsStep implements QueryEvaluationStep, LmdbNativePhysica
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		if (bindings == null || bindings.isEmpty()) {
-			return bulk.evaluate(bindings);
+			return bulk.evaluate(bindings, demand);
 		}
 		// A base binding for an optional-only variable can turn a well-designed OPTIONAL badly designed at runtime;
 		// the per-call native path cannot honor that binding, so defer to the generic evaluator (mirrors the guard in
 		// NativeRowsStep.evaluate for the bulk path).
 		if (bulk.hasOptionalOnlyBinding(bindings)) {
-			return bulk.evaluate(bindings);
+			return bulk.evaluate(bindings, demand);
 		}
 		NativeLmdbQuerySource evalSource = bulk.evaluationSource(bindings);
 		NativeRowsStep.initializeQueryBase(evalSource, bindings);
 		if (!NativeRowSeeder.supports(bindings, layout, evalSource)) {
 			return bulk.genericFallback(bindings, evalSource, false, "unrepresentableEntry");
 		}
-		return bulk.withContextLifetime(new NativeBareRowsIteration(this, evalSource, bindings), evalSource);
+		return bulk.withContextLifetime(new NativeBareRowsIteration(this, evalSource, bindings, demand), evalSource);
 	}
 
 	@Override
 	public void explainStrategies() {
+		explainStrategies(NativeRowDemand.ALL);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
 		BindingSet bindings = QueryExplanationContext.bindings();
 		if (bindings.isEmpty() || bulk.hasOptionalOnlyBinding(bindings)) {
-			LmdbNativeStrategyPreview.inspect(bulk);
+			LmdbNativeStrategyPreview.inspect(bulk, demand);
 		} else {
 			RowState row = new RowState(source, layout, bindings, originalExpr);
 			if (initializeRow(row, bindings, source, layout)) {
@@ -3123,11 +3240,18 @@ final class NativeBareRowsIteration implements CloseableIteration<BindingSet>, C
 	boolean evidenceRecorded;
 	final NativeCancellationToken cancellation;
 	final NativeExecutionPhaseEvent.InputOwner inputPhases;
+	private final NativeRowDemand demand;
 
 	NativeBareRowsIteration(NativeBareRowsStep step, NativeLmdbQuerySource source, BindingSet base) {
+		this(step, source, base, NativeRowDemand.ALL);
+	}
+
+	NativeBareRowsIteration(NativeBareRowsStep step, NativeLmdbQuerySource source, BindingSet base,
+			NativeRowDemand demand) {
 		this.step = step;
 		this.source = source;
 		this.base = base;
+		this.demand = demand;
 		this.cancellation = NativeCancellationToken.forSource(source);
 		this.inputPhases = NativeExecutionPhaseEvent.inputOwner(cancellation);
 	}
@@ -3169,6 +3293,7 @@ final class NativeBareRowsIteration implements CloseableIteration<BindingSet>, C
 			}
 			if (advanced) {
 				emittedRows++;
+				row.consumedDemandRow();
 				next = step.snapshot(source, row.slots, base);
 				return true;
 			}
@@ -3239,6 +3364,7 @@ final class NativeBareRowsIteration implements CloseableIteration<BindingSet>, C
 	private boolean initializeWithinScope() throws IOException {
 		initialized = true;
 		row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+		row.demand = demand;
 		if (!initializeRow(row, base, source, step.layout)) {
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);
 			return false;
@@ -3738,8 +3864,15 @@ final class NativeRowsIteration
 	final NativeCancellationToken cancellation;
 	final NativeExecutionPhaseEvent.InputOwner inputPhases;
 
+	private final NativeRowDemand demand;
+
 	NativeRowsIteration(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base) {
+		this(step, source, base, NativeRowDemand.ALL);
+	}
+
+	NativeRowsIteration(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base, NativeRowDemand demand) {
 		this.step = step;
+		this.demand = demand;
 		this.source = source;
 		this.base = base;
 		this.cancellation = NativeCancellationToken.forSource(source);
@@ -3913,6 +4046,7 @@ final class NativeRowsIteration
 			if (remainingOffset > 0) {
 				long skipped = Math.min(remainingOffset, multiplicity);
 				remainingOffset -= skipped;
+				row.consumedDemandRows(skipped);
 				multiplicity -= skipped;
 				if (multiplicity == 0) {
 					continue;
@@ -3951,6 +4085,7 @@ final class NativeRowsIteration
 			row.recomputeBoundMask();
 			if (remainingOffset > 0) {
 				remainingOffset--;
+				row.consumedDemandRow();
 				continue;
 			}
 			consumeLimitSlot();
@@ -3961,6 +4096,7 @@ final class NativeRowsIteration
 
 	private void consumeLimitSlot() {
 		--remainingLimit;
+		row.consumedDemandRow();
 	}
 
 	private boolean initialize() throws IOException {
@@ -3973,6 +4109,7 @@ final class NativeRowsIteration
 	private boolean initializeWithinScope() throws IOException {
 		initialized = true;
 		row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+		row.demand = step.inputDemand(demand);
 		if (!initializeRow(row, base, source, step.layout)) {
 			LmdbNativeExplain.recordExecutionPath(step.originalExpr, LmdbNativeAttemptMetrics.PATH_EMPTY_SEED);
 			return false;

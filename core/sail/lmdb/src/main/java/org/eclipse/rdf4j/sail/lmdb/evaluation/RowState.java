@@ -70,6 +70,8 @@ final class RowState implements LmdbNativeSlotReader {
 	PathResultMemo pathEstimateMemos;
 	/** Replay the ordinary generic source order without mandating adjacency or LMDB. */
 	boolean encounterOrderRequired;
+	NativeRowDemand demand = NativeRowDemand.ALL;
+	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
 	boolean terminalKernelOutput;
 	int trailSize;
@@ -419,8 +421,31 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.demand = demand;
+		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
 		return copy;
+	}
+
+	NativeRowDemand remainingDemand() {
+		if (!demand.bounded() || demandRowsConsumed == 0L) {
+			return demand;
+		}
+		// A filtering or expanding consumer can ask for more after its planning estimate has been reached.
+		return demandRowsConsumed >= demand.rows() - 1L ? NativeRowDemand.FIRST
+				: new NativeRowDemand(demand.rows() - demandRowsConsumed);
+	}
+
+	void consumedDemandRow() {
+		if (demand.bounded() && demandRowsConsumed < demand.rows()) {
+			demandRowsConsumed++;
+		}
+	}
+
+	void consumedDemandRows(long rows) {
+		if (demand.bounded()) {
+			demandRowsConsumed += Math.min(rows, demand.rows() - demandRowsConsumed);
+		}
 	}
 
 	/** A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity. */

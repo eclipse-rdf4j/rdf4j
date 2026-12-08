@@ -51,20 +51,36 @@ final class NativeSelectedResultStep implements NativeResultStep, NativeSelected
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
 		publishRuntimeQuote();
-		return delegate.evaluateNative(bindings);
+		return delegate.evaluateNative(bindings, demand);
 	}
 
 	@Override
 	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns) {
+		return evaluateProjectedNative(bindings, columns, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> columns,
+			NativeRowDemand demand) {
 		publishRuntimeQuote();
-		return delegate.evaluateProjectedNative(bindings, columns);
+		return delegate.evaluateProjectedNative(bindings, columns, demand);
 	}
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		publishRuntimeQuote();
-		return delegate.evaluate(bindings);
+		return delegate.evaluate(bindings, demand);
 	}
 
 	private void publishRuntimeQuote() {

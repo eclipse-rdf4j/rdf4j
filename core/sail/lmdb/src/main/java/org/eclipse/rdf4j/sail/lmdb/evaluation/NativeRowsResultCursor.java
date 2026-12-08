@@ -35,6 +35,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	private final NativeLogicalResultTransferPlan.AliasProjection aliasProjection;
 	private final Set<String> observedColumns;
 	private final boolean selectedInput;
+	private final NativeRowDemand demand;
 	private final NativeTupleDistinctPlan distinctPlan;
 	private final LmdbWildcardPredicateBatch.PredicateSet predicateSet;
 	private boolean membershipHandled;
@@ -51,8 +52,9 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 	NativeRowsResultCursor(NativeRowsStep step, NativeLmdbQuerySource source, BindingSet base,
 			NativeExecutionContext context, boolean closeContext,
 			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
-			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput) {
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput, NativeRowDemand demand) {
 		this.step = step;
+		this.demand = demand;
 		this.aliasProjection = aliasProjection;
 		this.observedColumns = observedColumns;
 		this.selectedInput = selectedInput;
@@ -143,6 +145,7 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 		if (!initialized) {
 			initialized = true;
 			row = new RowState(source, step.layout, base, step.originalExpr, cancellation);
+			row.demand = step.inputDemand(demand);
 			if (!LmdbNativeAggregateCompiler.initializeRow(row, base, source, step.layout)) {
 				return null;
 			}
@@ -196,10 +199,12 @@ final class NativeRowsResultCursor implements NativeResultCursor {
 				long skip = Math.min(remainingOffset, remainingCopies);
 				remainingCopies -= skip;
 				remainingOffset -= skip;
+				row.consumedDemandRows(skip);
 				continue;
 			}
 			remainingCopies--;
 			remainingLimit--;
+			row.consumedDemandRow();
 			return repeated;
 		}
 	}

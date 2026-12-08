@@ -31,7 +31,27 @@ import java.util.Set;
  * @param physical   work or resource evidence carried from the same executable proposal
  */
 record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release,
-		boolean lastResort, Set<String> dominates, PhysicalEvidence physical) {
+		boolean lastResort, Set<String> dominates, PhysicalEvidence physical, Completion completion) {
+
+	enum Boundary {
+		ROW,
+		GROUP_PREFIX,
+		FULL_INPUT
+	}
+
+	/** Grouped prefixes round up to complete key runs, plus one input row to prove the boundary. */
+	record Completion(Boundary boundary, double outputs, double outputsPerRun, double lookahead,
+			double rowWorkFraction) {
+		static final Completion ROWS = new Completion(Boundary.ROW, Double.NaN, 1D, 0D, 1D);
+		static final Completion FULL_INPUT = new Completion(Boundary.FULL_INPUT, Double.NaN, 1D, 0D, 1D);
+
+		static Completion groupPrefix(double inputRows, double groups, double runs, double rowWorkFraction) {
+			double outputs = groups > 0D && Double.isFinite(groups) ? groups : Double.NaN;
+			double unit = runs > 0D && Double.isFinite(outputs) ? Math.max(1D, outputs / runs) : 1D;
+			double lookahead = inputRows > 0D && Double.isFinite(outputs) ? Math.min(1D, outputs / inputRows) : 0D;
+			return new Completion(Boundary.GROUP_PREFIX, outputs, unit, lookahead, rowWorkFraction);
+		}
+	}
 
 	enum PhysicalEvidence {
 		PARTIAL,
@@ -59,24 +79,70 @@ record LmdbNativeCandidate<T>(String id, LmdbNativeCostQuote quote, Opener<T> op
 	}
 
 	static <T> LmdbNativeCandidate<T> of(String id, LmdbNativeCostQuote quote, Opener<T> opener, Runnable release) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, false, Set.of(), PhysicalEvidence.PARTIAL,
+				Completion.ROWS);
 	}
 
 	LmdbNativeCandidate<T> withInputSpread(LmdbNativeRowSpread spread) {
 		return new LmdbNativeCandidate<>(id, quote.withInputSpread(spread), opener, release, lastResort, dominates,
-				physical);
+				physical, completion);
 	}
 
 	LmdbNativeCandidate<T> asLastResort() {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, true, dominates, physical, completion);
 	}
 
 	LmdbNativeCandidate<T> dominating(Set<String> ids) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, ids, physical, completion);
 	}
 
 	LmdbNativeCandidate<T> withPhysicalEvidence(PhysicalEvidence evidence) {
-		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence);
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, evidence, completion);
+	}
+
+	LmdbNativeCandidate<T> withCompletion(Completion selected) {
+		return new LmdbNativeCandidate<>(id, quote, opener, release, lastResort, dominates, physical, selected);
+	}
+
+	LmdbNativeCostVector consumed(double rows, boolean distinctConsumer) {
+		double wanted = LmdbNativeSelector.consumableRows(quote, rows, distinctConsumer);
+		if (wanted <= 0D) {
+			return quote.forSlice(wanted);
+		}
+		return switch (completion.boundary()) {
+		case ROW -> quote.forSlice(wanted);
+		case FULL_INPUT -> quote.forSlice(-1D);
+		case GROUP_PREFIX -> {
+			LmdbNativeCostQuote priced = Double.isFinite(completion.outputs())
+					? quote.withOutputRows(completion.outputs())
+					: quote;
+			double units = Math.ceil(wanted / completion.outputsPerRun());
+			double consumed = units * completion.outputsPerRun() + completion.lookahead();
+			yield forGroupedPrefix(priced, consumed);
+		}
+		};
+	}
+
+	private LmdbNativeCostVector forGroupedPrefix(LmdbNativeCostQuote priced, double wanted) {
+		LmdbNativeCostVector normal = priced.forSlice(wanted);
+		if (completion.rowWorkFraction() == 1D) {
+			return normal;
+		}
+		LmdbNativeCostVector.Builder adjusted = LmdbNativeCostVector.builder();
+		for (var feature : LmdbNativeCostVector.Feature.values()) {
+			double expected = normal.expected(feature);
+			double startup = priced.startup().expected(feature);
+			switch (feature) {
+			case SCANNED_ROW, DECODED_ROW, INTERPRETED_ROW, GROUP_UPDATE, DISTINCT_UPDATE, OUTPUT_MATERIALIZATION:
+				expected = Math.max(normal.low(feature),
+						startup + Math.max(0D, expected - startup) * completion.rowWorkFraction());
+				break;
+			default:
+				break;
+			}
+			adjusted.add(feature, normal.low(feature), expected, normal.high(feature));
+		}
+		return adjusted.build();
 	}
 
 	/** The id without a parenthesised variant suffix, which is what a forced strategy name refers to. */
