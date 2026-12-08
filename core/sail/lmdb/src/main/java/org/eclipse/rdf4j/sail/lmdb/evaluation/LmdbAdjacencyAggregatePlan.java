@@ -20,8 +20,11 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -42,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Producer {
 
 	private static final String ENABLED_PROPERTY = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled";
+	private static final long DIRECTIONAL_GROUP_BYTES = 40L;
 	private static final int STAR = -1;
 	private static final int CONSTANT = -2;
 
@@ -555,53 +559,135 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return columns;
 	}
 
-	List<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, int[] columns,
+	CloseableIteration<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, int[] columns,
 			boolean[] ascending, ValueComparator comparator, int offset, int retained) {
 		row.cancellation.check();
 		if (!handles(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
 			return null;
 		}
+		long selectionBytes = NativeTopKSelection.fixedBytes(retained, columns.length, DIRECTIONAL_GROUP_BYTES);
+		long winnerBytes = 128L + (DIRECTIONAL_GROUP_BYTES + Long.BYTES) * (retained - offset);
+		// The consumer renders one mapping at a time. Include its map, group term and integer literals in admission.
+		long rowBytes = 128L + 192L * (1L + channels.length);
+		var ledger = owner.resultLedger();
+		var memory = KernelRuntime.AggregateMemory.forLedger(ledger, "adjacency grouped TopK");
+		boolean transferred = false;
+		Throwable failure = null;
+		try {
+			List<DirectionalGroup> winners;
+			try (var workspace = KernelRuntime.AggregateMemory.forLedger(ledger, "adjacency grouped TopK selection");
+					var phase = NativeExecutionPhaseEvent.start("adjacency-group-top-k", row.cancellation)) {
+				if (!memory.tryReserve(winnerBytes + rowBytes) || !workspace.tryReserve(selectionBytes - winnerBytes)) {
+					return null;
+				}
+				winners = rankDirectionalGroups(owner, row, columns, ascending, comparator, offset, retained);
+				if (winners == null) {
+					return null;
+				}
+				phase.complete();
+			}
+			if (winners.isEmpty()) {
+				return new EmptyIteration<>();
+			}
+			var result = new DirectionalTopKResult(owner, winners, memory);
+			transferred = true;
+			return result;
+		} catch (IOException e) {
+			var wrapped = new QueryEvaluationException(e);
+			failure = wrapped;
+			throw wrapped;
+		} catch (RuntimeException | Error e) {
+			failure = e;
+			throw e;
+		} finally {
+			if (!transferred) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(memory, failure), failure);
+			}
+		}
+	}
+
+	private List<DirectionalGroup> rankDirectionalGroups(NativeGroupIteration owner, RowState row, int[] columns,
+			boolean[] ascending, ValueComparator comparator, int offset, int retained) throws IOException {
 		boolean outgoing = groupField == TripleIndex.SUBJ_IDX;
 		int neighbor = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		int position = row.positionMask(groupSlot);
-		try (KernelRuntime.AggregateMemory memory = KernelRuntime.AggregateMemory.forLedger(owner.resultLedger(),
-				"adjacency grouped TopK");
-				NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("adjacency-group-top-k",
-						row.cancellation)) {
-			if (!memory.tryReserve(NativeTopKSelection.fixedBytes(retained, columns.length, 40L))) {
-				return null;
-			}
-			NativeTopKSelection<DirectionalGroup> best = new NativeTopKSelection<>(retained, ascending, comparator,
-					id -> owner.source.lazyValue(id, position), row.cancellation::check);
-			// Read exact (root, neighbor) runs when needed. A visible overlay can combine base and delta
-			// inside one root, so finer runs avoid restarting after an incomplete metadata answer.
-			boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
-				var candidate = best.candidate();
-				for (int index = 0; index < columns.length; index++) {
-					int column = columns[index];
-					if (column < 0) {
-						candidate.storedTerm(index, root);
-					} else {
-						CountChannel channel = channels[column];
-						long count = !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
-						candidate.integer(index, count);
-					}
+		var best = new NativeTopKSelection<DirectionalGroup>(retained, ascending, comparator,
+				id -> owner.source.lazyValue(id, position), row.cancellation::check);
+		// A visible overlay can combine base and delta inside one root. Read exact (root, neighbor) runs when needed.
+		boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
+			var candidate = best.candidate();
+			for (int index = 0; index < columns.length; index++) {
+				int column = columns[index];
+				if (column < 0) {
+					candidate.storedTerm(index, root);
+				} else {
+					CountChannel channel = channels[column];
+					long count = !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
+					candidate.integer(index, count);
 				}
-				var accepted = best.admit();
-				if (accepted != null) {
-					best.releaseEvictedPayload();
-					accepted.payload = new DirectionalGroup(root, rows, distinct);
-				}
-			});
-			if (!scanned) {
-				return null;
 			}
-			List<BindingSet> results = best.results(offset,
-					group -> binding(owner, group.root, groupCounts(group.rows, group.distinct)));
-			phase.complete();
-			return results;
-		} catch (IOException e) {
-			throw new QueryEvaluationException(e);
+			var accepted = best.admit();
+			if (accepted != null) {
+				best.releaseEvictedPayload();
+				accepted.payload = new DirectionalGroup(root, rows, distinct);
+			}
+		});
+		return scanned ? best.results(offset, group -> group) : null;
+	}
+
+	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {
+		private final NativeGroupIteration owner;
+		private final KernelRuntime.AggregateMemory memory;
+		private List<DirectionalGroup> winners;
+		private int index;
+
+		private DirectionalTopKResult(NativeGroupIteration owner, List<DirectionalGroup> winners,
+				KernelRuntime.AggregateMemory memory) {
+			this.owner = owner;
+			this.winners = winners;
+			this.memory = memory;
+		}
+
+		@Override
+		public synchronized boolean hasNext() {
+			if (winners == null) {
+				return false;
+			}
+			if (index == winners.size()) {
+				close();
+				return false;
+			}
+			try {
+				owner.cancellation.check();
+				return true;
+			} catch (RuntimeException | Error failure) {
+				closeAfterFailure(failure);
+				throw failure;
+			}
+		}
+
+		@Override
+		public synchronized BindingSet next() {
+			if (!hasNext()) {
+				throw new NoSuchElementException();
+			}
+			try {
+				DirectionalGroup group = winners.get(index++);
+				return binding(owner, group.root, groupCounts(group.rows, group.distinct));
+			} catch (RuntimeException | Error failure) {
+				closeAfterFailure(failure);
+				throw failure;
+			}
+		}
+
+		private void closeAfterFailure(Throwable failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(this, failure), failure);
+		}
+
+		@Override
+		public synchronized void close() {
+			winners = null;
+			memory.close();
 		}
 	}
 

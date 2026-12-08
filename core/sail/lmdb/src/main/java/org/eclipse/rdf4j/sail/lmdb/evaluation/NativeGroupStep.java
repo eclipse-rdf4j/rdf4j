@@ -39,7 +39,6 @@ import java.util.function.Supplier;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.BufferedIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
-import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.DelayedIteration;
 import org.eclipse.rdf4j.common.order.StatementOrder;
@@ -580,20 +579,26 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				protected CloseableIteration<? extends BindingSet> createIteration() {
 					try (NativeCancellationToken.Scope ignored = owner.cancellation.enter()) {
 						RowState row = new RowState(evaluation, layout, bindings, originalExpr, owner.cancellation);
-						List<BindingSet> result = initializeRow(row, bindings, evaluation, layout)
+						CloseableIteration<BindingSet> result = initializeRow(row, bindings, evaluation, layout)
 								? adjacencyAggregate.directionalTopK(owner, row, keys, ascending,
 										owner.aggContext.comparator, offset, retained)
 								: null;
-						owner.cancellation.check();
-						if (result == null) {
-							return fallback.evaluate(bindings);
+						try {
+							owner.cancellation.check();
+							if (result == null) {
+								return fallback.evaluate(bindings);
+							}
+							LmdbNativeExplain.recordExecutionPath(originalExpr,
+									LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE);
+							LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
+									LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
+									"Bounded TopK over adjacency group counts");
+							return result;
+						} catch (RuntimeException | Error failure) {
+							KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(result, failure),
+									failure);
+							throw failure;
 						}
-						LmdbNativeExplain.recordExecutionPath(originalExpr,
-								LmdbNativeAttemptMetrics.PATH_ADJACENCY_AGGREGATE);
-						LmdbNativeDispatchLoop.logDirect(originalExpr, "ORDER BY dispatch",
-								LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
-								"Bounded TopK over adjacency group counts");
-						return new CloseableIteratorIteration<>(result.iterator());
 					}
 				}
 

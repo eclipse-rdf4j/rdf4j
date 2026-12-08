@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import jdk.jfr.Recording;
@@ -64,6 +65,92 @@ class LmdbNativeAdjacencyTopKTest {
 	@ValueSource(booleans = { false, true })
 	void rdfTieBreakerWithOffsetDoesNotSpillCompletedGroups(boolean outgoingDistinct) throws IOException {
 		verifyTopK(outgoingDistinct, true);
+	}
+
+	@ParameterizedTest
+	@CsvSource({ "false, 32, 1, 10", "true, 32, 1, 10", "true, 160, 24, 128" })
+	void openTopKResultRetainsItsMemoryReservation(boolean adjacency, int groups, int width, int limit)
+			throws IOException {
+		var store = new LmdbStore(directory.toFile(), new LmdbStoreConfig("spoc,psoc,posc,ospc")
+				.setNativeEvaluationEnabled(true)
+				.setDirectAdjacencyEnabled(adjacency)
+				.setDirectAdjacencyMode(adjacency ? DirectAdjacencyMode.PREFER : DirectAdjacencyMode.DISABLED)
+				.setDirectAdjacencyMaxBytes(1L << 30));
+		var repository = new SailRepository(store);
+		var memory = LmdbQueryMemoryManager.createForTesting(65_536L, 65_536L);
+		var previous = LmdbNativeHashJoin.queryMemoryOverride;
+		repository.init();
+		LmdbNativeHashJoin.queryMemoryOverride = memory;
+		try (var connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI("urn:review:predicate");
+			connection.begin();
+			for (int group = 0; group < groups; group++) {
+				connection.add(factory.createIRI("urn:top-k:group:" + group), predicate,
+						factory.createIRI("urn:top-k:neighbor:" + group));
+			}
+			connection.commit();
+			if (adjacency) {
+				assertThat(AdjacencyEngagementTestAccess.buildNow(store)).isTrue();
+			}
+
+			String[] arguments = { "*", "?s", "?v", "DISTINCT ?s", "DISTINCT ?v" };
+			var projection = new StringBuilder("SELECT ?s");
+			for (int channel = 0; channel < width; channel++) {
+				projection.append(" (COUNT(")
+						.append(arguments[channel % arguments.length])
+						.append(") AS ?count")
+						.append(channel)
+						.append(')');
+			}
+			String query = projection + " WHERE { ?s <urn:review:predicate> ?v } "
+					+ "GROUP BY ?s ORDER BY DESC(?count0) LIMIT " + limit;
+			var prepared = connection.prepareTupleQuery(query);
+			Path trace = directory.resolve("open-top-k.jfr");
+			try (Recording recording = new Recording()) {
+				recording.enable(NativeExecutionPhaseEvent.class).withThreshold(Duration.ZERO);
+				recording.start();
+				try (var result = prepared.evaluate()) {
+					assertThat(result.hasNext()).isTrue();
+					recording.stop();
+					recording.dump(trace);
+					assertThat(RecordingFile.readAllEvents(trace)
+							.stream()
+							.filter(event -> "COMPLETED".equals(event.getString("outcome")))
+							.map(event -> event.getString("phase")))
+									.contains(adjacency ? "adjacency-group-top-k" : "physical-group-top-k");
+					long retainedBytes = memory.usedBytes();
+					assertThat(retainedBytes).as("ledger charge while Top-K results remain unconsumed")
+							.isPositive()
+							.isLessThanOrEqualTo(65_536L);
+					if (adjacency) {
+						try (var competingQuery = memory.openQuery()) {
+							assertThat(competingQuery.reserve(65_536L - retainedBytes + 1L, null))
+									.as("a second query cannot take memory retained by the open Top-K result")
+									.isNull();
+						}
+					}
+				}
+			}
+			assertThat(memory.usedBytes()).as("ledger charge after early close").isZero();
+
+			try (var result = prepared.evaluate()) {
+				int rows = 0;
+				while (result.hasNext()) {
+					BindingSet row = result.next();
+					assertThat(row.size()).isEqualTo(width + 1);
+					for (int channel = 0; channel < width; channel++) {
+						assertThat(((Literal) row.getValue("count" + channel)).longValue()).isOne();
+					}
+					rows++;
+				}
+				assertThat(rows).isEqualTo(limit);
+				assertThat(memory.usedBytes()).as("ledger charge after exhaustion").isZero();
+			}
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previous;
+			repository.shutDown();
+		}
 	}
 
 	@Test
