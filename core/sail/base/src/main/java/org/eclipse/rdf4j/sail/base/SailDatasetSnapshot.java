@@ -331,6 +331,12 @@ public final class SailDatasetSnapshot implements SailClosable {
 		}
 
 		@Override
+		public boolean hasOnlyObservations() {
+			// Neither prepare nor flush is decorated here.
+			return streamingDelegate().hasOnlyObservations();
+		}
+
+		@Override
 		public SailSource fork() {
 			ensureSnapshotAvailable();
 			return new SnapshotSource(super.fork(), snapshot);

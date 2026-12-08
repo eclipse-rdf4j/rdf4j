@@ -9098,6 +9098,11 @@ class LmdbSailStore implements SailStore {
 		return writerOwnerContentionWaitNanos.get();
 	}
 
+	/** Counts the logical publications opened on this store. A commit that publishes nothing leaves it unchanged. */
+	long publicationSequence() {
+		return publicationSequence;
+	}
+
 	void admitValueCleanupProducer(Object owner, boolean mayWait) {
 		if (asyncValueCleanup && asyncValueCleanupCoordinator != null) {
 			asyncValueCleanupCoordinator.admit(owner, mayWait,
@@ -10324,6 +10329,12 @@ class LmdbSailStore implements SailStore {
 		public boolean requiresWriteCoordination() {
 			// A write must be sized against the mapped files, and may have to grow them, before it is published.
 			return true;
+		}
+
+		@Override
+		public boolean consumesObservations() {
+			// The sinks of this store do nothing in observe(): SERIALIZABLE is validated by the branches above it.
+			return false;
 		}
 
 		private boolean belongsTo(LmdbSailStore store, Object owner) {

@@ -13,10 +13,12 @@ package org.eclipse.rdf4j.sail.base;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
@@ -70,6 +72,39 @@ class SerializableReadObservationTest {
 	@Test
 	void abandonedReaderObservationIsNotPublished_coordinatedBranch() {
 		abandonedReaderObservationIsNotPublished(BranchKind.COORDINATED);
+	}
+
+	@Test
+	void aSourceThatIgnoresObservationsIsNotSentAny_plainBranch() {
+		aSourceThatIgnoresObservationsIsNotSentAny(BranchKind.PLAIN);
+	}
+
+	@Test
+	void aSourceThatIgnoresObservationsIsNotSentAny_coordinatedBranch() {
+		aSourceThatIgnoresObservationsIsNotSentAny(BranchKind.COORDINATED);
+	}
+
+	private static void aSourceThatIgnoresObservationsIsNotSentAny(BranchKind kind) {
+		RecordingSource backing = new RecordingSource(false);
+		try (SailSource branch = kind.create(backing)) {
+			for (int i = 0; i < 5; i++) {
+				read(branch, i);
+			}
+			branch.prepare();
+			branch.flush();
+			assertEquals(Set.of(), backing.observed);
+			assertEquals(0, backing.sinks.get(), "reading opens no sink on a source that ignores observations");
+
+			try (SailSink writer = branch.sink(IsolationLevels.SERIALIZABLE)) {
+				writer.approve(RDF.TYPE, RDFS.LABEL, VF.createLiteral("written"), null);
+				writer.flush();
+			}
+			read(branch, 5);
+			branch.prepare();
+			branch.flush();
+			assertEquals(Set.of(), backing.observed, "a write is published without observations");
+			assertTrue(backing.sinks.get() > 0);
+		}
 	}
 
 	private static void everyReaderObservationReachesValidation(BranchKind kind) {
@@ -138,9 +173,25 @@ class SerializableReadObservationTest {
 	/** An empty store whose sinks record what they are asked to validate. */
 	private static final class RecordingSource extends BackingSailSource {
 		private final Set<Changeset.SimpleStatementPattern> observed = ConcurrentHashMap.newKeySet();
+		private final AtomicInteger sinks = new AtomicInteger();
+		private final boolean consumesObservations;
+
+		private RecordingSource() {
+			this(true);
+		}
+
+		private RecordingSource(boolean consumesObservations) {
+			this.consumesObservations = consumesObservations;
+		}
+
+		@Override
+		public boolean consumesObservations() {
+			return consumesObservations;
+		}
 
 		@Override
 		public SailSink sink(IsolationLevel level) throws SailException {
+			sinks.incrementAndGet();
 			return new SnapshotSailStoreTest.TestSailSink() {
 				@Override
 				public void observe(Resource subj, IRI pred, Value obj, Resource... contexts) {

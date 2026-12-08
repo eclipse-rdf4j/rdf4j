@@ -481,7 +481,8 @@ class StreamingWritePreflightOwnershipTest {
 	@Test
 	void delayedSerializableObservationTransfersInsideCoveredPublication() throws Exception {
 		RecordingStreamingSource terminal = new RecordingStreamingSource();
-		RecordingObservationBranch branch = new RecordingObservationBranch(terminal);
+		CoordinatedSailSourceBranch branch = new CoordinatedSailSourceBranch(terminal, new DynamicModelFactory(),
+				false);
 		Statement published = statement("delayed-serializable-observation-publication");
 		IRI absentPredicate = VF.createIRI("urn:streaming-preflight:delayed-absent-predicate");
 		SailDataset delayedDataset = branch.dataset(IsolationLevels.SERIALIZABLE);
@@ -490,9 +491,7 @@ class StreamingWritePreflightOwnershipTest {
 			assertThat(readAll(delayedDataset.getStatements(null, absentPredicate, null)))
 					.as("the SERIALIZABLE dataset performed a real negative read")
 					.isEmpty();
-			Changeset observation = branch.observationSink.get();
-			assertThat(observation).as("the branch created its real observation sink").isNotNull();
-			assertThat(observation.getObserved()).as("the negative read reached the observation sink").isNotEmpty();
+			// An open reader keeps what it read to itself; it reaches the branch when the reader closes.
 			add(branch, published);
 
 			try (StreamingWritePreflight preflight = new StreamingWritePreflight(branch);
@@ -4953,23 +4952,6 @@ class StreamingWritePreflightOwnershipTest {
 				}
 			}
 			System.err.flush();
-		}
-	}
-
-	private static final class RecordingObservationBranch extends CoordinatedSailSourceBranch {
-		private final AtomicReference<Changeset> observationSink = new AtomicReference<>();
-
-		private RecordingObservationBranch(SailSource backing) {
-			super(backing, new DynamicModelFactory(), false);
-		}
-
-		@Override
-		public SailSink sink(IsolationLevel level) throws SailException {
-			SailSink sink = super.sink(level);
-			if (IsolationLevels.SERIALIZABLE.equals(level)) {
-				observationSink.set((Changeset) sink);
-			}
-			return sink;
 		}
 	}
 

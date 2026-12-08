@@ -813,7 +813,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 	}
 
-	private SailDataset datasetWithinAdmission(IsolationLevel level, boolean observe) throws SailException {
+	private SailDataset datasetWithinAdmission(IsolationLevel level, boolean requested) throws SailException {
+		// Observations end in the sinks of the backing source; one that ignores them is not sent any.
+		boolean observe = requested && backingSource.consumesObservations();
 		while (true) {
 			SnapshotAdmission admissionToWaitFor = null;
 			SnapshotAdmission ownedAdmission = null;
@@ -1120,7 +1122,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 									failure = addFailure(failure, cleanupFailure);
 								}
 							}
-							if (!abandon) {
+							if (!abandon && changes.size() > 1) {
 								try {
 									compressChanges();
 								} catch (RuntimeException | Error cleanupFailure) {
@@ -1172,7 +1174,8 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			RetainedSailDataset retained = new RetainedSailDataset(physical);
 			SailDataset result = retained;
 			if (observe && serializable != null) {
-				observationSink = sink(level);
+				// A transaction opens a reader per pattern it evaluates; only a root gives each a sink of its own.
+				observationSink = autoFlush ? sink(level) : new ReaderObservations(level, this::publishObservations);
 				SailDataset observing = new ObservingSailDataset(retained, observationSink);
 				result = new DelegatingSailDataset(observing) {
 					private final AtomicBoolean released = new AtomicBoolean();
@@ -1210,19 +1213,55 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	}
 
 	/** Called under the branch guard; staged transfers belong only to their uncommitted publication. */
+	/** The generations a reader has to look through. One that holds only observations changes nothing it can see. */
 	private List<Changeset> datasetChanges() {
-		if (frozenBatch == null || frozenBatch.staged.isEmpty()) {
-			return List.copyOf(changes);
+		if (changes.isEmpty()) {
+			return List.of();
 		}
-		Set<Changeset> unpublished = Collections.newSetFromMap(new IdentityHashMap<>());
-		unpublished.addAll(frozenBatch.staged);
-		List<Changeset> visible = new ArrayList<>(changes.size() - unpublished.size());
+		Set<Changeset> unpublished = null;
+		if (frozenBatch != null && !frozenBatch.staged.isEmpty()) {
+			unpublished = Collections.newSetFromMap(new IdentityHashMap<>());
+			unpublished.addAll(frozenBatch.staged);
+		}
+		List<Changeset> visible = new ArrayList<>(changes.size());
 		for (Changeset change : changes) {
-			if (!unpublished.contains(change)) {
+			if ((unpublished == null || !unpublished.contains(change)) && change.hasWriteChanges()) {
 				visible.add(change);
 			}
 		}
 		return visible;
+	}
+
+	/**
+	 * Adds what a closed reader observed to the newest generation, so that a transaction's reads cost no generation
+	 * each. A branch that is frozen, prepared or suspended, or has no generation that can still be written, gives the
+	 * observations a generation of their own through an ordinary sink.
+	 */
+	private void publishObservations(IsolationLevel level, Set<Changeset.SimpleStatementPattern> patterns) {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			semaphore.lock();
+			try {
+				if (closed) {
+					// The transaction has ended; nothing is left that could validate what a late reader saw.
+					return;
+				}
+				Changeset newest = changes.peekLast();
+				if (newest != null && frozenBatch == null && suspendedWrites == 0 && prepared == null
+						&& !newest.isFrozen() && StreamingWritePreflight.canCompress(this)) {
+					newest.observeAll(patterns);
+					return;
+				}
+			} finally {
+				semaphore.unlock();
+			}
+		}
+		SailSink sink = sink(level);
+		try {
+			sink.observeAll(patterns);
+			sink.flush();
+		} finally {
+			sink.close();
+		}
 	}
 
 	private boolean isSnapshotUsable(SnapshotLease snapshot, IsolationLevel level) {
@@ -1474,6 +1513,67 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			return true;
 		} finally {
 			semaphore.unlock();
+		}
+	}
+
+	@Override
+	public boolean hasOnlyObservations() {
+		if (!semaphore.tryLock()) {
+			return false;
+		}
+		try {
+			return hasOnlyObservationsLocked();
+		} finally {
+			semaphore.unlock();
+		}
+	}
+
+	private boolean hasOnlyObservationsLocked() {
+		if (closed || frozenBatch != null || suspendedWrites != 0 || prepared != null) {
+			return false;
+		}
+		// The check below reads the conflict history of a changeset; any other carrier keeps its own protocol.
+		if (serializable != null && (!(serializable instanceof Changeset carrier) || carrier.hasSealedGeneration())) {
+			return false;
+		}
+		for (Changeset change : changes) {
+			if (change.hasWriteChanges()) {
+				return false;
+			}
+		}
+		synchronized (pending) {
+			for (Changeset change : pending) {
+				if (change.hasWriteChanges()) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	@Override
+	public void validateObservations() throws SailException {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			semaphore.lock();
+			try {
+				if (!hasOnlyObservationsLocked()) {
+					throw new IllegalStateException("This branch has more than observations to prepare");
+				}
+				if (serializable instanceof Changeset carrier) {
+					for (Changeset change : changes) {
+						prepare(change, carrier);
+					}
+					carrier.validateReadBoundary();
+				}
+				// Validated, and never published: a transaction that only read leaves nothing in its parent.
+				Changeset validated;
+				while ((validated = changes.pollLast()) != null) {
+					StreamingWritePreflight.removed(validated);
+					validated.close();
+				}
+			} finally {
+				semaphore.unlock();
+			}
 		}
 	}
 
@@ -3058,6 +3158,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	}
 
 	void autoFlush() throws SailException {
+		if (!autoFlush) {
+			return;
+		}
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			if (autoFlush && !abandoned && abandoningDatasets.get() == 0) {
 				boolean eligible = false;

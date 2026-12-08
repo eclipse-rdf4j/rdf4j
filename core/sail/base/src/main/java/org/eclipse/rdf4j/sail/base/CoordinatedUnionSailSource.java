@@ -320,6 +320,19 @@ class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 	}
 
 	@Override
+	public boolean hasOnlyObservations() {
+		// A read on one side belongs to a write on the other: both sides have to be free of writes.
+		return frozenBatch == null && preparedWrite == null && primary.hasOnlyObservations()
+				&& additional.hasOnlyObservations();
+	}
+
+	@Override
+	public void validateObservations() throws SailException {
+		primary.validateObservations();
+		additional.validateObservations();
+	}
+
+	@Override
 	public void prepare() throws SailException {
 		if (hasNothingToPublish()) {
 			return;

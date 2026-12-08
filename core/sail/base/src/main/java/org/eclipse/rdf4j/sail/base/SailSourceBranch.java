@@ -17,7 +17,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -580,7 +579,9 @@ class SailSourceBranch implements RootBranch {
 		}
 	}
 
-	private SailDataset datasetWithinAdmission(IsolationLevel level, boolean observe) throws SailException {
+	private SailDataset datasetWithinAdmission(IsolationLevel level, boolean requested) throws SailException {
+		// Observations end in the sinks of the backing source; one that ignores them is not sent any.
+		boolean observe = requested && backingSource.consumesObservations();
 		while (true) {
 			SnapshotAdmission admissionToWaitFor = null;
 			SnapshotAdmission ownedAdmission = null;
@@ -935,7 +936,7 @@ class SailSourceBranch implements RootBranch {
 			if (observe && serializable != null) {
 				// A long-lived root keeps the ordinary sink: its readers are few, and its changes are published
 				// while they run.
-				observationSink = autoFlush ? sink(level) : new ReaderObservations(level);
+				observationSink = autoFlush ? sink(level) : new ReaderObservations(level, this::publishObservations);
 				SailDataset observing = new ObservingSailDataset(retained, observationSink);
 				result = new DelegatingSailDataset(observing) {
 					private final AtomicBoolean released = new AtomicBoolean();
@@ -969,111 +970,6 @@ class SailSourceBranch implements RootBranch {
 				addFailure(failure, cleanup);
 			}
 			throw failure;
-		}
-	}
-
-	/**
-	 * What one SERIALIZABLE reader of a transaction's branch observed. A transaction opens a reader for every pattern
-	 * it evaluates, so a reader must be cheap: it collects its patterns here and, when it closes, adds them to the
-	 * newest generation the branch already holds. Routing them through a sink of its own instead costs a changeset per
-	 * reader, a copy of it when it is flushed, and a merge of that copy into its predecessor once the reader has
-	 * released it.
-	 * <p>
-	 * Observations carry no statements, so they change nothing a reader of that generation can see, and their order
-	 * relative to the branch's writes does not matter: all of them are handed to the validating sink together when the
-	 * branch is prepared.
-	 */
-	private final class ReaderObservations implements SailSink {
-		private final IsolationLevel level;
-		private Set<Changeset.SimpleStatementPattern> observed;
-
-		private ReaderObservations(IsolationLevel level) {
-			this.level = level;
-		}
-
-		@Override
-		public synchronized void observe(Resource subj, IRI pred, Value obj, Resource... contexts) {
-			if (contexts == null) {
-				add(new Changeset.SimpleStatementPattern(subj, pred, obj, null, false));
-			} else if (contexts.length == 0) {
-				add(new Changeset.SimpleStatementPattern(subj, pred, obj, null, true));
-			} else {
-				for (Resource context : contexts) {
-					add(new Changeset.SimpleStatementPattern(subj, pred, obj, context, false));
-				}
-			}
-		}
-
-		@Override
-		public synchronized void observe(Resource subj, IRI pred, Value obj, Resource context) {
-			add(new Changeset.SimpleStatementPattern(subj, pred, obj, context, false));
-		}
-
-		@Override
-		public synchronized void observeAll(Set<Changeset.SimpleStatementPattern> patterns) {
-			for (Changeset.SimpleStatementPattern pattern : patterns) {
-				add(pattern);
-			}
-		}
-
-		private void add(Changeset.SimpleStatementPattern pattern) {
-			if (observed == null) {
-				observed = new HashSet<>(4);
-			}
-			observed.add(pattern);
-		}
-
-		@Override
-		public void flush() throws SailException {
-			Set<Changeset.SimpleStatementPattern> patterns;
-			synchronized (this) {
-				patterns = observed;
-				observed = null;
-			}
-			if (patterns != null) {
-				publishObservations(level, patterns);
-			}
-		}
-
-		/** A reader that is abandoned never reaches {@link #flush()}, and its observations are dropped here. */
-		@Override
-		public synchronized void close() {
-			observed = null;
-		}
-
-		@Override
-		public void prepare() {
-			throw new UnsupportedOperationException("Reader observations are validated by the branch");
-		}
-
-		@Override
-		public void setNamespace(String prefix, String name) {
-			throw new UnsupportedOperationException("A reader does not write");
-		}
-
-		@Override
-		public void removeNamespace(String prefix) {
-			throw new UnsupportedOperationException("A reader does not write");
-		}
-
-		@Override
-		public void clearNamespaces() {
-			throw new UnsupportedOperationException("A reader does not write");
-		}
-
-		@Override
-		public void clear(Resource... contexts) {
-			throw new UnsupportedOperationException("A reader does not write");
-		}
-
-		@Override
-		public void approve(Resource subj, IRI pred, Value obj, Resource ctx) {
-			throw new UnsupportedOperationException("A reader does not write");
-		}
-
-		@Override
-		public void deprecate(Statement statement) {
-			throw new UnsupportedOperationException("A reader does not write");
 		}
 	}
 

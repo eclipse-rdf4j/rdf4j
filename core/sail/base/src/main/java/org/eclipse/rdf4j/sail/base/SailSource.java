@@ -359,6 +359,18 @@ public interface SailSource extends SailClosable {
 		return true;
 	}
 
+	/**
+	 * Whether the sinks of this source act on what they are told through {@link SailSink#observe} and
+	 * {@link SailSink#observeAll}. A branch directly above a source that ignores observations does not record the
+	 * patterns read through it for that source; transactions forked from the branch still record and validate theirs.
+	 * <p>
+	 * The default is {@code true}. A store whose sinks implement {@code observe} as a no-op may answer {@code false}.
+	 */
+	@InternalUseOnly
+	default boolean consumesObservations() {
+		return true;
+	}
+
 	/** Explicit opt-in; unknown implementations keep the complete legacy list-preflight protocol. */
 	@InternalUseOnly
 	default boolean supportsStreamingWritePreflight() {
@@ -603,6 +615,30 @@ public interface SailSource extends SailClosable {
 	@InternalUseOnly
 	default boolean hasNothingToPublish() {
 		return false;
+	}
+
+	/**
+	 * Indicates that nothing buffered in this source would change statements or namespaces when published: at most the
+	 * patterns a SERIALIZABLE transaction has read are waiting to be validated. Such a source can be validated with
+	 * {@link #validateObservations()} in place of {@link #prepare()} and {@link #flush()}.
+	 *
+	 * @return {@code true} only if {@link #validateObservations()} may replace preparation and publication
+	 */
+	@InternalUseOnly
+	default boolean hasOnlyObservations() {
+		return false;
+	}
+
+	/**
+	 * Checks the patterns read through this source against everything committed since they were read, exactly as
+	 * {@link #prepare()} would, without publishing anything, and forgets them. Afterwards
+	 * {@link #hasNothingToPublish()} holds. Only legal while {@link #hasOnlyObservations()} holds.
+	 *
+	 * @throws SailConflictException if something that was read has changed
+	 */
+	@InternalUseOnly
+	default void validateObservations() throws SailException {
+		throw new UnsupportedOperationException("This source cannot validate without publishing");
 	}
 
 	/**
