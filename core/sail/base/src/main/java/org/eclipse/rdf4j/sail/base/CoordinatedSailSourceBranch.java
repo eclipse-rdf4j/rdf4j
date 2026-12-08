@@ -50,8 +50,6 @@ import org.slf4j.LoggerFactory;
 
 /**
  * An {@link SailSource} that keeps a delta of its state from a backing {@link SailSource}.
- *
- * @author James Leigh
  */
 class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 

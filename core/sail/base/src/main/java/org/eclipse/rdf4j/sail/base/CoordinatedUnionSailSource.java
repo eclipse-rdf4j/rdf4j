@@ -22,8 +22,6 @@ import org.eclipse.rdf4j.sail.SailException;
 /**
  * Combines two sources to act as a single {@link SailSource}. This is useful to provide a combined view of both
  * explicit and inferred statements.
- *
- * @author James Leigh
  */
 class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 
