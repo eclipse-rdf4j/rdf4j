@@ -13,19 +13,123 @@ package org.eclipse.rdf4j.sail.lmdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class LmdbQueryMemoryManagerTest {
 
 	private static final long COMPLETED_RESULT_OVERFLOW_BYTES = 64L << 20;
+
+	@Test
+	void processDefaultsUseSeventyPercentOfHeapAndSeventyFivePercentOfProcess() throws Exception {
+		ProcessLimits limits = processLimits();
+		long expectedGlobal = limits.heap() * 7L / 10L;
+		assertThat(limits.global()).isEqualTo(expectedGlobal);
+		assertThat(limits.perQuery()).isEqualTo(expectedGlobal * 3L / 4L);
+	}
+
+	@Test
+	void percentagesUseHeapAndEffectiveProcessLimit() throws Exception {
+		ProcessLimits percentages = processLimits("maxHeapPercent=62.5", "perQueryMaxPercent=12.5");
+		assertThat(percentages.global()).isEqualTo(percentages.heap() * 5L / 8L);
+		assertThat(percentages.perQuery()).isEqualTo(percentages.global() / 8L);
+
+		ProcessLimits fixedProcess = processLimits("maxBytes=1000", "perQueryMaxPercent=33.3");
+		assertThat(fixedProcess.global()).isEqualTo(1000L);
+		assertThat(fixedProcess.perQuery()).isEqualTo(333L);
+
+		ProcessLimits fixedQuery = processLimits("maxHeapPercent=50", "perQueryMaxBytes=100");
+		assertThat(fixedQuery.global()).isEqualTo(fixedQuery.heap() / 2L);
+		assertThat(fixedQuery.perQuery()).isEqualTo(100L);
+	}
+
+	@Test
+	void positiveByteSettingsTakePrecedenceAndQueryBudgetIsClamped() throws Exception {
+		ProcessLimits fixed = processLimits("maxBytes=1200", "maxHeapPercent=50", "perQueryMaxBytes=900",
+				"perQueryMaxPercent=10");
+		assertThat(fixed.global()).isEqualTo(1200L);
+		assertThat(fixed.perQuery()).isEqualTo(900L);
+
+		ProcessLimits clamped = processLimits("maxBytes=1200", "perQueryMaxBytes=2000");
+		assertThat(clamped.perQuery()).isEqualTo(1200L);
+	}
+
+	@Test
+	void invalidByteSettingsFallBackToValidPercentages() throws Exception {
+		ProcessLimits limits = processLimits("maxBytes=invalid", "maxHeapPercent=50", "perQueryMaxBytes=0",
+				"perQueryMaxPercent=25");
+		assertThat(limits.global()).isEqualTo(limits.heap() / 2L);
+		assertThat(limits.perQuery()).isEqualTo(limits.global() / 4L);
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "0", "-1", "100.1", "NaN", "invalid" })
+	void invalidPercentagesUseDefaults(String invalid) throws Exception {
+		ProcessLimits limits = processLimits("maxHeapPercent=" + invalid, "perQueryMaxPercent=" + invalid);
+		assertThat(limits.global()).isEqualTo(limits.heap() * 7L / 10L);
+		assertThat(limits.perQuery()).isEqualTo(limits.global() * 3L / 4L);
+	}
+
+	@Test
+	void percentLimitsRoundDownWithinTheLongRangeAndRemainPositive() throws Exception {
+		ProcessLimits small = processLimits("maxBytes=1", "perQueryMaxPercent=0.01");
+		assertThat(small.perQuery()).isEqualTo(1L);
+
+		ProcessLimits large = processLimits("maxBytes=" + Long.MAX_VALUE);
+		assertThat(large.perQuery()).isEqualTo(6_917_529_027_641_081_855L);
+
+		ProcessLimits full = processLimits("maxHeapPercent=100", "perQueryMaxPercent=100");
+		assertThat(full.global()).isEqualTo(full.heap());
+		assertThat(full.perQuery()).isEqualTo(full.global());
+	}
+
+	private record ProcessLimits(long heap, long global, long perQuery) {
+	}
+
+	private static ProcessLimits processLimits(String... properties) throws IOException, InterruptedException {
+		String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+		String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+		List<String> command = new ArrayList<>(List.of(java, "-Xmx128m", "-cp", classpath));
+		for (String property : properties) {
+			command.add("-Drdf4j.lmdb.queryMemory." + property);
+		}
+		command.add(ProcessLimitsProbe.class.getName());
+		Process probe = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+		try {
+			assertThat(probe.waitFor(30, TimeUnit.SECONDS)).as("query-memory configuration probe terminated").isTrue();
+			assertThat(probe.exitValue()).isZero();
+			String[] values = new String(probe.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim()
+					.split("\\s+");
+			assertThat(values).hasSize(3);
+			return new ProcessLimits(Long.parseLong(values[0]), Long.parseLong(values[1]), Long.parseLong(values[2]));
+		} finally {
+			if (probe.isAlive()) {
+				probe.destroyForcibly();
+			}
+		}
+	}
+
+	/** A new process exercises startup flags without reinitializing the shared singleton. */
+	public static final class ProcessLimitsProbe {
+		public static void main(String[] args) {
+			LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.process();
+			System.out.println(Runtime.getRuntime().maxMemory() + " " + manager.maxBytes() + " "
+					+ manager.perQueryMaxBytes());
+		}
+	}
 
 	@Test
 	void reservationsAreAccountedPerQueryAndReleasedOnCursorClose() {
