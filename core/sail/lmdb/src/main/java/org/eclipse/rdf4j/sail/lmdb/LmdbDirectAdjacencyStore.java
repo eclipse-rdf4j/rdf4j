@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaApplier.OldRun;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
@@ -70,9 +71,9 @@ import org.slf4j.LoggerFactory;
  * unchanged (invariant I2), and no code path here creates a file (invariant I1).
  * <p>
  * Milestone-6 serving contract: a snapshot within {@code [baseRevision, horizonRevision]} with no gap serves row
- * lookups through pending-row proof (invariant I5), newest-first delta generations, and the base; rows touched by an
- * unapplied pending commit fall back individually. Commit capture, seal, pending publication, apply, and online build
- * catch-up follow the plan's visibility ordering.
+ * lookups through pending-row proof (invariant I5), the latest-row directory with a historical fallback, and the base;
+ * rows touched by an unapplied pending commit fall back individually. Commit capture, seal, pending publication, apply,
+ * and online build catch-up follow the plan's visibility ordering.
  */
 final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
@@ -2183,7 +2184,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * The plan's row-resolution order: gap (via the view), pending proof, generations newest first, base.
+	 * Row-resolution order: gap (via the view), pending proof, latest visible row or historical generation search,
+	 * base.
 	 */
 	private ResolvedRow resolveRow(LmdbAdjacencyReadView view, long rawKey, int plane, long rawPredicateId) {
 		return resolveRow(view, rawKey, plane, rawPredicateId, null);
@@ -2216,17 +2218,28 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		if (overlays != null) {
-			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-				LmdbAdjacencyDeltaGeneration generation = overlays.generation(i);
-				if (generation.revision() > snapshot) {
-					continue;
+			LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
+			if (latest != null) {
+				LmdbAdjacencyDeltaGeneration generation = latest.generation();
+				if (generation.revision() <= snapshot) {
+					long found = generation.handleAt(latest.rowIndex());
+					return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
+							? ResolvedRow.EXACT_EMPTY
+							: new ResolvedRow(found, generation.catalog(), null, false);
 				}
-				long found = generation.find(rawKey, plane, rawPredicateId);
-				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-					return ResolvedRow.EXACT_EMPTY;
-				}
-				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-					return new ResolvedRow(found, generation.catalog(), null, false);
+				// The newest version is in the future: preserve the older snapshot's generation search.
+				for (int i = overlays.generationCount() - 1; i >= 0; i--) {
+					generation = overlays.generation(i);
+					if (generation.revision() > snapshot) {
+						continue;
+					}
+					long found = generation.find(rawKey, plane, rawPredicateId);
+					if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
+						return ResolvedRow.EXACT_EMPTY;
+					}
+					if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+						return new ResolvedRow(found, generation.catalog(), null, false);
+					}
 				}
 			}
 		}
