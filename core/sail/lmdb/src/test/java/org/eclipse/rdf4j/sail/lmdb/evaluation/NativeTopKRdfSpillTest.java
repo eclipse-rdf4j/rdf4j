@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.mockito.Mockito.clearAllCaches;
 import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
@@ -37,9 +38,11 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 
 import com.sun.management.ThreadMXBean;
 
+@Isolated("Resets Mockito instrumentation before measuring heap allocations")
 class NativeTopKRdfSpillTest {
 	private static final String PREFIX = "rdf4j-lmdb-top-k-";
 	private static final ValueFactory VALUES = SimpleValueFactory.getInstance();
@@ -84,6 +87,9 @@ class NativeTopKRdfSpillTest {
 		var threadBean = ManagementFactory.getThreadMXBean();
 		assumeTrue(threadBean instanceof ThreadMXBean allocations && allocations.isThreadAllocatedMemoryEnabled());
 		var allocations = (ThreadMXBean) threadBean;
+		// Earlier spies leave cancellation and deadline checks instrumented even on ordinary instances.
+		// Restore those classes before creating mocks or warming the allocation measurement.
+		clearAllCaches();
 		SyntheticValueSource source = new SyntheticValueSource(mock(NativeLmdbQuerySource.class),
 				PlanValueCatalog.EMPTY).forEvaluation();
 		try (var context = source.executionContext()) {
