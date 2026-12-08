@@ -183,6 +183,255 @@ class ImmutablePagedQuadCsfStreamingTest {
 		assertThat(output.live).isZero();
 	}
 
+	@Test
+	void deletingATrailingSmallRowDoesNotRebuildThePrecedingLargeRows() {
+		assertSmallRowRewriteRemainsBounded(false);
+	}
+
+	@Test
+	void deletingALeadingSmallRowDoesNotRebuildTheFollowingLargeRows() {
+		assertSmallRowRewriteRemainsBounded(true);
+	}
+
+	@Test
+	void keepsAMultipageRowInOneShardWhenItFitsTheStage() {
+		int stageBytes = 1 << 20;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stageBytes);
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
+				staging, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			feedRow(builder, ROW, PAIRS);
+			try (ImmutablePagedQuadCsfIndex index = builder.finishIndex()) {
+				assertThat(index.pageCount()).isGreaterThan(1);
+				assertThat(index.nativeBytes()).isLessThan(stageBytes);
+				assertThat(index.shardCount()).isEqualTo(1);
+				assertPairs(index, PAIRS);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+	}
+
+	@Test
+	void keepsCompleteMultipageRowsPackedWithinTheStage() {
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
+				staging, 1 << 20, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			for (int row = 0; row < 8; row++) {
+				builder.beginRow(0, 0, rowKey(row));
+				for (int pair = 0; pair < PAIRS; pair++) {
+					builder.pair(neighbor(pair), 0);
+				}
+				builder.endRow();
+			}
+			try (ImmutablePagedQuadCsfIndex index = builder.finishIndex()) {
+				assertThat(index.pageCount()).isGreaterThan(8);
+				assertThat(index.shardCount()).isLessThanOrEqualTo(2);
+				assertThat(index.rowCount(0, 0)).isEqualTo(8);
+				assertThat(index.quadCount(0, 0)).isEqualTo(8L * PAIRS);
+				ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+				for (int row = 0; row < 8; row++) {
+					index.resolve(index.findLocalReference(0, 0, rowKey(row)), cursor);
+					assertThat(cursor.edgeCount()).isEqualTo(PAIRS);
+					assertThat(cursor.neighborAt(PAIRS - 1)).isEqualTo(neighbor(PAIRS - 1));
+					assertThat(cursor.contextAt(PAIRS - 1)).isZero();
+				}
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
+	void releasesTheSealedPrefixWhenTheTrailingShardReservationIsRefused() {
+		TrackingBudget output = new TrackingBudget();
+		output.refuseNativeReservation = 2;
+		TrackingBudget staging = new TrackingBudget();
+		assertThatThrownBy(() -> {
+			try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
+					staging, 1 << 20, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				feedRow(builder, rowKey(0), 1);
+				feedRow(builder, rowKey(1), PAIRS);
+				builder.finishIndex().close();
+			}
+		}).isInstanceOf(IllegalStateException.class).hasMessageContaining("memory budget refused");
+		assertThat(output.nativeReservations).isEqualTo(2);
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
+	void deletingASmallRowBeforeAMergedContinuationDoesNotRebuildTheContinuedRow() {
+		assertMergedSmallRowRewriteRemainsBounded(true);
+	}
+
+	@Test
+	void deletingASmallRowAfterAMergedContinuationDoesNotRebuildTheContinuedRow() {
+		assertMergedSmallRowRewriteRemainsBounded(false);
+	}
+
+	private static void assertMergedSmallRowRewriteRemainsBounded(boolean smallRowFirst) {
+		int largePairs = 160_000;
+		int stageBytes = 1 << 20;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stageBytes);
+		ImmutablePagedQuadCsfIndex merged;
+		try (ImmutablePagedQuadCsfIndex first = continuationFragment(output, staging, stageBytes, largePairs, false);
+				ImmutablePagedQuadCsfIndex second = continuationFragment(output, staging, stageBytes, largePairs,
+						true)) {
+			merged = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(
+					new ImmutablePagedQuadCsfIndex[] { first, second }, output);
+		}
+		TrackingBudget updates = new TrackingBudget();
+		updates.limit = 256L << 10;
+		long smallRow = rowKey(smallRowFirst ? 0 : 2);
+		long survivingSmallRow = rowKey(smallRowFirst ? 2 : 0);
+		try (merged) {
+			ImmutablePagedQuadCsfIndex.RewriteResult rewrite = merged.rewrite(1, new DeleteRow(smallRow), updates);
+			try (ImmutablePagedQuadCsfIndex rewritten = rewrite.index()) {
+				assertThat(rewrite.allocatedNativeBytes()).isLessThan(updates.limit);
+				assertThat(rewritten.rowCount(0, 0)).isEqualTo(2);
+				assertThat(rewritten.quadCount(0, 0)).isEqualTo(largePairs + 1L);
+				assertThat(rewritten.findLocalReference(0, 0, smallRow)).isZero();
+				assertRowPairs(rewritten, rowKey(1), largePairs);
+				assertRowPairs(rewritten, survivingSmallRow, 1);
+				assertThat(merged.rowCount(0, 0)).isEqualTo(3);
+				assertRowPairs(merged, smallRow, 1);
+			}
+		}
+		assertThat(updates.live).isZero();
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+	}
+
+	private static ImmutablePagedQuadCsfIndex continuationFragment(TrackingBudget output, TrackingBudget staging,
+			int stageBytes, int largePairs, boolean continuation) {
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
+				staging, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			if (continuation) {
+				builder.beginContinuationRow(0, 0, rowKey(1));
+			} else {
+				feedRow(builder, rowKey(0), 1);
+				builder.beginRow(0, 0, rowKey(1));
+			}
+			int from = continuation ? largePairs / 2 : 0;
+			int to = continuation ? largePairs : largePairs / 2;
+			for (int pair = from; pair < to; pair++) {
+				builder.pair(neighbor(pair), context(pair));
+			}
+			builder.endRow();
+			if (continuation) {
+				feedRow(builder, rowKey(2), 1);
+			}
+			return builder.finishIndex();
+		}
+	}
+
+	private static void assertSmallRowRewriteRemainsBounded(boolean smallRowFirst) {
+		int largePairs = 160_000;
+		int stageBytes = 1 << 20;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stageBytes);
+		ImmutablePagedQuadCsfIndex index;
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(1, output,
+				staging, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			for (int row = 0; row < 3; row++) {
+				feedRow(builder, rowKey(row), row == (smallRowFirst ? 0 : 2) ? 1 : largePairs);
+			}
+			index = builder.finishIndex();
+		}
+		TrackingBudget updates = new TrackingBudget();
+		updates.limit = 256L << 10;
+		long smallRow = rowKey(smallRowFirst ? 0 : 2);
+		try (index) {
+			assertThat(index.nativeBytes()).isGreaterThan(stageBytes);
+			assertThat(staging.live).isZero();
+			assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+			ImmutablePagedQuadCsfIndex.RewriteResult rewrite = index.rewrite(1, new DeleteRow(smallRow), updates);
+			try (ImmutablePagedQuadCsfIndex rewritten = rewrite.index()) {
+				assertThat(rewrite.allocatedNativeBytes()).isLessThan(updates.limit);
+				assertThat(rewritten.rowCount(0, 0)).isEqualTo(2);
+				assertThat(rewritten.quadCount(0, 0)).isEqualTo(2L * largePairs);
+				assertThat(rewritten.findLocalReference(0, 0, smallRow)).isZero();
+				assertRowPairs(rewritten, rowKey(smallRowFirst ? 1 : 0), largePairs);
+				assertRowPairs(rewritten, rowKey(smallRowFirst ? 2 : 1), largePairs);
+				assertThat(index.rowCount(0, 0)).isEqualTo(3);
+				assertRowPairs(index, smallRow, 1);
+			}
+		}
+		assertThat(updates.live).isZero();
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	private static void feedRow(ImmutablePagedQuadCsfIndex.Builder builder, long row, int count) {
+		builder.beginRow(0, 0, row);
+		for (int pair = 0; pair < count; pair++) {
+			builder.pair(neighbor(pair), context(pair));
+		}
+		builder.endRow();
+	}
+
+	private static void assertRowPairs(ImmutablePagedQuadCsfIndex index, long row, int count) {
+		ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+		index.resolve(index.findLocalReference(0, 0, row), cursor);
+		assertThat(cursor.edgeCount()).isEqualTo(count);
+		long[] neighbors = new long[count];
+		long[] contexts = new long[count];
+		assertThat(cursor.copy(0, count, neighbors, 0, contexts, 0)).isEqualTo(count);
+		long[] expectedNeighbors = new long[count];
+		long[] expectedContexts = new long[count];
+		for (int pair = 0; pair < count; pair++) {
+			expectedNeighbors[pair] = neighbor(pair);
+			expectedContexts[pair] = context(pair);
+		}
+		assertThat(neighbors).containsExactly(expectedNeighbors);
+		assertThat(contexts).containsExactly(expectedContexts);
+	}
+
+	private static long rowKey(int row) {
+		return ((long) (row + 1) << 7) | 2;
+	}
+
+	private record DeleteRow(long row) implements ImmutablePagedQuadCsfIndex.RowUpdateSource {
+		@Override
+		public int size() {
+			return 1;
+		}
+
+		@Override
+		public int partitionAt(int index) {
+			return 0;
+		}
+
+		@Override
+		public long rowAt(int index) {
+			return row;
+		}
+
+		@Override
+		public boolean tombstoneAt(int index) {
+			return true;
+		}
+
+		@Override
+		public long pairCountAt(int index) {
+			return 0;
+		}
+
+		@Override
+		public int copyPairsAt(int index, long fromOrdinal, int length, long[] neighborTarget, int neighborOffset,
+				long[] contextTarget, int contextOffset) {
+			throw new AssertionError("a deleted row has no replacement pairs");
+		}
+	}
+
 	private static ImmutablePagedQuadCsfIndex.Builder builder(TrackingBudget output, TrackingBudget staging) {
 		return ImmutablePagedQuadCsfIndex.streamingBuilder(1, output, staging, STAGING_BYTES,
 				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE);
