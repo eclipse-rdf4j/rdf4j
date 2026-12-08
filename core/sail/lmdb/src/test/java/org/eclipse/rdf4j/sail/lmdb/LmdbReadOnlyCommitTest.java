@@ -83,33 +83,37 @@ class LmdbReadOnlyCommitTest {
 	}
 
 	/**
-	 * The store counts every publication it opens, including the few its own background maintenance opens, so the
-	 * commits are counted in bulk: one publication per commit would advance the counter by at least their number.
+	 * The store's counter also advances for the few publications its own background maintenance opens after a write, so
+	 * the commits are measured in rounds until one round leaves the counter alone. A commit that opened a publication,
+	 * even one in thirty, would advance it in every round.
 	 */
 	@ParameterizedTest
 	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
 			"SERIALIZABLE" })
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
 	void readOnlyCommitsOpenNoPublication(IsolationLevels level) {
-		int commits = 300;
 		LmdbSailStore backing = store.getBackingStore();
 		try (SailConnection connection = store.getConnection()) {
-			long before = backing.publicationSequence();
-			for (int i = 0; i < commits; i += 3) {
-				connection.begin(level);
-				assertEquals(1, count(connection));
-				connection.commit();
+			long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+			long opened;
+			do {
+				long before = backing.publicationSequence();
+				for (int i = 0; i < 10; i++) {
+					connection.begin(level);
+					assertEquals(1, count(connection));
+					connection.commit();
 
-				connection.begin(level);
-				assertEquals(1, count(connection));
-				connection.prepare();
-				connection.commit();
+					connection.begin(level);
+					assertEquals(1, count(connection));
+					connection.prepare();
+					connection.commit();
 
-				connection.begin(level);
-				connection.commit();
-			}
-			long opened = backing.publicationSequence() - before;
-			assertTrue(opened < commits / 3,
-					commits + " commits of nothing opened " + opened + " publications at " + level);
+					connection.begin(level);
+					connection.commit();
+				}
+				opened = backing.publicationSequence() - before;
+			} while (opened != 0 && System.nanoTime() < deadlineNanos);
+			assertEquals(0, opened, "every round of 30 commits of nothing opened a publication at " + level);
 
 			long beforeWrite = backing.publicationSequence();
 			connection.begin(level);
@@ -159,6 +163,33 @@ class LmdbReadOnlyCommitTest {
 			}
 		}
 		assertEquals(2, readInOwnTransaction(IsolationLevels.SNAPSHOT), "the writer's statement is published");
+	}
+
+	/** A transaction that attempted writes is not a read-only one, even when its writes cancel each other out. */
+	@ParameterizedTest
+	@EnumSource(value = IsolationLevels.class, names = { "READ_COMMITTED", "SNAPSHOT_READ", "SNAPSHOT",
+			"SERIALIZABLE" })
+	void aTransactionWhoseWritesCancelOutCommitsAndLeavesTheStoreUnchanged(IsolationLevels level) {
+		try (SailConnection connection = store.getConnection()) {
+			for (int i = 0; i < 3; i++) {
+				connection.begin(level);
+				assertEquals(1, count(connection));
+				connection.addStatement(SUBJECT, PREDICATE, VF.createLiteral(100 + i));
+				assertEquals(2, count(connection));
+				connection.removeStatements(SUBJECT, PREDICATE, VF.createLiteral(100 + i));
+				assertEquals(1, count(connection));
+				connection.commit();
+				assertFalse(connection.isActive());
+			}
+			connection.begin(level);
+			connection.removeStatements(SUBJECT, PREDICATE, VF.createLiteral("never stored"));
+			connection.commit();
+
+			connection.begin(level);
+			connection.addStatement(SUBJECT, PREDICATE, VF.createLiteral(1));
+			connection.commit();
+		}
+		assertEquals(2, readInOwnTransaction(IsolationLevels.SNAPSHOT));
 	}
 
 	@ParameterizedTest

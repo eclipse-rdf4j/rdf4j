@@ -456,9 +456,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 		lmdbStore.getBackingStore().checkWriterTransaction(this);
 		releaseReadDatasetsBeforePrepare();
 		releaseTransactionReadView();
-		if (flushBatch == null && prepareTransactionWithoutPublication()) {
+		if (flushBatch == null && !transactionWriteAttempted && prepareTransactionWithoutPublication()) {
 			// Nothing will be written: the store's shared snapshots stay valid and no writer authority is needed.
-			// What a SERIALIZABLE transaction read has been validated on the way.
+			// What a SERIALIZABLE transaction read has been validated on the way. A transaction that attempted a
+			// write keeps the ordinary path even if its writes cancelled out, with its notifications and maintenance.
 			return;
 		}
 		retireSharedSnapshotsPreservingBorrowers();
@@ -2951,9 +2952,10 @@ public class LmdbStoreConnection extends SailSourceConnection implements SailRes
 						} else if (operationAttempt == null && isActive() && isTransactionSnapshot()) {
 							transactionObserved = true;
 							if (observationOwner != null) {
-								// An observed transaction refuses every later growth request, so a result that has
-								// handed out a row inside it can never be replayed either: its remaining calls need
-								// only the observed-read activation.
+								// A result that has handed out a row is never opened again: a replay starts from its
+								// first row and from another read view. Map growth waits for it or invalidates it, as
+								// LmdbMapGrowthReplayLifecycleTest pins, so its remaining calls need only the
+								// observed-read activation.
 								observationOwner.observed = true;
 							}
 						} else if (observationOwner != null) {

@@ -84,6 +84,30 @@ class SerializableReadObservationTest {
 		aSourceThatIgnoresObservationsIsNotSentAny(BranchKind.COORDINATED);
 	}
 
+	@Test
+	void aReaderClosedAfterItsBranchLeavesNothingBehind_plainBranch() {
+		aReaderClosedAfterItsBranchLeavesNothingBehind(BranchKind.PLAIN);
+	}
+
+	@Test
+	void aReaderClosedAfterItsBranchLeavesNothingBehind_coordinatedBranch() {
+		aReaderClosedAfterItsBranchLeavesNothingBehind(BranchKind.COORDINATED);
+	}
+
+	/** A result may outlive its transaction; what it observed can no longer be validated and must not be buffered. */
+	private static void aReaderClosedAfterItsBranchLeavesNothingBehind(BranchKind kind) {
+		RecordingSource backing = new RecordingSource();
+		RootBranch branch = kind.create(backing);
+		SailDataset late = branch.dataset(IsolationLevels.SERIALIZABLE);
+		late.getStatements(VF.createIRI("urn:subject:late"), RDFS.LABEL, null).close();
+		branch.close();
+		late.close();
+		boolean changed = branch instanceof SailSourceBranch plain ? plain.isChanged()
+				: ((CoordinatedSailSourceBranch) branch).isChanged();
+		assertFalse(changed, "a closed branch buffers nothing for a reader that closes late");
+		assertEquals(Set.of(), backing.observed);
+	}
+
 	private static void aSourceThatIgnoresObservationsIsNotSentAny(BranchKind kind) {
 		RecordingSource backing = new RecordingSource(false);
 		try (SailSource branch = kind.create(backing)) {

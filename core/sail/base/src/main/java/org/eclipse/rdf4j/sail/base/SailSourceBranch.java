@@ -978,6 +978,10 @@ class SailSourceBranch implements RootBranch {
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
 			semaphore.lock();
 			try {
+				if (closed) {
+					// The transaction has ended; nothing is left that could validate what a late reader saw.
+					return;
+				}
 				Changeset newest = changes.peekLast();
 				if (newest == null) {
 					newest = new Changeset() {

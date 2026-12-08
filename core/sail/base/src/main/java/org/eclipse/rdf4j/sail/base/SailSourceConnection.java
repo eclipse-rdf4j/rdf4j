@@ -988,8 +988,20 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			transactionExplicitRoot = null;
 			transactionInferredRoot = null;
 			queryEvaluationMode = getSailBase().getDefaultQueryEvaluationMode();
-			if (toCloseInferredBranch != null) {
-				toCloseInferredBranch.close();
+			// Preparation normally retired them already; a transaction must never leave one to the next.
+			Throwable failure = retireSharedReadDatasets(null, false);
+			try {
+				if (toCloseInferredBranch != null) {
+					toCloseInferredBranch.close();
+				}
+			} catch (RuntimeException | Error closeFailure) {
+				if (failure != null && failure != closeFailure) {
+					closeFailure.addSuppressed(failure);
+				}
+				throw closeFailure;
+			}
+			if (failure != null) {
+				rethrow(failure);
 			}
 		}
 	}

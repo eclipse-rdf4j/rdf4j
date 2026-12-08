@@ -26,6 +26,7 @@ After this change that work is done lazily: only when there is something to publ
 - [x] (2026-12-08 11:35Z) Item 6, second half: `SailSourceConnection` shares one read dataset per include-inferred selection among the statement reads of a transaction at SNAPSHOT or higher that has not opened a sink (`sharesTransactionReadDatasets()`, enabled by `LmdbStoreConnection` only). Each read still takes its own dataset admission and the shared dataset is checked against that admission's read view. New guard test `LmdbSharedReadDatasetTest` (10 tests, green before and after); gate 1,248 tests green.
 - [x] (2026-12-08 12:10Z) Final measurements against a build of the baseline commit, formatter, header check, and targeted tests: LMDB gate 1,248, `core/sail/base` selection 936, MemoryStore 596 and NativeStore 601 (isolation, optimistic isolation, concurrency, connection and GH-6568 classes), all green.
 
+- [x] (2026-12-08 14:30Z) Review of the branch and its fixes: `SailSourceConnection.commitInternal` retires shared read datasets itself; the plain branch drops the observations of a reader that closes after the branch (new test in `SerializableReadObservationTest`, failing before); a transaction that attempted a write keeps the ordinary prepare path; `LmdbReadOnlyCommitTest` measures publications in rounds instead of against a threshold; new `LmdbMapGrowthReplayLifecycleTest.partlyReadTransactionResultIsNeverRestartedByMapGrowth`.
 
 ## Surprises & Discoveries
 
@@ -76,6 +77,14 @@ After this change that work is done lazily: only when there is something to publ
   Rationale: a lock held across the opening of a cursor could be waited for by the transaction's own writer thread while the reader waits for LMDB map growth. Open cursors retain the dataset (`DatasetLifetime`), so closing the owner under them is safe.
   Date/Author: 2026-12-08, Claude.
 
+
+- Decision: the shortcut for a transaction with nothing to publish is not taken once the transaction has attempted a write.
+  Rationale: `hasOnlyObservations()` is also true when writes cancelled each other out. Such a transaction is rare, and keeping it on the ordinary path keeps its change notification and post-commit handling as they were.
+  Date/Author: 2026-12-08, Claude.
+
+- Decision: marking a transaction's result observed at its first row (item 4) stays as it is.
+  Rationale: the review asked whether this takes a replay away from such a result. It does not: with the change reverted, a partly read result that map growth invalidates fails with the same `MapResizeConflictException`, and it must, because a replay starts from the first row on another read view. The new lifecycle test pins this at SNAPSHOT and SERIALIZABLE.
+  Date/Author: 2026-12-08, Claude.
 
 ## Outcomes & Retrospective
 
@@ -159,7 +168,7 @@ After each item (SNAPSHOT / SERIALIZABLE):
 
 Release 6.1.0, same workload shapes: 1.5 / 2.4, 150 / 194 to 228, 17 / 19.
 
-Profiles and logs: `/private/tmp/claude-501/s/373796653106/scratchpad/lazy/` (session scratch space, not durable). Lean proofs and the prototype diff: `.agent/analysis/lmdb-laziness/`.
+The profiles and benchmark logs were kept in session scratch space and are not part of the repository; the figures above are what was taken from them. Lean proofs: `.agent/analysis/lmdb-laziness/`.
 
 
 ## Interfaces and Dependencies
