@@ -12,6 +12,7 @@
 package org.eclipse.rdf4j.query.algebra.evaluation.impl.evaluationsteps;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -21,10 +22,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.LimitIteration;
+import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.WINF;
+import org.eclipse.rdf4j.model.vocabulary.XSD;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.QueryEvaluationException;
+import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.SingletonSet;
@@ -36,10 +41,16 @@ import org.eclipse.rdf4j.query.algebra.WindowFunctionCall;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.EmptyTripleSource;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.OrderComparator;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class WindowPrefixEvaluationTest {
 	@Test
@@ -86,7 +97,7 @@ class WindowPrefixEvaluationTest {
 	}
 
 	@Test
-	void anOrderedPartitionCompletesBeforeLaterPartitionsArePulled() {
+	void compatibleOrderLetsWindowComputeOnlyTheFirstPartition() {
 		var vf = SimpleValueFactory.getInstance();
 		var context = new QueryEvaluationContext.Minimal(null);
 		var strategy = mock(EvaluationStrategy.class);
@@ -96,21 +107,95 @@ class WindowPrefixEvaluationTest {
 		var ordered = new Order(new SingletonSet(), new OrderElem(partition.clone()));
 		var window = new Window(ordered);
 		var count = new WindowFunctionCall(WINF.NAMESPACE + "count");
+		var members = new AtomicInteger();
+		var countArg = Var.of("member");
+		QueryValueEvaluationStep countValue = row -> {
+			members.incrementAndGet();
+			return row.getValue("p");
+		};
+		when(strategy.precompile(countArg, context)).thenReturn(countValue);
 		count.addPartitionBy(partition);
-		count.addArg(partition.clone());
+		count.addArg(countArg);
 		window.addElement(new WindowElem("n", count));
 		var reads = new AtomicInteger();
 		var closed = new AtomicBoolean();
-		var operator = new WindowQueryEvaluationStep(window,
-				countedRows(List.of("x", "x", "y", "y", "z"), reads, closed), strategy, context, vf);
+		var orderStep = new OrderQueryEvaluationStep(ordered,
+				new OrderComparator(strategy, ordered, new ValueComparator(), context), Long.MAX_VALUE, false,
+				countedRows(List.of("x", "x", "y", "y", "z"), reads, closed), 0L);
+		var operator = new WindowQueryEvaluationStep(window, orderStep, strategy, context, vf);
 		try (var rows = new LimitIteration<>(operator.evaluate(EmptyBindingSet.getInstance()), 1)) {
 			assertThat(reads).hasValue(0);
 			BindingSet first = rows.next();
 			assertThat(((Literal) first.getValue("n")).intValue()).isEqualTo(2);
-			assertThat(reads).hasValue(3);
+			assertThat(members).hasValue(2);
 			assertThat(rows.hasNext()).isFalse();
 		}
 		assertThat(closed).isTrue();
+	}
+
+	@Test
+	void standardOrderDoesNotSplitStrictWindowPartitions() {
+		var vf = SimpleValueFactory.getInstance();
+		var time = vf.createLiteral("2000-01-01T00:00:00Z", XSD.DATETIME);
+		var stamp = vf.createLiteral(time.getLabel(), XSD.DATETIMESTAMP);
+		var values = new BindingSetAssignment();
+		values.setBindingSets(List.of(calendarRow(1, time), calendarRow(2, stamp), calendarRow(3, time)));
+		var window = new Window(new Order(values, new OrderElem(Var.of("p")), new OrderElem(Var.of("i"))));
+		var count = new WindowFunctionCall(WINF.NAMESPACE + "count");
+		count.addPartitionBy(Var.of("p"));
+		count.addArg(Var.of("i"));
+		window.addElement(new WindowElem("n", count));
+		var strategy = new DefaultEvaluationStrategy(new EmptyTripleSource(), null);
+		strategy.setQueryEvaluationMode(QueryEvaluationMode.STANDARD);
+
+		try (var rows = strategy.precompile(window).evaluate(EmptyBindingSet.getInstance())) {
+			var results = rows.stream().toList();
+			assertThat(results).extracting(row -> ((Literal) row.getValue("i")).intValue()).containsExactly(1, 2, 3);
+			assertThat(results).extracting(row -> ((Literal) row.getValue("n")).intValue()).containsExactly(2, 1, 2);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { true, false })
+	void rankClosesItsInputWhenAReadFails(boolean failOnHasNext) {
+		var failure = new QueryEvaluationException("failed input read");
+		var cleanup = new QueryEvaluationException("failed input close");
+		var input = new CloseableIteratorIteration<BindingSet>(List.<BindingSet>of().iterator()) {
+			@Override
+			public boolean hasNext() {
+				if (failOnHasNext) {
+					throw failure;
+				}
+				return true;
+			}
+
+			@Override
+			public BindingSet next() {
+				throw failure;
+			}
+
+			@Override
+			protected void handleClose() {
+				throw cleanup;
+			}
+		};
+		var window = new Window(new SingletonSet());
+		window.addElement(new WindowElem("n", new WindowFunctionCall(WINF.NAMESPACE + "rowNumber")));
+		var operator = new WindowQueryEvaluationStep(window, ignored -> input, mock(EvaluationStrategy.class),
+				new QueryEvaluationContext.Minimal(null), SimpleValueFactory.getInstance());
+
+		var thrown = assertThrows(QueryEvaluationException.class,
+				() -> operator.evaluate(EmptyBindingSet.getInstance()).next());
+		assertThat(thrown).isSameAs(failure);
+		assertThat(input.isClosed()).isTrue();
+		assertThat(thrown.getSuppressed()).containsExactly(cleanup);
+	}
+
+	private static BindingSet calendarRow(int index, Literal value) {
+		var row = new MapBindingSet();
+		row.addBinding("i", SimpleValueFactory.getInstance().createLiteral(index));
+		row.addBinding("p", value);
+		return row;
 	}
 
 	@Test

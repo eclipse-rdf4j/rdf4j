@@ -29,7 +29,6 @@ import java.util.function.BiConsumer;
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
-import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Literal;
@@ -45,6 +44,7 @@ import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.Window;
 import org.eclipse.rdf4j.query.algebra.WindowElem;
 import org.eclipse.rdf4j.query.algebra.WindowFunctionCall;
@@ -193,13 +193,17 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			}
 			spec.computations.add(computation);
 		}
-		streamingRanks = specs.stream()
+		// The materialized evaluator observes fatal errors in every input row and window expression.
+		boolean canStream = QueryEvaluationUtility.canDiscardWithoutEvaluation(window);
+		streamingRanks = canStream && specs.stream()
 				.allMatch(spec -> spec.repeatable && spec.orderSteps.length == 0
 						&& spec.computations.stream()
 								.allMatch(computation -> computation.kind == Kind.ROW_NUMBER
 										|| computation.kind == Kind.RANK || computation.kind == Kind.DENSE_RANK));
-		navigation = streamingRanks ? List.of() : navigation(window);
-		contiguousPartitionKey = streamingRanks || !navigation.isEmpty() ? null : contiguousPartitionKey(window);
+		navigation = canStream && !streamingRanks ? navigation(window) : List.of();
+		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty() && comparator == null
+				? contiguousPartitionKey(window)
+				: null;
 	}
 
 	private List<Navigation> navigation(Window window) {
@@ -239,7 +243,9 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 	}
 
 	private QueryValueEvaluationStep[] contiguousPartitionKey(Window window) {
-		if (!(window.getArg() instanceof Order order) || specs.isEmpty()) {
+		if (!(window.getArg() instanceof Order order) || specs.isEmpty()
+				|| !(arg instanceof OrderQueryEvaluationStep sorted)
+				|| !sorted.hasSameKeyOrdering(order, context, valueComparator)) {
 			return null;
 		}
 		Spec first = specs.getFirst();
@@ -247,14 +253,12 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		if (partition.isEmpty() || partition.size() > order.getElements().size()) {
 			return null;
 		}
-		for (int i = 0; i < partition.size(); i++) {
-			if (!partition.get(i).equals(order.getElements().get(i).getExpr())) {
-				return null;
-			}
-		}
 		var windowBindings = window.getWindowBindingNames();
-		for (ValueExpr expression : partition) {
-			if (!Collections.disjoint(VarNameCollector.process(expression), windowBindings)) {
+		for (int i = 0; i < partition.size(); i++) {
+			if (!(partition.get(i) instanceof Var variable) || variable.hasValue() || variable.hasApiInputOrigin()
+					|| !variable.equals(order.getElements().get(i).getExpr())
+					|| !context.hasTransparentBinding(variable.getName())
+					|| windowBindings.contains(variable.getName())) {
 				return null;
 			}
 		}
@@ -419,7 +423,7 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
 		if (streamingRanks) {
-			return streamRanks(bindings);
+			return new RankIteration(arg.evaluate(bindings));
 		}
 		if (!navigation.isEmpty()) {
 			return new NavigationIteration(arg.evaluate(bindings));
@@ -596,42 +600,34 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 		}
 	}
 
-	private CloseableIteration<BindingSet> streamRanks(BindingSet bindings) {
-		List<RankState> states = specs.stream().map(RankState::new).toList();
-		return new ConvertingIteration<BindingSet, BindingSet>(arg.evaluate(bindings)) {
-			@Override
-			protected void handleClose() {
-				try {
-					super.handleClose();
-				} finally {
-					for (RankState state : states) {
-						if (state.rowsByPartition != null) {
-							state.rowsByPartition.clear();
-						}
-					}
-				}
-			}
+	private final class RankIteration extends WindowInputIteration {
+		private final List<RankState> states = specs.stream().map(RankState::new).toList();
 
-			@Override
-			protected BindingSet convert(BindingSet source) {
-				try {
-					MutableBindingSet result = materialize(source);
-					for (RankState state : states) {
-						state.apply(result);
-					}
-					return result;
-				} catch (RuntimeException | Error failure) {
-					try {
-						close();
-					} catch (RuntimeException | Error cleanup) {
-						if (cleanup != failure) {
-							failure.addSuppressed(cleanup);
-						}
-					}
-					throw failure;
+		private RankIteration(CloseableIteration<BindingSet> input) {
+			super(input);
+		}
+
+		@Override
+		BindingSet nextWindowRow() {
+			if (!input.hasNext()) {
+				return null;
+			}
+			MutableBindingSet result = materialize(input.next());
+			for (RankState state : states) {
+				state.apply(result);
+			}
+			return result;
+		}
+
+		@Override
+		protected void handleClose() {
+			for (RankState state : states) {
+				if (state.rowsByPartition != null) {
+					state.rowsByPartition.clear();
 				}
 			}
-		};
+			super.handleClose();
+		}
 	}
 
 	private MutableBindingSet materialize(BindingSet source) {

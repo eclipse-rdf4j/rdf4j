@@ -36,6 +36,8 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Whether a query fails or returns a (possibly empty) result is observable SPARQL behavior. A failed non-silent SERVICE
@@ -251,6 +253,30 @@ public class MemoryFatalServiceErrorPreservationTest {
 		assertEquals(0, serviceResolver.invocationCount(endpoint));
 		assertThrows(QueryEvaluationException.class, () -> evaluate(query.formatted("")));
 		assertEquals(1, serviceResolver.invocationCount(endpoint));
+	}
+
+	@Test
+	public void windowBeforeLimitPreservesServiceFailureAfterTheFirstRow() {
+		assertThrows(QueryEvaluationException.class, () -> evaluate("""
+				PREFIX winf: <http://rdf4j.org/function/window#>
+				SELECT (winf:rowNumber() AS ?n) WHERE {
+				  { VALUES ?x { 1 } }
+				  UNION
+				  { VALUES ?endpoint { <urn:fail:one> <urn:fail:two> } SERVICE ?endpoint { ?s ?p ?o } }
+				} LIMIT 1
+				"""));
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "rowNumber()", "lag(?s)" })
+	public void windowBeforeZeroLimitPreservesEagerServiceFailure(String function) {
+		assertThrows(QueryEvaluationException.class, () -> evaluate("""
+				PREFIX winf: <http://rdf4j.org/function/window#>
+				SELECT (winf:%s AS ?n) WHERE {
+				  VALUES ?endpoint { <urn:fail:one> <urn:fail:two> }
+				  SERVICE ?endpoint { ?s ?p ?o }
+				} LIMIT 0
+				""".formatted(function)));
 	}
 
 	@Test

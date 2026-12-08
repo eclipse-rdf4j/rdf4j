@@ -121,6 +121,12 @@ public class ValueComparator implements Comparator<Value> {
 		return this.strict;
 	}
 
+	boolean hasSameOrdering(Comparator<Value> other) {
+		return getClass() == ValueComparator.class && other instanceof ValueComparator comparator
+				&& comparator.getClass() == ValueComparator.class && strict == comparator.strict
+				&& exactCalendarTies == comparator.exactCalendarTies;
+	}
+
 	private int compareBNodes(BNode leftBNode, BNode rightBNode) {
 		return leftBNode.getID().compareTo(rightBNode.getID());
 	}
