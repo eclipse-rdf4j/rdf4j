@@ -57,6 +57,7 @@ final class LmdbAdjacencyMemoryAccount {
 
 	private final long maxBytes;
 	private final LmdbAdjacencyMemoryAccount parent;
+	private final String repositoryId;
 
 	private final Map<MemoryKind, Long> chargedByKind = new EnumMap<>(MemoryKind.class);
 
@@ -186,15 +187,20 @@ final class LmdbAdjacencyMemoryAccount {
 	}
 
 	LmdbAdjacencyMemoryAccount(long maxBytes) {
-		this(maxBytes, null);
+		this(maxBytes, "unknown");
 	}
 
-	private LmdbAdjacencyMemoryAccount(long maxBytes, LmdbAdjacencyMemoryAccount parent) {
+	LmdbAdjacencyMemoryAccount(long maxBytes, String repositoryId) {
+		this(maxBytes, null, repositoryId);
+	}
+
+	private LmdbAdjacencyMemoryAccount(long maxBytes, LmdbAdjacencyMemoryAccount parent, String repositoryId) {
 		if (maxBytes < 0) {
 			throw new IllegalArgumentException("maxBytes must not be negative: " + maxBytes);
 		}
 		this.maxBytes = maxBytes;
 		this.parent = parent;
+		this.repositoryId = repositoryId;
 		for (MemoryKind kind : MemoryKind.values()) {
 			chargedByKind.put(kind, 0L);
 		}
@@ -202,7 +208,11 @@ final class LmdbAdjacencyMemoryAccount {
 
 	/** A bounded owner whose allocations are also charged to this repository's account. */
 	LmdbAdjacencyMemoryAccount childBudget(long bytes) {
-		return new LmdbAdjacencyMemoryAccount(bytes, this);
+		return new LmdbAdjacencyMemoryAccount(bytes, this, repositoryId);
+	}
+
+	String repositoryId() {
+		return repositoryId;
 	}
 
 	long maxBytes() {
@@ -358,8 +368,9 @@ final class LmdbAdjacencyMemoryAccount {
 
 		nextProgressLogBytes = nextProgressBoundary(newTotal);
 		logger.info(
-				"In-memory adjacency structures memory milestone reached: usedBytes={} ({} MiB), maxBytes={} ({} MiB), "
-						+ "kind={}, allocationBytes={}, byKind={}",
+				"In-memory adjacency structures memory milestone reached: repository={}, usedBytes={} ({} MiB), "
+						+ "maxBytes={} ({} MiB), kind={}, allocationBytes={}, byKind={}",
+				repositoryId,
 				newTotal,
 				mib(newTotal),
 				maxBytes,

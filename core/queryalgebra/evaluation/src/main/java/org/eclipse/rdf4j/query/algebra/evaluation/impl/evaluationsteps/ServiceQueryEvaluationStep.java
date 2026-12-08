@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Set;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.ConvertingIteration;
@@ -60,6 +61,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 				SimpleValueFactory.getInstance());
 	}
 
+	@InternalUseOnly
 	public ServiceQueryEvaluationStep(Service service, Var serviceRef, FederatedServiceResolver serviceResolver,
 			QueryEvaluationContext context, ValueFactory localFactory) {
 		this.allocation = context.getBlankNodeAllocationScope();
@@ -222,6 +224,7 @@ public final class ServiceQueryEvaluationStep implements QueryEvaluationStep {
 	}
 
 	/** Shared validation for scalar and vectored SERVICE inputs; lexical constants remain receiving-service owned. */
+	@InternalUseOnly
 	public static BindingSet prepareOutgoingBindings(Service service, BindingSet bindings, Object receivingScope,
 			boolean referenceSupport, boolean canonicalIDs) {
 		return FederatedServiceIdentity.prepareBindings(service, bindings, receivingScope, referenceSupport,

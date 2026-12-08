@@ -88,6 +88,7 @@ public interface SailSource extends SailClosable {
 	/**
 	 * A dataset-admission scope that indicates whether its owner is responsible for retrying the complete acquisition.
 	 */
+	@InternalUseOnly
 	interface DatasetAcquisition extends SailClosable {
 		/**
 		 * @return {@code true} if closing this scope also unwinds the outermost acquisition
@@ -113,6 +114,7 @@ public interface SailSource extends SailClosable {
 	 * A publication scope that can be explicitly aborted when work performed inside it fails. Composite sources must
 	 * mark the shared scope before closing it so an earlier child cannot be committed after a later child fails.
 	 */
+	@InternalUseOnly
 	interface PublicationScope extends SailClosable {
 		/** Marks the entire publication as failed. */
 		void fail();
@@ -217,6 +219,7 @@ public interface SailSource extends SailClosable {
 	/**
 	 * Signals that the entire dataset acquisition must be retried after its owning admission scope has closed.
 	 */
+	@InternalUseOnly
 	final class RetryableDatasetAcquisitionException extends SailException {
 		private static final long serialVersionUID = 1L;
 
@@ -225,11 +228,13 @@ public interface SailSource extends SailClosable {
 		}
 	}
 
+	@InternalUseOnly
 	static boolean isOutermostDatasetAcquisition(SailClosable scope) {
 		return !(scope instanceof DatasetAcquisition acquisition) || acquisition.isOutermost();
 	}
 
 	/** Marks a publication scope as failed when the supplied scope supports coordinated rollback. */
+	@InternalUseOnly
 	static void failPublication(SailClosable scope) {
 		if (scope instanceof PublicationScope publication) {
 			publication.fail();
@@ -338,6 +343,32 @@ public interface SailSource extends SailClosable {
 	@InternalUseOnly
 	default Object writePreflightGroup() {
 		return this;
+	}
+
+	/**
+	 * Indicates whether branches of this source must use the write-coordination protocol: write intents, preflight
+	 * estimates, prepared-write and publication reservations, dataset admission and retained flush batches. A source
+	 * that returns {@code false} implements none of those hooks and is never called through them.
+	 * <p>
+	 * The default is {@code true} so that a source of unknown kind, such as a decorator that does not forward this
+	 * method, keeps the complete protocol. {@link BackingSailSource} answers {@code false}; a store that implements any
+	 * of the hooks overrides that. A decorator should forward the answer of the source it wraps.
+	 */
+	@InternalUseOnly
+	default boolean requiresWriteCoordination() {
+		return true;
+	}
+
+	/**
+	 * Whether the sinks of this source act on what they are told through {@link SailSink#observe} and
+	 * {@link SailSink#observeAll}. A branch directly above a source that ignores observations does not record the
+	 * patterns read through it for that source; transactions forked from the branch still record and validate theirs.
+	 * <p>
+	 * The default is {@code true}. A store whose sinks implement {@code observe} as a no-op may answer {@code false}.
+	 */
+	@InternalUseOnly
+	default boolean consumesObservations() {
+		return true;
 	}
 
 	/** Explicit opt-in; unknown implementations keep the complete legacy list-preflight protocol. */
@@ -464,6 +495,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that releases any resources reserved for this acquisition
 	 * @throws SailException if the requested view cannot be acquired
 	 */
+	@InternalUseOnly
 	default SailClosable beginDatasetAcquisition(IsolationLevel level) throws SailException {
 		return DatasetAcquisition.wrap(() -> {
 		}, true);
@@ -477,6 +509,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that completes the publication when closed
 	 * @throws SailException if publication cannot be started
 	 */
+	@InternalUseOnly
 	default SailClosable beginPublication() throws SailException {
 		return () -> {
 		};
@@ -503,6 +536,7 @@ public interface SailSource extends SailClosable {
 	 * @return a publication scope, or {@code null} when publication is currently unavailable
 	 * @throws SailException if publication cannot be started for another reason
 	 */
+	@InternalUseOnly
 	default SailClosable tryBeginPublication() throws SailException {
 		return () -> {
 		};
@@ -522,6 +556,7 @@ public interface SailSource extends SailClosable {
 	 * @return a scope that releases the prepared-write reservation
 	 * @throws SailException if the reservation cannot be acquired
 	 */
+	@InternalUseOnly
 	default SailClosable beginPreparedWrite() throws SailException {
 		return () -> {
 		};
@@ -542,12 +577,14 @@ public interface SailSource extends SailClosable {
 	 * @return a scope retained until the write is published or abandoned
 	 * @throws SailException if the preflight cannot be established
 	 */
+	@InternalUseOnly
 	default SailClosable beginWritePreflight(List<Statement> approvedStatements) throws SailException {
 		return () -> {
 		};
 	}
 
 	/** Starts preflight with the complete logical write snapshot. */
+	@InternalUseOnly
 	default SailClosable beginWritePreflight(WritePreflight writePreflight) throws SailException {
 		return beginWritePreflight(writePreflight.statements());
 	}
@@ -563,8 +600,54 @@ public interface SailSource extends SailClosable {
 	 *
 	 * @return {@code true} if a prepared write reservation is needed
 	 */
+	@InternalUseOnly
 	default boolean hasPendingWriteChanges() {
 		return false;
+	}
+
+	/**
+	 * Indicates that {@link #prepare()} and {@link #flush()} would currently have no effect: nothing is buffered,
+	 * frozen, prepared or suspended in this source. A source that adds behaviour of its own to preparation or
+	 * publication keeps the default.
+	 *
+	 * @return {@code true} only if preparation and publication can be skipped
+	 */
+	@InternalUseOnly
+	default boolean hasNothingToPublish() {
+		return false;
+	}
+
+	/**
+	 * Publishes what the readers of this source that are still open have observed so far at SERIALIZABLE, so that a
+	 * preparation that follows validates it together with what closed readers observed. Preparation calls this itself;
+	 * a caller that asks {@link #hasNothingToPublish()} or freezes the source before it prepares calls it first.
+	 */
+	@InternalUseOnly
+	default void publishReaderObservations() throws SailException {
+	}
+
+	/**
+	 * Indicates that nothing buffered in this source would change statements or namespaces when published: at most the
+	 * patterns a SERIALIZABLE transaction has read are waiting to be validated. Such a source can be validated with
+	 * {@link #validateObservations()} in place of {@link #prepare()} and {@link #flush()}.
+	 *
+	 * @return {@code true} only if {@link #validateObservations()} may replace preparation and publication
+	 */
+	@InternalUseOnly
+	default boolean hasOnlyObservations() {
+		return false;
+	}
+
+	/**
+	 * Checks the patterns read through this source against everything committed since they were read, exactly as
+	 * {@link #prepare()} would, without publishing anything, and forgets them. Afterwards
+	 * {@link #hasNothingToPublish()} holds. Only legal while {@link #hasOnlyObservations()} holds.
+	 *
+	 * @throws SailConflictException if something that was read has changed
+	 */
+	@InternalUseOnly
+	default void validateObservations() throws SailException {
+		throw new UnsupportedOperationException("This source cannot validate without publishing");
 	}
 
 	/**
@@ -576,6 +659,7 @@ public interface SailSource extends SailClosable {
 	 * @param dataset the dataset to check
 	 * @return {@code true} if the dataset is current
 	 */
+	@InternalUseOnly
 	default boolean isSnapshotCurrent(SailDataset dataset) {
 		return dataset.isSnapshotCurrent();
 	}

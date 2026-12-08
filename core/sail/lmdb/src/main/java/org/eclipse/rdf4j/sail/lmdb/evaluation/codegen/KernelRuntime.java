@@ -101,15 +101,22 @@ public final class KernelRuntime {
 	@Experimental
 	public static final class AggregateMemory implements MemoryAccount, AutoCloseable {
 		private final LmdbQueryMemoryManager.QueryLedger ledger;
+		private final boolean completedResult;
 		private LmdbQueryMemoryManager.Reservation reservation;
 		private boolean closed;
 
-		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger) {
+		private AggregateMemory(LmdbQueryMemoryManager.QueryLedger ledger, boolean completedResult) {
 			this.ledger = ledger;
+			this.completedResult = completedResult;
 		}
 
 		public static AggregateMemory forLedger(LmdbQueryMemoryManager.QueryLedger ledger) {
-			return new AggregateMemory(ledger);
+			return new AggregateMemory(ledger, false);
+		}
+
+		@InternalUseOnly
+		public static AggregateMemory forCompletedResult(LmdbQueryMemoryManager.QueryLedger ledger) {
+			return new AggregateMemory(ledger, true);
 		}
 
 		@Override
@@ -130,7 +137,7 @@ public final class KernelRuntime {
 				reservation = null;
 			}
 			if (reservation == null) {
-				reservation = ledger.reserve(bytes, null);
+				reservation = completedResult ? ledger.reserveCompletedResult(bytes) : ledger.reserve(bytes, null);
 				return reservation != null;
 			}
 			return reservation.tryGrow(bytes);

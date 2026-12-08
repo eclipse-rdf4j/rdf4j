@@ -25,10 +25,13 @@ import org.eclipse.rdf4j.model.base.CoreDatatype;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
 import org.eclipse.rdf4j.model.vocabulary.SESAME;
 import org.eclipse.rdf4j.query.BindingSet;
+import org.eclipse.rdf4j.query.algebra.Extension;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Group;
 import org.eclipse.rdf4j.query.algebra.Join;
+import org.eclipse.rdf4j.query.algebra.Projection;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
+import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.UnaryTupleOperator;
@@ -424,6 +427,7 @@ final class LmdbNativeAggregateCompiler {
 		// Root-host compiles (one evaluate() = one query evaluation) may prepare generic bridges per evaluation;
 		// interior compiles must not — their steps evaluate once per outer input mapping (M-A1a).
 		compiler.rootEvaluationScoped = rootEvaluation;
+		compiler.terminalResultGroup = rootEvaluation ? terminalResultGroup(expr) : null;
 		compiler.inheritedFrameInputNames = inheritedFrameInputNames;
 		compiler.inheritedLateralFrameInputNames = inheritedLateralFrameInputNames;
 		QueryEvaluationStep step = null;
@@ -483,6 +487,19 @@ final class LmdbNativeAggregateCompiler {
 			kind = LmdbNativeExplain.KIND_HYBRID;
 		}
 		return new CompileResult(step, kind, compiler.slotBudgetExceeded, compiler.sawIsland);
+	}
+
+	/** Only a Group feeding the outer result through non-buffering wrappers may fund completed output. */
+	static Group terminalResultGroup(TupleExpr expr) {
+		if (!(expr instanceof QueryRoot root)) {
+			return null;
+		}
+		TupleExpr node = root.getArg();
+		while (node instanceof Projection projection && !projection.isSubquery()
+				|| node instanceof Extension || node instanceof Filter || node instanceof Slice) {
+			node = ((UnaryTupleOperator) node).getArg();
+		}
+		return node instanceof Group group ? group : null;
 	}
 
 	private static boolean hasGroupOnModifierSpine(TupleExpr expr) {

@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.QueryExecutionPolicy;
@@ -255,6 +256,12 @@ final class LmdbDistinctAnchorJoinOptimizer extends LmdbIndexAwareJoinOptimizer 
 		private StableOrderJoinVisitor(Dataset dataset, BindingSet bindings) {
 			this.dataset = dataset;
 			this.bindings = bindings;
+		}
+
+		@Override
+		@InternalUseOnly
+		protected boolean supportsScopeAwareJoinOrdering() {
+			return activeResolution == null;
 		}
 
 		@Override

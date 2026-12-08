@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -36,11 +37,28 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 import org.eclipse.rdf4j.query.impl.MapBindingSet;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime.AllocationDeniedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class NativeBoundedReducerTest {
+	@Test
+	void firstCountArenaRefusalRespectsAggregateSpillScope() {
+		var manager = LmdbQueryMemoryManager.createForTesting(1L, 1L);
+		try (var ledger = manager.openQuery()) {
+			try (var groups = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger)) {
+				assertThrows(IllegalStateException.class, () -> groups.add(new long[] { 1L }, new long[] { 2L }, 1L));
+			}
+			try (var noSpill = NativeExecutionContext.refuseAggregateSpill();
+					var groups = new NativeCountGroupStore(1, new boolean[] { false }, id -> id, null, ledger)) {
+				assertThrows(AllocationDeniedException.class,
+						() -> groups.add(new long[] { 1L }, new long[] { 2L }, 1L));
+			}
+			assertEquals(0L, ledger.usedBytes());
+		}
+	}
+
 	@Test
 	void reducerLawsDescribeExactMembershipWeightAndOrderingAcrossDemandClones() {
 		AggregateSpec sample = AggregateSpec.slot("sample", 1, true, AggKind.SAMPLE);

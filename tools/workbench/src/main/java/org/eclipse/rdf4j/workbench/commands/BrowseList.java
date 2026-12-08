@@ -80,10 +80,10 @@ final class BrowseList {
 
 	static final int COUNT_BUDGET_SECONDS = (int) TimeUnit.MILLISECONDS.toSeconds(COUNT_BUDGET_MILLIS);
 
-	/** The budget of every operation of the Types, Named Graphs and Explore pages: five minutes. */
-	static final long BROWSE_BUDGET_MILLIS = TimeUnit.MINUTES.toMillis(5);
+	/** The budget of every operation of the Types, Named Graphs and Explore pages: 60 seconds. */
+	static final int BROWSE_BUDGET_SECONDS = 60;
 
-	static final int BROWSE_BUDGET_SECONDS = (int) TimeUnit.MILLISECONDS.toSeconds(BROWSE_BUDGET_MILLIS);
+	static final long BROWSE_BUDGET_MILLIS = TimeUnit.SECONDS.toMillis(BROWSE_BUDGET_SECONDS);
 
 	static final Comparator<Value> BY_NAME = Comparator.comparing(BrowseList::shownName);
 
@@ -183,7 +183,7 @@ final class BrowseList {
 	}
 
 	static String timedOutMessage(String what) {
-		return what + " took longer than five minutes.";
+		return what + " took longer than " + BROWSE_BUDGET_SECONDS + " seconds.";
 	}
 
 	static boolean countsRequested(WorkbenchRequest req) {

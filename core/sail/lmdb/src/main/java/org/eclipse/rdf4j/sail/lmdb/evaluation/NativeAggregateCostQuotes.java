@@ -46,7 +46,8 @@ final class NativeAggregateCostQuotes {
 	private final StringBuilder telemetry;
 	private final List<SnapshotRow> snapshotRows;
 
-	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate) {
+	private record SnapshotRow(String strategy, NativePhysicalWorkQuote physical, NativePhysicalWorkQuote estimate,
+			String representation) {
 	}
 
 	/** Already-computed quote data only; it retains no row, producer callback, source or ranking machinery. */
@@ -58,7 +59,7 @@ final class NativeAggregateCostQuotes {
 		void publish(TupleExpr target) {
 			StringBuilder json = new StringBuilder("[");
 			for (SnapshotRow row : rows) {
-				appendQuote(json, row.strategy(), row.physical(), row.estimate());
+				appendQuote(json, row.strategy(), row.physical(), row.estimate(), row.representation());
 			}
 			LmdbNativeExplain.setRuntimeMetric(target, METRIC, json.append(']').toString());
 		}
@@ -151,10 +152,10 @@ final class NativeAggregateCostQuotes {
 		}
 		if (telemetry != null || snapshotRows != null) {
 			if (snapshotRows != null) {
-				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate));
+				snapshotRows.add(new SnapshotRow(displayTag, physical, estimate, representation));
 			}
 			if (telemetry != null) {
-				appendQuote(telemetry, displayTag, physical, estimate);
+				appendQuote(telemetry, displayTag, physical, estimate, representation);
 				LmdbNativeExplain.setRuntimeMetric(target, METRIC, telemetry.toString() + ']');
 			}
 		}
@@ -162,12 +163,16 @@ final class NativeAggregateCostQuotes {
 	}
 
 	private static void appendQuote(StringBuilder json, String strategy, NativePhysicalWorkQuote physical,
-			NativePhysicalWorkQuote estimate) {
+			NativePhysicalWorkQuote estimate, String representation) {
 		if (json.length() > 1) {
 			json.append(',');
 		}
 		json.append("{\"kind\":\"ESTIMATED\",\"strategy\":");
 		string(json, strategy);
+		if (representation != null) {
+			json.append(",\"physicalPlan\":");
+			string(json, representation);
+		}
 		LmdbNativeCostVector total = physical != null && physical.workEvidence().isComplete()
 				? physical.total()
 				: null;

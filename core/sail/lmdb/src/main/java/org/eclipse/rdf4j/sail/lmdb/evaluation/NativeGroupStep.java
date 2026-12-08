@@ -102,6 +102,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 	QueryEvaluationStep genericStep;
 	/** Root-host compiles only: one evaluate() is one query evaluation, so generic fallbacks may prepare per call. */
 	boolean rootEvaluationScoped;
+	boolean terminalResultHandoff;
 	private GenericSubplanDescriptor genericFallbackDescriptor;
 	Supplier<NativeGroupStep> fullValueCompiler;
 	private boolean fullValueCompiled;
@@ -226,6 +227,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				strictCompare, bindings, prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns,
 				prefixRunFilter, prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate,
 				havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext(evaluation));
+		iteration.terminalResultHandoff = ownsTerminalResult(evaluation);
 		iteration.typeMatrix = typeMatrix;
 		iteration.alternatives = alternatives;
 		boolean closeContext = evaluation != source && !SyntheticValueSource.inheritedEvaluation(evaluation);
@@ -443,10 +445,11 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 		}
 		if (variant != null) {
 			QueryEvaluationContext evaluationContext = evaluationContext(evalSource);
-			CloseableIteration<BindingSet> iteration = new NativeGroupIteration(evalSource, variant.wrap(arg), layout,
+			NativeGroupIteration iteration = new NativeGroupIteration(evalSource, variant.wrap(arg), layout,
 					groupSlots, aggregates,
 					strictCompare, variant.filteredBase, null, null, false, false, null, null, 0L, null,
 					null, havingCondition, originalExpr, forcedExecutionStrategyName(), evaluationContext);
+			iteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 			return applyScopedHaving(withContextLifetime(iteration, evalSource), evalSource, havingDescriptor);
 		}
 		QueryEvaluationContext evaluationContext = evaluationContext(evalSource);
@@ -455,10 +458,17 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				prefixPattern, prefixRunPlan, prefixCountRunRows, prefixDistinctRuns, prefixRunFilter,
 				prefixRootKindFilter, prefixMinRunCount, existsIntersection, adjacencyAggregate, havingCondition,
 				originalExpr, forcedExecutionStrategyName(), evaluationContext);
+		nativeIteration.terminalResultHandoff = ownsTerminalResult(evalSource);
 		nativeIteration.typeMatrix = typeMatrix;
 		nativeIteration.alternatives = alternatives;
 		CloseableIteration<BindingSet> iteration = nativeIteration;
 		return applyScopedHaving(withContextLifetime(iteration, evalSource), evalSource, havingDescriptor);
+	}
+
+	private boolean ownsTerminalResult(NativeLmdbQuerySource evaluation) {
+		return terminalResultHandoff && evaluation instanceof SyntheticValueSource synthetic
+				&& synthetic.executionContext() != null && synthetic.executionContext().ownsQueryMemory()
+				&& !SyntheticValueSource.inheritedEvaluation(synthetic);
 	}
 
 	@Override
@@ -685,6 +695,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 final class NativeGroupIteration implements CloseableIteration<BindingSet>, CooperativeCancellation, BufferedIteration {
 	final long diagnosticBoundaryId = NativeAggregateExecutionEvent.nextBoundaryId();
 	private LmdbNativeQueryMemoryScope resultMemoryScope;
+	boolean terminalResultHandoff;
 	private static final Logger logger = LoggerFactory.getLogger(NativeGroupIteration.class);
 
 	static final AtomicLong PRIMITIVE_TUPLE_GROUP_ROWS = new AtomicLong();
@@ -1045,6 +1056,13 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		return false;
 	}
 
+	boolean canRetryParallelGroupMemory() {
+		// Packed proposals can share a typed store for full-row DISTINCT even when the general group path
+		// must keep one serial value authority.
+		return !containsSerialComputedValueCopy(arg) && SlotPlan.encounterOrderReplaySafe(arg)
+				&& !requiresOpaqueEncounterOrder();
+	}
+
 	void explainStrategies(RowState row) {
 		evaluateArbitrated(row, LmdbNativeAttemptMetrics.direct(), arg);
 	}
@@ -1242,6 +1260,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		iteration.typeMatrix = typeMatrix;
 		iteration.alternatives = alternatives;
 		iteration.resultOwner = resultOwner == null ? this : resultOwner;
+		iteration.terminalResultHandoff = terminalResultHandoff;
 		return iteration;
 	}
 
@@ -1726,14 +1745,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 		try {
 			offerCandidates(row, metrics, originalArg, offers);
+			boolean retryParallelGroupMemory = canRetryParallelGroupMemory();
 			LmdbNativeDispatchLoop<Void, List<BindingSet>> loop = new LmdbNativeDispatchLoop<>(
 					LmdbNativeDecisionPoint.GROUP, offers.strategies(), explainTarget)
 							.label(decisionPoint())
 							.sharedRow(row)
 							.forcing(forcedExecutionStrategy)
 							.advice(LmdbNativeAdvisoryLearner.scope(row, originalArg))
-							.budgetRefusals(!requiresSerialDispatch() && !requiresOpaqueEncounterOrder()
-									&& SlotPlan.encounterOrderReplaySafe(arg))
+							.budgetRefusals(retryParallelGroupMemory && !AggregateSpec.anyFullRowDistinct(aggregates))
+							.parallelGroupMemoryRefusals(retryParallelGroupMemory)
 							.eager();
 			if (LmdbNativeStrategyPreview.active()) {
 				if (existsIntersection != null) {

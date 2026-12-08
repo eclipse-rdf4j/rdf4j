@@ -933,6 +933,13 @@ class TripleStore implements Closeable {
 		return indexSpecs;
 	}
 
+	/** Repository data directory used to identify background adjacency logs. */
+	String repositoryId() {
+		File repositoryDir = properties.propertiesFile == null ? dir
+				: properties.propertiesFile.getAbsoluteFile().getParentFile();
+		return repositoryDir.getAbsolutePath();
+	}
+
 	TxnManager getTxnManager() {
 		return txnManager;
 	}
@@ -3551,6 +3558,23 @@ class TripleStore implements Closeable {
 		return new LmdbContextIdIterator(this.contextsDbi, txn);
 	}
 
+	long namedGraphCount() throws IOException {
+		return txnManager.doWithPriority((stack, txn) -> {
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, contextsDbi, stat));
+			MDBVal key = MDBVal.malloc(stack);
+			ByteBuffer encoded = stack.malloc(1);
+			Varint.writeUnsigned(encoded, 0);
+			key.mv_data(encoded.flip());
+			int status = mdb_get(txn, contextsDbi, key, MDBVal.malloc(stack));
+			if (status == MDB_NOTFOUND) {
+				return stat.ms_entries();
+			}
+			E(status);
+			return stat.ms_entries() - 1; // Context 0 is the default graph.
+		});
+	}
+
 	/**
 	 * If an index exists by context - use it, otherwise return null.
 	 *
@@ -4094,8 +4118,9 @@ class TripleStore implements Closeable {
 	}
 
 	private static BooleanSupplier exactIndexCancellation(CursorCancellation cancellation) {
+		var replay = QueryExecutionContext.replayCheckpoint();
 		return () -> {
-			QueryExecutionContext.checkpointReplaySafepoint();
+			replay.checkpointNow();
 			if (cancellation != null) {
 				cancellation.checkpointNow();
 			}

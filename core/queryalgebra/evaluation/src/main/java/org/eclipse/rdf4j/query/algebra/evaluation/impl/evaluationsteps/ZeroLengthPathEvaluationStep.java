@@ -54,6 +54,7 @@ public final class ZeroLengthPathEvaluationStep implements QueryEvaluationStep {
 				contextVar == null ? Scope.DEFAULT_CONTEXTS : Scope.NAMED_CONTEXTS);
 	}
 
+	@InternalUseOnly
 	public ZeroLengthPathEvaluationStep(Var subjectVar, Var objVar, Var contextVar, QueryValueEvaluationStep subPrep,
 			QueryValueEvaluationStep objPrep, EvaluationStrategy strategy, QueryEvaluationContext context,
 			Scope scope) {

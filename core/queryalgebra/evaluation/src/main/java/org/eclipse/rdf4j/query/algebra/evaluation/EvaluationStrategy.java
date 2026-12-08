@@ -50,6 +50,10 @@ public interface EvaluationStrategy extends FederatedServiceResolver {
 			throw new UnsupportedOperationException(
 					"This evaluation strategy does not support experimentalQueryOptimizations");
 		}
+		if (policy.langTagCase() != getQueryExecutionPolicy().langTagCase()) {
+			throw new UnsupportedOperationException("This evaluation strategy does not support LANG casing "
+					+ policy.langTagCase());
+		}
 		GraphJoinOptimization requested = policy.graphJoinOptimization();
 		GraphJoinOptimization supported = getQueryExecutionPolicy().graphJoinOptimization();
 		// Automatic admission can fall back to a strategy that does not implement restriction probes.

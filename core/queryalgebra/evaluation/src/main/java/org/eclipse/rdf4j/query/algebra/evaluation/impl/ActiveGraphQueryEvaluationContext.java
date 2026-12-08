@@ -19,6 +19,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -32,14 +33,29 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 
 /** An immutable active-graph override sharing all query state and binding/value ownership with its delegate. */
+@InternalUseOnly
 public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationContext {
 
 	private final QueryEvaluationContext delegate;
 	private final ActiveGraph activeGraph;
+	private final GraphCatalog graphCatalog;
 
 	public ActiveGraphQueryEvaluationContext(QueryEvaluationContext delegate, ActiveGraph activeGraph) {
+		this(delegate, activeGraph, delegate.getGraphCatalog());
+	}
+
+	@InternalUseOnly
+	public ActiveGraphQueryEvaluationContext(QueryEvaluationContext delegate, ActiveGraph activeGraph,
+			GraphCatalog graphCatalog) {
 		this.delegate = Objects.requireNonNull(delegate, "delegate");
 		this.activeGraph = Objects.requireNonNull(activeGraph, "activeGraph");
+		this.graphCatalog = graphCatalog;
+	}
+
+	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return graphCatalog;
 	}
 
 	@Override
@@ -90,6 +106,12 @@ public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationC
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return delegate.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
 	}
 
 	@Override

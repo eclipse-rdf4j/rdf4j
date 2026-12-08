@@ -298,14 +298,16 @@ final class LmdbNativeKernelExecution {
 		}
 
 		NativeAggregatePhysicalPlan physicalPlan(SlotPlan input, RowState row, boolean parallel, int workers) {
-			// The actual lowered producer, including its projection schedule, owns its physical grain. Mixed
-			// pipelines and independent PlanFactors still need a separate compositional proof.
-			if (!(input instanceof PatternPlan) || lowered.kernel.pipeline.size() != 1
-					|| lowered.kernel.aggregateProjections != null
+			// The actual lowered producer, including its projection schedule, owns its physical grain.
+			if (lowered.kernel.pipeline.isEmpty() || lowered.kernel.aggregateProjections != null
 					|| !(lowered.kernel.terminal instanceof LmdbNativeKernelIr.Aggregate aggregate)) {
 				return null;
 			}
-			LmdbNativeKernelIr.Node producer = lowered.kernel.pipeline.get(0);
+			LmdbNativeKernelIr.Node producer = lowered.kernel.pipeline.getFirst();
+			boolean barePattern = input instanceof PatternPlan && lowered.kernel.pipeline.size() == 1;
+			if (!barePattern && (parallel || !NativeAggregateKernelInput.hasRootFilters(lowered, producer))) {
+				return null;
+			}
 			if (!(producer instanceof LmdbNativeKernelIr.ScanQuad)
 					&& !(producer instanceof LmdbNativeKernelIr.EnumerateAdjKeys)
 					&& !(producer instanceof LmdbNativeKernelIr.EnumerateWildcard)) {
@@ -340,8 +342,23 @@ final class LmdbNativeKernelExecution {
 						|| output.kind == LmdbNativeKernelIr.AGG_ROW_STATE
 								&& lowered.bindings.groupLayout.outs[index].spec.distinct;
 			}
-			return new NativeAggregatePhysicalPlan(input, storage,
-					new NativeAggregateKernelInput(input, lowered, interpreted, parallel, workers, storage, hashing));
+			NativeAggregateKernelInput producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted,
+					parallel, workers, storage, hashing, null);
+			if (!barePattern) {
+				// A retained COUNT/DISTINCT sink can sort multiple event streams and spill under the shared
+				// ledger. A root event count alone does not certify that storage work.
+				if (storage == NativeAggregatePhysicalPlan.Retention.RETAINED_GROUPS) {
+					return null;
+				}
+				// Keep the legacy proposal and its ranking when this optional physical proof is unavailable.
+				NativeAggregatePhysicalPlan.Work proof = producerPlan.quote(row);
+				if (proof == null) {
+					return null;
+				}
+				producerPlan = new NativeAggregateKernelInput(input, lowered, interpreted, parallel, workers, storage,
+						hashing, proof);
+			}
+			return new NativeAggregatePhysicalPlan(input, storage, producerPlan);
 		}
 	}
 
@@ -773,7 +790,8 @@ final class LmdbNativeKernelExecution {
 			long[] buffer = new long[stride * FILL_ROWS];
 			JaninoKernel acceptedKernel = kernel;
 			LmdbNativeKernelHooks acceptedHooks = hooks;
-			List<BindingSet> results = NativeReplayBindingList.copy(new NativeReplayBindingList.BindingRows() {
+			// Aggregate kernels finish input and reduction before their first fill emits a row.
+			List<BindingSet> results = NativeReplayBindingList.copyCompleted(new NativeReplayBindingList.BindingRows() {
 				private int next, filled;
 
 				@Override
@@ -787,7 +805,7 @@ final class LmdbNativeKernelExecution {
 					}
 					return emitter.kernelGroupRow(buffer, next++ * stride, lowered.bindings.groupLayout, acceptedHooks);
 				}
-			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()));
+			}, emitter, row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory()), true);
 			retainedResults = results;
 			AGG_OPENED.incrementAndGet();
 			AGG_ROWS.addAndGet(results.size());

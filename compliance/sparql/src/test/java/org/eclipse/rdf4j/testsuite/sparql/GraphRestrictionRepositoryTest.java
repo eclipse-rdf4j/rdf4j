@@ -296,6 +296,7 @@ class GraphRestrictionRepositoryTest {
 			}
 			connection.begin(IsolationLevels.SNAPSHOT_READ);
 			verifyPreparedQuery(connection, mode);
+			verifyGraphOperatorBags(connection);
 			connection.commit();
 		} finally {
 			repository.shutDown();
@@ -333,6 +334,39 @@ class GraphRestrictionRepositoryTest {
 					""");
 			assertThat(usesRestrictionPlan(unbound)).as("AUTO join with no bound seek keys").isFalse();
 		}
+	}
+
+	private static void verifyGraphOperatorBags(RepositoryConnection connection) {
+		ValueFactory values = connection.getValueFactory();
+		IRI graph = values.createIRI(NAMESPACE, "graph");
+		var witness = connection.prepareTupleQuery("""
+				PREFIX : <urn:gbj:>
+				SELECT ?g { GRAPH ?g { { :wanted :p :match } UNION { VALUES ?unused {} } } }
+				""");
+		witness.setBinding("g", graph);
+		var selected = new MapBindingSet();
+		selected.addBinding("g", graph);
+		assertThat(QueryResults.asList(witness.evaluate())).containsExactly(selected);
+		witness.setBinding("g", values.createIRI(NAMESPACE, "missing"));
+		assertThat(QueryResults.asList(witness.evaluate())).isEmpty();
+
+		var query = connection.prepareTupleQuery("""
+				PREFIX : <urn:gbj:>
+				SELECT ?g ?key {
+					VALUES (?g ?key) { (:graph :wanted) (:graph :wanted) }
+					GRAPH ?g {
+						SELECT DISTINCT ?g ?key WHERE {
+							:wanted :p :match
+							VALUES (?g ?key) { (UNDEF :wanted) (:graph UNDEF) }
+							FILTER (!BOUND(?unused))
+						}
+					}
+				}
+				""");
+		var expected = new MapBindingSet();
+		expected.addBinding("g", graph);
+		expected.addBinding("key", values.createIRI(NAMESPACE, "wanted"));
+		assertThat(QueryResults.asList(query.evaluate())).containsExactly(expected, expected, expected, expected);
 	}
 
 	private static MapBindingSet statementRow(IRI subject, IRI object) {

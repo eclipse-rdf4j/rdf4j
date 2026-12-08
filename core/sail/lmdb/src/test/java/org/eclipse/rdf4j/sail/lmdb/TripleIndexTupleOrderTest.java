@@ -14,11 +14,14 @@ package org.eclipse.rdf4j.sail.lmdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 
 class TripleIndexTupleOrderTest {
 
@@ -55,6 +58,60 @@ class TripleIndexTupleOrderTest {
 				}
 			}
 		}
+	}
+
+	@Test
+	void decodedPrefixProducesLegacySkipKeysForEveryIndexOrder() throws Exception {
+		for (String order : permutations("spoc")) {
+			var index = new TripleIndex("skip-test", order, false, 0, 0, (transaction, name, flags) -> 0);
+			long[] mixedWidths = { 240, 2287, 67824, Long.MAX_VALUE };
+			assertSkipTarget(index, order, mixedWidths, new long[] { 240, -1, 67825, 241 }, 1, TripleIndex.SKIP_SEEK);
+			assertSkipTarget(index, order, mixedWidths, new long[] { 240, -1, 67823, 241 }, 1, TripleIndex.SKIP_SEEK);
+			assertSkipTarget(index, order, mixedWidths, new long[] { 240, 2287, 67823, 241 }, 2,
+					TripleIndex.SKIP_EXHAUSTED);
+			assertSkipTarget(index, order, new long[] { 240, -1, 67824, Long.MAX_VALUE },
+					new long[] { 240, -1, 67823, 241 }, 1, TripleIndex.SKIP_NONE);
+		}
+	}
+
+	private static void assertSkipTarget(TripleIndex index, String order, long[] input, long[] orderedBindings,
+			int rangePrefixLength, int expectedAction) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			ByteBuffer key = stack.malloc(TripleIndex.MAX_KEY_LENGTH);
+			for (long value : input) {
+				if (value == -1L) {
+					// The native reader can encounter the full unsigned range, including the unincrementable maximum.
+					key.put((byte) 255).putLong(value);
+				} else {
+					Varint.writeUnsigned(key, value);
+				}
+			}
+			key.flip();
+			long address = MemoryUtil.memAddress(key);
+			long[] bindings = canonical(order, orderedBindings);
+			long[] decoded = { 23, 25, 27, 29 }; // the unread suffix retains an unrelated prior row
+			assertThat(index.keyToQuadMatchStatus(address, rangePrefixLength, bindings[0], bindings[1], bindings[2],
+					bindings[3], decoded)).as(order).isEqualTo(TripleIndex.KEY_FILTERED);
+
+			long[] rawTarget = new long[4];
+			int raw = index.skipTarget(address, rangePrefixLength, bindings[0], bindings[1], bindings[2], bindings[3],
+					new long[4], rawTarget);
+			assertThat(raw).as(order).isEqualTo(expectedAction);
+			long[] reusedTarget = new long[4];
+			int reused = index.skipTargetFromDecoded(rangePrefixLength, bindings[0], bindings[1], bindings[2],
+					bindings[3], decoded, reusedTarget);
+			assertThat(reused).as(order).isEqualTo(raw);
+			assertThat(reusedTarget).as(order).containsExactly(rawTarget);
+			if (reused == TripleIndex.SKIP_SEEK) {
+				assertThat(encodeTarget(index, reusedTarget)).as(order).isEqualTo(encodeTarget(index, rawTarget));
+			}
+		}
+	}
+
+	private static ByteBuffer encodeTarget(TripleIndex index, long[] target) {
+		ByteBuffer key = ByteBuffer.allocate(TripleIndex.MAX_KEY_LENGTH);
+		index.toKey(key, target[0], target[1], target[2], target[3]);
+		return key.flip();
 	}
 
 	private static long[] canonical(String specification, long[] ordered) {

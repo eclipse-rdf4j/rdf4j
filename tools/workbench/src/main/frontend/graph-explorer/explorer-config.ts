@@ -34,6 +34,7 @@ export const DEFAULT_QUERY = "SELECT ?source ?predicate ?target WHERE { ?source 
 export const SHOW_VALUES_STORAGE_KEY = "graph-field-show-values-v1";
 
 export const SHOW_LABELS_STORAGE_KEY = "graph-field-show-labels-v1";
+export const SHOW_COMMUNITIES_STORAGE_KEY = "graph-field-show-communities-v1";
 
 /** The Values and edge-label switches as last chosen in this browser; a graph saved without its view shows them. */
 export function readDisplayPreferences(storage: Pick<Storage, "getItem"> | undefined) {
@@ -44,7 +45,8 @@ export function readDisplayPreferences(storage: Pick<Storage, "getItem"> | undef
       return false;
     }
   };
-  return { showValues: read(SHOW_VALUES_STORAGE_KEY), showAllEdgeLabels: read(SHOW_LABELS_STORAGE_KEY) };
+  return { showValues: read(SHOW_VALUES_STORAGE_KEY), showAllEdgeLabels: read(SHOW_LABELS_STORAGE_KEY),
+    showCommunities: read(SHOW_COMMUNITIES_STORAGE_KEY) };
 }
 
 export const DETAILS_ITEM_LIMIT = 12;
@@ -74,5 +76,10 @@ export const EXPAND_PAGE_LIMIT = 25;
 /** Above this many drawn nodes, nodes have no drop shadow: repainting hundreds of shadows makes the canvas lag. */
 export const SHADOW_NODE_LIMIT = 150;
 
-/** From this many drawn nodes the canvas renderer (dots, straight edges, labels on zoom) replaces the SVG one. */
+/**
+ * From this many drawn nodes a graph is a large one, whichever way it is drawn (the zoom chooses between cards and
+ * dots: `graph-canvas-mode.ts`). What costs per node or link in layout and data is left out: links are not routed
+ * around cards, lists are summary cards without rows, links not yet loaded are not counted, and layouts are not
+ * animated. A large graph that awaits its first layout is drawn as dots.
+ */
 export const LARGE_GRAPH_NODES = 500;

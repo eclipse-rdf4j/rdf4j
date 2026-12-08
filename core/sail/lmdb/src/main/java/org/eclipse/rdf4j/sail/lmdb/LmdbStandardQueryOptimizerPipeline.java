@@ -27,7 +27,10 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.OrderLimitOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ParentReferenceChecker;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.QueryJoinOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer.EvaluationContract;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeEvaluationStrategy;
 
 @Experimental
 @InternalUseOnly
@@ -36,6 +39,7 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 	private static final ReflexiveStarPathOptimizer REFLEXIVE_STAR_PATH_OPTIMIZER = new ReflexiveStarPathOptimizer();
 
 	private final StandardQueryOptimizerPipeline delegate;
+	private final ScopeChangeOptimizer scopeChangeOptimizer;
 	private final TripleSource tripleSource;
 	private final EvaluationStatistics evaluationStatistics;
 	private final EvaluationStrategy strategy;
@@ -78,9 +82,20 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 		this.stableOrderDistinct = stableOrderDistinct;
 		this.delegate = new StandardQueryOptimizerPipeline(strategy, new LmdbOrderBlindTripleSource(tripleSource),
 				evaluationStatistics);
+		this.scopeChangeOptimizer = scopeOptimizer(strategy, tripleSource);
 		this.tripleSource = tripleSource;
 		this.evaluationStatistics = evaluationStatistics;
 		this.strategy = strategy;
+	}
+
+	static ScopeChangeOptimizer scopeOptimizer(EvaluationStrategy strategy, TripleSource tripleSource) {
+		if (strategy instanceof LmdbEvaluationStrategy) {
+			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.STANDARD_ROWS);
+		}
+		if (strategy instanceof LmdbNativeEvaluationStrategy) {
+			return new ScopeChangeOptimizer(strategy, tripleSource, EvaluationContract.RESTRICTIONS_ONLY);
+		}
+		return new ScopeChangeOptimizer(strategy, tripleSource);
 	}
 
 	@Override
@@ -99,7 +114,9 @@ public final class LmdbStandardQueryOptimizerPipeline implements QueryOptimizerP
 		int afterJoinOrdering = -1;
 
 		for (QueryOptimizer optimizer : delegate.getOptimizers()) {
-			if (experimental && optimizer instanceof QueryJoinOptimizer && stableOrderDistinct) {
+			if (optimizer instanceof ScopeChangeOptimizer) {
+				optimizers.add(scopeChangeOptimizer);
+			} else if (experimental && optimizer instanceof QueryJoinOptimizer && stableOrderDistinct) {
 				optimizers.add(new LmdbDistinctAnchorJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(),
 						tripleSource, strategy.getQueryExecutionPolicy()));
 			} else if (experimental && optimizer instanceof QueryJoinOptimizer

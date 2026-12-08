@@ -213,6 +213,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.util.XMLDatatypeMathUtil;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.LocalBNodeReferences;
 import org.eclipse.rdf4j.query.algebra.helpers.OriginalPathDescriptor;
+import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
 import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
@@ -454,6 +455,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Shared preparation boundary for this strategy and backend subclasses. */
+	@InternalUseOnly
 	protected final TupleExpr prepareTupleExpr(TupleExpr expression) {
 		if (expression == null) {
 			throw new IllegalArgumentException("expr must not be null");
@@ -465,6 +467,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** A preparation phase owns snapshots; a safety-only caller scope does not imply row capture. */
+	@InternalUseOnly
 	protected final <T> T withPreparedTupleExpr(TupleExpr expression,
 			java.util.function.Function<TupleExpr, T> action) {
 		if (expression == null) {
@@ -778,6 +781,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Enters the complete trusted setup while selecting the ordinary compiler for this operand only. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep precompileGenericTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
 		return precompileTupleEntry(expr, context, true, false);
 	}
@@ -880,7 +884,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (capturer != null) {
 				context = new ValueCapturingQueryEvaluationContext(context, capturer);
 			}
-			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context);
+			QueryEvaluationContext planning = AdaptiveFilterEvaluationStep.planningContext(expr, context, tripleSource,
+					this);
 			return AdaptiveFilterEvaluationStep.scope(precompilePlanned(expr, planning, generic), planning);
 		}
 		return precompilePlanned(expr, context, generic);
@@ -899,6 +904,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	 * and the planning context have been established. Returning the ordinary implementation preserves generic child
 	 * recursion and instrumentation; callers must enter through {@link #precompile(TupleExpr, QueryEvaluationContext)}.
 	 */
+	@InternalUseOnly
 	protected QueryEvaluationStep precompileTupleExpr(TupleExpr expr, QueryEvaluationContext context) {
 		return precompileGenericPlanned(expr, context);
 	}
@@ -954,12 +960,14 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Optional backend specialization of a certified GRAPH body after trusted child preparation. */
+	@InternalUseOnly
 	protected PreparedRestrictionPlan specializeGraphBodyRestriction(TupleExpr preparedBody,
 			QueryEvaluationContext selectedContext, PreparedRestrictionPlan genericPlan) {
 		return genericPlan;
 	}
 
 	/** Applies the ordinary instrumentation contract to evaluator-specific physical adapters. */
+	@InternalUseOnly
 	public QueryEvaluationStep trackPreparedStep(TupleExpr expr, QueryEvaluationStep ret) {
 		if (ret != null) {
 			if (!trackTime && !trackResultSize) {
@@ -1090,11 +1098,15 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		QueryEvaluationStep left = precompile(node.getLeftArg(), context);
 		QueryEvaluationStep right = precompile(node.getRightArg(), context);
 		QueryEvaluationStep standard = new MinusQueryEvaluationStep(left, right, node.getLeftArg(), node.getRightArg());
-		return RestrictionCompiler.enabled(this, context)
-				? RestrictionCompiler.attach(standard,
-						RestrictionCompiler.join(node, context, left, right, getCollectionFactory(), valueCapturer(),
-								RestrictionBindJoinIteration.Mode.MINUS, null, node.getLeftArg(), node.getRightArg()))
-				: standard;
+		if (!RestrictionCompiler.enabled(this, context)) {
+			return standard;
+		}
+		var capture = valueCapturer();
+		QueryEvaluationStep selected = RestrictionCompiler.witnessEvaluation(node, context, standard, left, right,
+				evaluationStatistics, getQueryExecutionPolicy().graphJoinOptimization(), capture, null);
+		return RestrictionCompiler.attach(selected, RestrictionCompiler.join(node, context, left, right,
+				getCollectionFactory(), capture, RestrictionBindJoinIteration.Mode.MINUS, null,
+				node.getLeftArg(), node.getRightArg()));
 	}
 
 	protected QueryEvaluationStep prepare(Group node, QueryEvaluationContext context) throws QueryEvaluationException {
@@ -1103,12 +1115,26 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		Map<ValueExpr, Function<BindingSet, Value>> aggregateArguments = reusableAggregateArguments(node);
 		QueryEvaluationStep standard = bindings -> new GroupIterator(this, node, bindings, context, arguments,
 				aggregateArguments);
-		if (!RestrictionCompiler.enabled(this, context) || !RestrictionModifierRules.wholeGroups(node)) {
+		if (!RestrictionCompiler.enabled(this, context)) {
 			return standard;
 		}
+		PreparedRestrictionPlan membersPlan = RestrictionPlanProvider.find(arguments);
+		boolean orderedMembers = RestrictionModifierRules.containsSum(node);
+		if (membersPlan == null || !RestrictionModifierRules.wholeGroups(node, orderedMembers)) {
+			return standard;
+		}
+		if (orderedMembers) {
+			membersPlan = membersPlan.orderedVariant();
+			if (membersPlan == null || tripleSource == null
+					|| !QueryEvaluationUtility
+							.supportsPureValueFactoryTermConstruction(tripleSource.getValueFactory())) {
+				return standard;
+			}
+		}
 		Set<String> keys = node.getGroupBindingNames();
-		return RestrictionCompiler.attach(standard, RestrictionCompiler.unary("group/whole-members", node, context,
-				arguments, name -> keys.contains(name) ? name : null,
+		return RestrictionCompiler.attach(standard, RestrictionCompiler.unaryPlan(
+				orderedMembers ? "group/ordered-whole-members" : "group/whole-members", node, context,
+				membersPlan, name -> keys.contains(name) ? name : null, Function.identity(),
 				(input, members) -> GroupIterator.withMembers(this, node, input, context, members,
 						aggregateArguments)));
 	}
@@ -1176,11 +1202,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return prepare(node, context, null, null);
 	}
 
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepare(LeftJoin node, QueryEvaluationContext context,
 			Runnable checkReplaySnapshot, Function<Value, Value> captureReplayValue) {
 		return LeftJoinQueryEvaluationStep.supply(this, node, context,
 				RestrictionCompiler.enabled(this, context) ? valueCapturer() : null, checkReplaySnapshot,
-				captureReplayValue);
+				captureReplayValue, evaluationStatistics);
 	}
 
 	protected QueryEvaluationStep prepare(MultiProjection node, QueryEvaluationContext context)
@@ -1270,8 +1297,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	protected QueryEvaluationStep prepare(Extension node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
 		QueryEvaluationStep arg = precompile(node.getArg(), context);
-		var extend = ExtensionQueryEvaluationStep.prepare(node, this, context);
-		QueryEvaluationStep standard = RebindableQueryEvaluationStep.unary(node, arg, extend);
+		var extend = ExtensionQueryEvaluationStep.prepare(node, this, context,
+				node.getClass() == Extension.class && canSelectGroupMemberFields(node, context));
+		QueryEvaluationStep standard = RebindableQueryEvaluationStep.unary(node, arg, extend, extend.bindingReads());
 		if (!extend.effects().isEmpty() || !RestrictionCompiler.enabled(this, context)
 				|| node.getElements().stream().anyMatch(element -> !RestrictionCompiler.movable(element.getExpr()))) {
 			return standard;
@@ -1292,8 +1320,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryEvaluationStep prepare(Filter node, QueryEvaluationContext context) throws QueryEvaluationException {
 
-		return FilterIterator.supply(node, DefaultEvaluationStrategy.this, context, evaluationStatistics);
+		boolean standardMembers = node.getClass() == Filter.class && canSelectGroupMemberFields(node, context);
+		return FilterIterator.supply(node, this, context, evaluationStatistics, standardMembers,
+				standardMembers && supportsUnexposedTermFilterRows());
 
+	}
+
+	private boolean canSelectGroupMemberFields(TupleExpr node, QueryEvaluationContext context) {
+		return usesStandardGroupMemberCallbacks() && !trackTime && !trackResultSize
+				&& !node.isRuntimeTelemetryEnabled() && !node.isExecutionSummaryEnabled()
+				&& !TupleExprs.isVariableScopeChange(node) && context.canOmitUnusedStatementBindings();
 	}
 
 	protected QueryEvaluationStep prepare(Order node, QueryEvaluationContext context) throws QueryEvaluationException {
@@ -1408,6 +1444,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** Captures externally produced values once before another operator can fan the row out. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep captureResultValues(QueryEvaluationStep step) {
 		var capturer = valueCapturer();
 		if (capturer == null) {
@@ -1426,6 +1463,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		};
 	}
 
+	@InternalUseOnly
 	protected final Function<Value, Value> valueCapturer() {
 		if (!valueCapturerInitialized) {
 			synchronized (this) {
@@ -1476,6 +1514,28 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
 	}
 
+	/** Certifies that stock FILTER truth testing and assignment execution read only their prepared operands. */
+	@InternalUseOnly
+	protected boolean usesStandardGroupMemberCallbacks() {
+		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
+	/** Certifies that stock term tests do not expose their input rows to extension callbacks. */
+	@InternalUseOnly
+	protected boolean supportsUnexposedTermFilterRows() {
+		return false;
+	}
+
+	/**
+	 * Certifies that GRAPH bodies use the selected source's statement relation and standard operator semantics,
+	 * including expression effects and original solution domains. Strategies providing virtual answers or custom
+	 * operators retain the named-graph membership guard.
+	 */
+	@InternalUseOnly
+	protected boolean usesStandardGraphBodyEvaluation() {
+		return getClass() == DefaultEvaluationStrategy.class || getClass() == StrictEvaluationStrategy.class;
+	}
+
 	/**
 	 * Allows reuse of ordinary fixed GRAPH bodies compiled for a stable statement snapshot. An implementation must use
 	 * the standard statement and UNION preparation and supply a validator for every evaluation of the reused step.
@@ -1511,6 +1571,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 	}
 
 	/** A partitioned step must have a grouping proof for ordinary evaluation with no incoming bindings. */
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepareDistinct(Distinct node, QueryEvaluationContext context,
 			QueryEvaluationStep child, QueryEvaluationStep partitioned) {
 		QueryEvaluationStep global = bindings -> distinct(() -> child.evaluate(bindings));
@@ -1649,6 +1710,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		return prepareTupleFunction(expr, context, tupleFuncRegistry);
 	}
 
+	@InternalUseOnly
 	protected final QueryEvaluationStep prepareTupleFunction(TupleFunctionCall expr, QueryEvaluationContext context,
 			TupleFunctionRegistry registry) {
 		TupleFunction func = registry.get(expr.getURI())
@@ -1696,7 +1758,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			throws QueryEvaluationException {
 		if (expr instanceof Graph graph) {
 			return GraphQueryEvaluationStep.supply(graph, this, tripleSource, context,
-					this::specializeGraphBodyRestriction, fixedGraphBodyReuseValidator());
+					this::specializeGraphBodyRestriction, fixedGraphBodyReuseValidator(),
+					usesStandardGraphBodyEvaluation());
 		} else if (expr instanceof Projection) {
 			return prepare((Projection) expr, context);
 		} else if (expr instanceof MultiProjection) {
@@ -1857,6 +1920,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private BlankNodeEffects operands = BlankNodeEffects.NONE;
 	}
 
+	@InternalUseOnly
 	protected final QueryValueEvaluationStep prepareOperand(ValueExpr expression, QueryEvaluationContext context) {
 		QueryValueEvaluationStep operand = precompile(expression, context);
 		Compilation compilation = COMPILATION.get().of(this);
@@ -1976,7 +2040,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				: new CapturedConstantValueStep(prepared, value -> context.captureConstant(value, capturer));
 	}
 
-	private static final class CapturedConstantValueStep implements QueryValueEvaluationStep {
+	private static final class CapturedConstantValueStep
+			implements QueryValueEvaluationStep, QueryValueEvaluationStep.BindingReads {
 		private final QueryValueEvaluationStep prepared;
 		private final Function<Value, Value> capturer;
 		private Value value;
@@ -1985,6 +2050,11 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		private CapturedConstantValueStep(QueryValueEvaluationStep prepared, Function<Value, Value> capturer) {
 			this.prepared = prepared;
 			this.capturer = capturer;
+		}
+
+		@Override
+		public Set<String> bindingReads() {
+			return QueryValueEvaluationStep.knownBindingReads(prepared);
 		}
 
 		@Override
@@ -2074,19 +2144,29 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			if (accessor != null) {
 				effects = effects.merge(accessor.blankNodeEffects());
 			}
-			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
-				// Nested tuple evaluators still see the graph frame. Variable accessors use the context's own row.
-				BindingSet row = GraphFrameBindings.contextRow(bindings);
-				if (hasValue.test(row) && accessor != null) {
-					Value boundValue = accessor.evaluate(row);
-					if (boundValue != null) {
-						return boundValue;
-					}
-				}
-				throw new ValueExprEvaluationException();
-			}, effects);
+			if (usesStandardGroupMemberCallbacks() && var.getClass() == Var.class
+					&& !var.hasApiInputOrigin() && effects.isEmpty()
+					&& context.hasTransparentBinding(var.getName())) {
+				return new QueryValueEvaluationStep.ApplyFunctionForEachBinding(
+						bindings -> readVariable(bindings, hasValue, accessor), Set.of(var.getName()));
+			}
+			return QueryValueEvaluationStep.withBlankNodeEffects(
+					bindings -> readVariable(bindings, hasValue, accessor), effects);
 		}
 
+	}
+
+	private static Value readVariable(BindingSet bindings, Predicate<BindingSet> hasValue,
+			QueryValueEvaluationStep accessor) {
+		// Nested tuple evaluators still see the graph frame. Variable accessors use the context's own row.
+		BindingSet row = GraphFrameBindings.contextRow(bindings);
+		if (hasValue.test(row) && accessor != null) {
+			Value boundValue = accessor.evaluate(row);
+			if (boundValue != null) {
+				return boundValue;
+			}
+		}
+		throw new ValueExprEvaluationException();
 	}
 
 	protected QueryValueEvaluationStep prepare(ValueConstant valueConstant, QueryEvaluationContext context)
@@ -2146,7 +2226,8 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	protected QueryValueEvaluationStep prepare(Lang node, QueryEvaluationContext context) {
 		QueryValueEvaluationStep arg = prepareOperand(node.getArg(), context);
-		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory());
+		return QueryValueEvaluationStepSupplier.prepareLang(arg, tripleSource.getValueFactory(),
+				getQueryExecutionPolicy().langTagCase());
 	}
 
 	protected QueryValueEvaluationStep prepare(LangDir node, QueryEvaluationContext context) {
@@ -2274,14 +2355,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 	public QueryValueEvaluationStep prepare(FunctionCall node, QueryEvaluationContext context)
 			throws QueryEvaluationException {
-		org.eclipse.rdf4j.query.algebra.evaluation.function.Function function = QueryEvaluationUtility
-				.resolveFunction(node)
-				.orElseThrow(() -> new QueryEvaluationException("Unknown function '" + node.getURI() + "'"));
+		var function = QueryEvaluationUtility.resolveFunction(node).orElse(null);
+		String unknownFunctionMessage = function == null ? "Unknown function '" + node.getURI() + "'" : null;
+		if (function == null) {
+			UnregisteredFunctionException.failIfConfigured(unknownFunctionMessage);
+		}
 
 		// the NOW function is a special case as it needs to keep a shared
 		// return
 		// value for the duration of the query.
-		if (function.getClass() == Now.class) {
+		if (function != null && function.getClass() == Now.class) {
 			return prepare((Now) function, context);
 		}
 
@@ -2289,9 +2372,10 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 		QueryValueEvaluationStep[] argSteps = new QueryValueEvaluationStep[args.size()];
 
-		BlankNodeEffects ownEffects = QueryEvaluationUtility.functionEffects(node, function);
-		boolean allConstant = ownEffects.isEmpty() && QueryEvaluationUtility.isSafeForPlanConstantFolding(
-				function, getQueryExecutionPolicy(), ownEffects);
+		BlankNodeEffects ownEffects = function == null ? BlankNodeEffects.NONE
+				: QueryEvaluationUtility.functionEffects(node, function);
+		boolean allConstant = function != null && ownEffects.isEmpty()
+				&& QueryEvaluationUtility.canFoldFunctionCall(node, function, getQueryExecutionPolicy(), ownEffects);
 		BlankNodeEffects effects = ownEffects;
 		for (int i = 0; i < args.size(); i++) {
 			QueryValueEvaluationStep operand = precompile(args.get(i), context);
@@ -2299,6 +2383,16 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 			BlankNodeEffects operandEffects = operand.blankNodeEffects();
 			effects = effects.merge(operandEffects);
 			allConstant &= operandEffects.isEmpty() && operand.isConstant();
+		}
+		if (function == null) {
+			// RDF4J treats an unregistered IRI as a failed invocation after evaluating its arguments.
+			// https://www.w3.org/TR/2026/WD-sparql12-query-20261201/#invocation
+			return QueryValueEvaluationStep.withBlankNodeEffects(bindings -> {
+				for (QueryValueEvaluationStep operand : argSteps) {
+					operand.evaluate(bindings);
+				}
+				throw new ValueExprEvaluationException(unknownFunctionMessage);
+			}, effects);
 		}
 		if (allConstant) {
 			try {
@@ -2311,7 +2405,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 				}
 				QueryExecutionContext.checkpointReplaySafepoint();
 				return new QueryValueEvaluationStep.ConstantQueryValueEvaluationStep(res);
-			} catch (QueryEvaluationException ex) {
+			} catch (ValueExprEvaluationException ex) {
 				return new QueryValueEvaluationStep.Fail("Constant failure: " + ex.getMessage());
 			}
 		} else {
@@ -2477,9 +2571,9 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 		List<QueryValueEvaluationStep> compiledArgs = new ArrayList<>(args.size());
 		for (ValueExpr arg : args) {
 			try {
-				compiledArgs.add(prepareOperand(arg, context));
-			} catch (QueryEvaluationException e) {
-				// no need to add as it would have been ignored anyway.
+				compiledArgs.add(precompileOrFail(arg, context));
+			} catch (UnregisteredFunctionException ignored) {
+				// Legacy COALESCE skips operands that fail during preparation.
 			}
 		}
 
@@ -2494,7 +2588,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2510,12 +2604,12 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 
 				try {
 					return expr.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				try {
 					return expr2.evaluate(bindings);
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 
 				throw new ValueExprEvaluationException(
@@ -2531,7 +2625,7 @@ public class DefaultEvaluationStrategy implements EvaluationStrategy, FederatedS
 					// evaluation.
 					return expr.evaluate(bindings);
 
-				} catch (QueryEvaluationException ignored) {
+				} catch (ValueExprEvaluationException | UnregisteredFunctionException ignored) {
 				}
 			}
 

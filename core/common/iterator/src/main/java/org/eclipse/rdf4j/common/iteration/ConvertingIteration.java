@@ -17,6 +17,7 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 
 /**
  * A CloseableIteration that converts an iteration over objects of type <var>S</var> (the source type) to an iteration
@@ -57,6 +58,7 @@ public abstract class ConvertingIteration<S, T> extends AbstractCloseableIterati
 	protected abstract T convert(S sourceObject);
 
 	/** The input of this one-for-one conversion. */
+	@InternalUseOnly
 	protected final CloseableIteration<? extends S> sourceIteration() {
 		return iter;
 	}

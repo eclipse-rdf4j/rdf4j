@@ -346,6 +346,63 @@ test('a shelved query that finishes leaves the shown Query page\'s Cancel, reque
     second();
 });
 
+// Query tabs: Cancel beside Execute belongs to the query of the tab that is shown. A query that runs on in a tab that
+// was left must not leave its Cancel (or its request id) behind for the tab shown next.
+test('a query left running in its tab takes its Cancel and request id with it, and brings them back', async () => {
+    const { workbench, document, window } = require('./query-load-more-harness.js').loadApi();
+    const releases = heldQueryServer(window);
+    const form = document.createElement('form');
+    form.setAttribute('id', 'query-form');
+    form.setAttribute('action', 'query');
+    const query = document.createElement('textarea');
+    query.name = 'query';
+    query.value = 'SELECT ?item WHERE { VALUES ?item { "row" } }';
+    form.appendChild(query);
+    const requestId = document.createElement('input');
+    requestId.name = 'query-request-id';
+    requestId.type = 'hidden';
+    form.appendChild(requestId);
+    const cancelButton = document.createElement('button');
+    cancelButton.setAttribute('id', 'query-cancel');
+    cancelButton.disabled = true;
+    form.appendChild(cancelButton);
+    const target = document.createElement('section');
+    target.setAttribute('id', 'query-results');
+    document.body.appendChild(form);
+    document.body.appendChild(target);
+    const { MemoryWorker } = require('./query-load-more-harness.js');
+    const dispose = workbench.queryPage.renderInto(document.body, {}, {
+        executionFormId: 'query-form', resultsMountId: 'query-results', repositoryId: 'repo-tabs-cancel',
+        rowStoreOptions: { spillRowLimit: 0, workerFactory: () => new MemoryWorker() }
+    });
+
+    form.trigger('submit');
+    await settle();
+    assert.equal(releases.length, 1, 'the query runs');
+    const runningRequest = requestId.value;
+    assert.ok(runningRequest);
+    assert.equal(cancelButton.disabled, false, 'the shown tab\'s query can be cancelled');
+
+    // Another tab is shown: one without a result.
+    const kept = workbench.queryPage.detachController();
+    workbench.queryPage.attachController(null);
+    assert.equal(kept.hasActiveRequest(), true, 'the query runs on out of sight');
+    assert.equal(cancelButton.disabled, true, 'the tab shown now has nothing to cancel');
+    assert.equal(cancelButton.getAttribute('aria-hidden'), 'true');
+    assert.equal(cancelButton.classList.contains('query-cancel--visible'), false);
+    assert.equal(requestId.value, '', 'and no request of its own');
+
+    // Back on the running tab: its Cancel and request id are back.
+    workbench.queryPage.attachController(kept);
+    assert.equal(cancelButton.disabled, false, 'the running query can be cancelled again');
+    assert.equal(requestId.value, runningRequest);
+
+    releases[0]();
+    await settle();
+    assert.equal(cancelButton.disabled, true);
+    dispose();
+});
+
 // Round 2 (R4): the shelved result must also give back the busy state it set on the results area when it leaves,
 // or the next Query page rendered into the same elements shows an endless progress bar.
 test('a query shelved while it runs leaves its results area idle for the next Query page', async () => {

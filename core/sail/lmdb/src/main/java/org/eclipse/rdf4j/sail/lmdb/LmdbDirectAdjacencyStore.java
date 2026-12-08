@@ -48,6 +48,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaApplier.OldRun;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyDeltaGeneration.SearchContext;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMemoryAccount.MemoryKind;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyMetrics.FallbackReason;
+import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyOverlaySet.LatestRowNode;
 import org.eclipse.rdf4j.sail.lmdb.LmdbAdjacencyPublishedState.AdjacencyServingState;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.PendingTable;
 import org.eclipse.rdf4j.sail.lmdb.LmdbDirectAdjacencyCommitDelta.SealedDirectDelta;
@@ -70,9 +71,9 @@ import org.slf4j.LoggerFactory;
  * unchanged (invariant I2), and no code path here creates a file (invariant I1).
  * <p>
  * Milestone-6 serving contract: a snapshot within {@code [baseRevision, horizonRevision]} with no gap serves row
- * lookups through pending-row proof (invariant I5), newest-first delta generations, and the base; rows touched by an
- * unapplied pending commit fall back individually. Commit capture, seal, pending publication, apply, and online build
- * catch-up follow the plan's visibility ordering.
+ * lookups through pending-row proof (invariant I5), the latest-row directory with a historical fallback, and the base;
+ * rows touched by an unapplied pending commit fall back individually. Commit capture, seal, pending publication, apply,
+ * and online build catch-up follow the plan's visibility ordering.
  */
 final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 
@@ -180,7 +181,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		this.storeTxnStarted = storeTxnStarted;
 		this.storeTxnDirty = storeTxnDirty;
 		this.options = options;
-		this.account = new LmdbAdjacencyMemoryAccount(options.effectiveMaxBytes());
+		this.account = new LmdbAdjacencyMemoryAccount(options.effectiveMaxBytes(), tripleStore.repositoryId());
 		long region = LmdbAdjacencyArena.MAX_REGION_BYTES;
 		while (region > (1L << 20) && region * 4 > options.effectiveMaxBytes()) {
 			region >>>= 1;
@@ -1331,8 +1332,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					// triples that use it, so every selected predicate with rows in this snapshot resolves.
 					LmdbAdjacencyCoverage coverage = resolveCoverage();
 					account.beginProgressLogging();
-					logger.info("Creating in-memory adjacency structures: format=paged-csf, snapshotRevision={}, {}",
-							baseRevision, account.memoryUsageSummary());
+					logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
+							+ "snapshotRevision={}, {}", account.repositoryId(), baseRevision,
+							account.memoryUsageSummary());
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
@@ -1389,8 +1391,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			metrics.recordBuildCompleted();
 			logger.info(
-					"Built in-memory adjacency structures: format=paged-csf, snapshotRevision={}, replayedThrough={}, {}",
-					baseRevision, applied, account.memoryUsageSummary());
+					"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+							+ "replayedThrough={}, {}",
+					account.repositoryId(), baseRevision, applied, account.memoryUsageSummary());
 			return new Candidate<>(index, overlays, baseRevision, applied);
 		}
 
@@ -1834,8 +1837,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				// a freshly built base supersedes any corrupt projection, so this capability comes back
 				nodePredicateInconsistent.set(false);
 				awaitStartupBuild = false;
-				logger.info("Published in-memory adjacency structures: format=paged-csf, snapshotRevision={}, "
-						+ "appliedRevision={}, {}", base.baseRevision(), next.appliedRevision(),
+				logger.info(
+						"Published in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+								+ "appliedRevision={}, {}",
+						account.repositoryId(), base.baseRevision(), next.appliedRevision(),
 						account.memoryUsageSummary());
 			}
 		}
@@ -2179,7 +2184,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * The plan's row-resolution order: gap (via the view), pending proof, generations newest first, base.
+	 * Row-resolution order: gap (via the view), pending proof, latest visible row or historical generation search,
+	 * base.
 	 */
 	private ResolvedRow resolveRow(LmdbAdjacencyReadView view, long rawKey, int plane, long rawPredicateId) {
 		return resolveRow(view, rawKey, plane, rawPredicateId, null);
@@ -2212,17 +2218,28 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		}
 		LmdbAdjacencyOverlaySet overlays = state.overlays();
 		if (overlays != null) {
-			for (int i = overlays.generationCount() - 1; i >= 0; i--) {
-				LmdbAdjacencyDeltaGeneration generation = overlays.generation(i);
-				if (generation.revision() > snapshot) {
-					continue;
+			LatestRowNode latest = overlays.findLatest(rawKey, plane, rawPredicateId);
+			if (latest != null) {
+				LmdbAdjacencyDeltaGeneration generation = latest.generation();
+				if (generation.revision() <= snapshot) {
+					long found = generation.handleAt(latest.rowIndex());
+					return found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE
+							? ResolvedRow.EXACT_EMPTY
+							: new ResolvedRow(found, generation.catalog(), null, false);
 				}
-				long found = generation.find(rawKey, plane, rawPredicateId);
-				if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
-					return ResolvedRow.EXACT_EMPTY;
-				}
-				if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
-					return new ResolvedRow(found, generation.catalog(), null, false);
+				// The newest version is in the future: preserve the older snapshot's generation search.
+				for (int i = overlays.generationCount() - 1; i >= 0; i--) {
+					generation = overlays.generation(i);
+					if (generation.revision() > snapshot) {
+						continue;
+					}
+					long found = generation.find(rawKey, plane, rawPredicateId);
+					if (found == LmdbAdjacencyDeltaGeneration.ROW_TOMBSTONE) {
+						return ResolvedRow.EXACT_EMPTY;
+					}
+					if (found != LmdbAdjacencyDeltaGeneration.NO_VERSION) {
+						return new ResolvedRow(found, generation.catalog(), null, false);
+					}
 				}
 			}
 		}
