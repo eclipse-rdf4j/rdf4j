@@ -32,36 +32,33 @@ class LmdbPagedCsfBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	/**
-	 * The <em>authoritative</em> build's native sizing is exact: one byte below its measured high water refuses, and
-	 * refusing leaks nothing.
-	 * <p>
-	 * The high water is measured with the node-predicate projection starved, so that it describes the primary build
-	 * alone. That matters because on this fixture the projection's charge is what sets the overall peak, so measuring
-	 * with it enabled and then subtracting one byte no longer refuses the build at all — the projection is optional
-	 * derived state whose refusal is contained by design (see {@link #projectionRefusalKeepsTheAdjacencyBase()}).
-	 * Before containment this test passed only because a projection refusal destroyed the whole build, which was the
-	 * defect rather than the contract.
-	 */
+	/** The encoded staging buffer shrinks with the available budget while preserving the completed adjacency. */
 	@Test
-	void refusesOneByteBelowTheMeasuredExactBuildHighWaterWithoutLeaking() throws IOException {
+	void reducesStagingForATighterMemoryBudget() throws IOException {
 		LmdbAdjacencyMemoryAccount measuring = new LmdbAdjacencyMemoryAccount(1L << 30);
 		measuring.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
-		long exactHighWater;
+		long measuredHighWater;
 		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(),
 				LmdbAdjacencyCoverage.full(), measuring, 1L << 20, 1L << 16)) {
 			assertThat(base.nodePredicateIndexOrNull()).isNull();
-			exactHighWater = measuring.highWaterBytes();
-			assertThat(exactHighWater).isPositive();
+			assertThat(base.statementCount()).isEqualTo(4);
+			assertThat(base.incidenceCount()).isEqualTo(8);
+			measuredHighWater = measuring.highWaterBytes();
+			assertThat(measuredHighWater).isPositive();
 		}
 		assertThat(measuring.totalChargedBytes()).isZero();
 
-		LmdbAdjacencyMemoryAccount refused = new LmdbAdjacencyMemoryAccount(exactHighWater - 1);
-		refused.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
-		assertThatThrownBy(() -> LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(),
-				LmdbAdjacencyCoverage.full(), refused, 1L << 20, 1L << 16))
-						.isInstanceOf(LmdbAdjacencyMemoryRefusedException.class);
-		assertThat(refused.totalChargedBytes()).isZero();
+		LmdbAdjacencyMemoryAccount tighter = new LmdbAdjacencyMemoryAccount(measuredHighWater - 1);
+		tighter.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
+		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(),
+				LmdbAdjacencyCoverage.full(), tighter, 1L << 20, 1L << 16)) {
+			assertThat(base.nodePredicateIndexOrNull()).isNull();
+			assertThat(base.statementCount()).isEqualTo(4);
+			assertThat(base.incidenceCount()).isEqualTo(8);
+			assertThat(tighter.highWaterBytes()).isLessThanOrEqualTo(tighter.maxBytes());
+			assertThat(tighter.highWaterBytes()).isLessThan(measuredHighWater);
+		}
+		assertThat(tighter.totalChargedBytes()).isZero();
 	}
 
 	/**

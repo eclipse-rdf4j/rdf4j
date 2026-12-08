@@ -373,7 +373,7 @@ final class LmdbAdjacencyMetrics {
 
 	static long sourceVisitsForStatements(long statementCount) {
 		requireNonNegative("statement count", statementCount);
-		return Math.multiplyExact(statementCount, 4);
+		return Math.multiplyExact(statementCount, 2);
 	}
 
 	static long projectedBuildNanos(long observedSourceVisits, long elapsedNanos, long targetSourceVisits) {

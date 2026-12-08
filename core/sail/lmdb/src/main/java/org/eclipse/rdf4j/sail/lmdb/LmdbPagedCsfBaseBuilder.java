@@ -34,13 +34,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Exact two-pass base builder for the JDK-25/Unsafe paged CSF representation.
+ * Ordered streaming base builder for the JDK-25/Unsafe paged CSF representation.
  * <p>
- * Pass 0 retains the existing raw predicate and context dictionaries. Pass 1 factorizes every ordered source group as
- * {@code row -> distinct neighbour -> raw contexts}, runs the deterministic page splitter, and obtains exact size-class
- * counts. The hard memory gate reserves all native page/table bytes plus modeled persistent Java metadata before Pass 2
- * allocates anything. Pass 2 replays the same source and publishes an immutable CSF through the old run-handle/query
- * interfaces.
+ * Retains the existing raw predicate and context dictionaries, then consumes every ordered source range once. Pages are
+ * encoded into bounded worker staging buffers and copied into exactly sized immutable shards. Staging and each
+ * completed shard are admitted by the hard memory account before allocation; the final root retains those shards.
  */
 final class LmdbPagedCsfBaseBuilder {
 
@@ -49,9 +47,13 @@ final class LmdbPagedCsfBaseBuilder {
 	private static final int RANGES_PER_WORKER = 4;
 	private static final long MODELED_WORKER_SCRATCH_BYTES = 1L << 20;
 	private static final long MODELED_RANGE_METADATA_BYTES = 128;
+	private static final int MIN_STAGING_BYTES = 1 << 16;
+	private static final int MAX_STAGING_BYTES = 1 << 20;
 	private static final Logger log = LoggerFactory.getLogger(LmdbPagedCsfBaseBuilder.class);
 	private static final ImmutablePagedQuadCsfIndex.MemoryReservation UNCHARGED_RESERVATION = () -> {
 	};
+	private static final ImmutablePagedQuadCsfIndex.MemoryBudget PRECHARGED_STAGING_BUDGET = (nativeBytes,
+			modeledJavaBytes) -> UNCHARGED_RESERVATION;
 
 	private LmdbPagedCsfBaseBuilder() {
 	}
@@ -134,71 +136,32 @@ final class LmdbPagedCsfBaseBuilder {
 		long[] sortedPredicates = predicates.toArray();
 		long[] sortedContexts = contexts.toArray();
 		ScanPlan scanPlan = planRanges(sourceFamily, coverage, sortedPredicates, requestedBuildThreads);
-		int effectiveBuildThreads = effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan);
+		LmdbAdjacencyArenaSizingPlan dictionaryPlan = dictionaryPlan(baseArenaRegionBytes, sortedPredicates,
+				sortedContexts);
+		long partitionCountLong = Math.multiplyExact((long) sortedPredicates.length,
+				ImmutablePagedQuadCsfIndex.PLANE_COUNT);
+		long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
+				Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
+						Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
+		StreamingWorkspace workspace = planWorkspace(account, sortedPredicates.length, scanPlan,
+				effectiveBuildThreads(sourceFamily, requestedBuildThreads, scanPlan),
+				Math.addExact(dictionaryPlan.capacityBytes(), wrapperMetadataBytes));
+		int effectiveBuildThreads = workspace.workerCount;
 		if (metrics != null) {
 			metrics.beginParallelBuild(requestedBuildThreads, effectiveBuildThreads, scanPlan.ranges.length);
 		}
-		long buildScratchBytes = modeledParallelScratchBytes(sortedPredicates.length, effectiveBuildThreads, scanPlan);
-		Charge buildScratchCharge = account.tryCharge(MemoryKind.BUILD_COUNTERS, buildScratchBytes);
-		if (buildScratchCharge == null) {
-			throw new LmdbAdjacencyMemoryRefusedException(
-					"paged CSF build-workspace reservation of " + buildScratchBytes + " bytes refused");
-		}
-		try (buildScratchCharge) {
+		try (Charge buildScratchCharge = requireCharge(account, MemoryKind.BUILD_COUNTERS, workspace.scratchBytes,
+				"build-workspace");
+				Charge dictionaryCharge = requireCharge(account, MemoryKind.BASE, dictionaryPlan.capacityBytes(),
+						"dictionary");
+				Charge wrapperMetadataCharge = requireCharge(account, MemoryKind.JAVA_METADATA, wrapperMetadataBytes,
+						"wrapper metadata")) {
 			if (metrics != null) {
-				metrics.recordBuildScratchHighWater(buildScratchBytes);
+				metrics.recordBuildScratchHighWater(
+						Math.addExact(workspace.scratchBytes, workspace.stagingChargeBytes));
 			}
 			PredicateOrdinalMap predicateOrdinals = new PredicateOrdinalMap(sortedPredicates);
-
-			ScanTotals sizingTotals;
-			ImmutablePagedQuadCsfIndex.BuildPlan[] fragmentPlans;
-			ImmutablePagedQuadCsfIndex.BuildPlan csfPlan;
-			long pass1Started = System.nanoTime();
-			SizingPass sizing = sizeRanges(sourceFamily, scanPlan, sortedPredicates, predicateOrdinals,
-					effectiveBuildThreads, literalDatatypeLookup);
-			sizingTotals = sizing.totals;
-			fragmentPlans = sizing.fragmentPlans;
-			csfPlan = ImmutablePagedQuadCsfIndex.mergeBuildPlans(fragmentPlans);
-			if (metrics != null) {
-				metrics.recordPass1(sizingTotals.sourceVisits, System.nanoTime() - pass1Started);
-				metrics.recordRangePass(sizing.execution.completedRanges, sizing.execution.maximumConcurrency);
-			}
-			validateSymmetry(sizingTotals);
-			validateSourceFamily(sourceFamily);
-
-			LmdbAdjacencyArenaSizingPlan dictionaryPlan = dictionaryPlan(baseArenaRegionBytes, sortedPredicates,
-					sortedContexts);
-			long partitionCountLong = Math.multiplyExact((long) sortedPredicates.length,
-					ImmutablePagedQuadCsfIndex.PLANE_COUNT);
-			long wrapperMetadataBytes = Math.addExact(arrayBytes(sortedPredicates.length, Long.BYTES),
-					Math.addExact(arrayBytes(partitionCountLong, REFERENCE_BYTES),
-							Math.addExact(Math.multiplyExact(partitionCountLong, 64L), 2_048L)));
-			Charge dictionaryCharge = account.tryCharge(MemoryKind.BASE, dictionaryPlan.capacityBytes());
-			if (dictionaryCharge == null) {
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged CSF dictionary reservation of " + dictionaryPlan.capacityBytes() + " bytes refused");
-			}
-			Charge csfNativeCharge = account.tryCharge(MemoryKind.BASE, csfPlan.nativeBytes());
-			if (csfNativeCharge == null) {
-				dictionaryCharge.close();
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged CSF native reservation of " + csfPlan.nativeBytes() + " bytes refused");
-			}
-			Charge csfMetadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, csfPlan.modeledJavaBytes());
-			if (csfMetadataCharge == null) {
-				csfNativeCharge.close();
-				dictionaryCharge.close();
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged CSF metadata reservation of " + csfPlan.modeledJavaBytes() + " bytes refused");
-			}
-			Charge wrapperMetadataCharge = account.tryCharge(MemoryKind.JAVA_METADATA, wrapperMetadataBytes);
-			if (wrapperMetadataCharge == null) {
-				csfMetadataCharge.close();
-				csfNativeCharge.close();
-				dictionaryCharge.close();
-				throw new LmdbAdjacencyMemoryRefusedException(
-						"paged CSF wrapper metadata reservation of " + wrapperMetadataBytes + " bytes refused");
-			}
+			ImmutablePagedQuadCsfIndex.MemoryBudget csfBudget = LmdbAdjacencyCsfMemoryBudget.incremental(account);
 
 			LmdbAdjacencyArena dictionaryArena = null;
 			ImmutablePagedQuadCsfIndex csf = null;
@@ -207,12 +170,7 @@ final class LmdbPagedCsfBaseBuilder {
 			LmdbAdjacencySharedCharge sharedDictionaryCharge = null;
 			Charge persistentWrapperMetadata = null;
 			boolean success = false;
-			try (dictionaryCharge;
-					csfNativeCharge;
-					csfMetadataCharge;
-					wrapperMetadataCharge;
-					LmdbAdjacencyCsfMemoryBudget csfBudget = new LmdbAdjacencyCsfMemoryBudget(
-							csfNativeCharge.transfer(), csfMetadataCharge.transfer())) {
+			try {
 				dictionaryArena = new LmdbAdjacencyArena(dictionaryPlan);
 				LmdbAdjacencyPredicateCatalog predicateCatalog = LmdbAdjacencyPredicateCatalog.base(dictionaryArena,
 						sortedPredicates);
@@ -220,35 +178,31 @@ final class LmdbPagedCsfBaseBuilder {
 						sortedContexts);
 
 				ScanTotals emittedTotals;
-				long pass2Started = System.nanoTime();
+				long passStarted = System.nanoTime();
 				ImmutablePagedQuadCsfIndex[] fragments = null;
-				MaterializationPass materialization;
+				StreamingPass streaming;
 				try {
-					materialization = materializeRanges(sourceFamily, scanPlan, predicateOrdinals,
-							fragmentPlans, effectiveBuildThreads, csfBudget, literalDatatypeLookup);
-					emittedTotals = materialization.totals;
-					fragments = materialization.fragments;
-					csf = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(csfPlan, fragments, csfBudget);
+					try (Charge stagingCharge = requireCharge(account, MemoryKind.BUILD_COUNTERS,
+							workspace.stagingChargeBytes, "encoded staging")) {
+						streaming = streamRanges(sourceFamily, scanPlan, predicateOrdinals, sortedPredicates.length,
+								workspace, csfBudget, literalDatatypeLookup);
+						emittedTotals = streaming.totals;
+						fragments = streaming.fragments;
+					}
+					validateSymmetry(emittedTotals);
+					csf = ImmutablePagedQuadCsfIndex.mergeMaterializedFragments(fragments, csfBudget);
 				} finally {
 					closeFragments(fragments);
 				}
-				csfBudget.assertExhausted();
 				if (metrics != null) {
-					metrics.recordPass3(emittedTotals.sourceVisits, System.nanoTime() - pass2Started);
-					metrics.recordRangePass(materialization.execution.completedRanges,
-							materialization.execution.maximumConcurrency);
+					metrics.recordPass3(emittedTotals.sourceVisits, System.nanoTime() - passStarted);
+					metrics.recordRangePass(streaming.execution.completedRanges,
+							streaming.execution.maximumConcurrency);
 				}
 				validateSourceFamily(sourceFamily);
-				if (!sizingTotals.equals(emittedTotals)) {
-					throw new IllegalStateException(
-							"paged CSF materialization source totals changed: sized " + sizingTotals
-									+ " but emitted " + emittedTotals);
-				}
-				if (dictionaryArena.capacityBytes() != dictionaryPlan.capacityBytes()
-						|| csf.nativeBytes() != csfPlan.nativeBytes()) {
-					throw new IllegalStateException("paged CSF exact native sizing diverged: dictionary "
-							+ dictionaryArena.capacityBytes() + "/" + dictionaryPlan.capacityBytes() + ", CSF "
-							+ csf.nativeBytes() + "/" + csfPlan.nativeBytes());
+				if (dictionaryArena.capacityBytes() != dictionaryPlan.capacityBytes()) {
+					throw new IllegalStateException("paged CSF dictionary sizing diverged: "
+							+ dictionaryArena.capacityBytes() + "/" + dictionaryPlan.capacityBytes());
 				}
 
 				// FULL coverage can answer <node> ?predicate ?object exactly. Build only the compact node->predicate
@@ -274,8 +228,8 @@ final class LmdbPagedCsfBaseBuilder {
 				catalog = LmdbAdjacencyArenaCatalog.of(dictionaryArena, csf);
 				sharedDictionaryCharge = new LmdbAdjacencySharedCharge(dictionaryCharge.transfer());
 				persistentWrapperMetadata = wrapperMetadataCharge.transfer();
-				long statements = Math.addExact(sizingTotals.pairs[0], sizingTotals.pairs[2]);
-				long incidences = sizingTotals.totalPairs();
+				long statements = Math.addExact(emittedTotals.pairs[0], emittedTotals.pairs[2]);
+				long incidences = emittedTotals.totalPairs();
 				LmdbInMemoryAdjacencyIndex index = new LmdbInMemoryAdjacencyIndex(baseRevision, catalog,
 						predicateCatalog, contextCatalog, coverage, csf, nodePredicateIndex, sharedDictionaryCharge,
 						new Charge[0],
@@ -321,48 +275,26 @@ final class LmdbPagedCsfBaseBuilder {
 		}
 	}
 
-	private static SizingPass sizeRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
-			long[] sortedPredicates, PredicateOrdinalMap predicateOrdinals, int workerCount,
-			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
-		ScanRange[] ranges = scanPlan.ranges;
-		ImmutablePagedQuadCsfIndex.BuildPlan[] plans = new ImmutablePagedQuadCsfIndex.BuildPlan[ranges.length];
-		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
-		RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges, (range, scanner, cancelled) -> {
-			log.debug("Sizing adjacency range {} in plane {}", range.ordinal, range.plane);
-			try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
-					.sizingBuilder(sortedPredicates.length, literalDatatypeLookup)) {
-				rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage, range.sourceRange,
-						predicateOrdinals, builder, cancelled);
-				plans[range.ordinal] = builder.finishPlan();
-			}
-		});
-		return new SizingPass(plans, ScanTotals.merge(rangeTotals), execution);
-	}
-
-	private static MaterializationPass materializeRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
-			PredicateOrdinalMap predicateOrdinals,
-			ImmutablePagedQuadCsfIndex.BuildPlan[] fragmentPlans, int workerCount,
-			LmdbAdjacencyCsfMemoryBudget budget,
+	private static StreamingPass streamRanges(AdjacencySourceFamily sourceFamily, ScanPlan scanPlan,
+			PredicateOrdinalMap predicateOrdinals, int predicateCount, StreamingWorkspace workspace,
+			ImmutablePagedQuadCsfIndex.MemoryBudget budget,
 			ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup literalDatatypeLookup) throws IOException {
 		ScanRange[] ranges = scanPlan.ranges;
 		ImmutablePagedQuadCsfIndex[] fragments = new ImmutablePagedQuadCsfIndex[ranges.length];
 		ScanTotals[] rangeTotals = new ScanTotals[ranges.length];
-		ImmutablePagedQuadCsfIndex.MemoryBudget shardOnlyBudget = (nativeBytes, modeledJavaBytes) -> nativeBytes == 0
-				? UNCHARGED_RESERVATION
-				: budget.reserve(nativeBytes, modeledJavaBytes);
 		try {
-			RangeExecution execution = runRangeTasks(sourceFamily, workerCount, ranges,
+			RangeExecution execution = runRangeTasks(sourceFamily, workspace.workerCount, ranges,
 					(range, scanner, cancelled) -> {
-						log.debug("Materializing adjacency range {} in plane {}", range.ordinal, range.plane);
+						log.debug("Streaming adjacency range {} in plane {}", range.ordinal, range.plane);
 						try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex
-								.materializingBuilder(fragmentPlans[range.ordinal], shardOnlyBudget,
-										literalDatatypeLookup)) {
+								.streamingBuilder(predicateCount, budget, PRECHARGED_STAGING_BUDGET,
+										workspace.stagingBytes, literalDatatypeLookup)) {
 							rangeTotals[range.ordinal] = scanPlane(scanner, range.plane, range.coverage,
 									range.sourceRange, predicateOrdinals, builder, cancelled);
 							fragments[range.ordinal] = builder.finishIndex();
 						}
 					});
-			return new MaterializationPass(fragments, ScanTotals.merge(rangeTotals), execution);
+			return new StreamingPass(fragments, ScanTotals.merge(rangeTotals), execution);
 		} catch (IOException | RuntimeException | Error failure) {
 			closeFragments(fragments);
 			throw failure;
@@ -414,7 +346,6 @@ final class LmdbPagedCsfBaseBuilder {
 					} else {
 						target.beginRow(ordinal, expectedPlane, key);
 					}
-					totals.groups = Math.incrementExact(totals.groups);
 				}
 				firstGroup = false;
 			}
@@ -549,7 +480,7 @@ final class LmdbPagedCsfBaseBuilder {
 			}
 		}
 		if (ranges.isEmpty()) {
-			// mergeBuildPlans requires one exact empty fragment. No source row can match an empty predicate catalog.
+			// Fragment merging requires one empty fragment. No source row can match an empty predicate catalog.
 			ranges.add(new ScanRange(0, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT,
 					LmdbAdjacencyCoverage.selectedRange(sortedPredicates, 0, 0), 0, 0, null));
 		}
@@ -591,6 +522,43 @@ final class LmdbPagedCsfBaseBuilder {
 				Math.addExact(ImmutablePagedQuadCsfIndex.modeledBuildScratchBytes(predicateCount),
 						Math.addExact(Math.multiplyExact((long) workerCount, MODELED_WORKER_SCRATCH_BYTES),
 								scanPlan.metadataBytes)));
+	}
+
+	/** Keeps all worker stages together within ten percent of the capacity left after fixed build charges. */
+	private static StreamingWorkspace planWorkspace(LmdbAdjacencyMemoryAccount account, int predicateCount,
+			ScanPlan scanPlan, int workerCount, long fixedOutputBytes) {
+		long availableBytes = account.maxBytes() - account.totalChargedBytes();
+		long minimumStageBytes = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(MIN_STAGING_BYTES);
+		long fixedBytes = Math.addExact(fixedOutputBytes, modeledParallelScratchBytes(predicateCount, 0, scanPlan));
+		long availableWorkerBytes = Math.max(0L, availableBytes - fixedBytes);
+		long minimumWorkerBytes = Math.addExact(MODELED_WORKER_SCRATCH_BYTES,
+				Math.multiplyExact(minimumStageBytes, 10L));
+		workerCount = (int) Math.min(workerCount, availableWorkerBytes / minimumWorkerBytes);
+		if (workerCount == 0) {
+			throw new LmdbAdjacencyMemoryRefusedException("paged CSF build-workspace reservation cannot fit "
+					+ "the minimum encoded stage of " + minimumStageBytes + " bytes within ten percent of "
+					+ "the remaining capacity");
+		}
+		long scratchBytes = modeledParallelScratchBytes(predicateCount, workerCount, scanPlan);
+		long workerAllowance = (availableBytes - fixedOutputBytes - scratchBytes) / 10 / workerCount;
+		int stagingBytes = MAX_STAGING_BYTES;
+		while (stagingBytes > MIN_STAGING_BYTES
+				&& ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stagingBytes) > workerAllowance) {
+			stagingBytes >>>= 1;
+		}
+		long stageChargeBytes = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stagingBytes);
+		return new StreamingWorkspace(workerCount, scratchBytes, stagingBytes,
+				Math.multiplyExact(stageChargeBytes, workerCount));
+	}
+
+	private static Charge requireCharge(LmdbAdjacencyMemoryAccount account, MemoryKind kind, long bytes,
+			String description) {
+		Charge charge = account.tryCharge(kind, bytes);
+		if (charge == null) {
+			throw new LmdbAdjacencyMemoryRefusedException(
+					"paged CSF " + description + " reservation of " + bytes + " bytes refused");
+		}
+		return charge;
 	}
 
 	private static int effectiveBuildThreads(AdjacencySourceFamily sourceFamily, int requestedThreads,
@@ -797,7 +765,6 @@ final class LmdbPagedCsfBaseBuilder {
 	}
 
 	private static final class ScanTotals {
-		private long groups;
 		private long sourceVisits;
 		private final long[] pairs = new long[ImmutablePagedQuadCsfIndex.PLANE_COUNT];
 
@@ -807,7 +774,6 @@ final class LmdbPagedCsfBaseBuilder {
 				if (part == null) {
 					throw new IllegalStateException("parallel CSF pass did not produce every plane total");
 				}
-				merged.groups = Math.addExact(merged.groups, part.groups);
 				merged.sourceVisits = Math.addExact(merged.sourceVisits, part.sourceVisits);
 				for (int plane = 0; plane < merged.pairs.length; plane++) {
 					merged.pairs[plane] = Math.addExact(merged.pairs[plane], part.pairs[plane]);
@@ -822,24 +788,6 @@ final class LmdbPagedCsfBaseBuilder {
 				total = Math.addExact(total, value);
 			}
 			return total;
-		}
-
-		@Override
-		public boolean equals(Object object) {
-			return object instanceof ScanTotals other && groups == other.groups && sourceVisits == other.sourceVisits
-					&& Arrays.equals(pairs, other.pairs);
-		}
-
-		@Override
-		public int hashCode() {
-			int result = 31 * Long.hashCode(groups) + Long.hashCode(sourceVisits);
-			return 31 * result + Arrays.hashCode(pairs);
-		}
-
-		@Override
-		public String toString() {
-			return "ScanTotals[groups=" + groups + ", sourceVisits=" + sourceVisits + ", pairs="
-					+ Arrays.toString(pairs) + "]";
 		}
 	}
 
@@ -869,11 +817,10 @@ final class LmdbPagedCsfBaseBuilder {
 	private record RangeExecution(int completedRanges, int maximumConcurrency) {
 	}
 
-	private record SizingPass(ImmutablePagedQuadCsfIndex.BuildPlan[] fragmentPlans, ScanTotals totals,
-			RangeExecution execution) {
+	private record StreamingWorkspace(int workerCount, long scratchBytes, int stagingBytes, long stagingChargeBytes) {
 	}
 
-	private record MaterializationPass(ImmutablePagedQuadCsfIndex[] fragments, ScanTotals totals,
+	private record StreamingPass(ImmutablePagedQuadCsfIndex[] fragments, ScanTotals totals,
 			RangeExecution execution) {
 	}
 
