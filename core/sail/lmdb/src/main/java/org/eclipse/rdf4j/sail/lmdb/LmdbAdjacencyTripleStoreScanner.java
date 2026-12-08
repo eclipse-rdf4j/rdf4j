@@ -643,7 +643,7 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			while ((quad = it.next()) != null) {
 				cursorRowsScanned++;
 				if (++scanned % 100_000_000 == 0 && logger.isInfoEnabled()) {
-					logger.info("scanSelectedOutgoing: {}", scanned);
+					logger.info("scanSelectedOutgoing: repository={}, scanned={}", tripleStore.repositoryId(), scanned);
 				}
 				long subject = quad[TripleIndex.SUBJ_IDX];
 				long predicate = quad[TripleIndex.PRED_IDX];
@@ -709,8 +709,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 				if (++scanned % 10_000_000 == 0 && logger.isInfoEnabled()) {
 					if (Thread.currentThread().isInterrupted())
 						throw new SailException("Adjacency index building was interrupted");
-					logger.info(outgoing ? "scanOutgoing: {}" : "scanIncoming: {}",
-							outgoing ? scannedOut.sum() : scannedIn.sum());
+					logger.info(
+							outgoing ? "scanOutgoing: repository={}, scanned={}"
+									: "scanIncoming: repository={}, scanned={}",
+							tripleStore.repositoryId(), outgoing ? scannedOut.sum() : scannedIn.sum());
 				}
 				long key = batch[offset + (outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX)];
 				long predicate = batch[offset + TripleIndex.PRED_IDX];
