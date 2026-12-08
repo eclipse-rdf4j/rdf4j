@@ -63,20 +63,22 @@ public class TransactionOverheadBenchmark {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final int SUBJECTS = 1000;
 	private static final int VALUES = 1024;
-	private static final int PATTERNS = 128;
 	private static final IRI P = VF.createIRI("urn:bench:p");
 	private static final IRI ROW = VF.createIRI("urn:bench:row");
-	private static final int ROWS = 128;
 
 	@Param({ "SNAPSHOT", "SERIALIZABLE" })
 	public String isolation;
+
+	/** The number of patterns {@link #readManyPatterns} reads and of rows {@link #readManyRows} reads. */
+	@Param({ "128" })
+	public int size;
 
 	private IsolationLevel level;
 	private File dataDir;
 	private LmdbStore store;
 	private SailConnection connection;
-	private final IRI[] subjects = new IRI[SUBJECTS];
-	private final int[] values = new int[SUBJECTS];
+	private IRI[] subjects;
+	private int[] values;
 	private final Literal[] literals = new Literal[VALUES];
 	private int next;
 
@@ -92,6 +94,8 @@ public class TransactionOverheadBenchmark {
 	@Setup(Level.Trial)
 	public void setup() {
 		level = IsolationLevels.valueOf(isolation);
+		subjects = new IRI[Math.max(SUBJECTS, size)];
+		values = new int[subjects.length];
 		dataDir = Files.newTemporaryFolder();
 		store = new LmdbStore(dataDir, new LmdbStoreConfig("spoc,posc"));
 		store.init();
@@ -100,12 +104,12 @@ public class TransactionOverheadBenchmark {
 		}
 		try (SailConnection seed = store.getConnection()) {
 			seed.begin(IsolationLevels.NONE);
-			for (int i = 0; i < SUBJECTS; i++) {
+			for (int i = 0; i < subjects.length; i++) {
 				subjects[i] = VF.createIRI("urn:bench:s:" + i);
 				seed.addStatement(subjects[i], P, literals[0]);
 			}
-			for (int i = 0; i < ROWS; i++) {
-				seed.addStatement(subjects[i], ROW, literals[i]);
+			for (int i = 0; i < size; i++) {
+				seed.addStatement(subjects[i], ROW, literals[i % VALUES]);
 			}
 			seed.commit();
 		}
@@ -132,8 +136,8 @@ public class TransactionOverheadBenchmark {
 	public void readManyPatterns(Blackhole blackhole) {
 		int i = next++ % SUBJECTS;
 		connection.begin(level);
-		for (int k = 0; k < PATTERNS; k++) {
-			read((i + k) % SUBJECTS, blackhole);
+		for (int k = 0; k < size; k++) {
+			read((i + k) % subjects.length, blackhole);
 		}
 		connection.commit();
 	}
