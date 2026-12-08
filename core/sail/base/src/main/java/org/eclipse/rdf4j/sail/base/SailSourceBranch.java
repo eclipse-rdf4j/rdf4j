@@ -17,6 +17,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -121,10 +122,12 @@ class SailSourceBranch implements RootBranch {
 	private long snapshotGeneration;
 
 	/**
-	 * Snapshot generations borrowed by open observers. Identity keys ensure each observer releases its generation once;
-	 * the map and all lease counts are guarded by {@code semaphore}.
+	 * Snapshot generations borrowed by open observers, one entry per borrowing observer. Each observer records itself
+	 * whether it still borrows, so it releases its generation once; the list and all lease counts are guarded by
+	 * {@code semaphore}. A list, not an identity map: a transaction registers an observer for every pattern it reads,
+	 * and the identity hash of a new object is costly to obtain.
 	 */
-	private final Map<SailDataset, SnapshotLease> observerSnapshots = new IdentityHashMap<>(4);
+	private final List<SnapshotLease> observerSnapshots = new ArrayList<>(2);
 
 	/**
 	 * Non-null when in {@link IsolationLevels#SERIALIZABLE} (or higher) mode.
@@ -276,7 +279,7 @@ class SailSourceBranch implements RootBranch {
 		semaphore.lock();
 		try {
 			abandoned = true;
-			for (SnapshotLease lease : observerSnapshots.values()) {
+			for (SnapshotLease lease : observerSnapshots) {
 				lease.abandoned = true;
 			}
 		} finally {
@@ -826,7 +829,7 @@ class SailSourceBranch implements RootBranch {
 				if (lease != null) {
 					lease.borrowers++;
 					borrowed = true;
-					observerSnapshots.put(this, lease);
+					observerSnapshots.add(lease);
 				}
 			}
 
@@ -867,10 +870,10 @@ class SailSourceBranch implements RootBranch {
 						semaphore.lock();
 						try {
 							observers.remove(this);
-							observerSnapshots.remove(this);
 							SnapshotLease borrowedSnapshot = borrowed ? lease : null;
 							borrowed = false;
 							if (borrowedSnapshot != null) {
+								forgetBorrower(borrowedSnapshot);
 								try {
 									borrowedSnapshot.abandoned |= abandon;
 									retiredSnapshot = releaseSnapshot(borrowedSnapshot);
@@ -878,7 +881,7 @@ class SailSourceBranch implements RootBranch {
 									failure = addFailure(failure, cleanupFailure);
 								}
 							}
-							if (!abandon) {
+							if (!abandon && changes.size() > 1) {
 								try {
 									compressChanges();
 								} catch (RuntimeException | Error cleanupFailure) {
@@ -930,7 +933,9 @@ class SailSourceBranch implements RootBranch {
 			RetainedSailDataset retained = new RetainedSailDataset(physical);
 			SailDataset result = retained;
 			if (observe && serializable != null) {
-				observationSink = sink(level);
+				// A long-lived root keeps the ordinary sink: its readers are few, and its changes are published
+				// while they run.
+				observationSink = autoFlush ? sink(level) : new ReaderObservations(level);
 				SailDataset observing = new ObservingSailDataset(retained, observationSink);
 				result = new DelegatingSailDataset(observing) {
 					private final AtomicBoolean released = new AtomicBoolean();
@@ -967,9 +972,170 @@ class SailSourceBranch implements RootBranch {
 		}
 	}
 
-	/** Called under the branch guard. */
+	/**
+	 * What one SERIALIZABLE reader of a transaction's branch observed. A transaction opens a reader for every pattern
+	 * it evaluates, so a reader must be cheap: it collects its patterns here and, when it closes, adds them to the
+	 * newest generation the branch already holds. Routing them through a sink of its own instead costs a changeset per
+	 * reader, a copy of it when it is flushed, and a merge of that copy into its predecessor once the reader has
+	 * released it.
+	 * <p>
+	 * Observations carry no statements, so they change nothing a reader of that generation can see, and their order
+	 * relative to the branch's writes does not matter: all of them are handed to the validating sink together when the
+	 * branch is prepared.
+	 */
+	private final class ReaderObservations implements SailSink {
+		private final IsolationLevel level;
+		private Set<Changeset.SimpleStatementPattern> observed;
+
+		private ReaderObservations(IsolationLevel level) {
+			this.level = level;
+		}
+
+		@Override
+		public synchronized void observe(Resource subj, IRI pred, Value obj, Resource... contexts) {
+			if (contexts == null) {
+				add(new Changeset.SimpleStatementPattern(subj, pred, obj, null, false));
+			} else if (contexts.length == 0) {
+				add(new Changeset.SimpleStatementPattern(subj, pred, obj, null, true));
+			} else {
+				for (Resource context : contexts) {
+					add(new Changeset.SimpleStatementPattern(subj, pred, obj, context, false));
+				}
+			}
+		}
+
+		@Override
+		public synchronized void observe(Resource subj, IRI pred, Value obj, Resource context) {
+			add(new Changeset.SimpleStatementPattern(subj, pred, obj, context, false));
+		}
+
+		@Override
+		public synchronized void observeAll(Set<Changeset.SimpleStatementPattern> patterns) {
+			for (Changeset.SimpleStatementPattern pattern : patterns) {
+				add(pattern);
+			}
+		}
+
+		private void add(Changeset.SimpleStatementPattern pattern) {
+			if (observed == null) {
+				observed = new HashSet<>(4);
+			}
+			observed.add(pattern);
+		}
+
+		@Override
+		public void flush() throws SailException {
+			Set<Changeset.SimpleStatementPattern> patterns;
+			synchronized (this) {
+				patterns = observed;
+				observed = null;
+			}
+			if (patterns != null) {
+				publishObservations(level, patterns);
+			}
+		}
+
+		/** A reader that is abandoned never reaches {@link #flush()}, and its observations are dropped here. */
+		@Override
+		public synchronized void close() {
+			observed = null;
+		}
+
+		@Override
+		public void prepare() {
+			throw new UnsupportedOperationException("Reader observations are validated by the branch");
+		}
+
+		@Override
+		public void setNamespace(String prefix, String name) {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+
+		@Override
+		public void removeNamespace(String prefix) {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+
+		@Override
+		public void clearNamespaces() {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+
+		@Override
+		public void clear(Resource... contexts) {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+
+		@Override
+		public void approve(Resource subj, IRI pred, Value obj, Resource ctx) {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+
+		@Override
+		public void deprecate(Statement statement) {
+			throw new UnsupportedOperationException("A reader does not write");
+		}
+	}
+
+	/** Adds a closed reader's observations to the newest generation, or starts the first generation with them. */
+	private void publishObservations(IsolationLevel level, Set<Changeset.SimpleStatementPattern> patterns) {
+		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
+			semaphore.lock();
+			try {
+				Changeset newest = changes.peekLast();
+				if (newest == null) {
+					newest = new Changeset() {
+						@Override
+						public void flush() {
+							throw new UnsupportedOperationException();
+						}
+
+						@Override
+						public Model createEmptyModel() {
+							return modelFactory.createEmptyModel();
+						}
+					};
+					newest.setSinkIsolationLevel(level);
+					changes.add(newest);
+				}
+				newest.observeAll(patterns);
+			} finally {
+				semaphore.unlock();
+			}
+		}
+	}
+
+	/** Removes one borrower's entry for this lease; called under the branch guard. */
+	private void forgetBorrower(SnapshotLease lease) {
+		for (int i = observerSnapshots.size() - 1; i >= 0; i--) {
+			if (observerSnapshots.get(i) == lease) {
+				observerSnapshots.remove(i);
+				return;
+			}
+		}
+	}
+
+	/**
+	 * The generations a new reader has to look through; called under the branch guard. A generation that holds nothing
+	 * but observations, which is all a transaction that only reads ever has, shows a reader nothing: leaving it out
+	 * saves the reader a view of it and, when no generation is left, the whole overlay.
+	 */
 	private List<Changeset> datasetChanges() {
-		return List.copyOf(changes);
+		int size = changes.size();
+		if (size == 0) {
+			return List.of();
+		}
+		if (size == 1) {
+			Changeset only = changes.peekFirst();
+			return only.hasWriteChanges() ? List.of(only) : List.of();
+		}
+		List<Changeset> visible = new ArrayList<>(size);
+		for (Changeset generation : changes) {
+			if (generation.hasWriteChanges()) {
+				visible.add(generation);
+			}
+		}
+		return visible;
 	}
 
 	private boolean isSnapshotUsable(SnapshotLease snapshot, IsolationLevel level) {
@@ -1785,8 +1951,11 @@ class SailSourceBranch implements RootBranch {
 	}
 
 	void autoFlush() throws SailException {
+		if (!autoFlush) {
+			return;
+		}
 		try (SailModelCleanup.Scope cleanup = SailModelCleanup.enter()) {
-			if (!autoFlush || abandoned || abandoningDatasets.get() != 0) {
+			if (abandoned || abandoningDatasets.get() != 0) {
 				return;
 			}
 			boolean eligible = false;

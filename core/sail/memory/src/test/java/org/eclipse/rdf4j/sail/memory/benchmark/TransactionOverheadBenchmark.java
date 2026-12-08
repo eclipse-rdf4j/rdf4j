@@ -58,6 +58,7 @@ public class TransactionOverheadBenchmark {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 	private static final int SUBJECTS = 1000;
 	private static final int VALUES = 1024;
+	private static final int PATTERNS = 128;
 	private static final IRI P = VF.createIRI("urn:bench:p");
 
 	@Param({ "SNAPSHOT", "SERIALIZABLE" })
@@ -110,6 +111,17 @@ public class TransactionOverheadBenchmark {
 		int i = next++ % SUBJECTS;
 		connection.begin(level);
 		read(i, blackhole);
+		connection.commit();
+	}
+
+	/** One transaction that reads through many patterns, each matching a single statement. */
+	@Benchmark
+	public void readManyPatterns(Blackhole blackhole) {
+		int i = next++ % SUBJECTS;
+		connection.begin(level);
+		for (int k = 0; k < PATTERNS; k++) {
+			read((i + k) % SUBJECTS, blackhole);
+		}
 		connection.commit();
 	}
 
