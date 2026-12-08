@@ -938,7 +938,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// ------------------------------------------------------------------
 
 	private void considerCompaction() {
-		if (compactionInFlight || foldRetryScheduled || buildInFlight || closed || suspended) {
+		if (compactionInFlight || buildInFlight || closed || suspended) {
 			return;
 		}
 		AdjacencyState<B, O> state = published.get();
@@ -950,7 +950,9 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			return;
 		}
 		AdjacencyCompactionPlan plan;
-		if (foldRequested) {
+		if (foldRetryScheduled) {
+			plan = policy.selectRangeFallback(state.base(), state.overlays(), ops);
+		} else if (foldRequested) {
 			int count = ops.generationCount(state.overlays());
 			plan = AdjacencyCompactionPlan
 					.fold(foldRequestedPrefix <= 0 ? count : Math.min(foldRequestedPrefix, count));
@@ -958,14 +960,14 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			plan = policy.select(state.base(), state.overlays(), ops);
 		}
 		compactionRequested = false;
-		if (plan.type() == AdjacencyCompactionPlan.Type.NONE) {
+		if (plan.type() == AdjacencyCompactionPlan.Type.NONE
+				|| (foldRetryScheduled && plan.type() != AdjacencyCompactionPlan.Type.RANGE)) {
 			return;
 		}
 		if (!state.tryRetain()) {
 			return;
 		}
 		int retryPrefix = foldRequested ? foldRequestedPrefix : 0;
-		foldRequested = false;
 		compactionInFlight = true;
 		B base = state.base();
 		O overlays = state.overlays();
@@ -973,6 +975,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 			workers.submit(() -> ops.merge(base, overlays, plan.from(), plan.toInclusive()),
 					outcome -> enqueue(() -> onMerged(plan, state, outcome)));
 		} else {
+			foldRequested = false;
 			workers.submit(() -> ops.fold(base, overlays, plan.prefixCount()),
 					outcome -> enqueue(() -> onFolded(plan, state, retryPrefix, outcome)));
 		}
@@ -1003,6 +1006,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				}
 			} else {
 				logger.warn("Adjacency range merge {} failed; the index keeps serving", plan, outcome.failure());
+			}
+			// A fold retry may have become due while this merge owned the slot. Only retry that pending fold;
+			// selecting another range here while backoff remains would spin on a refused merge.
+			if (foldRequested && !foldRetryScheduled && !rebuildRequested) {
+				considerCompaction();
 			}
 			return;
 		}
@@ -1037,6 +1045,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				logger.warn("Adjacency base fold {} failed; the index keeps serving", plan, outcome.failure());
 			}
 			scheduleFoldRetry(retryPrefix);
+			// Existing generations may already form an affordable range; do not depend on another publication.
+			considerCompaction();
 			return;
 		}
 		if (prepareInFlight >= 0 && !closed && prefixUnchanged(premise, published.get(), plan.prefixCount())) {

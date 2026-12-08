@@ -141,6 +141,184 @@ class AdjacencyApplierEagerFoldTest {
 	}
 
 	@Test
+	void refusedFoldMergesExistingBacklogDuringBackoff() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			assertThat(fixture.workers.pending()).as("the existing backlog needs no additional commit to merge")
+					.isEqualTo(1);
+			assertThat(fixture.scheduler.hasTimers()).isTrue();
+
+			fixture.completeWorker();
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(4L);
+			assertThat(fixture.applier.state().base().revision).isZero();
+			assertThat(fixture.ops.foldedThrough).as("a range merge must not bypass the fold delay")
+					.containsExactly(1L);
+			assertThat(fixture.workers.pending()).isZero();
+
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.applier.state().overlays()).isNull();
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L, 4L);
+		}
+	}
+
+	@Test
+	void newDeltasCanFillARangeWhileFoldsBackOff() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			fixture.commit();
+			fixture.completeWorker();
+			fixture.commit();
+			fixture.commit();
+			assertThat(fixture.workers.pending()).as("a partial tier waits for more generations").isZero();
+			fixture.commit();
+			assertThat(fixture.workers.pending()).as("published deltas may merge during fold backoff").isEqualTo(1);
+
+			fixture.completeWorker();
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(4L);
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L);
+			assertThat(fixture.workers.pending()).isZero();
+			assertThat(fixture.scheduler.hasTimers()).isTrue();
+		}
+	}
+
+	@Test
+	void expiredFoldRetryWaitsForRunningRangeFallback() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.pending()).as("the range merge still owns the only compaction slot")
+					.isEqualTo(1);
+
+			fixture.completeWorker();
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.workers.pending()).as("the elapsed retry follows the completed range merge")
+					.isEqualTo(1);
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.applier.state().overlays()).isNull();
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L, 4L);
+			assertThat(fixture.workers.pending()).isZero();
+		}
+	}
+
+	@Test
+	void expiredFoldRetryIsNotStrandedByAFailedRangeFallback() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			fixture.ops.mergeRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(1L, 2L, 3L, 4L);
+			assertThat(fixture.workers.pending()).as("failed fallback must hand the slot to the elapsed fold retry")
+					.isEqualTo(1);
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.applier.state().overlays()).isNull();
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L, 4L);
+			assertThat(fixture.workers.pending()).isZero();
+		}
+	}
+
+	@Test
+	void refusedRangeFallbackWaitsForTheFoldTimerWithoutSpinning() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			fixture.ops.mergeRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			fixture.completeWorker();
+
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.workers.pending()).as("a refused range must not immediately resubmit itself").isZero();
+			assertThat(fixture.scheduler.hasTimers()).isTrue();
+			assertThat(fixture.scheduler.drain()).isZero();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.applier.state().overlays()).isNull();
+		}
+	}
+
+	@Test
+	void refusedRangeFallbackStillEscalatesToRebuildUnderCountPressure() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			fixture.ops.mergeRefusals = 1;
+			fixture.ops.rebuildAfterGenerationCount = 4;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.completeWorker();
+			fixture.completeWorker();
+
+			assertThat(fixture.applier.buildInFlight()).as("range refusal keeps the existing rebuild escape path")
+					.isTrue();
+			assertThat(fixture.workers.pending()).isEqualTo(1);
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.applier.state().overlays()).isNull();
+			assertThat(fixture.ops.mergedThrough).containsExactly(4L);
+			assertThat(fixture.ops.foldedThrough).containsExactly(1L);
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			assertThat(fixture.workers.pending()).as("the rebuilt base already satisfies the delayed fold request")
+					.isZero();
+		}
+	}
+
+	@Test
+	void rangeFallbackPreservesANewerExplicitFoldPrefix() {
+		try (Fixture fixture = new Fixture(true)) {
+			fixture.ops.foldRefusals = 1;
+			for (int i = 0; i < 4; i++) {
+				fixture.commit();
+			}
+			fixture.applier.requestFold(1);
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			fixture.commit();
+			fixture.commit();
+			assertThat(fixture.scheduler.fireTimer()).isTrue();
+			fixture.scheduler.drain();
+			fixture.completeWorker();
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(4L, 5L, 6L);
+
+			fixture.completeWorker();
+			assertThat(fixture.ops.foldedThrough).as("merging must not consume the newer one-generation request")
+					.containsExactly(1L, 4L);
+			assertThat(fixture.applier.state().base().revision).isEqualTo(4);
+			assertThat(fixture.visibleGenerationRevisions()).containsExactly(5L, 6L);
+			fixture.completeWorker();
+			assertThat(fixture.applier.state().base().revision).isEqualTo(6);
+			assertThat(fixture.applier.state().overlays()).isNull();
+		}
+	}
+
+	@Test
 	void closingReleasesADeferredFoldAndItsPreparationPremise() {
 		try (Fixture fixture = new Fixture()) {
 			fixture.commit();
@@ -225,11 +403,28 @@ class AdjacencyApplierEagerFoldTest {
 		final DirectWorkerPool workers = new DirectWorkerPool();
 		final SteppingApplierScheduler scheduler = new SteppingApplierScheduler();
 		final ModelOps ops = new ModelOps(log);
-		final AdjacencyApplier<Base, Overlays, Generation> applier = new AdjacencyApplier<>(log, ops,
-				(base, overlays, index) -> AdjacencyCompactionPlan.fold(index.generationCount(overlays)), workers,
-				scheduler, Long.MAX_VALUE, 25);
+		final AdjacencyApplier<Base, Overlays, Generation> applier;
 
 		Fixture() {
+			this(false);
+		}
+
+		Fixture(boolean rangeFallback) {
+			AdjacencyCompactionPolicy<Base, Overlays, Generation> policy = new AdjacencyCompactionPolicy<>() {
+				@Override
+				public AdjacencyCompactionPlan select(Base base, Overlays overlays,
+						AdjacencyIndexOps<Base, Overlays, Generation> index) {
+					return AdjacencyCompactionPlan.fold(index.generationCount(overlays));
+				}
+
+				@Override
+				public AdjacencyCompactionPlan selectRangeFallback(Base base, Overlays overlays,
+						AdjacencyIndexOps<Base, Overlays, Generation> index) {
+					return rangeFallback && index.generationCount(overlays) >= 4 ? AdjacencyCompactionPlan.range(0, 3)
+							: AdjacencyCompactionPlan.none();
+				}
+			};
+			applier = new AdjacencyApplier<>(log, ops, policy, workers, scheduler, Long.MAX_VALUE, 25);
 			applier.start();
 			applier.requestRebuild();
 			scheduler.drain();
@@ -315,9 +510,12 @@ class AdjacencyApplierEagerFoldTest {
 		final List<Long> preparedRevisions = new ArrayList<>();
 		final List<Long> discardedRevisions = new ArrayList<>();
 		final List<Long> foldedThrough = new ArrayList<>();
+		final List<Long> mergedThrough = new ArrayList<>();
 		boolean inlinePrepares = true;
 		boolean fitsSecondBase = true;
 		int foldRefusals;
+		int mergeRefusals;
+		int rebuildAfterGenerationCount = Integer.MAX_VALUE;
 
 		ModelOps(AdjacencyCommitLog log) {
 			this.log = log;
@@ -375,12 +573,26 @@ class AdjacencyApplierEagerFoldTest {
 
 		@Override
 		public Generation merge(Base base, Overlays overlays, int from, int toInclusive) {
-			throw new AssertionError("the eager-fold policy does not select a range merge");
+			long revision = generationRevisionAt(overlays, toInclusive);
+			mergedThrough.add(revision);
+			if (mergeRefusals > 0) {
+				mergeRefusals--;
+				throw new LmdbAdjacencyMemoryRefusedException("controlled range refusal");
+			}
+			return new Generation(revision);
 		}
 
 		@Override
 		public Overlays replaceRange(Overlays overlays, int from, int toInclusive, Generation merged) {
-			throw new AssertionError("the eager-fold policy does not select a range merge");
+			List<Generation> generations = new ArrayList<>(overlays.generations.subList(0, from));
+			generations.add(merged);
+			generations.addAll(overlays.generations.subList(toInclusive + 1, overlays.generations.size()));
+			return new Overlays(List.copyOf(generations));
+		}
+
+		@Override
+		public boolean rebuildOnRefusedCompaction(Overlays overlays) {
+			return generationCount(overlays) >= rebuildAfterGenerationCount;
 		}
 
 		@Override

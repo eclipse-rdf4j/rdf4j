@@ -1047,7 +1047,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	 * Fold every available generation after publication. The applier owns one compaction slot, so commits that arrive
 	 * during a fold accumulate into the next fold instead of enqueueing work each. A completed fold immediately
 	 * reconsiders the remaining suffix; an isolated small commit therefore recovers base metadata without another
-	 * write.
+	 * write. While a refused fold waits to retry, tiered range merges can reclaim superseded generations with a much
+	 * smaller output reservation.
 	 */
 	private final class CompactionPolicy
 			implements AdjacencyCompactionPolicy<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> {
@@ -1067,6 +1068,17 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					catalog.hasSourceCapacityFor(1), !catalog.hasSourceCapacityFor(2), workspaceRegionBytes,
 					base.retainedBytes(), LmdbAdjacencyTieredCompactionPolicy.shouldFoldForShape(
 							overlays.liveLogicalBytes(), base.incidenceCount()));
+		}
+
+		@Override
+		public AdjacencyCompactionPlan selectRangeFallback(LmdbInMemoryAdjacencyIndex base,
+				LmdbAdjacencyOverlaySet overlays,
+				AdjacencyIndexOps<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> ops) {
+			if (overlays.generationCount() >= 2 && base.arenaCatalog().hasSourceCapacityFor(1)
+					&& LmdbAdjacencyTieredCompactionPolicy.select(overlays, options.maxDeltaGenerations(), candidate)) {
+				return AdjacencyCompactionPlan.range(candidate.fromInclusive(), candidate.toExclusive() - 1);
+			}
+			return AdjacencyCompactionPlan.none();
 		}
 	}
 
