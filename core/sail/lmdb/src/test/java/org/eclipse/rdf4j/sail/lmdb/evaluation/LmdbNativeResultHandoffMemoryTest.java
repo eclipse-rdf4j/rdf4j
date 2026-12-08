@@ -82,7 +82,8 @@ class LmdbNativeResultHandoffMemoryTest {
 				for (boolean limited : new boolean[] { false, true }) {
 					var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
 					LmdbNativeHashJoin.queryMemoryOverride = memory;
-					var query = (SailTupleQuery) connection.prepareTupleQuery(limited ? aggregate + " LIMIT 1" : aggregate);
+					var query = (SailTupleQuery) connection
+							.prepareTupleQuery(limited ? aggregate + " LIMIT 1" : aggregate);
 					query.setForcedLmdbExecutionStrategy("parallelAggregation");
 					try (var rows = query.evaluate()) {
 						assertThat(rows.hasNext()).isTrue();
