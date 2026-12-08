@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -142,6 +143,10 @@ class LmdbDirectAdjacencyEagerFoldQueryTest {
 			long committedRevision = backing.getTripleStore().getDataRevision();
 
 			// A barrier only: no requestFold, requestCompaction or rebuild is allowed after the tested commit.
+			// An asynchronous commit can return before the applier starts work, when compaction is still idle.
+			assertThat(direct.awaitHeadAppliedForTest(30, TimeUnit.SECONDS))
+					.as("revision %s must be applied before its automatic fold can settle", committedRevision)
+					.isTrue();
 			direct.awaitCompactionForTest();
 			LmdbAdjacencyPublishedState current = direct.publishedStateForTest();
 			assertThat(current.appliedRevision()).isEqualTo(committedRevision);
