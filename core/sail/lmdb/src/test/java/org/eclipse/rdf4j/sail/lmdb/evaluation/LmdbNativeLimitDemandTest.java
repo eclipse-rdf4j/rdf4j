@@ -23,10 +23,12 @@ import static org.mockito.Mockito.when;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
@@ -59,6 +61,9 @@ class LmdbNativeLimitDemandTest {
 			GROUP BY ?s
 			""";
 	private static final String AGGREGATE_EVENT = "org.eclipse.rdf4j.lmdb.NativeAggregateExecution";
+	private static final int ORDER_FIXTURE_ROWS = 8192;
+	private static final int TIED_PREFIX_ROWS = 512;
+	private static final Pattern SCANNED_ROWS = Pattern.compile("(?m)^\\h+rowsScannedActual: (\\d+)\\h*$");
 
 	@Test
 	void plainLimitChoosesACompletedGroupProducer(@TempDir Path directory) throws Exception {
@@ -301,6 +306,98 @@ class LmdbNativeLimitDemandTest {
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	@Test
+	void exactOrderStopsAtTheRequestedPrefix(@TempDir Path directory) {
+		var repository = orderedFixture(directory);
+		try (var connection = repository.getConnection()) {
+			String query = "SELECT ?key WHERE { ?s <urn:unique> ?key } ORDER BY ?key LIMIT 3";
+			assertThat(results(connection, query)).extracting(row -> ((Literal) row.getValue("key")).intValue())
+					.containsExactly(0, 1, 2);
+
+			String plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("nativeExecutionPath=orderedValuePrefix");
+			assertThat(scannedRows(plan)).isEqualTo(3L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void secondaryOrderCompletesOnlyTheLeadingTie(@TempDir Path directory) {
+		var repository = orderedFixture(directory);
+		try (var connection = repository.getConnection()) {
+			String query = "SELECT ?key ?tie WHERE { ?tie <urn:key> ?key } ORDER BY ?key ?tie LIMIT 3";
+			var prefix = results(connection, query);
+			assertThat(prefix).extracting(row -> ((Literal) row.getValue("key")).intValue()).containsExactly(0, 0, 0);
+			assertThat(prefix).extracting(row -> row.getValue("tie").stringValue())
+					.containsExactly(orderedSubject(0), orderedSubject(1), orderedSubject(2));
+
+			String plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(plan).contains("nativeExecutionPath=orderedValuePrefix");
+			assertThat(scannedRows(plan)).as("the complete tied prefix and one lookahead")
+					.isEqualTo(TIED_PREFIX_ROWS + 1L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void projectedDistinctKeepsPullingPastDuplicateInputs(@TempDir Path directory) {
+		var repository = orderedFixture(directory);
+		try (var connection = repository.getConnection()) {
+			// The range drives the scan from key zero and leaves thousands of qualifying rows beyond the second key.
+			String query = """
+					SELECT DISTINCT ?projected WHERE {
+					  ?s <urn:key> ?k
+					  FILTER(?k <= 4096)
+					  BIND(?k AS ?projected)
+					} LIMIT 2
+					""";
+			assertThat(results(connection, query)).extracting(row -> ((Literal) row.getValue("projected")).intValue())
+					.hasSize(2)
+					.doesNotHaveDuplicates()
+					.allSatisfy(key -> assertThat(key).isBetween(0, 4096));
+
+			String plan = connection.prepareTupleQuery(query).explain(Explanation.Level.Telemetry).toString();
+			assertThat(scannedRows(plan)).as("the repeated key and the batch that supplies the second distinct key")
+					.isEqualTo(TIED_PREFIX_ROWS + 2L);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private static long scannedRows(String plan) {
+		return SCANNED_ROWS.matcher(plan).results().mapToLong(match -> Long.parseLong(match.group(1))).sum();
+	}
+
+	private static SailRepository orderedFixture(Path directory) {
+		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+				new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(true)));
+		repository.init();
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var key = vf.createIRI("urn:key");
+			var unique = vf.createIRI("urn:unique");
+			connection.begin();
+			// Assign the physical subject IDs in reverse lexical order so the tied scan must sort the whole run.
+			for (int index = ORDER_FIXTURE_ROWS - 1; index >= 0; index--) {
+				var subject = vf.createIRI(orderedSubject(index));
+				connection.add(subject, key, vf.createLiteral(Math.max(0, index - TIED_PREFIX_ROWS + 1)));
+				connection.add(subject, unique, vf.createLiteral(index));
+			}
+			connection.commit();
+			return repository;
+		} catch (RuntimeException | Error failure) {
+			repository.shutDown();
+			throw failure;
+		}
+	}
+
+	private static String orderedSubject(int index) {
+		return String.format(Locale.ROOT, "urn:tie:%05d", index);
 	}
 
 	@Test
