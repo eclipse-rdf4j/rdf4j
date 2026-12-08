@@ -109,6 +109,77 @@ class LmdbNativeLimitDemandTest {
 	}
 
 	@Test
+	void groupedAskPlansForItsImplicitWitness(@TempDir Path directory) {
+		var repository = fixture(directory, 4096);
+		String body = "ASK WHERE { ?s a <urn:Type> . ?s ?p ?o } GROUP BY ?s ";
+		try (var connection = repository.getConnection()) {
+			var witness = connection.prepareBooleanQuery(body + "HAVING (COUNT(*) = 4)");
+			assertThat(witness.evaluate()).isTrue();
+			long reads = groupRows(witness.explain(Explanation.Level.Telemetry).toGenericPlanNode());
+			assertThat(reads).as("rows pulled to find the first complete qualifying group").isBetween(4L, 40L);
+
+			var absent = connection.prepareBooleanQuery(body + "HAVING (COUNT(*) = 5)");
+			assertThat(absent.evaluate()).isFalse();
+			assertThat(groupRows(absent.explain(Explanation.Level.Telemetry).toGenericPlanNode()))
+					.as("a missing witness requires all groups")
+					.isEqualTo(3L * 4096 + 4096 / 11);
+			var zero = connection.prepareBooleanQuery(body + "LIMIT 0");
+			assertThat(zero.evaluate()).isFalse();
+			assertThat(groupRows(zero.explain(Explanation.Level.Telemetry).toGenericPlanNode())).isZero();
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void constructPlansForMappingsBeforeTemplateExpansion(@TempDir Path directory) {
+		var repository = fixture(directory, 32_768);
+		try (var connection = repository.getConnection()) {
+			String body = "CONSTRUCT { ?s <urn:count> ?n ; <urn:copy> ?n } WHERE { { "
+					+ GROUPED + " } } ";
+			for (int limit : new int[] { 1, 10_000 }) {
+				var query = connection.prepareGraphQuery(body + "LIMIT " + limit);
+				try (var rows = query.evaluate()) {
+					var statements = rows.stream().toList();
+					assertThat(statements).hasSize(2 * limit);
+					assertThat(statements.stream().map(statement -> statement.getSubject()).distinct())
+							.hasSize(limit);
+				}
+				var plan = query.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(groupRows(plan)).isBetween(3L * limit + 1, 4L * limit + 1);
+				assertThat(sumMetric(plan, "nativeGroupRowDemandActual"))
+						.as("the selected group cursor opens for the mapping cap")
+						.isEqualTo(limit);
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void constructKeepsItsSliceBeforeDroppingInvalidTriples(@TempDir Path directory) {
+		var repository = fixture(directory, 1);
+		try (var connection = repository.getConnection()) {
+			String body = """
+					CONSTRUCT { ?s <urn:a> ?x ; <urn:b> ?y } WHERE {
+					  VALUES (?rank ?s ?x ?y) {
+					    (0 UNDEF UNDEF UNDEF)
+					    (1 <urn:one> 1 UNDEF)
+					    (2 <urn:two> 2 3)
+					  }
+					} ORDER BY ?rank
+					""";
+			for (int offset = 0; offset < 3; offset++) {
+				try (var rows = connection.prepareGraphQuery(body + "OFFSET " + offset + " LIMIT 1").evaluate()) {
+					assertThat(rows.stream()).hasSize(offset);
+				}
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
 	void workedPrefixDoesNotGrowWithTheTail(@TempDir Path directory) {
 		var small = fixture(directory.resolve("small"), 256);
 		var large = fixture(directory.resolve("large"), 4096);
@@ -320,11 +391,15 @@ class LmdbNativeLimitDemandTest {
 	}
 
 	private static long groupRows(GenericPlanNode plan) {
-		var actual = plan.getLongMetricActual("nativeGroupInputRowsActual");
+		return sumMetric(plan, "nativeGroupInputRowsActual");
+	}
+
+	private static long sumMetric(GenericPlanNode plan, String metric) {
+		var actual = plan.getLongMetricActual(metric);
 		long rows = actual == null ? 0L : actual;
 		if (plan.getPlans() != null) {
 			for (GenericPlanNode child : plan.getPlans()) {
-				rows += groupRows(child);
+				rows += sumMetric(child, metric);
 			}
 		}
 		return rows;

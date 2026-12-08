@@ -189,6 +189,15 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		return aggregate == null ? null : new NativeBindingSetProjectionStep(aggregate.step, projection);
 	}
 
+	/** A modifier can consume a complete group directly, including when a boolean query has no projection. */
+	QueryEvaluationStep compileAggregateModifierInput(TupleExpr node) {
+		if (node instanceof Projection) {
+			return compileAggregateRoot(node);
+		}
+		AggregateRootStack aggregate = compileAggregateRootStack(node);
+		return aggregate == null ? null : aggregate.step;
+	}
+
 	/**
 	 * Composes the parser's complete post-group stack in algebra order. HAVING aggregates introduce an Extension below
 	 * the Filter, while projected aggregates introduce another Extension above it, so legal roots are not limited to

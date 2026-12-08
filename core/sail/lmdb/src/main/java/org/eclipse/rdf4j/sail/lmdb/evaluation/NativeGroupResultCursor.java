@@ -470,6 +470,10 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			prefixSlots = plan.prefixSlots();
 			prefixValues = prefixSlots == null ? null : new long[prefixSlots.length];
 			row.demand = demand;
+			if (measureInput && demand.bounded()) {
+				LmdbNativeExplain.setRuntimeMetric(iteration.explainTarget, "nativeGroupRowDemandActual",
+						demand.rows());
+			}
 			input = openInput(plan);
 			LmdbNativeExplain.recordExecutionPath(iteration.explainTarget, plan.tag());
 			return;

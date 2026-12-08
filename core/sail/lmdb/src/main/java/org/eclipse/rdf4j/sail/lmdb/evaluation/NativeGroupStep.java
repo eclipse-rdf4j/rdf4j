@@ -258,9 +258,9 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			try {
 				return diagnostic == null
 						? new NativeGroupResultCursor(null, iteration, evaluation.executionContext(), closeContext,
-								fixedPlan, true, observedColumns)
+								fixedPlan, true, observedColumns, demand)
 						: diagnostic.open(() -> new NativeGroupResultCursor(null, iteration,
-								evaluation.executionContext(), closeContext, fixedPlan, true, observedColumns));
+								evaluation.executionContext(), closeContext, fixedPlan, true, observedColumns, demand));
 			} catch (IOException failure) {
 				throw new QueryEvaluationException(failure);
 			}

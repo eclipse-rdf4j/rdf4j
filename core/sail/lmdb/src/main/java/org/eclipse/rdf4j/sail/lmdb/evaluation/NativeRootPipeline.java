@@ -114,7 +114,7 @@ final class NativeRootPipeline {
 		planner.rootEvaluationScoped = rootEvaluationScoped;
 		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
 				: null;
-		QueryEvaluationStep step = planner.compileAggregateRoot(node);
+		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
 		if (step == null) {
 			step = planner.compileMultiProjectionRoot(node);
 		}
