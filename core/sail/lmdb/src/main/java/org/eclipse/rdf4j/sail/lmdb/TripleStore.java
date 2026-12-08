@@ -933,6 +933,13 @@ class TripleStore implements Closeable {
 		return indexSpecs;
 	}
 
+	/** Repository data directory used to identify background adjacency logs. */
+	String repositoryId() {
+		File repositoryDir = properties.propertiesFile == null ? dir
+				: properties.propertiesFile.getAbsoluteFile().getParentFile();
+		return repositoryDir.getAbsolutePath();
+	}
+
 	TxnManager getTxnManager() {
 		return txnManager;
 	}

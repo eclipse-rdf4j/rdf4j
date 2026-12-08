@@ -180,7 +180,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		this.storeTxnStarted = storeTxnStarted;
 		this.storeTxnDirty = storeTxnDirty;
 		this.options = options;
-		this.account = new LmdbAdjacencyMemoryAccount(options.effectiveMaxBytes());
+		this.account = new LmdbAdjacencyMemoryAccount(options.effectiveMaxBytes(), tripleStore.repositoryId());
 		long region = LmdbAdjacencyArena.MAX_REGION_BYTES;
 		while (region > (1L << 20) && region * 4 > options.effectiveMaxBytes()) {
 			region >>>= 1;
@@ -1331,8 +1331,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 					// triples that use it, so every selected predicate with rows in this snapshot resolves.
 					LmdbAdjacencyCoverage coverage = resolveCoverage();
 					account.beginProgressLogging();
-					logger.info("Creating in-memory adjacency structures: format=paged-csf, snapshotRevision={}, {}",
-							baseRevision, account.memoryUsageSummary());
+					logger.info("Creating in-memory adjacency structures: repository={}, format=paged-csf, "
+							+ "snapshotRevision={}, {}", account.repositoryId(), baseRevision,
+							account.memoryUsageSummary());
 					index = LmdbPagedCsfBaseBuilder.build(sourceFamily, coverage, account, baseArenaRegionBytes,
 							workspaceRegionBytes, options.buildThreads(), metrics, nodePredicateOptions(),
 							valueStore == null ? ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE
@@ -1389,8 +1390,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			}
 			metrics.recordBuildCompleted();
 			logger.info(
-					"Built in-memory adjacency structures: format=paged-csf, snapshotRevision={}, replayedThrough={}, {}",
-					baseRevision, applied, account.memoryUsageSummary());
+					"Built in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+							+ "replayedThrough={}, {}",
+					account.repositoryId(), baseRevision, applied, account.memoryUsageSummary());
 			return new Candidate<>(index, overlays, baseRevision, applied);
 		}
 
@@ -1834,8 +1836,10 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				// a freshly built base supersedes any corrupt projection, so this capability comes back
 				nodePredicateInconsistent.set(false);
 				awaitStartupBuild = false;
-				logger.info("Published in-memory adjacency structures: format=paged-csf, snapshotRevision={}, "
-						+ "appliedRevision={}, {}", base.baseRevision(), next.appliedRevision(),
+				logger.info(
+						"Published in-memory adjacency structures: repository={}, format=paged-csf, snapshotRevision={}, "
+								+ "appliedRevision={}, {}",
+						account.repositoryId(), base.baseRevision(), next.appliedRevision(),
 						account.memoryUsageSummary());
 			}
 		}
