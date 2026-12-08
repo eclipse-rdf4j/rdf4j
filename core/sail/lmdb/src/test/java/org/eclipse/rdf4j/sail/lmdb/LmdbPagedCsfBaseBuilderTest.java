@@ -32,9 +32,9 @@ class LmdbPagedCsfBaseBuilderTest {
 		assertThat(account.totalChargedBytes()).isZero();
 	}
 
-	/** The encoded staging buffer shrinks with the available budget while preserving the completed adjacency. */
+	/** A small source needs only the minimum stage, regardless of how much optional memory is available. */
 	@Test
-	void reducesStagingForATighterMemoryBudget() throws IOException {
+	void smallSourceUsesMinimumStagingEvenWithAmpleMemory() throws IOException {
 		LmdbAdjacencyMemoryAccount measuring = new LmdbAdjacencyMemoryAccount(1L << 30);
 		measuring.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
 		long measuredHighWater;
@@ -48,7 +48,7 @@ class LmdbPagedCsfBaseBuilderTest {
 		}
 		assertThat(measuring.totalChargedBytes()).isZero();
 
-		LmdbAdjacencyMemoryAccount tighter = new LmdbAdjacencyMemoryAccount(measuredHighWater - 1);
+		LmdbAdjacencyMemoryAccount tighter = new LmdbAdjacencyMemoryAccount(measuredHighWater + (1L << 20));
 		tighter.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
 		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new SyntheticScanner(),
 				LmdbAdjacencyCoverage.full(), tighter, 1L << 20, 1L << 16)) {
@@ -56,7 +56,7 @@ class LmdbPagedCsfBaseBuilderTest {
 			assertThat(base.statementCount()).isEqualTo(4);
 			assertThat(base.incidenceCount()).isEqualTo(8);
 			assertThat(tighter.highWaterBytes()).isLessThanOrEqualTo(tighter.maxBytes());
-			assertThat(tighter.highWaterBytes()).isLessThan(measuredHighWater);
+			assertThat(tighter.highWaterBytes()).isEqualTo(measuredHighWater);
 		}
 		assertThat(tighter.totalChargedBytes()).isZero();
 	}

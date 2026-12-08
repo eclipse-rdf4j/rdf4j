@@ -294,6 +294,41 @@ class ImmutablePagedQuadCsfStreamingTest {
 	}
 
 	@Test
+	void optionalStageRefusalPreservesPagesAndOrdering() {
+		int predicates = 4;
+		int rows = 16_384;
+		var range = new ImmutablePagedQuadCsfIndex.StreamingRange((long) predicates * rows, true, -1, 0);
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		int pageCount;
+		int shardCount;
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE,
+				(bytes, seal, remaining) -> null, range)) {
+			feedInterleavedRows(builder, predicates, rows);
+			try (var index = builder.finishIndex()) {
+				pageCount = index.pageCount();
+				shardCount = index.shardCount();
+				assertInterleavedRows(index, predicates, rows);
+			}
+		}
+		assertThat(staging.live).isZero();
+		assertThat(output.live).isZero();
+		try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, STAGING_BYTES,
+				ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE,
+				(bytes, seal, remaining) -> staging.reserve(0, bytes), range)) {
+			feedInterleavedRows(builder, predicates, rows);
+			try (var index = builder.finishIndex()) {
+				assertThat(index.pageCount()).isEqualTo(pageCount);
+				assertThat(index.shardCount()).isEqualTo(predicates).isLessThan(shardCount);
+				assertInterleavedRows(index, predicates, rows);
+			}
+		}
+		assertThat(staging.live).isZero();
+		assertThat(output.live).isZero();
+	}
+
+	@Test
 	void releasesInterleavedPartitionsWhenASealedShardReservationIsRefused() {
 		TrackingBudget output = new TrackingBudget();
 		output.refuseNativeReservation = 3;

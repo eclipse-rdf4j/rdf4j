@@ -213,12 +213,43 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 	@InternalUseOnly
 	public static Builder streamingBuilder(int predicateCount, MemoryBudget outputBudget, MemoryBudget stagingBudget,
 			int stagingBytes, LiteralDatatypeLookup literalDatatypeLookup) {
+		return streamingBuilder(predicateCount, outputBudget, stagingBudget, stagingBytes, literalDatatypeLookup,
+				null, new StreamingRange(0, false, -1, 0));
+	}
+
+	/** The source's workload estimate and any proven continuation across its upper bound. */
+	@InternalUseOnly
+	public record StreamingRange(long estimatedPairs, boolean knownTail, int continuationPartition,
+			long continuationRow) {
+	}
+
+	/** Optional staging admission and packing telemetry for the LMDB base builder. */
+	@InternalUseOnly
+	@FunctionalInterface
+	public interface StreamingStagePolicy {
+		MemoryReservation tryGrow(long temporaryBytes, long sealBytes, long estimatedUnsealedBytes);
+
+		/** Inclusive allowance for the initial chunk's modeled bytes above the guaranteed minimum. */
+		default long initialGrowthAllowance() {
+			return 0;
+		}
+
+		default void recordPacking(long capacityFlushes, long admissionFlushes, long rangeFlushes,
+				long continuationSplits) {
+		}
+	}
+
+	/** Starts one ordered range with a guaranteed minimum stage and optional, independently owned chunks. */
+	@InternalUseOnly
+	public static Builder streamingBuilder(int predicateCount, MemoryBudget outputBudget, MemoryBudget minimumBudget,
+			int minimumStageBytes, LiteralDatatypeLookup literalDatatypeLookup, StreamingStagePolicy stagePolicy,
+			StreamingRange range) {
 		if (predicateCount < 0 || predicateCount > Integer.MAX_VALUE / PLANE_COUNT) {
 			throw new IllegalArgumentException("predicate count out of range: " + predicateCount);
 		}
 		Objects.requireNonNull(literalDatatypeLookup, "literalDatatypeLookup");
 		StreamingSink sink = new StreamingSink(predicateCount, Objects.requireNonNull(outputBudget, "outputBudget"),
-				Objects.requireNonNull(stagingBudget, "stagingBudget"), stagingBytes);
+				Objects.requireNonNull(minimumBudget, "minimumBudget"), minimumStageBytes, stagePolicy, range);
 		try {
 			return new Builder(predicateCount, sink, literalDatatypeLookup);
 		} catch (RuntimeException | Error failure) {
@@ -236,10 +267,31 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	private static long streamingStagingMetadataBytes(int stagingBytes) {
 		int pages = streamingStagingPageCapacity(stagingBytes);
-		// Fingerprints, partition/page sort keys, the exact plan's fingerprint copy, and sort workspace;
-		// physical page offsets and unique-row counts. All descriptors are bounded by the shared byte limit.
+		// Fingerprints, local and collected sort keys, the shard plan's fingerprint copy, and sort workspace.
+		// Also include physical offsets, unique-row counts, and chunk/list overhead.
 		return Math.addExact(4L << 10,
-				Math.addExact(4 * arrayBytes(pages, Long.BYTES), 2 * arrayBytes(pages, Integer.BYTES)));
+				Math.addExact(5 * arrayBytes(pages, Long.BYTES), 2 * arrayBytes(pages, Integer.BYTES)));
+	}
+
+	/** Upper bound for copying a full stage chunk to exact shards, including per-shard metadata. */
+	@InternalUseOnly
+	public static long modeledStreamingSealBytes(int stagingBytes) {
+		long singlePageShardOverhead = CsfShard.nativeBytesFor(1, 0) + PackedLongVector.READ_TAIL_PADDING
+				+ CsfShard.MODELED_JAVA_BYTES + 32 + arrayBytes(1, Byte.BYTES);
+		return stagingBytes + singlePageShardOverhead * streamingStagingPageCapacity(stagingBytes);
+	}
+
+	/** Partition accumulators and the two catalog-indexed reference arrays live in every range builder. */
+	@InternalUseOnly
+	public static long modeledStreamingWorkerScratchBytes(int predicateCount, int activePredicates) {
+		return MODELED_PARTITION_BUILD_SCRATCH_BYTES * activePredicates
+				+ 2L * arrayBytes((long) predicateCount * PLANE_COUNT, Long.BYTES);
+	}
+
+	/** The Java metadata floor of a fragment or final root, before it references any shards. */
+	@InternalUseOnly
+	public static long modeledStreamingRootFloorBytes(int predicateCount) {
+		return modeledRootJavaBytes(predicateCount, 0, 0, new PageShardDirectorySizing());
 	}
 
 	private static int streamingStagingPageCapacity(int stagingBytes) {
@@ -2063,6 +2115,9 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (finishedPlanes[plane]) {
 				return;
+			}
+			if (sink instanceof StreamingSink streaming) {
+				streaming.recordCompletedInput(plane, partitions);
 			}
 			for (int predicate = 0; predicate < predicateCount; predicate++) {
 				PartitionAccumulator partition = partitions[predicate * PLANE_COUNT + plane];
@@ -5793,44 +5848,149 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 	/** One encoded buffer shared by all partitions; completed shards already have their final native layout. */
 	private static final class StreamingSink implements PageSink, AutoCloseable {
+		private static final int MAX_INITIAL_STAGE_BYTES = 8 << 20;
+
 		private final int predicateCount;
 		private final MemoryBudget budget;
-		private final int stagingBytes;
+		private final MemoryBudget minimumBudget;
+		private final int minimumStageBytes;
+		private final StreamingStagePolicy stagePolicy;
+		private final StreamingRange range;
 		private final List<CsfShard>[] partitions;
-		private int[] pageOffsets;
-		private int[] uniqueRows;
-		private long[] fingerprints;
-		private long[] pageOrder;
-		private MemoryReservation stagingReservation;
-		private long stagingAddress;
+		private final List<StagingChunk> chunks = new ArrayList<>();
+		private StagingChunk currentChunk;
+		private long estimatedPairs;
 		private int stagedPages;
-		private int stagedBytes;
+		private long stagedBytes;
+		private long encodedBytes;
+		private long encodedPairs;
+		private long capacityFlushes;
+		private long admissionFlushes;
+		private long rangeFlushes;
+		private long continuationSplits;
 		private int shardCount;
+		private boolean stagingClosed;
 		private boolean transferred;
 
 		@SuppressWarnings("unchecked")
-		StreamingSink(int predicateCount, MemoryBudget budget, MemoryBudget stagingBudget, int stagingBytes) {
-			int pageCapacity = streamingStagingPageCapacity(stagingBytes);
+		StreamingSink(int predicateCount, MemoryBudget budget, MemoryBudget minimumBudget, int minimumStageBytes,
+				StreamingStagePolicy stagePolicy, StreamingRange range) {
 			this.predicateCount = predicateCount;
 			this.budget = budget;
-			this.stagingBytes = stagingBytes;
-			long nativeBytes = Math.addExact((long) stagingBytes, PackedLongVector.READ_TAIL_PADDING);
-			stagingReservation = requireReservation(
-					stagingBudget.reserve(nativeBytes, streamingStagingMetadataBytes(stagingBytes)));
-			long allocated = 0;
+			this.minimumBudget = minimumBudget;
+			this.minimumStageBytes = minimumStageBytes;
+			this.stagePolicy = stagePolicy;
+			this.range = Objects.requireNonNull(range, "range");
+			this.estimatedPairs = range.estimatedPairs;
+			streamingStagingPageCapacity(minimumStageBytes);
+			partitions = new List[predicateCount * PLANE_COUNT];
+			if (stagePolicy == null) {
+				allocateMinimum();
+			}
+		}
+
+		private void recordCompletedInput(int plane, PartitionAccumulator[] accumulators) {
+			if (stagePolicy != null && currentChunk == null) {
+				// Small ranges may finish scanning before emitting their first encoded page.
+				estimatedPairs = 0;
+				for (int partition = plane; partition < accumulators.length; partition += PLANE_COUNT) {
+					PartitionAccumulator accumulator = accumulators[partition];
+					if (accumulator != null) {
+						estimatedPairs = Math.addExact(estimatedPairs, accumulator.acceptedQuads);
+					}
+				}
+			}
+		}
+
+		private void allocateInitial(CompactCsfPageEncoder.Layout firstPage) {
+			long estimate = estimatedPairs <= 0 ? 0
+					: Math.max(firstPage.capacity, (long) Math.ceil(
+							estimatedPairs * (firstPage.capacity / (double) firstPage.quadCount)));
+			int target = estimate == 0 ? MAX_INITIAL_STAGE_BYTES
+					: (int) Math.min(MAX_INITIAL_STAGE_BYTES, estimate);
+			long minimumCharge = modeledStreamingStagingBytes(minimumStageBytes);
+			int bytes = initialCapacity(target, stagePolicy.initialGrowthAllowance(), minimumCharge);
+			if (bytes > minimumStageBytes) {
+				MemoryReservation reservation = stagePolicy.tryGrow(modeledStreamingStagingBytes(bytes) - minimumCharge,
+						modeledStreamingSealBytes(bytes) - modeledStreamingSealBytes(minimumStageBytes), estimate);
+				if (reservation != null) {
+					addChunk(bytes, reservation);
+					return;
+				}
+			}
+			allocateMinimum();
+		}
+
+		private int initialCapacity(int target, long allowance, long minimumCharge) {
+			int granularity = NativeSlabAllocator.PAGE_GRANULARITY;
+			int low = minimumStageBytes / granularity + 1;
+			int high = Math.ceilDiv(target, granularity);
+			int capacity = minimumStageBytes;
+			while (low <= high) {
+				int middle = (low + high) >>> 1;
+				int bytes = middle * granularity;
+				if (modeledStreamingStagingBytes(bytes) - minimumCharge <= allowance) {
+					capacity = bytes;
+					low = middle + 1;
+				} else {
+					high = middle - 1;
+				}
+			}
+			return capacity;
+		}
+
+		private void allocateMinimum() {
+			MemoryReservation reservation = requireReservation(minimumBudget.reserve(
+					minimumStageBytes + (long) PackedLongVector.READ_TAIL_PADDING,
+					streamingStagingMetadataBytes(minimumStageBytes)));
+			addChunk(minimumStageBytes, reservation);
+		}
+
+		private void addChunk(int bytes, MemoryReservation reservation) {
+			StagingChunk chunk = null;
 			try {
-				partitions = new List[predicateCount * PLANE_COUNT];
-				pageOffsets = new int[pageCapacity];
-				uniqueRows = new int[pageCapacity];
-				fingerprints = new long[pageCapacity];
-				pageOrder = new long[pageCapacity];
-				allocated = UnsafeAccess.allocate(nativeBytes);
+				chunk = new StagingChunk(bytes, reservation);
+				chunks.add(chunk);
+				currentChunk = chunk;
 			} catch (RuntimeException | Error failure) {
-				UnsafeAccess.free(allocated);
-				stagingReservation.close();
+				if (chunk == null) {
+					reservation.close();
+				} else {
+					chunk.close();
+				}
 				throw failure;
 			}
-			stagingAddress = allocated;
+		}
+
+		private boolean tryGrow() {
+			long estimatedRemaining = 0;
+			if (estimatedPairs > encodedPairs && encodedPairs > 0) {
+				estimatedRemaining = (long) Math.ceil(
+						(estimatedPairs - encodedPairs) * (encodedBytes / (double) encodedPairs));
+			}
+			int pageSlots = CsfShard.MAX_PAGES - stagedPages;
+			int maxUsefulBytes = pageSlots * NativeSlabAllocator.MAX_PAGE_BYTES;
+			long target = Math.min(maxUsefulBytes, currentChunk.capacity * 2L);
+			if (estimatedRemaining > 0) {
+				target = Math.min(target, estimatedRemaining);
+			}
+			int granularity = NativeSlabAllocator.PAGE_GRANULARITY;
+			int bytes = Math.max(minimumStageBytes, Math.toIntExact((target + granularity - 1) / granularity
+					* granularity));
+			// A failed large request can still leave enough space for the page that triggered growth.
+			return tryGrow(bytes, estimatedRemaining)
+					|| bytes > minimumStageBytes && tryGrow(minimumStageBytes, estimatedRemaining);
+		}
+
+		private boolean tryGrow(int bytes, long estimatedRemaining) {
+			long estimatedUnsealed = stagedBytes + Math.min(Long.MAX_VALUE - stagedBytes, estimatedRemaining);
+			MemoryReservation reservation = stagePolicy.tryGrow(modeledStreamingStagingBytes(bytes),
+					modeledStreamingSealBytes(bytes), estimatedUnsealed);
+			if (reservation == null) {
+				return false;
+			}
+			addChunk(bytes, reservation);
+			return true;
 		}
 
 		@Override
@@ -5841,27 +6001,47 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		@Override
 		public void emitMeasured(int partition, CompactCsfPageEncoder encoder, CsfPageData.View data,
 				CompactCsfPageEncoder.Layout layout, long firstRowOrdinal, int uniqueRowCount) {
-			if (stagingAddress == 0) {
+			if (stagingClosed) {
 				throw new IllegalStateException("CSF staging is closed");
 			}
-			boolean continuation = (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
-			if (stagedBytes > stagingBytes - layout.capacity || stagedPages == pageOrder.length) {
-				seal(partition, continuation);
+			if (currentChunk == null) {
+				allocateInitial(layout);
 			}
-			encoder.writeNative(data, layout, stagingAddress + stagedBytes);
-			pageOffsets[stagedPages] = stagedBytes;
-			uniqueRows[stagedPages] = uniqueRowCount;
-			fingerprints[stagedPages] = layout.fingerprint;
-			// Sort only descriptors when the shared stage fills, preserving source order within each partition.
-			pageOrder[stagedPages] = (long) partition << Integer.SIZE | stagedPages;
+			boolean continuation = (layout.flags & CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
+			if (stagedPages == CsfShard.MAX_PAGES) {
+				capacityFlushes++;
+				seal(partition, continuation, false);
+			} else if (!currentChunk.canFit(layout.capacity)) {
+				if (stagePolicy == null) {
+					capacityFlushes++;
+					seal(partition, continuation, false);
+				} else if (!tryGrow()) {
+					admissionFlushes++;
+					seal(partition, continuation, false);
+				}
+			}
+
+			int page = currentChunk.pages;
+			int handle = (chunks.size() - 1) * CsfShard.MAX_PAGES + page;
+			encoder.writeNative(data, layout, currentChunk.address + currentChunk.used);
+			currentChunk.offsets[page] = currentChunk.used;
+			currentChunk.uniqueRows[page] = uniqueRowCount;
+			currentChunk.fingerprints[page] = layout.fingerprint;
+			// Sort descriptors in source order within each partition. Their low word locates the original page.
+			currentChunk.order[page] = (long) partition << Integer.SIZE | handle;
+			currentChunk.pages++;
+			currentChunk.used += layout.capacity;
 			stagedPages++;
-			stagedBytes = Math.addExact(stagedBytes, layout.capacity);
+			stagedBytes += layout.capacity;
+			encodedBytes += layout.capacity;
+			encodedPairs += layout.quadCount;
 		}
 
-		private void seal(int nextPartition, boolean nextContinuation) {
+		private void seal(int nextPartition, boolean nextContinuation, boolean endOfRange) {
 			if (stagedPages == 0) {
 				return;
 			}
+			long[] pageOrder = orderedPages();
 			Arrays.sort(pageOrder, 0, stagedPages);
 			int from = 0;
 			while (from < stagedPages) {
@@ -5870,22 +6050,45 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				while (to < stagedPages && (int) (pageOrder[to] >>> Integer.SIZE) == partition) {
 					to++;
 				}
-				// Only a known next head proves that this partition's trailing row cannot continue later.
-				sealPartition(partition, from, to, partition != nextPartition || nextContinuation);
+				boolean isolateLastRow = partition != nextPartition || nextContinuation;
+				if (endOfRange && range.knownTail) {
+					isolateLastRow = partition == range.continuationPartition
+							&& UnsafeAccess.getLongLE(stagedAddress((int) pageOrder[to - 1])
+									+ CompactCsfPageFormat.LAST_ROW_AT) == range.continuationRow;
+				}
+				sealPartition(partition, pageOrder, from, to, isolateLastRow);
 				from = to;
 			}
 			stagedPages = 0;
 			stagedBytes = 0;
+			closeChunks(1);
+			currentChunk = chunks.getFirst();
+			currentChunk.pages = 0;
+			currentChunk.used = 0;
 		}
 
-		private void sealPartition(int partition, int from, int to, boolean isolateLastRow) {
-			boolean startsWithContinuation = stagedContinuation(from);
+		private long[] orderedPages() {
+			if (chunks.size() == 1) {
+				return currentChunk.order;
+			}
+			long[] order = new long[stagedPages];
+			int offset = 0;
+			for (StagingChunk chunk : chunks) {
+				System.arraycopy(chunk.order, 0, order, offset, chunk.pages);
+				offset += chunk.pages;
+			}
+			return order;
+		}
+
+		private void sealPartition(int partition, long[] order, int from, int to, boolean isolateLastRow) {
+			boolean startsWithContinuation = stagedContinuation((int) order[from]);
 			int lastRowStart = from;
 			for (int page = from + 1; page < to; page++) {
-				if (!stagedContinuation(page)) {
+				if (!stagedContinuation((int) order[page])) {
 					if (startsWithContinuation) {
 						// A leading continued row must not connect following rows to its preceding shards.
-						seal(partition, from, page);
+						seal(partition, order, from, page);
+						continuationSplits++;
 						from = page;
 						startsWithContinuation = false;
 					}
@@ -5894,25 +6097,31 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			if (isolateLastRow && lastRowStart > from) {
 				// Keep complete preceding pages out of the trailing row's continuation group.
-				seal(partition, from, lastRowStart);
+				seal(partition, order, from, lastRowStart);
+				continuationSplits++;
 				from = lastRowStart;
 			}
-			seal(partition, from, to);
+			seal(partition, order, from, to);
 		}
 
-		private long stagedAddress(int orderedPage) {
-			return stagingAddress + pageOffsets[(int) pageOrder[orderedPage]];
+		private StagingChunk stagedChunk(int handle) {
+			return chunks.get(handle / CsfShard.MAX_PAGES);
 		}
 
-		private boolean stagedContinuation(int orderedPage) {
-			return (UnsafeAccess.getUnsignedShortLE(stagedAddress(orderedPage) + CompactCsfPageFormat.FLAGS_AT)
+		private long stagedAddress(int handle) {
+			StagingChunk chunk = stagedChunk(handle);
+			return chunk.address + chunk.offsets[handle % CsfShard.MAX_PAGES];
+		}
+
+		private boolean stagedContinuation(int handle) {
+			return (UnsafeAccess.getUnsignedShortLE(stagedAddress(handle) + CompactCsfPageFormat.FLAGS_AT)
 					& CompactCsfPageFormat.FLAG_CONTINUATION) != 0;
 		}
 
-		private CsfShard.Plan stagedPlan(int fromPage, int toPage) {
-			long source = stagedAddress(fromPage);
+		private CsfShard.Plan stagedPlan(long[] order, int fromPage, int toPage) {
+			long source = stagedAddress((int) order[fromPage]);
 			long firstRow = UnsafeAccess.getLongLE(source + CompactCsfPageFormat.FIRST_ROW_AT);
-			boolean continuation = stagedContinuation(fromPage);
+			boolean continuation = stagedContinuation((int) order[fromPage]);
 			long[] pageFingerprints = new long[toPage - fromPage];
 			long capacity = 0;
 			long used = 0;
@@ -5920,34 +6129,40 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			long quads = 0;
 			long lastRow = firstRow;
 			for (int page = fromPage; page < toPage; page++) {
-				int physicalPage = (int) pageOrder[page];
-				source = stagingAddress + pageOffsets[physicalPage];
+				int handle = (int) order[page];
+				StagingChunk chunk = stagedChunk(handle);
+				int physicalPage = handle % CsfShard.MAX_PAGES;
+				source = chunk.address + chunk.offsets[physicalPage];
 				int pageCapacity = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
 				capacity = Math.addExact(capacity, pageCapacity);
 				used = Math.addExact(used, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT));
-				rows = Math.addExact(rows, uniqueRows[physicalPage]);
+				rows = Math.addExact(rows, chunk.uniqueRows[physicalPage]);
 				quads = Math.addExact(quads, UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT));
 				lastRow = UnsafeAccess.getLongLE(source + CompactCsfPageFormat.LAST_ROW_AT);
-				pageFingerprints[page - fromPage] = fingerprints[physicalPage];
+				pageFingerprints[page - fromPage] = chunk.fingerprints[physicalPage];
 			}
 			return new CsfShard.Plan(toPage - fromPage, capacity, used, rows, quads, firstRow, lastRow, continuation,
 					pageFingerprints);
 		}
 
-		private void seal(int partition, int fromPage, int toPage) {
-			CsfShard.Plan plan = stagedPlan(fromPage, toPage);
+		private void seal(int partition, long[] order, int fromPage, int toPage) {
+			CsfShard.Plan plan = stagedPlan(order, fromPage, toPage);
 			int nextShardCount = Math.incrementExact(shardCount);
 			MemoryReservation reservation = requireReservation(budget.reserve(
 					Math.addExact(plan.nativeBytes(), PackedLongVector.READ_TAIL_PADDING),
-					CsfShard.MODELED_JAVA_BYTES + 32L)); // Also covers the temporary growing shard-reference lists.
+					CsfShard.MODELED_JAVA_BYTES + 32L + arrayBytes(plan.pageCount, Byte.BYTES)));
+			// The charge also covers the temporary growing shard-reference list and the shard validation array.
 			try (CsfShard.Writer writer = CsfShard.writer(plan, reservation)) {
 				long rowOrdinal = 0;
 				for (int page = fromPage; page < toPage; page++) {
-					int physicalPage = (int) pageOrder[page];
-					long source = stagingAddress + pageOffsets[physicalPage];
+					int handle = (int) order[page];
+					StagingChunk chunk = stagedChunk(handle);
+					int physicalPage = handle % CsfShard.MAX_PAGES;
+					long source = chunk.address + chunk.offsets[physicalPage];
 					// A leading continuation contributes no row: the next new row still starts at local ordinal zero.
-					writer.copyEncodedPage(source, fingerprints[physicalPage], rowOrdinal, uniqueRows[physicalPage]);
-					rowOrdinal = Math.addExact(rowOrdinal, uniqueRows[physicalPage]);
+					writer.copyEncodedPage(source, chunk.fingerprints[physicalPage], rowOrdinal,
+							chunk.uniqueRows[physicalPage]);
+					rowOrdinal = Math.addExact(rowOrdinal, chunk.uniqueRows[physicalPage]);
 				}
 				CsfShard shard = writer.finish();
 				try {
@@ -5967,9 +6182,16 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 
 		@Override
 		public void finish() {
-			// The last row can continue in another source fragment even when this buffer did not fill.
-			seal(-1, true);
-			closeStaging();
+			if (stagedPages != 0) {
+				rangeFlushes++;
+				seal(-1, true, true);
+			}
+			closeChunks(0);
+			currentChunk = null;
+			stagingClosed = true;
+			if (stagePolicy != null) {
+				stagePolicy.recordPacking(capacityFlushes, admissionFlushes, rangeFlushes, continuationSplits);
+			}
 		}
 
 		ImmutablePagedQuadCsfIndex finish(PartitionAccumulator[] accumulators) {
@@ -6021,22 +6243,17 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 		}
 
-		private void closeStaging() {
-			if (stagingAddress != 0) {
-				UnsafeAccess.free(stagingAddress);
-				stagingAddress = 0;
+		private void closeChunks(int keep) {
+			for (int chunk = chunks.size() - 1; chunk >= keep; chunk--) {
+				chunks.remove(chunk).close();
 			}
-			pageOffsets = null;
-			uniqueRows = null;
-			fingerprints = null;
-			pageOrder = null;
-			stagingReservation.close();
-			stagingReservation = NO_RESERVATION;
 		}
 
 		@Override
 		public void close() {
-			closeStaging();
+			closeChunks(0);
+			currentChunk = null;
+			stagingClosed = true;
 			if (!transferred) {
 				for (List<CsfShard> list : partitions) {
 					if (list != null) {
@@ -6048,6 +6265,39 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 				Arrays.fill(partitions, null);
 				transferred = true;
 			}
+		}
+	}
+
+	private static final class StagingChunk implements AutoCloseable {
+		private final int capacity;
+		private final long address;
+		private final int[] offsets;
+		private final int[] uniqueRows;
+		private final long[] fingerprints;
+		private final long[] order;
+		private final MemoryReservation reservation;
+		private int pages;
+		private int used;
+
+		StagingChunk(int capacity, MemoryReservation reservation) {
+			this.capacity = capacity;
+			this.reservation = reservation;
+			int pageCapacity = streamingStagingPageCapacity(capacity);
+			offsets = new int[pageCapacity];
+			uniqueRows = new int[pageCapacity];
+			fingerprints = new long[pageCapacity];
+			order = new long[pageCapacity];
+			address = UnsafeAccess.allocate(capacity + (long) PackedLongVector.READ_TAIL_PADDING);
+		}
+
+		boolean canFit(int bytes) {
+			return used <= capacity - bytes && pages < order.length;
+		}
+
+		@Override
+		public void close() {
+			UnsafeAccess.free(address);
+			reservation.close();
 		}
 	}
 

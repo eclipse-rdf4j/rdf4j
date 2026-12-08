@@ -91,6 +91,10 @@ final class LmdbAdjacencyMetrics {
 	private final AtomicLong plannedBuildRanges = new AtomicLong();
 	private final AtomicLong completedBuildRanges = new AtomicLong();
 	private final AtomicLong buildScratchHighWaterBytes = new AtomicLong();
+	private final LongAdder buildCapacityFlushes = new LongAdder();
+	private final LongAdder buildAdmissionFlushes = new LongAdder();
+	private final LongAdder buildRangeFlushes = new LongAdder();
+	private final LongAdder buildContinuationSplits = new LongAdder();
 	private final AtomicLong cursorRowsScanned = new AtomicLong();
 	private final AtomicLong cursorRowsMatched = new AtomicLong();
 	private final AtomicLong cursorRowsSkipped = new AtomicLong();
@@ -167,6 +171,10 @@ final class LmdbAdjacencyMetrics {
 		plannedBuildRanges.set(plannedRanges);
 		completedBuildRanges.set(0);
 		buildScratchHighWaterBytes.set(0);
+		buildCapacityFlushes.reset();
+		buildAdmissionFlushes.reset();
+		buildRangeFlushes.reset();
+		buildContinuationSplits.reset();
 		cursorRowsScanned.set(0);
 		cursorRowsMatched.set(0);
 		cursorRowsSkipped.set(0);
@@ -179,6 +187,16 @@ final class LmdbAdjacencyMetrics {
 		requireNonNegative("maximum build concurrency", maximumConcurrency);
 		completedBuildRanges.addAndGet(completedRanges);
 		maximumBuildConcurrency.accumulateAndGet(maximumConcurrency, Math::max);
+	}
+
+	void recordBuildPacking(long capacityFlushes, long admissionFlushes, long rangeFlushes, long continuationSplits) {
+		buildCapacityFlushes.add(capacityFlushes);
+		buildAdmissionFlushes.add(admissionFlushes);
+		buildRangeFlushes.add(rangeFlushes);
+		buildContinuationSplits.add(continuationSplits);
+	}
+
+	record BuildPacking(long capacityFlushes, long admissionFlushes, long rangeFlushes, long continuationSplits) {
 	}
 
 	void recordBuildScratchHighWater(long bytes) {
@@ -348,7 +366,10 @@ final class LmdbAdjacencyMetrics {
 				buildsAborted.sum(),
 				shadowComparisons.sum(), shadowMismatches.sum(), activeBuildThreads.get(), desiredBuildThreads.get(),
 				lastBuildThreads.get(), maximumBuildConcurrency.get(), plannedBuildRanges.get(),
-				completedBuildRanges.get(), buildScratchHighWaterBytes.get(), cursorRowsScanned.get(),
+				completedBuildRanges.get(), buildScratchHighWaterBytes.get(),
+				new BuildPacking(buildCapacityFlushes.sum(), buildAdmissionFlushes.sum(), buildRangeFlushes.sum(),
+						buildContinuationSplits.sum()),
+				cursorRowsScanned.get(),
 				cursorRowsMatched.get(), cursorRowsSkipped.get(), cursorSeeks.get(),
 				pass1SourceVisits.get(), pass1Nanos.get(), pass3SourceVisits.get(), pass3Nanos.get(),
 				buildElapsedNanos.get(), projectedBuildNanos.get(), nodePredicateNativeBytes, nodePredicateJavaBytes,
@@ -436,6 +457,7 @@ final class LmdbAdjacencyMetrics {
 		final long plannedBuildRanges;
 		final long completedBuildRanges;
 		final long buildScratchHighWaterBytes;
+		final BuildPacking buildPacking;
 		final long cursorRowsScanned;
 		final long cursorRowsMatched;
 		final long cursorRowsSkipped;
@@ -480,7 +502,8 @@ final class LmdbAdjacencyMetrics {
 				long buildsCompleted, long buildsAborted, long shadowComparisons, long shadowMismatches,
 				long activeBuildThreads, long desiredBuildThreads, long lastBuildThreads,
 				long maximumBuildConcurrency, long plannedBuildRanges, long completedBuildRanges,
-				long buildScratchHighWaterBytes, long cursorRowsScanned, long cursorRowsMatched,
+				long buildScratchHighWaterBytes, BuildPacking buildPacking, long cursorRowsScanned,
+				long cursorRowsMatched,
 				long cursorRowsSkipped, long cursorSeeks, long pass1SourceVisits, long pass1Nanos,
 				long pass3SourceVisits, long pass3Nanos, long buildElapsedNanos, long projectedBuildNanos,
 				long nodePredicateNativeBytes, long nodePredicateJavaBytes, long nodePredicateInconsistencies,
@@ -521,6 +544,7 @@ final class LmdbAdjacencyMetrics {
 			this.plannedBuildRanges = plannedBuildRanges;
 			this.completedBuildRanges = completedBuildRanges;
 			this.buildScratchHighWaterBytes = buildScratchHighWaterBytes;
+			this.buildPacking = buildPacking;
 			this.cursorRowsScanned = cursorRowsScanned;
 			this.cursorRowsMatched = cursorRowsMatched;
 			this.cursorRowsSkipped = cursorRowsSkipped;

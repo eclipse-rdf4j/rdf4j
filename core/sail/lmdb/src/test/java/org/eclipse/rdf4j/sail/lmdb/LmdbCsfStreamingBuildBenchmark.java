@@ -53,6 +53,15 @@ public class LmdbCsfStreamingBuildBenchmark {
 	@Param({ "1", "4" })
 	public int workers;
 
+	@Param({ "spread", "highFanIn" })
+	public String distribution;
+
+	@Param({ "4294967296" })
+	public long adjacencyBudget;
+
+	private long actualWorkers;
+	private long scratchPeak;
+	private LmdbAdjacencyMetrics.BuildPacking packing;
 	private Path directory;
 	private TripleStore tripleStore;
 	private long finalBytes;
@@ -69,23 +78,34 @@ public class LmdbCsfStreamingBuildBenchmark {
 		directory = Files.createTempDirectory("rdf4j-csf-build-");
 		LmdbStoreConfig config = new LmdbStoreConfig(indexes.replace('_', ','))
 				.setForceSync(false)
-				.setTripleDBSize(1L << 30);
+				.setTripleDBSize(3L << 30);
 		tripleStore = new TripleStore(directory.toFile(), config, null);
+		boolean highFanIn = switch (distribution) {
+		case "spread" -> false;
+		case "highFanIn" -> true;
+		default -> throw new IllegalArgumentException("Unsupported CSF build fixture " + distribution);
+		};
 		tripleStore.startTransaction();
 		for (int i = 0; i < statements; i++) {
 			// Sixteen predicates per subject, one neighbor per predicate, four contexts per neighbor.
 			long subject = id(1_000L + i / 64);
-			long predicate = id(1L + i / 4 % 16);
-			long object = id(1_000_000L + (i / 4 * 37L) % 131_072);
+			int predicateOrdinal = i / 4 % 16;
+			long predicate = id(1L + predicateOrdinal);
+			long object = highFanIn && predicateOrdinal == 0 ? id(2_000_000L)
+					: id(1_000_000L + (i / 4 * 37L) % 131_072);
 			long context = (i & 3) == 0 ? 0 : id(100L + (i & 3));
 			tripleStore.storeTriple(subject, predicate, object, context, true);
+			if ((i + 1) % 250_000 == 0 && i + 1 < statements) {
+				tripleStore.commit();
+				tripleStore.startTransaction();
+			}
 		}
 		tripleStore.commit();
 	}
 
 	@Benchmark
 	public long build() throws IOException {
-		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(4L << 30);
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(adjacencyBudget);
 		LmdbAdjacencyMetrics metrics = new LmdbAdjacencyMetrics();
 		try (LmdbAdjacencyBuildTxnFamily sources = new LmdbAdjacencyBuildTxnFamily(tripleStore, workers);
 				LmdbInMemoryAdjacencyIndex index = LmdbPagedCsfBaseBuilder.build(sources,
@@ -100,6 +120,9 @@ public class LmdbCsfStreamingBuildBenchmark {
 			LmdbAdjacencyMetrics.Snapshot snapshot = metrics.snapshot("benchmark", 0, 0, 0, 0, 0, 0, 0, 0,
 					0, 0, 0, 0, 0, 0, 0, 0, 0);
 			sourceVisits = snapshot.pass1SourceVisits + snapshot.pass3SourceVisits;
+			actualWorkers = snapshot.maximumBuildConcurrency;
+			scratchPeak = snapshot.buildScratchHighWaterBytes;
+			packing = snapshot.buildPacking;
 			var csf = index.arenaCatalog().csfBase();
 			pages = csf.pageCount();
 			shards = csf.shardCount();
@@ -115,10 +138,16 @@ public class LmdbCsfStreamingBuildBenchmark {
 
 	@TearDown(Level.Iteration)
 	public void reportMemory() {
-		System.out.printf("CSF_BUILD indexes=%s workers=%d statements=%d finalBytes=%d peakBytes=%d sourceRows=%d "
-				+ "sourceVisits=%d pages=%d shards=%d nativeBytes=%d modeledJavaBytes=%d%n", indexes, workers,
-				statements, finalBytes, peakBytes, sourceRows, sourceVisits, pages, shards, nativeBytes,
-				modeledJavaBytes);
+		if (packing == null) {
+			return;
+		}
+		System.out.printf("CSF_BUILD distribution=%s indexes=%s workers=%d actualWorkers=%d statements=%d "
+				+ "finalBytes=%d peakBytes=%d scratchPeak=%d sourceRows=%d sourceVisits=%d pages=%d shards=%d "
+				+ "nativeBytes=%d modeledJavaBytes=%d capacityFlushes=%d admissionFlushes=%d rangeFlushes=%d "
+				+ "continuationSplits=%d%n", distribution, indexes, workers, actualWorkers, statements,
+				finalBytes, peakBytes, scratchPeak, sourceRows, sourceVisits, pages, shards, nativeBytes,
+				modeledJavaBytes, packing.capacityFlushes(), packing.admissionFlushes(), packing.rangeFlushes(),
+				packing.continuationSplits());
 	}
 
 	@TearDown(Level.Trial)
