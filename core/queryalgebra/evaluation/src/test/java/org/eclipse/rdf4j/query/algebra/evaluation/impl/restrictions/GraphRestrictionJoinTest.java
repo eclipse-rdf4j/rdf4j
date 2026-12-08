@@ -242,6 +242,27 @@ class GraphRestrictionJoinTest {
 	}
 
 	@Test
+	void requiredRestrictionRefusesDependentJoinOpenedWithCallerBindings() {
+		IRI selected = iri("selected");
+		IRI object = iri("object");
+		RecordingTripleSource source = witnessedSource(List.of(GRAPH),
+				List.of(VF.createStatement(selected, PREDICATE, object, GRAPH)), true);
+		String body = "GRAPH ?g { ?s :p ?o } VALUES ?s { :selected }";
+		BindingSet expected = row(Map.of("s", selected, "g", GRAPH, "o", object));
+		var required = GraphJoinOptimization.REQUIRE_RESTRICTED;
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, EmptyBindingSet.getInstance(), required))
+				.containsExactly(expected);
+		MapBindingSet caller = new MapBindingSet();
+		caller.addBinding("caller", iri("caller"));
+		// The dependent operand must see the caller's row, so the probe prepared for the entry frame cannot run.
+		assertThatThrownBy(() -> evaluate(source, parse("?s ?g ?o", body), null, caller, required))
+				.isInstanceOf(QueryEvaluationException.class)
+				.hasMessageContaining("Required GRAPH restriction could not be certified");
+		assertThat(evaluate(source, parse("?s ?g ?o", body), null, caller, GraphJoinOptimization.AUTO))
+				.containsExactly(expected);
+	}
+
+	@Test
 	void namedQuadProbeFiltersAnExplicitMultipleGraphReadSetWithOneLookup() {
 		IRI selected = iri("selected");
 		IRI other = iri("other");
