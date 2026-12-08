@@ -14,6 +14,7 @@ package org.eclipse.rdf4j.sail.base;
 
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -122,6 +123,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	 * Outstanding inferred statements that are not yet flushed by a read operation.
 	 */
 	private volatile SailSink inferredOnlySink;
+
+	/**
+	 * The read datasets the reads of the current transaction share, one for each {@link IncludeInferred} selection. The
+	 * array is also the monitor that guards its elements and writes of {@link #sharedReadDatasetsRetired}.
+	 */
+	private final SharedReadDataset[] sharedReadDatasets = new SharedReadDataset[IncludeInferred.values().length];
+
+	/**
+	 * Whether the current transaction has stopped sharing read datasets: it opened a sink, so later reads have to see
+	 * what it writes, or it began to prepare. Only the start of a transaction clears it.
+	 */
+	private volatile boolean sharedReadDatasetsRetired = true;
 
 	/**
 	 * {@link ValueFactory} used by this connection.
@@ -705,6 +718,14 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private <T> T withDatasetAcquisition(IsolationLevel level, DatasetAcquisitionOperation<T> operation,
 			boolean mutation) throws SailException {
+		if (level.isCompatibleWith(IsolationLevels.SERIALIZABLE) && useTransactionReadBranch()
+				&& store instanceof SnapshotSailStore snapshotStore) {
+			SailDatasetSnapshot snapshot = SailDatasetSnapshot.snapshotOf(explicitOnlyBranch);
+			if (snapshot != null) {
+				// A store may pin its transaction view in beginDatasetAcquisition, before opening either source.
+				snapshotStore.retainSerializableHistory(snapshot, level);
+			}
+		}
 		int retries = 0;
 		while (true) {
 			SailClosable admission = mutation ? beginMutationDatasetAcquisition(level) : beginDatasetAcquisition(level);
@@ -735,6 +756,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	private void acquireInferredAndExplicitDatasets(IsolationLevel level) throws SailException {
 		SailSource inferredBranch = branch(IncludeInferred.inferredOnly);
 		SailSource explicitBranch = branch(IncludeInferred.explicitOnly);
+		// Before the admission below: closing a shared read dataset can publish what it observed.
+		stopSharingReadDatasets();
 		withDatasetAcquisition(level, () -> {
 			SailDataset inferredDataset = null;
 			SailDataset explicitDataset = null;
@@ -743,7 +766,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			try {
 				inferredDataset = inferredBranch.dataset(level);
 				explicitDataset = explicitBranch.dataset(level);
-				inferredSink = inferredBranch.sink(level);
+				inferredSink = openSink(inferredBranch, level);
 			} catch (Throwable acquisitionFailure) {
 				failure = acquisitionFailure;
 			}
@@ -854,14 +877,18 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		assert explicitOnlyBranch == null;
 		assert inferredOnlyBranch == null;
 		assert includeInferredBranch == null;
+		synchronized (sharedReadDatasets) {
+			sharedReadDatasetsRetired = false;
+		}
 		IsolationLevel level = getTransactionIsolation();
 		if (!IsolationLevels.NONE.isCompatibleWith(level)) {
 			// only create transaction branches if transaction is isolated
 			transactionExplicitRoot = store.getExplicitSailSource();
 			transactionInferredRoot = store.getInferredSailSource();
 			try {
-				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
-					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot()) {
+				if (level.isCompatibleWith(IsolationLevels.SNAPSHOT)
+						&& SailBranches.sharesDatasetSnapshot(transactionExplicitRoot, transactionInferredRoot)) {
+					try (SailDatasetSnapshot snapshot = new SailDatasetSnapshot(true)) {
 						explicitOnlyBranch = snapshot.fork(transactionExplicitRoot, this);
 						inferredOnlyBranch = snapshot.fork(transactionInferredRoot, this);
 					}
@@ -869,7 +896,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					explicitOnlyBranch = transactionExplicitRoot.fork(this);
 					inferredOnlyBranch = transactionInferredRoot.fork(this);
 				}
-				includeInferredBranch = new UnionSailSource(inferredOnlyBranch, explicitOnlyBranch);
+				includeInferredBranch = SailBranches.union(inferredOnlyBranch, explicitOnlyBranch);
 			} catch (RuntimeException | Error failure) {
 				SourceClosingSailDataset.closeAfterFailure(failure, explicitOnlyBranch, inferredOnlyBranch);
 				explicitOnlyBranch = null;
@@ -891,6 +918,40 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	@InternalUseOnly
 	protected final SailSource getTransactionInferredRoot() {
 		return transactionInferredRoot;
+	}
+
+	/**
+	 * Prepares the attached isolated transaction if it has written nothing: what it read at SERIALIZABLE is validated
+	 * as {@link SailSource#prepare()} would validate it, but nothing is published.
+	 *
+	 * @return {@code true} if the transaction is prepared and has nothing left to publish, {@code false} if it has
+	 *         writes and needs its ordinary preparation
+	 * @throws SailConflictException if something the transaction read has changed
+	 */
+	@InternalUseOnly
+	protected final boolean prepareTransactionWithoutPublication() throws SailException {
+		SailSource transactionBranch = includeInferredBranch;
+		if (transactionBranch == null) {
+			return false;
+		}
+		if (transactionBranch.hasNothingToPublish()) {
+			return true;
+		}
+		if (!transactionBranch.hasOnlyObservations()) {
+			return false;
+		}
+		transactionBranch.validateObservations();
+		return transactionBranch.hasNothingToPublish();
+	}
+
+	/**
+	 * Whether the attached isolated transaction has buffered nothing that preparing or flushing it would publish. A
+	 * store connection that wraps the flush in work of its own uses this to leave that work out as well.
+	 */
+	@InternalUseOnly
+	protected final boolean transactionHasNothingToPublish() {
+		SailSource transactionBranch = includeInferredBranch;
+		return transactionBranch != null && transactionBranch.hasNothingToPublish();
 	}
 
 	@Override
@@ -927,8 +988,20 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			transactionExplicitRoot = null;
 			transactionInferredRoot = null;
 			queryEvaluationMode = getSailBase().getDefaultQueryEvaluationMode();
-			if (toCloseInferredBranch != null) {
-				toCloseInferredBranch.close();
+			// Preparation normally retired them already; a transaction must never leave one to the next.
+			Throwable failure = retireSharedReadDatasets(null, false);
+			try {
+				if (toCloseInferredBranch != null) {
+					toCloseInferredBranch.close();
+				}
+			} catch (RuntimeException | Error closeFailure) {
+				if (failure != null && failure != closeFailure) {
+					closeFailure.addSuppressed(failure);
+				}
+				throw closeFailure;
+			}
+			if (failure != null) {
+				rethrow(failure);
 			}
 		}
 	}
@@ -986,9 +1059,12 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		for (SailDataset dataset : toCloseDatasets) {
 			failure = closeResource(failure, dataset);
 		}
+		failure = retireSharedReadDatasets(failure, false);
 		SailSource transactionBranch = includeInferredBranch;
 		if (transactionBranch != null) {
 			try {
+				// A store may ask whether anything is to be published, or freeze the branch, before it prepares.
+				transactionBranch.publishReaderObservations();
 				transactionBranch.retireSnapshotsPreservingBorrowers();
 			} catch (RuntimeException | Error retireFailure) {
 				if (failure == null) {
@@ -1055,6 +1131,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			for (SailDataset dataset : toCloseDatasets) {
 				failure = closeTransactionResource(failure, dataset, abandonUnobserved);
 			}
+			failure = retireSharedReadDatasets(failure, abandonUnobserved);
 			for (SailSink sink : toCloseExplicitSinks) {
 				failure = closeResource(failure, sink);
 			}
@@ -1107,14 +1184,14 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					// IsolationLevels.NONE
 					SailSource explicit = getExplicitSailSource();
 					SailSource inferred = getInferredSailSource();
-					source = new UnionSailSource(explicit, inferred);
+					source = SailBranches.union(explicit, inferred);
 				} else if (op.isIncludeInferred()) {
-					source = new UnionSailSource(explicitOnlyBranch, inferredOnlyBranch);
+					source = SailBranches.union(explicitOnlyBranch, inferredOnlyBranch);
 				} else {
 					source = branch(IncludeInferred.explicitOnly);
 				}
 				datasets.put(op, acquireMutationDataset(source, level));
-				explicitSinks.put(op, source.sink(level));
+				explicitSinks.put(op, openSink(source, level));
 			}
 		}
 	}
@@ -1136,7 +1213,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 					datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
 				}
 				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
+					explicitSinks.put(null, openSink(source, getIsolationLevel()));
 				}
 			}
 			assert explicitSinks.containsKey(op);
@@ -1219,7 +1296,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		if (!explicitSinks.containsKey(null)) {
 			// Insertion without listeners needs no read view. Later probes retain connection admission.
 			SailSource source = branch(IncludeInferred.explicitOnly);
-			explicitSinks.put(null, source.sink(getIsolationLevel()));
+			explicitSinks.put(null, openSink(source, getIsolationLevel()));
 		}
 		return explicitSinks.get(null);
 	}
@@ -1259,7 +1336,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				SailSource source = branch(IncludeInferred.explicitOnly);
 				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
 				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
+					explicitSinks.put(null, openSink(source, getIsolationLevel()));
 				}
 			}
 			assert explicitSinks.containsKey(op);
@@ -1481,7 +1558,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 				SailSource source = branch(IncludeInferred.explicitOnly);
 				datasets.put(null, acquireMutationDataset(source, getIsolationLevel()));
 				if (!explicitSinks.containsKey(null)) {
-					explicitSinks.put(null, source.sink(getIsolationLevel()));
+					explicitSinks.put(null, openSink(source, getIsolationLevel()));
 				}
 			}
 			assert explicitSinks.containsKey(null);
@@ -1520,7 +1597,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.setNamespace(prefix, name);
 			sink.flush();
 		} finally {
@@ -1542,7 +1619,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.removeNamespace(prefix);
 			sink.flush();
 		} finally {
@@ -1564,7 +1641,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSink sink = null;
 		try {
 			branch = branch(IncludeInferred.explicitOnly);
-			sink = branch.sink(getTransactionIsolation());
+			sink = openSink(branch, getTransactionIsolation());
 			sink.clearNamespaces();
 			sink.flush();
 		} finally {
@@ -1609,7 +1686,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 	private SailSource branch(IncludeInferred includeinferred) throws SailException {
 		if (!useTransactionReadBranch()) {
 			SailSource retainedSource = switch (includeinferred) {
-			case all -> new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			case all -> SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 			case inferredOnly -> getInferredSailSource();
 			case explicitOnly -> getExplicitSailSource();
 			};
@@ -1629,7 +1706,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return new DelegatingSailSource(explicitOnlyBranch, false);
 		} else if (includeinferred == IncludeInferred.all && active) {
 			// don't actually branch source
-			return new UnionSailSource(getInferredSailSource(), getExplicitSailSource());
+			return SailBranches.union(getInferredSailSource(), getExplicitSailSource());
 		} else if (includeinferred == IncludeInferred.inferredOnly && active) {
 			// don't actually branch source
 			return getInferredSailSource();
@@ -1638,7 +1715,7 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 			return getExplicitSailSource();
 		} else if (includeinferred == IncludeInferred.all) {
 			// create a new branch for read operation
-			return new UnionSailSource(getInferredSailSource().fork(), getExplicitSailSource().fork());
+			return SailBranches.union(getInferredSailSource().fork(), getExplicitSailSource().fork());
 		} else if (includeinferred == IncludeInferred.inferredOnly) {
 			// create a new branch for read operation
 			return getInferredSailSource().fork();
@@ -1690,6 +1767,10 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 
 	private <T> CloseableIteration<T> readIteration(IncludeInferred includeInferred,
 			Function<SailDataset, CloseableIteration<? extends T>> operation) {
+		SharedReadDataset shared = enterSharedReadDataset(includeInferred);
+		if (shared != null) {
+			return readShared(shared, operation);
+		}
 		SailDataset dataset = datasetForRead(includeInferred);
 		CloseableIteration<? extends T> iteration = null;
 		try {
@@ -1698,6 +1779,204 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		} catch (RuntimeException | Error failure) {
 			closeFailedRead(failure, iteration, dataset);
 			throw failure;
+		}
+	}
+
+	/**
+	 * Whether the reads of a transaction that has not written anything share one dataset instead of each opening its
+	 * own. Sharing is sound where a transaction at {@link IsolationLevels#SNAPSHOT} or higher reads one pinned view for
+	 * as long as it has not written: every dataset it could open in that time shows the same statements. The shared
+	 * dataset is checked against the read view of each read's own admission before it is used.
+	 */
+	@InternalUseOnly
+	protected boolean sharesTransactionReadDatasets() {
+		return false;
+	}
+
+	/**
+	 * Returns the dataset this read shares with the other reads of its transaction, entered for one cursor to be
+	 * opened, or {@code null} when the read has to open a dataset of its own.
+	 */
+	private SharedReadDataset enterSharedReadDataset(IncludeInferred includeInferred) {
+		if (sharedReadDatasetsRetired || !sharesTransactionReadDatasets() || !isActive()
+				|| !useTransactionReadBranch()) {
+			return null;
+		}
+		IsolationLevel level = getIsolationLevel();
+		if (!level.isCompatibleWith(IsolationLevels.SNAPSHOT)) {
+			return null;
+		}
+		// Every read keeps its own admission: the store pins and records the read view there.
+		return withDatasetAcquisition(level, () -> {
+			int index = includeInferred.ordinal();
+			SharedReadDataset shared;
+			synchronized (sharedReadDatasets) {
+				if (sharedReadDatasetsRetired) {
+					return null;
+				}
+				shared = sharedReadDatasets[index];
+			}
+			if (shared != null && shared.enter()) {
+				boolean compatible = false;
+				try {
+					compatible = shared.dataset.isSnapshotCompatibleWithCurrentAdmission();
+				} finally {
+					if (!compatible) {
+						shared.exit(null);
+					}
+				}
+				if (compatible) {
+					return shared;
+				}
+			}
+			SharedReadDataset opened = new SharedReadDataset(datasetForReadWithinAdmission(includeInferred, level));
+			opened.enter();
+			SharedReadDataset replaced = null;
+			boolean retired;
+			synchronized (sharedReadDatasets) {
+				retired = sharedReadDatasetsRetired;
+				if (!retired) {
+					replaced = sharedReadDatasets[index];
+					sharedReadDatasets[index] = opened;
+				}
+			}
+			try {
+				if (retired) {
+					// The transaction stopped sharing meanwhile: this read alone uses the dataset.
+					opened.retire(false);
+				} else if (replaced != null) {
+					replaced.retire(false);
+				}
+			} catch (RuntimeException | Error failure) {
+				opened.exit(failure);
+				throw failure;
+			}
+			return opened;
+		});
+	}
+
+	private <T> CloseableIteration<T> readShared(SharedReadDataset shared,
+			Function<SailDataset, CloseableIteration<? extends T>> operation) {
+		CloseableIteration<? extends T> iteration = null;
+		try {
+			iteration = operation.apply(shared.dataset);
+		} catch (RuntimeException | Error failure) {
+			shared.exit(failure);
+			throw failure;
+		}
+		try {
+			shared.exit(null);
+			// The cursor retains the dataset: retiring the shared dataset while it is open only stops new cursors.
+			return SailClosingIteration.makeClosable(iteration);
+		} catch (RuntimeException | Error failure) {
+			if (iteration != null) {
+				SourceClosingSailDataset.closeAfterFailure(failure, iteration::close);
+			}
+			throw failure;
+		}
+	}
+
+	/** Every sink of this connection is opened here: once a transaction can write, its reads stop sharing datasets. */
+	private SailSink openSink(SailSource source, IsolationLevel level) throws SailException {
+		stopSharingReadDatasets();
+		return source.sink(level);
+	}
+
+	private void stopSharingReadDatasets() throws SailException {
+		if (!sharedReadDatasetsRetired) {
+			Throwable failure = retireSharedReadDatasets(null, false);
+			if (failure != null) {
+				rethrow(failure);
+			}
+		}
+	}
+
+	private Throwable retireSharedReadDatasets(Throwable failure, boolean abandon) {
+		SharedReadDataset[] retired;
+		synchronized (sharedReadDatasets) {
+			sharedReadDatasetsRetired = true;
+			retired = sharedReadDatasets.clone();
+			Arrays.fill(sharedReadDatasets, null);
+		}
+		for (SharedReadDataset shared : retired) {
+			if (shared != null) {
+				try {
+					shared.retire(abandon);
+				} catch (RuntimeException | Error retireFailure) {
+					if (failure == null) {
+						failure = retireFailure;
+					} else if (failure != retireFailure) {
+						failure.addSuppressed(retireFailure);
+					}
+				}
+			}
+		}
+		return failure;
+	}
+
+	/**
+	 * A read dataset and the reads that are opening a cursor on it. Retiring it closes the dataset once no read is
+	 * between entering and leaving, so that no read meets a dataset that closes under it; cursors that are already open
+	 * retain what they read from.
+	 */
+	private static final class SharedReadDataset {
+		private final SailDataset dataset;
+		private int entered;
+		private boolean retired;
+		private boolean abandon;
+
+		private SharedReadDataset(SailDataset dataset) {
+			this.dataset = dataset;
+		}
+
+		private synchronized boolean enter() {
+			if (retired) {
+				return false;
+			}
+			entered++;
+			return true;
+		}
+
+		private void exit(Throwable primary) {
+			boolean release;
+			synchronized (this) {
+				release = --entered == 0 && retired;
+			}
+			if (release) {
+				try {
+					release();
+				} catch (RuntimeException | Error failure) {
+					if (primary == null) {
+						throw failure;
+					}
+					if (primary != failure) {
+						primary.addSuppressed(failure);
+					}
+				}
+			}
+		}
+
+		private void retire(boolean abandon) {
+			boolean release;
+			synchronized (this) {
+				if (retired) {
+					return;
+				}
+				retired = true;
+				this.abandon = abandon;
+				release = entered == 0;
+			}
+			if (release) {
+				release();
+			}
+		}
+
+		private void release() {
+			if (abandon) {
+				dataset.abandonUnobserved();
+			} else {
+				dataset.close();
+			}
 		}
 	}
 
