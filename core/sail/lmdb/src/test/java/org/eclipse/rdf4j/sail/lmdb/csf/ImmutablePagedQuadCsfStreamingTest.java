@@ -17,6 +17,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 class ImmutablePagedQuadCsfStreamingTest {
 	private static final int STAGING_BYTES = 64 << 10;
@@ -243,6 +245,39 @@ class ImmutablePagedQuadCsfStreamingTest {
 		}
 		assertThat(output.live).isZero();
 		assertThat(staging.live).isZero();
+	}
+
+	@Test
+	@ResourceLock(Resources.SYSTEM_PROPERTIES)
+	void sealsInterleavedPagesAtTheConfiguredShardTarget() {
+		String property = "org.eclipse.rdf4j.sail.lmdb.directAdjacency.csfShardTargetPages";
+		String previous = System.setProperty(property, "2");
+		try {
+			int predicates = 2;
+			int rows = 8_192;
+			var range = new ImmutablePagedQuadCsfIndex.StreamingRange((long) predicates * rows, true, -1, 0);
+			TrackingBudget output = new TrackingBudget();
+			TrackingBudget staging = new TrackingBudget();
+			try (var builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates, output, staging, 1 << 20,
+					ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE, null, range)) {
+				feedInterleavedRows(builder, predicates, rows);
+				try (var index = builder.finishIndex()) {
+					long pagesPerPredicate = index.keyDomain(0, 0).pageCount();
+					assertThat(pagesPerPredicate).isGreaterThan(2);
+					assertThat(index.shardCount())
+							.isEqualTo(predicates * Math.toIntExact(Math.ceilDiv(pagesPerPredicate, 2)));
+					assertInterleavedRows(index, predicates, rows);
+				}
+			}
+			assertThat(output.live).isZero();
+			assertThat(staging.live).isZero();
+		} finally {
+			if (previous == null) {
+				System.clearProperty(property);
+			} else {
+				System.setProperty(property, previous);
+			}
+		}
 	}
 
 	@Test

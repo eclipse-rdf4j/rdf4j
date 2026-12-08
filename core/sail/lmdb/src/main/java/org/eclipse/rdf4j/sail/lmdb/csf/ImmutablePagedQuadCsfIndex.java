@@ -5854,6 +5854,7 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 		private final MemoryBudget budget;
 		private final MemoryBudget minimumBudget;
 		private final int minimumStageBytes;
+		private final int targetShardPages = CsfShard.targetPages();
 		private final StreamingStagePolicy stagePolicy;
 		private final StreamingRange range;
 		private final List<CsfShard>[] partitions;
@@ -6061,10 +6062,20 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			}
 			stagedPages = 0;
 			stagedBytes = 0;
-			closeChunks(1);
-			currentChunk = chunks.getFirst();
-			currentChunk.pages = 0;
-			currentChunk.used = 0;
+			StagingChunk first = chunks.getFirst();
+			if (endOfRange || first.capacity > minimumStageBytes) {
+				// Optional staging is batch-scoped. Later batches start with only the guaranteed minimum.
+				closeChunks(0);
+				currentChunk = null;
+				if (!endOfRange) {
+					allocateMinimum();
+				}
+			} else {
+				closeChunks(1);
+				currentChunk = first;
+				first.pages = 0;
+				first.used = 0;
+			}
 		}
 
 		private long[] orderedPages() {
@@ -6085,12 +6096,14 @@ public final class ImmutablePagedQuadCsfIndex implements AutoCloseable {
 			int lastRowStart = from;
 			for (int page = from + 1; page < to; page++) {
 				if (!stagedContinuation((int) order[page])) {
-					if (startsWithContinuation) {
-						// A leading continued row must not connect following rows to its preceding shards.
+					if (startsWithContinuation || page - from >= targetShardPages) {
 						seal(partition, order, from, page);
-						continuationSplits++;
+						if (startsWithContinuation) {
+							// A leading continued row must not connect following rows to its preceding shards.
+							continuationSplits++;
+							startsWithContinuation = false;
+						}
 						from = page;
-						startsWithContinuation = false;
 					}
 					lastRowStart = page;
 				}

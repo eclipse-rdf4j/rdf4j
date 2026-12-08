@@ -109,7 +109,9 @@ class LmdbPagedCsfStreamingBuildTest {
 							new long[] { 0, CONTEXT });
 				}
 			}
-			assertThat(csf.shardCount()).as("one shard for each complete predicate-plane partition").isEqualTo(4);
+			assertThat(csf.shardCount())
+					.as("two target-sized shards for each predicate-plane partition")
+					.isEqualTo(8);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -132,6 +134,25 @@ class LmdbPagedCsfStreamingBuildTest {
 			long stagedGrowth = afterFirstPages.get() - beforeEncoding.get();
 			assertThat(stagedGrowth).as("8 MiB of initial staging plus modeled heap descriptors")
 					.isBetween(8L << 20, 9L << 20);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void sealsWideRangesWithinTheOutputBudgetAfterOptionalStaging() throws IOException {
+		int rows = 4_000_000;
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(92L << 20);
+		account.refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
+		try (var index = LmdbPagedCsfBaseBuilder.build(new SparseIdScanner(rows), LmdbAdjacencyCoverage.full(),
+				account, 1L << 20, 1L << 16)) {
+			assertThat(index.statementCount()).isEqualTo(rows);
+			assertThat(index.incidenceCount()).isEqualTo(2L * rows);
+			for (int row : new int[] { 0, rows / 2, rows - 1 }) {
+				long subject = SparseIdScanner.subject(row);
+				long object = SparseIdScanner.object(row);
+				assertRun(index, 0, subject, P0, new long[] { object }, new long[] { 0 });
+				assertRun(index, 1, object, P0, new long[] { subject }, new long[] { 0 });
+			}
 		}
 		assertThat(account.totalChargedBytes()).isZero();
 	}
@@ -501,6 +522,49 @@ class LmdbPagedCsfStreamingBuildTest {
 			for (int i = from; i < to; i++) {
 				CountingScanner.emit(consumer, plane, P0, id(1_000 + i), id(2_000 + i), 0);
 			}
+		}
+	}
+
+	/** Sparse IDs produce wide pages without materializing the statement fixture. */
+	private static final class SparseIdScanner extends CountingScanner {
+		private final int rows;
+
+		private SparseIdScanner(int rows) {
+			super(new AtomicIntegerArray(8), () -> {
+			});
+			this.rows = rows;
+		}
+
+		@Override
+		public void scanPredicates(PredicateConsumer consumer) {
+			consumer.predicate(P0);
+		}
+
+		@Override
+		public void scanContexts(ContextConsumer consumer) {
+		}
+
+		@Override
+		public ScanRange[] planRanges(int plane, LmdbAdjacencyCoverage coverage, long[] sortedPredicates,
+				int targetRanges) {
+			return NO_SCAN_RANGES;
+		}
+
+		@Override
+		public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer) {
+			if (plane < 2) {
+				for (int row = 0; row < rows; row++) {
+					CountingScanner.emit(consumer, plane, P0, subject(row), object(row), 0);
+				}
+			}
+		}
+
+		private static long subject(int row) {
+			return id(1_000L + row * ((1L << 35) + 19));
+		}
+
+		private static long object(int row) {
+			return id(1_000_000L + row * ((1L << 35) + 31));
 		}
 	}
 
