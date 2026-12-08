@@ -16,6 +16,7 @@ import static org.eclipse.rdf4j.model.util.Values.iri;
 import static org.eclipse.rdf4j.model.util.Values.literal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -31,6 +32,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.Rio;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
+import org.eclipse.rdf4j.sail.shacl.ast.ShaclSparqlConstraintFailureException;
 import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.junit.jupiter.api.Test;
 
@@ -39,14 +41,17 @@ import org.junit.jupiter.api.Test;
  */
 class ShaclRepositoryValidatorTest {
 
-	private static final String PREFIXES = "@prefix sh: <http://www.w3.org/ns/shacl#> .\n"
-			+ "@prefix ex: <http://example.com/ns#> .\n"
-			+ "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+	private static final String PREFIXES = """
+			@prefix sh: <http://www.w3.org/ns/shacl#> .
+			@prefix ex: <http://example.com/ns#> .
+			@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+			""";
 
-	private static final String MIN_COUNT_SHAPE = PREFIXES
-			+ "ex:PersonShape a sh:NodeShape ;\n"
-			+ "  sh:targetClass ex:Person ;\n"
-			+ "  sh:property [ sh:path ex:name ; sh:minCount 1 ] .\n";
+	private static final String MIN_COUNT_SHAPE = PREFIXES + """
+			ex:PersonShape a sh:NodeShape ;
+			  sh:targetClass ex:Person ;
+			  sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+			""";
 
 	@Test
 	void reportsMinCountViolation() throws IOException {
@@ -82,10 +87,11 @@ class ShaclRepositoryValidatorTest {
 
 	@Test
 	void reportsDatatypeViolation() throws IOException {
-		Repository shapes = repositoryWith(PREFIXES
-				+ "ex:PersonShape a sh:NodeShape ;\n"
-				+ "  sh:targetClass ex:Person ;\n"
-				+ "  sh:property [ sh:path ex:age ; sh:datatype xsd:integer ] .\n");
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; sh:datatype xsd:integer ] .
+				""");
 		Repository data = repository();
 
 		try (RepositoryConnection conn = data.getConnection()) {
@@ -107,28 +113,143 @@ class ShaclRepositoryValidatorTest {
 
 	@Test
 	void unsupportedShapesAreSkipped() throws IOException {
-		// sh:sparql constraints can not be validated with the generated SPARQL queries, so the shape is skipped
-		Repository shapes = repositoryWith(PREFIXES
-				+ "ex:SparqlShape a sh:NodeShape ;\n"
-				+ "  sh:targetClass ex:Person ;\n"
-				+ "  sh:sparql [ a sh:SPARQLConstraint ; sh:message \"always\" ;\n"
-				+ "    sh:select \"SELECT $this WHERE { $this a ?type }\" ] .\n");
+		// sh:minInclusive can not be validated with the generated SPARQL queries, so the shape is skipped
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:SparqlShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				""");
 		Repository data = repository();
 
 		try (RepositoryConnection conn = data.getConnection()) {
 			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#age"), literal(5));
 		}
 
 		assertTrue(new ShaclRepositoryValidator().validate(data, shapes).conforms());
 	}
 
 	@Test
+	void reportsSparqlConstraintViolation() throws IOException {
+		Repository shapes = repositoryWith(
+				PREFIXES + """
+						ex:PersonShape a sh:NodeShape ;
+						  sh:targetClass ex:Person ;
+						  sh:sparql [ a sh:SPARQLConstraint ; sh:message "Person must not be blocked" ;
+						    sh:select "SELECT $this ?value WHERE { $this <http://example.com/ns#status> ?value FILTER (?value = 'blocked') }" ] .
+						""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#status"), literal("blocked"));
+			conn.add(iri("http://example.com/ns#bob"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#bob"), iri("http://example.com/ns#status"), literal("active"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(1, report.getValidationResult().size());
+		assertTrue(report.asModel().contains(null, SHACL.FOCUS_NODE, iri("http://example.com/ns#alice")));
+		assertTrue(report.asModel().contains(null, SHACL.VALUE, literal("blocked")));
+		assertTrue(report.asModel()
+				.contains(null, SHACL.SOURCE_CONSTRAINT_COMPONENT, SHACL.SPARQL_CONSTRAINT_COMPONENT));
+	}
+
+	@Test
+	void reportsSparqlConstraintViolationOnPropertyShape() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; sh:sparql [ a sh:SPARQLConstraint ; sh:message "too young" ;
+				    sh:select "SELECT $this ?value WHERE { $this $PATH ?value FILTER (?value < 18) }" ] ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#age"), literal(5));
+			conn.add(iri("http://example.com/ns#bob"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#bob"), iri("http://example.com/ns#age"), literal(42));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, shapes);
+
+		assertFalse(report.conforms());
+		assertEquals(1, report.getValidationResult().size());
+		assertTrue(report.asModel().contains(null, SHACL.FOCUS_NODE, iri("http://example.com/ns#alice")));
+		assertTrue(report.asModel().contains(null, SHACL.VALUE, literal(5)));
+		assertTrue(report.asModel().contains(null, SHACL.RESULT_PATH, iri("http://example.com/ns#age")));
+	}
+
+	@Test
+	void sparqlConstraintFailureIsReported() throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + """
+				ex:PersonShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:sparql [ a sh:SPARQLConstraint ;
+				    sh:select "SELECT $this (true AS ?failure) WHERE { $this a ?type }" ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+		}
+
+		assertThrows(ShaclSparqlConstraintFailureException.class,
+				() -> new ShaclRepositoryValidator().validate(data, shapes).conforms());
+	}
+
+	@Test
+	void sparqlConstraintResolvesPrefixesDeclaredOnReferencedNode() throws IOException {
+		ValidationReport report = validateSparqlConstraintWithPrefixes("""
+				ex:Prefixes sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.com/ns#"^^xsd:anyURI ] ,
+				  [ sh:prefix "other" ; sh:namespace "http://other.example/ns#"^^xsd:anyURI ] .
+				""");
+
+		assertFalse(report.conforms());
+		assertTrue(report.asModel().contains(null, SHACL.FOCUS_NODE, iri("http://example.com/ns#alice")));
+	}
+
+	// W3C SHACL test sparql/node/prefixes-001
+	@Test
+	void sparqlConstraintResolvesPrefixesDeclaredOnImportedNode() throws IOException {
+		ValidationReport report = validateSparqlConstraintWithPrefixes("""
+				ex:Imported sh:declare [ sh:prefix "ex" ; sh:namespace "http://example.com/ns#"^^xsd:anyURI ] .
+				ex:Prefixes <http://www.w3.org/2002/07/owl#imports> ex:Imported ;
+				  sh:declare [ sh:prefix "other" ; sh:namespace "http://other.example/ns#"^^xsd:anyURI ] .
+				""");
+
+		assertFalse(report.conforms());
+		assertTrue(report.asModel().contains(null, SHACL.FOCUS_NODE, iri("http://example.com/ns#alice")));
+	}
+
+	private static ValidationReport validateSparqlConstraintWithPrefixes(String prefixDeclarations)
+			throws IOException {
+		Repository shapes = repositoryWith(PREFIXES + prefixDeclarations + """
+				ex:StatusShape a sh:NodeShape ;
+				  sh:targetNode ex:alice ;
+				  sh:sparql [ sh:prefixes ex:Prefixes ;
+				    sh:select "SELECT $this ?value WHERE { $this ex:status ?value FILTER (?value = other:Blocked) }" ] .
+				""");
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#status"),
+					iri("http://other.example/ns#Blocked"));
+		}
+
+		return new ShaclRepositoryValidator().validate(data, shapes);
+	}
+
+	@Test
 	void supportedShapesAreStillValidatedNextToUnsupportedOnes() throws IOException {
-		Repository shapes = repositoryWith(MIN_COUNT_SHAPE
-				+ "ex:SparqlShape a sh:NodeShape ;\n"
-				+ "  sh:targetClass ex:Person ;\n"
-				+ "  sh:sparql [ a sh:SPARQLConstraint ; sh:message \"always\" ;\n"
-				+ "    sh:select \"SELECT $this WHERE { $this a ?type }\" ] .\n");
+		Repository shapes = repositoryWith(MIN_COUNT_SHAPE + """
+				ex:SparqlShape a sh:NodeShape ;
+				  sh:targetClass ex:Person ;
+				  sh:property [ sh:path ex:age ; sh:minInclusive 18 ] .
+				""");
 		Repository data = repository();
 
 		try (RepositoryConnection conn = data.getConnection()) {

@@ -24,6 +24,7 @@ import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RSX;
 import org.eclipse.rdf4j.model.vocabulary.SHACL;
+import org.eclipse.rdf4j.query.Binding;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.TupleQuery;
@@ -36,7 +37,6 @@ import org.eclipse.rdf4j.sail.shacl.ast.Cache;
 import org.eclipse.rdf4j.sail.shacl.ast.ContextWithShape;
 import org.eclipse.rdf4j.sail.shacl.ast.ShaclUnsupportedException;
 import org.eclipse.rdf4j.sail.shacl.ast.Shape;
-import org.eclipse.rdf4j.sail.shacl.ast.ValidationApproach;
 import org.eclipse.rdf4j.sail.shacl.ast.ValidationQuery;
 import org.eclipse.rdf4j.sail.shacl.ast.constraintcomponents.ConstraintComponent;
 import org.eclipse.rdf4j.sail.shacl.ast.planNodes.PlanNodeHelper;
@@ -93,7 +93,8 @@ public class ShaclRepositoryValidator {
 				Dataset dataset = dataGraph.length == 0 ? null : PlanNodeHelper.asDefaultGraphDataset(dataGraph);
 
 				try (CloseableIteration<? extends ValidationTuple> tuples = validationQuery.evaluate(
-						query -> evaluate(dataConnection, query, dataset), dataGraph, shape.getContexts())) {
+						(query, bindings) -> evaluate(dataConnection, query, bindings, dataset), dataGraph,
+						shape.getContexts())) {
 					results.add(new ValidationResultIterator(tuples,
 							ShaclSailConfig.VALIDATION_RESULTS_LIMIT_PER_CONSTRAINT_DEFAULT));
 				}
@@ -130,10 +131,8 @@ public class ShaclRepositoryValidator {
 	}
 
 	private static ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {
-		ValidationApproach approach = shape.getOptimalBulkValidationApproach();
-		if (approach != ValidationApproach.SPARQL) {
-			logger.debug("Skipping shape {}: it can not be validated with SPARQL queries (approach: {})",
-					shape.getId(), approach);
+		if (!shape.canValidateOnRepository()) {
+			logger.debug("Skipping shape {}: it can not be validated with SPARQL queries", shape.getId());
 			return null;
 		}
 
@@ -152,8 +151,11 @@ public class ShaclRepositoryValidator {
 	}
 
 	private static CloseableIteration<? extends BindingSet> evaluate(RepositoryConnection connection, String query,
-			Dataset dataset) {
+			BindingSet bindings, Dataset dataset) {
 		TupleQuery tupleQuery = connection.prepareTupleQuery(query);
+		for (Binding binding : bindings) {
+			tupleQuery.setBinding(binding.getName(), binding.getValue());
+		}
 		if (dataset != null) {
 			tupleQuery.setDataset(dataset);
 		}

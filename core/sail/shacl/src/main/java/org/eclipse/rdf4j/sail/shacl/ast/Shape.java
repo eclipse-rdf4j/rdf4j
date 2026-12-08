@@ -540,6 +540,12 @@ abstract public class Shape implements ConstraintComponent, Identifiable {
 
 	}
 
+	@Override
+	public boolean canValidateOnRepository() {
+		return !constraintComponents.isEmpty()
+				&& constraintComponents.stream().allMatch(ConstraintComponent::canValidateOnRepository);
+	}
+
 	public final List<Literal> getMessage() {
 		if (message.isEmpty()) {
 			return getDefaultMessage();
