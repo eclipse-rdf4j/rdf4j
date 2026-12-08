@@ -141,7 +141,8 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
-		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan || isIsland(plan)) {
+		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+				|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput || isIsland(plan)) {
 			return true;
 		}
 		if (plan instanceof JoinPlan join) {

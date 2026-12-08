@@ -2668,7 +2668,8 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		return new NativeSubqueryPlan(prepared.step(), outSlots, outNames, frameInputSlots, sourceNames, parameterNames,
 				privateParameters.toArray(String[]::new), boundary, prepared.context(), workerFactory,
-				prepared.lateralStepFactory());
+				prepared.lateralStepFactory(), canDiscardWithoutEvaluation(expr),
+				LmdbNativeCostVectors.algebraRowLimit(expr));
 	}
 
 	/** One lexical preparation recipe, bound independently to the coordinator or an actual worker authority. */

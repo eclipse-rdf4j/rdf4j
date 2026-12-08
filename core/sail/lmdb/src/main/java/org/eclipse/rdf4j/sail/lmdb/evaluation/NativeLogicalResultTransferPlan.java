@@ -253,7 +253,8 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 
 		@Override
 		public double estimateRows(RowState row, long boundMask) {
-			return lexical.estimateRows(row, boundMask);
+			return (lexical.producedMask() & boundMask) == 0L ? lexical.physicalInput().rows()
+					: lexical.estimateRows(row, boundMask);
 		}
 
 		@Override
@@ -292,18 +293,27 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 	}
 
 	static boolean hasExclusiveInput(SlotPlan input) {
+		return hasExclusiveInput(input, false);
+	}
+
+	static boolean hasSelectedExclusiveInput(SlotPlan input) {
+		return hasExclusiveInput(input, true);
+	}
+
+	private static boolean hasExclusiveInput(SlotPlan input, boolean selected) {
 		return switch (input) {
-		case NativeSubqueryPlan lexical -> lexical.independentOfOuterRow();
+		case NativeSubqueryPlan lexical -> !selected && lexical.independentOfOuterRow();
+		case ExclusiveInput exclusive -> selected;
 		case FilterPlan filter -> filter.filter.capabilities().atPlacement(filter.filterMask).replaySafe()
-				&& hasExclusiveInput(filter.arg);
+				&& hasExclusiveInput(filter.arg, selected);
 		case ExtensionPlan extension -> Arrays.stream(extension.copies)
-				.allMatch(copy -> copy.encounterOrderReplaySafe) && hasExclusiveInput(extension.arg);
+				.allMatch(copy -> copy.encounterOrderReplaySafe) && hasExclusiveInput(extension.arg, selected);
 		case MultiJoinPlan join when join.children.length > 0 -> Arrays.stream(join.filters)
 				.allMatch(filter -> filter.filter.capabilities().atPlacement(filter.mask).replaySafe())
-				&& hasExclusiveInput(join.children[0]);
-		case JoinPlan join -> hasExclusiveInput(join.left);
-		case LeftJoinPlan join -> hasExclusiveInput(join.left);
-		case UnionPlan union -> hasExclusiveInput(union.left) || hasExclusiveInput(union.right);
+				&& hasExclusiveInput(join.children[0], selected);
+		case JoinPlan join -> hasExclusiveInput(join.left, selected);
+		case LeftJoinPlan join -> hasExclusiveInput(join.left, selected);
+		case UnionPlan union -> hasExclusiveInput(union.left, selected) || hasExclusiveInput(union.right, selected);
 		default -> false;
 		};
 	}

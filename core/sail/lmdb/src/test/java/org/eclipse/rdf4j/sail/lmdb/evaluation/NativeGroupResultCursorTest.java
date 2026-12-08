@@ -31,6 +31,7 @@ import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +53,7 @@ import org.mockito.stubbing.Answer;
 
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
+import tools.jackson.databind.json.JsonMapper;
 
 class NativeGroupResultCursorTest {
 	@Test
@@ -122,6 +124,118 @@ class NativeGroupResultCursorTest {
 		}
 		assertTrue(inputClosed.get());
 		assertTrue(source.executionContext().isClosed());
+	}
+
+	@Test
+	void aPartialGroupKeyPublishesTheCompletedPrefixBeforeDrainingInput() throws Exception {
+		AtomicInteger reads = new AtomicInteger();
+		AtomicBoolean closed = new AtomicBoolean();
+		String certificateFile = System.getProperty("rdf4j.lmdb.test.prefixCertificate");
+		List<String> events = certificateFile == null ? null : new ArrayList<>();
+		NativeLmdbQuerySource delegate = mockScanSource(NativeLmdbQuerySource.class, CALLS_REAL_METHODS);
+		when(delegate.idSpace()).thenReturn(delegate);
+		when(delegate.hasCanonicalIds()).thenReturn(true);
+		when(delegate.lazyValue(anyLong())).thenAnswer(call -> SimpleValueFactory.getInstance()
+				.createLiteral((long) call.getArgument(0)));
+		when(delegate.indexName(anyLong(), anyLong(), anyLong(), anyLong())).thenReturn("spoc");
+		when(delegate.indexName(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong()))
+				.thenAnswer(call -> call.getArgument(0) == StatementOrder.S ? "spoc" : "");
+		Answer<RecordIterator> records = call -> new RecordIterator() {
+			private int index;
+			{
+				if (events != null) {
+					events.add("open");
+				}
+			}
+
+			@Override
+			public long[] next() {
+				if (events != null) {
+					events.add("pull");
+				}
+				if (index == 100) {
+					return null;
+				}
+				int position = index++;
+				reads.incrementAndGet();
+				return new long[] { 100L + position / 4, 9L, 200L + position % 4, 300L + position % 2 };
+			}
+
+			@Override
+			public void close() {
+				closed.set(true);
+				if (events != null) {
+					events.add("close");
+				}
+			}
+		};
+		doAnswer(records).when(delegate)
+				.statements(any(StatementOrder.class), anyLong(), anyLong(), anyLong(), anyLong());
+		doAnswer(records).when(delegate).statements(anyLong(), anyLong(), anyLong(), anyLong());
+
+		SyntheticValueSource source = SyntheticValueSource.forEvaluation(delegate);
+		SlotPlan input = new PatternPlan(Term.slot(0), Term.constant(9L), Term.slot(1), Term.slot(2),
+				ContextConstraint.UNRESTRICTED, false, "spoc", 100D);
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("group", 0, "value", 1, "context", 2), null);
+		layout.freeze(List.of("group", "value", "context"));
+		AggregateSpec[] specs = { AggregateSpec.star("count") };
+		NativeGroupIteration iteration = new NativeGroupIteration(source, input, layout, new int[] { 0, 2 }, specs,
+				false, EmptyBindingSet.getInstance(), null, null, false, null);
+		NativeGroupResultCursor.GroupingPlan selected = null;
+		List<Integer> inputOrder = new ArrayList<>();
+		List<List<Long>> runs = new ArrayList<>();
+		if (events != null) {
+			RowState proof = new RowState(source, layout, EmptyBindingSet.getInstance());
+			try {
+				assertTrue(iteration.initialize(proof));
+				selected = NativeGroupResultCursor.orderedPlan(iteration, proof);
+				assertNotNull(selected);
+				var order = LmdbNativeOrderPlanner
+						.aggregateInCurrentOrder(selected.input(), iteration.groupSlots, specs, proof).order;
+				for (long component : order.positions) {
+					if (Long.bitCount(component) != 1) {
+						break;
+					}
+					inputOrder.add(Long.numberOfTrailingZeros(component));
+				}
+			} finally {
+				proof.closeDecodedInputs();
+			}
+		}
+		try (NativeGroupResultCursor cursor = new NativeGroupResultCursor(null, iteration, source.executionContext(),
+				true, selected, true)) {
+			NativeResultRow first = cursor.next();
+			assertNotNull(first);
+			assertEquals(2L, ((Literal) first.cell("count").value()).longValue());
+			assertEquals(5, reads.get(), "only the completed prefix and one boundary row are read");
+			NativeResultRow second = cursor.next();
+			assertNotNull(second);
+			assertEquals(2L, ((Literal) second.cell("count").value()).longValue());
+			assertEquals(5, reads.get(), "all groups in a completed prefix drain before the next prefix");
+			assertFalse(closed.get());
+			if (events != null) {
+				long previous = ((Literal) first.cell("group").value()).longValue();
+				runs.add(List.of(previous));
+				for (NativeResultRow result = second; result != null; result = cursor.next()) {
+					long group = ((Literal) result.cell("group").value()).longValue();
+					assertEquals(2L, ((Literal) result.cell("count").value()).longValue());
+					if (group != previous) {
+						runs.add(List.of(group));
+						previous = group;
+					}
+				}
+				assertEquals(25, runs.size());
+			}
+		}
+		assertTrue(closed.get());
+		assertTrue(source.executionContext().isClosed());
+		if (events != null) {
+			JsonMapper.builder()
+					.build()
+					.writeValue(Path.of(certificateFile).toFile(), Map.of(
+							"version", 1, "inputOrder", inputOrder, "groupKeys", iteration.groupSlots,
+							"prefix", selected.prefixSlots(), "events", events, "runs", runs));
+		}
 	}
 
 	@ParameterizedTest

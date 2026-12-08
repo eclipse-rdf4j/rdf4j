@@ -372,6 +372,16 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 			long limit, boolean strictCompare, LmdbNativeEvaluationStrategy strategy, TupleExpr originalExpr,
 			QueryEvaluationContext context, Set<String> optionalOnlyNames, PatternPlan prefixPattern,
 			LmdbPrefixRunPlan prefixRunPlan) {
+		this(source, arg, layout, sourceSlots, targetNames, distinct, orderSlots, orderAscending, offset,
+				limit, strictCompare, strategy, originalExpr, context, optionalOnlyNames, prefixPattern,
+				prefixRunPlan, null);
+	}
+
+	private NativeRowsStep(NativeLmdbQuerySource source, SlotPlan arg, NativeSlotLayout layout, int[] sourceSlots,
+			String[] targetNames, boolean distinct, int[] orderSlots, boolean[] orderAscending, long offset,
+			long limit, boolean strictCompare, LmdbNativeEvaluationStrategy strategy, TupleExpr originalExpr,
+			QueryEvaluationContext context, Set<String> optionalOnlyNames, PatternPlan prefixPattern,
+			LmdbPrefixRunPlan prefixRunPlan, NativeTupleDistinctPlan selectedDistinct) {
 		this.source = source;
 		this.arg = arg;
 		this.replaySafe = SlotPlan.encounterOrderReplaySafe(arg);
@@ -398,7 +408,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		this.prefixPattern = prefixPattern;
 		this.prefixRunPlan = prefixRunPlan;
 		this.generatedKeys = distinct ? NativeGeneratedKeyPlan.distinct(arg, sourceSlots) : NativeGeneratedKeyPlan.NONE;
-		this.distinctPlan = previewDistinctPlan();
+		this.distinctPlan = selectedDistinct == null ? previewDistinctPlan() : selectedDistinct;
 		this.constantFalseGuards = collectConstantFalseGuards(arg);
 	}
 
@@ -521,13 +531,14 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 	}
 
 	private NativeResultCursor evaluateNativeDirect(BindingSet bindings) {
-		return evaluateNativeDirect(bindings, null, null, false);
+		return evaluateNativeDirect(bindings, null, null, null, false);
 	}
 
 	private NativeResultCursor evaluateNativeDirect(BindingSet bindings,
 			NativeLogicalResultTransferPlan.AliasProjection aliasProjection, Set<String> observedColumns,
-			boolean selectedInput) {
-		if (distinct || orderSlots.length != 0 || snapshotRows || hasOptionalOnlyBinding(bindings)) {
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet, boolean selectedInput) {
+		if (distinct && !selectedInput || orderSlots.length != 0 || snapshotRows
+				|| hasOptionalOnlyBinding(bindings)) {
 			throw new IllegalStateException("An RDF mapping observer requires FULL_VALUE aggregate demand");
 		}
 		NativeLmdbQuerySource evaluation = evaluationSource(bindings);
@@ -539,7 +550,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		return new NativeRowsResultCursor(this, evaluation, bindings, owner,
 				evaluation != source && evaluation instanceof SyntheticValueSource synthetic
 						&& !SyntheticValueSource.inheritedEvaluation(synthetic),
-				aliasProjection, observedColumns, selectedInput);
+				aliasProjection, observedColumns, predicateSet, selectedInput);
 	}
 
 	@Override
@@ -554,7 +565,7 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical) {
 		boolean sliced = offset != 0L || limit >= 0L;
-		if (distinct || orderSlots.length != 0 || !boundedLexical && sliced || snapshotRows
+		if (orderSlots.length != 0 || !boundedLexical && sliced || snapshotRows
 				|| hasOptionalOnlyBinding(bindings)) {
 			return null;
 		}
@@ -574,29 +585,50 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 					: direct;
 			SlotPlan input = selected == null && boundedLexical && !SlotPlan.requiresPhysicalCells(arg) ? arg
 					: selected;
+			NativeTupleDistinctPlan selectedDistinct = null;
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet = null;
+			if (distinct && input != null) {
+				if (SlotPlan.requiresPhysicalCells(input)) {
+					return null;
+				}
+				// An unordered window still selects from its input sequence. The lexical handoff must
+				// deduplicate before slicing without introducing a new producer ordering at that boundary.
+				if (!sliced && forcedExecutionStrategyName() == null) {
+					predicateSet = LmdbWildcardPredicateBatch.predicateSet(input, row, sourceSlots);
+				}
+				selectedDistinct = sliced || predicateSet != null ? NativeTupleDistinctPlan.global(input, sourceSlots)
+						: LmdbNativeOrderPlanner.tuple(input, sourceSlots, row);
+				input = selectedDistinct.arg;
+			}
 			NativeAggregateCostQuotes.Input quote = input == null ? null
 					: NativeAggregateCostQuotes.describe(input, row, row.boundMask());
 			if (quote == null) {
 				return null;
 			}
-			NativeAggregateCostQuotes.Input output = quote.expressions(sourceSlots.length);
+			NativeAggregateCostQuotes.Input output = selectedDistinct == null ? quote
+					: quote.distinct(selectedDistinct);
+			if (predicateSet != null) {
+				output = predicateSet.quote(output);
+			}
+			output = output.expressions(sourceSlots.length);
 			if (sliced) {
 				output = output.sliced(offset, limit);
 			}
-			NativePhysicalOutputEvidence evidence = NativeLogicalResultTransferPlan.projectedEvidence(input,
-					row, sourceSlots, targetNames, output);
+			NativePhysicalOutputEvidence evidence = distinct ? null
+					: NativeLogicalResultTransferPlan.projectedEvidence(input, row, sourceSlots, targetNames, output);
 			if (evidence == null && !SlotPlan.requiresPhysicalCells(input)) {
 				evidence = NativePhysicalOutputEvidence.rdfRows(input, output, planningSource, bindings, sourceSlots,
-						targetNames);
+						targetNames, selectedDistinct);
 			}
 			NativeLogicalResultTransferPlan.AliasProjection aliases = null;
-			if (boundedLexical && (evidence == null || !evidence.supportsSinglePass())) {
+			if ((boundedLexical || distinct) && (evidence == null || !evidence.supportsSinglePass())) {
 				return null;
 			}
-			if (boundedLexical && !sliced) {
+			if (boundedLexical && !sliced && !distinct) {
 				aliases = NativeLogicalResultTransferPlan.singlePassProjection(input, row, sourceSlots, targetNames);
 			}
-			return physicalResult(input, output, evidence, NativeEntryBindings.snapshot(bindings), aliases);
+			return physicalResult(input, output, evidence, NativeEntryBindings.snapshot(bindings), aliases,
+					selectedDistinct, predicateSet);
 		} catch (RuntimeException | Error problem) {
 			failure = problem;
 			throw problem;
@@ -614,20 +646,20 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 
 	private NativePhysicalResultPlan physicalResult(SlotPlan input, NativeAggregateCostQuotes.Input quote,
 			NativePhysicalOutputEvidence evidence, BindingSet quotedBindings,
-			NativeLogicalResultTransferPlan.AliasProjection aliases) {
-		NativeRowsStep bound = new NativeRowsStep(source, input, layout, sourceSlots, targetNames, false,
+			NativeLogicalResultTransferPlan.AliasProjection aliases, NativeTupleDistinctPlan selectedDistinct,
+			LmdbWildcardPredicateBatch.PredicateSet predicateSet) {
+		NativeRowsStep bound = new NativeRowsStep(source, input, layout, sourceSlots, targetNames, distinct,
 				orderSlots, orderAscending, offset, limit, strictCompare, strategy, originalExpr, context, Set.of(),
-				null,
-				null);
+				null, null, selectedDistinct);
 		NativeResultStep executable = new NativeResultStep() {
 			@Override
 			public NativeResultCursor evaluateNative(BindingSet bindings) {
-				return bound.evaluateNativeDirect(bindings, aliases, null, true);
+				return bound.evaluateNativeDirect(bindings, aliases, null, predicateSet, true);
 			}
 
 			@Override
 			public NativeResultCursor evaluateProjectedNative(BindingSet bindings, Set<String> observedColumns) {
-				return bound.evaluateNativeDirect(bindings, aliases, observedColumns, true);
+				return bound.evaluateNativeDirect(bindings, aliases, observedColumns, predicateSet, true);
 			}
 
 			@Override
@@ -643,27 +675,33 @@ final class NativeRowsStep implements NativeResultStep, LmdbNativePhysicalPlan {
 		NativePhysicalInputRecipe recipe = NativePhysicalInputRecipe.capture(input);
 		NativeResultStep selected = new NativeSelectedResultStep(executable, this, input, null, null, null, null);
 		return new NativePhysicalResultPlan(selected, quote,
-				aliases != null || evidence == null || recipe == null || !NativeWorkerPlanBinder.canBind(input) ? null
-						: (prepared, worker, bindings) -> {
-							if (!(prepared instanceof NativeRowsStep actual)
-									|| !Arrays.equals(sourceSlots, actual.sourceSlots)
-									|| !Arrays.equals(targetNames, actual.targetNames) || actual.distinct
-									|| actual.orderSlots.length != 0 || actual.snapshotRows || actual.offset != offset
-									|| actual.limit != limit || strictCompare != actual.strictCompare
-									|| queryExecutionPolicy() != actual.queryExecutionPolicy()
-									|| !Set.copyOf(Arrays.asList(optionalOnlyNames))
-											.equals(Set.copyOf(Arrays.asList(actual.optionalOnlyNames)))
-									|| !NativePhysicalOutputEvidence.sameEntry(quotedBindings, bindings)
-									|| !evidence.validFor(worker.source())
-									|| !evidence.sourceFamilyMatches(actual.source)
-									|| !recipe.matches(actual.arg)) {
-								return null;
-							}
-							SlotPlan rebound = NativeAggregatePhysicalPlan.rebindInput(input, actual.arg, worker);
-							return rebound == null ? null
-									: actual.physicalResult(rebound, quote, evidence, quotedBindings, null);
-						},
-				(aliases == null ? "ROWS[" : "ALIAS_PROJECTION[")
+				aliases != null || selectedDistinct != null || evidence == null || recipe == null
+						|| !NativeWorkerPlanBinder.canBind(input) ? null
+								: (prepared, worker, bindings) -> {
+									if (!(prepared instanceof NativeRowsStep actual)
+											|| !Arrays.equals(sourceSlots, actual.sourceSlots)
+											|| !Arrays.equals(targetNames, actual.targetNames) || actual.distinct
+											|| actual.orderSlots.length != 0 || actual.snapshotRows
+											|| actual.offset != offset
+											|| actual.limit != limit || strictCompare != actual.strictCompare
+											|| queryExecutionPolicy() != actual.queryExecutionPolicy()
+											|| !Set.copyOf(Arrays.asList(optionalOnlyNames))
+													.equals(Set.copyOf(Arrays.asList(actual.optionalOnlyNames)))
+											|| !NativePhysicalOutputEvidence.sameEntry(quotedBindings, bindings)
+											|| !evidence.validFor(worker.source())
+											|| !evidence.sourceFamilyMatches(actual.source)
+											|| !recipe.matches(actual.arg)) {
+										return null;
+									}
+									SlotPlan rebound = NativeAggregatePhysicalPlan.rebindInput(input, actual.arg,
+											worker);
+									return rebound == null ? null
+											: actual.physicalResult(rebound, quote, evidence, quotedBindings, null,
+													null, null);
+								},
+				(predicateSet != null ? "DISTINCT[WILDCARD_PREDICATE_SET:"
+						: selectedDistinct != null ? "DISTINCT[" + selectedDistinct.strategy + ":"
+								: aliases == null ? "ROWS[" : "ALIAS_PROJECTION[")
 						+ NativeAggregatePhysicalPlan.inputProperties(input) + ']',
 				evidence);
 	}

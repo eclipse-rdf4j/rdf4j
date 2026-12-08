@@ -70,6 +70,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 	private final QueryEvaluationContext context;
 	private final long producedMask;
 	private final WorkerFactory workerFactory;
+	private final boolean discardable;
+	private final long outputRowLimit;
 	private final BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory;
 	private final NativeAggregateCostQuotes.Input physicalInput;
 	private final NativePhysicalResultPlan physicalRecipe;
@@ -99,6 +101,26 @@ final class NativeSubqueryPlan implements SlotPlan {
 			Projection projection, QueryEvaluationContext context,
 			WorkerFactory workerFactory,
 			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory) {
+		this(step, outSlots, outNames, frameInputSlots, frameInputNames, frameParameterNames, privateGraphParameters,
+				projection, context, workerFactory, lateralStepFactory, false);
+	}
+
+	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
+			Projection projection, QueryEvaluationContext context,
+			WorkerFactory workerFactory,
+			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
+			boolean discardable) {
+		this(step, outSlots, outNames, frameInputSlots, frameInputNames, frameParameterNames, privateGraphParameters,
+				projection, context, workerFactory, lateralStepFactory, discardable,
+				LmdbNativeCostVectors.algebraRowLimit(projection));
+	}
+
+	NativeSubqueryPlan(QueryEvaluationStep step, int[] outSlots, String[] outNames, int[] frameInputSlots,
+			String[] frameInputNames, String[] frameParameterNames, String[] privateGraphParameters,
+			Projection projection, QueryEvaluationContext context, WorkerFactory workerFactory,
+			BiFunction<Set<String>, NativeExecutionContext, QueryEvaluationStep> lateralStepFactory,
+			boolean discardable, long outputRowLimit) {
 		this.step = step;
 		this.outSlots = outSlots.clone();
 		this.outNames = outNames.clone();
@@ -114,6 +136,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 		this.projection = projection;
 		this.context = context;
 		this.workerFactory = workerFactory;
+		this.discardable = discardable;
+		this.outputRowLimit = outputRowLimit;
 		this.lateralStepFactory = lateralStepFactory;
 		this.physicalInput = null;
 		this.physicalRecipe = null;
@@ -138,6 +162,8 @@ final class NativeSubqueryPlan implements SlotPlan {
 		context = original.context;
 		producedMask = original.producedMask;
 		workerFactory = original.workerFactory;
+		discardable = original.discardable;
+		outputRowLimit = original.outputRowLimit;
 		lateralStepFactory = null;
 		physicalInput = recipe.input();
 		physicalRecipe = recipe;
@@ -146,6 +172,78 @@ final class NativeSubqueryPlan implements SlotPlan {
 
 	boolean workerBindable() {
 		return workerFactory != null && (physicalRecipe == null || physicalRecipe.rebindRecipe() != null);
+	}
+
+	boolean independentJoinOperand() {
+		return discardable && independentOfOuterRow() && workerBindable();
+	}
+
+	/**
+	 * A projection of all variable positions of one local pattern is its own compatible probe. The body must not change
+	 * cardinality or order the rows before selecting a slice. Slot positions stay private to each layout.
+	 */
+	PatternPlan compatiblePatternProbe(RowState row) {
+		if (!independentJoinOperand() || !(step instanceof NativeRowsStep rows)
+				|| !(rows.arg instanceof PatternPlan pattern) || rows.distinct || rows.snapshotRows
+				|| rows.orderSlots.length != 0 || rows.offset != 0L || rows.limit >= 0L
+				|| rows.sourceSlots.length != outSlots.length || rows.optionalOnlyNames.length != 0
+				|| statementSource(rows.source) != statementSource(row.source)
+				|| !portablePatternTerms(pattern, rows.source)) {
+			return null;
+		}
+		NativeExecutionContext execution = executionContextOrNull(row);
+		BindingSet queryBase = execution == null ? row.base : execution.queryBase();
+		int[] remap = new int[rows.layout.slotNames().length];
+		Arrays.fill(remap, -1);
+		long projected = 0L;
+		for (int column = 0; column < rows.sourceSlots.length; column++) {
+			int childSlot = rows.sourceSlots[column];
+			int output = Arrays.asList(outNames).indexOf(rows.targetNames[column]);
+			if (childSlot < 0 || output < 0 || remap[childSlot] >= 0) {
+				return null;
+			}
+			String inputName = rows.layout.slotName(childSlot);
+			// The independent body uses the query entry frame, not bindings supplied by an enclosing cursor.
+			// A private inherited binding cannot be moved to a differently named slot in the outer frame.
+			Value inherited = queryBase.getValue(inputName);
+			if (inherited != null && (!inputName.equals(outNames[output])
+					|| !inherited.equals(row.base.getValue(inputName))
+					|| (row.boundMask() & (1L << outSlots[output])) == 0L)) {
+				return null;
+			}
+			remap[childSlot] = outSlots[output];
+			projected |= 1L << childSlot;
+		}
+		if (projected != pattern.producedMask()) {
+			return null;
+		}
+		return new PatternPlan(remap(pattern.s, remap), remap(pattern.p, remap), remap(pattern.o, remap),
+				remap(pattern.c, remap), pattern.contexts, pattern.namedContextScope, pattern.statementOrder,
+				pattern.indexName, pattern.range, pattern.staticEstimate, pattern.accessProfile);
+	}
+
+	private static NativeLmdbQuerySource statementSource(NativeLmdbQuerySource source) {
+		while (source instanceof SyntheticValueSource synthetic) {
+			source = synthetic.delegate;
+		}
+		return source;
+	}
+
+	private static boolean portablePatternTerms(PatternPlan pattern, NativeLmdbQuerySource source) {
+		// A plan-synthetic constant belongs to the child catalog, even over the same statement snapshot.
+		while (source instanceof SyntheticValueSource synthetic) {
+			if (synthetic.catalog.contains(pattern.s.constant) || synthetic.catalog.contains(pattern.p.constant)
+					|| synthetic.catalog.contains(pattern.o.constant)
+					|| synthetic.catalog.contains(pattern.c.constant)) {
+				return false;
+			}
+			source = synthetic.delegate;
+		}
+		return true;
+	}
+
+	private static Term remap(Term term, int[] slots) {
+		return term.hasSlot() ? new Term(slots[term.slot], term.constant, term.bindConstant) : term;
 	}
 
 	boolean requiresPhysicalResults() {
@@ -248,7 +346,7 @@ final class NativeSubqueryPlan implements SlotPlan {
 		NativeSubqueryPlan result = new NativeSubqueryPlan(bound.step(), outSlots, outNames, frameInputSlots,
 				frameInputNames,
 				frameParameterNames, privateGraphParameters, projection, bound.context(), workerFactory,
-				bound.lateralStepFactory());
+				bound.lateralStepFactory(), discardable, outputRowLimit);
 		if (physicalInput != null) {
 			NativePhysicalResultPlan recipe;
 			try (SyntheticValueSource.EvaluationScope ignored = SyntheticValueSource
@@ -263,9 +361,14 @@ final class NativeSubqueryPlan implements SlotPlan {
 		return result;
 	}
 
+	long outputRowLimit() {
+		return outputRowLimit;
+	}
+
 	@Override
 	public double estimateRows(RowState row, long boundMask) {
-		return LmdbNativeCostVectors.algebraRows(projection, row == null ? null : row.source);
+		return LmdbNativeCostVectors.capRows(LmdbNativeCostVectors.algebraRows(projection,
+				row == null ? null : row.source), outputRowLimit);
 	}
 
 	@Override

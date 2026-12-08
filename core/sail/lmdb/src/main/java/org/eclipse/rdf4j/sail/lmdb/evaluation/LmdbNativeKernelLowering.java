@@ -2622,13 +2622,13 @@ final class LmdbNativeKernelLowering {
 				List<MaskedFilter> multiFilters = java.util.Arrays.asList(multiJoin.filters);
 				List<MaskedFilter> filterContext = new ArrayList<>(filters);
 				filterContext.addAll(multiFilters);
-				if (tryLowerHashJoin(multiJoin, row)) {
+				boolean exclusive = NativeLogicalResultTransferPlan.hasSelectedExclusiveInput(multiJoin);
+				if (!exclusive && (tryLowerHashJoin(multiJoin, row) || tryLowerCyclicCore(multiJoin, row))) {
 					return lowerRegisteredFilters(multiFilters);
 				}
-				if (tryLowerCyclicCore(multiJoin, row)) {
-					return lowerRegisteredFilters(multiFilters);
-				}
-				SlotPlan[] order = multiJoin.derivedPlanForLowering(row, availableBindings()).order;
+				// A selected one-shot subquery must remain on the driving edge when lowering this chain.
+				SlotPlan[] order = exclusive ? multiJoin.derivedPlan(row.boundMask() | availableBindings()).order
+						: multiJoin.derivedPlanForLowering(row, availableBindings()).order;
 				// Under DISTINCT sinking (plan 32 M4), branches whose fresh variables are all projected away
 				// contribute existence only — they lower to Exists semijoins AFTER the spine has produced their
 				// anchor variables, instead of multiplying rows the DISTINCT would collapse anyway.

@@ -31,6 +31,7 @@ final class NativePhysicalInputRecipe {
 		MULTI_JOIN,
 		MERGE_JOIN,
 		UNION,
+		ORDERED_UNION,
 		SINGLETON,
 		EMPTY
 	}
@@ -140,6 +141,12 @@ final class NativePhysicalInputRecipe {
 		}
 		if (plan instanceof UnionPlan union) {
 			return composite(Kind.UNION, List.of(union.left, union.right), List.of());
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			NativePhysicalInputRecipe arms = composite(Kind.UNION, List.of(union.left, union.right), List.of());
+			return arms == null ? null
+					: new NativePhysicalInputRecipe(Kind.ORDERED_UNION,
+							Arrays.stream(union.orderSlots).boxed().toList(), arms);
 		}
 		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
 			return capture(exclusive.lexical());

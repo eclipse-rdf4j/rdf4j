@@ -544,16 +544,14 @@ final class NativeAggregateCostQuotes {
 			}
 		}
 		if (plan instanceof UnionPlan union) {
-			Input left = describe(union.left, row, boundMask);
-			Input right = describe(union.right, row, boundMask);
-			if (left != null && right != null) {
-				LmdbNativeCostVector work = left.operations()
-						.plus(right.operations())
-						.plus(LmdbNativeCostVector.point(BRANCH_OPEN, 2D));
-				return new Input(add(left.rows, right.rows), 0D, 0D, 0D, 0D,
-						add(left.lowRows, right.lowRows), LmdbNativeCostVector.upperAdd(left.highRows, right.highRows),
-						work, left.workEvidence.combine(right.workEvidence));
+			Input quote = unionInput(union.left, union.right, row, boundMask);
+			if (quote != null) {
+				return quote;
 			}
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			Input quote = unionInput(union.left, union.right, row, boundMask);
+			return quote == null ? null : quote.expressions(union.orderSlots.length);
 		}
 		// Composite inputs use the same execution profile as ordinary row execution. Its expected work is useful,
 		// but a grouped producer, correlated replay or unknown child may execute at a different physical grain.
@@ -575,6 +573,20 @@ final class NativeAggregateCostQuotes {
 					operations, NativePhysicalWorkEvidence.incomplete("Composite input physical grain is not proved"));
 		}
 		return null;
+	}
+
+	private static Input unionInput(SlotPlan leftPlan, SlotPlan rightPlan, RowState row, long boundMask) {
+		Input left = describe(leftPlan, row, boundMask);
+		Input right = describe(rightPlan, row, boundMask);
+		if (left == null || right == null) {
+			return null;
+		}
+		LmdbNativeCostVector work = left.operations()
+				.plus(right.operations())
+				.plus(LmdbNativeCostVector.point(BRANCH_OPEN, 2D));
+		return new Input(add(left.rows, right.rows), 0D, 0D, 0D, 0D, add(left.lowRows, right.lowRows),
+				LmdbNativeCostVector.upperAdd(left.highRows, right.highRows), work,
+				left.workEvidence.combine(right.workEvidence));
 	}
 
 	/** Group cardinality is a bound, not an invented distinct-key estimate. Inherited work belongs to one opener. */
@@ -605,6 +617,21 @@ final class NativeAggregateCostQuotes {
 					LmdbNativeCostVector.upperMultiply(highRows, count));
 			return new Input(rows, scanned, seeks, expressions, decoded, lowRows, highRows, inherited.plus(added),
 					withoutOwnedTotals(workEvidence, NativePhysicalWorkEvidence.bit(INTERPRETED_ROW)));
+		}
+
+		Input distinct(NativeTupleDistinctPlan plan) {
+			int keys = Math.max(1, plan.keySlots.length);
+			double outputHigh = plan.keySlots.length == 0 ? Math.min(1D, highRows) : highRows;
+			double outputLow = Math.min(1D, lowRows);
+			LmdbNativeCostVector membership = LmdbNativeCostVector.bounds(DISTINCT_UPDATE,
+					multiply(lowRows, keys), multiply(rows, keys), LmdbNativeCostVector.upperMultiply(highRows, keys));
+			NativePhysicalWorkEvidence evidence = withoutOwnedTotals(workEvidence,
+					NativePhysicalWorkEvidence.bit(DISTINCT_UPDATE));
+			if (plan.strategy != NativeDistinctStrategy.ADJACENT) {
+				evidence = evidence.withMissingProof("Exact row DISTINCT can require membership spill");
+			}
+			return new Input(Math.min(rows, outputHigh), 0D, 0D, 0D, 0D, outputLow, outputHigh,
+					operations().plus(membership), evidence);
 		}
 
 		Input replayed(int columns) {

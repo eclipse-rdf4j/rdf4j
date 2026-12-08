@@ -95,6 +95,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 				.append(plan.streaming())
 				.append(",groups=")
 				.append(Arrays.toString(groups))
+				.append(",prefix=")
+				.append(Arrays.toString(plan.prefixSlots()))
 				.append(",membership=")
 				.append(Arrays.toString(plan.channels().modes))
 				.append(",reducers=");
@@ -111,18 +113,51 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 
 	/** Binds only proven independent lexical producers. The original AUTO plan remains a separate alternative. */
 	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row) {
-		return bindLexicalInputs(input, row, false);
+		if (input instanceof NativeSubqueryPlan subquery) {
+			NativeSubqueryPlan bound = subquery.withPhysicalPlan(row, false);
+			return bound == null ? input : bound;
+		}
+		if (input instanceof ExtensionPlan extension) {
+			SlotPlan child = bindLexicalInputs(extension.arg, row);
+			return child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
+		}
+		if (input instanceof FilterPlan filter) {
+			SlotPlan child = bindLexicalInputs(filter.arg, row);
+			return child == filter.arg ? input
+					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
+		}
+		if (input instanceof JoinPlan join) {
+			SlotPlan left = bindLexicalInputs(join.left, row);
+			SlotPlan right = bindLexicalInputs(join.right, row);
+			return left == join.left && right == join.right ? input : new JoinPlan(left, right);
+		}
+		if (input instanceof LeftJoinPlan join) {
+			SlotPlan left = bindLexicalInputs(join.left, row);
+			SlotPlan right = bindLexicalInputs(join.right, row);
+			return left == join.left && right == join.right ? input
+					: new LeftJoinPlan(left, right, join.lexicalSharedSlots,
+							join.lexicalHashKeys, join.lexicalProblemSlots);
+		}
+		if (input instanceof UnionPlan union) {
+			SlotPlan left = bindLexicalInputs(union.left, row);
+			SlotPlan right = bindLexicalInputs(union.right, row);
+			return left == union.left && right == union.right ? input : new UnionPlan(left, right);
+		}
+		return input;
 	}
 
 	static SlotPlan bindLexicalInputs(SlotPlan input, RowState row, boolean boundedLexical) {
+		if (!boundedLexical) {
+			return bindLexicalInputs(input, row);
+		}
 		if (input instanceof NativeSubqueryPlan subquery) {
-			return subquery.withPhysicalPlan(row, boundedLexical);
+			return subquery.withPhysicalPlan(row, true);
 		}
 		if (input instanceof ExtensionPlan extension) {
-			SlotPlan child = bindLexicalInputs(extension.arg, row, boundedLexical);
+			SlotPlan child = bindLexicalInputs(extension.arg, row, true);
 			return child == null ? null : child == extension.arg ? input : new ExtensionPlan(child, extension.copies);
 		}
-		return boundedLexical ? null : input;
+		return null;
 	}
 
 	/** Uses the already prepared worker callbacks and the selected physical order, never a new child ranking. */
@@ -159,6 +194,8 @@ record NativeAggregatePhysicalPlan(SlotPlan input, Retention retention, Producer
 	enum Retention {
 		/** A completed group prefix, or a single global state, requires no cross-group membership sort. */
 		STREAMING,
+		/** Exact online membership can move to scratch storage while the cursor advances once. */
+		SPILLABLE_MEMBERSHIP,
 		/** Exact input events pass through membership, encounter and output sorts, including resident runs. */
 		BOUNDED_EVENTS,
 		/** Mergeable per-key partials replace per-input events in resident and spilled storage. */

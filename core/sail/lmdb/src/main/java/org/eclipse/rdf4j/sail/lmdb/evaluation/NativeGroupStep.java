@@ -24,7 +24,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -285,64 +284,61 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 				return null;
 			}
 			NativeAggregateCostQuotes quotes = new NativeAggregateCostQuotes(iteration, row, null, false);
-			Map<LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>, NativeGroupResultCursor.GroupingPlan> plans = new IdentityHashMap<>();
-			Map<String, LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>> proposalsByTag = new HashMap<>();
+			record OfferedGroup(NativeGroupResultCursor.GroupingPlan plan, NativeAggregateCostQuotes.Input output,
+					NativePhysicalOutputEvidence evidence) {
+			}
+			Map<String, OfferedGroup> plans = new HashMap<>();
 			LmdbNativeOffers<NativeGroupResultCursor.GroupingPlan> offers = new LmdbNativeOffers<NativeGroupResultCursor.GroupingPlan>(
 					LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
 							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
-			{
-				NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row);
-				NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
-				for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
-						: boundedLexical ? List.of(ordered) : List.of(ordered, table)) {
-					SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(candidate.input(), row);
-					SlotPlan input = direct == null
-							? NativeAggregatePhysicalPlan.bindLexicalInputs(candidate.input(), row)
-							: direct;
-					if (input == null || NativeAggregateCostQuotes.describe(input, row, row.boundMask()) == null) {
-						continue;
-					}
-					NativeGroupResultCursor.GroupingPlan bound = new NativeGroupResultCursor.GroupingPlan(input,
-							candidate.channels(), candidate.streaming(), candidate.tag());
-					LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan> proposal = quotes.attach(
-							new LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>(() -> bound,
-									input.estimateWork(row, row.boundMask()),
-									bound.tag(), () -> {
-									}).withAggregatePhysicalPlan(
-											NativeAggregatePhysicalPlan.typed(bound, iteration)));
-					plans.put(proposal, bound);
-					proposalsByTag.put(proposal.tag, proposal);
-					offers.offer(proposal.tag, () -> proposal);
+			NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row);
+			NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
+			for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
+					: List.of(ordered, table)) {
+				SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(candidate.input(), row);
+				SlotPlan input = direct == null ? NativeAggregatePhysicalPlan.bindLexicalInputs(candidate.input(), row)
+						: direct;
+				NativeAggregateCostQuotes.Input child = input == null ? null
+						: NativeAggregateCostQuotes.describe(input, row, row.boundMask());
+				if (child == null) {
+					continue;
 				}
-				LmdbNativeCandidate<NativeGroupResultCursor.GroupingPlan> choice = new LmdbNativeDispatchLoop<>(
-						LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), originalExpr)
-								.forcing(forcedExecutionStrategyName())
-								.quotedChoice(null);
-				LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan> chosen = choice == null ? null
-						: proposalsByTag.get(choice.id());
-				if (chosen == null) {
-					return null;
-				}
-				NativeGroupResultCursor.GroupingPlan bound = plans.get(chosen);
-				NativeAggregateCostQuotes.Input child = NativeAggregateCostQuotes.describe(bound.input(), row,
-						row.boundMask());
-				NativePhysicalWorkQuote chosenEstimate = chosen.typedQuote();
-				if (chosenEstimate == null) {
-					chosenEstimate = chosen.directTimingQuote();
+				NativeGroupResultCursor.GroupingPlan bound = candidate.withInput(input);
+				NativeAggregatePhysicalPlan physical = NativeAggregatePhysicalPlan.typed(bound, iteration);
+				LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan> proposal = quotes.attach(
+						new LmdbNativeStrategyProposal<NativeGroupResultCursor.GroupingPlan>(() -> bound,
+								input.estimateWork(row, row.boundMask()), bound.tag(), () -> {
+								}).withAggregatePhysicalPlan(physical));
+				NativePhysicalWorkQuote quote = proposal.typedQuote();
+				if (quote == null) {
+					quote = proposal.directTimingQuote();
 				}
 				double highRows = groupSlots.length == 0 ? 1D : child.highRows();
 				double lowRows = groupSlots.length == 0 && havingCondition == null ? 1D : 0D;
-				NativeAggregateCostQuotes.Input output = new NativeAggregateCostQuotes.Input(highRows,
-						0D, 0D, 0D, 0D, lowRows, highRows, chosenEstimate.total(),
-						chosenEstimate.workEvidence().inherited());
+				double expectedRows = groupSlots.length == 0 ? 1D : child.rows();
+				NativeAggregateCostQuotes.Input output = new NativeAggregateCostQuotes.Input(expectedRows,
+						0D, 0D, 0D, 0D, lowRows, highRows, quote.total(), quote.workEvidence().inherited());
 				NativePhysicalOutputEvidence evidence = NativePhysicalOutputEvidence.grouped(output, bound, iteration,
-						chosen.aggregatePhysicalPlan(), chosen.coldAnchor());
+						physical, proposal.coldAnchor());
 				if (boundedLexical && (evidence == null || !evidence.supportsSinglePass())) {
-					return null;
+					continue;
 				}
-				return physicalResult(bound, output, evidence, quotes.snapshot(iteration.forcedExecutionStrategy),
-						iteration.decisionPoint());
+				plans.put(bound.tag(), new OfferedGroup(bound, output, evidence));
+				offers.offer(bound.tag(), () -> proposal);
+				if (boundedLexical && bound.streaming()) {
+					// A bounded consumer can use the admitted complete-prefix reducer. A retaining table is needed
+					// only when that recipe cannot satisfy the handoff or the requested rows have no complete prefix.
+					break;
+				}
 			}
+			LmdbNativeCandidate<NativeGroupResultCursor.GroupingPlan> choice = new LmdbNativeDispatchLoop<>(
+					LmdbNativeDecisionPoint.GROUP_PHYSICAL, offers.strategies(), originalExpr)
+							.forcing(forcedExecutionStrategyName())
+							.quotedChoice(null);
+			OfferedGroup chosen = choice == null ? null : plans.get(choice.id());
+			return chosen == null ? null
+					: physicalResult(chosen.plan(), chosen.output(), chosen.evidence(),
+							quotes.snapshot(iteration.forcedExecutionStrategy), iteration.decisionPoint());
 		} catch (IOException problem) {
 			QueryEvaluationException converted = new QueryEvaluationException(problem);
 			failure = converted;
@@ -408,8 +404,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 							}
 							SlotPlan input = NativeAggregatePhysicalPlan.rebindInput(bound.input(), actual.arg, worker);
 							return input == null ? null
-									: actual.physicalResult(new NativeGroupResultCursor.GroupingPlan(input,
-											bound.channels(), bound.streaming(), bound.tag()), output, evidence,
+									: actual.physicalResult(bound.withInput(input), output, evidence,
 											snapshot,
 											decisionPoint);
 						},
@@ -1717,21 +1712,15 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 								// 5.8x slower than the factorized tail on a spoc-only store)
 								.withCostQuote(LmdbNativePackedFtree.aggregateQuote(packedPlan, row, groupSlots,
 										aggregates)));
-			} else if (LmdbNativeFactorAlgebra.candidate(arg)) {
-				arbiter.offer(() -> estimatedProposal(
-						() -> LmdbNativePackedFtree.tryEvaluateAggregateSerial(arg, row, groupSlots, aggregates, this,
-								explainTarget),
-						LmdbNativePackedFtree.AGGREGATE_SERIAL,
-						LmdbNativePackedFtree.estimateAggregateWork(arg, row, groupSlots, aggregates))
-								// composed factor algebra: priced as its pipeline with a group update per row until
-								// it has a lane quote of its own
-								.withCostQuote(LmdbNativeCostQuote.streaming(
-										LmdbNativeCostVectors.plan(arg, row, row.boundMask(),
-												LmdbNativeCostVector.Feature.GENERATED_ROW)
-												.plus(LmdbNativeCostVectors.perRow(
-														LmdbNativeCostVector.Feature.GROUP_UPDATE,
-														LmdbNativeWork.rowsOut(arg, row, row.boundMask()), row)),
-										groupSlots.length == 0 ? 1D : Double.NaN)));
+			} else {
+				offerPackedFactorAlgebra(arbiter, arg, row, LmdbNativePackedFtree.AGGREGATE_SERIAL);
+				if (NativeGroupResultCursor.allowsReorderedGrouping(this)) {
+					SlotPlan inlined = LmdbNativeOrderPlanner.inlineTransparentPatterns(arg, row);
+					if (inlined != arg) {
+						offerPackedFactorAlgebra(arbiter, inlined, row,
+								LmdbNativePackedFtree.AGGREGATE_SERIAL + "(inlineProjection)");
+					}
+				}
 			}
 			arbiter.offer(() -> LmdbNativePackedFtree.proposeParallelAggregate(arg, row, groupSlots, aggregates,
 					this, explainTarget));
@@ -1781,18 +1770,27 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		// opener will bind; wildcardIr and the other source-shape hints are suitable for pricing only.
 		boolean allowFixedContexts = singleAuthority || forcedExecutionStrategy != null
 				|| !orderedDistinctSpecialist;
-		LmdbNativeKernelExecution.AggregateAdmission compiledAdmission = compiledIr
-				? LmdbNativeKernelExecution.aggregateAdmission(arg, row, groupSlots, aggregates,
-						havingCondition, false, strictCompare, allowFixedContexts, explainTarget)
+		SlotPlan directKernelInput = compiledIr || interpretedIr
+				? NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row)
 				: null;
-		LmdbNativeKernelExecution.AggregateAdmission interpretedAdmission = interpretedIr
-				? LmdbNativeKernelExecution.aggregateAdmission(arg, row, groupSlots, aggregates,
-						havingCondition, true, strictCompare, allowFixedContexts, explainTarget)
+		if (directKernelInput != null && SlotPlan.requiresPhysicalCells(directKernelInput)) {
+			directKernelInput = null;
+		}
+		SerialKernel compiled = compiledIr ? serialKernel(row, directKernelInput, false, allowFixedContexts) : null;
+		SerialKernel interpreted = interpretedIr ? serialKernel(row, directKernelInput, true, allowFixedContexts)
 				: null;
-		String compiledSerialRoute = compiledAdmission == null ? null : compiledAdmission.route();
-		String interpretedSerialRoute = interpretedAdmission == null ? null : interpretedAdmission.route();
-		compiledIr = compiledIr && compiledSerialRoute != null;
-		interpretedIr = interpretedIr && interpretedSerialRoute != null;
+		String compiledSerialRoute = compiled == null ? null : compiled.admission().route();
+		String interpretedSerialRoute = interpreted == null ? null : interpreted.admission().route();
+		// An exclusive cursor belongs to the serial evaluation. Retain the original worker-bindable producer
+		// independently, and price it with its own admission rather than the serial handoff's quote.
+		LmdbNativeKernelExecution.AggregateAdmission compiledParallel = parallelIr && compiledIr
+				? parallelKernelAdmission(compiled, row, false, allowFixedContexts)
+				: null;
+		LmdbNativeKernelExecution.AggregateAdmission interpretedParallel = parallelIr && interpretedIr
+				? parallelKernelAdmission(interpreted, row, true, allowFixedContexts)
+				: null;
+		compiledIr = compiled != null;
+		interpretedIr = interpreted != null;
 		String compiledSerialTag = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE.equals(forcedExecutionStrategy)
 				? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE
 				: compiledSerialRoute != null ? compiledSerialRoute : LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
@@ -1807,9 +1805,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		String interpretedParallelTag = typeMatrixIr
 				? LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_PARALLEL_INTERPRETED
 				: LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED;
-		String highestIrTag = compiledIr && parallelIr
+		String highestIrTag = compiledParallel != null
 				? compiledParallelTag
-				: interpretedIr && parallelIr
+				: interpretedParallel != null
 						? interpretedParallelTag
 						: compiledIr ? compiledSerialTag : interpretedIr ? interpretedSerialTag : null;
 		if (forcedExecutionStrategy != null && logger.isInfoEnabled()) {
@@ -1850,37 +1848,24 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			final LmdbNativeWork irAggregateWork = candidateWork;
 			final LmdbNativeWork irAggregatePlanning = irAggregateWork.known() ? irAggregateWork
 					: LmdbNativeWork.planning(arg, row, row.boundMask());
-			if (parallelIr) {
-				if (compiledIr) {
-					arbiter.offer(() -> parallelKernelProposal(row, compiledAdmission, compiledParallelTag, false,
-							allowFixedContexts, irAggregateWork, irAggregatePlanning));
-				}
-				if (interpretedIr) {
-					arbiter.offer(() -> parallelKernelProposal(row, interpretedAdmission, interpretedParallelTag, true,
-							allowFixedContexts, irAggregateWork, irAggregatePlanning));
-				}
+			if (compiledParallel != null) {
+				arbiter.offer(() -> parallelKernelProposal(row, compiledParallel, compiledParallelTag, false,
+						allowFixedContexts, irAggregateWork, irAggregatePlanning));
 			}
-			if (compiledIr) {
-				arbiter.offer(() -> withKernelQuote(estimatedProposal(() -> {
-					return LmdbNativeKernelExecution.tryEvaluateAggregateSerial(arg, row,
-							groupSlots, aggregates, this, explainTarget, havingCondition, false,
-							allowFixedContexts);
-				}, compiledSerialTag, irAggregateWork)
-						.withPlanningWork(irAggregatePlanning)
-						.withOptionalAggregatePhysicalPlan(compiledAdmission.physicalPlan(arg, row, false)),
-						row, compiledSerialTag, 0, compiledAdmission));
+			if (interpretedParallel != null) {
+				arbiter.offer(() -> parallelKernelProposal(row, interpretedParallel, interpretedParallelTag, true,
+						allowFixedContexts, irAggregateWork, irAggregatePlanning));
 			}
-			if (interpretedIr) {
-				arbiter.offer(() -> withKernelQuote(estimatedProposal(() -> {
-					return LmdbNativeKernelExecution.tryEvaluateAggregateSerial(arg, row,
-							groupSlots, aggregates, this, explainTarget, havingCondition, true,
-							allowFixedContexts);
-				}, interpretedSerialTag, irAggregateWork)
-						.withPlanningWork(irAggregatePlanning)
-						.withOptionalAggregatePhysicalPlan(interpretedAdmission.physicalPlan(arg, row, false)),
-						row, interpretedSerialTag, 0, interpretedAdmission));
+			if (compiled != null) {
+				arbiter.offer(() -> serialKernelProposal(row, compiled, compiledSerialTag, allowFixedContexts,
+						irAggregateWork, irAggregatePlanning));
+			}
+			if (interpreted != null) {
+				arbiter.offer(() -> serialKernelProposal(row, interpreted, interpretedSerialTag, allowFixedContexts,
+						irAggregateWork, irAggregatePlanning));
 			}
 		}
+
 		if (!typeMatrixOwned && replaySafe && !opaque && orderedSinglePatternHandlesRow()) {
 			arbiter.offer(() -> estimatedProposal(() -> {
 				List<BindingSet> result = evaluateOrderedSinglePatternGroups(row, metrics);
@@ -1900,7 +1885,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		// A replay-safe input does not make an opaque reducer order-independent. The changing-context
 		// nested-loop candidate must decline before execution; a forced request retains its existing fallback.
 		if (!typeMatrixOwned && (!opaque || forcedExecutionStrategy != null)) {
-			SlotPlan planned = NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row);
+			SlotPlan planned = directKernelInput == null ? NativeAggregatePhysicalPlan.bindLexicalInputs(arg, row)
+					: directKernelInput;
 			SlotPlan quotedInput = planned != null && planned != arg
 					&& NativeAggregateCostQuotes.describe(planned, row, row.boundMask()) != null ? planned : arg;
 			boolean reserveStartup = !LmdbNativeForceableStrategies.forces(forcedExecutionStrategy,
@@ -1917,7 +1903,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 											NativeGroupTable.directRetention(groupSlots, aggregates))
 									: null));
 			if (quotedInput != arg) {
-				arbiter.offer(
+				// The unbound child can still run if the prepared recipe declines, but its legacy island
+				// estimate doesn't include the producer or replay that this fallback actually opens.
+				arbiter.terminalFallback(
 						() -> estimatedProposal(
 								() -> evaluateSequential(row, sequentialContext, metrics, arg, reserveStartup),
 								LmdbNativeAttemptMetrics.PATH_NESTED_LOOP + "(autoChild)",
@@ -1936,6 +1924,41 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					LmdbNativeAttemptMetrics.PATH_TYPE_MATRIX, typeMatrixWork));
 		}
 
+	}
+
+	/** The projected pattern and the ordinary lexical recipe compete as distinct physical inputs. */
+	private void offerPackedFactorAlgebra(LmdbNativeCandidateOffers<List<BindingSet>> arbiter, SlotPlan input,
+			RowState row, String tag) throws IOException {
+		if (!LmdbNativeFactorAlgebra.candidate(input)) {
+			return;
+		}
+		SlotPlan exclusive = NativeLogicalResultTransferPlan.bindExclusiveInput(input, row);
+		boolean ownsInput = exclusive != null && !SlotPlan.requiresPhysicalCells(exclusive);
+		SlotPlan selected = ownsInput ? exclusive : input;
+		boolean orderedInput = LmdbNativePackedAlgebraAggregate.requiresOrderedInput(selected, row, aggregates);
+		arbiter.offer(() -> {
+			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(
+					() -> LmdbNativePackedFtree.tryEvaluateAggregateSerial(selected, row, groupSlots, aggregates, this,
+							explainTarget),
+					tag, orderedInput ? selected.estimateWork(row, row.boundMask())
+							: LmdbNativePackedFtree.estimateAggregateWork(selected, row, groupSlots, aggregates));
+			if (ownsInput) {
+				// The selected producer is traversed once by the ordered scalar collector. Charge its actual recipe
+				// and scalar traversal, rather than a generated factor pipeline that would reopen it.
+				return proposal.withCostQuote(sequentialQuote(selected, row))
+						.withAggregatePhysicalPlan(new NativeAggregatePhysicalPlan(selected,
+								NativeGroupTable.directRetention(groupSlots, aggregates)));
+			}
+			if (orderedInput) {
+				return proposal.withCostQuote(sequentialQuote(selected, row));
+			}
+			return proposal.withCostQuote(LmdbNativeCostQuote.streaming(
+					LmdbNativeCostVectors
+							.plan(selected, row, row.boundMask(), LmdbNativeCostVector.Feature.GENERATED_ROW)
+							.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
+									LmdbNativeWork.rowsOut(selected, row, row.boundMask()), row)),
+					groupSlots.length == 0 ? 1D : Double.NaN));
+		});
 	}
 
 	List<BindingSet> evaluateArbitrated(RowState row, LmdbNativeAttemptMetrics metrics, SlotPlan originalArg) {
@@ -2024,6 +2047,44 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		}
 	}
 
+	private record SerialKernel(SlotPlan input, LmdbNativeKernelExecution.AggregateAdmission admission) {
+	}
+
+	private SerialKernel serialKernel(RowState row, SlotPlan direct, boolean interpreted, boolean allowFixedContexts) {
+		if (direct != null) {
+			LmdbNativeKernelExecution.AggregateAdmission admission = LmdbNativeKernelExecution.aggregateAdmission(
+					direct, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
+					allowFixedContexts, explainTarget);
+			if (admission != null) {
+				return new SerialKernel(direct, admission);
+			}
+		}
+		LmdbNativeKernelExecution.AggregateAdmission admission = LmdbNativeKernelExecution.aggregateAdmission(
+				arg, row, groupSlots, aggregates, havingCondition, interpreted, strictCompare,
+				allowFixedContexts, explainTarget);
+		return admission == null ? null : new SerialKernel(arg, admission);
+	}
+
+	private LmdbNativeKernelExecution.AggregateAdmission parallelKernelAdmission(SerialKernel serial, RowState row,
+			boolean interpreted, boolean allowFixedContexts) {
+		return serial != null && serial.input() == arg ? serial.admission()
+				: LmdbNativeKernelExecution.aggregateAdmission(arg, row, groupSlots, aggregates, havingCondition,
+						interpreted, strictCompare, allowFixedContexts, explainTarget);
+	}
+
+	private LmdbNativeStrategyProposal<List<BindingSet>> serialKernelProposal(RowState row, SerialKernel kernel,
+			String tag, boolean allowFixedContexts, LmdbNativeWork work, LmdbNativeWork planningWork) {
+		SlotPlan input = kernel.input();
+		LmdbNativeKernelExecution.AggregateAdmission admission = kernel.admission();
+		return withKernelQuote(estimatedProposal(
+				() -> LmdbNativeKernelExecution.tryEvaluateAggregateSerial(input, row, groupSlots, aggregates, this,
+						explainTarget, havingCondition, admission.interpreted(), allowFixedContexts),
+				tag, work)
+						.withPlanningWork(planningWork)
+						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(input, row, false)),
+				input, row, tag, 0, admission);
+	}
+
 	private LmdbNativeStrategyProposal<List<BindingSet>> parallelKernelProposal(RowState row,
 			LmdbNativeKernelExecution.AggregateAdmission admission, String tag, boolean interpreted,
 			boolean allowFixedContexts, LmdbNativeWork serialWork, LmdbNativeWork serialPlanning) {
@@ -2047,7 +2108,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers))
 						.withParallelShape(LmdbNativeStaticPrior.ParallelShape.aggregate(arg, row,
 								row.boundMask(), groupSlots)),
-				row, tag, workers, admission);
+				arg, row, tag, workers, admission);
 	}
 
 	private LmdbNativeStrategyProposal<List<BindingSet>> estimatedProposal(
@@ -2111,19 +2172,20 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 	 * stream at the measured speed-up. Inputs already priced by physical work keep that quote instead.
 	 */
 	private LmdbNativeStrategyProposal<List<BindingSet>> withKernelQuote(
-			LmdbNativeStrategyProposal<List<BindingSet>> proposal, RowState row, String tag, int workers,
+			LmdbNativeStrategyProposal<List<BindingSet>> proposal, SlotPlan input, RowState row, String tag,
+			int workers,
 			LmdbNativeKernelExecution.AggregateAdmission admission) {
-		LmdbNativeCostQuote quote = kernelQuote(arg, row, tag, workers, admission);
+		LmdbNativeCostQuote quote = kernelQuote(input, row, tag, workers, admission);
 		if (quote == null) {
 			// Keep the existing physical access algorithm and its quote. Legacy work already charges one
 			// assignment per copy, but does not describe the nested expression evaluated by a BIND hook.
-			LmdbNativeCostVector scalar = NativeScalarCosts.additionalForKernel(arg, row, row.boundMask(),
+			LmdbNativeCostVector scalar = NativeScalarCosts.additionalForKernel(input, row, row.boundMask(),
 					admission.lowered().bindings);
 			if (!scalar.isZero()) {
 				quote = LmdbNativeStrategyProposal.quote(proposal);
 				if (workers > 0) {
 					LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(
-							arg, row, row.boundMask(), groupSlots);
+							input, row, row.boundMask(), groupSlots);
 					scalar = scalar.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 				}
 				quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(scalar), quote.outputRows(),

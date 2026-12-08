@@ -140,7 +140,8 @@ final class NativePhysicalOutputEvidence {
 
 	/** Ordinary rows can prove RDF lanes without claiming a reduced-materialization or bounded-reducer anchor. */
 	static NativePhysicalOutputEvidence rdfRows(SlotPlan input, NativeAggregateCostQuotes.Input quote,
-			NativeLmdbQuerySource source, BindingSet bindings, int[] sourceSlots, String[] targetNames) {
+			NativeLmdbQuerySource source, BindingSet bindings, int[] sourceSlots, String[] targetNames,
+			NativeTupleDistinctPlan distinct) {
 		if (SlotPlan.requiresPhysicalCells(input)) {
 			return null;
 		}
@@ -157,7 +158,11 @@ final class NativePhysicalOutputEvidence {
 				return null;
 			}
 		}
-		return rows(input, quote, source, bindings, columns, List.of());
+		NativeAggregatePhysicalPlan.Retention retention = distinct == null
+				|| distinct.strategy == NativeDistinctStrategy.ADJACENT
+						? NativeAggregatePhysicalPlan.Retention.STREAMING
+						: NativeAggregatePhysicalPlan.Retention.SPILLABLE_MEMBERSHIP;
+		return rows(input, quote, source, bindings, columns, List.of(), retention);
 	}
 
 	/** A row transfer owns the actual composed recipe and its independently selected producers. */
@@ -168,12 +173,13 @@ final class NativePhysicalOutputEvidence {
 				return null;
 			}
 		}
-		return rows(input, quote, row.source, row.base, columns, producers);
+		return rows(input, quote, row.source, row.base, columns, producers,
+				NativeAggregatePhysicalPlan.Retention.STREAMING);
 	}
 
 	private static NativePhysicalOutputEvidence rows(SlotPlan input, NativeAggregateCostQuotes.Input quote,
 			NativeLmdbQuerySource source, BindingSet bindings, Map<String, Column> columns,
-			List<NativePhysicalOutputEvidence> producers) {
+			List<NativePhysicalOutputEvidence> producers, NativeAggregatePhysicalPlan.Retention retention) {
 		NativePhysicalInputRecipe recipe = NativePhysicalInputRecipe.capture(input);
 		if (recipe == null || !(source instanceof SyntheticValueSource synthetic)
 				|| synthetic.executionContext() == null) {
@@ -187,8 +193,7 @@ final class NativePhysicalOutputEvidence {
 		Receipt receipt = new Receipt(new Object(), quote, source.idSpace(), backingSpace(source),
 				cancellation.evaluationId(), cancellation.ownerThreadId(), snapshot(source),
 				NativeEntryBindings.snapshot(bindings), List.of(), List.of(), List.of(), recipe,
-				NativeAggregatePhysicalPlan.Retention.STREAMING,
-				new Membership(List.of(), List.of(), List.of(), List.of()),
+				retention, new Membership(List.of(), List.of(), List.of(), List.of()),
 				NativeLogicalResultTransferPlan.exclusiveInputAnchor(input), singlePass, List.copyOf(producers));
 		return new NativePhysicalOutputEvidence(receipt, quote, columns);
 	}
@@ -238,6 +243,9 @@ final class NativePhysicalOutputEvidence {
 			return effectFreeInput(join.left, source) && effectFreeInput(join.right, source);
 		}
 		if (input instanceof UnionPlan union) {
+			return effectFreeInput(union.left, source) && effectFreeInput(union.right, source);
+		}
+		if (input instanceof OrderedUnionPlan union) {
 			return effectFreeInput(union.left, source) && effectFreeInput(union.right, source);
 		}
 		if (input instanceof LeftJoinPlan optional) {

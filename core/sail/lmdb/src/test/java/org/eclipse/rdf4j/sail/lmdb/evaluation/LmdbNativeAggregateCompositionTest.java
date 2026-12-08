@@ -92,6 +92,74 @@ class LmdbNativeAggregateCompositionTest {
 	}
 
 	@Test
+	void distinctUnionSubqueryIsConsumedOnce() {
+		String query = "SELECT (COUNT(*) AS ?total) WHERE { " + distinctSubjects() + " }";
+		assertSinglePassQuery(query, GROUPS);
+	}
+
+	@Test
+	void distinctProjectionDeduplicatesUnboundAndRepeatedTermsBeforeTransfer() {
+		String query = """
+				SELECT (COUNT(*) AS ?total) {
+				  { SELECT DISTINCT (?s AS ?person) {
+				    { %s }
+				    UNION { VALUES ?s { UNDEF UNDEF <urn:transfer-probe:source1> <urn:new> <urn:new> } }
+				  } }
+				}
+				""".formatted(INPUT);
+		assertSinglePassQuery(query, GROUPS + 2);
+	}
+
+	@Test
+	void distinctSubqueryAppliesItsWindowAfterDeduplicating() {
+		String query = """
+				SELECT (SUM(?number) AS ?total) {
+				  { SELECT DISTINCT ?number {
+				    { VALUES ?number { 3 3 4 4 5 6 } }
+				    UNION { VALUES ?number { 3 999 } }
+				  } OFFSET 1 LIMIT 2 }
+				}
+				""";
+		assertSinglePassQuery(query, 9);
+	}
+
+	@Test
+	void distinctSubqueryFeedsGroupedArithmeticAndOptionalWithoutReplay() {
+		assertSinglePassQuery(distinctGroupedArithmetic(EX + "missing"), GROUPS);
+	}
+
+	@Test
+	void packedAggregationConsumesTheSelectedDistinctSubqueryWithoutReplay() {
+		String predicate = EX + "label";
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var subject = vf.createIRI(EX, "source0");
+			var label = vf.createIRI(predicate);
+			connection.begin();
+			connection.add(subject, label, vf.createLiteral("first"));
+			connection.add(subject, label, vf.createLiteral("second"));
+			connection.commit();
+		}
+		assertSinglePassQuery(distinctGroupedArithmetic(predicate), GROUPS + 1, LmdbNativePackedFtree.AGGREGATE_SERIAL);
+	}
+
+	private static String distinctGroupedArithmetic(String optionalPredicate) {
+		return """
+				SELECT (SUM(?ratio) AS ?total) {
+				  { SELECT ?s (COUNT(?v) / COUNT(DISTINCT ?v) AS ?ratio)
+				    WHERE { %s %s }
+				    GROUP BY ?s
+				  }
+				  OPTIONAL { ?s <%s> ?extra }
+				}
+				""".formatted(distinctSubjects(), INPUT, optionalPredicate);
+	}
+
+	private static String distinctSubjects() {
+		return "{ SELECT DISTINCT ?s WHERE { { " + INPUT + " } UNION { " + INPUT + " } } }";
+	}
+
+	@Test
 	void aRepeatedOptionalSideStillPublishesReplay() {
 		String query = sum("VALUES ?copy { 1 2 } OPTIONAL { " + GROUPED + " }");
 		List<BindingSet> expected = evaluate(query, false, null);
@@ -204,14 +272,21 @@ class LmdbNativeAggregateCompositionTest {
 	}
 
 	private void assertSinglePass(String input, int total) {
-		String query = sum(input);
+		assertSinglePassQuery(sum(input), total);
+	}
+
+	private void assertSinglePassQuery(String query, int total) {
+		assertSinglePassQuery(query, total, null);
+	}
+
+	private void assertSinglePassQuery(String query, int total, String forced) {
 		List<BindingSet> expected = evaluate(query, false, null);
 		assertThat(expected).hasSize(1);
 		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(total);
 		long spills = NativeLazyResultReplay.SPILLS.get();
-		assertThat(evaluate(query, true, null)).containsExactlyElementsOf(expected);
+		assertThat(evaluate(query, true, forced)).containsExactlyElementsOf(expected);
 		assertThat(NativeLazyResultReplay.SPILLS.get())
-				.as("finalized groups are opened once without replay for %s", input)
+				.as("subquery results are opened once without replay for %s", query)
 				.isEqualTo(spills);
 	}
 

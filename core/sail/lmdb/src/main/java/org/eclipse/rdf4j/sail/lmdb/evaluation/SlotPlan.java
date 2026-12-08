@@ -243,6 +243,9 @@ interface SlotPlan {
 			JoinPlan join = (JoinPlan) plan;
 			return assuredMask(join.left) | assuredMask(join.right);
 		}
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			return assuredMask(merge.join) & assuredMask(merge.orderedFallback);
+		}
 		if (plan instanceof MultiJoinPlan) {
 			long assured = 0L;
 			for (SlotPlan child : ((MultiJoinPlan) plan).children) {
@@ -259,6 +262,9 @@ interface SlotPlan {
 		}
 		if (plan instanceof UnionPlan) {
 			UnionPlan union = (UnionPlan) plan;
+			return assuredMask(union.left) & assuredMask(union.right);
+		}
+		if (plan instanceof OrderedUnionPlan union) {
 			return assuredMask(union.left) & assuredMask(union.right);
 		}
 		if (plan instanceof MinusPlan) {
