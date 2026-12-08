@@ -10458,6 +10458,10 @@ namespace workbench {
                 executedRequest: () => frozenBody ? new URLSearchParams(frozenBody.toString()) : null,
                 // Kept for its repository while no Query page shows it (M13.4): hidden like a kept-alive page.
                 shelve: () => {
+                    // The form goes to whatever is shown next (another query tab, the next Query page): it starts
+                    // without this request's Cancel and request id. adopt() puts both back.
+                    setQueryRequestId('');
+                    setQueryCancelVisible(false);
                     shelvedOut = true;
                     if (renderer) {
                         renderer.suspend();
