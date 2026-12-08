@@ -16913,11 +16913,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		ByteBuffer bb = ByteBuffer.wrap(data);
 		bb.get();
 		long nsID = Varint.readUnsignedHeap(bb);
-		byte[] namespaceData = getData(txn, nsID);
-		if (namespaceData == null) {
-			return null;
-		}
-		String namespace = namespaceTextInTransaction(txn, namespaceData);
+		String namespace = namespaceTextInTransaction(txn, nsID);
 		if (namespace == null) {
 			return null;
 		}
@@ -17855,15 +17851,42 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	}
 
 	/**
-	 * Full namespace text of a namespace record read inside {@code txn} (used by snapshot readers).
+	 * Full namespace text of a namespace ID read inside {@code txn} (used by snapshot readers).
 	 *
-	 * @return the text, or {@code null} if a record of the chain is missing
+	 * @return the text, or {@code null} if the namespace or a record of its chain is missing
 	 */
-	private String namespaceTextInTransaction(long txn, byte[] record) throws IOException {
-		if (record[0] != NAMESPACE_NODE_VALUE) {
+	private String namespaceTextInTransaction(long txn, long id) throws IOException {
+		return namespaceText(MemoryStack.stackGet(), txn, id, false);
+	}
+
+	/**
+	 * Full text of a namespace ID in {@code txn}. Format 8 namespace texts are cached in the node cache, which is
+	 * larger than the regular namespace cache and follows node collection and ID reuse.
+	 */
+	private String namespaceText(MemoryStack stack, long txn, long id, boolean overlay) throws IOException {
+		long snapshot = mdb_txn_id(txn);
+		boolean writer = txn == writeTxn;
+		if (format.usesHierarchicalNamespaces()) {
+			String cached = writer ? writerNamespaceNodes.namespaceText(snapshot, id) : null;
+			if (cached == null) {
+				cached = namespaceNodes.namespaceText(snapshot, id);
+			}
+			if (cached != null) {
+				return cached;
+			}
+		}
+		byte[] record = overlay ? getDataWithOverlay(stack, txn, id) : getData(txn, id);
+		if (record == null) {
+			return null;
+		}
+		if (record.length == 0 || record[0] != NAMESPACE_NODE_VALUE) {
 			return data2namespace(record);
 		}
-		return namespaceNodeText(MemoryStack.stackGet(), txn, mdb_txn_id(txn), record);
+		String text = namespaceNodeText(stack, txn, snapshot, record);
+		if (text != null) {
+			(writer ? writerNamespaceNodes : namespaceNodes).admitNamespaceText(snapshot, id, text);
+		}
+		return text;
 	}
 
 	/**
@@ -17873,15 +17896,30 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 	 * @return the text, or {@code null} if a record of the chain is missing
 	 */
 	private String namespaceNodeText(MemoryStack stack, long txn, long snapshot, byte[] record) throws IOException {
-		List<byte[]> labels = new ArrayList<>();
-		List<Long> ids = new ArrayList<>();
-		String text = "";
+		// Levels from the namespace up to the first cached ancestor (or the root): records and label positions.
+		byte[][] records = new byte[8][];
+		int[] labelOffsets = new int[8];
+		int[] labelLengths = new int[8];
+		long[] ids = new long[8];
+		int depth = 0;
+		int length = 0;
+		String prefix = "";
 		byte[] current = record;
 		long currentId = NamespaceTrie.ROOT_ID;
 		while (true) {
 			NamespaceTrie.NodeRecord node = NamespaceTrie.decodeNodeRecord(ByteBuffer.wrap(current));
-			labels.add(Arrays.copyOfRange(current, node.labelOffset(), node.labelOffset() + node.labelLength()));
-			ids.add(currentId);
+			if (depth == records.length) {
+				records = Arrays.copyOf(records, depth * 2);
+				labelOffsets = Arrays.copyOf(labelOffsets, depth * 2);
+				labelLengths = Arrays.copyOf(labelLengths, depth * 2);
+				ids = Arrays.copyOf(ids, depth * 2);
+			}
+			records[depth] = current;
+			labelOffsets[depth] = node.labelOffset();
+			labelLengths[depth] = node.labelLength();
+			ids[depth] = currentId;
+			depth++;
+			length += node.labelLength();
 			long parent = node.parentId();
 			if (parent == NamespaceTrie.ROOT_ID) {
 				break;
@@ -17891,7 +17929,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				cached = namespaceNodes.text(snapshot, parent);
 			}
 			if (cached != null) {
-				text = cached;
+				prefix = cached;
 				break;
 			}
 			current = getData(stack, txn, parent);
@@ -17900,27 +17938,39 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 			}
 			currentId = parent;
 		}
+		// The labels in text order, decoded once; ends[i] is where level i ends in the label bytes.
+		byte[] labels = new byte[length];
+		int[] ends = new int[depth];
+		int position = 0;
+		for (int i = depth - 1; i >= 0; i--) {
+			System.arraycopy(records[i], labelOffsets[i], labels, position, labelLengths[i]);
+			position += labelLengths[i];
+			ends[i] = position;
+		}
+		String text = prefix.concat(new String(labels, StandardCharsets.UTF_8));
+		// Ancestor texts are prefixes of the text: cut them at the UTF-16 index of their byte end.
 		NamespaceNodeCache admitTo = txn == writeTxn ? writerNamespaceNodes : namespaceNodes;
-		for (int i = labels.size() - 1; i >= 0; i--) {
-			text = text.concat(new String(labels.get(i), StandardCharsets.UTF_8));
-			if (i > 0) {
-				admitTo.admitText(snapshot, ids.get(i), text);
+		int counted = 0;
+		int chars = prefix.length();
+		for (int i = depth - 1; i > 0; i--) {
+			int end = ends[i];
+			for (; counted < end; counted++) {
+				int b = labels[counted] & 0xFF;
+				if ((b & 0xC0) != 0x80) {
+					chars += b >= 0xF0 ? 2 : 1;
+				}
 			}
+			if (end < length && (labels[end] & 0xC0) == 0x80) {
+				continue; // the level ends inside a character, so its text is not a string prefix
+			}
+			admitTo.admitText(snapshot, ids[i], text.substring(0, chars));
 		}
 		return text;
 	}
 
 	/** Full text of a namespace ID read in one transaction, or {@code null} if it has no record. */
 	private String readNamespace(long id) throws IOException {
-		return readTransaction(env, (stack, txn) -> {
-			byte[] record = getDataWithOverlay(stack, txn, id);
-			if (record == null) {
-				return null;
-			}
-			return record.length > 0 && record[0] == NAMESPACE_NODE_VALUE
-					? namespaceNodeText(stack, txn, mdb_txn_id(txn), record)
-					: data2namespace(record);
-		});
+		return readTransaction(env, (stack, txn) -> namespaceText(stack, txn, id, true));
 	}
 
 	/** Namespace text of a namespace ID, for evaluation code that decodes stored IRIs directly. */

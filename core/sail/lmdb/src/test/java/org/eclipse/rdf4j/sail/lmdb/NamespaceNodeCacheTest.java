@@ -94,6 +94,33 @@ class NamespaceNodeCacheTest {
 		assertThat(cache.text(8, 1)).as("the floor never moves back").isNull();
 	}
 
+	@Test
+	void wholeNamespaceTextsDoNotEvictAncestorTexts() {
+		NamespaceNodeCache cache = new NamespaceNodeCache();
+		cache.admitText(1, 7, "http://example.org/");
+		for (long id = 100; id < 100 + 4L * NamespaceNodeCache.TEXT_CAPACITY; id++) {
+			cache.admitNamespaceText(1, id, "http://example.org/" + id + "/");
+		}
+		assertThat(cache.text(1, 7)).isEqualTo("http://example.org/");
+		long last = 100 + 4L * NamespaceNodeCache.TEXT_CAPACITY - 1;
+		assertThat(cache.namespaceText(1, last)).isEqualTo("http://example.org/" + last + "/");
+		assertThat(cache.namespaceText(1, 7)).as("ancestor texts are a separate table").isNull();
+	}
+
+	@Test
+	void wholeNamespaceTextsFollowTheSnapshotFloor() {
+		NamespaceNodeCache cache = new NamespaceNodeCache();
+		cache.admitNamespaceText(5, 42, "http://old.org/a/");
+		assertThat(cache.namespaceText(5, 42)).isEqualTo("http://old.org/a/");
+		cache.clear(8);
+		assertThat(cache.namespaceText(9, 42)).as("cleared on reuse").isNull();
+		cache.admitNamespaceText(6, 42, "http://old.org/a/");
+		assertThat(cache.namespaceText(9, 42)).as("an older snapshot cannot admit").isNull();
+		cache.admitNamespaceText(8, 42, "http://new.org/b/");
+		assertThat(cache.namespaceText(7, 42)).as("an older snapshot cannot read").isNull();
+		assertThat(cache.namespaceText(8, 42)).isEqualTo("http://new.org/b/");
+	}
+
 	private static void admitExactTwice(NamespaceNodeCache cache, long snapshot) {
 		cache.admitExact(snapshot, TEXT, 0, TEXT.length, 12, KEY);
 		cache.admitExact(snapshot, TEXT, 0, TEXT.length, 12, KEY);

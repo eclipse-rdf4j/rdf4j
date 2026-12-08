@@ -25,17 +25,19 @@ import java.util.Arrays;
  * text), and a node stops being live only when it is collected, which raises the snapshot floor (see below). So a
  * reader whose snapshot is at least the one that admitted the entry can use it as is. An older reader must confirm in
  * its own transaction that the edge key still maps to the ID, because the node may not exist yet in its snapshot.</li>
- * <li>Text entries map a node ID to its full text, unconfirmed. They are valid while the ID is live.</li>
+ * <li>Text entries map a node ID to its full text, unconfirmed. They are valid while the ID is live. Ancestors of
+ * decoded namespaces and the decoded namespaces themselves are kept in separate tables, so that many namespaces do not
+ * evict the few ancestors that end most parent-chain walks.</li>
  * </ul>
- * Each prefix table has a parallel array of entry hashes, so that a miss costs one array read instead of loading an
- * entry and its text. The hash array is only a filter: a hit is always checked against the entry itself. Whole
- * namespaces are admitted the second time they are walked (a third array remembers the hashes of the first walks), so
- * namespaces that are looked up once, which is common for unique paths, do not evict repeated ones. A node stops being
- * live when it is collected, and its ID changes meaning when the freed ID is reused. In both cases the writer calls
- * {@link #clear(long)} with its LMDB transaction ID, and from then on only readers whose snapshot is at least that
- * transaction may read or admit entries: an older snapshot can still see the collected node or the record that the ID
- * had before it was freed. Writers must not admit entries from uncommitted transactions. Readers pass their snapshot
- * (the {@code mdb_txn_id} of their transaction) to every call.
+ * Each prefix table has a parallel array of entry hashes, and each text table a parallel array of entry IDs, so that a
+ * miss costs one array read instead of loading an entry and its text. The hash array is only a filter: a hit is always
+ * checked against the entry itself. Whole namespaces are admitted the second time they are walked (a third array
+ * remembers the hashes of the first walks), so namespaces that are looked up once, which is common for unique paths, do
+ * not evict repeated ones. A node stops being live when it is collected, and its ID changes meaning when the freed ID
+ * is reused. In both cases the writer calls {@link #clear(long)} with its LMDB transaction ID, and from then on only
+ * readers whose snapshot is at least that transaction may read or admit entries: an older snapshot can still see the
+ * collected node or the record that the ID had before it was freed. Writers must not admit entries from uncommitted
+ * transactions. Readers pass their snapshot (the {@code mdb_txn_id} of their transaction) to every call.
  * <p>
  * Entries are immutable and published with plain array stores; a racing reader sees an old or a new entry, never a torn
  * one. An admission that races with {@link #clear(long)} lands in the discarded tables or is dropped. Clearing
@@ -46,6 +48,7 @@ final class NamespaceNodeCache {
 	static final int BRANCH_CAPACITY = 1 << 14;
 	static final int EXACT_CAPACITY = 1 << 13;
 	static final int TEXT_CAPACITY = 1 << 14;
+	static final int NAMESPACE_TEXT_CAPACITY = 1 << 15;
 
 	private static final class PrefixEntry {
 		private final int hash;
@@ -82,6 +85,9 @@ final class NamespaceNodeCache {
 		/** Hashes of whole namespaces walked once; the next walk admits them. */
 		private final int[] exactSeen;
 		private final TextEntry[] texts;
+		private final long[] textIds;
+		private final TextEntry[] namespaceTexts;
+		private final long[] namespaceTextIds;
 		private final long minimumSnapshot;
 
 		private Tables(long minimumSnapshot, boolean allocate) {
@@ -92,6 +98,9 @@ final class NamespaceNodeCache {
 			exactHashes = allocate ? new int[EXACT_CAPACITY] : null;
 			exactSeen = allocate ? new int[EXACT_CAPACITY] : null;
 			texts = allocate ? new TextEntry[TEXT_CAPACITY] : null;
+			textIds = allocate ? new long[TEXT_CAPACITY] : null;
+			namespaceTexts = allocate ? new TextEntry[NAMESPACE_TEXT_CAPACITY] : null;
+			namespaceTextIds = allocate ? new long[NAMESPACE_TEXT_CAPACITY] : null;
 		}
 
 		private boolean empty() {
@@ -153,20 +162,52 @@ final class NamespaceNodeCache {
 		return current;
 	}
 
+	/** The full text of an ancestor node of a decoded namespace. */
 	String text(long snapshot, long id) {
 		Tables current = tables;
 		if (snapshot < current.minimumSnapshot || current.empty()) {
 			return null;
 		}
-		TextEntry entry = current.texts[slot(idHash(id), current.texts.length)];
-		return entry != null && entry.id == id ? entry.text : null;
+		return text(current.texts, current.textIds, id);
 	}
 
 	void admitText(long snapshot, long id, String text) {
 		Tables current = admissionTables(snapshot);
 		if (current != null) {
-			current.texts[slot(idHash(id), current.texts.length)] = new TextEntry(id, text);
+			admit(current.texts, current.textIds, id, text);
 		}
+	}
+
+	/** The full text of a decoded namespace (a node that an IRI record refers to). */
+	String namespaceText(long snapshot, long id) {
+		Tables current = tables;
+		if (snapshot < current.minimumSnapshot || current.empty()) {
+			return null;
+		}
+		return text(current.namespaceTexts, current.namespaceTextIds, id);
+	}
+
+	void admitNamespaceText(long snapshot, long id, String text) {
+		Tables current = admissionTables(snapshot);
+		if (current != null) {
+			admit(current.namespaceTexts, current.namespaceTextIds, id, text);
+		}
+	}
+
+	/** The ID array filters misses without loading an entry; a hit is checked against the entry itself. */
+	private static String text(TextEntry[] table, long[] ids, long id) {
+		int slot = slot(idHash(id), table.length);
+		if (ids[slot] != id) {
+			return null;
+		}
+		TextEntry entry = table[slot];
+		return entry != null && entry.id == id ? entry.text : null;
+	}
+
+	private static void admit(TextEntry[] table, long[] ids, long id, String text) {
+		int slot = slot(idHash(id), table.length);
+		table[slot] = new TextEntry(id, text);
+		ids[slot] = id;
 	}
 
 	/** The cached whole namespace {@code text[from..end)}, if any. */
