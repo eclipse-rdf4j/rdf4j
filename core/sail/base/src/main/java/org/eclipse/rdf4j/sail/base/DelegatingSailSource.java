@@ -277,6 +277,11 @@ class DelegatingSailSource implements SailSource, FrozenFlush {
 	}
 
 	@Override
+	public void publishReaderObservations() throws SailException {
+		delegate.publishReaderObservations();
+	}
+
+	@Override
 	public boolean hasOnlyObservations() {
 		// A subclass may add work to prepare or flush. Opt in explicitly before letting callers replace them.
 		return getClass() == DelegatingSailSource.class && delegate.hasOnlyObservations();

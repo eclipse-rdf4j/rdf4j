@@ -37,6 +37,8 @@ import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
 import org.eclipse.rdf4j.model.vocabulary.RDFS;
 import org.eclipse.rdf4j.model.vocabulary.XSD;
+import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
+import org.eclipse.rdf4j.query.parser.sparql.SPARQLParser;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.SailConflictException;
 import org.eclipse.rdf4j.sail.SailConnection;
@@ -191,6 +193,61 @@ public abstract class SailIsolationLevelTest {
 			readPendingWhileActive(IsolationLevels.SERIALIZABLE);
 		} else {
 			logger.warn("{} does not support {}", store, IsolationLevels.SERIALIZABLE);
+		}
+	}
+
+	@Test
+	public void testSerializableValidatesStatementsReadThroughResultOpenAtCommit() {
+		assertSerializableValidatesOpenResult(false, false);
+	}
+
+	@Test
+	public void testSerializableValidatesQueryReadThroughResultOpenAtCommit() {
+		assertSerializableValidatesOpenResult(true, false);
+	}
+
+	@Test
+	public void testSerializableValidatesReadThroughResultOpenAtPrepare() {
+		assertSerializableValidatesOpenResult(false, true);
+	}
+
+	/**
+	 * What a transaction read is validated when it prepares, whether or not the result it read through has been closed
+	 * by then: a result that is still open has shown its caller rows like any other.
+	 */
+	private void assertSerializableValidatesOpenResult(boolean query, boolean explicitPrepare) {
+		assumeTrue(isSupported(IsolationLevels.SERIALIZABLE));
+		IRI subject = vf.createIRI("urn:serializable:open-result");
+		IRI derived = vf.createIRI("urn:serializable:derived");
+		try (SailConnection reader = store.getConnection(); SailConnection writer = store.getConnection()) {
+			writer.begin(IsolationLevels.SERIALIZABLE);
+			for (int i = 0; i < 50; i++) {
+				writer.addStatement(subject, RDFS.LABEL, vf.createLiteral(i));
+			}
+			writer.commit();
+
+			reader.begin(IsolationLevels.SERIALIZABLE);
+			CloseableIteration<?> result = query
+					? reader.evaluate(new SPARQLParser()
+							.parseQuery("SELECT ?o WHERE { <" + subject + "> <" + RDFS.LABEL + "> ?o }", null)
+							.getTupleExpr(), null, EmptyBindingSet.getInstance(), false)
+					: reader.getStatements(subject, RDFS.LABEL, null, false);
+			try {
+				assertTrue(result.hasNext());
+				result.next();
+
+				writer.begin(IsolationLevels.SERIALIZABLE);
+				writer.addStatement(subject, RDFS.LABEL, vf.createLiteral("concurrent"));
+				writer.commit();
+
+				reader.addStatement(derived, RDFS.LABEL, vf.createLiteral("written from what was read"));
+				assertThrows(SailConflictException.class, explicitPrepare ? reader::prepare : reader::commit,
+						"What was read through a result that is still open must be validated");
+			} finally {
+				result.close();
+			}
+			reader.rollback();
+			assertEquals(0, count(reader, derived, null, null, false));
 		}
 	}
 

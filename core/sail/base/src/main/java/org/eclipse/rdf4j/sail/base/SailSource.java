@@ -618,6 +618,15 @@ public interface SailSource extends SailClosable {
 	}
 
 	/**
+	 * Publishes what the readers of this source that are still open have observed so far at SERIALIZABLE, so that a
+	 * preparation that follows validates it together with what closed readers observed. Preparation calls this itself;
+	 * a caller that asks {@link #hasNothingToPublish()} or freezes the source before it prepares calls it first.
+	 */
+	@InternalUseOnly
+	default void publishReaderObservations() throws SailException {
+	}
+
+	/**
 	 * Indicates that nothing buffered in this source would change statements or namespaces when published: at most the
 	 * patterns a SERIALIZABLE transaction has read are waiting to be validated. Such a source can be validated with
 	 * {@link #validateObservations()} in place of {@link #prepare()} and {@link #flush()}.

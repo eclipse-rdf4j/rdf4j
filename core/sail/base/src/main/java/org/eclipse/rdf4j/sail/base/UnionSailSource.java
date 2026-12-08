@@ -113,7 +113,14 @@ class UnionSailSource implements SailSource {
 	}
 
 	@Override
+	public void publishReaderObservations() throws SailException {
+		primary.publishReaderObservations();
+		additional.publishReaderObservations();
+	}
+
+	@Override
 	public void prepare() throws SailException {
+		publishReaderObservations();
 		if (hasNothingToPublish()) {
 			return;
 		}

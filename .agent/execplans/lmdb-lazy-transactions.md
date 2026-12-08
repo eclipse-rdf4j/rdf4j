@@ -27,6 +27,7 @@ After this change that work is done lazily: only when there is something to publ
 - [x] (2026-12-08 12:10Z) Final measurements against a build of the baseline commit, formatter, header check, and targeted tests: LMDB gate 1,248, `core/sail/base` selection 936, MemoryStore 596 and NativeStore 601 (isolation, optimistic isolation, concurrency, connection and GH-6568 classes), all green.
 
 - [x] (2026-12-08 14:30Z) Review of the branch and its fixes: `SailSourceConnection.commitInternal` retires shared read datasets itself; the plain branch drops the observations of a reader that closes after the branch (new test in `SerializableReadObservationTest`, failing before); a transaction that attempted a write keeps the ordinary prepare path; `LmdbReadOnlyCommitTest` measures publications in rounds instead of against a threshold; new `LmdbMapGrowthReplayLifecycleTest.partlyReadTransactionResultIsNeverRestartedByMapGrowth`.
+- [x] (2026-12-08 16:30Z) Second review, of the two branch classes and the test changes. It found a gap that `main` has too: at SERIALIZABLE, what a transaction read through a result that is still open at commit was never validated. Fixed for both branch classes with `SailSource.publishReaderObservations()`, which preparation calls first. Three new cases in the shared `SailIsolationLevelTest` (failing before on MemoryStore and NativeStore, and for queries on LmdbStore). New `SharedTransactionReadDatasetTest` proves that an opted-in connection really shares its read dataset.
 
 ## Surprises & Discoveries
 
@@ -47,6 +48,9 @@ After this change that work is done lazily: only when there is something to publ
 
 - Observation: after item 4 the registration of returned values was 45 percent of the many-rows CPU: `ValueStore.sharedLazyValues`, a store-wide synchronized `HashSet` of weak references with a reference queue, receives every lazy value a read hands out.
   Evidence: async-profiler, `TrackedValues.add` 45.4 percent inclusive, of which `removeCollectedValues` 19.5 and `ValueReference.<init>` (identity hash) 15.5.
+
+- Observation: a reader's observations reach its branch only when its dataset closes, on `main` as well as here, so a SERIALIZABLE transaction whose result was still open at commit committed although what it read had changed.
+  Evidence: the same scenario run against a build of `main` and against this branch: MemoryStore committed for statement reads and for queries; LmdbStore committed for queries. With the result closed first, every case raised `SailConflictException`.
 
 - Observation: two existing tests require a read-only SERIALIZABLE transaction to fail at commit when something it read has changed: `LmdbStreamingPreflightTest.readOnlySerializableNegativeReadConflictsWithLaterPublication` and `FrozenFlushBatchTest.frozenReadOnlySerializableCarrierDetectsConflictWithNoLocalChanges`. The Lean model shows that the transaction would be serializable without the check, but the check is existing behaviour.
 
@@ -84,6 +88,10 @@ After this change that work is done lazily: only when there is something to publ
 
 - Decision: marking a transaction's result observed at its first row (item 4) stays as it is.
   Rationale: the review asked whether this takes a replay away from such a result. It does not: with the change reverted, a partly read result that map growth invalidates fails with the same `MapResizeConflictException`, and it must, because a replay starts from the first row on another read view. The new lifecycle test pins this at SNAPSHOT and SERIALIZABLE.
+  Date/Author: 2026-12-08, Claude.
+
+- Decision: the observations of open readers are published through a hook of its own, `SailSource.publishReaderObservations()`, and not from inside `prepare()` alone.
+  Rationale: a union returns from `prepare()` when neither side has anything to publish, and LmdbStore asks `hasNothingToPublish()` and freezes the branch before it prepares. Both have to hear the open readers first. A frozen coordinating branch ignores the call: what a reader observes after the freeze comes too late to be validated. A branch counts its open buffering readers and takes its guard for the call only when there is one, and then never by waiting while the thread retains another guard: a first version waited unconditionally and deadlocked two prepared owners of a union (`StreamingWritePreflightOwnershipTest`).
   Date/Author: 2026-12-08, Claude.
 
 ## Outcomes & Retrospective
@@ -175,7 +183,7 @@ The profiles and benchmark logs were kept in session scratch space and are not p
 
 No new dependencies. New declarations are private or package-private, with these exceptions, all annotated `@InternalUseOnly` and all needed because `LmdbStoreConnection` and `LmdbSailStore` live in another module than the base classes they extend or implement:
 
-- `SailSource.hasOnlyObservations()`, `SailSource.validateObservations()` and `SailSource.consumesObservations()`: default methods on the existing interface (public, as interface methods are). The defaults keep every other implementation's behaviour: `false`, unsupported, and `true`. `LmdbSailStore`'s source answers `false` to `consumesObservations()` because its sink ignores observations.
+- `SailSource.hasOnlyObservations()`, `SailSource.validateObservations()`, `SailSource.consumesObservations()` and `SailSource.publishReaderObservations()`: default methods on the existing interface (public, as interface methods are). The defaults keep every other implementation's behaviour: `false`, unsupported, `true`, and nothing to do. `LmdbSailStore`'s source answers `false` to `consumesObservations()` because its sink ignores observations.
 - `SailSourceConnection.prepareTransactionWithoutPublication()` and `SailSourceConnection.transactionHasNothingToPublish()`: `protected final`, called by `LmdbStoreConnection`. They expose no state beyond the existing `SailSource.hasNothingToPublish()`.
 - `SailSourceConnection.sharesTransactionReadDatasets()`: `protected`, default `false`, overridden to `true` by `LmdbStoreConnection`.
 

@@ -1063,6 +1063,8 @@ public abstract class SailSourceConnection extends AbstractNotifyingSailConnecti
 		SailSource transactionBranch = includeInferredBranch;
 		if (transactionBranch != null) {
 			try {
+				// A store may ask whether anything is to be published, or freeze the branch, before it prepares.
+				transactionBranch.publishReaderObservations();
 				transactionBranch.retireSnapshotsPreservingBorrowers();
 			} catch (RuntimeException | Error retireFailure) {
 				if (failure == null) {

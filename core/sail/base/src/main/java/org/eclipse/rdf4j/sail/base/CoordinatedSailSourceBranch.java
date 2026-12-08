@@ -109,6 +109,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	private volatile boolean closed;
 	private volatile boolean abandoned;
 	private final AtomicInteger abandoningDatasets = new AtomicInteger();
+
+	/** Open readers that buffer what they observe, so that preparation takes the branch guard for them only. */
+	private final AtomicInteger observingReaders = new AtomicInteger();
 	private final Object writePreflightLock = new Object();
 	private WritePreflightRegistration writePreflight;
 	private SailSource.WriteWarning writeWarning;
@@ -1058,8 +1061,16 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 				}
 			}
 		};
-		class SnapshotObserver extends StatementPreservingSailDataset {
+		class SnapshotObserver extends StatementPreservingSailDataset implements ObservingReader {
 			private boolean borrowed;
+			private ReaderObservations observations;
+
+			@Override
+			public void publishObserved() {
+				if (observations != null) {
+					observations.flush();
+				}
+			}
 
 			SnapshotObserver(SailDataset derivedFrom) {
 				super(derivedFrom);
@@ -1111,6 +1122,9 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 						semaphore.lock();
 						try {
 							observers.remove(this);
+							if (observations != null) {
+								observingReaders.decrementAndGet();
+							}
 							observerSnapshots.remove(this);
 							SnapshotLease borrowedSnapshot = borrowed ? lease : null;
 							borrowed = false;
@@ -1176,6 +1190,10 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			if (observe && serializable != null) {
 				// A transaction opens a reader per pattern it evaluates; only a root gives each a sink of its own.
 				observationSink = autoFlush ? sink(level) : new ReaderObservations(level, this::publishObservations);
+				if (observationSink instanceof ReaderObservations reader) {
+					physical.observations = reader;
+					observingReaders.incrementAndGet();
+				}
 				SailDataset observing = new ObservingSailDataset(retained, observationSink);
 				result = new DelegatingSailDataset(observing) {
 					private final AtomicBoolean released = new AtomicBoolean();
@@ -1212,8 +1230,10 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 		}
 	}
 
-	/** Called under the branch guard; staged transfers belong only to their uncommitted publication. */
-	/** The generations a reader has to look through. One that holds only observations changes nothing it can see. */
+	/**
+	 * The generations a reader has to look through; called under the branch guard. Staged transfers belong only to
+	 * their uncommitted publication, and a generation that holds only observations changes nothing a reader can see.
+	 */
 	private List<Changeset> datasetChanges() {
 		if (changes.isEmpty()) {
 			return List.of();
@@ -1230,6 +1250,38 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 			}
 		}
 		return visible;
+	}
+
+	/** A reader of this branch that buffers what it observes until it closes. */
+	private interface ObservingReader {
+		void publishObserved();
+	}
+
+	/**
+	 * Preparation validates what has been published, and a result that is still open has shown its caller rows like any
+	 * other; without this its reads would be validated only if it happened to be closed first.
+	 */
+	@Override
+	public void publishReaderObservations() throws SailException {
+		if (autoFlush || observingReaders.get() == 0) {
+			// A root's readers write through sinks of their own.
+			return;
+		}
+		// A prepared owner of this guard may be waiting for one this thread retains.
+		lockStreamingSnapshot(false);
+		try {
+			// A frozen branch was asked before it froze; what a reader observes afterwards comes too late.
+			if (closed || frozenBatch != null) {
+				return;
+			}
+			for (SailDataset observer : observers) {
+				if (observer instanceof ObservingReader reader) {
+					reader.publishObserved();
+				}
+			}
+		} finally {
+			semaphore.unlock();
+		}
 	}
 
 	/**
@@ -1579,6 +1631,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 
 	@Override
 	public void prepare() throws SailException {
+		publishReaderObservations();
 		if (hasNothingToPublish()) {
 			return;
 		}

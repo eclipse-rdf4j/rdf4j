@@ -87,6 +87,9 @@ class SailSourceBranch implements RootBranch {
 	 */
 	private final Collection<SailDataset> observers = new ArrayList<>();
 
+	/** Open readers that buffer what they observe, so that preparation takes the branch guard for them only. */
+	private final AtomicInteger observingReaders = new AtomicInteger();
+
 	/**
 	 * The underly {@link SailSource} this {@link SailSource} is derived from.
 	 */
@@ -818,8 +821,16 @@ class SailSourceBranch implements RootBranch {
 				}
 			}
 		};
-		class SnapshotObserver extends StatementPreservingSailDataset {
+		class SnapshotObserver extends StatementPreservingSailDataset implements ObservingReader {
 			private boolean borrowed;
+			private ReaderObservations observations;
+
+			@Override
+			public void publishObserved() {
+				if (observations != null) {
+					observations.flush();
+				}
+			}
 
 			SnapshotObserver(SailDataset derivedFrom) {
 				super(derivedFrom);
@@ -871,6 +882,9 @@ class SailSourceBranch implements RootBranch {
 						semaphore.lock();
 						try {
 							observers.remove(this);
+							if (observations != null) {
+								observingReaders.decrementAndGet();
+							}
 							SnapshotLease borrowedSnapshot = borrowed ? lease : null;
 							borrowed = false;
 							if (borrowedSnapshot != null) {
@@ -937,6 +951,10 @@ class SailSourceBranch implements RootBranch {
 				// A long-lived root keeps the ordinary sink: its readers are few, and its changes are published
 				// while they run.
 				observationSink = autoFlush ? sink(level) : new ReaderObservations(level, this::publishObservations);
+				if (observationSink instanceof ReaderObservations reader) {
+					physical.observations = reader;
+					observingReaders.incrementAndGet();
+				}
 				SailDataset observing = new ObservingSailDataset(retained, observationSink);
 				result = new DelegatingSailDataset(observing) {
 					private final AtomicBoolean released = new AtomicBoolean();
@@ -970,6 +988,36 @@ class SailSourceBranch implements RootBranch {
 				addFailure(failure, cleanup);
 			}
 			throw failure;
+		}
+	}
+
+	/** A reader of this branch that buffers what it observes until it closes. */
+	private interface ObservingReader {
+		void publishObserved();
+	}
+
+	/**
+	 * Preparation validates what has been published, and a result that is still open has shown its caller rows like any
+	 * other; without this its reads would be validated only if it happened to be closed first.
+	 */
+	@Override
+	public void publishReaderObservations() throws SailException {
+		if (autoFlush || observingReaders.get() == 0) {
+			// A root's readers write through sinks of their own.
+			return;
+		}
+		lockBranch(false);
+		try {
+			if (closed) {
+				return;
+			}
+			for (SailDataset observer : observers) {
+				if (observer instanceof ObservingReader reader) {
+					reader.publishObserved();
+				}
+			}
+		} finally {
+			semaphore.unlock();
 		}
 	}
 
@@ -1189,6 +1237,7 @@ class SailSourceBranch implements RootBranch {
 
 	@Override
 	public void prepare() throws SailException {
+		publishReaderObservations();
 		if (hasNothingToPublish()) {
 			return;
 		}
