@@ -7153,9 +7153,49 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 		if (value == null || env == 0) {
 			return value;
 		}
+		if (value instanceof LmdbValue nativeValue && !(value instanceof TripleTerm)
+				&& nativeValue.getInternalIdentity().revision().getValueStore() == this) {
+			// The usual case, once per value of every returned row: a scalar of this store. It is either protected
+			// already or has nothing loaded yet that would have to be walked, and needs no work queue for that.
+			if (nativeValue.isExternallyOwned()) {
+				return value;
+			}
+			retainAndMarkExternallyOwned(nativeValue);
+			if (!nativeValue.isInitialized()) {
+				return value;
+			}
+			ArrayDeque<Value> children = new ArrayDeque<>(1);
+			nativeValue.visitValueChildren(child -> {
+				if (child != null) {
+					children.add(child);
+				}
+			});
+			protectPending(children);
+			return value;
+		}
 		// Scalar values have at most one ordinary RDF child (a literal datatype).
 		ArrayDeque<Value> pending = value instanceof TripleTerm ? new ArrayDeque<>() : new ArrayDeque<>(1);
 		pending.add(value);
+		protectPending(pending);
+		return value;
+	}
+
+	/** Retains the dictionary epoch of a value of this store that is about to be handed out, and marks it. */
+	private void retainAndMarkExternallyOwned(LmdbValue lmdbValue) {
+		ValueStoreRevision revision = lmdbValue.getInternalIdentity().revision();
+		if (revision instanceof ValueStoreRevision.Lazy lazy) {
+			if (!lazyRevisions.retainLegacy(lazy, cleaner)) {
+				throw new SailException("Cannot expose a lazy value whose dictionary epoch was released");
+			}
+			// The mark below keeps a value from being registered again.
+			sharedLazyValues.addOnce(lmdbValue);
+		}
+		// Marking follows retention, so an observed mark implies a retained epoch, and precedes the
+		// readiness observation of the caller. Late decode publication checks the mark too.
+		lmdbValue.markExternallyOwned();
+	}
+
+	private void protectPending(ArrayDeque<Value> pending) {
 		while (!pending.isEmpty()) {
 			Value next = pending.removeLast();
 			if (next instanceof LmdbValue lmdbValue) {
@@ -7172,16 +7212,7 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 					// shared-value set.
 					continue;
 				}
-				ValueStoreRevision revision = lmdbValue.getInternalIdentity().revision();
-				if (revision instanceof ValueStoreRevision.Lazy lazy) {
-					if (!lazyRevisions.retainLegacy(lazy, cleaner)) {
-						throw new SailException("Cannot expose a lazy value whose dictionary epoch was released");
-					}
-					sharedLazyValues.add(lmdbValue);
-				}
-				// Marking follows retention, so an observed mark implies a retained epoch, and precedes the
-				// readiness observation below. Late decode publication checks the mark too.
-				lmdbValue.markExternallyOwned();
+				retainAndMarkExternallyOwned(lmdbValue);
 				if (lmdbValue.isInitialized()) {
 					lmdbValue.visitValueChildren(child -> {
 						if (child != null) {
@@ -7197,7 +7228,6 @@ public class ValueStore extends AbstractValueFactory implements BNodeIdResolver,
 				pending.add(literal.getDatatype());
 			}
 		}
-		return value;
 	}
 
 	/** Called after successful payload decode, while the original Lazy capability is still held. */

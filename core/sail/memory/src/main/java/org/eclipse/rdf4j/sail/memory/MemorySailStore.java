@@ -883,6 +883,11 @@ class MemorySailStore implements SailStore {
 			return MemorySailStore.this == store;
 		}
 
+		/**
+		 * MemoryStore's own transactions run on the plain branch and never freeze a batch, so nothing in this store
+		 * reaches the frozen-owner protocol of this sink. It is kept for a coordinating branch placed on top of the
+		 * store, which is how {@code MemoryFrozenFlushTest} drives it.
+		 */
 		@Override
 		public void beginFrozenFlush(Object owner) {
 			synchronized (preparedSinks) {

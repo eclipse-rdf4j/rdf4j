@@ -1141,10 +1141,7 @@ class LmdbValueResolutionScopeTest {
 		// Read-only ownership diagnostics, just like the ordinary native admission observation below.
 		Field registry = ValueStore.class.getDeclaredField("sharedLazyValues");
 		registry.setAccessible(true);
-		Object tracker = registry.get(store);
-		Field values = tracker.getClass().getDeclaredField("values");
-		values.setAccessible(true);
-		return ((Set<?>) values.get(tracker)).size();
+		return ((ValueStoreRevision.Snapshot.TrackedValues) registry.get(store)).registrations();
 	}
 
 	@Test

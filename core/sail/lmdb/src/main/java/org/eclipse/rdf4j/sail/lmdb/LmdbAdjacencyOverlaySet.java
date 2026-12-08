@@ -274,7 +274,22 @@ final class LmdbAdjacencyOverlaySet {
 	}
 
 	boolean findLatest(long rawKey, int plane, long rawPredicateId, LatestRowLookup result) {
-		return findLatest(latestRows, rawKey, plane, rawPredicateId, result);
+		LatestRowNode node = findLatest(rawKey, plane, rawPredicateId);
+		if (node == null) {
+			return false;
+		}
+		result.generation = node.generation;
+		result.generationIndex = node.generationIndex;
+		result.rowIndex = node.rowIndex;
+		return true;
+	}
+
+	/**
+	 * Borrows the immutable location of the newest row version, or returns null if no generation contains the row. The
+	 * result shares this set's lifetime and needs no per-lookup allocation or mutable reader state.
+	 */
+	LatestRowNode findLatest(long rawKey, int plane, long rawPredicateId) {
+		return findLatest(latestRows, rawKey, plane, rawPredicateId);
 	}
 
 	int latestRowCount() {
@@ -460,8 +475,7 @@ final class LmdbAdjacencyOverlaySet {
 		void accept(LmdbAdjacencyDeltaGeneration generation, int generationIndex, int rowIndex);
 	}
 
-	private static boolean findLatest(LatestRowNode node, long rawKey, int plane, long rawPredicateId,
-			LatestRowLookup result) {
+	private static LatestRowNode findLatest(LatestRowNode node, long rawKey, int plane, long rawPredicateId) {
 		while (node != null) {
 			int comparison = compare(rawKey, plane, rawPredicateId, node.generation, node.rowIndex);
 			if (comparison < 0) {
@@ -469,13 +483,10 @@ final class LmdbAdjacencyOverlaySet {
 			} else if (comparison > 0) {
 				node = node.right;
 			} else {
-				result.generation = node.generation;
-				result.generationIndex = node.generationIndex;
-				result.rowIndex = node.rowIndex;
-				return true;
+				return node;
 			}
 		}
-		return false;
+		return null;
 	}
 
 	private static LatestRowNode latestRows(LmdbAdjacencyDeltaGeneration[] generations) {
@@ -618,16 +629,17 @@ final class LmdbAdjacencyOverlaySet {
 		return node == null ? 0 : node.height;
 	}
 
-	private static final class LatestRowNode {
-		final LmdbAdjacencyDeltaGeneration generation;
-		final int generationIndex;
-		final int rowIndex;
-		final LatestRowNode left;
-		final LatestRowNode right;
-		final int height;
-		final int size;
+	static final class LatestRowNode {
+		private final LmdbAdjacencyDeltaGeneration generation;
+		private final int generationIndex;
+		private final int rowIndex;
+		private final LatestRowNode left;
+		private final LatestRowNode right;
+		private final int height;
+		private final int size;
 
-		LatestRowNode(LmdbAdjacencyDeltaGeneration generation, int generationIndex, int rowIndex, LatestRowNode left,
+		private LatestRowNode(LmdbAdjacencyDeltaGeneration generation, int generationIndex, int rowIndex,
+				LatestRowNode left,
 				LatestRowNode right) {
 			this.generation = generation;
 			this.generationIndex = generationIndex;
@@ -636,6 +648,14 @@ final class LmdbAdjacencyOverlaySet {
 			this.right = right;
 			this.height = Math.max(height(left), height(right)) + 1;
 			this.size = Math.addExact(1, Math.addExact(left == null ? 0 : left.size, right == null ? 0 : right.size));
+		}
+
+		LmdbAdjacencyDeltaGeneration generation() {
+			return generation;
+		}
+
+		int rowIndex() {
+			return rowIndex;
 		}
 	}
 
