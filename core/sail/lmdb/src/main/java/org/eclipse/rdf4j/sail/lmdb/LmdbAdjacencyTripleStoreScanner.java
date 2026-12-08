@@ -63,6 +63,10 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 
 	private final boolean allowRevisionAdvance;
 
+	/** Progress totals shared only with sibling scanners from the same repository build. */
+	private final LongAdder scannedIn;
+	private final LongAdder scannedOut;
+
 	private long[] quadBatch;
 	private long cursorRowsScanned;
 	private long cursorRowsMatched;
@@ -89,12 +93,19 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	 */
 	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
 			boolean allowRevisionAdvance) {
+		this(tripleStore, txn, snapshotRevision, allowRevisionAdvance, new LongAdder(), new LongAdder());
+	}
+
+	LmdbAdjacencyTripleStoreScanner(TripleStore tripleStore, Txn txn, long snapshotRevision,
+			boolean allowRevisionAdvance, LongAdder scannedIn, LongAdder scannedOut) {
 		this.tripleStore = tripleStore;
 		this.txn = txn;
 		this.snapshotRevision = snapshotRevision;
 		this.snapshotId = mdb_txn_id(txn.get());
 		this.initialTxnVersion = txn.version();
 		this.allowRevisionAdvance = allowRevisionAdvance;
+		this.scannedIn = scannedIn;
+		this.scannedOut = scannedOut;
 	}
 
 	@Override
@@ -684,9 +695,6 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 			}
 		}
 	}
-
-	static LongAdder scannedIn = new LongAdder();
-	static LongAdder scannedOut = new LongAdder();
 
 	long scanned = 0;
 
