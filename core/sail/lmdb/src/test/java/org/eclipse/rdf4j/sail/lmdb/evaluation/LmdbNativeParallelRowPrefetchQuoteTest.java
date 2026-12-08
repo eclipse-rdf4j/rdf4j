@@ -123,6 +123,7 @@ class LmdbNativeParallelRowPrefetchQuoteTest {
 			double speedup = LmdbNativeStaticPrior.parallelSpeedup(
 					LmdbNativeStaticPrior.ParallelShape.rows(fixture.join, fixture.row, fixture.row.boundMask()), 2);
 			List<Long> subjects = new ArrayList<>();
+			fixture.row.demand = step.inputDemand(NativeRowDemand.ALL);
 			try (NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
 				while ((demand < 0L || subjects.size() < demand) && input.advance()) {
 					long subject = fixture.row.slots[0];

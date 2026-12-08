@@ -67,13 +67,18 @@ class ValueStoreTermBackgroundTest {
 		seed(properties, 1);
 		CountDownLatch checkingStatus = new CountDownLatch(1);
 		CountDownLatch releaseStatus = new CountDownLatch(1);
+		AtomicReference<Thread> statusWaiter = new AtomicReference<>();
 		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(), properties,
 				new LmdbStoreConfig().setTripleTermIndexes("spoc,cspo").setValueDBSize(32L * 1024 * 1024)) {
 			@Override
 			String indexRebuildStatus() {
-				checkingStatus.countDown();
-				await(releaseStatus);
-				return super.indexRebuildStatus();
+				String status = super.indexRebuildStatus();
+				// Pause only the idle status check made while the waiter holds the maintenance monitor.
+				if (status.equals("IDLE") && Thread.currentThread() == statusWaiter.get()) {
+					checkingStatus.countDown();
+					await(releaseStatus);
+				}
+				return status;
 			}
 		}; var reader = store.getTxnManager().createReadTxnUntracked()) {
 			store.startIndexRebuildAfterStoreInitialization();
@@ -85,6 +90,7 @@ class ValueStoreTermBackgroundTest {
 					idle.completeExceptionally(failure);
 				}
 			});
+			statusWaiter.set(waiter);
 			waiter.start();
 			CountDownLatch closed = new CountDownLatch(1);
 			Thread closer = new Thread(() -> {

@@ -62,7 +62,6 @@ class LmdbNativeResultHandoffMemoryTest {
 		var previousProperties = new HashMap<String, String>();
 		PARALLEL_PROPERTIES.forEach((key, value) -> previousProperties.put(key, System.setProperty(key, value)));
 		var previousMemory = LmdbNativeHashJoin.queryMemoryOverride;
-		var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
 		var config = new LmdbStoreConfig("spoc,posc,ospc").setNativeEvaluationEnabled(true)
 				.setDirectAdjacencyMode(DirectAdjacencyMode.DISABLED);
 		var repository = new SailRepository(new LmdbStore(directory.toFile(), config));
@@ -79,20 +78,30 @@ class LmdbNativeResultHandoffMemoryTest {
 				}
 				connection.commit();
 
-				LmdbNativeHashJoin.queryMemoryOverride = memory;
 				String aggregate = "SELECT (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }";
-				for (String terminal : new String[] { aggregate, aggregate + " LIMIT 1" }) {
-					var query = (SailTupleQuery) connection.prepareTupleQuery(terminal);
+				for (boolean limited : new boolean[] { false, true }) {
+					var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
+					LmdbNativeHashJoin.queryMemoryOverride = memory;
+					var query = (SailTupleQuery) connection
+							.prepareTupleQuery(limited ? aggregate + " LIMIT 1" : aggregate);
 					query.setForcedLmdbExecutionStrategy("parallelAggregation");
 					try (var rows = query.evaluate()) {
 						assertThat(rows.hasNext()).isTrue();
-						assertThat(rows.next().getValue("min").equals(expected)).isTrue();
-						assertThat(memory.usedBytes()).isGreaterThan(REGULAR_BUDGET);
+						assertThat(rows.next().getValue("min")).isEqualTo(expected);
+						assertThat(memory.peakUsedBytes()).isGreaterThan(REGULAR_BUDGET);
+						// The public adapter can buffer the last row during hasNext(), closing the slice then.
+						if (limited) {
+							assertThat(memory.usedBytes()).isZero();
+						} else {
+							assertThat(memory.usedBytes()).isGreaterThan(REGULAR_BUDGET);
+						}
 					}
 					assertThat(memory.usedBytes()).isZero();
 				}
 
 				// A completed group feeding a downstream sort still uses the regular ledger.
+				var memory = LmdbQueryMemoryManager.createForTesting(2L << 20, REGULAR_BUDGET);
+				LmdbNativeHashJoin.queryMemoryOverride = memory;
 				var intermediate = (SailTupleQuery) connection.prepareTupleQuery(
 						"SELECT ?s (MIN(?value) AS ?min) WHERE { ?s <urn:result-handoff:p> ?value }"
 								+ " GROUP BY ?s ORDER BY ?min");

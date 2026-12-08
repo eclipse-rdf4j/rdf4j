@@ -44,6 +44,7 @@ import org.eclipse.rdf4j.query.explanation.Explanation;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailRepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
@@ -428,6 +429,30 @@ class LmdbNativePackedMorselsTest {
 	}
 
 	@Test
+	void exchangesCompactCountsBesideDistinctAndOrderedChannels(@TempDir Path recordingDirectory)
+			throws Exception {
+		String query = "SELECT ?s (COUNT(*) AS ?n) (COUNT(?q) AS ?nq) (COUNT(DISTINCT ?p) AS ?np) "
+				+ "(GROUP_CONCAT(DISTINCT STR(?v); SEPARATOR=\"|\") AS ?text) WHERE { "
+				+ STAR + " ?s ex:v ?v . } GROUP BY ?s";
+		String event = "org.eclipse.rdf4j.lmdb.NativeExecutionPhase";
+		Path path = recordingDirectory.resolve("packed-mixed-exchange.jfr");
+		try (Recording recording = new Recording()) {
+			recording.enable(event).withThreshold(Duration.ZERO);
+			recording.start();
+			assertSameBag(query, "packedFtreeAggregate(parallel)", null);
+			recording.stop();
+			recording.dump(path);
+		}
+		assertTrue(
+				RecordingFile.readAllEvents(path)
+						.stream()
+						.anyMatch(recorded -> event.equals(recorded.getEventType().getName())
+								&& "aggregate-additive-exchange".equals(recorded.getString("phase"))
+								&& "COMPLETED".equals(recorded.getString("outcome"))),
+				"The mixed reducer must exchange compact additive contributions");
+	}
+
+	@Test
 	void orderedConcatReplaysDuplicatedOuterFactorsBeforeVaryingInnerTerms() {
 		try (SailRepositoryConnection connection = repository.getConnection()) {
 			ValueFactory values = connection.getValueFactory();
@@ -536,6 +561,83 @@ class LmdbNativePackedMorselsTest {
 
 		assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > parallelRuns, "must exercise parallel aggregation");
 		assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get(), "a global integer SUM fits in one state per worker");
+	}
+
+	@Test
+	void packedWorkersCoalesceOverlappingCountsWithinTheQueryBudget() throws Exception {
+		int roots = 48;
+		int groups = 256;
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI overlap = values.createIRI(EX, "overlap");
+			connection.begin();
+			for (int root = 0; root < roots; root++) {
+				IRI subject = values.createIRI(EX, "s" + root);
+				for (int group = 0; group < groups; group++) {
+					connection.add(subject, overlap, values.createIRI(EX, "common" + group));
+				}
+			}
+			connection.commit();
+		}
+		assertTrue(((LmdbStore) repository.getSail()).awaitDirectAdjacencyReady(60, TimeUnit.SECONDS));
+		String query = "SELECT ?key (COUNT(*) AS ?n) (COUNT(?r) AS ?nr) WHERE { "
+				+ "?s a ex:Root; ex:overlap ?key . OPTIONAL { ?s ex:r ?r } } GROUP BY ?key";
+		List<BindingSet> expected = generic(query, null);
+		assertEquals(groups, expected.size());
+		assertTrue(expected.stream()
+				.allMatch(row -> ((Literal) row.getValue("n")).longValue() == roots
+						&& ((Literal) row.getValue("nr")).longValue() == roots / 4L));
+		String forced = "packedFtreeAggregate(parallel)";
+		assertEquals(canonical(expected), canonical(evaluate(query, forced, null)));
+
+		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(4_000_000L, 180_000L);
+		long runs = LmdbNativePackedMorsels.AGGREGATE_RUNS.get();
+		long spills = NativeSpillSort.SPILL_RUNS.get();
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		try {
+			assertEquals(canonical(expected), canonical(evaluate(query, forced, null)));
+			assertTrue(LmdbNativePackedMorsels.AGGREGATE_RUNS.get() > runs);
+			assertEquals(spills, NativeSpillSort.SPILL_RUNS.get());
+			assertEquals(0L, manager.usedBytes());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void packedNumericPartialsLeaveRoomForTheCompletedResult(boolean weightedUnion) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			ValueFactory values = connection.getValueFactory();
+			IRI measure = values.createIRI(EX, "measure");
+			String highDigits = "9".repeat(160);
+			connection.begin();
+			for (int i = 0; i < 128; i++) {
+				connection.add(values.createIRI(EX, "s" + i), measure,
+						values.createLiteral(highDigits + (1000 + i), XSD.INTEGER));
+			}
+			connection.commit();
+		}
+		String input = "?s a ex:Root; ex:measure ?v .";
+		if (weightedUnion) {
+			String arm = "{ " + input + " ?s ex:p ?p . }";
+			input = arm + " UNION " + arm;
+		}
+		String query = "SELECT (SUM(?v) AS ?total) (AVG(?v) AS ?mean) (COUNT(*) AS ?n) WHERE { " + input + " }";
+		List<BindingSet> expected = generic(query, null);
+		assertEquals(weightedUnion ? 1022L : 128L, ((Literal) expected.getFirst().getValue("n")).longValue());
+		LmdbQueryMemoryManager previousManager = LmdbNativeHashJoin.queryMemoryOverride;
+		LmdbQueryMemoryManager manager = LmdbQueryMemoryManager.createForTesting(24L << 10, 24L << 10);
+		LmdbNativeHashJoin.queryMemoryOverride = manager;
+		long spillRuns = NativeSpillSort.SPILL_RUNS.get();
+		try {
+			assertEquals(canonical(expected), canonical(evaluate(query, "packedFtreeAggregate(parallel)", null)));
+			assertEquals(spillRuns, NativeSpillSort.SPILL_RUNS.get());
+			assertEquals(0L, manager.usedBytes());
+		} finally {
+			LmdbNativeHashJoin.queryMemoryOverride = previousManager;
+		}
 	}
 
 	@ParameterizedTest

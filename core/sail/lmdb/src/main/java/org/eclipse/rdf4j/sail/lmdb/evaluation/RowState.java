@@ -70,6 +70,8 @@ final class RowState implements LmdbNativeSlotReader {
 	PathResultMemo pathEstimateMemos;
 	/** Replay the ordinary generic source order without mandating adjacency or LMDB. */
 	boolean encounterOrderRequired;
+	NativeRowDemand demand = NativeRowDemand.ALL;
+	private long demandRowsConsumed;
 	/** The root result consumer reads this carrier without binding or nesting other operators on it. */
 	boolean terminalKernelOutput;
 	int trailSize;
@@ -419,8 +421,31 @@ final class RowState implements LmdbNativeSlotReader {
 		copy.lateralOccurrence = lateralOccurrence;
 		copy.logicalSolutionIdentity = logicalSolutionIdentity;
 		copy.encounterOrderRequired = encounterOrderRequired;
+		copy.demand = demand;
+		copy.demandRowsConsumed = demandRowsConsumed;
 		copy.parallelOwnership = parallelOwnership;
 		return copy;
+	}
+
+	NativeRowDemand remainingDemand() {
+		if (!demand.bounded() || demandRowsConsumed == 0L) {
+			return demand;
+		}
+		// A filtering or expanding consumer can ask for more after its planning estimate has been reached.
+		return demandRowsConsumed >= demand.rows() - 1L ? NativeRowDemand.FIRST
+				: new NativeRowDemand(demand.rows() - demandRowsConsumed);
+	}
+
+	void consumedDemandRow() {
+		if (demand.bounded() && demandRowsConsumed < demand.rows()) {
+			demandRowsConsumed++;
+		}
+	}
+
+	void consumedDemandRows(long rows) {
+		if (demand.bounded()) {
+			demandRowsConsumed += Math.min(rows, demand.rows() - demandRowsConsumed);
+		}
 	}
 
 	/** A semantic witness entry owns its current mapping and replay caches, retaining this row's execution identity. */
@@ -1009,14 +1034,15 @@ final class LongAggStateMap {
 
 /** Minimal open-addressing long -> long counter map for scan-once branch count tables. */
 @Experimental
-final class LongCountMap {
+final class LongCountMap implements AutoCloseable {
 	private static final int INITIAL_CAPACITY = 64;
 
 	private final FactorizedTail.MemoBudget budget;
+	private LmdbQueryMemoryManager.Reservation memory;
 	long[] keys;
 	long[] counts;
 	private long[] usedBits;
-	/** Occupancy for the unbudgeted grouped-pair scan. Budgeted maps use only {@link #usedBits}. */
+	/** Occupancy for unbudgeted callers. Budgeted maps use only {@link #usedBits}. */
 	boolean[] used;
 	int size;
 	private long reservedValues;
@@ -1027,12 +1053,22 @@ final class LongCountMap {
 	}
 
 	LongCountMap(FactorizedTail.MemoBudget budget) {
+		this(budget, null);
+	}
+
+	LongCountMap(FactorizedTail.MemoBudget budget, LmdbQueryMemoryManager.QueryLedger ledger) {
 		this.budget = budget;
 		long initialValues = physicalCapacity(INITIAL_CAPACITY);
 		if (budget != null && !budget.tryReserve(0, initialValues)) {
 			return;
 		}
 		try {
+			if (ledger != null) {
+				memory = ledger.reserve(arrayBytes(initialValues), null);
+				if (memory == null) {
+					return;
+				}
+			}
 			long[] initialKeys = new long[INITIAL_CAPACITY];
 			long[] initialCounts = new long[INITIAL_CAPACITY];
 			long[] initialUsedBits = budget == null ? null : new long[wordCapacity(INITIAL_CAPACITY)];
@@ -1042,11 +1078,16 @@ final class LongCountMap {
 			usedBits = initialUsedBits;
 			used = initialUsed;
 			reservedValues = budget == null ? 0L : initialValues;
-		} catch (RuntimeException | Error problem) {
-			if (budget != null) {
-				budget.release(0, initialValues);
+		} finally {
+			if (keys == null) {
+				if (memory != null) {
+					memory.close();
+					memory = null;
+				}
+				if (budget != null) {
+					budget.release(0, initialValues);
+				}
 			}
-			throw problem;
 		}
 	}
 
@@ -1071,6 +1112,10 @@ final class LongCountMap {
 	}
 
 	boolean tryAdd(long key, long delta) {
+		return tryAdd(key, delta, Integer.MAX_VALUE);
+	}
+
+	boolean tryAdd(long key, long delta, int maxKeys) {
 		if (delta < 0L) {
 			throw new IllegalArgumentException("counter delta must be non-negative");
 		}
@@ -1085,7 +1130,7 @@ final class LongCountMap {
 			counts[existing] = Math.addExact(counts[existing], delta);
 			return true;
 		}
-		if ((size + 1L) * 4L > keys.length * 3L && !grow()) {
+		if (size >= maxKeys || ((size + 1L) * 4L > keys.length * 3L && !grow())) {
 			return false;
 		}
 		int mask = keys.length - 1;
@@ -1098,6 +1143,10 @@ final class LongCountMap {
 		counts[idx] = delta;
 		size++;
 		return true;
+	}
+
+	boolean occupied(int index) {
+		return isUsed(used, usedBits, index);
 	}
 
 	long get(long key) {
@@ -1127,11 +1176,22 @@ final class LongCountMap {
 		boolean[] oldUsed = used;
 		int newCapacity = Math.multiplyExact(oldKeys.length, 2);
 		long newPhysicalCapacity = physicalCapacity(newCapacity);
-		long addedValues = budget == null ? 0L : newPhysicalCapacity - reservedValues;
+		long oldValues = reservedValues;
+		// The temporary grouped scan charges both sets of arrays while the replacement is being built.
+		long overlapValues = memory != null ? oldValues : 0L;
+		long addedValues = newPhysicalCapacity - oldValues + overlapValues;
 		if (budget != null && !budget.tryReserve(0, addedValues)) {
 			return false;
 		}
+		boolean memoryGrown = false;
+		boolean installed = false;
 		try {
+			if (memory != null) {
+				memoryGrown = memory.tryGrow(arrayBytes(newPhysicalCapacity));
+				if (!memoryGrown) {
+					return false;
+				}
+			}
 			long[] newKeys = new long[newCapacity];
 			long[] newCounts = new long[newCapacity];
 			long[] newUsedBits = budget == null ? null : new long[wordCapacity(newCapacity)];
@@ -1156,16 +1216,20 @@ final class LongCountMap {
 			if (budget != null) {
 				reservedValues = newPhysicalCapacity;
 			}
+			installed = true;
 			return true;
-		} catch (RuntimeException | Error problem) {
-			if (budget != null) {
-				budget.release(0, addedValues);
+		} finally {
+			if (memoryGrown) {
+				memory.release(arrayBytes(installed ? oldValues : newPhysicalCapacity));
 			}
-			throw problem;
+			if (budget != null) {
+				budget.release(0, installed ? overlapValues : addedValues);
+			}
 		}
 	}
 
-	void close() {
+	@Override
+	public void close() {
 		if (closed) {
 			return;
 		}
@@ -1177,9 +1241,17 @@ final class LongCountMap {
 		size = 0;
 		long releasedValues = reservedValues;
 		reservedValues = 0L;
+		if (memory != null) {
+			memory.close();
+			memory = null;
+		}
 		if (budget != null) {
 			budget.release(0, releasedValues);
 		}
+	}
+
+	private static long arrayBytes(long values) {
+		return 3L * 16L + values * Long.BYTES;
 	}
 
 	private static int wordCapacity(int capacity) {
