@@ -30,9 +30,9 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode.CompactSpillScope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
- * Exact spill storage for admitted top-K rows. Each row occupies linked blocks in one file. Eviction returns its
- * entire block chain to the free list, so the file only grows when simultaneously live blocks reach a new maximum.
- * The owning ranking serializes access to the file and the shared I/O buffer.
+ * Exact spill storage for admitted top-K rows. Each row occupies linked blocks in one file. Eviction returns its entire
+ * block chain to the free list, so the file only grows when simultaneously live blocks reach a new maximum. The owning
+ * ranking serializes access to the file and the shared I/O buffer.
  */
 final class NativeTopKRdfSpill implements AutoCloseable {
 	static final long WORKSPACE_BYTES = 4096L;
