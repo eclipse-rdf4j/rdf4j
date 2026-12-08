@@ -823,6 +823,11 @@ public interface NativeLmdbQuerySource {
 
 		boolean contains(long rootId);
 
+		/** Metadata and row-probe work needed to prepare this exact snapshot's cardinality. */
+		default long estimatedWork() {
+			return 1L;
+		}
+
 		/**
 		 * Counts the exact intersection without scalar root enumeration, or returns {@code -1} when the physical
 		 * representations do not provide a compatible set-level kernel.
@@ -896,7 +901,7 @@ public interface NativeLmdbQuerySource {
 		void literalHeaderBatch(boolean uniformDatatype);
 	}
 
-	/** Exact datatype groups and their all-predicate quad multiplicities for one immutable SOC/OSC root domain. */
+	/** Exact datatype groups, quad multiplicities and optional distinct-root totals for one snapshot's root domain. */
 	@Experimental
 	interface DatatypeSummary {
 
@@ -917,6 +922,11 @@ public interface NativeLmdbQuerySource {
 			boolean referenced();
 
 			long quadMultiplicity();
+
+			/** Exact number of distinct root IDs in this bucket, or {@code -1} when unavailable. */
+			default long distinctObjectCount() {
+				return -1L;
+			}
 		}
 	}
 

@@ -301,6 +301,12 @@ final class LmdbDirectAdjacencyNestedPrefixRunCursor implements LmdbPrefixRunCur
 		while (rootCursor.advance()) {
 			pollCancellation();
 			nextOrdinal++;
+			if (stopPrefix != null && stopPrefix.length > 0) {
+				int compared = Long.compareUnsigned(rootCursor.key(), stopPrefix[0]);
+				if (compared > 0 || compared == 0 && stopPrefix.length == 1) {
+					return false;
+				}
+			}
 			rootsScanned++;
 			rootRunSize = rootCursor.size();
 			clearDecodeBlocks();

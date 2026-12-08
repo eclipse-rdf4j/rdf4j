@@ -183,10 +183,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		if (predicate == UNKNOWN) {
 			try {
-				Counts counts = completeNodeDomainCounts(row.source, row.cancellation);
+				CompleteNodeDomainCounts counts = completeNodeDomainCounts(row.source, row.cancellation);
 				return counts == null ? LmdbNativeWork.UNKNOWN
-						: LmdbNativeWork.exact((needsDistinct(TripleIndex.SUBJ_IDX) ? 1 : 0)
-								+ (needsDistinct(TripleIndex.OBJ_IDX) ? 1 : 0) + channels.length);
+						: LmdbNativeWork.exact(boundedAdd(counts.work, channels.length));
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -276,9 +275,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				}
 				return null;
 			}
-			Counts nodeMetadata = completeNodeDomainCounts(row.source, row.cancellation);
+			CompleteNodeDomainCounts nodeMetadata = completeNodeDomainCounts(row.source, row.cancellation);
 			if (nodeMetadata != null) {
-				return metadataWork(channels.length, 0D);
+				return metadataWork(boundedAdd(nodeMetadata.work, channels.length), 0D);
 			}
 			LmdbPrefixRunPlan catalog = row.source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN,
 					UNKNOWN, UNKNOWN, UNKNOWN);
@@ -540,8 +539,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				return metadata;
 			}
 		}
-		// Exact neighbor-fiber metadata can be unavailable in an overlay or composite view. Reopen at the finer
-		// ordered (root, neighbor) grain before publishing output; row counts and RDF DISTINCT remain exact.
+		// Fall back when the source cannot provide the root stream or a required row repair. An unknown count
+		// by itself is repaired in place below, retaining every clean root's metadata and completed output.
 		return groupedDirectional(owner, fixedPredicate, outgoing, false);
 	}
 
@@ -560,7 +559,16 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		try (NativeReplayBindingList.Builder results = owner.collectResults();
 				LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
-						true)) {
+						true);
+				LmdbAdjacencyRootCounter replacements = metadataDistinctNeighbors
+						? new LmdbAdjacencyRootCounter(grain -> {
+							LmdbPrefixRunPlan finer = grain ? contextual(owner.source.prefixRunPlan(
+									new int[] { rootField, neighborField }, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN))
+									: runPlan;
+							return finer == null || !finer.usesAdjacency() ? null
+									: owner.source.prefixRuns(finer, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN, true);
+						}, rootField, neighborField, owner.cancellation::check)
+						: null) {
 			if (cursor == null) {
 				return null;
 			}
@@ -580,7 +588,11 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				if (metadataDistinctNeighbors) {
 					distinctNeighbors = LmdbAdjacencyRootCounter.metadataDistinctNeighbors(cursor);
 					if (distinctNeighbors < 0L) {
-						return null;
+						// The visible row already includes every applicable delta; never add it to the old count.
+						distinctNeighbors = replacements.countReplacementRow(root, cursor.runRowCount());
+						if (distinctNeighbors < 0L) {
+							return null;
+						}
 					}
 				} else if (needDistinctNeighbors) {
 					distinctNeighbors++;
@@ -601,10 +613,10 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	private List<BindingSet> evaluateVariablePredicate(NativeGroupIteration owner) throws IOException {
-		Counts metadata = completeNodeDomainCounts(owner.source, owner.cancellation);
+		CompleteNodeDomainCounts metadata = completeNodeDomainCounts(owner.source, owner.cancellation);
 		if (metadata != null) {
-			return groupSlot >= 0 && !metadata.hasInput() ? List.of()
-					: List.of(binding(owner, groupConstant, metadata));
+			return groupSlot >= 0 && !metadata.counts.hasInput() ? List.of()
+					: List.of(binding(owner, groupConstant, metadata.counts));
 		}
 		try (PredicateCatalog catalog = PredicateCatalog.open(owner)) {
 			if (catalog == null) {
@@ -643,7 +655,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	/** Complete visible root domains answer only unrestricted endpoint DISTINCT, never a filtered graph or fiber. */
-	private Counts completeNodeDomainCounts(NativeLmdbQuerySource source, NativeCancellationToken cancellation)
+	private CompleteNodeDomainCounts completeNodeDomainCounts(NativeLmdbQuerySource source,
+			NativeCancellationToken cancellation)
 			throws IOException {
 		if (predicate != UNKNOWN || subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null
 				|| namedContextsOnly || pattern.range != null || groupField != STAR && groupField != CONSTANT
@@ -655,23 +668,37 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 			return null;
 		}
 		long subjects = 0L, objects = 0L;
+		double work = 0D;
 		try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe()) {
 			cancellation.check();
 			if (needsDistinct(TripleIndex.SUBJ_IDX)) {
 				NativeLmdbQuerySource.NodePredicates nodes = probe.nodePredicates(true);
+				work++;
 				if (nodes == null || (subjects = nodes.nodeCount()) < 0L) {
-					return null;
+					NativeLmdbQuerySource.NodeDomainPresence presence = probe.nodeDomainPresence(true);
+					if (presence == null || (subjects = presence.cardinality()) < 0L) {
+						return null;
+					}
+					work = boundedAdd(work, Math.max(1L, presence.estimatedWork()));
 				}
 			}
 			cancellation.check();
 			if (needsDistinct(TripleIndex.OBJ_IDX)) {
 				NativeLmdbQuerySource.NodePredicates nodes = probe.nodePredicates(false);
+				work++;
 				if (nodes == null || (objects = nodes.nodeCount()) < 0L) {
-					return null;
+					NativeLmdbQuerySource.NodeDomainPresence presence = probe.nodeDomainPresence(false);
+					if (presence == null || (objects = presence.cardinality()) < 0L) {
+						return null;
+					}
+					work = boundedAdd(work, Math.max(1L, presence.estimatedWork()));
 				}
 			}
 		}
-		return new Counts(0L, subjects, 0L, objects);
+		return new CompleteNodeDomainCounts(new Counts(0L, subjects, 0L, objects), work);
+	}
+
+	private record CompleteNodeDomainCounts(Counts counts, double work) {
 	}
 
 	private Counts variablePredicateGlobalCounts(NativeLmdbQuerySource source, PredicateCatalog catalog)

@@ -214,6 +214,34 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		}
 	}
 
+	/** Returns an already-built exact root domain without allocating routing state or scanning the base. */
+	synchronized LmdbNodeDomainSynopsis cachedNodeDomainSynopsis(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT
+				|| nodeDomainSynopsisStates == null) {
+			return null;
+		}
+		return nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis ? synopsis : null;
+	}
+
+	/** Reuses a cached full synopsis before a membership-only cache; never constructs either representation. */
+	synchronized NativeLmdbQuerySource.NodeDomainPresence cachedNodeDomainPresence(int plane) {
+		if (!coverage.isFull() || plane < 0 || plane >= ImmutablePagedQuadCsfIndex.PLANE_COUNT) {
+			return null;
+		}
+		if (nodeDomainSynopsisStates != null
+				&& nodeDomainSynopsisStates[plane] instanceof LmdbNodeDomainSynopsis synopsis) {
+			return synopsis;
+		}
+		return nodeDomainPresenceStates != null
+				&& nodeDomainPresenceStates[plane] instanceof LmdbNodeDomainPresence presence ? presence : null;
+	}
+
+	/** Returns only an existing datatype total; sparse repairs must not first build a whole-domain histogram. */
+	synchronized NativeLmdbQuerySource.DatatypeSummary cachedNodeDomainDatatypeSummary(int plane) {
+		LmdbNodeDomainSynopsis synopsis = cachedNodeDomainSynopsis(plane);
+		return synopsis == null ? null : synopsis.cachedDatatypeSummary();
+	}
+
 	/**
 	 * Lazily builds the exact union of every predicate's root domain for one plane. Root IDs and their total quad
 	 * multiplicities are retained; neighbor and context columns are never decoded. Refusal is memoized and leaves the
