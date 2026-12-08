@@ -202,6 +202,7 @@ class LmdbNodePredicateLifetimeTest {
 
 	@Test
 	void completedOverlaysRemainEligibleForExactNodePredicateViews() throws Exception {
+		store.eagerFoldingForTest(false); // this view must resolve completed overlays before they are folded
 		commit(() -> tripleStore.storeTriple(S1, P_LATE, O1, 0, true));
 		commit(() -> tripleStore.removeTriplesByContext(S1, P_A, O1, 0, true, removed -> {
 		}));
@@ -333,9 +334,7 @@ class LmdbNodePredicateLifetimeTest {
 
 	/** Folds every live overlay generation into a new base through the applier's fold task. */
 	private void foldDown() throws IOException {
-		if (store.publishedStateForTest().overlays() == null) {
-			return;
-		}
+		// Even an eager fold that already published must finish releasing its holds before accounting assertions.
 		store.consolidateNowForTest();
 		assertThat(store.publishedStateForTest().overlays())
 				.as("the fold must have absorbed every generation: %s", store.publicationDiagnostics())

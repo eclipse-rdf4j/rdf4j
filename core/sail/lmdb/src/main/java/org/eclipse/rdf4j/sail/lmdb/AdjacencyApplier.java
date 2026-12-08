@@ -62,6 +62,8 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	static final int MAX_PENDING_RECORDS = 64;
 	/** The most records one coalesced preparation may span. */
 	static final int MAX_COALESCED_RECORDS = 4_096;
+	/** A fold refusal must not leave an otherwise caught-up repository waiting for the rebuild retry interval. */
+	private static final long MAX_FOLD_RETRY_MILLIS = 1_000;
 
 	private final AdjacencyCommitLog log;
 	private final AdjacencyIndexOps<B, O, G> ops;
@@ -93,12 +95,18 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	private volatile boolean runningUnit;
 	private boolean droppedBaseForRebuild;
 	private volatile boolean retryScheduled;
+	private volatile boolean foldRetryScheduled;
 	private volatile long prepareInFlight = -1;
 	private volatile boolean compactionInFlight;
+	/** A completed fold retains its premise until the current preparation can publish against it. */
+	private DeferredFold<B, O> deferredFold;
 	private volatile boolean compactionRequested; // consult the policy at the next unit, even without a publish
 	private volatile boolean foldRequested; // fold at the next unit, bypassing the policy
 	private volatile BooleanSupplier confirmedRecordHandledOnCommitter = () -> false;
 	private volatile int foldRequestedPrefix; // generations to fold when requested; 0 means every generation
+
+	private record DeferredFold<B, O>(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Fold<B> fold) {
+	}
 
 	AdjacencyApplier(AdjacencyCommitLog log, AdjacencyIndexOps<B, O, G> ops,
 			AdjacencyCompactionPolicy<B, O, G> policy, AdjacencyWorkerPool workers, ApplierScheduler scheduler,
@@ -491,9 +499,11 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		return prepareInFlight >= 0;
 	}
 
-	/** Whether a delayed rebuild retry is scheduled; idle() is true meanwhile, but the index will still change. */
+	/**
+	 * Whether a delayed maintenance retry is scheduled; idle() may be true meanwhile, but the index can still change.
+	 */
 	boolean retryPending() {
-		return retryScheduled;
+		return retryScheduled || foldRetryScheduled;
 	}
 
 	/** Whether maintenance is deferred (initial import); the index changes again once resumed. */
@@ -533,6 +543,15 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (closeRequested) {
 			if (!dryRun) {
 				doClose();
+			}
+			return true;
+		}
+		DeferredFold<B, O> pending = deferredFold;
+		if (pending != null && (prepareInFlight < 0
+				|| !prefixUnchanged(pending.premise(), published.get(), pending.plan().prefixCount()))) {
+			if (!dryRun) {
+				deferredFold = null;
+				publishFold(pending.plan(), pending.premise(), pending.fold());
 			}
 			return true;
 		}
@@ -919,7 +938,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 	// ------------------------------------------------------------------
 
 	private void considerCompaction() {
-		if (compactionInFlight || buildInFlight || closed || suspended) {
+		if (compactionInFlight || foldRetryScheduled || buildInFlight || closed || suspended) {
 			return;
 		}
 		AdjacencyState<B, O> state = published.get();
@@ -945,6 +964,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 		if (!state.tryRetain()) {
 			return;
 		}
+		int retryPrefix = foldRequested ? foldRequestedPrefix : 0;
 		foldRequested = false;
 		compactionInFlight = true;
 		B base = state.base();
@@ -954,7 +974,7 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 					outcome -> enqueue(() -> onMerged(plan, state, outcome)));
 		} else {
 			workers.submit(() -> ops.fold(base, overlays, plan.prefixCount()),
-					outcome -> enqueue(() -> onFolded(plan, state, outcome)));
+					outcome -> enqueue(() -> onFolded(plan, state, retryPrefix, outcome)));
 		}
 	}
 
@@ -1001,21 +1021,39 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				Transition.range(plan.from(), plan.toInclusive()));
 	}
 
-	private void onFolded(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Outcome<Fold<B>> outcome) {
-		compactionInFlight = false;
-		premise.release();
+	private void onFolded(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, int retryPrefix,
+			Outcome<Fold<B>> outcome) {
 		Fold<B> fold = outcome.succeeded() ? outcome.result() : null;
 		if (fold == null) {
+			compactionInFlight = false;
+			premise.release();
+			if (closed || suspended) {
+				return;
+			}
 			if (ops.transientRefusal(outcome.failure())) {
 				logger.debug("Adjacency base fold {} refused by the memory account; the exact base and overlays stay",
 						plan, outcome.failure());
 			} else {
 				logger.warn("Adjacency base fold {} failed; the index keeps serving", plan, outcome.failure());
 			}
+			scheduleFoldRetry(retryPrefix);
 			return;
 		}
+		if (prepareInFlight >= 0 && !closed && prefixUnchanged(premise, published.get(), plan.prefixCount())) {
+			// Publishing now would invalidate the preparation's base/overlay identity and make it run again. Keep
+			// the compaction slot until that preparation publishes; its appended suffix survives the fold.
+			deferredFold = new DeferredFold<>(plan, premise, fold);
+			return;
+		}
+		publishFold(plan, premise, fold);
+	}
+
+	private void publishFold(AdjacencyCompactionPlan plan, AdjacencyState<B, O> premise, Fold<B> fold) {
 		AdjacencyState<B, O> current = published.get();
-		if (closed || !prefixUnchanged(premise, current, plan.prefixCount())) {
+		boolean valid = !closed && prefixUnchanged(premise, current, plan.prefixCount());
+		compactionInFlight = false;
+		premise.release();
+		if (!valid) {
 			ops.releaseBase(fold.base());
 			afterPublish();
 			return;
@@ -1025,6 +1063,22 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 				current.gapFromRevision(), Math.max(current.minSnapshotRevision(), fold.foldedThroughRevision()),
 				Status.SERVING, current.phase(), current.reason(), this::onStateReleased),
 				Transition.prefixRemoval(plan.prefixCount()));
+	}
+
+	private void scheduleFoldRetry(int prefixCount) {
+		foldRetryScheduled = true;
+		scheduler.schedule(() -> enqueue(() -> {
+			foldRetryScheduled = false;
+			if (closed || suspended) {
+				return;
+			}
+			if (!foldRequested) {
+				foldRequested = true;
+				foldRequestedPrefix = prefixCount;
+			}
+			// Capture the latest state only when the delay expires; do not pin a failed attempt through backoff.
+			considerCompaction();
+		}), Math.max(1L, Math.min(rebuildRetryMillis, MAX_FOLD_RETRY_MILLIS)));
 	}
 
 	// ------------------------------------------------------------------
@@ -1113,6 +1167,13 @@ final class AdjacencyApplier<B, O, G> implements AutoCloseable {
 
 	private void doClose() {
 		closed = true;
+		DeferredFold<B, O> pending = deferredFold;
+		if (pending != null) {
+			deferredFold = null;
+			compactionInFlight = false;
+			ops.releaseBase(pending.fold().base());
+			pending.premise().release();
+		}
 		holds.clear();
 		AdjacencyState<B, O> current = published.get();
 		// nothing will apply the backlog any more: free its rows (a late seal releases its own rows)
