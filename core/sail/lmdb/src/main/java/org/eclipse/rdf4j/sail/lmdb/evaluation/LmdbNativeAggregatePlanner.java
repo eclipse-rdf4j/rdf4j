@@ -603,8 +603,10 @@ final class LmdbNativeAggregatePlanner extends LmdbNativeAggregateFilterCompiler
 		}
 		long limit = -1L;
 		long offset = 0L;
-		if (node instanceof Slice) {
-			Slice slice = (Slice) node;
+		if (node instanceof Slice slice) {
+			if (NativeRootPipeline.requiresEagerSliceInput(slice)) {
+				return null;
+			}
 			limit = slice.hasLimit() ? slice.getLimit() : -1L;
 			offset = slice.hasOffset() ? slice.getOffset() : 0L;
 			node = slice.getArg();

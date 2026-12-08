@@ -665,6 +665,10 @@ public final class LmdbNativeEvaluationStrategy extends StrictEvaluationStrategy
 
 	@Override
 	protected QueryEvaluationStep prepare(Slice node, QueryEvaluationContext context) {
+		if (nativeEnabled && nativeSource != null && NativeRootPipeline.requiresEagerSliceInput(node)) {
+			// A lazily opened native fragment could hide the argument's eager failure behind the zero limit.
+			return genericOnlyView().genericPrecompile(node, context);
+		}
 		if (!nativeEnabled || nativeSource == null || keepsScopeRestrictionBoundary(node)
 				|| keepsGraphRestrictionBoundary(node, context) || !node.hasLimit() && !node.hasOffset()) {
 			return super.prepare(node, context);

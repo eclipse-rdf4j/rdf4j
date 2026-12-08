@@ -244,6 +244,16 @@ public class MemoryFatalServiceErrorPreservationTest {
 	}
 
 	@Test
+	public void limitZeroWithOrderAndOffsetPreservesEagerServiceFailure() {
+		String endpoint = "urn:fail:ordered-zero-limit";
+		String query = "SELECT ?s WHERE { SERVICE %s <" + endpoint + "> { ?s ?p ?o } } ORDER BY ?s LIMIT 0 OFFSET 3";
+		assertEquals(List.of(), evaluate(query.formatted("SILENT")));
+		assertEquals(0, serviceResolver.invocationCount(endpoint));
+		assertThrows(QueryEvaluationException.class, () -> evaluate(query.formatted("")));
+		assertEquals(1, serviceResolver.invocationCount(endpoint));
+	}
+
+	@Test
 	public void emptyOptionalDriverDoesNotInvokeAnExternallyBoundScopedVariableService() {
 		assertEquals(0, evaluate("SELECT * WHERE { VALUES ?service {} OPTIONAL { "
 				+ "SELECT * WHERE { SERVICE ?service { ?s ?p ?o } } } }").size());

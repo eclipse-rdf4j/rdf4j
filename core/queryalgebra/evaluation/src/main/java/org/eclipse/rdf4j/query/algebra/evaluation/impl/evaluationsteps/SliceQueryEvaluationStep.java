@@ -17,11 +17,13 @@ import org.eclipse.rdf4j.common.iteration.OffsetIteration;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.Slice;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 
 public interface SliceQueryEvaluationStep extends QueryEvaluationStep {
 
 	static QueryEvaluationStep supply(Slice slice, QueryEvaluationStep argument) {
-		if (slice.getLimit() == 0L) {
+		// Preserve failures that the argument can raise when it opens, even if the slice pulls no rows.
+		if (slice.getLimit() == 0L && QueryEvaluationUtility.canDiscardWithoutEvaluation(slice.getArg())) {
 			return QueryEvaluationStep.EMPTY;
 		}
 		// if there is no offset nor limit then the operator does nothing

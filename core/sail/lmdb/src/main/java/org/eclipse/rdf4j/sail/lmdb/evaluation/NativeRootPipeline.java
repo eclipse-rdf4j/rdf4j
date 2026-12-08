@@ -93,6 +93,9 @@ final class NativeRootPipeline {
 		}
 		List<TupleExpr> wrappers = new ArrayList<>();
 		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			if (node instanceof Slice slice && requiresEagerSliceInput(slice)) {
+				return null;
+			}
 			wrappers.add(node);
 			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
 		}
@@ -200,6 +203,10 @@ final class NativeRootPipeline {
 		long limit = slice.getLimit();
 		long offset = Math.max(0L, slice.getOffset());
 		return limit > 0L && limit <= MAX_TOP_K_ROWS - offset;
+	}
+
+	static boolean requiresEagerSliceInput(Slice slice) {
+		return slice.getLimit() == 0L && !QueryEvaluationUtility.canDiscardWithoutEvaluation(slice.getArg());
 	}
 
 	static QueryEvaluationStep slice(QueryEvaluationStep arg, Slice node) {
