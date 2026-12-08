@@ -246,6 +246,73 @@ class ImmutablePagedQuadCsfStreamingTest {
 	}
 
 	@Test
+	void keepsInterleavedPredicatesPackedWithinOneSharedStage() {
+		int predicates = 4;
+		int rows = 8_192;
+		int stageBytes = 1 << 20;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(stageBytes);
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates,
+				output, staging, stageBytes, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			feedInterleavedRows(builder, predicates, rows);
+			try (ImmutablePagedQuadCsfIndex index = builder.finishIndex()) {
+				assertThat(staging.live).isZero();
+				assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+				assertThat(index.pageCount()).isGreaterThan(2 * predicates);
+				assertThat(index.nativeBytes()).isLessThan(stageBytes);
+				assertInterleavedRows(index, predicates, rows);
+				// Allow a separate trailing page per predicate for continuation-safe fragment merging.
+				assertThat(index.shardCount()).isLessThanOrEqualTo(2 * predicates);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+	}
+
+	@Test
+	void preservesInterleavedRowsWhenTheSharedStageFills() {
+		int predicates = 4;
+		int rows = 16_384;
+		TrackingBudget output = new TrackingBudget();
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(STAGING_BYTES);
+		try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(predicates,
+				output, staging, STAGING_BYTES, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+			feedInterleavedRows(builder, predicates, rows);
+			assertThat(output.nativeReservations).isGreaterThan(predicates);
+			assertThat(staging.live).isEqualTo(staging.limit);
+			try (ImmutablePagedQuadCsfIndex index = builder.finishIndex()) {
+				assertThat(index.nativeBytes()).isGreaterThan(STAGING_BYTES);
+				assertThat(staging.live).isZero();
+				assertInterleavedRows(index, predicates, rows);
+			}
+		}
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+	}
+
+	@Test
+	void releasesInterleavedPartitionsWhenASealedShardReservationIsRefused() {
+		TrackingBudget output = new TrackingBudget();
+		output.refuseNativeReservation = 3;
+		TrackingBudget staging = new TrackingBudget();
+		staging.limit = ImmutablePagedQuadCsfIndex.modeledStreamingStagingBytes(STAGING_BYTES);
+		assertThatThrownBy(() -> {
+			try (ImmutablePagedQuadCsfIndex.Builder builder = ImmutablePagedQuadCsfIndex.streamingBuilder(4, output,
+					staging, STAGING_BYTES, ImmutablePagedQuadCsfIndex.LiteralDatatypeLookup.NONE)) {
+				feedInterleavedRows(builder, 4, 16_384);
+				builder.finishIndex().close();
+			}
+		}).isInstanceOf(IllegalStateException.class).hasMessageContaining("memory budget refused");
+		assertThat(output.nativeReservations).isEqualTo(3);
+		assertThat(output.live).isZero();
+		assertThat(staging.live).isZero();
+		assertThat(staging.peak).isLessThanOrEqualTo(staging.limit);
+	}
+
+	@Test
 	void releasesTheSealedPrefixWhenTheTrailingShardReservationIsRefused() {
 		TrackingBudget output = new TrackingBudget();
 		output.refuseNativeReservation = 2;
@@ -368,6 +435,31 @@ class ImmutablePagedQuadCsfStreamingTest {
 		assertThat(updates.live).isZero();
 		assertThat(output.live).isZero();
 		assertThat(staging.live).isZero();
+	}
+
+	private static void feedInterleavedRows(ImmutablePagedQuadCsfIndex.Builder builder, int predicates, int rows) {
+		for (int row = 0; row < rows; row++) {
+			for (int predicate = 0; predicate < predicates; predicate++) {
+				builder.beginRow(predicate, 0, rowKey(row));
+				builder.pair(neighbor(row + predicate * rows), 0);
+				builder.endRow();
+			}
+		}
+	}
+
+	private static void assertInterleavedRows(ImmutablePagedQuadCsfIndex index, int predicates, int rows) {
+		ImmutablePagedQuadCsfIndex.RowCursor cursor = new ImmutablePagedQuadCsfIndex.RowCursor();
+		for (int predicate = 0; predicate < predicates; predicate++) {
+			assertThat(index.rowCount(predicate, 0)).isEqualTo(rows);
+			assertThat(index.quadCount(predicate, 0)).isEqualTo(rows);
+			for (int row = 0; row < rows; row++) {
+				assertThat(index.keyDomain(predicate, 0).keyAt(row)).isEqualTo(rowKey(row));
+				index.resolve(index.findLocalReference(predicate, 0, rowKey(row)), cursor);
+				assertThat(cursor.edgeCount()).isEqualTo(1);
+				assertThat(cursor.neighborAt(0)).isEqualTo(neighbor(row + predicate * rows));
+				assertThat(cursor.contextAt(0)).isZero();
+			}
+		}
 	}
 
 	private static void feedRow(ImmutablePagedQuadCsfIndex.Builder builder, long row, int count) {
