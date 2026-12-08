@@ -199,14 +199,14 @@ class LmdbDirectAdjacencySnapshotTest {
 		assertThat(metrics.lastBuildThreads).isEqualTo(Math.min(2, desiredWorkers));
 		assertThat(metrics.maximumBuildConcurrency).isBetween(1L, metrics.lastBuildThreads);
 		assertThat(metrics.plannedBuildRanges).isEqualTo(2);
-		assertThat(metrics.completedBuildRanges).isEqualTo(4);
+		assertThat(metrics.completedBuildRanges).isEqualTo(2);
 		assertThat(metrics.buildScratchHighWaterBytes).isPositive();
 		assertThat(metrics.cursorRowsScanned).isPositive();
 		assertThat(metrics.cursorRowsMatched).isPositive();
 		assertThat(metrics.cursorSeeks).isPositive();
-		assertThat(metrics.pass1SourceVisits).isEqualTo(4);
+		assertThat(metrics.pass1SourceVisits).isZero();
 		assertThat(metrics.pass3SourceVisits).isEqualTo(4);
-		assertThat(metrics.pass1Nanos).isPositive();
+		assertThat(metrics.pass1Nanos).isZero();
 		assertThat(metrics.pass3Nanos).isPositive();
 		assertThat(metrics.buildElapsedNanos).isGreaterThanOrEqualTo(metrics.pass1Nanos + metrics.pass3Nanos);
 		assertThat(metrics.projectedBuildNanos).isPositive();

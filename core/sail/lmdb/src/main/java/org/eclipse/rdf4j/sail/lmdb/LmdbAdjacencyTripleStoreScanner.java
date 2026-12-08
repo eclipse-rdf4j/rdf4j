@@ -437,6 +437,13 @@ final class LmdbAdjacencyTripleStoreScanner implements AdjacencySourceScanner {
 	}
 
 	@Override
+	public long[] approximateRangeStatementCounts(int plane, ScanRange[] ranges) {
+		boolean explicit = plane == LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT
+				|| plane == LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+		return tripleStore.approximateAdjacencyRangeCounts(snapshotId, explicit, ranges);
+	}
+
+	@Override
 	public void scanRange(int plane, LmdbAdjacencyCoverage coverage, ScanRange range, GroupConsumer consumer)
 			throws IOException {
 		if (range == null) {

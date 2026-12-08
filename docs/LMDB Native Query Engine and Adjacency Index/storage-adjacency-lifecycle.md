@@ -134,7 +134,7 @@ The remaining runtime options below are JVM system properties read once when `Lm
 | `.supernodeEdges` | 4,096 edges | Supernode/chunk sizing input. |
 | `.supernodeChunkEdges` | 4,096 edges | Chunk sizing input for supernode construction. |
 | `.supernodeTargetBytes` | 65,536 bytes | Target byte size used by supernode/chunk construction. |
-| `.buildThreads` | `max(1, processors − 1)`, bounded to visible processors | Build parallelism. |
+| `.buildThreads` | `max(1, processors − 1)` | Worker request, capped at the default and then by readers, useful ranges, and adjacency memory. |
 | `.buildTargetMillis` | 43,200,000 ms (12 hours) | Positive target duration input to build policy. |
 | `.buildRetryMillis` | 60,000 ms | Positive retry delay after recoverable build failure. |
 | `.shadowSampleEvery` | 10,000 probes | Compare cadence in `SHADOW`; source can only sample requests with a transaction. |
