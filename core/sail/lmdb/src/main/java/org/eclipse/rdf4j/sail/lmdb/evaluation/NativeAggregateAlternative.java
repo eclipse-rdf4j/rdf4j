@@ -72,6 +72,11 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 	/** Exact execution does not imply a complete physical cost or bounded-retention proof. */
 	static Prepared unpriced(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener) {
+		return prepared(row, work, target, tag, opener, null, null);
+	}
+
+	static Prepared prepared(RowState row, LmdbNativeWork work, TupleExpr target, String tag, ExactOpener opener,
+			NativeAggregatePhysicalPlan.Retention retention, NativeAggregatePhysicalPlan.Work physicalWork) {
 		long evaluationId = row.cancellation.evaluationId();
 		return new Prepared() {
 			@Override
@@ -81,17 +86,17 @@ interface NativeAggregateAlternative extends QueryEvaluationStep {
 
 			@Override
 			public NativeAggregatePhysicalPlan.Retention retention() {
-				return null;
+				return retention;
 			}
 
 			@Override
 			public NativeAggregatePhysicalPlan.Work quote(RowState row) {
-				return null;
+				return physicalWork;
 			}
 
 			@Override
 			public String properties() {
-				return "EXACT_NATIVE[physicalFeatures=UNKNOWN]";
+				return physicalWork == null ? "EXACT_NATIVE[physicalFeatures=UNKNOWN]" : "EXACT_NATIVE[" + tag + ']';
 			}
 
 			@Override

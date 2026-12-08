@@ -334,6 +334,7 @@ class LmdbNativePackedProjectionPrefetchQuoteTest {
 			List<Long> subjects = new ArrayList<>();
 			long keyDirectoryReadsBeforeClose = 0L;
 			long exportsBeforeClose = 0L;
+			fixture.row.demand = step.inputDemand(NativeRowDemand.ALL);
 			try (NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
 				while ((demand < 0L || subjects.size() < demand) && input.advance()) {
 					long subject = fixture.row.slots[0];

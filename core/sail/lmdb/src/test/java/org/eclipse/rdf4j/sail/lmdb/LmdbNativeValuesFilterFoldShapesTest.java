@@ -66,7 +66,9 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		DOMAIN_DRIVE,
 		/** The VALUES table disappears (single row inlined as a constant); the probe shape is not pinned. */
 		NO_VALUES_TABLE,
-		/** The VALUES rows must survive as a table: folding would change multiplicity or visible bindings. */
+		/** The native plan must still use the VALUES table. */
+		RETAIN_VALUES_TABLE,
+		/** An exact-domain probe can only run alongside the VALUES table. */
 		KEEP_VALUES
 	}
 
@@ -112,6 +114,9 @@ class LmdbNativeValuesFilterFoldShapesTest {
 		case NO_VALUES_TABLE -> assertThat(rendered)
 				.as("a single-row VALUES must be inlined, not joined as a table:\n" + query)
 				.doesNotContain(VALUES_TABLE);
+		case RETAIN_VALUES_TABLE -> assertThat(rendered)
+				.as("the VALUES table must survive this rewrite:\n" + query)
+				.contains(VALUES_TABLE);
 		case KEEP_VALUES -> {
 			if (rendered.contains(EXACT_DOMAIN_DRIVE)) {
 				assertThat(rendered)
@@ -332,12 +337,13 @@ class LmdbNativeValuesFilterFoldShapesTest {
 				"  ?e a ?type ; ex:code ?code .",
 				"  FILTER(?code = ?t)",
 				"} GROUP BY ?type"));
-		fold(shapes, "MAX aggregate ignores multiplicity", String.join("\n",
+		shapes.add(Arguments.of("MAX requires proof that rewriting preserves the winning RDF term",
+				Expectation.RETAIN_VALUES_TABLE, String.join("\n",
 				"SELECT (MAX(?sev) AS ?max) WHERE {",
 				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
 				"  ?e a ex:Condition ; ex:code ?code ; ex:severity ?sev .",
 				"  FILTER(?code = ?t)",
-				"}"));
+				"}")));
 		fold(shapes, "OPTIONAL after the filtered join", String.join("\n",
 				"SELECT (COUNT(DISTINCT ?e) AS ?count) WHERE {",
 				"  VALUES ?t { \"DX-200\" \"DX-201\" }",
