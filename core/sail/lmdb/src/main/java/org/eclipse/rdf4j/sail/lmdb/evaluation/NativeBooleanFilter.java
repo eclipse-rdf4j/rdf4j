@@ -1243,8 +1243,12 @@ final class ExistsFilter implements NativeBooleanFilter {
 					return cursor.exists();
 				}
 			}
+			NativeRowDemand previousDemand = row.demand;
+			row.demand = NativeRowDemand.FIRST;
 			try (RowCursor cursor = subPlan.open(row)) {
 				return cursor.next();
+			} finally {
+				row.demand = previousDemand;
 			}
 		} catch (IOException e) {
 			throw new SailException(e);

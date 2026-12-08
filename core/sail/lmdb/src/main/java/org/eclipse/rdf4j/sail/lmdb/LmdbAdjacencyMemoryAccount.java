@@ -262,8 +262,25 @@ final class LmdbAdjacencyMemoryAccount {
 	 * Attempts to reserve {@code bytes} for {@code kind}. Returns {@code false} and records the refusal when the
 	 * reservation would exceed the hard limit.
 	 */
-	synchronized boolean tryReserve(MemoryKind kind, long bytes) {
+	boolean tryReserve(MemoryKind kind, long bytes) {
+		return tryReserve(kind, bytes, 0);
+	}
+
+	/** A speculative workspace charge that leaves room for output in this account and its parent. */
+	Charge tryChargeKeepingHeadroom(MemoryKind kind, long bytes, long headroom) {
+		return tryReserve(kind, bytes, headroom) ? new Charge(this, kind, bytes) : null;
+	}
+
+	synchronized long availableBytes() {
+		long local = maxBytes - totalChargedBytes;
+		return parent == null ? local : Math.min(local, parent.availableBytes());
+	}
+
+	private synchronized boolean tryReserve(MemoryKind kind, long bytes, long headroom) {
 		requireKindAndNonNegative(kind, bytes);
+		if (headroom > 0 && maxBytes - totalChargedBytes - bytes < headroom) {
+			return false;
+		}
 		if (refusedKindForTest != null && refusedKindForTest == kind) {
 			refusedBytes += bytes;
 			refusedCount++;
@@ -275,7 +292,7 @@ final class LmdbAdjacencyMemoryAccount {
 			refusedCount++;
 			return false;
 		}
-		if (parent != null && !parent.tryReserve(kind, bytes)) {
+		if (parent != null && !parent.tryReserve(kind, bytes, headroom)) {
 			refusedBytes = Math.addExact(refusedBytes, bytes);
 			refusedCount++;
 			return false;

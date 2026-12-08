@@ -658,6 +658,18 @@ final class CsfShard {
 					uniqueRows, image.continuation());
 		}
 
+		/** Copies an already encoded staging page without re-reading its source rows or planning its vectors again. */
+		void copyEncodedPage(long source, long fingerprint, long firstRowOrdinal, int uniqueRows) {
+			int capacity = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.CAPACITY_AT);
+			int used = UnsafeAccess.getIntLE(source + CompactCsfPageFormat.USED_AT);
+			long target = reservePage(capacity, fingerprint);
+			UnsafeAccess.copyMemory(source, target, used);
+			commitPage(UnsafeAccess.getLongLE(source + CompactCsfPageFormat.FIRST_ROW_AT), capacity, used,
+					UnsafeAccess.getIntLE(source + CompactCsfPageFormat.QUAD_COUNT_AT), firstRowOrdinal, uniqueRows,
+					(UnsafeAccess.getUnsignedShortLE(source + CompactCsfPageFormat.FLAGS_AT)
+							& CompactCsfPageFormat.FLAG_CONTINUATION) != 0);
+		}
+
 		long reserve(CompactCsfPageEncoder.Layout layout) {
 			return reservePage(layout.capacity, layout.fingerprint);
 		}

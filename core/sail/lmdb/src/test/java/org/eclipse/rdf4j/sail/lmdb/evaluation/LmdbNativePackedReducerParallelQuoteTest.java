@@ -28,37 +28,37 @@ import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Worker-local partial tables and one synchronized typed store have different parallel cost phases. */
+/** Packed input, shared reduction, and worker-table reduction carry their own parallel cost phases. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativePackedReducerParallelQuoteTest {
 
 	@ParameterizedTest
-	@ValueSource(strings = { "distinctCount", "sum" })
+	@ValueSource(strings = { "count", "distinctCount", "sum" })
 	void sharedReducerDoesNotInventPartialTableMerge(String kind) throws Exception {
 		try (Fixture fixture = new Fixture(shared(kind))) {
 			assertThat(fixture.parallel.startup().expected(Feature.WORKER_START)).isEqualTo(4D);
 			assertThat(fixture.parallel.startup().expected(Feature.GROUP_UPDATE))
-					.as("a shared typed store has no worker-local tables to merge")
+					.as("a shared reducer has no worker-local tables to merge")
 					.isEqualTo(fixture.serial.startup().expected(Feature.GROUP_UPDATE));
 		}
 	}
 
 	@ParameterizedTest
-	@ValueSource(strings = { "distinctCount", "sum" })
+	@ValueSource(strings = { "count", "distinctCount", "sum" })
 	void sharedReducerGroupUpdatesRemainSerial(String kind) throws Exception {
 		try (Fixture fixture = new Fixture(shared(kind))) {
 			assertThat(fixture.parallel.streaming().expected(Feature.BATCH_ROW))
 					.as("the fixture must actually receive parallel throughput credit")
 					.isLessThan(fixture.serial.streaming().expected(Feature.BATCH_ROW));
 			assertThat(fixture.parallel.streaming().expected(Feature.GROUP_UPDATE))
-					.as("all typed group updates share one monitor and coordinator finalization")
+					.as("each shared group update is serialized")
 					.isEqualTo(fixture.serial.streaming().expected(Feature.GROUP_UPDATE));
 		}
 	}
 
 	@Test
-	void ordinaryCountRetainsParallelUpdatesAndPartialTableMerge() throws Exception {
-		try (Fixture fixture = new Fixture(AggregateSpec.star("n"))) {
+	void ordinaryCountWithCompactStoreDisabledRetainsParallelUpdatesAndPartialTableMerge() throws Exception {
+		try (Fixture fixture = new Fixture(AggregateSpec.star("n"), false)) {
 			assertThat(fixture.parallel.startup().expected(Feature.GROUP_UPDATE))
 					.isGreaterThan(fixture.serial.startup().expected(Feature.GROUP_UPDATE));
 			assertThat(fixture.parallel.streaming().expected(Feature.GROUP_UPDATE))
@@ -67,8 +67,12 @@ class LmdbNativePackedReducerParallelQuoteTest {
 	}
 
 	private static AggregateSpec shared(String kind) {
-		return AggregateSpec.slot("n", 1, "distinctCount".equals(kind),
-				"distinctCount".equals(kind) ? AggKind.COUNT : AggKind.SUM);
+		return switch (kind) {
+		case "count" -> AggregateSpec.star("n");
+		case "distinctCount" -> AggregateSpec.slot("n", 1, true, AggKind.COUNT);
+		case "sum" -> AggregateSpec.slot("n", 1, false, AggKind.SUM);
+		default -> throw new IllegalArgumentException("Unknown reducer " + kind);
+		};
 	}
 
 	private static final class Fixture implements AutoCloseable {
@@ -80,6 +84,11 @@ class LmdbNativePackedReducerParallelQuoteTest {
 		final LmdbNativeCostQuote parallel;
 
 		Fixture(AggregateSpec aggregate) {
+			this(aggregate, true);
+		}
+
+		Fixture(AggregateSpec aggregate, boolean compactCounts) {
+			set(NativeCountGroupStore.ENABLED_PROPERTY, Boolean.toString(compactCounts));
 			set("rdf4j.lmdb.parallel.enabled", "true");
 			set("rdf4j.lmdb.parallel.threads", "4");
 			set("rdf4j.lmdb.parallel.maxTasks", "4");

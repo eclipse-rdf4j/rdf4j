@@ -311,7 +311,7 @@ final class LmdbNativePackedFtree {
 										LmdbNativeWork.rowsOut(input, row, row.boundMask()), row)),
 						groups.length == 0 ? 1D : Double.NaN);
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
-				LmdbNativePackedMorsels.usesSharedAggregateStore(groups, aggregates));
+				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
 				() -> tryParallelAggregate(input, row, groups, aggregates, owner, explainTarget,
 						capacity.reservation(), AGGREGATE_PARALLEL),
@@ -336,8 +336,7 @@ final class LmdbNativePackedFtree {
 		}
 		LmdbNativeCostVector streaming = serial.streaming().scale(factor);
 		if (sharedAggregateStore) {
-			// DISTINCT and non-COUNT reducers serialize every update on one typed store. Only their input
-			// traversal earns parallel throughput credit, and no worker-local partial tables need merging.
+			// The shared reducer owns each group update while workers produce weighted deltas or ordered inputs.
 			LmdbNativeCostVector.Builder phases = LmdbNativeCostVector.builder();
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 				LmdbNativeCostVector phase = feature == LmdbNativeCostVector.Feature.GROUP_UPDATE

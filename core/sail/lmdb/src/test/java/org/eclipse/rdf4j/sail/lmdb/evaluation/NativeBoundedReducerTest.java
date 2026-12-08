@@ -460,6 +460,146 @@ class NativeBoundedReducerTest {
 		}
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void repeatedWeightedContributionsRetainCompactGroupState(boolean canChangeEncounterOrder) {
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		NativeLmdbQuerySource source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("count", 1, false, AggKind.COUNT),
+				AggregateSpec.slot("distinct", 1, true, AggKind.COUNT),
+				AggregateSpec.groupConcat("length", 1, false, "😀")
+						.withResultDemand(NativeAggregateResultDemand.LEXICAL_LENGTH) };
+		NativeGroupIteration iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), new int[] { 0 },
+				specs, true, EmptyBindingSet.getInstance(), null, null, false, null);
+		long spillsBefore = NativeSpillSort.SPILL_RUNS.get();
+		AggContext context = new AggContext(source, true, canChangeEncounterOrder);
+		try (NativeGroupTable table = NativeGroupTable.create(new int[] { 0 }, specs, context,
+				AggregateDistinctChannels.allHash(specs), true, false)) {
+			RowState row = row(source);
+			for (int repeat = 0; repeat < 1000; repeat++) {
+				int mark = row.mark();
+				assertTrue(row.bind(0, 2L));
+				assertTrue(row.bind(1, 12L));
+				table.add(row, 3L);
+				row.rollback(mark);
+				assertTrue(row.bind(0, 3L));
+				table.add(row);
+				row.rollback(mark);
+			}
+			try (NativeResultCursor results = table.physicalResults(iteration)) {
+				NativeResultRow weighted = results.next();
+				assertEquals(2L, ((Literal) weighted.cell("group").value()).longValue());
+				assertEquals(3000L, ((Literal) weighted.cell("count").value()).longValue());
+				assertEquals(1L, ((Literal) weighted.cell("distinct").value()).longValue());
+				assertEquals(8999L, weighted.cell("length").codePointLength());
+				NativeResultRow empty = results.next();
+				assertEquals(3L, ((Literal) empty.cell("group").value()).longValue());
+				assertEquals(0L, ((Literal) empty.cell("count").value()).longValue());
+				assertEquals(0L, ((Literal) empty.cell("distinct").value()).longValue());
+				assertEquals(0L, empty.cell("length").codePointLength());
+				assertNull(results.next());
+			}
+			assertEquals(spillsBefore, NativeSpillSort.SPILL_RUNS.get(),
+					"repeating inputs without increasing group state or distinct membership must stay resident");
+			var plan = NativeAggregatePhysicalPlan.typed(NativeGroupResultCursor.tablePlan(iteration), iteration);
+			assertEquals("COMPACT_PARTIALS", plan.retention().name(),
+					"the quote must classify the recipe that actually ran");
+		} finally {
+			context.close();
+			iteration.close();
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+		}
+	}
+
+	@Test
+	void compactPartialMergesPreserveMembershipAndFirstEncounter() {
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "4096");
+		NativeLmdbQuerySource source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		AggregateSpec[] specs = {
+				AggregateSpec.slot("count", 1, false, AggKind.COUNT),
+				AggregateSpec.slot("distinct", 1, true, AggKind.COUNT),
+				AggregateSpec.groupConcat("length", 1, false, "😀")
+						.withResultDemand(NativeAggregateResultDemand.LEXICAL_LENGTH) };
+		NativeGroupIteration iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), new int[] { 0 },
+				specs, true, EmptyBindingSet.getInstance(), null, null, false, null);
+		AggContext context = new AggContext(source, true);
+		long before = NativeSpillSort.SPILL_RUNS.get();
+		try (NativeGroupTable table = NativeGroupTable.create(new int[] { 0 }, specs, context,
+				AggregateDistinctChannels.allHash(specs), true, false)) {
+			RowState row = row(source);
+			for (int weight = 1; weight <= 4; weight++) {
+				for (int i = 0; i < 128; i++) {
+					int mark = row.mark();
+					assertTrue(row.bind(0, weight % 2 == 1 ? 227L - i : 100L + i));
+					assertTrue(row.bind(1, weight % 2 == 1 ? 1L : 23L));
+					table.add(row, weight);
+					row.rollback(mark);
+				}
+			}
+			try (NativeResultCursor results = table.physicalResults(iteration)) {
+				for (int group = 227; group >= 100; group--) {
+					NativeResultRow result = results.next();
+					assertEquals(group, ((Literal) result.cell("group").value()).intValue());
+					assertEquals(10L, ((Literal) result.cell("count").value()).longValue());
+					assertEquals(2L, ((Literal) result.cell("distinct").value()).longValue());
+					assertEquals(25L, result.cell("length").codePointLength());
+				}
+				assertNull(results.next());
+			}
+			assertTrue(NativeSpillSort.SPILL_RUNS.get() > before, "the test must merge multiple partial runs");
+		} finally {
+			context.close();
+			iteration.close();
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+		}
+	}
+
+	@Test
+	void orderedChannelDoesNotForceIndependentCountsToSpillEvents() {
+		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
+		System.setProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY, "16384");
+		NativeLmdbQuerySource source = source();
+		when(source.hasCanonicalIds()).thenReturn(true);
+		AggregateSpec[] specs = { AggregateSpec.star("count"), AggregateSpec.groupConcat("text", 1, false, "→") };
+		NativeGroupIteration iteration = new NativeGroupIteration(source, SlotPlan.empty(), layout(), new int[] { 0 },
+				specs, true, EmptyBindingSet.getInstance(), null, null, false, null);
+		long spillsBefore = NativeSpillSort.SPILL_RUNS.get();
+		AggContext context = new AggContext(source, true);
+		try (NativeGroupTable table = NativeGroupTable.create(new int[] { 0 }, specs, context,
+				AggregateDistinctChannels.allHash(specs), true, false)) {
+			RowState row = row(source);
+			int[] count = { 0 }, text = { 1 }, noMembership = {};
+			assertTrue(row.bind(0, 10));
+			for (int i = 0; i < 1000; i++) {
+				table.addProjected(row, 2L, count, noMembership);
+			}
+			int mark = row.mark();
+			assertTrue(row.bind(1, 3));
+			table.addProjected(row, 2L, text, noMembership);
+			row.rollback(mark);
+			assertTrue(row.bind(1, 1));
+			table.addProjected(row, 1L, text, noMembership);
+			try (NativeResultCursor results = table.physicalResults(iteration)) {
+				var group = results.next();
+				assertEquals(10L, ((Literal) group.cell("group").value()).longValue());
+				assertEquals(2000L, ((Literal) group.cell("count").value()).longValue());
+				assertEquals("3→3→1", group.cell("text").value().stringValue());
+				assertNull(results.next());
+			}
+			assertEquals(spillsBefore, NativeSpillSort.SPILL_RUNS.get(),
+					"only the ordered channel may retain contributions");
+		} finally {
+			context.close();
+			iteration.close();
+			restore(NativeCountGroupStore.MAX_BYTES_PROPERTY, previous);
+		}
+	}
+
 	@Test
 	void aSingleHotGroupSpillsExactDistinctRowsAndPreservesConcatEncounterOrder() {
 		String previous = System.getProperty(NativeCountGroupStore.MAX_BYTES_PROPERTY);
