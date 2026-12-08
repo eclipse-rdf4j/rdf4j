@@ -172,7 +172,7 @@ class SailSourceBranch implements RootBranch {
 	 *
 	 * @param backingSource
 	 */
-	public SailSourceBranch(SailSource backingSource) {
+	SailSourceBranch(SailSource backingSource) {
 		this(backingSource, new DynamicModelFactory(), false);
 	}
 
@@ -182,7 +182,7 @@ class SailSourceBranch implements RootBranch {
 	 * @param backingSource
 	 * @param modelFactory
 	 */
-	public SailSourceBranch(SailSource backingSource, ModelFactory modelFactory) {
+	SailSourceBranch(SailSource backingSource, ModelFactory modelFactory) {
 		this(backingSource, modelFactory, false);
 	}
 
@@ -194,7 +194,7 @@ class SailSourceBranch implements RootBranch {
 	 * @param modelFactory
 	 * @param autoFlush
 	 */
-	public SailSourceBranch(SailSource backingSource, ModelFactory modelFactory, boolean autoFlush) {
+	SailSourceBranch(SailSource backingSource, ModelFactory modelFactory, boolean autoFlush) {
 		this(backingSource, modelFactory, autoFlush,
 				backingSource instanceof BackingSailSource source ? source : null, new SailModelCleanup.Lock(), null);
 	}

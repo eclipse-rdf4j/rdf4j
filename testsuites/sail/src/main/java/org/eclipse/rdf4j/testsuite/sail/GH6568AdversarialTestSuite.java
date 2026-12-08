@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.iteration.Iterations;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
 import org.eclipse.rdf4j.model.IRI;
@@ -39,7 +40,11 @@ import org.eclipse.rdf4j.sail.inferencer.InferencerConnection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** Adversarial, explicitly scheduled checks for the GH-6568 conflict-history boundary. */
+/**
+ * Adversarial, explicitly scheduled checks for the GH-6568 conflict-history boundary. For the stores of RDF4J only: the
+ * admission probe a store supplies has to intercept its connection's internal dataset acquisition.
+ */
+@InternalUseOnly
 @Timeout(value = 180, unit = TimeUnit.SECONDS)
 public abstract class GH6568AdversarialTestSuite {
 

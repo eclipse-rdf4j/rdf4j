@@ -47,6 +47,7 @@ public abstract class BackingSailSource implements SailSource {
 	 * transactions run on the plain branch. A store that implements any of them overrides this to return {@code true}.
 	 */
 	@Override
+	@InternalUseOnly
 	public boolean requiresWriteCoordination() {
 		return false;
 	}

@@ -181,7 +181,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	 *
 	 * @param backingSource
 	 */
-	public CoordinatedSailSourceBranch(SailSource backingSource) {
+	CoordinatedSailSourceBranch(SailSource backingSource) {
 		this(backingSource, new DynamicModelFactory(), false);
 	}
 
@@ -191,7 +191,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	 * @param backingSource
 	 * @param modelFactory
 	 */
-	public CoordinatedSailSourceBranch(SailSource backingSource, ModelFactory modelFactory) {
+	CoordinatedSailSourceBranch(SailSource backingSource, ModelFactory modelFactory) {
 		this(backingSource, modelFactory, false);
 	}
 
@@ -203,7 +203,7 @@ class CoordinatedSailSourceBranch implements RootBranch, FrozenFlush {
 	 * @param modelFactory
 	 * @param autoFlush
 	 */
-	public CoordinatedSailSourceBranch(SailSource backingSource, ModelFactory modelFactory, boolean autoFlush) {
+	CoordinatedSailSourceBranch(SailSource backingSource, ModelFactory modelFactory, boolean autoFlush) {
 		this(backingSource, modelFactory, autoFlush, null,
 				backingSource instanceof BackingSailSource source ? source : null, new SailModelCleanup.Lock(), null);
 	}

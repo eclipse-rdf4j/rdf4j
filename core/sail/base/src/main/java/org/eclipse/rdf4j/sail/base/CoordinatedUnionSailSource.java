@@ -47,7 +47,7 @@ class CoordinatedUnionSailSource implements SailSource, FrozenFlush {
 	 * @param primary    delegates all calls to the given {@link SailSource}.
 	 * @param additional delegate all call except {@link #sink(IsolationLevel)}.
 	 */
-	public CoordinatedUnionSailSource(SailSource primary, SailSource additional) {
+	CoordinatedUnionSailSource(SailSource primary, SailSource additional) {
 		super();
 		this.primary = primary;
 		this.additional = additional;
