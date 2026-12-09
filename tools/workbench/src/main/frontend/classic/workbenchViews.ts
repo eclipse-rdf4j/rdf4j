@@ -3169,6 +3169,14 @@ namespace workbench {
                 + ' are written as one graph. Choose N-Quads or TriG to keep them.', warning: true };
         }
 
+        /** Browser-local wall time, using hyphens instead of colons so the filename works on Windows. */
+        function exportTimestamp(): string {
+            const now = new Date();
+            const pad = (value: number) => value < 10 ? '0' + value : String(value);
+            return now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate())
+                + 'T' + pad(now.getHours()) + '-' + pad(now.getMinutes()) + '-' + pad(now.getSeconds());
+        }
+
         /**
          * Export (user-requested redesign): one card downloads a file and names it on its button, with a note on what
          * the format does with named graphs and the timeout under Advanced settings; a second card previews statements
@@ -3203,13 +3211,17 @@ namespace workbench {
             const format = formats.filter((candidate: any) => candidate.value === choice.format)[0]
                 || { value: choice.format, label: choice.format, extension: '', graphs: null as boolean };
             const extension = format.extension || 'rdf';
-            const fileName = choice.compression === 'zip' ? 'export.zip'
-                : 'export.' + extension + (choice.compression === 'gzip' ? '.gz' : '');
+            const timestamp = exportTimestamp();
+            const repositoryId = (context.repositoryId || 'export').replace(/[^A-Za-z0-9._-]+/g, '-');
+            const stem = (time: string) => repositoryId + '-' + time;
+            const suffix = choice.compression === 'zip' ? '.zip'
+                : '.' + extension + (choice.compression === 'gzip' ? '.gz' : '');
+            const fileName = stem(timestamp) + suffix;
             const graphCountValue = meta(model, 'named-graph-count');
             const graphCount = graphCountValue === undefined || graphCountValue === null || text(graphCountValue) === ''
                 ? NaN : Number(text(graphCountValue));
             const note = exportFormatNote(format, graphCount);
-            const compressionHelp = choice.compression === 'zip' ? 'A .zip archive with export.' + extension + ' inside.'
+            const compressionHelp = choice.compression === 'zip' ? 'A .zip archive with ' + stem(timestamp) + '.' + extension + ' inside.'
                 : choice.compression === 'gzip' ? 'The smallest download. Add RDF and most RDF tools read .gz files directly.'
                     : 'The file is as large as the data.';
             const timeout = text(meta(model, 'export-timeout')) || '43200';
@@ -3225,7 +3237,18 @@ namespace workbench {
                 candidate.label}</option>`;
             const keeping = formats.filter((candidate: any) => candidate.graphs === true);
             const merging = formats.filter((candidate: any) => candidate.graphs !== true);
-            return h`<form id="export-form" class="workbench-island workbench-form-card export-card" action="export">
+            return h`<form id="export-form" class="workbench-island workbench-form-card export-card" action="export"
+                    @submit=${(event: Event) => {
+                        const form = event.currentTarget as HTMLFormElement;
+                        const time = exportTimestamp();
+                        (form.elements.namedItem('export-timestamp') as HTMLInputElement).value = time;
+                        form.querySelector('.export-file-name').textContent = stem(time) + suffix;
+                        if (choice.compression === 'zip') {
+                            form.querySelector('#export-compression-help').textContent =
+                                'A .zip archive with ' + stem(time) + '.' + extension + ' inside.';
+                        }
+                    }}>
+                <input type="hidden" name="export-timestamp" value=${timestamp} />
                 <div class="export-card__header"><h2>Download a file</h2>
                     <p class="workbench-page-meta">Writes every statement in ${repositoryName} to one file.</p></div>
                 <div class="workbench-form-grid export-download__fields">

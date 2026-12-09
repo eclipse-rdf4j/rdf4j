@@ -26,6 +26,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -60,6 +61,9 @@ public class ExportServlet extends TupleServlet {
 	private static final String DOWNLOAD_ACTION = "download";
 	private static final String PREVIEW_LIMIT = "limit_export";
 	private static final String TIMEOUT = "timeout";
+	private static final String TIMESTAMP = "export-timestamp";
+	private static final Pattern FILE_TIMESTAMP = Pattern
+			.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}");
 	private static final int PREVIEW_LIMIT_DEFAULT = 100;
 	private static final int TIMEOUT_DEFAULT_SECONDS = 12 * 60 * 60;
 
@@ -112,8 +116,9 @@ public class ExportServlet extends TupleServlet {
 			String accept = req.getParameter("Accept");
 			RDFFormat format = Rio.getWriterFormatForMIMEType(accept).orElseThrow(Rio.unsupportedFormat(accept));
 			Compression compression = Compression.from(req.getParameter("compression"));
-			String ext = format.getDefaultFileExtension();
-			String attachment = "attachment; filename=" + compression.filename(ext);
+			String stem = filenameStem(req.getParameter(TIMESTAMP));
+			String rdfFilename = stem + "." + format.getDefaultFileExtension();
+			String attachment = "attachment; filename=" + compression.filename(stem, rdfFilename);
 			resp.setContentType(compression.contentType(accept));
 			resp.setHeader("Content-disposition", attachment);
 			try (RepositoryConnection con = repository.getConnection()) {
@@ -125,7 +130,7 @@ public class ExportServlet extends TupleServlet {
 				}
 				RDF4JHttpClient originalHttpClient = installResponseTimeout(con, timeoutSeconds);
 				try {
-					writeExport(con, factory, format, compression, resp.getOutputStream(), timeoutSeconds);
+					writeExport(con, factory, rdfFilename, compression, resp.getOutputStream(), timeoutSeconds);
 				} finally {
 					restoreHttpClient(con, originalHttpClient);
 				}
@@ -138,12 +143,21 @@ public class ExportServlet extends TupleServlet {
 		}
 	}
 
+	/** Direct downloads without a browser timestamp keep the historical filename. */
+	private String filenameStem(String timestamp) {
+		if (timestamp == null || !FILE_TIMESTAMP.matcher(timestamp).matches()) {
+			return "export";
+		}
+		String repositoryId = info == null || info.getId() == null ? "export" : info.getId();
+		return repositoryId.replaceAll("[^A-Za-z0-9._-]+", "-") + "-" + timestamp;
+	}
+
 	/**
 	 * Writes the export. A failed compressed export is neither finished nor closed: writing the gzip trailer or the zip
 	 * central directory would turn a truncated export into a valid archive, so the failure propagates with the archive
 	 * incomplete and the container aborts the response, as it does for an uncompressed export.
 	 */
-	private static void writeExport(RepositoryConnection connection, RDFWriterFactory factory, RDFFormat format,
+	private static void writeExport(RepositoryConnection connection, RDFWriterFactory factory, String rdfFilename,
 			Compression compression, OutputStream output, int timeoutSeconds) throws Exception {
 		switch (compression) {
 		case NONE:
@@ -167,7 +181,7 @@ public class ExportServlet extends TupleServlet {
 			AbandonableZipOutputStream zip = new AbandonableZipOutputStream(output);
 			boolean exported = false;
 			try {
-				zip.putNextEntry(new ZipEntry("export." + format.getDefaultFileExtension()));
+				zip.putNextEntry(new ZipEntry(rdfFilename));
 				connection.export(withTimeout(factory.getWriter(zip), timeoutSeconds));
 				zip.closeEntry();
 				exported = true;
@@ -425,11 +439,11 @@ public class ExportServlet extends TupleServlet {
 			return this == NONE ? rdfContentType : contentType;
 		}
 
-		String filename(String rdfExtension) {
+		String filename(String stem, String rdfFilename) {
 			return switch (this) {
-			case NONE -> "export." + rdfExtension;
-			case GZIP -> "export." + rdfExtension + ".gz";
-			case ZIP -> "export.zip";
+			case NONE -> rdfFilename;
+			case GZIP -> rdfFilename + ".gz";
+			case ZIP -> stem + ".zip";
 			};
 		}
 	}

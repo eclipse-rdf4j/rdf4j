@@ -64,6 +64,7 @@ import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.RepositoryException;
 import org.eclipse.rdf4j.repository.RepositoryResult;
 import org.eclipse.rdf4j.repository.http.HTTPRepository;
+import org.eclipse.rdf4j.repository.manager.RepositoryInfo;
 import org.eclipse.rdf4j.rio.RDFFormat;
 import org.eclipse.rdf4j.rio.RDFHandler;
 import org.eclipse.rdf4j.rio.RDFHandlerException;
@@ -168,6 +169,12 @@ class ExportServletCoverageTest {
 
 	@Test
 	void exportDownloadsCanBePlainGzipOrZipAndRetainNamedGraphs() throws Exception {
+		assertExportDownloads(null, "export");
+		assertExportDownloads("2026-12-09T08-04-05", "sample-repo-2026-12-09T08-04-05");
+		assertExportDownloads("../invalid\r\nname", "export");
+	}
+
+	private void assertExportDownloads(String timestamp, String stem) throws Exception {
 		SimpleValueFactory valueFactory = SimpleValueFactory.getInstance();
 		IRI context = valueFactory.createIRI("urn:graph:export");
 		Statement statement = valueFactory.createStatement(valueFactory.createIRI("urn:subject"),
@@ -183,6 +190,10 @@ class ExportServletCoverageTest {
 			CapturingServletOutputStream output = new CapturingServletOutputStream();
 
 			servlet.setRepository(repository);
+			RepositoryInfo repositoryInfo = new RepositoryInfo();
+			repositoryInfo.setId("sample-repo");
+			servlet.setRepositoryInfo(repositoryInfo);
+			when(request.getParameter("export-timestamp")).thenReturn(timestamp);
 			when(repository.getConnection()).thenReturn(connection);
 			when(request.isParameterPresent("Accept")).thenReturn(true);
 			when(request.getParameter("Accept")).thenReturn(RDFFormat.NQUADS.getDefaultMIMEType());
@@ -202,25 +213,25 @@ class ExportServletCoverageTest {
 			if ("gzip".equals(compression)) {
 				verify(response).setContentType("application/gzip");
 				verify(response).setHeader("Content-disposition",
-						"attachment; filename=export." + rdfExtension + ".gz");
+						"attachment; filename=" + stem + "." + rdfExtension + ".gz");
 				try (InputStream compressed = new GZIPInputStream(new ByteArrayInputStream(output.bytes()))) {
 					rdf = compressed.readAllBytes();
 				}
 			} else if ("zip".equals(compression)) {
 				verify(response).setContentType("application/zip");
-				verify(response).setHeader("Content-disposition", "attachment; filename=export.zip");
+				verify(response).setHeader("Content-disposition", "attachment; filename=" + stem + ".zip");
 				try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(output.bytes()),
 						StandardCharsets.UTF_8)) {
 					ZipEntry entry = zip.getNextEntry();
 					assertThat(entry).isNotNull();
-					assertThat(entry.getName()).isEqualTo("export." + rdfExtension);
+					assertThat(entry.getName()).isEqualTo(stem + "." + rdfExtension);
 					rdf = zip.readAllBytes();
 					zip.closeEntry();
 					assertThat(zip.getNextEntry()).isNull();
 				}
 			} else {
 				verify(response).setContentType(RDFFormat.NQUADS.getDefaultMIMEType());
-				verify(response).setHeader("Content-disposition", "attachment; filename=export." + rdfExtension);
+				verify(response).setHeader("Content-disposition", "attachment; filename=" + stem + "." + rdfExtension);
 				rdf = output.bytes();
 			}
 			verify(response, never()).setHeader("Content-Encoding", "gzip");

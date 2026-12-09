@@ -7,7 +7,7 @@ const { installDetailDisclosureTemplateRuntime } = require('./workbench-detail-d
 
 const scripts = require('./workbench-scripts.js').compiledScriptsDir();
 
-function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'application/n-quads' } = {}) {
+function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'application/n-quads', browserDate = Date, onRender } = {}) {
 	const window = { location: { search } };
 	const workbench = {
 		getCookie(name) {
@@ -16,6 +16,7 @@ function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'applic
 	};
 	installDetailDisclosureTemplateRuntime(workbench);
 	const context = vm.createContext({
+		Date: browserDate,
 		URLSearchParams,
 		window,
 		workbench
@@ -28,7 +29,11 @@ function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'applic
 		render() {}
 	};
 	const template = context.workbench.views.pageTemplate({
-		viewId: 'export', vars: [], rows: [], metadata: {}
+		viewId: 'export', vars: [], rows: [], metadata: { 'export-formats': [
+			{ value: 'application/n-quads', label: 'N-Quads', extension: 'nq', graphs: true },
+			{ value: 'application/n-triples', label: 'N-Triples', extension: 'nt', graphs: false },
+			{ value: 'application/rdf+xml', label: 'RDF/XML', extension: 'rdf', graphs: false }
+		] }
 	}, {
 		basePath: '/workbench',
 		repositoryId: 'repo-1',
@@ -44,6 +49,7 @@ function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'applic
 			]
 		}
 	}, runtime);
+	if (onRender) { onRender(template); }
 	return flatten(template);
 }
 
@@ -94,3 +100,42 @@ test('an explicit Accept URL parameter takes precedence over the cookie', () => 
 		configuredFormat: 'application/n-triples'
 	})), ['application/n-quads']);
 });
+
+test('the Export page sends a browser-local timestamp and uses it for all compression choices', () => {
+	const localDates = [new Date(2026, 11, 9, 8, 4, 5), new Date(2026, 11, 10, 0, 0, 1)];
+	for (const [compression, suffix] of [['none', '.nq'], ['gzip', '.nq.gz'], ['zip', '.zip']]) {
+		let dateIndex = 0;
+		const markup = loadExportMarkup({
+			search: '?compression=' + compression,
+			browserDate: function () { return localDates[dateIndex++]; },
+			onRender(template) {
+				const submit = exportSubmit(template);
+				assert.equal(typeof submit, 'function');
+				const input = {};
+				const filename = {};
+				const zipHelp = {};
+				submit({ currentTarget: {
+					elements: { namedItem: (name) => name === 'export-timestamp' && input },
+					querySelector: (selector) => selector === '.export-file-name' ? filename : zipHelp
+				} });
+				assert.equal(input.value, '2026-12-10T00-00-01');
+				assert.equal(filename.textContent, 'repo-1-2026-12-10T00-00-01' + suffix);
+				if (compression === 'zip') {
+					assert.match(zipHelp.textContent, /repo-1-2026-12-10T00-00-01[.]nq/);
+				}
+			}
+		});
+		assert.ok(markup.includes('name="export-timestamp" value=2026-12-09T08-04-05'));
+		assert.ok(markup.includes('class="export-file-name">repo-1-2026-12-09T08-04-05' + suffix));
+	}
+});
+
+function exportSubmit(value) {
+	if (Array.isArray(value)) {
+		return value.map(exportSubmit).find(Boolean);
+	}
+	if (value && Array.isArray(value.strings) && Array.isArray(value.values)) {
+		const index = value.strings.findIndex((part) => part.includes('id="export-form"') && part.endsWith('@submit='));
+		return index >= 0 ? value.values[index] : exportSubmit(value.values);
+	}
+}
