@@ -125,7 +125,8 @@ test.afterAll(async () => {
     if (server) await new Promise((resolve) => server.close(() => resolve(undefined)));
 });
 
-async function openGraph(page, bindings = complete) {
+/** `continuationHeld.held`: the stand-in has nothing beyond the loaded statements yet, as a server that has not stored the rest of a list. */
+async function openGraph(page, bindings = complete, continuationHeld = { held: false }) {
     test.skip(!baseUrl, 'build the Workbench front end first (npm run build in tools/workbench)');
     const queries = [];
     const pageErrors = [];
@@ -142,7 +143,7 @@ async function openGraph(page, bindings = complete) {
             if (query === DEFAULT_QUERY) {
                 body = results(['source', 'predicate', 'target'], bindings);
             } else if (/SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query)
-                    && query.includes('<_:pending-tail>')) {
+                    && query.includes('<_:pending-tail>') && !continuationHeld.held) {
                 body = results(['source', 'predicate', 'target'], continuation);
             } else if (query.includes('SELECT DISTINCT ?resource ?labelProperty ?label')) {
                 body = results(['resource', 'labelProperty', 'label'], bindings.filter(row => row.predicate.value === RDFS_LABEL).map((row) => ({
@@ -352,9 +353,12 @@ test('a linked resource shared by two lists keeps its own node, and both directi
         binding(blank('other-list'), RDF + 'first', uri(alice)), binding(blank('other-list'), RDF + 'rest', uri(RDF + 'nil'))]);
     const list = card(page), other = node(page, '<_:other-list>');
     const out = relation(page, alice, EX + 'worksOn', project), into = relation(page, review, EX + 'about', alice);
-    // Neither list owns Alice: her statements stay on her own node rather than on a row of one of the cards.
+    // Neither list owns Alice: her statements stay on her own node rather than on a row of one of the cards. Each
+    // list joins the row that names her to that node with a dashed link (once per list, from her first row), so the
+    // rows are not dead ends and the node is seen to be the resource they name.
     await expect(node(page, alice)).toHaveCount(1);
-    await expect(page.locator('.edge.collection-row-edge')).toHaveCount(0);
+    await expect(page.locator('.edge.collection-row-edge')).toHaveCount(2);
+    await expect(page.locator('.edge.collection-row-edge.collection-membership')).toHaveCount(2);
     await expect(out).toBeAttached();
     await expect(into).toBeAttached();
     await row(other, 1).focus();
@@ -436,13 +440,33 @@ test('the large canvas keeps linked members as resources and opens ordered rows 
     await expect(details).toContainText('Project');
 });
 
-test('partial lists load continuation by certified tail identity before acquiring an exact count', async ({ page }) => {
+const asksForTail = (query) => query.includes('<_:pending-tail>')
+    && /SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query);
+
+test('a list that the loaded statements cut short is completed by its certified tail identity as it is loaded', async ({ page }) => {
+    // The loaded statements stop at <_:pending-tail>. A list is shown whole: the explorer asks for the rest by that
+    // tail without being told to.
     const { queries, pageErrors } = await openGraph(page, partial);
+    await expect.poll(() => queries.some(asksForTail)).toBe(true);
+    await expect(node(page, '<_:pending-head>')).toHaveClass(/\bcollection\b/);
+    await expect(node(page, '<_:pending-head>')).toContainText('2 items');
+    await expect(node(page, '<_:pending-head>')).toContainText('last');
+    const details = await inspect(page, '<_:pending-head>');
+    await expect(details).toContainText('Complete in this view');
+    await expect(details.getByRole('button', { name: 'Load continuation', exact: true })).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+});
+
+test('partial lists load continuation by certified tail identity before acquiring an exact count', async ({ page }) => {
+    // The rest of the list is not there when the graph is loaded, so the list stays partial and says so.
+    const continuationHeld = { held: true };
+    const { queries, pageErrors } = await openGraph(page, partial, continuationHeld);
     const details = await inspect(page, '<_:pending-head>');
     await expect(details).toContainText(/incomplete|continuation unknown/i);
+    const asked = queries.filter(asksForTail).length;
+    continuationHeld.held = false;
     await details.getByRole('button', { name: 'Load continuation', exact: true }).click();
-    await expect.poll(() => queries.some((query) => query.includes('<_:pending-tail>')
-        && /SELECT\s+(?:DISTINCT\s+)?\?source\s+\?predicate\s+\?target\b/i.test(query))).toBe(true);
+    await expect.poll(() => queries.filter(asksForTail).length).toBeGreaterThan(asked);
     await expect(node(page, '<_:pending-head>')).toHaveClass(/\bcollection\b/);
     await expect(node(page, '<_:pending-head>')).toContainText('2 items');
     await expect(node(page, '<_:pending-head>')).toContainText('last');

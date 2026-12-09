@@ -306,13 +306,13 @@ html[data-theme="dark"] .graph-explorer {
 }
 
 /* Disclosures in the drawer (Visual query, Language and data preferences) follow the Workbench's bordered disclosure. */
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences) {
+.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) {
   border: 1px solid var(--line-soft);
   border-radius: var(--control-radius);
   background: var(--panel);
 }
 
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences) > summary {
+.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) > summary {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -324,7 +324,7 @@ html[data-theme="dark"] .graph-explorer {
   font-weight: 600;
 }
 
-.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences) > summary:hover {
+.graph-explorer #graph-explorer-app :is(.visual-query, .label-preferences, .list-preferences) > summary:hover {
   background: var(--panel-strong);
 }
 
@@ -335,7 +335,7 @@ html[data-theme="dark"] .graph-explorer {
   font-weight: 400;
 }
 
-.graph-explorer #graph-explorer-app .label-preferences > summary span {
+.graph-explorer #graph-explorer-app :is(.label-preferences, .list-preferences) > summary span {
   margin-right: auto;
 }
 
@@ -357,14 +357,14 @@ html[data-theme="dark"] .graph-explorer {
 
 /* The body, not the <details>, is the grid: a grid <details> only lays out its summary and ::details-content box.
    The minmax(0, 1fr) track keeps wide controls from pushing the panel past the drawer. */
-.graph-explorer #graph-explorer-app .label-preferences-body {
+.graph-explorer #graph-explorer-app :is(.label-preferences-body, .list-preferences-body) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 0 10px 10px;
 }
 
-.graph-explorer #graph-explorer-app .label-preferences :is(p, small) {
+.graph-explorer #graph-explorer-app :is(.label-preferences, .list-preferences) :is(p, small) {
   color: var(--muted);
   font-size: 12px;
 }
@@ -423,7 +423,7 @@ html[data-theme="dark"] .graph-explorer {
   min-height: 28px;
 }
 
-.graph-explorer #graph-explorer-app .label-preferences label {
+.graph-explorer #graph-explorer-app :is(.label-preferences, .list-preferences) label {
   display: grid;
   gap: 4px;
   color: var(--ink);
@@ -431,7 +431,7 @@ html[data-theme="dark"] .graph-explorer {
   font-weight: 600;
 }
 
-.graph-explorer #graph-explorer-app .label-preferences select {
+.graph-explorer #graph-explorer-app :is(.label-preferences, .list-preferences) select {
   width: 100%;
 }
 

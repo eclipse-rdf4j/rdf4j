@@ -16,12 +16,12 @@ import { Icon } from "./icons.tsx";
 export function ListPreferences({ style, onStyle }: { style: CollectionStyle; onStyle: (style: CollectionStyle) => void }) {
   const current = COLLECTION_STYLES.find((item) => item.id === style) ?? COLLECTION_STYLES[0];
   return (
-    <details className="label-preferences">
+    <details className="list-preferences">
       <summary>
         <span>Lists</span>
         <Icon name="chevron" className="workbench-disclosure-chevron" />
       </summary>
-      <div className="label-preferences-body">
+      <div className="list-preferences-body">
         <p>How RDF lists (rdf:first, rdf:rest) are drawn. The loaded statements stay the same.</p>
         <label>
           Draw lists as

@@ -17,9 +17,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 let server;
 let CollectionDetails;
+let ListPreferences;
 before(async () => {
   server = await createServer({ server: { middlewareMode: true }, optimizeDeps: { noDiscovery: true } });
   ({ CollectionDetails } = await server.ssrLoadModule("/graph-explorer/collection-details.tsx"));
+  ({ ListPreferences } = await server.ssrLoadModule("/graph-explorer/list-preferences.tsx"));
 });
 after(async () => { await server?.close(); });
 
@@ -85,4 +87,14 @@ test("the overview hint is shown for a list that has a card, not for a cell insi
   ]) };
   assert.match(render({ analysis, headId: "urn:c0", overview: true }), /In this overview/);
   assert.doesNotMatch(render({ analysis, headId: "urn:c1", overview: true }), /In this overview/);
+});
+
+test("the list settings are a panel of their own beside the label preferences, not a second one of those", () => {
+  // The query drawer holds both. What finds "the label preferences" (a stylesheet, a test, a user script) must find
+  // one panel, so the list panel has a name of its own.
+  const html = renderToStaticMarkup(createElement(ListPreferences, { style: "card", onStyle() {} }));
+  assert.match(html, /^<details class="list-preferences">/);
+  assert.match(html, /<div class="list-preferences-body">/);
+  assert.doesNotMatch(html, /label-preferences/);
+  assert.match(html, /<summary><span>Lists<\/span>/);
 });
