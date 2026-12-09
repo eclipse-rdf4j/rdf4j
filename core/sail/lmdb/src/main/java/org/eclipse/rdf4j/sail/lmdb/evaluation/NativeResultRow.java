@@ -15,6 +15,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -97,6 +98,21 @@ final class NativeResultRow {
 	NativeResultCell cell(String name) {
 		int index = schema.index(name);
 		return index < 0 ? NativeResultCell.unbound() : cells[index];
+	}
+
+	/** An expression sees only its declared RDF inputs; unrelated summary cells remain physical. */
+	BindingSet rdfBindings(Set<String> names) {
+		MapBindingSet bindings = new MapBindingSet(names.size());
+		for (String name : names) {
+			NativeResultCell cell = cell(name);
+			if (cell.kind() != NativeResultCell.Kind.RDF_TERM) {
+				throw new IllegalStateException("Expression observes a non-RDF result cell: " + name);
+			}
+			if (cell.state() == NativeResultCell.State.BOUND) {
+				bindings.addBinding(name, cell.value());
+			}
+		}
+		return bindings;
 	}
 
 	/** The bound terms of this row in schema order, as a binding set of its own that shares only the schema's names. */

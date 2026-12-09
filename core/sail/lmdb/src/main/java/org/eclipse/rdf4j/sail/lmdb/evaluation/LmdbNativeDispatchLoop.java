@@ -90,9 +90,12 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return this;
 	}
 
+	LmdbNativeDispatchLoop<C, T> demand(NativeRowDemand demand, boolean distinctConsumer) {
+		return slice(demand.rows(), distinctConsumer);
+	}
+
 	private LmdbNativeCostVector consumedQuote(LmdbNativeCandidate<?> candidate) {
-		LmdbNativeCostQuote quote = candidate.quote();
-		return quote.forSlice(LmdbNativeSelector.consumableRows(quote, sliceRows, distinctConsumer));
+		return candidate.consumed(sliceRows, distinctConsumer);
 	}
 
 	/** The strategy the request forces, or null. */
@@ -142,16 +145,23 @@ final class LmdbNativeDispatchLoop<C, T> {
 	}
 
 	private LmdbNativeSelector.Ranking rank(List<LmdbNativeCandidate<T>> candidates) {
-		return LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, advice);
+		return point == LmdbNativeDecisionPoint.GROUP_PHYSICAL
+				? LmdbNativeSelector.rankPhysicalGroup(candidates, prior, sliceRows, distinctConsumer, fullRunAdvice())
+				: LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, fullRunAdvice());
+	}
+
+	private LmdbNativeAdvisoryLearner.Scope fullRunAdvice() {
+		return sliceRows < 0D ? advice : null;
 	}
 
 	/** Starts this run's observation, reporting at once when opening was the whole run. */
 	private LmdbNativeCostObservation observation(LmdbNativeCandidate<T> chosen, double quotedExpected,
 			long openStarted) {
-		if (advice == null) {
+		LmdbNativeAdvisoryLearner.Scope scope = fullRunAdvice();
+		if (scope == null) {
 			return null;
 		}
-		LmdbNativeCostObservation observation = advice.observation(chosen.id(), chosen.quote(), quotedExpected);
+		LmdbNativeCostObservation observation = scope.observation(chosen.id(), chosen.quote(), quotedExpected);
 		observation.opened(System.nanoTime() - openStarted);
 		if (eager) {
 			observation.completed();
@@ -280,7 +290,12 @@ final class LmdbNativeDispatchLoop<C, T> {
 					entries.add(LmdbNativeDecisionRecord.Entry.declined(id, declines.get(id)));
 				}
 			}
-			return new LmdbNativeDecisionRecord(point, mode, entries, winner, ranking.reason());
+			String reason = ranking.reason();
+			if (sliceRows >= 0D && ranking.winner() >= 0) {
+				var boundary = choices.get(ranking.winner()).completion().boundary();
+				reason = "Row demand " + (long) sliceRows + ", completion " + boundary + ". " + reason;
+			}
+			return new LmdbNativeDecisionRecord(point, mode, entries, winner, reason);
 		}
 
 		void releaseAll() {
@@ -449,13 +464,13 @@ final class LmdbNativeDispatchLoop<C, T> {
 							+ String.format(java.util.Locale.ROOT, "%.0f", ranking.expectedNanos()[ranking.winner()]));
 				}
 				if (NativeStrategyDecisionEvent.enabled()) {
-					NativeStrategyDecisionEvent.commit(decisionId, rankingRound, label, record, advice);
+					NativeStrategyDecisionEvent.commit(decisionId, rankingRound, label, record, fullRunAdvice());
 				}
 				logSelected(explainTarget, decisionId, label, chosen.id(), retry ? "retry " + mode : mode,
 						ranking.reason());
 				retry = true;
 				startAttemptOnSharedRow();
-				long openStarted = advice == null ? 0L : System.nanoTime();
+				long openStarted = fullRunAdvice() == null ? 0L : System.nanoTime();
 				List<String> counterparts = retryGroupMemory ? serialGroupCounterparts(chosen.id()) : List.of();
 				boolean parallelGroup = !counterparts.isEmpty();
 				boolean memoryDecline = false;

@@ -329,14 +329,14 @@ class LmdbNativeOrdinaryFusedDistinctQuoteTest {
 			} finally {
 				LmdbNativeDispatchLoop.observeSelections(null);
 			}
-			// Physical hit proof precedes pricing: one real pattern batch contains all sixteen repeated-key
-			// inputs. The HASH-mode root examines the entire selected batch before it returns the first key,
-			// even with LIMIT 1. Materialization remains limited to the BindingSets actually returned.
-			assertThat(trackerInputs.get()).isEqualTo(ROWS);
-			assertThat(rawBag).isEqualTo(expectedBag(ROWS / KEYS));
+			// The HASH-mode root examines every selected input in a demand-sized batch.
+			int inputRows = limit == 1L ? 1 : ROWS;
+			Map<Value, Long> expectedInput = limit == 1L ? Map.of(value(100L), 1L) : expectedBag(ROWS / KEYS);
+			assertThat(trackerInputs.get()).isEqualTo(inputRows);
+			assertThat(rawBag).isEqualTo(expectedInput);
 			assertThat(bag).isEqualTo(limit == 1L ? Map.of(value(100L), 1L)
 					: expectedBag(distinct ? 1L : ROWS / KEYS));
-			assertThat(fixture.source.statementRows.get()).isEqualTo(ROWS);
+			assertThat(fixture.source.statementRows.get()).isEqualTo(inputRows);
 			assertThat(fixture.source.statementOpens.get()).isEqualTo(1);
 			assertThat(fixture.source.statementCloses.get()).isEqualTo(fixture.source.statementOpens.get());
 			assertThat(fixture.source.probeCloses.get()).isEqualTo(fixture.source.probeOpens.get());
@@ -353,14 +353,14 @@ class LmdbNativeOrdinaryFusedDistinctQuoteTest {
 						.as("only the returned BindingSet is allocated, independently of the batch-wide tracker")
 						.isEqualTo(1D);
 				assertThat(quote.expected(Feature.SCANNED_ROW))
-						.as("the direct pattern fills its complete producer batch before returning the first output")
-						.isEqualTo(ROWS);
-				assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(ROWS);
+						.as("the scan quote covers the demand-sized first batch")
+						.isEqualTo(inputRows);
+				assertThat(quote.expected(Feature.BATCH_ROW)).isEqualTo(inputRows);
 			}
 			assertThat(quote.expected(Feature.DISTINCT_UPDATE))
 					.as("the direct pattern batch leaves every repeated-key input to the root tracker")
-					.isEqualTo(distinct ? ROWS : 0D);
-			assertThat(quote.high(Feature.DISTINCT_UPDATE)).isGreaterThanOrEqualTo(distinct ? ROWS : 0D);
+					.isEqualTo(distinct ? inputRows : 0D);
+			assertThat(quote.high(Feature.DISTINCT_UPDATE)).isGreaterThanOrEqualTo(distinct ? inputRows : 0D);
 		}
 	}
 

@@ -67,41 +67,52 @@ class ValueStoreTermBackgroundTest {
 		seed(properties, 1);
 		CountDownLatch checkingStatus = new CountDownLatch(1);
 		CountDownLatch releaseStatus = new CountDownLatch(1);
+		AtomicReference<Thread> statusWaiter = new AtomicReference<>();
 		try (ClosingValueStore store = new ClosingValueStore(directory.resolve("values").toFile(), properties,
 				new LmdbStoreConfig().setTripleTermIndexes("spoc,cspo").setValueDBSize(32L * 1024 * 1024)) {
 			@Override
 			String indexRebuildStatus() {
-				checkingStatus.countDown();
-				await(releaseStatus);
-				return super.indexRebuildStatus();
-			}
-		}; var reader = store.getTxnManager().createReadTxnUntracked()) {
-			store.startIndexRebuildAfterStoreInitialization();
-			CompletableFuture<Boolean> idle = new CompletableFuture<>();
-			Thread waiter = new Thread(() -> {
-				try {
-					idle.complete(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
-				} catch (Exception failure) {
-					idle.completeExceptionally(failure);
+				String status = super.indexRebuildStatus();
+				// Pause only the idle status check made while the waiter holds the maintenance monitor.
+				if (status.equals("IDLE") && Thread.currentThread() == statusWaiter.get()) {
+					checkingStatus.countDown();
+					await(releaseStatus);
 				}
-			});
-			waiter.start();
-			CountDownLatch closed = new CountDownLatch(1);
-			Thread closer = new Thread(() -> {
-				reader.close();
-				closed.countDown();
-			});
-			try {
-				assertTrue(checkingStatus.await(10L, TimeUnit.SECONDS));
-				closer.start();
-				assertTrue(closed.await(10L, TimeUnit.SECONDS),
-						"an idle reader close must not acquire the term maintenance monitor");
-			} finally {
-				releaseStatus.countDown();
-				assertTrue(closer.join(Duration.ofSeconds(10)));
-				assertTrue(waiter.join(Duration.ofSeconds(10)));
+				return status;
 			}
-			assertTrue(idle.get(10L, TimeUnit.SECONDS));
+		}) {
+			// Reopening queues cleanup even for an unchanged layout. Establish IDLE before blocking status checks.
+			store.startIndexRebuildAfterStoreInitialization();
+			assertTrue(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
+			assertEquals("IDLE", store.indexRebuildStatus());
+			try (var reader = store.getTxnManager().createReadTxnUntracked()) {
+				CompletableFuture<Boolean> idle = new CompletableFuture<>();
+				Thread waiter = new Thread(() -> {
+					try {
+						idle.complete(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
+					} catch (Exception failure) {
+						idle.completeExceptionally(failure);
+					}
+				});
+				statusWaiter.set(waiter);
+				waiter.start();
+				CountDownLatch closed = new CountDownLatch(1);
+				Thread closer = new Thread(() -> {
+					reader.close();
+					closed.countDown();
+				});
+				try {
+					assertTrue(checkingStatus.await(10L, TimeUnit.SECONDS));
+					closer.start();
+					assertTrue(closed.await(10L, TimeUnit.SECONDS),
+							"an idle reader close must not acquire the term maintenance monitor");
+				} finally {
+					releaseStatus.countDown();
+					assertTrue(closer.join(Duration.ofSeconds(10)));
+					assertTrue(waiter.join(Duration.ofSeconds(10)));
+				}
+				assertTrue(idle.get(10L, TimeUnit.SECONDS));
+			}
 		}
 	}
 

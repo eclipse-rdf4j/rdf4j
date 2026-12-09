@@ -14,19 +14,26 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
+
 /** Quote of a fixed global reducer over the same selected child and a closed scalar transfer. */
 final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.Producer {
 	private final SlotPlan input;
 	private final AggregateSpec[] aggregates;
 	private final long required;
+	private final NativeLogicalResultTransferPlan.SinglePassLengths lengths;
 
-	private NativeSelectedResultProducer(SlotPlan input, AggregateSpec[] aggregates, long required) {
+	private NativeSelectedResultProducer(SlotPlan input, AggregateSpec[] aggregates, long required,
+			NativeLogicalResultTransferPlan.SinglePassLengths lengths) {
 		this.input = input;
 		this.aggregates = aggregates.clone();
 		this.required = required;
+		this.lengths = lengths;
 	}
 
-	static NativeAggregatePhysicalPlan.Producer create(NativeGroupResultCursor.GroupingPlan plan,
+	static NativeSelectedResultProducer create(NativeGroupResultCursor.GroupingPlan plan,
 			NativeGroupIteration iteration) {
 		if (iteration.groupSlots.length != 0 || plan.channels().channelCount() != 0
 				|| NativeGroupTable.usesTypedEvents(iteration.groupSlots, iteration.aggregates)
@@ -47,12 +54,150 @@ final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.
 			required |= 1L << aggregate.slot;
 		}
 		NativeSelectedResultProducer producer = new NativeSelectedResultProducer(plan.input(), iteration.aggregates,
-				required);
+				required, null);
 		return producer.provedTransfer(iteration.source) == null ? null : producer;
 	}
 
+	static boolean canRequestSinglePass(NativeGroupResultCursor.GroupingPlan plan, NativeGroupIteration iteration) {
+		if (iteration.groupSlots.length != 0 || iteration.havingCondition != null || iteration.aggregates.length == 0
+				|| !SlotPlan.requiresPhysicalCells(plan.input()) || LmdbNativeProbeDeadline.currentOrNull() != null) {
+			return false;
+		}
+		boolean numeric = false;
+		for (AggregateSpec aggregate : iteration.aggregates) {
+			if (aggregate.distinct) {
+				return false;
+			}
+			if ((aggregate.kind == AggKind.SUM || aggregate.kind == AggKind.AVG) && aggregate.slot >= 0) {
+				numeric = true;
+			} else if (aggregate.kind != AggKind.COUNT || aggregate.slot < 0 && !aggregate.isWildcardCount()) {
+				return false;
+			}
+		}
+		return numeric;
+	}
+
+	static NativeSelectedResultProducer singlePass(NativeGroupResultCursor.GroupingPlan plan,
+			NativeGroupIteration iteration, RowState row) {
+		if (!canRequestSinglePass(plan, iteration) || plan.channels().channelCount() != 0) {
+			return null;
+		}
+		var transfer = lengthTransfer(plan.input(), row.source, iteration.aggregates);
+		var lengths = transfer == null ? null : transfer.singlePassLengths(row, iteration.aggregates);
+		if (lengths == null) {
+			return null;
+		}
+		long required = 0L;
+		for (AggregateSpec aggregate : iteration.aggregates) {
+			if (aggregate.slot >= 0) {
+				required |= 1L << aggregate.slot;
+			}
+		}
+		return new NativeSelectedResultProducer(plan.input(), iteration.aggregates, required, lengths);
+	}
+
+	private static NativeLogicalResultTransferPlan lengthTransfer(SlotPlan input, NativeLmdbQuerySource source,
+			AggregateSpec[] aggregates) {
+		long numericSlots = 0L;
+		for (AggregateSpec aggregate : aggregates) {
+			if (aggregate.kind != AggKind.COUNT) {
+				numericSlots |= 1L << aggregate.slot;
+			}
+		}
+		// A presence test can consume an accurately bound summary without treating it as a term.
+		return NativeLogicalResultTransferPlan.close(input, source, numericSlots);
+	}
+
+	KernelRuntime.AggregateMemory tryReserveFold(RowState row) {
+		var ledger = row.memoryScope.ledger(LmdbNativeHashJoin.queryMemory());
+		var memory = KernelRuntime.AggregateMemory.forLedger(ledger, "lexical-length-sum");
+		if (memory.tryReserve(Math.addExact(256L, Math.multiplyExact(192L, aggregates.length)))) {
+			return memory;
+		}
+		memory.close();
+		return null;
+	}
+
+	NativeResultRow fold(NativeGroupIteration iteration, RowState row) {
+		// The accepted proposal already owns the scalar state. The lexical producer has yet to be opened.
+		assert LmdbNativeProbeDeadline.currentOrNull() == null;
+		var inputs = lengths.inputs();
+		var laneInputs = lengths.laneInputs();
+		var sums = new NativeExactIntegerSum[inputs.size()];
+		var counts = new long[inputs.size()];
+		for (int lane = 0; lane < aggregates.length; lane++) {
+			int input = laneInputs.get(lane);
+			if (aggregates[lane].kind != AggKind.COUNT && sums[input] == null) {
+				sums[input] = new NativeExactIntegerSum();
+			}
+		}
+		NativeResultCursor child = lengths.open(row);
+		Throwable failure = null;
+		try {
+			NativeResultRow next;
+			while ((next = child.next()) != null) {
+				row.cancellation.check();
+				for (int index = 0; index < inputs.size(); index++) {
+					long value = contribution(next, inputs.get(index));
+					if (value >= 0L) {
+						counts[index] = FactorizedTail.addCounts(counts[index], 1L);
+						if (sums[index] != null) {
+							sums[index].add(value);
+						}
+					}
+				}
+			}
+		} catch (RuntimeException | Error problem) {
+			failure = problem;
+			throw problem;
+		} finally {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(child, failure), failure);
+		}
+		NativeResultCell[] cells = new NativeResultCell[aggregates.length];
+		for (int lane = 0; lane < cells.length; lane++) {
+			int index = laneInputs.get(lane);
+			Literal value = switch (aggregates[lane].kind) {
+			case COUNT -> AggContext.integerLiteral(counts[index]);
+			case SUM -> sums[index].literal();
+			case AVG -> sums[index].average(counts[index]);
+			default -> throw new AssertionError(aggregates[lane].kind);
+			};
+			cells[lane] = NativeResultCell.term(value);
+		}
+		return new NativeResultRow(iteration.physicalSchema(), cells);
+	}
+
+	private static long contribution(NativeResultRow row, NativeLogicalResultTransferPlan.SinglePassColumn input) {
+		if (input.kind() == NativeLogicalResultTransferPlan.PrimitiveInput.ROW) {
+			return 0L;
+		}
+		NativeResultCell cell = row.cell(input.name());
+		if (cell.state() != NativeResultCell.State.BOUND) {
+			return -1L;
+		}
+		return switch (input.kind()) {
+		case BOUND -> 0L;
+		case LEXICAL_LENGTH -> length(cell);
+		case LENGTH_INTEGER -> ((Literal) cell.value()).longValue();
+		case ROW -> throw new AssertionError(input.kind());
+		};
+	}
+
+	private static long length(NativeResultCell cell) {
+		if (cell.kind() == NativeResultCell.Kind.LEXICAL_SUMMARY) {
+			return cell.codePointLength();
+		}
+		if (cell.value() instanceof Literal literal && QueryEvaluationUtility.isStringLiteral(literal)) {
+			String label = literal.getLabel();
+			return label.codePointCount(0, label.length());
+		}
+		return -1L;
+	}
+
 	private NativeLogicalResultTransferPlan provedTransfer(NativeLmdbQuerySource source) {
-		NativeLogicalResultTransferPlan transfer = NativeLogicalResultTransferPlan.close(input, source, required);
+		NativeLogicalResultTransferPlan transfer = lengths == null
+				? NativeLogicalResultTransferPlan.close(input, source, required)
+				: lengthTransfer(input, source, aggregates);
 		if (transfer == null) {
 			return null;
 		}
@@ -78,10 +223,21 @@ final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.
 				integerSlots.add(aggregate.slot);
 			}
 		}
-		NativeAggregateCostQuotes.Input quoted = NativeAggregateCostQuotes.describe(input, row, row.boundMask());
-		return quoted == null ? null
-				: new NativeAggregatePhysicalPlan.Work(quoted, LmdbNativeCostVector.zero(), 1D,
-						new NativeAggregatePhysicalPlan.OutputProof(transfer.evidence(), required, integerSlots));
+		SlotPlan producer = lengths == null ? input : lengths.lexical();
+		NativeAggregateCostQuotes.Input quoted = NativeAggregateCostQuotes.describe(producer, row, row.boundMask());
+		if (quoted == null) {
+			return null;
+		}
+		// The common reducer quote prices one update per row. Aliases and reducers over the same primitive input
+		// share one additional counter/subtotal, and no RDF expression is evaluated by this reducer.
+		int extraLanes = lengths == null ? 0 : lengths.inputs().size() - 1;
+		LmdbNativeCostVector extra = extraLanes == 0 ? LmdbNativeCostVector.zero()
+				: LmdbNativeCostVector.bounds(LmdbNativeCostVector.Feature.GROUP_UPDATE, 0D,
+						Math.min(Double.MAX_VALUE, quoted.rows() * extraLanes),
+						LmdbNativeCostVector.upperMultiply(quoted.highRows(), extraLanes));
+		return new NativeAggregatePhysicalPlan.Work(quoted, extra, 1D,
+				new NativeAggregatePhysicalPlan.OutputProof(transfer.evidence(), required, integerSlots,
+						lengths != null));
 	}
 
 	@Override
@@ -91,6 +247,11 @@ final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.
 			return null;
 		}
 		NativeAggregatePhysicalPlan.ColdAnchor child = work.outputProof().evidence().anchor();
+		if (child != null && lengths != null) {
+			return new NativeAggregatePhysicalPlan.ColdAnchor(
+					child.inputReductionProof() + ", followed by an exclusive integer length fold",
+					child.retainedStateBoundProof() + ", one fixed scalar state and one lexical reader");
+		}
 		return child == null ? null
 				: new NativeAggregatePhysicalPlan.ColdAnchor(
 						child.inputReductionProof()
@@ -102,6 +263,6 @@ final class NativeSelectedResultProducer implements NativeAggregatePhysicalPlan.
 
 	@Override
 	public String properties() {
-		return "SELECTED_RESULT_FIXED_GLOBAL";
+		return lengths == null ? "SELECTED_RESULT_FIXED_GLOBAL" : "SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM";
 	}
 }

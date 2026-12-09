@@ -31,6 +31,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Demand;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.DuplicatePolicy;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbWildcardPhysicalDemand.Scope;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.fragment.IdCapability;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -357,6 +358,93 @@ final class LmdbWildcardPredicateBatch {
 		}
 		Shape shape = Shape.match(join, row, LmdbWildcardPhysicalDemand.projection(true, slots, new int[0]));
 		return shape == null ? null : shape.open(row, capacity);
+	}
+
+	/** The same one-representative-per-predicate producer used by ordinary wildcard dispatch. */
+	static PredicateSet predicateSet(SlotPlan input, RowState row, int[] slots) {
+		if (!enabled() || !NativeBatch.enabled() || !row.source.mayHaveWildcardViews()) {
+			return null;
+		}
+		MultiJoinPlan join;
+		if (input instanceof MultiJoinPlan multi) {
+			join = multi;
+		} else if (input instanceof PatternPlan pattern) {
+			join = new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0]);
+		} else {
+			return null;
+		}
+		Shape shape = Shape.match(join, row, LmdbWildcardPhysicalDemand.projection(true, slots, new int[0]));
+		if (shape == null || shape.demand != Demand.PREDICATE_ANY) {
+			return null;
+		}
+		ShapeCost cost = shapeCost(shape, row);
+		LmdbNativeWork work = estimatePhysicalWork(shape, row, false, cost);
+		LmdbNativeCostVector estimated = cost == null ? LmdbNativeCostQuote.ofWork(work, Double.NaN).total()
+				: cost.vector();
+		double rows = cost == null ? row.source.predicateDomainCardinality().orElse(Long.MAX_VALUE)
+				: cost.outputRows();
+		return new PredicateSet(shape, NativeBatch.configuredRows(), rows, estimated);
+	}
+
+	record PredicateSet(Shape shape, int capacity, double rows, LmdbNativeCostVector work) {
+		NativeAggregateCostQuotes.Input quote(NativeAggregateCostQuotes.Input fallback) {
+			LmdbNativeCostVector scalar = fallback.operations();
+			LmdbNativeCostVector.Builder features = LmdbNativeCostVector.builder();
+			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
+				features.add(feature, 0D, work.expected(feature),
+						LmdbNativeCostVector.upperAdd(work.high(feature), scalar.high(feature)));
+			}
+			return new NativeAggregateCostQuotes.Input(Math.min(rows, fallback.rows()), 0D, 0D, 0D, 0D, 0D,
+					fallback.highRows(), features.build(),
+					NativePhysicalWorkEvidence
+							.incomplete("The wildcard view can decline before the producer advances"));
+		}
+
+		RowCursor open(RowState row) throws IOException {
+			LmdbFusedSipFactorizedRuntime.Session inherited = LmdbFusedSipFactorizedRuntime.currentOrNull();
+			boolean owns = inherited == null;
+			LmdbFusedSipFactorizedRuntime.Session session = owns
+					? LmdbFusedSipFactorizedRuntime.create(System.identityHashCode(shape), row.runtimePlan != null)
+					: inherited;
+			RowCursor cursor;
+			try (var ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
+				BatchCursor batch = shape.open(row, capacity);
+				cursor = batch == null ? null : asRows(batch, row, capacity);
+			} catch (IOException | RuntimeException | Error failure) {
+				if (owns) {
+					KernelRuntime.closeResource(session, failure);
+				}
+				throw failure;
+			}
+			if (cursor == null) {
+				if (owns) {
+					session.close();
+				}
+				return null;
+			}
+			return new RowCursor() {
+				@Override
+				public boolean next() throws IOException {
+					try (var ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
+						return cursor.next();
+					}
+				}
+
+				@Override
+				public void close() {
+					Throwable failure;
+					try (var ignored = LmdbFusedSipFactorizedRuntime.attach(session)) {
+						failure = KernelRuntime.closeResource(cursor, null);
+					}
+					if (owns) {
+						failure = KernelRuntime.closeResource(session, failure);
+					}
+					if (failure != null) {
+						NativeContextClosingIteration.throwFailure(failure);
+					}
+				}
+			};
+		}
 	}
 
 	/** Converts a vectorized child to the mutable-row protocol without discarding an exact factor weight. */

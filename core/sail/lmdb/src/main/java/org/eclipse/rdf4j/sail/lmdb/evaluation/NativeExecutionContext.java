@@ -79,8 +79,12 @@ final class NativeExecutionContext implements AutoCloseable {
 		return scope;
 	}
 
+	static boolean aggregateSpillAllowed() {
+		return SPILL_SCOPE.get() == null;
+	}
+
 	static void checkAggregateSpillAllowed() {
-		if (SPILL_SCOPE.get() != null) {
+		if (!aggregateSpillAllowed()) {
 			throw new KernelRuntime.AllocationDeniedException();
 		}
 	}

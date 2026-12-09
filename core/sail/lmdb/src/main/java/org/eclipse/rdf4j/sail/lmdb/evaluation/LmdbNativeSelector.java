@@ -79,6 +79,18 @@ final class LmdbNativeSelector {
 
 	static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
 			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
+		return rank(candidates, prior, sliceRows, parallelWorkers, distinctConsumer, advice, false);
+	}
+
+	static <T> Ranking rankPhysicalGroup(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+			double sliceRows, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice) {
+		return rank(candidates, prior, sliceRows, Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers()),
+				distinctConsumer, advice, true);
+	}
+
+	private static <T> Ranking rank(List<LmdbNativeCandidate<T>> candidates, LmdbNativeStaticPrior prior,
+			double sliceRows, int parallelWorkers, boolean distinctConsumer, LmdbNativeAdvisoryLearner.Scope advice,
+			boolean physicalGroup) {
 		int n = candidates.size();
 		LmdbNativeWork[] nanos = new LmdbNativeWork[n];
 		double[] expected = new double[n];
@@ -92,15 +104,19 @@ final class LmdbNativeSelector {
 		}
 		boolean[] hasPrice = new boolean[n];
 		boolean ordinary = false;
-		boolean anyPriced = false;
+		LmdbNativeCandidate.PhysicalEvidence bestEvidence = LmdbNativeCandidate.PhysicalEvidence.PARTIAL;
 		for (int i = 0; i < n; i++) {
 			LmdbNativeCandidate<T> candidate = candidates.get(i);
-			LmdbNativeCostVector vector = candidate.quote()
-					.forSlice(consumableRows(candidate.quote(), sliceRows, distinctConsumer));
+			LmdbNativeCostVector vector = candidate.consumed(sliceRows, distinctConsumer);
 			double quotedWorkers = candidate.quote().startup().expected(LmdbNativeCostVector.Feature.WORKER_START);
 			candidateWorkers[i] = quotedWorkers > 0D ? Math.max(1, (int) Math.ceil(quotedWorkers))
 					: LmdbNativeCandidate.isParallel(candidate.id()) ? parallelWorkers : 0;
-			double fixed = LmdbNativeStaticPrior.fixedNanos(candidates.get(i).id());
+			// A cursor with a completed-group prefix quote already prices its startup and required work.
+			// The legacy strategy-name intercept was fitted to whole aggregate executions.
+			double fixed = sliceRows >= 0D
+					&& candidate.completion().boundary() == LmdbNativeCandidate.Boundary.GROUP_PREFIX
+							? 0D
+							: LmdbNativeStaticPrior.fixedNanos(candidate.id());
 			LmdbNativeWork priced = prior.price(vector);
 			nanos[i] = LmdbNativeWork.between(priced.low() + fixed, priced.high() + fixed);
 			expected[i] = prior.expected(vector) + fixed;
@@ -117,12 +133,27 @@ final class LmdbNativeSelector {
 			}
 			estimated[i] = estimatedInterval(expected[i], nanos[i], candidate.quote().inputSpread());
 			ordinary |= !candidates.get(i).lastResort();
-			anyPriced |= !candidates.get(i).lastResort() && hasPrice[i];
+			if (physicalGroup && sliceRows < 0D && !candidate.lastResort()
+					&& candidate.physical().compareTo(bestEvidence) > 0
+					&& (hasPrice[i] || candidate.physical() == LmdbNativeCandidate.PhysicalEvidence.BOUNDED)) {
+				bestEvidence = candidate.physical();
+			}
+		}
+		boolean anyPriced = false;
+		for (int i = 0; i < n; i++) {
+			LmdbNativeCandidate<T> candidate = candidates.get(i);
+			if (ordinary && candidate.lastResort()) {
+				eliminatedBy[i] = "Last resort: considered only when no ordinary candidate is admitted";
+			} else if (candidate.physical().compareTo(bestEvidence) < 0) {
+				eliminatedBy[i] = bestEvidence == LmdbNativeCandidate.PhysicalEvidence.COMPLETE
+						? "A complete physical work quote is available"
+						: "A bounded reduction is available without a complete physical work quote";
+			} else {
+				anyPriced |= !candidate.lastResort() && hasPrice[i];
+			}
 		}
 		for (int i = 0; i < n; i++) {
-			if (ordinary && candidates.get(i).lastResort()) {
-				eliminatedBy[i] = "Last resort: considered only when no ordinary candidate is admitted";
-			} else if (anyPriced && !hasPrice[i]) {
+			if (eliminatedBy[i] == null && anyPriced && !hasPrice[i]) {
 				// A quote with neither a ceiling nor an estimate has only its floor, and a floor is not a price. It
 				// competes only when no candidate could price itself at all.
 				eliminatedBy[i] = "Unpriced: quotes neither a ceiling nor an estimate while priced candidates exist";
@@ -142,6 +173,10 @@ final class LmdbNativeSelector {
 			String base = LmdbNativeCandidate.baseId(id);
 			for (int j = 0; j < n; j++) {
 				if (j == i || !structurallyEligible[j]) {
+					continue;
+				}
+				if (sliceRows >= 0D
+						&& candidates.get(i).completion().boundary() != candidates.get(j).completion().boundary()) {
 					continue;
 				}
 				if (candidates.get(j).dominates().contains(id) || candidates.get(j).dominates().contains(base)) {
@@ -200,6 +235,8 @@ final class LmdbNativeSelector {
 		String reason;
 		if (winner < 0) {
 			reason = "No candidate survived elimination";
+		} else if (bestEvidence == LmdbNativeCandidate.PhysicalEvidence.BOUNDED) {
+			reason = "A bounded reduction is available without a complete physical work quote";
 		} else if (eligible == 1 && n == 1) {
 			reason = "Only admitted candidate";
 		} else if (eligible == 1) {

@@ -182,11 +182,17 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 			PreparedRestrictionPlan probePlan = RestrictionCompiler.decoratePlan(candidate.plan(),
 					step -> JoinMetricsTracking.wrapRightInput(step, join, receiver,
 							runtimeTelemetryTrackingActive));
+			boolean graphProbe = candidate.graph();
 			eval = bindings -> {
 				if (!independent && bindings != EmptyBindingSet.getInstance()) {
 					// The dependent right operand receives the row emitted by the left. A projection may have
 					// removed a caller-only binding from that row. Opening the receiver or reversed driver on
 					// the entry frame would restore the removed binding. Internal null slots count here too.
+					if (requireRestriction && graphProbe) {
+						throw new QueryEvaluationException("Required GRAPH restriction could not be certified");
+					}
+					join.setStringMetricActual(graphProbe ? "graphRestrictionRefusal" : "scopeRestrictionRefusal",
+							"dependent-input");
 					return JoinIterator.getInstance(leftPrepared, rightPrepared, bindings);
 				}
 				var invocation = probePlan.open(bindings, InvocationOwner.forInnerJoin(context));

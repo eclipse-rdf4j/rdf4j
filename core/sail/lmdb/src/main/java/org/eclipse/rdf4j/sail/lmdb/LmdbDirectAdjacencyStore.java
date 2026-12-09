@@ -154,6 +154,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private static final long INLINE_PREPARE_MAX_BYTES = 16 * 1024;
 	/** Test seam: false prepares every record as its own generation. */
 	private volatile boolean coalescePrepares = true;
+	/** Test seam: false retains the tiered policy for fixtures that deliberately keep published overlays. */
+	private volatile boolean eagerFolding = true;
 	private static final long COALESCE_MAX_BYTES = 1024 * 1024;
 	/** Whether a rebuild has been requested; before the startup build starts it tells committers one is coming. */
 	private volatile boolean startupBuildRequested;
@@ -833,6 +835,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		coalescePrepares = coalesce;
 	}
 
+	/** Test seam: keeps overlays until the tiered policy or an explicit request compacts them. */
+	void eagerFoldingForTest(boolean enabled) {
+		eagerFolding = enabled;
+	}
+
 	/** Test seam: runs the merge worker operation for {@code [from, toInclusive]} of the current overlays. */
 	PreparedApply mergeForTest(int from, int toInclusive) throws Exception {
 		AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> state = applierState();
@@ -1037,10 +1044,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * The tiered compaction policy, consulted by the applier after every publish: a range merge whenever the tiered
-	 * selection finds one (a full normal-band fan-out, or the best range once the generation budget is exceeded), else
-	 * a fold of every generation when the base's source registry is nearly exhausted, the overlays weigh as much as a
-	 * quarter of the base, or retained physical bytes dwarf the live rows.
+	 * Fold every available generation after publication. The applier owns one compaction slot, so commits that arrive
+	 * during a fold accumulate into the next fold instead of enqueueing work each. A completed fold immediately
+	 * reconsiders the remaining suffix; an isolated small commit therefore recovers base metadata without another
+	 * write. While a refused fold waits to retry, tiered range merges can reclaim superseded generations with a much
+	 * smaller output reservation.
 	 */
 	private final class CompactionPolicy
 			implements AdjacencyCompactionPolicy<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> {
@@ -1052,11 +1060,25 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (base == null || overlays == null) {
 				return AdjacencyCompactionPlan.none();
 			}
+			if (eagerFolding) {
+				return AdjacencyCompactionPlan.fold(overlays.generationCount());
+			}
 			LmdbAdjacencyArenaCatalog catalog = base.arenaCatalog();
 			return LmdbAdjacencyTieredCompactionPolicy.plan(overlays, options.maxDeltaGenerations(), candidate,
 					catalog.hasSourceCapacityFor(1), !catalog.hasSourceCapacityFor(2), workspaceRegionBytes,
 					base.retainedBytes(), LmdbAdjacencyTieredCompactionPolicy.shouldFoldForShape(
 							overlays.liveLogicalBytes(), base.incidenceCount()));
+		}
+
+		@Override
+		public AdjacencyCompactionPlan selectRangeFallback(LmdbInMemoryAdjacencyIndex base,
+				LmdbAdjacencyOverlaySet overlays,
+				AdjacencyIndexOps<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> ops) {
+			if (overlays.generationCount() >= 2 && base.arenaCatalog().hasSourceCapacityFor(1)
+					&& LmdbAdjacencyTieredCompactionPolicy.select(overlays, options.maxDeltaGenerations(), candidate)) {
+				return AdjacencyCompactionPlan.range(candidate.fromInclusive(), candidate.toExclusive() - 1);
+			}
+			return AdjacencyCompactionPlan.none();
 		}
 	}
 
