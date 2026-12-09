@@ -154,6 +154,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	private static final long INLINE_PREPARE_MAX_BYTES = 16 * 1024;
 	/** Test seam: false prepares every record as its own generation. */
 	private volatile boolean coalescePrepares = true;
+	/** Test seam: false retains the tiered policy for fixtures that deliberately keep published overlays. */
+	private volatile boolean eagerFolding = true;
 	private static final long COALESCE_MAX_BYTES = 1024 * 1024;
 	/** Whether a rebuild has been requested; before the startup build starts it tells committers one is coming. */
 	private volatile boolean startupBuildRequested;
@@ -833,6 +835,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		coalescePrepares = coalesce;
 	}
 
+	/** Test seam: keeps overlays until the tiered policy or an explicit request compacts them. */
+	void eagerFoldingForTest(boolean enabled) {
+		eagerFolding = enabled;
+	}
+
 	/** Test seam: runs the merge worker operation for {@code [from, toInclusive]} of the current overlays. */
 	PreparedApply mergeForTest(int from, int toInclusive) throws Exception {
 		AdjacencyState<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet> state = applierState();
@@ -1037,10 +1044,11 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * The tiered compaction policy, consulted by the applier after every publish: a range merge whenever the tiered
-	 * selection finds one (a full normal-band fan-out, or the best range once the generation budget is exceeded), else
-	 * a fold of every generation when the base's source registry is nearly exhausted, the overlays weigh as much as a
-	 * quarter of the base, or retained physical bytes dwarf the live rows.
+	 * Fold every available generation after publication. The applier owns one compaction slot, so commits that arrive
+	 * during a fold accumulate into the next fold instead of enqueueing work each. A completed fold immediately
+	 * reconsiders the remaining suffix; an isolated small commit therefore recovers base metadata without another
+	 * write. While a refused fold waits to retry, tiered range merges can reclaim superseded generations with a much
+	 * smaller output reservation.
 	 */
 	private final class CompactionPolicy
 			implements AdjacencyCompactionPolicy<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> {
@@ -1052,11 +1060,25 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			if (base == null || overlays == null) {
 				return AdjacencyCompactionPlan.none();
 			}
+			if (eagerFolding) {
+				return AdjacencyCompactionPlan.fold(overlays.generationCount());
+			}
 			LmdbAdjacencyArenaCatalog catalog = base.arenaCatalog();
 			return LmdbAdjacencyTieredCompactionPolicy.plan(overlays, options.maxDeltaGenerations(), candidate,
 					catalog.hasSourceCapacityFor(1), !catalog.hasSourceCapacityFor(2), workspaceRegionBytes,
 					base.retainedBytes(), LmdbAdjacencyTieredCompactionPolicy.shouldFoldForShape(
 							overlays.liveLogicalBytes(), base.incidenceCount()));
+		}
+
+		@Override
+		public AdjacencyCompactionPlan selectRangeFallback(LmdbInMemoryAdjacencyIndex base,
+				LmdbAdjacencyOverlaySet overlays,
+				AdjacencyIndexOps<LmdbInMemoryAdjacencyIndex, LmdbAdjacencyOverlaySet, PreparedApply> ops) {
+			if (overlays.generationCount() >= 2 && base.arenaCatalog().hasSourceCapacityFor(1)
+					&& LmdbAdjacencyTieredCompactionPolicy.select(overlays, options.maxDeltaGenerations(), candidate)) {
+				return AdjacencyCompactionPlan.range(candidate.fromInclusive(), candidate.toExclusive() - 1);
+			}
+			return AdjacencyCompactionPlan.none();
 		}
 	}
 
@@ -3386,7 +3408,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		int plane = plane(bySubject, explicit);
 		LmdbAdjacencyPublishedState state = view.state();
 		LmdbInMemoryAdjacencyIndex base = state.base();
-		if (basePredicateOrdinal >= 0 && !hasApplicableOverlay(state.overlays(), view.snapshotRevision())) {
+		if (basePredicateOrdinal >= 0 && !hasApplicableRows(view, plane, predicate)) {
 			ImmutablePagedQuadCsfIndex csf = base.csfBase();
 			ImmutablePagedQuadCsfIndex.SharedPartitionLookup shared = csf
 					.sharedPartitionLookupIfPresent(basePredicateOrdinal, plane);
@@ -3398,9 +3420,8 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	/**
-	 * Binds a bounded, immutable label-pattern synopsis only when the retained base alone is authoritative for the
-	 * requested fixed-predicate plane. Overlay-visible snapshots retain the exact adjacency path because a synopsis
-	 * must never hide additions or tombstones.
+	 * Binds a bounded, immutable label-pattern synopsis when no visible replacement or tombstone touches the requested
+	 * predicate plane. Writes to other predicates or directions do not change this synopsis.
 	 */
 	NativeLmdbQuerySource.LabelSynopsis labelSynopsis(LmdbAdjacencyReadView view, long predicate,
 			boolean bySubject, boolean explicit) {
@@ -3412,26 +3433,25 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return null;
 		}
 		LmdbAdjacencyPublishedState state = view.state();
-		if (hasApplicableOverlay(state.overlays(), view.snapshotRevision())) {
+		if (hasApplicableRows(view, plane(bySubject, explicit), predicate)) {
 			return null;
 		}
 		return state.base().labelSynopsis(basePredicateOrdinal, plane(bySubject, explicit), account);
 	}
 
 	/**
-	 * Binds the exact all-predicate SOC/OSC root domain only when the retained base is complete for the snapshot.
-	 * Overlay-visible snapshots keep the streaming merge/fallback because additions and tombstones must not be hidden.
+	 * Binds the exact all-predicate SOC/OSC root domain, repairing visible replacements when their measured work is
+	 * smaller than an exact root scan. The repaired cursor preserves both membership and quad multiplicity.
 	 */
 	NativeLmdbQuerySource.NodeDomainSynopsis nodeDomainSynopsis(LmdbAdjacencyReadView view, boolean bySubject,
 			boolean explicit) {
 		if (!LmdbRuntimeProperties.adjacencySynopsisEnabled()) {
 			return null;
 		}
-		if (!baseDomainServes(view)) {
+		if (!completeDomainServes(view)) {
 			return null;
 		}
-		LmdbAdjacencyPublishedState state = view.state();
-		return state.base().nodeDomainSynopsis(plane(bySubject, explicit), account);
+		return snapshotNodeDomainSynopsis(view, plane(bySubject, explicit));
 	}
 
 	NativeLmdbQuerySource.NodeDomainPresence nodeDomainPresence(LmdbAdjacencyReadView view, boolean bySubject,
@@ -3439,60 +3459,100 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 		if (!LmdbRuntimeProperties.adjacencySynopsisEnabled()) {
 			return null;
 		}
-		if (!baseDomainServes(view)) {
+		if (!completeDomainServes(view)) {
 			return null;
 		}
-		LmdbAdjacencyPublishedState state = view.state();
-		return state.base().nodeDomainPresence(plane(bySubject, explicit), account);
+		return snapshotNodeDomainPresence(view, plane(bySubject, explicit));
 	}
 
 	/**
 	 * Binds the exact set intersection required by structural IR independently of the optional general-purpose synopsis
-	 * feature. The view still obeys the synopsis memory budget and declines for overlays or incomplete bases; unlike
+	 * feature. The view still obeys the synopsis memory budget and declines for changed or incomplete domains; unlike
 	 * {@link #nodeDomainSynopsis(LmdbAdjacencyReadView, boolean, boolean)}, merely disabling unrelated synopsis
 	 * consumers must not disable a first-class IR operator whose alternative is statement enumeration.
 	 */
 	NativeLmdbQuerySource.NodeDomainIntersection nodeDomainIntersection(LmdbAdjacencyReadView view,
 			boolean leftBySubject, boolean rightBySubject, boolean explicit) {
-		if (!baseDomainServes(view)) {
+		if (!completeDomainServes(view) || hasApplicableRows(view, plane(leftBySubject, explicit))
+				|| hasApplicableRows(view, plane(rightBySubject, explicit))) {
 			return null;
 		}
-		LmdbAdjacencyPublishedState state = view.state();
-		LmdbNodeDomainSynopsis left = state.base().nodeDomainSynopsis(plane(leftBySubject, explicit), account);
+		// Keep partitioned IR enumeration on its existing representations. Overlay scalar EXISTS counts repair the
+		// base intersection through NodeDomainSynopsis.intersectionCardinality without materializing an intersection.
+		LmdbInMemoryAdjacencyIndex base = view.base();
+		LmdbNodeDomainSynopsis left = base.nodeDomainSynopsis(plane(leftBySubject, explicit), account);
 		if (leftBySubject == rightBySubject) {
 			return left == null ? null : left.intersection(left);
 		}
-		NativeLmdbQuerySource.NodeDomainPresence right = state.base()
-				.nodeDomainPresence(plane(rightBySubject, explicit), account);
+		NativeLmdbQuerySource.NodeDomainPresence right = base.nodeDomainPresence(plane(rightBySubject, explicit),
+				account);
 		if (left != null && right != null) {
 			return left.intersection(right);
 		}
-		LmdbNodeDomainSynopsis reversedLeft = state.base()
-				.nodeDomainSynopsis(plane(rightBySubject, explicit), account);
-		NativeLmdbQuerySource.NodeDomainPresence reversedRight = state.base()
-				.nodeDomainPresence(plane(leftBySubject, explicit), account);
-		return reversedLeft == null || reversedRight == null ? null : reversedLeft.intersection(reversedRight);
+		LmdbNodeDomainSynopsis reversedLeft = base.nodeDomainSynopsis(plane(rightBySubject, explicit), account);
+		NativeLmdbQuerySource.NodeDomainPresence reversedRight = base.nodeDomainPresence(plane(leftBySubject, explicit),
+				account);
+		return reversedLeft == null || reversedRight == null ? null
+				: reversedLeft.intersection(reversedRight);
 	}
 
 	NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(LmdbAdjacencyReadView view, boolean bySubject,
-			boolean explicit, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
-			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+			boolean explicit, ValueStoreRevision valueRevision, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
+			throws IOException {
 		if (!LmdbRuntimeProperties.adjacencySynopsisEnabled()) {
 			return null;
 		}
-		if (!baseDomainServes(view)) {
+		if (!completeDomainServes(view)) {
 			return null;
 		}
 		LmdbAdjacencyPublishedState state = view.state();
-		return state.base().nodeDomainDatatypeSummary(plane(bySubject, explicit), account, lookup, observer);
+		int plane = plane(bySubject, explicit);
+		NativeLmdbQuerySource.NodeDomainSynopsis synopsis = snapshotNodeDomainSynopsis(view, plane);
+		if (synopsis == null) {
+			return null;
+		}
+		if (!(synopsis instanceof LmdbOverlayNodeDomain.Synopsis repaired)) {
+			return state.base().nodeDomainDatatypeSummary(plane, account, valueRevision, lookup, observer);
+		}
+		NativeLmdbQuerySource.DatatypeSummary base = state.base().cachedNodeDomainDatatypeSummary(plane, valueRevision);
+		return LmdbOverlayDatatypeSummary.repair(base, repaired.changedRoots(), repaired.baseMultiplicities(),
+				repaired.visibleMultiplicities(), lookup, observer, ledger);
+	}
+
+	private NativeLmdbQuerySource.NodeDomainSynopsis snapshotNodeDomainSynopsis(LmdbAdjacencyReadView view, int plane) {
+		if (!hasApplicableRows(view, plane)) {
+			return view.base().nodeDomainSynopsis(plane, account);
+		}
+		NativeLmdbQuerySource.NodeDomainSynopsis base = view.base().cachedNodeDomainSynopsis(plane);
+		try {
+			return LmdbOverlayNodeDomain.synopsis(view, plane, base, nodePredicateServingEnabled());
+		} catch (LmdbNodePredicateInconsistencyException failure) {
+			onNodePredicateInconsistency(failure.getMessage());
+			throw failure;
+		}
+	}
+
+	private NativeLmdbQuerySource.NodeDomainPresence snapshotNodeDomainPresence(LmdbAdjacencyReadView view, int plane) {
+		if (!hasApplicableRows(view, plane)) {
+			return view.base().nodeDomainPresence(plane, account);
+		}
+		boolean allowProjection = nodePredicateServingEnabled();
+		NativeLmdbQuerySource.NodeDomainPresence base = LmdbOverlayNodeDomain.basePresence(view.base(), plane,
+				allowProjection);
+		try {
+			return LmdbOverlayNodeDomain.presence(view, plane, base, allowProjection);
+		} catch (LmdbNodePredicateInconsistencyException failure) {
+			onNodePredicateInconsistency(failure.getMessage());
+			throw failure;
+		}
 	}
 
 	/**
-	 * Whether the base alone answers whole-domain questions for this view. These answers come from the base without
-	 * per-row fallback, so they need the kernel completeness rule of {@link #completeBasePredicateOrdinal}: the
-	 * snapshot is applied, no pending table precedes it, and no overlay generation is visible to it.
+	 * Whether the base and completed generations jointly cover the entire query snapshot. Pending tables and
+	 * read-your-writes still decline; a bounded correction must prove the effect of any visible completed generations.
 	 */
-	private boolean baseDomainServes(LmdbAdjacencyReadView view) {
+	private boolean completeDomainServes(LmdbAdjacencyReadView view) {
 		if (view == null || !view.servesSnapshot() || closed || options.mode() != DirectAdjacencyMode.PREFER
 				|| writeTransactionBlocksAdjacency()) {
 			return false;
@@ -3506,7 +3566,30 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 				return false;
 			}
 		}
-		return state.base().coverage().isFull() && !hasApplicableOverlay(state.overlays(), view.snapshotRevision());
+		return state.base().coverage().isFull()
+				&& (state.overlays() == null || !state.overlays().splitsSnapshot(view.snapshotRevision()));
+	}
+
+	private static boolean hasApplicableRows(LmdbAdjacencyReadView view, int plane, long predicate) {
+		LmdbAdjacencyOverlaySet overlays = view.state().overlays();
+		return overlays != null && overlays.hasApplicableRows(view.snapshotRevision(), plane, predicate);
+	}
+
+	private static boolean hasApplicableRows(LmdbAdjacencyReadView view, int plane) {
+		LmdbAdjacencyOverlaySet overlays = view.state().overlays();
+		if (overlays == null) {
+			return false;
+		}
+		for (int i = 0; i < overlays.generationCount(); i++) {
+			LmdbAdjacencyDeltaGeneration generation = overlays.generation(i);
+			if (generation.revision() > view.snapshotRevision()) {
+				break;
+			}
+			if (generation.hasRows(plane)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean hasApplicableOverlay(LmdbAdjacencyOverlaySet overlays, long snapshotRevision) {

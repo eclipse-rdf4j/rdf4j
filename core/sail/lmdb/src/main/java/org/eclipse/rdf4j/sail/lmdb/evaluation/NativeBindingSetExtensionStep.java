@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.UnaryOperator;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
@@ -91,8 +92,47 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 		this.assignments = assignments;
 	}
 
+	/** Projection aliases are total row transfers and can run after ranking on other columns. */
+	QueryEvaluationStep rewriteOrderPreservingInput(String[] orderBindings,
+			UnaryOperator<QueryEvaluationStep> rewrite) {
+		for (Assignment assignment : assignments) {
+			if (!(assignment.expression() instanceof Var) && !(assignment.expression() instanceof ValueConstant)) {
+				return null;
+			}
+			for (String name : orderBindings) {
+				if (name.equals(assignment.name())) {
+					return null;
+				}
+			}
+		}
+		QueryEvaluationStep input = rewrite.apply(arg);
+		return input == null ? null : new NativeBindingSetExtensionStep(input, assignments);
+	}
+
 	@Override
 	public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+		return physicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, false, demand);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+		return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+		return physicalPlan(bindings, true, demand);
+	}
+
+	private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean boundedLexical, NativeRowDemand demand) {
+		if (!(arg instanceof NativeResultStep nativeStep)) {
+			return null;
+		}
 		int operations = 0;
 		for (Assignment assignment : assignments) {
 			if (assignment.operations() < 0) {
@@ -100,9 +140,8 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 			}
 			operations = Math.addExact(operations, assignment.operations());
 		}
-		NativePhysicalResultPlan child = arg instanceof NativeResultStep nativeStep
-				? nativeStep.physicalPlan(bindings)
-				: null;
+		NativePhysicalResultPlan child = boundedLexical ? nativeStep.boundedLexicalPlan(bindings, demand)
+				: nativeStep.physicalPlan(bindings, demand);
 		return child == null ? null : physicalResult(child, operations);
 	}
 
@@ -199,10 +238,15 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		if (requiresPhysicalResults()) {
-			return NativeResultSteps.rdf(evaluateNative(bindings));
+			return NativeResultSteps.rdf(evaluateNative(bindings, demand));
 		}
-		CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+		CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
 		return new ExtensionIteration(delegate, assignments, NativeExecutionContextCarrier.contextOf(delegate));
 	}
 
@@ -213,7 +257,12 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 
 	@Override
 	public NativeResultCursor evaluateNative(BindingSet bindings) {
-		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings);
+		return evaluateNative(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+		NativeResultCursor delegate = NativeResultSteps.open(arg, bindings, demand);
 		return NativeResultSteps.map(delegate, source -> {
 			Map<String, Integer> indices = new LinkedHashMap<>();
 			for (int index = 0; index < source.schema().size(); index++) {
@@ -241,6 +290,11 @@ final class NativeBindingSetExtensionStep implements NativeResultStep, LmdbNativ
 	@Override
 	public void explainStrategies() {
 		LmdbNativeStrategyPreview.inspect(arg);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
+		LmdbNativeStrategyPreview.inspect(arg, demand);
 	}
 
 	@Override

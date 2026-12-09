@@ -48,6 +48,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordingFile;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 class LmdbNativeAggregateDemandTest {
 
@@ -130,6 +132,324 @@ class LmdbNativeAggregateDemandTest {
 			assertThat(actualPaths.stream().anyMatch(path -> path.contains("nestedLoop")))
 					.as("the forced nested-loop family must execute a matching physical group path")
 					.isTrue();
+		}
+	}
+
+	@Test
+	void fixedGlobalLengthConsumerDoesNotSpillReplay() {
+		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { "
+				+ "{ SELECT (GROUP_CONCAT(?v; SEPARATOR=\"😀|\") AS ?cat) WHERE { ?s <"
+				+ EX + "value> ?v } GROUP BY ?s } }";
+		int groups = 1024;
+		addLengthGroups(groups);
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(5L * groups + 11L);
+
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			long files = NativeLazyResultReplay.OPEN_FILES.get();
+			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+			assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("a fixed global consumer should not retain completed independent groups for replay")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "SUM(?count)", "AVG(?count)", "AVG(?average)", "SUM(STRLEN(?cat))" })
+	void singleUseOfGroupsFromTwoPatternsDoesNotSpillReplay(String expression) {
+		int groups = 1024;
+		boolean nestedAverage = expression.contains("?average");
+		addLengthGroups(groups);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var selected = factory.createIRI(EX, "selected");
+			var predicate = factory.createIRI(EX, "tag");
+			connection.begin();
+			for (int group = 0; group < groups; group++) {
+				var subject = factory.createIRI(EX, "stream-" + group);
+				connection.add(subject, predicate, selected);
+				if (nestedAverage && group % 2 == 0) {
+					connection.add(subject, factory.createIRI(EX, "value"), factory.createLiteral("long"));
+				}
+			}
+			connection.commit();
+		}
+		boolean lexical = expression.contains("?cat");
+		String reduction = lexical ? "(GROUP_CONCAT(?v; SEPARATOR=\"😀|\") AS ?cat)"
+				: nestedAverage ? "(AVG(STRLEN(?v)) AS ?average)" : "(COUNT(?v) AS ?count)";
+		String query = "SELECT (" + expression + " AS ?result) WHERE { { SELECT " + reduction
+				+ " WHERE { ?s <" + EX + "value> ?v . ?s <" + EX + "tag> <" + EX
+				+ "selected> } GROUP BY ?s }" + (expression.equals("AVG(?count)") ? " FILTER(?count > 1)" : "") + " }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1);
+		Literal result = (Literal) expected.getFirst().getValue("result");
+		if (nestedAverage) {
+			// Half the groups average two values and half average three. Flattening gives 2.
+			assertThat(result.doubleValue()).isBetween(1.9, 1.95);
+		} else {
+			long total = expression.startsWith("AVG") ? 2L : (lexical ? 5L : 2L) * groups;
+			assertThat(result.longValue()).isEqualTo(total);
+		}
+
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			long files = NativeLazyResultReplay.OPEN_FILES.get();
+			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+			assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("the only consumer should receive finalized groups without completed-group replay")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void projectionAndFilterConsumeGroupedRowsWithoutReplay() {
+		addLengthGroups(1024);
+		String query = "SELECT (?count AS ?result) WHERE { "
+				+ "{ SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX
+				+ "value> ?v } GROUP BY ?s } FILTER(?count > 1) }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1026);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("a projection and filter consume one traversal of completed groups")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void singleUseUnionArmDoesNotReplayGroupedRows() {
+		addLengthGroups(1024);
+		String query = "SELECT (SUM(?count) AS ?total) WHERE { "
+				+ "{ SELECT (COUNT(?v) AS ?count) WHERE { ?s <" + EX
+				+ "value> ?v } GROUP BY ?s } UNION { VALUES ?count { 3 } } }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(1);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(2056L);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("each UNION arm is read once by the owning consumer")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void limitedLexicalRowsFeedOneConsumerWithoutReplay() {
+		addLengthGroups(1024);
+		String query = "SELECT ?value WHERE { { SELECT ?value WHERE { ?s <" + EX
+				+ "value> ?value } LIMIT 4096 } FILTER(BOUND(?value)) }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(expected).hasSize(2053);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		try {
+			long spills = NativeLazyResultReplay.SPILLS.get();
+			assertThat(evaluate(query, true)).containsExactlyInAnyOrderElementsOf(expected);
+			assertThat(NativeLazyResultReplay.SPILLS.get())
+					.as("a sliced lexical row source has a single consumer")
+					.isEqualTo(spills);
+		} finally {
+			restoreProperty(property, previous);
+		}
+	}
+
+	@Test
+	void lexicalAliasesKeepOneOrderedOpenPerPreparedEvaluation(@TempDir Path recordings) throws Exception {
+		addLengthGroups(1024);
+		String query = "SELECT (SUM(STRLEN(?forwarded)) AS ?total) WHERE { "
+				+ "{ SELECT (?cat AS ?renamed) WHERE { " + GROUPED + " } } BIND(?renamed AS ?forwarded) }";
+		List<BindingSet> expected = evaluate(query, false);
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		System.setProperty(NATIVE, "true");
+		long replaySpills = NativeLazyResultReplay.SPILLS.get();
+		long groupSpills = NativeSpillSort.SPILL_RUNS.get();
+		Path output = recordings.resolve("lexical-opens.jfr");
+		try (SailRepositoryConnection connection = repository.getConnection(); Recording recording = new Recording()) {
+			recording.enable("org.eclipse.rdf4j.lmdb.NativeAggregateExecution").withThreshold(Duration.ZERO);
+			recording.start();
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			for (int attempt = 0; attempt < 2; attempt++) {
+				try (var result = prepared.evaluate()) {
+					assertThat(QueryResults.asList(result)).containsExactlyElementsOf(expected);
+				}
+			}
+			recording.stop();
+			recording.dump(output);
+		} finally {
+			restoreProperty(property, previous);
+		}
+		List<RecordedEvent> decisions = RecordingFile.readAllEvents(output);
+		assertThat(decisions.stream()
+				.filter(event -> "OPEN_RETURNED".equals(event.getString("outcome")))
+				.filter(event -> "LEXICAL_LENGTH".equals(event.getString("resultDemands")))
+				.map(event -> event.getString("strategy"))
+				.toList())
+						.as("each entry opens its selected lexical producer exactly once")
+						.containsExactly("orderedDistinctGroups", "orderedDistinctGroups");
+		assertThat(decisions.stream()
+				.filter(event -> event.getString("physicalProperties")
+						.contains("SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM"))
+				.map(event -> event.getLong("evaluationId"))
+				.distinct()
+				.toList())
+						.as("a reused preparation gets one accepted fold in each evaluation")
+						.hasSize(2);
+		assertThat(NativeLazyResultReplay.SPILLS.get()).isEqualTo(replaySpills);
+		assertThat(NativeSpillSort.SPILL_RUNS.get()).isEqualTo(groupSpills);
+	}
+
+	@Test
+	void selectedGroupedRowsShareLengthSumAverageAndCountLanes() {
+		String query = """
+				SELECT (SUM(?length) AS ?total) (AVG(?length) AS ?average)
+				       (COUNT(?length) AS ?measured) (COUNT(?s) AS ?keys) (COUNT(*) AS ?groups) {
+				  %s
+				  BIND(STRLEN(?cat) AS ?length)
+				}
+				""".formatted(GROUPED);
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(11L);
+		assertThat(((Literal) expected.getFirst().getValue("average")).decimalValue()).isEqualByComparingTo("5.5");
+		System.setProperty(NATIVE, "true");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			assertThat(QueryResults.asList(prepared.evaluate())).containsExactlyElementsOf(expected);
+			GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			assertThat(physicalQuote(plan, "nestedLoop", "SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM")).isNotNull();
+		}
+	}
+
+	@Test
+	void fixedGlobalLengthQuoteDoesNotChargeAnRdfDecodeOrScalarExpression() {
+		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { " + GROUPED + " }";
+		System.setProperty(NATIVE, "true");
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			GenericPlanNode plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+			JsonNode fold = physicalQuote(plan, "nestedLoop", "SELECTED_RESULT_SINGLE_PASS_LENGTH_SUM");
+			JsonNode child = physicalQuote(plan, "orderedDistinctGroups", "GROUP[");
+			assertThat(fold).isNotNull();
+			assertThat(child).isNotNull();
+			assertThat(fold.path("workEvidenceComplete").asBoolean()).isTrue();
+			assertThat(expectedWork(fold, "DECODED_ROW")).isEqualTo(expectedWork(child, "DECODED_ROW"));
+			assertThat(expectedWork(fold, "INTERPRETED_ROW")).isEqualTo(expectedWork(child, "INTERPRETED_ROW"));
+		}
+	}
+
+	@Test
+	void repeatedLexicalInputRetainsSharedReplay() {
+		addLengthGroups(1024);
+		String query = "SELECT (SUM(STRLEN(?cat)) AS ?total) WHERE { VALUES ?copy { 1 2 } OPTIONAL { " + GROUPED
+				+ " } }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(((Literal) expected.getFirst().getValue("total")).longValue()).isEqualTo(2L * (5120L + 11L));
+		String property = NativeCountGroupStore.MAX_BYTES_PROPERTY;
+		String previous = System.getProperty(property);
+		System.setProperty(property, "16384");
+		System.setProperty(NATIVE, "true");
+		long files = NativeLazyResultReplay.OPEN_FILES.get();
+		long spills = NativeLazyResultReplay.SPILLS.get();
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			SailTupleQuery prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+			prepared.setForcedLmdbExecutionStrategy("nestedLoop");
+			try (var result = prepared.evaluate()) {
+				assertThat(QueryResults.asList(result)).containsExactlyElementsOf(expected);
+			}
+		} finally {
+			restoreProperty(property, previous);
+		}
+		assertThat(NativeLazyResultReplay.SPILLS.get()).isGreaterThan(spills);
+		assertThat(NativeLazyResultReplay.OPEN_FILES.get()).isEqualTo(files);
+	}
+
+	@Test
+	void volatileIndependentOperandReusesItsFreshBindingsAcrossReaders() {
+		String query = "SELECT (COUNT(DISTINCT ?fresh) AS ?count) WHERE { VALUES ?copy { 1 2 } "
+				+ "{ SELECT (BNODE() AS ?fresh) WHERE { ?s <" + EX + "value> ?v } } }";
+		List<BindingSet> expected = evaluate(query, false);
+		assertThat(((Literal) expected.getFirst().getValue("count")).longValue()).isEqualTo(5L);
+		assertThat(evaluate(query, true)).containsExactlyElementsOf(expected);
+	}
+
+	private static JsonNode physicalQuote(GenericPlanNode plan, String strategy, String properties) {
+		String estimates = plan.getStringMetricActual(NativeAggregateCostQuotes.METRIC);
+		if (estimates != null) {
+			for (JsonNode quote : JsonMapper.builder().build().readTree(estimates)) {
+				if (quote.path("strategy").asText().equals(strategy)
+						&& quote.path("physicalPlan").asText().contains(properties)) {
+					return quote;
+				}
+			}
+		}
+		if (plan.getPlans() != null) {
+			for (GenericPlanNode child : plan.getPlans()) {
+				JsonNode quote = physicalQuote(child, strategy, properties);
+				if (quote != null) {
+					return quote;
+				}
+			}
+		}
+		return null;
+	}
+
+	private static double expectedWork(JsonNode quote, String feature) {
+		return quote.path("total").path(feature).path("expected").asDouble(Double.NaN);
+	}
+
+	private void addLengthGroups(int groups) {
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			var factory = connection.getValueFactory();
+			var predicate = factory.createIRI(EX, "value");
+			var first = factory.createLiteral("a😀");
+			var second = factory.createLiteral("b");
+			connection.begin();
+			for (int i = 0; i < groups; i++) {
+				var subject = factory.createIRI(EX, "stream-" + i);
+				connection.add(subject, predicate, first);
+				connection.add(subject, predicate, second);
+			}
+			connection.commit();
+		}
+	}
+
+	private static void restoreProperty(String property, String previous) {
+		if (previous == null) {
+			System.clearProperty(property);
+		} else {
+			System.setProperty(property, previous);
 		}
 	}
 

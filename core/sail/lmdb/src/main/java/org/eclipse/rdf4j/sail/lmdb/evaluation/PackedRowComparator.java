@@ -259,6 +259,12 @@ final class NativeSortBuffer {
 		return order;
 	}
 
+	NativeSortedRows sortedRowsWithinSort(PackedRowComparator comparator) {
+		int[] order = sortedOrderUnmeasured(comparator);
+		cancellationPoll.run();
+		return new InMemorySortedRows(this, order);
+	}
+
 	NativeSortedRows sortedRows(PackedRowComparator comparator) {
 		return new InMemorySortedRows(this, sortedOrder(comparator));
 	}

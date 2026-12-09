@@ -20,13 +20,17 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.OptionalLong;
 
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
 import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
@@ -41,6 +45,7 @@ import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Producer {
 
 	private static final String ENABLED_PROPERTY = "rdf4j.lmdb.directAdjacency.scanAggregates.enabled";
+	private static final long DIRECTIONAL_GROUP_BYTES = 40L;
 	private static final int STAR = -1;
 	private static final int CONSTANT = -2;
 
@@ -183,10 +188,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 		if (predicate == UNKNOWN) {
 			try {
-				Counts counts = completeNodeDomainCounts(row.source, row.cancellation);
+				CompleteNodeDomainCounts counts = completeNodeDomainCounts(row.source, row.cancellation);
 				return counts == null ? LmdbNativeWork.UNKNOWN
-						: LmdbNativeWork.exact((needsDistinct(TripleIndex.SUBJ_IDX) ? 1 : 0)
-								+ (needsDistinct(TripleIndex.OBJ_IDX) ? 1 : 0) + channels.length);
+						: LmdbNativeWork.exact(boundedAdd(counts.work, channels.length));
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -276,9 +280,9 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				}
 				return null;
 			}
-			Counts nodeMetadata = completeNodeDomainCounts(row.source, row.cancellation);
+			CompleteNodeDomainCounts nodeMetadata = completeNodeDomainCounts(row.source, row.cancellation);
 			if (nodeMetadata != null) {
-				return metadataWork(channels.length, 0D);
+				return metadataWork(boundedAdd(nodeMetadata.work, channels.length), 0D);
 			}
 			LmdbPrefixRunPlan catalog = row.source.prefixRunPlan(new int[] { TripleIndex.PRED_IDX }, UNKNOWN,
 					UNKNOWN, UNKNOWN, UNKNOWN);
@@ -530,6 +534,170 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		}
 	}
 
+	/** Map the selected RDF binding names to their slots in a completed directional group. */
+	int[] directionalOrderColumns(String groupName, String[] names) {
+		if (predicate == UNKNOWN || subject != UNKNOWN || object != UNKNOWN
+				|| groupField != TripleIndex.SUBJ_IDX && groupField != TripleIndex.OBJ_IDX) {
+			return null;
+		}
+		int[] columns = new int[names.length];
+		for (int index = 0; index < names.length; index++) {
+			if (groupName.equals(names[index])) {
+				columns[index] = -1;
+				continue;
+			}
+			int channel = 0;
+			while (channel < channels.length && !channels[channel].name.equals(names[index])) {
+				channel++;
+			}
+			if (channel == channels.length) {
+				return null;
+			}
+			columns[index] = channel;
+		}
+		return columns;
+	}
+
+	CloseableIteration<BindingSet> directionalTopK(NativeGroupIteration owner, RowState row, int[] columns,
+			boolean[] ascending, ValueComparator comparator, int offset, int retained) {
+		row.cancellation.check();
+		if (!handles(row) || !LmdbAdjacencyRootCounter.hasCanonicalBacking(row.source)) {
+			return null;
+		}
+		long selectionBytes = NativeTopKSelection.fixedBytes(retained, columns.length, DIRECTIONAL_GROUP_BYTES);
+		long winnerBytes = 128L + (DIRECTIONAL_GROUP_BYTES + Long.BYTES) * (retained - offset);
+		// The consumer renders one mapping at a time. Include its map, group term and integer literals in admission.
+		long rowBytes = 128L + 192L * (1L + channels.length);
+		var ledger = owner.resultLedger();
+		var memory = KernelRuntime.AggregateMemory.forLedger(ledger, "adjacency grouped TopK");
+		boolean transferred = false;
+		Throwable failure = null;
+		try {
+			List<DirectionalGroup> winners;
+			try (var workspace = KernelRuntime.AggregateMemory.forLedger(ledger, "adjacency grouped TopK selection");
+					var phase = NativeExecutionPhaseEvent.start("adjacency-group-top-k", row.cancellation)) {
+				if (!memory.tryReserve(winnerBytes + rowBytes) || !workspace.tryReserve(selectionBytes - winnerBytes)) {
+					return null;
+				}
+				winners = rankDirectionalGroups(owner, row, columns, ascending, comparator, offset, retained);
+				if (winners == null) {
+					return null;
+				}
+				phase.complete();
+			}
+			if (winners.isEmpty()) {
+				return new EmptyIteration<>();
+			}
+			var result = new DirectionalTopKResult(owner, winners, memory);
+			transferred = true;
+			return result;
+		} catch (IOException e) {
+			var wrapped = new QueryEvaluationException(e);
+			failure = wrapped;
+			throw wrapped;
+		} catch (RuntimeException | Error e) {
+			failure = e;
+			throw e;
+		} finally {
+			if (!transferred) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(memory, failure), failure);
+			}
+		}
+	}
+
+	private List<DirectionalGroup> rankDirectionalGroups(NativeGroupIteration owner, RowState row, int[] columns,
+			boolean[] ascending, ValueComparator comparator, int offset, int retained) throws IOException {
+		boolean outgoing = groupField == TripleIndex.SUBJ_IDX;
+		int neighbor = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
+		int position = row.positionMask(groupSlot);
+		var best = new NativeTopKSelection<DirectionalGroup>(retained, ascending, comparator,
+				id -> owner.source.lazyValue(id, position), row.cancellation::check);
+		// A visible overlay can combine base and delta inside one root. Read exact (root, neighbor) runs when needed.
+		boolean scanned = scanDirectional(owner, predicate, outgoing, false, (root, rows, distinct) -> {
+			var candidate = best.candidate();
+			for (int index = 0; index < columns.length; index++) {
+				int column = columns[index];
+				if (column < 0) {
+					candidate.storedTerm(index, root);
+				} else {
+					CountChannel channel = channels[column];
+					long count = !channel.distinct ? rows : channel.field == neighbor ? distinct : 1L;
+					candidate.integer(index, count);
+				}
+			}
+			var accepted = best.admit();
+			if (accepted != null) {
+				best.releaseEvictedPayload();
+				accepted.payload = new DirectionalGroup(root, rows, distinct);
+			}
+		});
+		return scanned ? best.results(offset, group -> group) : null;
+	}
+
+	private final class DirectionalTopKResult implements CloseableIteration<BindingSet> {
+		private final NativeGroupIteration owner;
+		private final KernelRuntime.AggregateMemory memory;
+		private List<DirectionalGroup> winners;
+		private int index;
+
+		private DirectionalTopKResult(NativeGroupIteration owner, List<DirectionalGroup> winners,
+				KernelRuntime.AggregateMemory memory) {
+			this.owner = owner;
+			this.winners = winners;
+			this.memory = memory;
+		}
+
+		@Override
+		public synchronized boolean hasNext() {
+			if (winners == null) {
+				return false;
+			}
+			if (index == winners.size()) {
+				close();
+				return false;
+			}
+			try {
+				owner.cancellation.check();
+				return true;
+			} catch (RuntimeException | Error failure) {
+				closeAfterFailure(failure);
+				throw failure;
+			}
+		}
+
+		@Override
+		public synchronized BindingSet next() {
+			if (!hasNext()) {
+				throw new NoSuchElementException();
+			}
+			try {
+				DirectionalGroup group = winners.get(index++);
+				return binding(owner, group.root, groupCounts(group.rows, group.distinct));
+			} catch (RuntimeException | Error failure) {
+				closeAfterFailure(failure);
+				throw failure;
+			}
+		}
+
+		private void closeAfterFailure(Throwable failure) {
+			KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(this, failure), failure);
+		}
+
+		@Override
+		public synchronized void close() {
+			winners = null;
+			memory.close();
+		}
+	}
+
+	private record DirectionalGroup(long root, long rows, long distinct) {
+	}
+
+	@FunctionalInterface
+	private interface DirectionalGroupConsumer {
+		void accept(long root, long rows, long distinctNeighbors);
+	}
+
 	private List<BindingSet> groupedDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing)
 			throws IOException {
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
@@ -540,13 +708,22 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				return metadata;
 			}
 		}
-		// Exact neighbor-fiber metadata can be unavailable in an overlay or composite view. Reopen at the finer
-		// ordered (root, neighbor) grain before publishing output; row counts and RDF DISTINCT remain exact.
+		// Fall back when the source cannot provide the root stream or a required row repair. An unknown count
+		// by itself is repaired in place below, retaining every clean root's metadata and completed output.
 		return groupedDirectional(owner, fixedPredicate, outgoing, false);
 	}
 
 	private List<BindingSet> groupedDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing,
 			boolean metadataDistinctNeighbors) throws IOException {
+		try (NativeReplayBindingList.Builder results = owner.collectResults()) {
+			boolean scanned = scanDirectional(owner, fixedPredicate, outgoing, metadataDistinctNeighbors,
+					(root, rows, distinct) -> results.add(row(owner, root, groupCounts(rows, distinct))));
+			return scanned ? results.finish() : null;
+		}
+	}
+
+	private boolean scanDirectional(NativeGroupIteration owner, long fixedPredicate, boolean outgoing,
+			boolean metadataDistinctNeighbors, DirectionalGroupConsumer consumer) throws IOException {
 		int rootField = outgoing ? TripleIndex.SUBJ_IDX : TripleIndex.OBJ_IDX;
 		int neighborField = outgoing ? TripleIndex.OBJ_IDX : TripleIndex.SUBJ_IDX;
 		boolean needDistinctNeighbors = needsDistinct(neighborField);
@@ -556,22 +733,32 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		LmdbPrefixRunPlan runPlan = contextual(owner.source.prefixRunPlan(prefixFields, UNKNOWN, fixedPredicate,
 				UNKNOWN, UNKNOWN));
 		if (runPlan == null || !runPlan.usesAdjacency()) {
-			return null;
+			return false;
 		}
-		try (NativeReplayBindingList.Builder results = owner.collectResults();
-				LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
-						true)) {
+		try (LmdbPrefixRunCursor cursor = owner.source.prefixRuns(runPlan, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN,
+				true);
+				LmdbAdjacencyRootCounter replacements = metadataDistinctNeighbors
+						? new LmdbAdjacencyRootCounter(grain -> {
+							LmdbPrefixRunPlan finer = grain ? contextual(owner.source.prefixRunPlan(
+									new int[] { rootField, neighborField }, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN))
+									: runPlan;
+							return finer == null || !finer.usesAdjacency() ? null
+									: owner.source.prefixRuns(finer, UNKNOWN, fixedPredicate, UNKNOWN, UNKNOWN, true);
+						}, rootField, neighborField, owner.cancellation::check)
+						: null) {
 			if (cursor == null) {
-				return null;
+				return false;
 			}
 			long currentRoot = UNKNOWN;
 			long rows = 0L;
 			long distinctNeighbors = 0L;
+			int tick = 0;
 			while (cursor.next()) {
+				owner.cancellation.poll(tick);
+				LmdbNativeProbeDeadline.poll(tick++);
 				long root = cursor.prefixValue(rootField);
 				if (currentRoot != UNKNOWN && root != currentRoot) {
-					results.add(row(owner, currentRoot,
-							groupCounts(rows, currentRoot, fixedPredicate, distinctNeighbors)));
+					consumer.accept(currentRoot, rows, distinctNeighbors);
 					rows = 0L;
 					distinctNeighbors = 0L;
 				}
@@ -580,31 +767,34 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 				if (metadataDistinctNeighbors) {
 					distinctNeighbors = LmdbAdjacencyRootCounter.metadataDistinctNeighbors(cursor);
 					if (distinctNeighbors < 0L) {
-						return null;
+						// The visible row already includes every applicable delta; never add it to the old count.
+						distinctNeighbors = replacements.countReplacementRow(root, cursor.runRowCount());
+						if (distinctNeighbors < 0L) {
+							return false;
+						}
 					}
 				} else if (needDistinctNeighbors) {
 					distinctNeighbors++;
 				}
 			}
 			if (currentRoot != UNKNOWN) {
-				results.add(row(owner, currentRoot,
-						groupCounts(rows, currentRoot, fixedPredicate, distinctNeighbors)));
+				consumer.accept(currentRoot, rows, distinctNeighbors);
 			}
-			return results.finish();
+			return true;
 		}
 	}
 
-	private Counts groupCounts(long rows, long root, long fixedPredicate, long distinctNeighbors) {
+	private Counts groupCounts(long rows, long distinctNeighbors) {
 		return groupField == TripleIndex.SUBJ_IDX
 				? new Counts(rows, 1L, 1L, distinctNeighbors)
 				: new Counts(rows, distinctNeighbors, 1L, 1L);
 	}
 
 	private List<BindingSet> evaluateVariablePredicate(NativeGroupIteration owner) throws IOException {
-		Counts metadata = completeNodeDomainCounts(owner.source, owner.cancellation);
+		CompleteNodeDomainCounts metadata = completeNodeDomainCounts(owner.source, owner.cancellation);
 		if (metadata != null) {
-			return groupSlot >= 0 && !metadata.hasInput() ? List.of()
-					: List.of(binding(owner, groupConstant, metadata));
+			return groupSlot >= 0 && !metadata.counts.hasInput() ? List.of()
+					: List.of(binding(owner, groupConstant, metadata.counts));
 		}
 		try (PredicateCatalog catalog = PredicateCatalog.open(owner)) {
 			if (catalog == null) {
@@ -643,7 +833,8 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 	}
 
 	/** Complete visible root domains answer only unrestricted endpoint DISTINCT, never a filtered graph or fiber. */
-	private Counts completeNodeDomainCounts(NativeLmdbQuerySource source, NativeCancellationToken cancellation)
+	private CompleteNodeDomainCounts completeNodeDomainCounts(NativeLmdbQuerySource source,
+			NativeCancellationToken cancellation)
 			throws IOException {
 		if (predicate != UNKNOWN || subject != UNKNOWN || object != UNKNOWN || acceptedContexts != null
 				|| namedContextsOnly || pattern.range != null || groupField != STAR && groupField != CONSTANT
@@ -655,23 +846,37 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 			return null;
 		}
 		long subjects = 0L, objects = 0L;
+		double work = 0D;
 		try (NativeLmdbQuerySource.NativeProbe probe = source.newProbe()) {
 			cancellation.check();
 			if (needsDistinct(TripleIndex.SUBJ_IDX)) {
 				NativeLmdbQuerySource.NodePredicates nodes = probe.nodePredicates(true);
+				work++;
 				if (nodes == null || (subjects = nodes.nodeCount()) < 0L) {
-					return null;
+					NativeLmdbQuerySource.NodeDomainPresence presence = probe.nodeDomainPresence(true);
+					if (presence == null || (subjects = presence.cardinality()) < 0L) {
+						return null;
+					}
+					work = boundedAdd(work, Math.max(1L, presence.estimatedWork()));
 				}
 			}
 			cancellation.check();
 			if (needsDistinct(TripleIndex.OBJ_IDX)) {
 				NativeLmdbQuerySource.NodePredicates nodes = probe.nodePredicates(false);
+				work++;
 				if (nodes == null || (objects = nodes.nodeCount()) < 0L) {
-					return null;
+					NativeLmdbQuerySource.NodeDomainPresence presence = probe.nodeDomainPresence(false);
+					if (presence == null || (objects = presence.cardinality()) < 0L) {
+						return null;
+					}
+					work = boundedAdd(work, Math.max(1L, presence.estimatedWork()));
 				}
 			}
 		}
-		return new Counts(0L, subjects, 0L, objects);
+		return new CompleteNodeDomainCounts(new Counts(0L, subjects, 0L, objects), work);
+	}
+
+	private record CompleteNodeDomainCounts(Counts counts, double work) {
 	}
 
 	private Counts variablePredicateGlobalCounts(NativeLmdbQuerySource source, PredicateCatalog catalog)
@@ -1055,7 +1260,7 @@ final class LmdbAdjacencyAggregatePlan implements NativeAggregatePhysicalPlan.Pr
 		return result;
 	}
 
-	private record CountChannel(String name, int field, boolean distinct) {
+	record CountChannel(String name, int field, boolean distinct) {
 	}
 
 	private record Counts(long rows, long subjects, long predicates, long objects) {

@@ -141,7 +141,8 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof FilterPlan filter) {
 			return witnessOf(filter.filter) || hasCorrelatedBody(filter.arg);
 		}
-		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan || isIsland(plan)) {
+		if (plan instanceof MinusPlan || plan instanceof LeftJoinPlan
+				|| plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput || isIsland(plan)) {
 			return true;
 		}
 		if (plan instanceof JoinPlan join) {
@@ -262,10 +263,22 @@ final class LmdbNativePlanExecutionProfile {
 		if (plan instanceof NativeAliasJoinMemoPlan memo) {
 			return price(memo.original, mask, assuredMask);
 		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive
+				&& exclusive.lexical().physicalInput() != null) {
+			return quotedChild(exclusive.lexical().physicalInput().operations());
+		}
+		if (plan instanceof NativeSubqueryPlan lexical && lexical.physicalInput() != null) {
+			return quotedChild(lexical.physicalInput().replayed(lexical.outNames().length).operations());
+		}
 		if (isIsland(plan)) {
 			return island(plan, mask);
 		}
 		return LmdbNativeCostVectors.plan(plan, row, mask, rowFeature());
+	}
+
+	/** Keep the selected child's already-priced work in its own execution tier. */
+	private LmdbNativeCostVector quotedChild(LmdbNativeCostVector work) {
+		return cursorPremium ? scaleInterpreted(work, 1D / GENERIC_ROW_PREMIUM) : work;
 	}
 
 	/**
@@ -363,6 +376,16 @@ final class LmdbNativePlanExecutionProfile {
 	/** A child entered {@code prefixRows} times: per prefix row, unless it is an island the prefix does not reach. */
 	private LmdbNativeCostVector child(SlotPlan plan, long mask, long assuredMask, double prefixRows,
 			LmdbNativeWork.RowBounds prefixBounds) {
+		if (plan instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()
+				&& lexical.physicalInput() != null) {
+			NativeAggregateCostQuotes.Input input = lexical.physicalInput();
+			int columns = lexical.outNames().length;
+			LmdbNativeCostVector first = quotedChild(input.replayed(columns).operations());
+			var firstOpen = new LmdbNativeWork.RowBounds(Math.min(1D, prefixBounds.low()),
+					Math.min(1D, prefixBounds.high()));
+			return LmdbNativeCostVectors.repeated(first, Math.min(1D, prefixRows), firstOpen)
+					.plus(input.reread(columns, prefixRows, prefixBounds));
+		}
 		if (isIsland(plan) && !correlated(plan, mask)) {
 			double replayed = rows(plan, mask);
 			LmdbNativeCostVector replay = Double.isFinite(replayed)

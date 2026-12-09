@@ -194,6 +194,11 @@ final class LmdbNativeExplain {
 		return expr != null && (expr.isExecutionSummaryEnabled() || expr.isRuntimeTelemetryEnabled());
 	}
 
+	static boolean recordsRuntimeTelemetry(TupleExpr expr) {
+		TupleExpr logical = logicalOrigin(expr);
+		return logical != null && logical.isRuntimeTelemetryEnabled();
+	}
+
 	/** Begins an execution-local physical-plan witness before specialized path selection. */
 	static LmdbNativeRuntimePlan.Invocation recordRuntimeEntryPlan(TupleExpr expr, SlotPlan plan,
 			NativeSlotLayout layout, long boundMask) {
@@ -609,5 +614,9 @@ interface LmdbNativePhysicalPlan {
 	String nativePhysicalPlan();
 
 	default void explainStrategies() {
+	}
+
+	default void explainStrategies(NativeRowDemand demand) {
+		explainStrategies();
 	}
 }

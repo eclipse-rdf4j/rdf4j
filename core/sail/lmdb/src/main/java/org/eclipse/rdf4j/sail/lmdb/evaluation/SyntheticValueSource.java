@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -261,7 +262,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Makes this evaluation's context inheritable by semantic-native steps invoked recursively on the same thread. */
 	static EvaluationScope attachEvaluation(NativeLmdbQuerySource source) {
-		SyntheticValueSource active = source instanceof SyntheticValueSource ? (SyntheticValueSource) source : null;
+		// A compile-scoped value catalog has no context for a nested preview or evaluation to inherit.
+		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic && synthetic.context != null
+				? synthetic
+				: null;
 		SyntheticValueSource previous = ACTIVE_EVALUATION.get();
 		if (active != null) {
 			ACTIVE_EVALUATION.set(active);
@@ -821,6 +825,13 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 					DatatypeSummaryBuildObserver observer) throws IOException {
 				return inner.nodeDomainDatatypeSummary(bySubject, observer);
+			}
+
+			@Override
+			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
+					throws IOException {
+				return inner.nodeDomainDatatypeSummary(bySubject, observer, ledger);
 			}
 
 			@Override

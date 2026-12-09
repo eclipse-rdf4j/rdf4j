@@ -554,6 +554,22 @@ class NativeAggregateMetadataCostTest {
 	}
 
 	@Test
+	void mixedResidentGroupQuotePricesTheCheckpointRatherThanRequiringSortWork() {
+		String query = "SELECT ?p (COUNT(?o) AS ?count) (MIN(?o) AS ?min) WHERE { ?s ?p ?o } GROUP BY ?p";
+		String strategy = LmdbNativeAttemptMetrics.PATH_NESTED_LOOP;
+		assertEquals(genericRows(query), rows(query, strategy));
+		JsonNode chosen = candidate(quotes(explain(query, strategy)), strategy);
+		assertNotNull(chosen, "the mixed serial reducer must expose its execution quote");
+		JsonNode sort = chosen.path("total").path("SORT_N_LOG2_N");
+		assertEquals(0D, sort.path("low").asDouble(Double.NaN),
+				"resident compact states have no mandatory sort work");
+		assertTrue(sort.path("high").asDouble() > 0D,
+				"checkpointing and spilling a suffix remain possible");
+		assertTrue(chosen.toString().contains("CHECKPOINTED_STATE"),
+				"the quote should identify the selected storage recipe");
+	}
+
+	@Test
 	void contextActiveAggregateQuotesRemainUnknownForExpandedNamedGraphWork() {
 		List<String> generic = genericRows(NAMED_GRAPH_PREDICATES);
 		assertEquals(List.of("count=\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>;g=" + GRAPH), generic,
