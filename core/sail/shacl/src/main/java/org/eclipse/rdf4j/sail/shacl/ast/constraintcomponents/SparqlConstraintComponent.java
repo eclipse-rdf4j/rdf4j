@@ -288,7 +288,8 @@ public class SparqlConstraintComponent extends AbstractConstraintComponent imple
 				effectiveTarget.getQuery(false), allTargetVariables, null, scope, this, null, null)
 						.withPerTargetSelect(select,
 								new SparqlConstraintResultMapper(select, validationSettings.getDataGraph(),
-										produceValidationReports, this, shape, scope));
+										produceValidationReports, this, shape, scope),
+								effectiveTarget.getTargetVar().getName());
 
 		if (produceValidationReports) {
 			validationQuery = validationQuery.withShape(shape).withSeverity(shape.getSeverity());

@@ -243,6 +243,51 @@ class ShaclRepositoryValidatorTest {
 		return new ShaclRepositoryValidator().validate(data, shapes);
 	}
 
+	// A sh:sparql constraint inside sh:node of a property shape is evaluated for the value nodes of the path
+	private static final String NESTED_SPARQL_SHAPE = PREFIXES
+			+ """
+					ex:PersonShape a sh:NodeShape ;
+					  sh:targetClass ex:Person ;
+					  sh:property [ sh:path ex:child ; sh:node [
+					    sh:sparql [ a sh:SPARQLConstraint ;
+					      sh:select "SELECT $this ?value WHERE { $this <http://example.com/ns#status> ?value FILTER (?value = 'blocked') }" ] ] ] .
+					""";
+
+	@Test
+	void sparqlConstraintInShNodeIsEvaluatedForTheValueNodes() throws IOException {
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#child"),
+					iri("http://example.com/ns#bob"));
+			conn.add(iri("http://example.com/ns#bob"), iri("http://example.com/ns#status"), literal("blocked"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, repositoryWith(NESTED_SPARQL_SHAPE));
+
+		assertFalse(report.conforms());
+		// TODO: the ShaclSail reports 2 results, additionally the one of the enclosing property shape (focus node
+		// alice, path ex:child, value bob, sh:NodeConstraintComponent)
+		assertEquals(1, report.getValidationResult().size());
+	}
+
+	@Test
+	void sparqlConstraintInShNodeIsNotEvaluatedForTheFocusNode() throws IOException {
+		Repository data = repository();
+
+		try (RepositoryConnection conn = data.getConnection()) {
+			conn.add(iri("http://example.com/ns#alice"), RDF.TYPE, iri("http://example.com/ns#Person"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#child"),
+					iri("http://example.com/ns#bob"));
+			conn.add(iri("http://example.com/ns#alice"), iri("http://example.com/ns#status"), literal("blocked"));
+		}
+
+		ValidationReport report = new ShaclRepositoryValidator().validate(data, repositoryWith(NESTED_SPARQL_SHAPE));
+
+		assertTrue(report.conforms());
+	}
+
 	@Test
 	void supportedShapesAreStillValidatedNextToUnsupportedOnes() throws IOException {
 		Repository shapes = repositoryWith(MIN_COUNT_SHAPE + """

@@ -62,6 +62,16 @@ public class SparqlConstraintResultMapper {
 	}
 
 	/**
+	 * @param focusNode the node that the constraint is evaluated for
+	 * @param dataGraph the data graph(s) of the validation
+	 * @return a target for the scope of the constraint that can be passed to {@link #createBindings(ValidationTuple)}
+	 *         and {@link #map(BindingSet, ValidationTuple)}
+	 */
+	public ValidationTuple createTarget(Value focusNode, Resource[] dataGraph) {
+		return new ValidationTuple(focusNode, scope, scope == ConstraintComponent.Scope.nodeShape, dataGraph);
+	}
+
+	/**
 	 * @param target the target that the constraint is evaluated for
 	 * @return the pre-bound variables ($this, $currentShape and $shapesGraph) for the sh:select query
 	 */

@@ -77,6 +77,9 @@ public class ValidationQuery {
 	// if non-null, the query selects the targets only and the sh:select query is evaluated once for each target
 	private String perTargetSelect;
 	private SparqlConstraintResultMapper perTargetResultMapper;
+	// the variable that holds the node that the sh:select query is evaluated for, which is independent of the
+	// variables that are used when reporting the violation for an enclosing shape
+	private String perTargetVariable;
 
 	public ValidationQuery(Collection<Namespace> namespaces, String query, List<Variable<Value>> targets,
 			Variable<Value> value,
@@ -216,11 +219,15 @@ public class ValidationQuery {
 	 * Marks this query as selecting only the targets of a SPARQL constraint. The sh:select query is evaluated once for
 	 * each target, with the variables pre-bound as described by the mapper, and each result row is a violation. This
 	 * can only be evaluated with {@link #evaluate(QueryExecutor, Resource[], Resource[])}.
+	 *
+	 * @param targetVariable the name of the variable in this query that holds the node to bind to $this
 	 */
-	public ValidationQuery withPerTargetSelect(String select, SparqlConstraintResultMapper resultMapper) {
+	public ValidationQuery withPerTargetSelect(String select, SparqlConstraintResultMapper resultMapper,
+			String targetVariable) {
 		assert unionMembers == null;
 		this.perTargetSelect = select;
 		this.perTargetResultMapper = resultMapper;
+		this.perTargetVariable = targetVariable;
 		return this;
 	}
 
@@ -329,7 +336,7 @@ public class ValidationQuery {
 	private CloseableIteration<? extends ValidationTuple> evaluatePerTarget(QueryExecutor queryExecutor,
 			Resource[] dataGraph) {
 
-		CloseableIteration<? extends BindingSet> targets = queryExecutor.evaluate(getFullQueryString(),
+		CloseableIteration<? extends BindingSet> targets = queryExecutor.evaluate(getPerTargetQueryString(),
 				EmptyBindingSet.getInstance());
 
 		return new LookAheadIteration<ValidationTuple>() {
@@ -344,7 +351,8 @@ public class ValidationQuery {
 						if (!targets.hasNext()) {
 							return null;
 						}
-						currentTarget = getTargetTuple(targets.next(), dataGraph);
+						currentTarget = perTargetResultMapper.createTarget(
+								targets.next().getValue(perTargetVariable), dataGraph);
 						currentResults = queryExecutor.evaluate(perTargetSelect,
 								perTargetResultMapper.createBindings(currentTarget));
 					}
@@ -367,6 +375,11 @@ public class ValidationQuery {
 				}
 			}
 		};
+	}
+
+	private String getPerTargetQueryString() {
+		return ShaclPrefixParser.toSparqlPrefixes(namespaces) + "\nSELECT DISTINCT ?" + perTargetVariable
+				+ " WHERE {\n" + query + "\n}";
 	}
 
 	private ValidationTuple getTargetTuple(BindingSet bindings, Resource[] dataGraph) {

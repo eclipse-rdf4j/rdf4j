@@ -190,10 +190,9 @@ public class ShaclRepositoryValidator {
 					}
 				}
 
-				Cache cache = new Cache();
 				List<ContextWithShape> parsed = new ArrayList<>();
 				for (Resource shapesGraph : shapesGraphs) {
-					parsed.addAll(Shape.Factory.getShapesInContext(rootShapeSource, parseSettings, cache,
+					parsed.addAll(Shape.Factory.getShapesInContext(rootShapeSource, parseSettings, new Cache(),
 							ALL_CONTEXTS, new Resource[] { shapesGraph }));
 				}
 				return Shape.Factory.getShapes(parsed);
