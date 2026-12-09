@@ -22,6 +22,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -260,7 +261,10 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 
 	/** Makes this evaluation's context inheritable by semantic-native steps invoked recursively on the same thread. */
 	static EvaluationScope attachEvaluation(NativeLmdbQuerySource source) {
-		SyntheticValueSource active = source instanceof SyntheticValueSource ? (SyntheticValueSource) source : null;
+		// A compile-scoped value catalog has no context for a nested preview or evaluation to inherit.
+		SyntheticValueSource active = source instanceof SyntheticValueSource synthetic && synthetic.context != null
+				? synthetic
+				: null;
 		SyntheticValueSource previous = ACTIVE_EVALUATION.get();
 		if (active != null) {
 			ACTIVE_EVALUATION.set(active);
@@ -421,6 +425,7 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 	}
 
 	@Override
+	@InternalUseOnly
 	public QueryExecutionPolicy queryExecutionPolicy() {
 		return queryExecutionPolicy;
 	}

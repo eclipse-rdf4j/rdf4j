@@ -55,22 +55,30 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.BlankNodeEffects;
 import org.eclipse.rdf4j.query.Dataset;
 import org.eclipse.rdf4j.query.MutableBindingSet;
+import org.eclipse.rdf4j.query.algebra.ArbitraryLengthPath;
 import org.eclipse.rdf4j.query.algebra.BindingSetAssignment;
+import org.eclipse.rdf4j.query.algebra.DescribeOperator;
 import org.eclipse.rdf4j.query.algebra.Filter;
 import org.eclipse.rdf4j.query.algebra.Graph;
 import org.eclipse.rdf4j.query.algebra.Join;
 import org.eclipse.rdf4j.query.algebra.QueryModelNode;
+import org.eclipse.rdf4j.query.algebra.StatementPattern;
 import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
+import org.eclipse.rdf4j.query.algebra.TripleRef;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.Union;
+import org.eclipse.rdf4j.query.algebra.ZeroLengthPath;
 import org.eclipse.rdf4j.query.algebra.evaluation.ArrayBindingSet.IndexedLayout;
+import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource;
+import org.eclipse.rdf4j.query.algebra.evaluation.TripleSource.StatementInputLookup;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.DefaultEvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.EvaluationStatistics;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.UnregisteredFunctionException;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRestrictionPlan;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler.AttachableStep;
@@ -82,6 +90,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterPlacementAnaly
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterPlacementAnalyzer.Alternative;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterPlacementAnalyzer.Envelope;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.FilterPlacementAnalyzer.Site;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractSimpleQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis.ReadOnlyContext;
@@ -119,16 +129,34 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 	/** Indexes the final algebra once. Queries without filters retain their ordinary runtime steps. */
 	public static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context) {
-		return context instanceof PlanningContext ? context : new PlanningContext(root, context);
+		return planningContext(root, context, null);
+	}
+
+	static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context,
+			TripleSource source) {
+		return planningContext(root, context, source, null);
+	}
+
+	@InternalUseOnly
+	public static QueryEvaluationContext planningContext(TupleExpr root, QueryEvaluationContext context,
+			TripleSource source, EvaluationStrategy strategy) {
+		return context instanceof PlanningContext planning && (source == null || planning.source == source)
+				? context
+				: new PlanningContext(root, context, source, strategy);
 	}
 
 	public static boolean isPlanningContext(QueryEvaluationContext context) {
 		return context instanceof PlanningContext;
 	}
 
-	/** The existing preparation walk also knows whether this execution contains a logical GRAPH. */
+	/** Whether the preparation scope contains a GRAPH and permits restricting its physical reads. */
 	public static boolean includesGraphRestrictionRegion(QueryEvaluationContext context) {
-		return !(context instanceof PlanningContext planning) || planning.includesGraph;
+		return !(context instanceof PlanningContext planning) || planning.allowsGraphRestriction;
+	}
+
+	@InternalUseOnly
+	public static boolean includesScopeRestrictionRegion(QueryEvaluationContext context) {
+		return context instanceof PlanningContext planning && planning.allowsScopeRestriction;
 	}
 
 	/** Shares the whole-tree path name reservation across steps in this preparation. */
@@ -139,10 +167,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 
 	/** Keeps allocation and query values while giving a detached algebra its own identity-indexed planning state. */
 	static QueryEvaluationContext detachedPlanningContext(TupleExpr root, QueryEvaluationContext context) {
+		TripleSource source = null;
 		while (context instanceof PlanningContext planning) {
+			source = planning.source;
 			context = planning.delegate;
 		}
-		return new PlanningContext(root, context);
+		return new PlanningContext(root, context, source, null);
 	}
 
 	/** Opts the selected ordinary binary operator into child rebinding without replacing its physical contract. */
@@ -340,7 +370,7 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		Compiler compiler;
 		try {
 			compiler = new Compiler(strategy, planning, statistics, expression, anchor, positions, members);
-		} catch (ValueExprEvaluationException unavailableCondition) {
+		} catch (ValueExprEvaluationException | UnregisteredFunctionException unavailableCondition) {
 			return standard;
 		}
 		Node body = compiler.compile(expression);
@@ -1417,22 +1447,44 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 	private static final class PlanningContext implements QueryEvaluationContext {
 		private final TupleExpr root;
 		private final QueryEvaluationContext delegate;
+		private final TripleSource source;
 		private final List<Filter> filters = new ArrayList<>();
 		private final Map<TupleExpr, List<Envelope>> regions;
 		private final Map<TupleExpr, QueryEvaluationStep> physicalSteps;
 		private final Map<Filter, TupleExpr> islandRoots;
 		private final QueryAlgebraBindingAnalysis analysis;
 		private PathVariableScope pathVariableScope;
-		private boolean includesGraph;
+		private final boolean allowsGraphRestriction;
+		private final boolean allowsScopeRestriction;
 		private boolean compiledRegion;
 		private boolean physicalReady;
 		private final Set<TupleExpr> preparingStandard;
 
-		PlanningContext(TupleExpr root, QueryEvaluationContext delegate) {
+		private PlanningContext(TupleExpr root, QueryEvaluationContext delegate, TripleSource source,
+				EvaluationStrategy strategy) {
 			this.root = root;
 			this.delegate = delegate;
-			includesGraph = delegate.getActiveGraph() != null;
-			root.visit(new AbstractSimpleQueryModelVisitor<RuntimeException>() {
+			this.source = source;
+			var visitor = new AbstractQueryModelVisitor<RuntimeException>() {
+				boolean includesGraph = delegate.getActiveGraph() != null;
+				boolean includesScope;
+				boolean mayPrepareStatementInputs;
+
+				@Override
+				public void meet(StatementPattern pattern) {
+					mayPrepareStatementInputs = true;
+				}
+
+				@Override
+				protected void meetNode(QueryModelNode node) {
+					if (strategy != null && !includesScope && node instanceof TupleExpr tuple) {
+						includesScope = !ScopeChangeOptimizer.restrictionSeekNames(tuple, strategy).isEmpty();
+					}
+					mayPrepareStatementInputs |= node instanceof ArbitraryLengthPath || node instanceof ZeroLengthPath
+							|| node instanceof DescribeOperator || node instanceof TripleRef;
+					super.meetNode(node);
+				}
+
 				@Override
 				public void meet(Filter filter) {
 					filters.add(filter);
@@ -1444,7 +1496,17 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 					includesGraph = true;
 					super.meet(graph);
 				}
-			});
+			};
+			root.visit(visitor);
+			// A stable graph catalog does not certify that statement-input preparation can be skipped.
+			boolean safeInputs = !visitor.mayPrepareStatementInputs;
+			if ((visitor.includesGraph || visitor.includesScope) && visitor.mayPrepareStatementInputs
+					&& source != null) {
+				var preparer = source.getValuePreparer();
+				safeInputs = preparer == null || preparer instanceof StatementInputLookup;
+			}
+			allowsGraphRestriction = visitor.includesGraph && safeInputs;
+			allowsScopeRestriction = visitor.includesScope && safeInputs;
 			if (filters.isEmpty()) {
 				// No adaptive region can be discovered without a logical filter.
 				regions = Collections.emptyMap();
@@ -1570,6 +1632,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		}
 
 		@Override
+		@InternalUseOnly
+		public GraphCatalog getGraphCatalog() {
+			return delegate.getGraphCatalog();
+		}
+
+		@Override
 		public Set<String> getSubstitutionBindingNames() {
 			return delegate.getSubstitutionBindingNames();
 		}
@@ -1597,6 +1665,12 @@ public final class AdaptiveFilterEvaluationStep implements QueryEvaluationStep, 
 		@Override
 		public boolean allowsDirectVariableReads() {
 			return delegate.allowsDirectVariableReads();
+		}
+
+		@Override
+		@InternalUseOnly
+		public boolean allowsGraphBodySpeculation() {
+			return delegate.allowsGraphBodySpeculation();
 		}
 
 		@Override

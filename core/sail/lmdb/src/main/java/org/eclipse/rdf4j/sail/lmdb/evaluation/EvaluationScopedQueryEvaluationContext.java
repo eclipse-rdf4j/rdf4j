@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -154,6 +155,12 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	}
 
 	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return structural.allowsGraphBodySpeculation();
+	}
+
+	@Override
 	public BlankNodeAllocationScope getBlankNodeAllocationScope() {
 		return queryScope.values.getBlankNodeAllocationScope();
 	}
@@ -161,6 +168,12 @@ final class EvaluationScopedQueryEvaluationContext implements QueryEvaluationCon
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return structural.getActiveGraph();
+	}
+
+	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return structural.getGraphCatalog();
 	}
 
 	@Override

@@ -17,6 +17,7 @@ import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.vocabulary.RDF4J;
@@ -37,6 +38,7 @@ import org.eclipse.rdf4j.query.algebra.VariableScopeChange;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.TupleFunctionRegistry;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.algebra.helpers.AbstractQueryModelVisitor;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
@@ -49,13 +51,44 @@ import org.eclipse.rdf4j.query.impl.RemoteBNode;
 public class GraphScopeOptimizer implements QueryOptimizer {
 
 	private final GraphJoinOptimization mode;
+	private final GraphPreparationSafety preparation;
+	private final boolean sourceAware;
 
+	/**
+	 * Creates a standalone algebra optimizer with its historical lowering contract. Source-aware query pipelines should
+	 * use {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
+	 */
 	public GraphScopeOptimizer() {
-		this(QueryExecutionPolicy.DEFAULT);
+		this(QueryExecutionPolicy.DEFAULT, GraphPreparationSafety.assumingNoPreparer(true), false);
 	}
 
+	/**
+	 * Standalone variant; source-aware pipelines should use
+	 * {@link #GraphScopeOptimizer(QueryExecutionPolicy, GraphPreparationSafety)}.
+	 */
 	public GraphScopeOptimizer(QueryExecutionPolicy policy) {
+		this(policy, GraphPreparationSafety.assumingNoPreparer(true), false);
+	}
+
+	@InternalUseOnly
+	public GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation) {
+		this(policy, preparation, true);
+	}
+
+	private GraphScopeOptimizer(QueryExecutionPolicy policy, GraphPreparationSafety preparation,
+			boolean sourceAware) {
 		mode = policy.graphJoinOptimization();
+		this.preparation = preparation;
+		this.sourceAware = sourceAware;
+	}
+
+	static boolean isWithinGraph(QueryModelNode node) {
+		for (QueryModelNode current = node; current != null; current = current.getParentNode()) {
+			if (current instanceof Graph) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Structural routing hint. Actual restriction admission uses prepared scopes, source and operator certificates. */
@@ -149,7 +182,8 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 				QueryAlgebraBindingAnalysis.ReadOnlyContext input = analysis.contextAt(graph);
 				super.meet(graph);
 				Value name = graph.getGraphName().getValue();
-				if (graph.getParentNode() != null && name instanceof Resource && !requiresSemanticSelection(name)
+				if (graph.getParentNode() != null && name instanceof Resource && mayLowerGraphPattern(graph)
+						&& !requiresSemanticSelection(name)
 						&& hasCompatibleInput(graph.getGraphName(), input)
 						&& (dataset == null || !dataset.getNamedGraphResources().isEmpty()
 								&& dataset.getNamedGraphResources()
@@ -249,6 +283,32 @@ public class GraphScopeOptimizer implements QueryOptimizer {
 	private static boolean containsStatementPattern(TupleExpr expression) {
 		return expression instanceof StatementPattern || expression instanceof Join join
 				&& (containsStatementPattern(join.getLeftArg()) || containsStatementPattern(join.getRightArg()));
+	}
+
+	private boolean mayLowerGraphPattern(Graph graph) {
+		if (!sourceAware) {
+			// Standalone callers request the historical structural rewrite without supplying a source to certify.
+			return true;
+		}
+		if (!preparation.pureValueFactory() || !preparation.noValuePreparer()
+				|| !(graph.getGraphName().getValue() instanceof IRI)) {
+			return false;
+		}
+		return statementTermsAreFactorySafe(graph.getArg());
+	}
+
+	private boolean statementTermsAreFactorySafe(TupleExpr expression) {
+		if (expression.getClass() == StatementPattern.class) {
+			for (Var variable : ((StatementPattern) expression).getVarList()) {
+				if (variable.hasValue() && !preparation.canCopyStatementConstant(variable.getValue())) {
+					return false;
+				}
+			}
+			return true;
+		}
+		return expression.getClass() == Join.class
+				&& statementTermsAreFactorySafe(((Join) expression).getLeftArg())
+				&& statementTermsAreFactorySafe(((Join) expression).getRightArg());
 	}
 
 	/**

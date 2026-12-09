@@ -933,6 +933,13 @@ class TripleStore implements Closeable {
 		return indexSpecs;
 	}
 
+	/** Repository data directory used to identify background adjacency logs. */
+	String repositoryId() {
+		File repositoryDir = properties.propertiesFile == null ? dir
+				: properties.propertiesFile.getAbsoluteFile().getParentFile();
+		return repositoryDir.getAbsolutePath();
+	}
+
 	TxnManager getTxnManager() {
 		return txnManager;
 	}
@@ -3551,6 +3558,23 @@ class TripleStore implements Closeable {
 		return new LmdbContextIdIterator(this.contextsDbi, txn);
 	}
 
+	long namedGraphCount() throws IOException {
+		return txnManager.doWithPriority((stack, txn) -> {
+			MDBStat stat = MDBStat.malloc(stack);
+			E(mdb_stat(txn, contextsDbi, stat));
+			MDBVal key = MDBVal.malloc(stack);
+			ByteBuffer encoded = stack.malloc(1);
+			Varint.writeUnsigned(encoded, 0);
+			key.mv_data(encoded.flip());
+			int status = mdb_get(txn, contextsDbi, key, MDBVal.malloc(stack));
+			if (status == MDB_NOTFOUND) {
+				return stat.ms_entries();
+			}
+			E(status);
+			return stat.ms_entries() - 1; // Context 0 is the default graph.
+		});
+	}
+
 	/**
 	 * If an index exists by context - use it, otherwise return null.
 	 *
@@ -5557,6 +5581,46 @@ class TripleStore implements Closeable {
 			return null;
 		} catch (IOException | RuntimeException e) {
 			logger.debug("Approximate predicate statement counts unavailable on index {}", predicateLeading, e);
+			return null;
+		}
+	}
+
+	/** Estimates the work of disjoint ranges on a single ordered adjacency source index. */
+	long[] approximateAdjacencyRangeCounts(long snapshotId, boolean explicit,
+			AdjacencySourceScanner.ScanRange[] ranges) {
+		LmdbPageCardinalityEstimator estimator = pageEstimator;
+		if (estimator == null || ranges.length == 0) {
+			return null;
+		}
+		String index = ranges[0].keyRange().indexFieldSeq();
+		List<byte[]> boundaries = new ArrayList<>(2 * ranges.length);
+		for (AdjacencySourceScanner.ScanRange range : ranges) {
+			LmdbKeyRange keys = range.keyRange();
+			if (!index.equals(keys.indexFieldSeq())) {
+				return null;
+			}
+			if (keys.lowKey() != null) {
+				boundaries.add(keys.lowKey());
+			}
+			if (keys.highKeyExclusive() != null) {
+				boundaries.add(keys.highKeyExclusive());
+			}
+		}
+		try {
+			String dbName = TripleIndex.nativeDatabaseName(index, explicit);
+			long total = estimator.totalEntries(snapshotId, dbName);
+			long[] ranks = estimator.estimateEntryRanks(snapshotId, dbName, boundaries.toArray(byte[][]::new));
+			long[] counts = new long[ranges.length];
+			int boundary = 0;
+			for (int i = 0; i < ranges.length; i++) {
+				LmdbKeyRange keys = ranges[i].keyRange();
+				long low = keys.lowKey() == null ? 0 : ranks[boundary++];
+				long high = keys.highKeyExclusive() == null ? total : ranks[boundary++];
+				counts[i] = high - low;
+			}
+			return counts;
+		} catch (IOException e) {
+			logger.debug("Approximate adjacency range counts unavailable on index {}", index, e);
 			return null;
 		}
 	}

@@ -155,6 +155,12 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 		return context.allowsDirectVariableReads();
 	}
 
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return context.allowsGraphBodySpeculation();
+	}
+
 	@InternalUseOnly
 	@Override
 	public boolean allowsPathStepReuse() {
@@ -171,6 +177,12 @@ public final class ArrayBindingBasedQueryEvaluationContext implements QueryEvalu
 	@Override
 	public ActiveGraph getActiveGraph() {
 		return context.getActiveGraph();
+	}
+
+	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return context.getGraphCatalog();
 	}
 
 	@InternalUseOnly

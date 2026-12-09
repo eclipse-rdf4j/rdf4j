@@ -71,6 +71,26 @@ public class ListBindingSet extends AbstractBindingSet {
 		this.values = values;
 	}
 
+	/** Captures the row and its header, including declared but unbound columns. */
+	@InternalUseOnly
+	public static ListBindingSet immutableCopyOf(BindingSet source) {
+		List<String> names = new ArrayList<>(source.getBindingNames());
+		ListBindingSet row;
+		if (source.getClass() == ListBindingSet.class && names.equals(((ListBindingSet) source).bindingNames)) {
+			// Ordinary VALUES headers follow storage order. Copy null (UNDEF) slots along with bound values.
+			row = new ListBindingSet(names, new ArrayList<>(((ListBindingSet) source).values));
+		} else {
+			// A modified public header, duplicate storage names or a subclass can require name-based lookup.
+			List<Value> values = new ArrayList<>(names.size());
+			for (String name : names) {
+				values.add(source.getValue(name));
+			}
+			row = new ListBindingSet(names, values);
+		}
+		row.bindingNamesSetCache = Collections.unmodifiableSet(new LinkedHashSet<>(names));
+		return row;
+	}
+
 	/**
 	 * Named access for a complete traversal of each VALUES row. Rows with equal column orders share an index for the
 	 * duration of this traversal. The binding sets themselves retain no additional state.
@@ -133,7 +153,7 @@ public class ListBindingSet extends AbstractBindingSet {
 	/** Copies wide rows to one evaluation layout, reusing the permutation for the most recent source header. */
 	@InternalUseOnly
 	public static final class ColumnCopy {
-		// Prepared VALUES rows use List.copyOf. Recognize its wide header without depending on a JDK class name.
+		// Recognize wide List.copyOf headers without depending on a JDK class name.
 		private static final Class<?> IMMUTABLE_HEADER = List.copyOf(Collections.nCopies(LINEAR_NAMES + 1, ""))
 				.getClass();
 

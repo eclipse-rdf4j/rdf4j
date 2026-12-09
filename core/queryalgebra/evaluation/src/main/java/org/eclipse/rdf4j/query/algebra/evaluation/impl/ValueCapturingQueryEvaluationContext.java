@@ -23,6 +23,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
 import org.eclipse.rdf4j.model.BNode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -101,6 +102,12 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	}
 
 	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return delegate.getSubstitutionBindingNames();
 	}
@@ -128,6 +135,13 @@ final class ValueCapturingQueryEvaluationContext implements QueryEvaluationConte
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return delegate.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation()
+				&& capturer instanceof OwnedValueCapturer owned && owned.allowsGraphBodySpeculation();
 	}
 
 	@Override

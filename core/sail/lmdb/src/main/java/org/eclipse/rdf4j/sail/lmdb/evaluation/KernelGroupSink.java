@@ -55,6 +55,9 @@ public final class KernelGroupSink implements AutoCloseable {
 		store = new NativeCountGroupStore(groupWidth, distinct,
 				id -> id == 0L ? -1L : context.hooks == null ? id : context.hooks.keySemantics().canonicalTermKey(id),
 				context.cancellation, context.groupMemoryLedger());
+		if (!NativeExecutionContext.aggregateSpillAllowed()) {
+			store.residentOnly();
+		}
 		if (orderKeys != null)
 			store.unorderedOutput();
 		order = orderKeys == null ? null

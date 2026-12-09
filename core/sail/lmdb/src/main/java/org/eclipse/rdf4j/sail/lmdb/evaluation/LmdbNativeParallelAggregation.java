@@ -32,6 +32,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.TripleIndex;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
  * Intra-query morsel parallelism for native COUNT-style aggregation. The root scan of the ordered physical plan is
@@ -264,32 +265,36 @@ final class LmdbNativeParallelAggregation {
 			}
 			cleanup.complete();
 		}
-		if (primaryFailure != null) {
-			if (primaryFailure instanceof RuntimeException) {
-				throw (RuntimeException) primaryFailure;
+		try {
+			if (primaryFailure != null) {
+				NativeContextClosingIteration.throwFailure(primaryFailure);
 			}
-			throw (Error) primaryFailure;
-		}
-		it.cancellation.check();
-		LmdbNativeProbeDeadline.poll(0);
-		if (workerPlans == null) {
-			return reject(it, dynamicDecline != null ? dynamicDecline : "worker-plan-unavailable");
-		}
-		metrics.recordParallelRun();
-		metrics.commitToParent();
-		if (partitions != null) {
-			LmdbNativeParallelPipelines.RANGE_PARTITION_RUNS.incrementAndGet();
-			LmdbNativeParallelPipelines.RANGE_PARTITIONS_PLANNED.addAndGet(partitions.length);
-			LmdbNativeParallelPipelines.LAST_RANGE_REJECTION.set(null);
-			if (LmdbNativeExplain.recordsExecutionPaths(it.explainTarget)) {
-				LAST_STRATEGY_LABEL.set(LmdbNativeParallelPipelines.parallelStrategyLabel(
-						LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, threads, partitions.length));
+			it.cancellation.check();
+			LmdbNativeProbeDeadline.poll(0);
+			if (workerPlans == null) {
+				return reject(it, dynamicDecline != null ? dynamicDecline : "worker-plan-unavailable");
 			}
-		} else if (LmdbNativeExplain.recordsExecutionPaths(it.explainTarget)) {
-			LAST_STRATEGY_LABEL.set(LmdbNativeParallelPipelines
-					.parallelStrategyLabel(LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, threads, 0));
+			metrics.recordParallelRun();
+			metrics.commitToParent();
+			if (partitions != null) {
+				LmdbNativeParallelPipelines.RANGE_PARTITION_RUNS.incrementAndGet();
+				LmdbNativeParallelPipelines.RANGE_PARTITIONS_PLANNED.addAndGet(partitions.length);
+				LmdbNativeParallelPipelines.LAST_RANGE_REJECTION.set(null);
+				if (LmdbNativeExplain.recordsExecutionPaths(it.explainTarget)) {
+					LAST_STRATEGY_LABEL.set(LmdbNativeParallelPipelines.parallelStrategyLabel(
+							LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, threads, partitions.length));
+				}
+			} else if (LmdbNativeExplain.recordsExecutionPaths(it.explainTarget)) {
+				LAST_STRATEGY_LABEL.set(LmdbNativeParallelPipelines
+						.parallelStrategyLabel(LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION, threads, 0));
+			}
+			return results;
+		} catch (RuntimeException | Error failure) {
+			if (results instanceof AutoCloseable replay) {
+				NativeContextClosingIteration.throwFailure(KernelRuntime.closeResource(replay, failure));
+			}
+			throw failure;
 		}
-		return results;
 	}
 
 	private static <T> T reject(NativeGroupIteration it, String reason) {
@@ -920,6 +925,8 @@ final class LmdbNativeParallelAggregation {
 				failureOutcome = addCleanupFailure(failureOutcome, closeFailure);
 			}
 		}
+		// The coordinator keeps partial states and their sources, but input memoization ends with the scan.
+		failureOutcome = KernelRuntime.closeResource(ctx::releaseValueCache, failureOutcome);
 		if (failureOutcome instanceof IOException ioException) {
 			throw ioException;
 		}
@@ -962,7 +969,7 @@ final class LmdbNativeParallelAggregation {
 		for (int i = 1; i < results.size(); i++) {
 			merged.mergeFrom(results.get(i), it.cancellation);
 		}
-		return merged.results(it, metrics);
+		return merged.resultsInMemory(it, metrics);
 	}
 
 }
