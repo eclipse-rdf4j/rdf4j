@@ -35,6 +35,7 @@ import org.eclipse.rdf4j.sail.lmdb.EmptyRecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueResolutionScope;
@@ -824,6 +825,13 @@ class SyntheticValueSource implements NativeLmdbQuerySource {
 			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 					DatatypeSummaryBuildObserver observer) throws IOException {
 				return inner.nodeDomainDatatypeSummary(bySubject, observer);
+			}
+
+			@Override
+			public DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
+					throws IOException {
+				return inner.nodeDomainDatatypeSummary(bySubject, observer, ledger);
 			}
 
 			@Override
