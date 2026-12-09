@@ -16,18 +16,23 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
@@ -66,6 +71,28 @@ public class W3cComplianceTest {
 			"/core/property/uniqueLang-002.ttl"
 	);
 
+	// The validation report conforms as expected, but it does not contain all the expected sh:ValidationResult
+	private final static Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
+			"/core/misc/severity-002.ttl",
+			"/core/node/class-002.ttl",
+			"/core/node/datatype-001.ttl",
+			"/core/node/hasValue-001.ttl",
+			"/core/node/maxExclusive-001.ttl",
+			"/core/node/maxInclusive-001.ttl",
+			"/core/node/maxLength-001.ttl",
+			"/core/node/minExclusive-001.ttl",
+			"/core/node/minLength-001.ttl",
+			"/core/node/pattern-001.ttl",
+			"/core/path/path-complex-002.ttl",
+			"/core/path/path-strange-001.ttl",
+			"/core/path/path-strange-002.ttl"
+	);
+
+	// Enable with -Dshacl.w3c.debug=true to print the expected and the actual validation results of every test case,
+	// e.g.: python3 .codex/skills/mvnf/scripts/mvnf.py W3cComplianceTest --module core/sail/shacl --
+	// -Dshacl.w3c.debug=true
+	private final static boolean DEBUG = Boolean.getBoolean("shacl.w3c.debug");
+
 	public static Stream<Arguments> data() {
 		return getTestFiles().stream()
 				.sorted(Comparator.comparing(URL::toString))
@@ -79,6 +106,8 @@ public class W3cComplianceTest {
 		try {
 			runTest(testCasePath);
 			testPassed = true;
+		} catch (ValidationResultMismatchError e) {
+			testPassed = false;
 		} catch (AssertionError e) {
 			if (e.toString().equals("org.opentest4j.AssertionFailedError: expected: <false> but was: <true>")) {
 				testPassed = false;
@@ -91,10 +120,15 @@ public class W3cComplianceTest {
 			String shortTestCasePath = testCasePath.toString().split("w3c")[1];
 			if (testPassed) {
 				assertThat(shortTestCasePath).isNotIn(TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC)
+						.isNotIn(TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS)
 						.as("Test case %s was not expected to pass, but passed anyway. If you think that this makes sense because you've implemented more of the SHACL spec then just remove this test case from the TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC set",
 								shortTestCasePath);
 			} else {
-				assertThat(shortTestCasePath).isIn(TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC)
+				assertThat(shortTestCasePath)
+						.isIn(Stream
+								.concat(TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC.stream(),
+										TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS.stream())
+								.collect(Collectors.toSet()))
 						.as("Test case %s was not expected to fail.", shortTestCasePath);
 			}
 		}
@@ -245,6 +279,7 @@ public class W3cComplianceTest {
 						.build()
 						.validate(data.getSail());
 				assertEquals(expected.conforms, validate.conforms());
+				assertResultsMatch(resourceName, expected.results, validate.asModel());
 			} finally {
 				shapes.shutDown();
 			}
@@ -253,10 +288,73 @@ public class W3cComplianceTest {
 		}
 	}
 
+	private static final List<IRI> COMPARED_RESULT_PROPERTIES = List.of(SHACL.FOCUS_NODE, SHACL.RESULT_PATH,
+			SHACL.VALUE, SHACL.SOURCE_CONSTRAINT_COMPONENT, SHACL.SOURCE_SHAPE, SHACL.RESULT_SEVERITY);
+
+	/**
+	 * Checks that the actual validation report contains every expected sh:ValidationResult. Only the properties in
+	 * {@link #COMPARED_RESULT_PROPERTIES} are compared, blank nodes match any blank node because their identity differs
+	 * between the test file and the report.
+	 */
+	private static void assertResultsMatch(URL testCasePath, Model expectedModel, Model actualModel) {
+		List<Map<IRI, Set<String>>> expectedResults = getResultSignatures(expectedModel);
+		List<Map<IRI, Set<String>>> actualResults = getResultSignatures(actualModel);
+
+		if (DEBUG) {
+			System.out.println("W3C test case: " + testCasePath);
+			System.out.println("Expected validation results:");
+			expectedResults.forEach(r -> System.out.println("  " + r));
+			System.out.println("Actual validation results:");
+			actualResults.forEach(r -> System.out.println("  " + r));
+			System.out.println("Actual validation report:");
+			Rio.write(actualModel, System.out, RDFFormat.TURTLE,
+					new WriterConfig().set(BasicWriterSettings.PRETTY_PRINT, true));
+		}
+
+		for (Map<IRI, Set<String>> expectedResult : expectedResults) {
+			if (!actualResults.contains(expectedResult)) {
+				throw new ValidationResultMismatchError("Expected sh:ValidationResult " + expectedResult
+						+ " was not found in the actual results " + actualResults);
+			}
+		}
+	}
+
+	private static class ValidationResultMismatchError extends AssertionError {
+		ValidationResultMismatchError(String message) {
+			super(message);
+		}
+	}
+
+	private static List<Map<IRI, Set<String>>> getResultSignatures(Model model) {
+		List<Map<IRI, Set<String>>> signatures = new ArrayList<>();
+
+		for (Value result : model.filter(null, SHACL.RESULT, null).objects()) {
+			Map<IRI, Set<String>> signature = new HashMap<>();
+			for (IRI property : COMPARED_RESULT_PROPERTIES) {
+				Set<String> values = model.filter((Resource) result, property, null)
+						.objects()
+						.stream()
+						.map(v -> v.isBNode() ? "_:bnode" : v.toString())
+						.collect(Collectors.toSet());
+				if (!values.isEmpty()) {
+					signature.put(property, values);
+				}
+			}
+			signatures.add(signature);
+		}
+
+		return signatures;
+	}
+
 	static class W3C_shaclTestValidate {
 
 		W3C_shaclTestValidate(URL filename) {
 			this.filename = filename.getPath();
+			try (InputStream inputStream = filename.openStream()) {
+				results = Rio.parse(inputStream, filename.toString(), RDFFormat.TURTLE);
+			} catch (IOException e) {
+				throw new RuntimeException(e);
+			}
 			SailRepository sailRepository = Utils.getSailRepository(filename, RDFFormat.TURTLE);
 			try {
 				try (SailRepositoryConnection connection = sailRepository.getConnection()) {
@@ -277,6 +375,8 @@ public class W3cComplianceTest {
 		String filename;
 
 		boolean conforms;
+
+		Model results;
 	}
 
 }
