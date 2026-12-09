@@ -407,9 +407,17 @@ async function exerciseExportPreview(page, evidence) {
 	expect.soft(exportControls.compression, 'full exports default to gzip compression').toBe('gzip');
 	expect.soft(exportControls.timeout, 'export retains the configured 12-hour timeout').toBe('43200');
 	expect.soft(exportControls.exportTimestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
-	await expect.soft(page.locator('#export-form button[name="action"][value="download"]')).toHaveAccessibleName('Download');
-	await expect.soft(page.locator('#export-form button[name="action"][value="download"]'))
-		.toHaveAccessibleDescription(`Saves as ${REPOSITORY_ID}-${exportControls.exportTimestamp}.nq.gz`);
+	const exportDownload = page.locator('#export-form button[name="action"][value="download"]');
+	await expect.soft(exportDownload).toHaveAccessibleName('Download');
+	await expect.soft(exportDownload).toHaveAccessibleDescription(
+		new RegExp(`^Saves as ${REPOSITORY_ID}-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}\\.nq\\.gz$`));
+	// Every render takes a new timestamp, so the shown name and the hidden timestamp are read from one snapshot.
+	await expect.soft.poll(() => page.evaluate(() => {
+		const form = document.querySelector('#export-form');
+		const timestamp = form.querySelector('input[name="export-timestamp"]').value;
+		return { shown: form.querySelector('#export-file-name-note .export-file-name').textContent, timestamp };
+	}).then(({ shown, timestamp }) => shown === `${REPOSITORY_ID}-${timestamp}.nq.gz` ? 'the current name' : shown),
+	'the note names the file from the hidden timestamp').toBe('the current name');
 	expect.soft(exportControls.defaultFormat, 'configured export default').toBe('application/n-quads');
 	// The timeout sits under Advanced settings since the Export redesign.
 	expect.soft(exportControls.resultOptionsText).toMatch(/advanced settings/i);

@@ -3181,10 +3181,10 @@ namespace workbench {
         }
 
         /**
-         * Export (user-requested redesign): one card downloads a file and names it beside its button, with a note on what
-         * the format does with named graphs and the timeout under Advanced settings; a second card previews statements
-         * with its own form, so its limit is never mistaken for a download setting. The preview form carries the chosen
-         * format and compression along, so previewing never resets them.
+         * Export (user-requested redesign): one card downloads a file and names it beside its button, with a note on
+         * what the format does with named graphs and the timeout under Advanced settings; a second card previews
+         * statements with its own form, so its limit is never mistaken for a download setting. The preview form carries
+         * the chosen format and compression along, so previewing never resets them.
          */
         function exportPage(runtime: LitRuntime, model: PageModel, context: ViewContext): any {
             const h = runtime.html;
@@ -3225,7 +3225,8 @@ namespace workbench {
             const graphCount = graphCountValue === undefined || graphCountValue === null || text(graphCountValue) === ''
                 ? NaN : Number(text(graphCountValue));
             const note = exportFormatNote(format, graphCount);
-            const compressionHelp = choice.compression === 'zip' ? 'A .zip archive with ' + stem + '.' + extension + ' inside.'
+            const compressionHelp = choice.compression === 'zip'
+                ? 'A .zip archive with ' + stem + '.' + extension + ' inside.'
                 : choice.compression === 'gzip' ? 'The smallest download. Add RDF and most RDF tools read .gz files directly.'
                     : 'The file is as large as the data.';
             const timeout = text(meta(model, 'export-timeout')) || '43200';

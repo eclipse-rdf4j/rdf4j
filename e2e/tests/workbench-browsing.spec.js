@@ -307,28 +307,33 @@ test('Export names the file it downloads and warns when a format would merge the
 	const note = form.locator('#export-format-note');
 	const download = form.locator('button[name="action"][value="download"]');
 	const downloadName = form.locator('#export-file-name-note .export-file-name');
-	const filename = async (suffix) => {
-		const timestamp = await form.locator('input[name="export-timestamp"]').inputValue();
-		expect(timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
-		return `${REPOSITORY_ID}-${timestamp}${suffix}`;
-	};
+	// Every render takes a new timestamp, so the shown name and the hidden timestamp are read from one snapshot.
+	const expectFileName = (suffix, selector = '#export-file-name-note .export-file-name', whole = true) =>
+		expect.poll(() => form.evaluate((element, [prefix, suffix, selector, whole]) => {
+			const timestamp = element.querySelector('input[name="export-timestamp"]').value;
+			const name = `${prefix}-${timestamp}${suffix}`;
+			const shown = element.querySelector(selector)?.textContent || '';
+			return /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/.test(timestamp) && (whole ? shown === name : shown.includes(name))
+				? 'the current name' : `${shown} (timestamp ${timestamp})`;
+		}, [REPOSITORY_ID, suffix, selector, whole])).toBe('the current name');
 
 	await format.selectOption('application/n-quads');
 	await expect(note).toHaveText('Keeps the named graphs.');
 	await form.locator('label[for="compression-gzip"]').click();
 	await expect(download).toHaveText('Download');
-	await expect(download).toHaveAccessibleDescription('Saves as ' + await filename('.nq.gz'));
-	await expect(downloadName).toHaveText(await filename('.nq.gz'));
+	await expect(download).toHaveAccessibleDescription(
+		new RegExp(`^Saves as ${REPOSITORY_ID}-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}\\.nq\\.gz$`));
+	await expectFileName('.nq.gz');
 
 	await format.selectOption('text/turtle');
 	await expect(note).toContainText('Turtle cannot hold named graphs');
 	await expect(note).toContainText('2 named graphs');
-	await expect(downloadName).toHaveText(await filename('.ttl.gz'));
+	await expectFileName('.ttl.gz');
 	await form.locator('label[for="compression-zip"]').click();
-	await expect(downloadName).toHaveText(await filename('.zip'));
-	await expect(form.locator('#export-compression-help')).toContainText(await filename('.ttl'));
+	await expectFileName('.zip');
+	await expectFileName('.ttl', '#export-compression-help', false);
 	await form.locator('label[for="compression-none"]').click();
-	await expect(downloadName).toHaveText(await filename('.ttl'));
+	await expectFileName('.ttl');
 
 	await expect(form.locator('#timeout')).toBeHidden();
 	await form.locator('#export-advanced-toggle').click();
@@ -347,7 +352,8 @@ test('Export names the file it downloads and warns when a format would merge the
 	const submittedTimestamp = new URL(file.url()).searchParams.get('export-timestamp');
 	expect(submittedTimestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
 	expect(file.suggestedFilename()).toBe(`${REPOSITORY_ID}-${submittedTimestamp}.nq.gz`);
-	expect(file.suggestedFilename()).toBe(await filename('.nq.gz'));
+	// Submitting re-renders the form, so the page then shows the name the file was saved under.
+	await expect(downloadName).toHaveText(file.suggestedFilename());
 	const bytes = fs.readFileSync(await file.path());
 	expect(bytes.subarray(0, 2).toString('hex'), 'the saved file is gzip data').toBe('1f8b');
 

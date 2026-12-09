@@ -7,6 +7,13 @@ const { installDetailDisclosureTemplateRuntime } = require('./workbench-detail-d
 
 const scripts = require('./workbench-scripts.js').compiledScriptsDir();
 
+/** The formats the Export servlet describes; the default-format tests leave them out to use the Info format list. */
+const EXPORT_FORMATS = [
+	{ value: 'application/n-quads', label: 'N-Quads', extension: 'nq', graphs: true },
+	{ value: 'application/n-triples', label: 'N-Triples', extension: 'nt', graphs: false },
+	{ value: 'application/rdf+xml', label: 'RDF/XML', extension: 'rdf', graphs: false }
+];
+
 function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'application/n-quads', browserDate = Date,
 	repositoryId = 'repo-1', metadata = {}, rendered = [], onRender } = {}) {
 	const window = { location: { search } };
@@ -30,11 +37,7 @@ function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'applic
 		render(template) { rendered.push(template); }
 	};
 	const template = context.workbench.views.pageTemplate({
-		viewId: 'export', vars: [], rows: [], metadata: { 'export-formats': [
-			{ value: 'application/n-quads', label: 'N-Quads', extension: 'nq', graphs: true },
-			{ value: 'application/n-triples', label: 'N-Triples', extension: 'nt', graphs: false },
-			{ value: 'application/rdf+xml', label: 'RDF/XML', extension: 'rdf', graphs: false }
-		], ...metadata }
+		viewId: 'export', vars: [], rows: [], metadata
 	}, {
 		basePath: '/workbench',
 		repositoryId,
@@ -111,7 +114,7 @@ test('the Export page names a portable file from the server prefix and a browser
 		const markup = loadExportMarkup({
 			search: '?compression=' + compression,
 			repositoryId: '../Données liées.v2',
-			metadata: { 'export-file-prefix': 'Donnees-liees-v2' },
+			metadata: { 'export-formats': EXPORT_FORMATS, 'export-file-prefix': 'Donnees-liees-v2' },
 			browserDate: function () { return localDates[Math.min(dateIndex++, localDates.length - 1)]; },
 			rendered,
 			onRender(template) { submit = exportSubmit(template); }
@@ -142,7 +145,7 @@ test('the Export page names a portable file from the server prefix and a browser
 });
 
 test('the Export page names its file export when the server sends no prefix', () => {
-	const markup = loadExportMarkup({ repositoryId: 'repo with spaces' });
+	const markup = loadExportMarkup({ repositoryId: 'repo with spaces', metadata: { 'export-formats': EXPORT_FORMATS } });
 	assert.match(exportFileName(markup), /^export-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}[.]nq[.]gz$/);
 });
 
