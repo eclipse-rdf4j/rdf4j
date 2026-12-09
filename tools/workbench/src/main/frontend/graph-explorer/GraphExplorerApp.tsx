@@ -1051,8 +1051,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     graph: graphRef.current,
     transform: { ...transformRef.current },
     query,
-    endpointId: `rdf4j:${repositoryId}`,
-    customUrl: "",
     provenanceBatches: provenanceBatchesRef.current,
     namedGroups: namedGroupsRef.current,
     selectedNodeIds: [...manualSelectedNodeIdsRef.current],

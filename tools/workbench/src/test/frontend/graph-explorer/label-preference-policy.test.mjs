@@ -184,7 +184,7 @@ test("saved graph label provenance survives plain and compact workspace round tr
     types: [{ id: "urn:Type", label: "Chosen type", labelInput: null }] },
     { id: "urn:o", kind: "iri", label: "Supplied name", labelInput: "Supplied name" }],
     edges: [{ id: "e", source: "urn:s", target: "urn:o", predicate: "urn:p", label: "Chosen predicate", labelInput: null }] };
-  const payload = { graph, transform: { x: 0, y: 0, k: 1 }, query: "", endpointId: "rdf4j:repo", customUrl: "",
+  const payload = { graph, transform: { x: 0, y: 0, k: 1 }, query: "",
     provenanceBatches: [], namedGroups: [], selectedNodeIds: [], focusedNodeId: null, savedAt: null };
   assert.deepEqual(parseWorkspacePayload(JSON.stringify(payload)).graph, graph);
   assert.deepEqual(parseWorkspacePayload(encodeWorkspace(payload)).graph, graph);
