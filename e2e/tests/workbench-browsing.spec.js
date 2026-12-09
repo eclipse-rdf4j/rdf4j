@@ -306,6 +306,7 @@ test('Export names the file it downloads and warns when a format would merge the
 	const format = form.locator('#Accept');
 	const note = form.locator('#export-format-note');
 	const download = form.locator('button[name="action"][value="download"]');
+	const downloadName = form.locator('#export-file-name-note .export-file-name');
 	const filename = async (suffix) => {
 		const timestamp = await form.locator('input[name="export-timestamp"]').inputValue();
 		expect(timestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
@@ -315,17 +316,19 @@ test('Export names the file it downloads and warns when a format would merge the
 	await format.selectOption('application/n-quads');
 	await expect(note).toHaveText('Keeps the named graphs.');
 	await form.locator('label[for="compression-gzip"]').click();
-	await expect(download).toHaveText('Download ' + await filename('.nq.gz'));
+	await expect(download).toHaveText('Download');
+	await expect(download).toHaveAccessibleDescription('Saves as ' + await filename('.nq.gz'));
+	await expect(downloadName).toHaveText(await filename('.nq.gz'));
 
 	await format.selectOption('text/turtle');
 	await expect(note).toContainText('Turtle cannot hold named graphs');
 	await expect(note).toContainText('2 named graphs');
-	await expect(download).toHaveText('Download ' + await filename('.ttl.gz'));
+	await expect(downloadName).toHaveText(await filename('.ttl.gz'));
 	await form.locator('label[for="compression-zip"]').click();
-	await expect(download).toHaveText('Download ' + await filename('.zip'));
+	await expect(downloadName).toHaveText(await filename('.zip'));
 	await expect(form.locator('#export-compression-help')).toContainText(await filename('.ttl'));
 	await form.locator('label[for="compression-none"]').click();
-	await expect(download).toHaveText('Download ' + await filename('.ttl'));
+	await expect(downloadName).toHaveText(await filename('.ttl'));
 
 	await expect(form.locator('#timeout')).toBeHidden();
 	await form.locator('#export-advanced-toggle').click();

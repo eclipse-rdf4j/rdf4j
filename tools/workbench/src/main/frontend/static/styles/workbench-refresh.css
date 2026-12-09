@@ -3201,16 +3201,15 @@ body.workbench-body .workbench-field__help-icon {
 	vertical-align: -2px;
 }
 
-/* Timestamped repository filenames wrap without widening the download card. */
-body.workbench-body #export-form .workbench-form-actions > .workbench-action {
-	max-width: 100%;
-	height: auto;
-	padding-block: var(--workbench-space-related);
-	white-space: normal;
+/* The download's name sits beside Download, too long for its label; on a narrow card it wraps below the button. It
+ * and the Zip help that repeats it break between any two characters rather than widen the card. */
+body.workbench-body #export-form .export-file-name-note {
+	align-self: center;
+	min-width: 0;
 }
 
-body.workbench-body #export-form .workbench-form-actions > .workbench-action > span {
-	min-width: 0;
+body.workbench-body #export-form :is(.export-file-name-note, #export-compression-help) {
+	overflow-wrap: anywhere;
 }
 
 body.workbench-body .export-file-name {

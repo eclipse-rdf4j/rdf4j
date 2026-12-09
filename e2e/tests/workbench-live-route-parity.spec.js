@@ -407,8 +407,9 @@ async function exerciseExportPreview(page, evidence) {
 	expect.soft(exportControls.compression, 'full exports default to gzip compression').toBe('gzip');
 	expect.soft(exportControls.timeout, 'export retains the configured 12-hour timeout').toBe('43200');
 	expect.soft(exportControls.exportTimestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
+	await expect.soft(page.locator('#export-form button[name="action"][value="download"]')).toHaveAccessibleName('Download');
 	await expect.soft(page.locator('#export-form button[name="action"][value="download"]'))
-		.toHaveAccessibleName(`Download ${REPOSITORY_ID}-${exportControls.exportTimestamp}.nq.gz`);
+		.toHaveAccessibleDescription(`Saves as ${REPOSITORY_ID}-${exportControls.exportTimestamp}.nq.gz`);
 	expect.soft(exportControls.defaultFormat, 'configured export default').toBe('application/n-quads');
 	// The timeout sits under Advanced settings since the Export redesign.
 	expect.soft(exportControls.resultOptionsText).toMatch(/advanced settings/i);

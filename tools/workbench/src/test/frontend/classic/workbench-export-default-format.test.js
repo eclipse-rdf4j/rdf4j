@@ -7,7 +7,8 @@ const { installDetailDisclosureTemplateRuntime } = require('./workbench-detail-d
 
 const scripts = require('./workbench-scripts.js').compiledScriptsDir();
 
-function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'application/n-quads', browserDate = Date, onRender } = {}) {
+function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'application/n-quads', browserDate = Date,
+	repositoryId = 'repo-1', metadata = {}, rendered = [], onRender } = {}) {
 	const window = { location: { search } };
 	const workbench = {
 		getCookie(name) {
@@ -26,17 +27,17 @@ function loadExportMarkup({ search = '', cookie = '', configuredFormat = 'applic
 	const runtime = {
 		nothing: '',
 		html(strings, ...values) { return { strings: Array.from(strings), values }; },
-		render() {}
+		render(template) { rendered.push(template); }
 	};
 	const template = context.workbench.views.pageTemplate({
 		viewId: 'export', vars: [], rows: [], metadata: { 'export-formats': [
 			{ value: 'application/n-quads', label: 'N-Quads', extension: 'nq', graphs: true },
 			{ value: 'application/n-triples', label: 'N-Triples', extension: 'nt', graphs: false },
 			{ value: 'application/rdf+xml', label: 'RDF/XML', extension: 'rdf', graphs: false }
-		] }
+		], ...metadata }
 	}, {
 		basePath: '/workbench',
-		repositoryId: 'repo-1',
+		repositoryId,
 		workbench: {
 			defaults: {
 				'default-Accept': 'application/rdf+xml',
@@ -101,34 +102,55 @@ test('an explicit Accept URL parameter takes precedence over the cookie', () => 
 	})), ['application/n-quads']);
 });
 
-test('the Export page sends a browser-local timestamp and uses it for all compression choices', () => {
+test('the Export page names a portable file from the server prefix and a browser-local timestamp', () => {
 	const localDates = [new Date(2026, 11, 9, 8, 4, 5), new Date(2026, 11, 10, 0, 0, 1)];
 	for (const [compression, suffix] of [['none', '.nq'], ['gzip', '.nq.gz'], ['zip', '.zip']]) {
 		let dateIndex = 0;
+		let submit;
+		const rendered = [];
 		const markup = loadExportMarkup({
 			search: '?compression=' + compression,
-			browserDate: function () { return localDates[dateIndex++]; },
-			onRender(template) {
-				const submit = exportSubmit(template);
-				assert.equal(typeof submit, 'function');
-				const input = {};
-				const filename = {};
-				const zipHelp = {};
-				submit({ currentTarget: {
-					elements: { namedItem: (name) => name === 'export-timestamp' && input },
-					querySelector: (selector) => selector === '.export-file-name' ? filename : zipHelp
-				} });
-				assert.equal(input.value, '2026-12-10T00-00-01');
-				assert.equal(filename.textContent, 'repo-1-2026-12-10T00-00-01' + suffix);
-				if (compression === 'zip') {
-					assert.match(zipHelp.textContent, /repo-1-2026-12-10T00-00-01[.]nq/);
-				}
-			}
+			repositoryId: '../Données liées.v2',
+			metadata: { 'export-file-prefix': 'Donnees-liees-v2' },
+			browserDate: function () { return localDates[Math.min(dateIndex++, localDates.length - 1)]; },
+			rendered,
+			onRender(template) { submit = exportSubmit(template); }
 		});
-		assert.ok(markup.includes('name="export-timestamp" value=2026-12-09T08-04-05'));
-		assert.ok(markup.includes('class="export-file-name" .textContent=repo-1-2026-12-09T08-04-05' + suffix + '></code>'));
+		const initial = 'Donnees-liees-v2-2026-12-09T08-04-05';
+		assert.ok(markup.includes('name="export-timestamp" value=' + initial.slice(-19)), compression);
+		assert.equal(exportFileName(markup), initial + suffix, compression);
+		const buttonStart = markup.indexOf('<button type="submit" name="action" value="download"');
+		const button = markup.substring(buttonStart, markup.indexOf('</button>', buttonStart));
+		assert.match(button, /aria-describedby="export-file-name-note"/, compression);
+		assert.match(button, /<span>Download<\/span>$/, 'the file name sits beside the button, not in its label');
+		if (compression === 'zip') {
+			assert.ok(markup.includes('A .zip archive with ' + initial + '.nq inside.'));
+		}
+
+		// Submitting re-renders the form before the browser reads its fields, so Lit owns every node it changes.
+		assert.equal(typeof submit, 'function');
+		submit({ currentTarget: { closest: (selector) => selector === '.workbench-outlet' ? {} : null } });
+		assert.equal(rendered.length, 1, compression);
+		const submitted = flatten(rendered[0]);
+		const atSubmit = 'Donnees-liees-v2-2026-12-10T00-00-01';
+		assert.ok(submitted.includes('name="export-timestamp" value=' + atSubmit.slice(-19)), compression);
+		assert.equal(exportFileName(submitted), atSubmit + suffix, compression);
+		if (compression === 'zip') {
+			assert.ok(submitted.includes('A .zip archive with ' + atSubmit + '.nq inside.'));
+		}
 	}
 });
+
+test('the Export page names its file export when the server sends no prefix', () => {
+	const markup = loadExportMarkup({ repositoryId: 'repo with spaces' });
+	assert.match(exportFileName(markup), /^export-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}[.]nq[.]gz$/);
+});
+
+function exportFileName(markup) {
+	const name = markup.match(/<p id="export-file-name-note"[^>]*>Saves as <code\s+class="export-file-name">([^<]*)<\/code><\/p>/);
+	assert.ok(name, 'the file name note should name the download');
+	return name[1];
+}
 
 function exportSubmit(value) {
 	if (Array.isArray(value)) {

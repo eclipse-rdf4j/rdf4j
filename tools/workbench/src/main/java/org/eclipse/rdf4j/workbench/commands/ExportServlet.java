@@ -18,6 +18,7 @@ import static org.eclipse.rdf4j.rio.RDFWriterRegistry.getInstance;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -62,8 +63,14 @@ public class ExportServlet extends TupleServlet {
 	private static final String PREVIEW_LIMIT = "limit_export";
 	private static final String TIMEOUT = "timeout";
 	private static final String TIMESTAMP = "export-timestamp";
+	private static final String FILE_PREFIX = "export-file-prefix";
+	private static final String DEFAULT_FILE_PREFIX = "export";
+	private static final int FILE_PREFIX_MAX_LENGTH = 64;
 	private static final Pattern FILE_TIMESTAMP = Pattern
 			.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}");
+	private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+	private static final Pattern NON_PORTABLE_RUN = Pattern.compile("[^A-Za-z0-9_]+");
+	private static final Pattern EDGE_SEPARATORS = Pattern.compile("^[_-]+|[_-]+$");
 	private static final int PREVIEW_LIMIT_DEFAULT = 100;
 	private static final int TIMEOUT_DEFAULT_SECONDS = 12 * 60 * 60;
 
@@ -146,10 +153,37 @@ public class ExportServlet extends TupleServlet {
 	/** Direct downloads without a browser timestamp keep the historical filename. */
 	private String filenameStem(String timestamp) {
 		if (timestamp == null || !FILE_TIMESTAMP.matcher(timestamp).matches()) {
-			return "export";
+			return DEFAULT_FILE_PREFIX;
 		}
-		String repositoryId = info == null || info.getId() == null ? "export" : info.getId();
-		return repositoryId.replaceAll("[^A-Za-z0-9._-]+", "-") + "-" + timestamp;
+		return filenamePrefix(repositoryId()) + "-" + timestamp;
+	}
+
+	private String repositoryId() {
+		return info == null ? null : info.getId();
+	}
+
+	/**
+	 * The repository part of a download's name, which the Export page also shows. It holds only the POSIX portable
+	 * filename characters without the dot: accents are dropped, and every run of other characters (hyphens included)
+	 * becomes one hyphen. It starts and ends with a letter or digit, so the file is never hidden or read as a command
+	 * option, its only dots are the extension's, and it stays within 64 characters. A repository ID with nothing left
+	 * names the file {@code export}.
+	 */
+	static String filenamePrefix(String repositoryId) {
+		if (repositoryId == null) {
+			return DEFAULT_FILE_PREFIX;
+		}
+		String unaccented = COMBINING_MARKS.matcher(Normalizer.normalize(repositoryId, Normalizer.Form.NFKD))
+				.replaceAll("");
+		String prefix = trimSeparators(NON_PORTABLE_RUN.matcher(unaccented).replaceAll("-"));
+		if (prefix.length() > FILE_PREFIX_MAX_LENGTH) {
+			prefix = trimSeparators(prefix.substring(0, FILE_PREFIX_MAX_LENGTH));
+		}
+		return prefix.isEmpty() ? DEFAULT_FILE_PREFIX : prefix;
+	}
+
+	private static String trimSeparators(String name) {
+		return EDGE_SEPARATORS.matcher(name).replaceAll("");
 	}
 
 	/**
@@ -252,6 +286,7 @@ public class ExportServlet extends TupleServlet {
 		int requestedLimit = getRequestedPreviewLimit(req);
 		builder.metadata("statement-preview-limit", requestedLimit);
 		builder.metadata("export-formats", exportFormats());
+		builder.metadata(FILE_PREFIX, filenamePrefix(repositoryId()));
 		namedGraphCount().ifPresent(count -> builder.metadata("named-graph-count", count));
 		if (!previewRequested) {
 			return;
