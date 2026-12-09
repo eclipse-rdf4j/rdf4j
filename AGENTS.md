@@ -159,6 +159,10 @@ Score the change on these lenses. If any are **High**, prefer **Routine A or D**
     * Clear final summary: what changed, why, where, how verified, next steps.
     * **Evidence present:** failing test output (pre‑fix) and passing output (post‑fix) are shown for Routine A; for Routine B show **pre/post green** from the **same selection** plus **Hit Proof**; for Routine D NO EVIDENCE.
 
+### Compatibility and release evidence
+
+Use the [rdf4j-release-evidence skill](.agent/skills/rdf4j-release-evidence/SKILL.md) when a compatibility decision depends on what users received. For source-visible behavior, start with the final tree of a known published release tag. Check artifacts or deployment records when distribution affects the answer or the tag's publication is uncertain.
+
 ### Java API visibility and stability
 
 Use the narrowest legal visibility for new Java types (including nested types), methods (including overloads and overrides), constructors, fields, and constants. Apply the same rule when widening an existing declaration.
