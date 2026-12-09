@@ -350,9 +350,8 @@ for (const scope of ['default', 'all', 'named']) {
 	test(`canonical Find and a selected blank facet execute in ${scope} graph scope`, async ({ page }) => {
 		const traffic = graphTraffic(page);
 		await openGraphPage(page);
-		if (scope !== 'default') {
-			await setGraphScope(page, scope);
-		}
+		// Each scope is chosen: a new exploration starts on the default graph and all named graphs.
+		await setGraphScope(page, scope);
 		await findStoredAlice(page, traffic);
 		await applyBlankBobFacet(page, traffic, scope);
 		await expect.poll(() => traffic.responses.length).toBeGreaterThan(0);

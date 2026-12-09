@@ -181,8 +181,8 @@ export function LabelPreferences({
             else setGraph(scope === "default" || scope === "all" ? "" : scope);
           }}
         >
-          <option value="default">Default graph</option>
           <option value="all">Default graph and all named graphs</option>
+          <option value="default">Default graph</option>
           <option value="named">One named graph…</option>
         </select>
         {named && (

@@ -14,6 +14,8 @@ import { LARGE_GRAPH_NODES } from "./explorer-config.ts";
 import { canvasGraph } from "./graph-canvas-scope.ts";
 import { withCollapsedClassLinks } from "./graph-class-links.ts";
 import { routeEdges } from "./graph-edge-router.ts";
+import { staleRoutes } from "./graph-geometry.ts";
+import { routedEdgesOf } from "./graph-layout-routed-repair.ts";
 import type { EdgeRoute, Graph } from "./graph-types.ts";
 
 /**
@@ -32,4 +34,17 @@ export function routeDrawnGraph(graph: Graph, showValues: boolean): { bends: Map
   if (drawn.nodes.length >= LARGE_GRAPH_NODES) return { bends: new Map(), routes: new Map() };
   const shown = withCollapsedClassLinks(drawn).graph;
   return routeEdges(shown.nodes, shown.edges);
+}
+
+/**
+ * What to ask the layout worker for in a drawing that lists carry, whose arrows it routes to the ports of their rows
+ * (the router here knows no ports): nothing when every arrow has a route that fits, the arrows that do not, or
+ * `"all"` when those are most of them. The arrows are the ones a layout routes (no collapsed class links, no links to
+ * statements), so that what was asked for is what comes back.
+ */
+export function flowRoutesToAsk(drawn: Graph, routes: ReadonlyMap<string, EdgeRoute>): readonly string[] | "all" | null {
+  const routed = { nodes: drawn.nodes, edges: routedEdgesOf(drawn) };
+  const stale = staleRoutes(routed, routes);
+  if (!stale.size) return null;
+  return stale.size * 2 >= routed.edges.length ? "all" : [...stale];
 }
