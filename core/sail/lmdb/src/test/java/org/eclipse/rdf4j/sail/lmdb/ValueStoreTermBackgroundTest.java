@@ -80,34 +80,39 @@ class ValueStoreTermBackgroundTest {
 				}
 				return status;
 			}
-		}; var reader = store.getTxnManager().createReadTxnUntracked()) {
+		}) {
+			// Reopening queues cleanup even for an unchanged layout. Establish IDLE before blocking status checks.
 			store.startIndexRebuildAfterStoreInitialization();
-			CompletableFuture<Boolean> idle = new CompletableFuture<>();
-			Thread waiter = new Thread(() -> {
+			assertTrue(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
+			assertEquals("IDLE", store.indexRebuildStatus());
+			try (var reader = store.getTxnManager().createReadTxnUntracked()) {
+				CompletableFuture<Boolean> idle = new CompletableFuture<>();
+				Thread waiter = new Thread(() -> {
+					try {
+						idle.complete(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
+					} catch (Exception failure) {
+						idle.completeExceptionally(failure);
+					}
+				});
+				statusWaiter.set(waiter);
+				waiter.start();
+				CountDownLatch closed = new CountDownLatch(1);
+				Thread closer = new Thread(() -> {
+					reader.close();
+					closed.countDown();
+				});
 				try {
-					idle.complete(store.awaitIndexRebuild(10L, TimeUnit.SECONDS));
-				} catch (Exception failure) {
-					idle.completeExceptionally(failure);
+					assertTrue(checkingStatus.await(10L, TimeUnit.SECONDS));
+					closer.start();
+					assertTrue(closed.await(10L, TimeUnit.SECONDS),
+							"an idle reader close must not acquire the term maintenance monitor");
+				} finally {
+					releaseStatus.countDown();
+					assertTrue(closer.join(Duration.ofSeconds(10)));
+					assertTrue(waiter.join(Duration.ofSeconds(10)));
 				}
-			});
-			statusWaiter.set(waiter);
-			waiter.start();
-			CountDownLatch closed = new CountDownLatch(1);
-			Thread closer = new Thread(() -> {
-				reader.close();
-				closed.countDown();
-			});
-			try {
-				assertTrue(checkingStatus.await(10L, TimeUnit.SECONDS));
-				closer.start();
-				assertTrue(closed.await(10L, TimeUnit.SECONDS),
-						"an idle reader close must not acquire the term maintenance monitor");
-			} finally {
-				releaseStatus.countDown();
-				assertTrue(closer.join(Duration.ofSeconds(10)));
-				assertTrue(waiter.join(Duration.ofSeconds(10)));
+				assertTrue(idle.get(10L, TimeUnit.SECONDS));
 			}
-			assertTrue(idle.get(10L, TimeUnit.SECONDS));
 		}
 	}
 
