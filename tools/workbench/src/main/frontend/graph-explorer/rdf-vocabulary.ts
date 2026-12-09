@@ -17,6 +17,11 @@ export type LabelCandidate = {
   property: string;
 };
 export type GraphScope = "default" | "all" | string;
+/**
+ * What a new exploration covers: the default graph and all named graphs. Data in named graphs is as much part of a
+ * repository as what is in its default graph. (A stored workspace keeps the scope it was saved with.)
+ */
+export const INITIAL_GRAPH_SCOPE: GraphScope = "all";
 export const RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
 const RDF_TYPE_IRI = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 export const SKOS_XL = "http://www.w3.org/2008/05/skos-xl#";

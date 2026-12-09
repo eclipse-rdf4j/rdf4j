@@ -98,6 +98,8 @@ export type EdgeCurve = {
   end: PointerPosition;
   /** A stepped route's corners from start to end (both included); absent for a quadratic curve. */
   points?: PointerPosition[];
+  /** The centre of the room the route's layout left for the label, beside the arrow. */
+  label?: PointerPosition;
 };
 
 /** A stepped route through the gaps between cards, valid while both cards keep the centres it was computed for. */
@@ -106,6 +108,8 @@ export type EdgeRoute = {
   target: PointerPosition;
   /** From the source card's border to the target card's border, corners included. */
   points: PointerPosition[];
+  /** The centre of the room the layout left for the arrow's label, if it left any. */
+  label?: PointerPosition;
 };
 
 export type EdgeLabelPlacement = {

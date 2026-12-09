@@ -160,7 +160,9 @@ function xml(text: string) {
 const round = (value: number) => Math.round(value * 10) / 10;
 
 /** The drawn graph as a standalone SVG document: every edge (also those the canvas draws with WebGL), framed. */
-export function graphSvg({ nodes, edges, curves: drawnCurves, labels, color, palette, connectors = [] }: GraphSvgInput) {
+export function graphSvg({ nodes, edges: allEdges, curves: drawnCurves, labels, color, palette, connectors = [] }: GraphSvgInput) {
+  // A picture has nothing pointed at: the links of mentions, drawn only then, are left out.
+  const edges = allEdges.filter(edge => !edge.collection?.mention);
   const placed = nodes.filter((node): node is GraphNode & PointerPosition => node.x !== undefined && node.y !== undefined);
   const position = new Map(placed.map((node) => [node.id, node]));
   const curves = new Map(drawnCurves);
@@ -217,7 +219,8 @@ export function graphSvg({ nodes, edges, curves: drawnCurves, labels, color, pal
   for (const edge of edges) {
     const path = pathOf(edge);
     if (path)
-      parts.push(`<path d="${xml(path)}" fill="none" stroke="${xml(edgeColor)}" stroke-width="1.2" ${edge.collection ? 'stroke-dasharray="4 3"' : 'marker-end="url(#arrow)"'}/>`);
+      parts.push(`<path d="${xml(path)}" fill="none" stroke="${xml(edgeColor)}" stroke-width="1.2" ${[edge.collection && !edge.collection.via ? 'stroke-dasharray="4 3"' : "",
+        !edge.collection || edge.collection.directed ? 'marker-end="url(#arrow)"' : ""].filter(Boolean).join(" ")}/>`);
   }
   for (const connector of connectors) {
     parts.push(
