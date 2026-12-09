@@ -323,6 +323,19 @@ test("filter accordions use the React-supported details open prop", async () => 
   assert.doesNotMatch(source, /<details[\s\S]{0,500}defaultOpen=/);
 });
 
+test("a new exploration covers the default graph and all named graphs", async () => {
+  // Data in named graphs is as much part of a repository as what is in its default graph; an exploration that left it
+  // out unless asked would show a repository that keeps everything in named graphs as empty.
+  const { INITIAL_GRAPH_SCOPE } = await import("../../../main/frontend/graph-explorer/rdf-vocabulary.ts");
+  assert.equal(INITIAL_GRAPH_SCOPE, "all");
+  const app = await readFile(new URL("../../../main/frontend/graph-explorer/GraphExplorerApp.tsx", import.meta.url), "utf8");
+  assert.match(app, /const \[graphScope, setGraphScope\] = useState<GraphScope>\(INITIAL_GRAPH_SCOPE\)/);
+  // The choice that is made for the user is the first one offered.
+  const preferences = await readFile(new URL("../../../main/frontend/graph-explorer/label-preferences.tsx", import.meta.url), "utf8");
+  const offered = [...preferences.matchAll(/<option value="(default|all|named)">/g)].map(match => match[1]);
+  assert.deepEqual(offered, ["all", "default", "named"]);
+});
+
 test("workspace restore enforces its size limit in UTF-8 bytes", () => {
   const oversizedUnicode = `{"graph":{"nodes":[],"edges":[],"revision":0},"query":"${"😀".repeat(3_100_000)}"}`;
   assert.ok(Buffer.byteLength(oversizedUnicode, "utf8") > 12_000_000);

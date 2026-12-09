@@ -298,6 +298,105 @@ test("cards that stay where they were put get arrows routed to their ports and r
   assertPortRoutes(graph, (await routeListFlow(graph)).routes);
 });
 
+/** The stretch of a route nearest to one of its ends, `length` long: where the arrow sets off or arrives. */
+function stretch(points, fromEnd, length = 30) {
+  const ordered = fromEnd ? [...points].reverse() : points, out = [ordered[0]];
+  for (let i = 1, left = length; i < ordered.length && left > 0; i++) {
+    const a = ordered[i - 1], b = ordered[i], step = Math.hypot(b.x - a.x, b.y - a.y);
+    out.push(step <= left ? b : { x: a.x + (b.x - a.x) * left / step, y: a.y + (b.y - a.y) * left / step });
+    left -= step;
+  }
+  return out;
+}
+const crosses = (a, b, c, d) => {
+  const side = (p, q, r) => Math.sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x));
+  return side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+};
+/** Every plain card that several arrows meet on one side: the arrows' ends there, with the stretch each sets off on. */
+function sharedSides(graph, routes) {
+  const nodes = placedNodes(graph, positionsOf(graph)), sides = new Map();
+  for (const item of graph.edges) {
+    const route = routes.get(item.id);
+    if (!route) continue;
+    for (const [card, row, fromEnd] of [[nodes.get(item.source), item.sourceRow, false], [nodes.get(item.target), item.targetRow, true]]) {
+      if (card.collection || row) continue;
+      const end = fromEnd ? route.points.at(-1) : route.points[0], key = `${card.id} ${Math.sign(end.x - card.x)}`;
+      if (!sides.has(key)) sides.set(key, []);
+      sides.get(key).push({ id: item.id, card, end, stretch: stretch(route.points, fromEnd) });
+    }
+  }
+  return [...sides].filter(([, ends]) => ends.length > 1);
+}
+function assertFannedOut(graph, routes) {
+  const shared = sharedSides(graph, routes);
+  assert.ok(shared.length > 0, "some card is met by several arrows on one side");
+  for (const [key, ends] of shared) {
+    for (const [i, one] of ends.entries()) {
+      const { width, height } = graphNodeSize(one.card);
+      assert.ok(Math.abs(Math.abs(one.end.x - one.card.x) - width / 2) < 0.01, `${one.id} meets ${key} on its side`);
+      assert.ok(Math.abs(one.end.y - one.card.y) <= height / 2 - 6, `${one.id} meets ${key} clear of its corners`);
+      for (const other of ends.slice(i + 1)) {
+        assert.ok(Math.abs(one.end.y - other.end.y) >= 4, `${one.id} and ${other.id} meet ${key} ${Math.abs(one.end.y - other.end.y)} apart`);
+        // Fanned out in the order they go: no two cross where they set off.
+        for (let a = 1; a < one.stretch.length; a++) for (let b = 1; b < other.stretch.length; b++) {
+          assert.ok(!crosses(one.stretch[a - 1], one.stretch[a], other.stretch[b - 1], other.stretch[b]), `${one.id} and ${other.id} cross at ${key}`);
+        }
+      }
+    }
+  }
+}
+/** The sharpest turn of a route, in degrees, and all its turning added up. */
+function turning(points) {
+  let sharpest = 0, total = 0;
+  for (let i = 1; i + 1 < points.length; i++) {
+    const a = Math.atan2(points[i].y - points[i - 1].y, points[i].x - points[i - 1].x), b = Math.atan2(points[i + 1].y - points[i].y, points[i + 1].x - points[i].x);
+    const turn = Math.abs(((b - a) * 180 / Math.PI + 540) % 360 - 180);
+    sharpest = Math.max(sharpest, turn);
+    total += turn;
+  }
+  return { sharpest, total };
+}
+function assertCurved(graph, routes) {
+  const turns = graph.edges.filter(item => routes.has(item.id)).map(item => ({ id: item.id, ...turning(routes.get(item.id).points) }));
+  assert.ok(turns.some(turn => turn.total >= 30), "some arrow goes round something");
+  const sharp = turns.filter(turn => turn.sharpest > 45).map(turn => `${turn.id} turns ${Math.round(turn.sharpest)}°`);
+  assert.deepEqual(sharp, [], "an arrow bends as a curve, not at a corner");
+}
+
+test("the arrows that meet a plain card on one side fan out along it, in the order they go", async () => {
+  const flow = ontology(), { positions, routes } = await computeListFlowLayout(flow);
+  assertFannedOut({ ...flow, nodes: flow.nodes.map(item => ({ ...item, ...positions.get(item.id) })) }, routes);
+  const moved = await rearranged();
+  assertFannedOut(moved, (await routeListFlow(moved)).routes);
+});
+
+test("an arrow that has to go round a card bends as a curve", async () => {
+  const flow = ontology(), { positions, routes } = await computeListFlowLayout(flow);
+  assertCurved({ ...flow, nodes: flow.nodes.map(item => ({ ...item, ...positions.get(item.id) })) }, routes);
+  const moved = await rearranged();
+  assertCurved(moved, (await routeListFlow(moved)).routes);
+});
+
+test("an arrow between two cards of one column swings out on one side, round both of them", async () => {
+  // The owner stands close below its list and a little to the right: the arrow leaves and reaches both on the left.
+  // The router goes round every card but the two an arrow joins, so nothing but the arrow itself keeps it out of them.
+  const { raw, link, list } = builder();
+  list("Owner", "unionOf", ["A", "B"], "u");
+  link("Owner", "subClassOf", "Top");
+  const drawn = projectCollections(raw).graph;
+  const at = new Map([["u0", { x: 0, y: 0 }], ["Owner", { x: 85, y: 141 }], ["Top", { x: 700, y: 141 }]]);
+  const graph = { ...drawn, nodes: drawn.nodes.map(item => ({ ...item, ...at.get(item.id) })) };
+  const { routes } = await routeListFlow(graph);
+  const item = graph.edges.find(candidate => candidate.target === "u0" && !candidate.collection);
+  const points = routes.get(item.id).points, nodes = placedNodes(graph, positionsOf(graph));
+  for (const card of [nodes.get("u0"), nodes.get("Owner")]) {
+    const inside = points.slice(1).map((point, i) => [points[i], point]).filter(([a, b]) => throughBox(a, b, { ...card, ...graphNodeSize(card) }));
+    assert.deepEqual(inside, [], `the arrow stays out of ${card.id}`);
+  }
+  assert.ok(Math.sign(points[0].x - nodes.get("Owner").x) === Math.sign(points.at(-1).x - nodes.get("u0").x), "one side of both");
+  assert.ok(turning(points).sharpest <= 45, "as one curve");
+});
+
 test("routing a placed graph uses the ports when lists carry it, and the usual router otherwise", async () => {
   const graph = await rearranged();
   assertPortRoutes(graph, (await routePlacedEdges(graph)).routes);

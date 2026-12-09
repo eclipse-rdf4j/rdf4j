@@ -80,7 +80,7 @@ import { LabelGuidanceNotice } from "./label-guidance.tsx";
 import { labelGuidance, type LabelEvidence } from "./label-policy.ts";
 import { useLabelPolicy, useDismissedLabelGuidance } from "./use-label-policy.ts";
 import { Icon } from "./icons.tsx";
-import { entitySearchQuery, expandQuery, expansionSkipsAllLoaded, neighborsQuery, seedQuery, type GraphScope } from "./rdf-vocabulary.ts";
+import { entitySearchQuery, expandQuery, expansionSkipsAllLoaded, neighborsQuery, seedQuery, INITIAL_GRAPH_SCOPE, type GraphScope } from "./rdf-vocabulary.ts";
 import { explorePageUrl, fetchNamespaces, graphEndpoint, queryPageUrl, queryRepository as executeRepositoryQuery } from "./transport.ts";
 import {
   useCallback,
@@ -232,7 +232,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [labelEvidence, setLabelEvidence] = useState<{ explorer: RdfExplorer | null; evidence: LabelEvidence }>(
     () => ({ explorer: null, evidence: EMPTY_LABEL_EVIDENCE }));
   const [labelPreferencesRequest, setLabelPreferencesRequest] = useState(0);
-  const [graphScope, setGraphScope] = useState("default");
+  const [graphScope, setGraphScope] = useState<GraphScope>(INITIAL_GRAPH_SCOPE);
   const [metadataEpoch, setMetadataEpoch] = useState(0);
   const [status, setStatus] = useState("");
   const [isQuerying, setIsQuerying] = useState(false);
@@ -1051,7 +1051,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     source: librarySource,
     capture: captureWorkspace,
     hasContent: () => graphRef.current.nodes.length > 0 || query.trim() !== DEFAULT_QUERY.trim() ||
-      namedGroupsRef.current.length > 0 || graphScope !== "default",
+      namedGroupsRef.current.length > 0 || graphScope !== INITIAL_GRAPH_SCOPE,
     returnFocusTarget: () => toolbarMenuRef.current?.querySelector<HTMLElement>("summary") ?? null,
     ready: workspaceRestored,
     busy: workspaceBusy,

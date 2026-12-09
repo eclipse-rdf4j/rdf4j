@@ -98,12 +98,13 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number, attri
   // A row beyond the card's last drawn row has no port: its arrow joins the card like any other.
   const port = (id: string, position?: number) => (position ? (position <= rowsOf.get(id)! ? `r${position}` : null) : 'h');
   /** The arrows as dot edges, each leaving and arriving on the sides `sidesOf` gives it where its end has a port. */
-  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side }, labelled = false) => {
+  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side; stacked?: boolean }, labelled = false) => {
     const sides = new Map<string, Sides>();
     const edges = graph.edges.flatMap((edge, index) => {
       const tail = names.get(edge.source), head = names.get(edge.target);
       if (!tail || !head || tail === head || !cards.includes(graph.nodes[Number(tail.slice(1))]) || !cards.includes(graph.nodes[Number(head.slice(1))])) return [];
-      const eid = `e${index}`, attributes: Record<string, string | { html: string }> = { eid };
+      // Without an arrowhead of its own, dot's curve runs all the way to the card or the port.
+      const eid = `e${index}`, attributes: Record<string, string | { html: string }> = { eid, arrowhead: 'none', arrowtail: 'none' };
       const wanted = sidesOf(edge), side: Sides = {};
       // A mention does not decide where its item stands: the item's own statements do, and the mention may point back.
       if (edge.collection?.mention) attributes.constraint = 'false';
@@ -119,8 +120,11 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number, attri
       if (to) { attributes.headport = `${to}:${wanted.to > 0 ? 'e' : 'w'}`; side.to = wanted.to; }
       // A plain card is left and reached sideways too, at the middle of its side: an arrow that ended on its top or
       // bottom would have to come through the slit between it and the next card of its layer.
-      if (!rowsOf.has(edge.source)) { attributes.tailport = wanted.from > 0 ? 'e' : 'w'; side.plainFrom = wanted.from; }
-      if (!rowsOf.has(edge.target)) { attributes.headport = wanted.to > 0 ? 'e' : 'w'; side.plainTo = wanted.to; }
+      // (Two plain cards that stand one above the other are joined the short way, from the one's top to the other's
+      // bottom: nothing is between them to slip through, and round their sides the arrow would be a detour.)
+      const direct = wanted.stacked && !rowsOf.has(edge.source) && !rowsOf.has(edge.target);
+      if (!direct && !rowsOf.has(edge.source)) { attributes.tailport = wanted.from > 0 ? 'e' : 'w'; side.plainFrom = wanted.from; }
+      if (!direct && !rowsOf.has(edge.target)) { attributes.headport = wanted.to > 0 ? 'e' : 'w'; side.plainTo = wanted.to; }
       sides.set(eid, side);
       return [{ tail, head, attributes }];
     });
@@ -168,9 +172,81 @@ function placeFlowLabels(routes: Map<string, EdgeRoute>, rooms: readonly LabelRo
   }
 }
 
+/** How far apart the arrows that meet one side of a plain card stand on it, when the side has the room. */
+const FAN_STEP = 12;
+/** Kept clear at either end of a card's side: its rounded corner and a little more. */
+const FAN_CORNER = 8;
+/** How far out from a card's side its arrows are compared, to put the arrows of one side in the order they go. */
+const FAN_REACH = 24;
+/** A curve is drawn and measured as a chain of short straight pieces, about this long. */
+const CURVE_STEP = 14;
+
+const cubicAt = (a: PointerPosition, b: PointerPosition, c: PointerPosition, d: PointerPosition, t: number) => {
+  const u = 1 - t, p = u * u * u, q = 3 * u * u * t, r = 3 * u * t * t, w = t * t * t;
+  return { x: p * a.x + q * b.x + r * c.x + w * d.x, y: p * a.y + q * b.y + r * c.y + w * d.y };
+};
+/** The points along a chain of cubic curves (`controls`: an end, then two handles and an end for each curve). */
+function sampled(controls: readonly PointerPosition[]) {
+  const points = [controls[0]];
+  for (let i = 0; i + 3 < controls.length; i += 3) {
+    const [a, b, c, d] = [controls[i], controls[i + 1], controls[i + 2], controls[i + 3]];
+    const length = Math.hypot(b.x - a.x, b.y - a.y) + Math.hypot(c.x - b.x, c.y - b.y) + Math.hypot(d.x - c.x, d.y - c.y);
+    const steps = Math.min(24, Math.max(8, Math.ceil(length / CURVE_STEP)));
+    for (let step = 1; step <= steps; step++) points.push(cubicAt(a, b, c, d, step / steps));
+  }
+  return points;
+}
 /**
- * The routes dot drew, as corners in canvas coordinates (`toCanvas`), each starting and ending exactly at the port
- * the canvas draws where the arrow has one.
+ * Cuts the first curve of the chain (`head`: the last) in two where it is about `length` from its end, in place. What
+ * is then changed about the end (where it stands, how it sets off) bends only that short piece: dot may draw a long
+ * arrow as one curve, and moving a handle of that one would swing all of it.
+ */
+function cutEnd(controls: PointerPosition[], head: boolean, length: number) {
+  const at = head ? controls.length - 4 : 0, [a, b, c, d] = controls.slice(at, at + 4);
+  const whole = Math.hypot(b.x - a.x, b.y - a.y) + Math.hypot(c.x - b.x, c.y - b.y) + Math.hypot(d.x - c.x, d.y - c.y);
+  if (whole < 2.5 * length) return;
+  const t = head ? 1 - length / whole : length / whole;
+  const mix = (p: PointerPosition, q: PointerPosition) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t });
+  const ab = mix(a, b), bc = mix(b, c), cd = mix(c, d), abc = mix(ab, bc), bcd = mix(bc, cd);
+  controls.splice(at, 4, a, ab, abc, mix(abc, bcd), bcd, cd, d);
+}
+/**
+ * How high a chain of points passes the vertical at `x`, coming from its first point (or, `fromEnd`, its last); for
+ * one that turns up or down before it gets there, far above or below.
+ */
+function heightAt(points: readonly PointerPosition[], fromEnd: boolean, x: number) {
+  const step = fromEnd ? -1 : 1, first = fromEnd ? points.length - 1 : 0;
+  let travelled = 0;
+  for (let index = first; points[index + step]; index += step) {
+    const a = points[index], b = points[index + step];
+    if ((a.x - x) * (b.x - x) <= 0 && a.x !== b.x) return a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+    travelled += Math.hypot(b.x - a.x, b.y - a.y);
+    if (travelled > 6 * FAN_REACH) return points[first].y + Math.sign(b.y - points[first].y) * 1e6 + b.y;
+  }
+  return points[fromEnd ? 0 : points.length - 1].y;
+}
+
+/** Whether a chain of points passes through the inside of a card (touching its border is not passing through). */
+function throughCard(points: readonly PointerPosition[], card: GraphNode & PointerPosition) {
+  const { width, height } = graphNodeSize(card), halfX = width / 2 - 1.5, halfY = height / 2 - 1.5;
+  return points.some((b, index) => {
+    if (!index) return false;
+    const a = points[index - 1];
+    let low = 0, high = 1;
+    for (const [start, delta, centre, half] of [[a.x, b.x - a.x, card.x, halfX], [a.y, b.y - a.y, card.y, halfY]]) {
+      if (Math.abs(delta) < 1e-9) { if (Math.abs(start - centre) >= half) return false; continue; }
+      const t0 = (centre - half - start) / delta, t1 = (centre + half - start) / delta;
+      low = Math.max(low, Math.min(t0, t1));
+      high = Math.min(high, Math.max(t0, t1));
+      if (high <= low) return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * The routes dot drew, as curves in canvas coordinates (`toCanvas`), each a chain of points that starts and ends
+ * exactly at the port the canvas draws where the arrow has one, and on the side of a plain card where it has none.
  */
 function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, GraphNode & PointerPosition>,
   sides: ReadonlyMap<string, Sides>, lead: number, toCanvas: (x: number, y: number) => PointerPosition) {
@@ -181,36 +257,141 @@ function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, G
     return { x: Math.max(card.x - half, Math.min(card.x + half, point.x)), y: point.y };
   };
   const drawn = new Set(routedEdgesOf(graph).map(edge => edge.id));
-  const routes = new Map<string, EdgeRoute>();
   const rooms: LabelRoom[] = [];
+  type Line = { edge: GraphEdge; controls: PointerPosition[]; side: Sides; source: GraphNode & PointerPosition; target: GraphNode & PointerPosition };
+  const lines: Line[] = [];
   for (const line of result.edges ?? []) {
     const edge = graph.edges[Number(String(line.eid ?? '').slice(1))];
     if (!edge || !line.pos || !drawn.has(edge.id)) continue;
-    let start: PointerPosition | undefined, end: PointerPosition | undefined;
     const controls: PointerPosition[] = [];
     for (const token of line.pos.split(' ')) {
       const [a, b, c] = token.split(',');
-      if (a === 'e') end = toCanvas(Number(b), Number(c));
-      else if (a === 's') start = toCanvas(Number(b), Number(c));
-      else controls.push(toCanvas(Number(a), Number(b)));
+      // Arrowhead tips (`s`, `e`) are not asked for: the curve itself reaches the card.
+      if (a !== 'e' && a !== 's' && c === undefined) controls.push(toCanvas(Number(a), Number(b)));
     }
+    if (controls.length < 4) continue;
     const [labelX, labelY] = (line.lp ?? '').split(',').map(Number);
     if (Number.isFinite(labelX) && Number.isFinite(labelY)) rooms.push({ id: edge.id, room: toCanvas(labelX, labelY), ...edgeLabelSize(edge) });
-    // The route is piecewise linear: every third control point is a corner; the arrowhead's tip follows the last.
-    const points = [...(start ? [start] : []), ...controls.filter((_, index) => index % 3 === 0), ...(end ? [end] : [])];
-    const source = placed.get(edge.source)!, target = placed.get(edge.target)!, side = sides.get(line.eid!) ?? {};
-    // Exactly at the port the canvas draws, not a rounded coordinate beside it; and level for the length of the lead,
-    // so that the arrows passing a list stay clear of its ports and each arrow is seen to belong to its row.
-    if (side.from) {
-      const port = collectionPort(source, side.from, edge.sourceRow?.position);
-      points.splice(0, 1, port, ...(lead ? [{ x: port.x + side.from * lead, y: port.y }] : []));
-    } else points[0] = side.plainFrom ? { x: source.x + side.plainFrom * graphNodeSize(source).width / 2, y: source.y } : toCard(points[0], source);
-    if (side.to) {
-      const port = collectionPort(target, side.to, edge.targetRow?.position);
-      points.splice(points.length - 1, 1, ...(lead ? [{ x: port.x + side.to * lead, y: port.y }] : []), port);
-    } else points[points.length - 1] = side.plainTo ? { x: target.x + side.plainTo * graphNodeSize(target).width / 2, y: target.y } : toCard(points[points.length - 1], target);
-    const corners = points.filter((point, index) => !index || Math.hypot(point.x - points[index - 1].x, point.y - points[index - 1].y) > 0.5);
-    if (corners.length >= 2) routes.set(edge.id, { source: { x: source.x, y: source.y }, target: { x: target.x, y: target.y }, points: corners });
+    lines.push({ edge, controls, side: sides.get(line.eid!) ?? {}, source: placed.get(edge.source)!, target: placed.get(edge.target)! });
+  }
+  const cards = [...placed.values()].map(node => { const { width, height } = graphNodeSize(node); return { node, x: node.x, y: node.y, halfWidth: width / 2, halfHeight: height / 2 }; });
+  /** An arrow's curve as it is drawn, its ends `offsets` up or down the sides of the plain cards it joins. */
+  const shaped = (line: Line, offsets: { tail?: number; head?: number }) => {
+    const { edge, side, source, target } = line, controls = line.controls.map(point => ({ ...point }));
+    cutEnd(controls, false, 5 * CURVE_STEP);
+    cutEnd(controls, true, 5 * CURVE_STEP);
+    let last = controls.length - 1;
+    /**
+     * What is wrong with the curve as it stands: whether it runs through one of the two cards it joins (which weighs
+     * most: dot routes round every card but those two), and how many other cards it runs through.
+     */
+    const trouble = () => {
+      const points = sampled(controls);
+      let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+      for (const point of points) { left = Math.min(left, point.x); right = Math.max(right, point.x); top = Math.min(top, point.y); bottom = Math.max(bottom, point.y); }
+      let found = 0;
+      for (const card of cards) {
+        if (card.x - card.halfWidth > right || card.x + card.halfWidth < left || card.y - card.halfHeight > bottom || card.y + card.halfHeight < top) continue;
+        if (throughCard(points, card.node)) found += card.node.id === source.id || card.node.id === target.id ? 1000 : 1;
+      }
+      return found;
+    };
+    /** The handle, of those offered, that leaves the least wrong with the curve: the first one if nothing is. */
+    const settle = (handle: number, offered: readonly PointerPosition[]) => {
+      let best = offered[0], least = Infinity;
+      for (const candidate of offered) {
+        controls[handle] = candidate;
+        const found = trouble();
+        if (found < least) { best = candidate; least = found; }
+        if (!found) break;
+      }
+      controls[handle] = best;
+    };
+    /**
+     * Moves an end of the curve to `to`, on side `outwards` of its card, and its handle with it. `level`: the arrow
+     * leaves or arrives level, as at a port. Where the curve then cuts across the corner of the arrow's own card on
+     * the way to a card above or below, the handle is levelled and drawn out until the curve stays clear of it.
+     */
+    const moveEnd = (index: number, handle: number, to: PointerPosition, outwards?: Side, level = false) => {
+      const from = controls[index], given = controls[handle];
+      controls[index] = to;
+      // As far out as dot's own handle reaches on that side, and no further than the piece of curve it bends goes
+      // that way: a handle that reaches past it, or one turned round from pointing the other way (the arrow comes
+      // round the card), would draw a hook.
+      const out = outwards ?? 1, next = controls[index + 3 * (handle - index)];
+      const reach = Math.max(CURVE_STEP / 2, Math.min(4 * CURVE_STEP, out * (given.x - from.x), 0.6 * out * (next.x - to.x)));
+      settle(handle, [
+        ...(level ? [] : [{ x: given.x + to.x - from.x, y: given.y + to.y - from.y }]),
+        ...(outwards ? [reach, 6 * CURVE_STEP, 12 * CURVE_STEP].map(length => ({ x: to.x + outwards * length, y: to.y })) : []),
+      ]);
+    };
+    // Exactly at the port the canvas draws, not a rounded coordinate beside it; and level where it leaves the port
+    // (for the length of the lead, in a flow), so that the arrows passing a list stay clear of its ports and each
+    // arrow is seen to belong to its row.
+    const from = side.from ? collectionPort(source, side.from, edge.sourceRow?.position) : undefined;
+    const to = side.to ? collectionPort(target, side.to, edge.targetRow?.position) : undefined;
+    if (from) moveEnd(0, 1, { x: from.x + side.from! * lead, y: from.y }, side.from, true);
+    else if (side.plainFrom) moveEnd(0, 1, { x: source.x + side.plainFrom * graphNodeSize(source).width / 2, y: source.y + (offsets.tail ?? 0) }, side.plainFrom);
+    else moveEnd(0, 1, toCard(controls[0], source));
+    if (to) moveEnd(last, last - 1, { x: to.x + side.to! * lead, y: to.y }, side.to, true);
+    else if (side.plainTo) moveEnd(last, last - 1, { x: target.x + side.plainTo * graphNodeSize(target).width / 2, y: target.y + (offsets.head ?? 0) }, side.plainTo);
+    else moveEnd(last, last - 1, toCard(controls[last], target));
+    // Dot routes round every card but the two an arrow joins. Between two cards of one column, which the arrow
+    // leaves and reaches on the same side, its curve may still run through one of them; the arrow is then one
+    // curve that swings out on that side, clear of both (their sides are where it starts and ends).
+    const outFrom = side.from ?? side.plainFrom, outTo = side.to ?? side.plainTo, found = outFrom && outTo ? trouble() : 0;
+    if (outFrom && outTo && found >= 1000) {
+      const drawn = [...controls], start = controls[0], end = controls[last];
+      const swing = outFrom === outTo ? outFrom * (Math.max(outFrom * start.x, outFrom * end.x) + 4 * CURVE_STEP) : undefined;
+      const reach = Math.max(3 * CURVE_STEP, Math.abs(end.x - start.x) / 2);
+      controls.splice(0, controls.length, start, { x: swing ?? start.x + outFrom * reach, y: start.y }, { x: swing ?? end.x + outTo * reach, y: end.y }, end);
+      // Unless that is no better, or takes the arrow through more of the other cards: it knows nothing of them.
+      const swung = trouble();
+      if (swung >= found || swung % 1000 > found % 1000) controls.splice(0, controls.length, ...drawn);
+    }
+    last = controls.length - 1;
+    const points = [...(from && lead ? [from] : []), ...sampled(controls), ...(to && lead ? [to] : [])];
+    // Points that all but coincide are one point; the two ends are kept as they are.
+    const distinct: PointerPosition[] = [];
+    points.forEach((point, index) => {
+      const before = distinct[distinct.length - 1];
+      if (!before || Math.hypot(point.x - before.x, point.y - before.y) > 0.5) distinct.push(point);
+      else if (index === points.length - 1 && distinct.length > 1) distinct[distinct.length - 1] = point;
+    });
+    return distinct;
+  };
+  // The arrows that meet one side of a plain card fan out along it instead of sharing its middle, in the order they
+  // go: the one that heads furthest up meets the side highest. (A list has a port for each arrow; a plain card with
+  // many arrows on one point reads as a knot, and two arrows that set off together look like one that forks.)
+  const fans = new Map<string, Array<{ line: Line; head: boolean; heading: number }>>();
+  for (const line of lines) {
+    // Read off the arrows as they are drawn to the middle of each side: what is done to an end there (levelling,
+    // swinging round the arrow's own cards) decides how it arrives as much as dot's route does.
+    const points = shaped(line, {});
+    for (const head of [false, true]) {
+      const side = head ? line.side.plainTo : line.side.plainFrom, card = head ? line.target : line.source;
+      if (!side) continue;
+      const key = `${card.id} ${side}`, fan = fans.get(key);
+      const end = { line, head, heading: heightAt(points, head, card.x + side * (graphNodeSize(card).width / 2 + FAN_REACH)) };
+      if (fan) fan.push(end);
+      else fans.set(key, [end]);
+    }
+  }
+  const fanned = new Map<Line, { tail?: number; head?: number }>();
+  for (const fan of fans.values()) {
+    const card = fan[0].head ? fan[0].line.target : fan[0].line.source;
+    const room = Math.max(0, graphNodeSize(card).height - 2 * FAN_CORNER), step = fan.length > 1 ? Math.min(FAN_STEP, room / (fan.length - 1)) : 0;
+    fan.sort((a, b) => a.heading - b.heading);
+    fan.forEach((end, index) => {
+      const offsets = fanned.get(end.line) ?? {};
+      offsets[end.head ? 'head' : 'tail'] = (index - (fan.length - 1) / 2) * step;
+      fanned.set(end.line, offsets);
+    });
+  }
+  const routes = new Map<string, EdgeRoute>();
+  for (const line of lines) {
+    const points = shaped(line, fanned.get(line) ?? {});
+    if (points.length >= 2) routes.set(line.edge.id, { source: { x: line.source.x, y: line.source.y }, target: { x: line.target.x, y: line.target.y }, points });
   }
   placeFlowLabels(routes, rooms);
   return routes;
@@ -228,7 +409,7 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
     const { edges, sides } = dotEdges(edge => (backwards.has(edge.id) ? { from: -1, to: 1 } : { from: 1, to: -1 }), true);
     const result = JSON.parse(viz.renderString({
       directed: true, strict: false,
-      graphAttributes: { rankdir: 'LR', nodesep: (gaps.card ?? CARD_GAP) / 72, ranksep: (gaps.layer ?? LAYER_GAP) / 72, splines: 'polyline', outputorder: 'nodesfirst' },
+      graphAttributes: { rankdir: 'LR', nodesep: (gaps.card ?? CARD_GAP) / 72, ranksep: (gaps.layer ?? LAYER_GAP) / 72, splines: 'true', outputorder: 'nodesfirst' },
       nodeAttributes: { fontsize: 1 }, nodes, edges,
     }, { engine: 'dot', format: 'json0', yInvert: true })) as DotResult;
     const positions = new Map<string, PointerPosition>();
@@ -285,12 +466,12 @@ export async function routeListFlow(graph: Graph): Promise<Pick<Flow, 'bends' | 
     const source = placed.get(edge.source)!, target = placed.get(edge.target)!, across = target.x - source.x;
     const from: Side = across >= 0 ? 1 : -1;
     const apart = Math.abs(across) >= (graphNodeSize(source).width + graphNodeSize(target).width) / 2;
-    return { from, to: apart ? (-from as Side) : from };
+    return { from, to: apart ? (-from as Side) : from, stacked: !apart };
   });
   if (!edges.length) return { bends: new Map(), routes: new Map() };
   const result = JSON.parse(viz.renderString({
     directed: true, strict: false,
-    graphAttributes: { splines: 'polyline', sep: `+${ROUTE_MARGIN + 1}`, esep: `+${ROUTE_MARGIN}`, outputorder: 'nodesfirst' },
+    graphAttributes: { splines: 'true', sep: `+${ROUTE_MARGIN + 1}`, esep: `+${ROUTE_MARGIN}`, outputorder: 'nodesfirst' },
     nodeAttributes: { fontsize: 1 }, nodes, edges,
   }, { engine: 'nop', format: 'json0' })) as DotResult;
   const anchor = result.objects?.find(object => object.pos), given = anchor && graph.nodes[Number(anchor.name.slice(1))];
