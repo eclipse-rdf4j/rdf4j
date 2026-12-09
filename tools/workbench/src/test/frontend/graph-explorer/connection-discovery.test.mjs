@@ -44,7 +44,7 @@ test("connection discovery intersects targets locally and preserves self-loops",
         },
       };
     },
-    "all",
+    "urn:graph",
     new AbortController().signal,
   );
   assert.equal(result.requests, 1);

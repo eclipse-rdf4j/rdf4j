@@ -147,6 +147,17 @@ class GraphExplorerNativeVariantsTest {
 	private final Map<BlankQueryRequest, JsonNode> blankQueryCache = new LinkedHashMap<>();
 	private static final Path EXPECTED_RESULTS = Path
 			.of("src/test/resources/org/eclipse/rdf4j/workbench/commands/graph-explorer-native-results");
+	/**
+	 * The scope "all": the default graph and every named graph, each pattern asked as
+	 * {@code { P } UNION { GRAPH ?g { P } }}. The explorer offered it beside the default graph until it asked the
+	 * default graph alone (in an RDF4J store that graph holds the statements of the named graphs too). The shape is one
+	 * the engine has to get right whoever writes it, so the queries the explorer generated for it stay here as a frozen
+	 * workload: by producer ("facet", "blank") and by the request that produced them.
+	 */
+	private static final String UNION_SCOPE = "all";
+	private static final Path UNION_WORKLOAD = Path
+			.of("src/test/resources/org/eclipse/rdf4j/workbench/commands/graph-explorer-union-workload.json");
+	private JsonNode unionWorkload;
 
 	@BeforeAll
 	void loadSharedTermIdentities(@TempDir Path directory) throws Exception {
@@ -2440,15 +2451,63 @@ class GraphExplorerNativeVariantsTest {
 	}
 
 	private List<String> facetQueries(List<Map<String, Object>> requests) throws Exception {
-		Path input = temporary.resolve("facet-requests.json");
-		Files.writeString(input, JSON.writeValueAsString(requests));
-		JsonNode result = JSON
-				.readTree(generate("src/test/frontend/graph-explorer/fixtures/facet-regression-bridge.mjs",
-						List.of("--request-file", input.toString())));
+		// The explorer's builders answer for the scopes the explorer has; the union scope is the frozen workload.
+		List<Map<String, Object>> built = requests.stream()
+				.filter(request -> !UNION_SCOPE.equals(request.get("scope")))
+				.toList();
+		List<String> generated = new ArrayList<>();
+		if (!built.isEmpty()) {
+			Path input = temporary.resolve("facet-requests.json");
+			Files.writeString(input, JSON.writeValueAsString(built));
+			JsonNode result = JSON
+					.readTree(generate("src/test/frontend/graph-explorer/fixtures/facet-regression-bridge.mjs",
+							List.of("--request-file", input.toString())));
+			result.forEach(query -> generated.add(query.asText()));
+			assertThat(generated).hasSize(built.size());
+		}
 		List<String> queries = new ArrayList<>();
-		result.forEach(query -> queries.add(query.asText()));
-		assertThat(queries).hasSize(requests.size());
+		int next = 0;
+		for (Map<String, Object> request : requests) {
+			queries.add(UNION_SCOPE.equals(request.get("scope")) ? unionWorkload("facet", request).asText()
+					: generated.get(next++));
+		}
 		return queries;
+	}
+
+	/** The frozen answer to a request for the union scope (see {@link #UNION_SCOPE}). */
+	private JsonNode unionWorkload(String producer, Map<String, Object> request) throws Exception {
+		if (unionWorkload == null) {
+			unionWorkload = JSON.readTree(Files.readString(UNION_WORKLOAD));
+		}
+		JsonNode frozen = unionWorkload.path(producer).get(workloadKey(request));
+		assertThat(frozen)
+				.as("the frozen union workload (%s) has no %s query for %s: the explorer no longer generates "
+						+ "queries for this scope, so a new case needs its query written out", UNION_WORKLOAD,
+						producer, request)
+				.isNotNull();
+		return frozen;
+	}
+
+	/** A request as text that does not depend on the order its maps happen to have. */
+	private static String workloadKey(Map<String, Object> request) {
+		return JSON.writeValueAsString(sorted(request));
+	}
+
+	private static Object sorted(Object value) {
+		if (value instanceof Map<?, ?> map) {
+			Map<String, Object> ordered = new TreeMap<>();
+			map.forEach((key, entry) -> ordered.put(String.valueOf(key), sorted(entry)));
+			return ordered;
+		}
+		if (value instanceof List<?> list) {
+			return list.stream().map(GraphExplorerNativeVariantsTest::sorted).toList();
+		}
+		return value;
+	}
+
+	private static Map<String, Object> blankRequest(BlankQueryRequest request) {
+		return Map.of("raw", request.raw, "scope", request.scope,
+				"graph", Map.of("nodes", List.of(), "edges", request.loaded));
 	}
 
 	private void cacheFixedBlankQueries() throws Exception {
@@ -2499,17 +2558,28 @@ class GraphExplorerNativeVariantsTest {
 		if (missing.isEmpty()) {
 			return;
 		}
+		// As in facetQueries: the union scope is the frozen workload, the others are built.
+		List<BlankQueryRequest> built = new ArrayList<>();
+		for (BlankQueryRequest request : missing) {
+			if (UNION_SCOPE.equals(request.scope)) {
+				blankQueryCache.put(request, unionWorkload("blank", blankRequest(request)));
+			} else {
+				built.add(request);
+			}
+		}
+		if (built.isEmpty()) {
+			return;
+		}
 		Path input = Files.createTempFile(temporary, "blank-requests-", ".json");
-		Files.writeString(input, JSON.writeValueAsString(missing.stream()
-				.map(request -> Map.of("raw", request.raw, "scope", request.scope,
-						"graph", Map.of("nodes", List.of(), "edges", request.loaded)))
+		Files.writeString(input, JSON.writeValueAsString(built.stream()
+				.map(GraphExplorerNativeVariantsTest::blankRequest)
 				.toList()));
 		JsonNode results = JSON.readTree(generate("src/test/frontend/graph-explorer/fixed-blank-node-query-fixture.mjs",
 				List.of("--request-file", input.toString())));
 		assertThat(results.isArray()).as("one query object per blank-node request").isTrue();
-		assertThat(results.size()).isEqualTo(missing.size());
-		for (int index = 0; index < missing.size(); index++) {
-			blankQueryCache.put(missing.get(index), results.get(index));
+		assertThat(results.size()).isEqualTo(built.size());
+		for (int index = 0; index < built.size(); index++) {
+			blankQueryCache.put(built.get(index), results.get(index));
 		}
 	}
 

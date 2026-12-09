@@ -23,7 +23,7 @@ const otherSource = workspaceSnapshotSource("/workbench", "other", `sha256:${"a"
 function payload() {
   return { graph: { nodes: [{id:"urn:a",label:"A",kind:"iri",x:1.123456789,y:-8.987654321,pinned:true}],edges:[],revision:2},
     transform:{x:8.88888,y:-2.34567,k:0.0212345}, query:"CONSTRUCT WHERE {?s ?p ?o}", endpointId:"rdf4j:repo",customUrl:"",
-    provenanceBatches:[],namedGroups:[],selectedNodeIds:["urn:a"],focusedNodeId:"urn:a",scope:"all",savedAt:null,
+    provenanceBatches:[],namedGroups:[],selectedNodeIds:["urn:a"],focusedNodeId:"urn:a",scope:"urn:ex:graph",savedAt:null,
     view:{version:1,showValues:false,showAllEdgeLabels:true,viewMode:"matrix",selectedFacetValues:[["urn:p",["urn:a"]]],
       facetModes:[["urn:p","all"]],rangeDrafts:[["urn:q",{from:"1",to:"20"}]],
       labelPolicy:{languages:["nb","en"],properties:["urn:name"],languagesConfigured:true,propertiesConfigured:false},

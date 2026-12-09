@@ -56,7 +56,7 @@ test("uncertified and query-local blank labels never become reusable operands", 
 test("bound resource queries and blank named scopes share canonical resource operands", () => {
   assert.match(expandQuery(["<_:alice>", "urn:iri"], 80, "<_:\\u0067raph>"), /VALUES \?selected \{ <_:alice> \}/);
   assert.match(scoped("?s ?p ?o .", "<_:graph>"), /GRAPH <_:graph>/);
-  assert.match(labelQuery(["<_:alice>"], [], "all"), /VALUES \?resource \{ <_:alice> \}/);
+  assert.match(labelQuery(["<_:alice>"], [], "default"), /VALUES \?resource \{ <_:alice> \}/);
 });
 
 test("loaded blank endpoints are excluded from both directions of subsequent pages", () => {
@@ -169,12 +169,13 @@ test("RDF export distinguishes result documents with equal blank labels and uses
 
 test("selected blank values combine with literal facets in every repository graph scope", () => {
   const selection=new Map([["urn:knows",new Set(["<_:alice>"])],["urn:name",new Set([sparqlNodeId({type:"literal",value:"Name"})])]]);
-  for (const scope of ["all","<_:graph>","urn:named"]) {
+  for (const scope of ["<_:graph>","urn:named"]) {
     const query=generatedFacetQuery(selection,{wikidata:false,scope});
     assert.match(query,/VALUES \?facetValue0 \{ <_:alice> \}/);
     assert.match(query,/VALUES \?facetValue1 \{ "Name" \}/);
     assert.doesNotMatch(query,/FILTER\(false\)/);
-    assert.match(query,scope==="all" ? /GRAPH \?__facet/ : scope==="urn:named" ? /GRAPH <urn:named>/ : /GRAPH <_:graph>/);
+    assert.match(query,scope==="urn:named" ? /GRAPH <urn:named>/ : /GRAPH <_:graph>/);
+    assert.doesNotMatch(query,/GRAPH \?/);
   }
 });
 
