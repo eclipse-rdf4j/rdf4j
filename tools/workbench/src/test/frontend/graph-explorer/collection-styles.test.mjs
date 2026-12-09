@@ -133,6 +133,35 @@ test("linked: the card keeps its rows, and an item with statements of its own ke
   assert.ok(links(projection).includes("urn:b -subclass of-> urn:top"), "the item's own statement leaves its own node");
 });
 
+test("card: an item that several lists hold keeps its node and is joined to its row in each of them", () => {
+  const raw = graphOf([...list(["urn:a", "urn:b"]), ...list(["urn:c", "urn:b", "urn:d"], "other", "urn:second"),
+    edge("urn:b", "urn:subClassOf", "urn:top", "subclass of"), edge("urn:d", "urn:subClassOf", "urn:top", "subclass of")]);
+  const projection = projectCollections(raw, analyzeCollections(raw), { style: "card" });
+  assert.deepEqual(drawn(projection), ["cell0", "other0", "urn:b", "urn:owner", "urn:second", "urn:top"]);
+  const joins = projection.graph.edges.filter((e) => e.collection).map((e) => [e.source, e.target, e.sourceRow?.position]).sort();
+  assert.deepEqual(joins, [["cell0", "urn:b", 2], ["other0", "urn:b", 2]], "the shared item is joined to both rows; no other item is");
+  assert.ok(links(projection).includes("urn:b -subclass of-> urn:top"), "its own statement leaves its own node");
+  // An item of one list only is its row: its statement leaves the row.
+  const fromRow = projection.graph.edges.find((e) => e.sourceRow?.memberId === "urn:d");
+  assert.deepEqual([fromRow.source, fromRow.target, fromRow.collection], ["other0", "urn:top", undefined]);
+});
+
+test("card: a named item whose own statements lead back to the list it is in keeps its card, so both read left to right", () => {
+  // Pizza is the disjoint union of ( Veg Meaty ), and Veg is defined as the intersection of ( Pizza Other ): each is an
+  // item of a list in the other's definition. As rows they would hang each definition off the other's list.
+  const raw = graphOf([...list(["urn:veg", "urn:meaty"], "c", "urn:pizza"), edge("urn:veg", "urn:equivalentClass", "def", "equivalent class"),
+    ...list(["urn:pizza", "urn:other"], "d", "def"), edge("urn:meaty", "urn:subClassOf", "urn:food", "subclass of")]);
+  const projection = projectCollections(raw, analyzeCollections(raw), { style: "card" });
+  assert.deepEqual(drawn(projection), ["c0", "d0", "def", "urn:food", "urn:pizza", "urn:veg"]);
+  const joins = projection.graph.edges.filter((e) => e.collection).map((e) => [e.source, e.target, e.sourceRow?.position]).sort();
+  assert.deepEqual(joins, [["c0", "urn:veg", 1], ["d0", "urn:pizza", 1]], "each row refers to the card of its item");
+  assert.ok(links(projection).includes("urn:pizza -union of-> c0"), "Pizza's definition starts at Pizza");
+  assert.ok(links(projection).includes("urn:veg -equivalent class-> def"), "Veg's definition starts at Veg");
+  // An item whose statements lead nowhere near its list is still its row.
+  const fromRow = projection.graph.edges.find((e) => e.sourceRow?.memberId === "urn:meaty");
+  assert.deepEqual([fromRow.source, fromRow.target, fromRow.collection], ["c0", "urn:food", undefined]);
+});
+
 test("linked: an item further down than the card's rows is joined to the card itself", () => {
   const members = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:e", "urn:f"];
   const raw = graphOf([...list(members), edge("urn:f", "urn:subClassOf", "urn:top", "subclass of")]);
@@ -172,4 +201,29 @@ test("a pinned item unfolds a card, whose row would take it over, but not a list
     assert.ok(!drawn(projection).includes(NIL), `${style} draws no rdf:nil`);
     assert.ok(drawn(projection).includes("urn:b"));
   }
+});
+
+test("card: a large graph has no rows, so a list's summary card is joined to each item that is drawn", () => {
+  // 500 cards and more: lists are summary cards. Without a link the items a list holds would have nothing to do
+  // with it on the canvas, and a class defined by a list would stand apart from the classes that define it.
+  const filler = Array.from({ length: 520 }, (_, i) => edge(`urn:f${i}`, "urn:next", `urn:f${i + 1}`, "next"));
+  const raw = graphOf([...filler, ...list(["urn:a", "urn:b", "urn:a"]), edge("urn:a", "urn:subClassOf", "urn:owner", "subclass of"),
+    ...list(["urn:owner", "inner"], "d", "urn:def"), edge("inner", "urn:onProperty", "urn:p", "on property")]);
+  const projection = projectCollections(raw, analyzeCollections(raw), { style: "card" });
+  const ours = (item) => !item.source.startsWith("urn:f");
+  assert.deepEqual(projection.graph.nodes.map((node) => node.id).filter((id) => !id.startsWith("urn:f")).sort(),
+    ["cell0", "d0", "inner", "urn:a", "urn:def", "urn:owner", "urn:p"], "an item with nothing said about it stays in the details");
+  assert.deepEqual(projection.graph.edges.filter(ours).map((e) => `${e.source} -${e.label}-> ${e.target}`).sort(), [
+    "cell0 -1, 3-> urn:a", "d0 -1-> urn:owner", "d0 -2-> inner", "inner -on property-> urn:p", "urn:a -subclass of-> urn:owner",
+    "urn:def -union of-> d0", "urn:owner -union of-> cell0",
+  ]);
+  const joins = projection.graph.edges.filter((item) => item.collection);
+  assert.deepEqual(joins.map((item) => [item.sourceRow, item.collection.mention, item.collection.directed]), Array(3).fill([undefined, undefined, undefined]),
+    "there is no row to start from and none to point back at: these are plain links from the card");
+  const card = projection.graph.nodes.find((node) => node.id === "cell0").collection;
+  assert.deepEqual(card.preview, []);
+  assert.equal(collectionFooter(card), "1 more in details", "what is linked is on the canvas; the rest is in the details");
+  // Below that size nothing changes: the items are rows.
+  const small = graphOf([...list(["urn:a", "urn:b", "urn:a"]), edge("urn:a", "urn:subClassOf", "urn:top", "subclass of")]);
+  assert.deepEqual(projectCollections(small, analyzeCollections(small), { style: "card" }).graph.edges.filter((item) => item.collection), []);
 });

@@ -28,6 +28,7 @@ import {computeOrganicLayout} from './graph-layout-organic.ts';
 import {refineBranchPlacements} from './graph-layout-branch-refinement.ts';
 import {routeEdges as routeArrows} from './graph-edge-router.ts';
 import {alignCollectionLeaves, listFlowApplies} from './graph-layout-collections.ts';
+import {LARGE_GRAPH_NODES} from './explorer-config.ts';
 
 export type LayoutOptions = {
   incremental?: boolean;
@@ -212,7 +213,11 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
     checked(result);
     return Object.assign(result, await routeEdges(graph, result.positions, options.includeRoutes));
   }
-  const organize = options.mode === 'network' && !options.incremental && !options.localNodeIds?.size &&
+  // Organizing arranges the whole graph with its neighbourhoods weighed against each other: what Organize network asks
+  // for, and what a large graph starts with. A large graph is first seen from afar, where only its shape reads, and
+  // the quick first arrangement that serves a small graph packs a thousand cards into a knot.
+  const startsOrganized = options.mode === undefined && graph.nodes.length >= LARGE_GRAPH_NODES && !options.nodeSizes && !options.fromCurrent;
+  const organize = (options.mode === 'network' || startsOrganized) && !options.incremental && !options.localNodeIds?.size &&
     !options.movableNodeIds?.size && !options.groups?.length && !graph.nodes.some(node => node.pinned);
   if (organic) {
     const result = computeOrganicLayout(graph, options, organize ? 'whole' : false);

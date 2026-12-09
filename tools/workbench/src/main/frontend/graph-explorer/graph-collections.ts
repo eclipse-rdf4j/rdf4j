@@ -79,6 +79,11 @@ export type CollectionMembership = {
   directed?: boolean;
   /** The owner's statement this link is drawn as, when the list has no node of its own. */
   via?: { edgeId: string; predicate: string; label: string };
+  /**
+   * The item is only mentioned in this list: its own statements lead back to the list, so it is defined before the
+   * list and a layout that reads from left to right lets this link, not a statement, point back.
+   */
+  mention?: boolean;
 };
 export type CollectionCell = {
   id: string;
@@ -652,13 +657,49 @@ function projectionTopology(
   }
   // The first visible occurrence on the lowest head ID owns an ordinary resource's arrows. A nested list
   // with its own visible card receives statements about that list at its card.
+  // What a named item's own statements lead to, through the lists they reach and those lists' items. An item that
+  // leads back to the list it is in (Pizza is the union of lists whose items are defined in terms of Pizza) is
+  // mentioned there, not defined there: as a row it would hang its whole definition off a list that belongs to
+  // another definition, and that definition would then read from right to left.
+  const outOf = new Map<string, string[]>();
+  for (const edge of style === "card" ? edges : []) {
+    if (edge.collection || edge.source === edge.target) continue;
+    const targets = outOf.get(edge.source);
+    if (targets) targets.push(edge.target);
+    else outOf.set(edge.source, [edge.target]);
+  }
+  const REACH_LIMIT = 2000;
+  const reached = new Map<string, Set<string>>();
+  const leadsBack = (memberId: string, headId: string) => {
+    if (!outOf.has(memberId) || nodes.get(memberId)?.kind !== "iri") return false;
+    let heads = reached.get(memberId);
+    if (!heads) {
+      reached.set(memberId, (heads = new Set()));
+      const seen = new Set([memberId]), queue = [...outOf.get(memberId)!];
+      for (let next = queue.pop(); next !== undefined && seen.size < REACH_LIMIT; next = queue.pop()) {
+        if (seen.has(next)) continue;
+        seen.add(next);
+        if (collapsedHeads.has(next) && analysis.heads.has(next)) {
+          heads.add(next);
+          for (const entry of collectionEntries(analysis, next)) queue.push(entry.memberId);
+        }
+        for (const target of outOf.get(next) ?? []) queue.push(target);
+      }
+    }
+    return heads.has(headId);
+  };
+  // The items that keep their own node though a card lists them: each is joined to its rows below.
+  const keptOut = new Set<string>();
   for (const headId of style === "card" ? collapsedHeads : EMPTY_IDS) {
     if (hiddenNodes.has(headId)) continue;
     for (const { position, memberId } of collectionEntries(analysis, headId)) {
       if (analysis.collections.has(memberId) && !hiddenNodes.has(memberId)) continue;
       // A resource with statements of its own that several folded lists hold belongs to none of them: it keeps
       // its node, so no list (chosen by nothing but its head's id) takes over the resource and its arrows.
-      if (owners.get(memberId)!.size > 1 && linked.has(memberId)) continue;
+      if ((owners.get(memberId)!.size > 1 && linked.has(memberId)) || leadsBack(memberId, headId)) {
+        keptOut.add(memberId);
+        continue;
+      }
       const previous = memberRows.get(memberId);
       if (!previous || headId < previous.headId) memberRows.set(memberId, { headId, memberId, position });
     }
@@ -672,24 +713,37 @@ function projectionTopology(
   if (overview) memberRows.clear();
   // An item that is drawn anyway (it has statements of its own) is joined to its row, or to the card when its row
   // is further down than the card shows.
-  if (style === "linked") {
+  // In a card, an item that several lists hold keeps its node too (no list takes it over): without a link to its
+  // rows the rows would be dead ends, and nothing would say that they and the node are one resource.
+  // A large graph shows no rows: every item that is drawn is joined to the summary card of its list instead.
+  // Without that the items would have nothing to do with the list on the canvas, and a class that a list defines
+  // would stand apart from the classes it is defined by. Such a link starts from the card, and with no row to be
+  // mentioned in it is a plain link, drawn like any other.
+  const joined = (memberId: string) => style === "linked" || overview || keptOut.has(memberId) && !memberRows.has(memberId);
+  if (style === "linked" || style === "card") {
     const drawn = new Set(base.nodes.map((node) => node.id));
+    // The links a list already has (the further items a connected card reaches for) are not drawn twice.
+    const linkedBefore = new Set(memberships.map((edge) => JSON.stringify([edge.source, edge.target])));
     for (const headId of collapsedHeads) {
       if (hiddenNodes.has(headId) || !analysis.heads.has(headId)) continue;
       const byMember = new Map<string, { positions: number[]; cellIds: string[] }>();
+      let linkedItems = 0;
       for (const entry of collectionEntries(analysis, headId, 0, COLLECTION_LINK_LIMIT)) {
-        if (entry.memberId === headId || hiddenNodes.has(entry.memberId) || !drawn.has(entry.memberId)) continue;
+        if (entry.memberId === headId || hiddenNodes.has(entry.memberId) || !drawn.has(entry.memberId) || !joined(entry.memberId) ||
+          linkedBefore.has(JSON.stringify([headId, entry.memberId]))) continue;
         let member = byMember.get(entry.memberId);
         if (!member) byMember.set(entry.memberId, (member = { positions: [], cellIds: [] }));
         member.positions.push(entry.position);
         member.cellIds.push(entry.cellId);
+        linkedItems++;
       }
+      // The card says how many items are in the details only: those it has no link to.
+      if (overview && style === "card" && linkedItems) linkedCounts.set(headId, linkedItems);
       for (const [memberId, member] of byMember) {
         const position = member.positions[0];
-        edges.push({
-          ...membershipEdge(headId, memberId, member),
-          ...(!overview && position <= COLLECTION_PREVIEW_LIMIT && { sourceRow: { headId, memberId, position } }),
-        });
+        const join = membershipEdge(headId, memberId, member);
+        if (style === "card" && !overview && leadsBack(memberId, headId)) join.collection = { ...join.collection!, mention: true };
+        edges.push({ ...join, ...(!overview && position <= COLLECTION_PREVIEW_LIMIT && { sourceRow: { headId, memberId, position } }) });
       }
     }
   }

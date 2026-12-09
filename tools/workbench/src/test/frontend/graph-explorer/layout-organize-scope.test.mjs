@@ -12,7 +12,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {computeGraphLayout} from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
+import {LARGE_GRAPH_NODES} from '../../../main/frontend/graph-explorer/explorer-config.ts';
 import {denseExportNetwork} from './fixtures/layout-dense-export.mjs';
+import {karateNetwork} from './fixtures/layout-diverse.mjs';
+import {socialCommunities} from './fixtures/layout-shapes.mjs';
 
 test('Organize network leaves pinned and unselected cards at their existing coordinates', async () => {
   const source = denseExportNetwork();
@@ -91,4 +94,32 @@ test('clearly separated neighborhoods with unobstructed links skip global altern
     return new Map(part.nodes.map(node => [node.id, positions.get(node.id)]));
   });
   assert.equal(subproblems, 0, 'the incumbent already displays the neighborhoods clearly');
+});
+
+test('the first layout of a large graph is the one Organize network gives', async () => {
+  // A large graph is first seen from afar, where only its shape reads: it starts organized, not as the quick first
+  // arrangement a small graph gets, which packs a thousand cards into a knot.
+  const same = (a, b) => [...a].every(([id, at]) => at.x === b.get(id).x && at.y === b.get(id).y);
+  // Nine copies of a network of communities, each linked to the next: 585 cards.
+  const large = {nodes: [], edges: [], revision: 1};
+  for (let copy = 0; copy < 9; copy++) {
+    const part = socialCommunities();
+    for (const node of part.nodes) large.nodes.push({...node, id: `${node.id}#${copy}`});
+    for (const edge of part.edges) large.edges.push({...edge, id: `${edge.id}#${copy}`, source: `${edge.source}#${copy}`, target: `${edge.target}#${copy}`});
+    if (copy) large.edges.push({id: `next${copy}`, source: `${part.nodes[0].id}#${copy - 1}`, target: `${part.nodes[0].id}#${copy}`, predicate: 'urn:next', label: 'next'});
+  }
+  assert.ok(large.nodes.length >= LARGE_GRAPH_NODES && large.nodes.length <= 1500, `${large.nodes.length} cards`);
+  const first = await computeGraphLayout(large, {aspectRatio: 1.6, includeRoutes: false});
+  const organized = await computeGraphLayout(large, {aspectRatio: 1.6, includeRoutes: false, mode: 'network'});
+  assert.ok(same(first.positions, organized.positions), 'a large graph starts organized');
+  // Cards that are added to it are still placed among the others, and a small graph starts as before.
+  const ids = new Set(large.nodes.slice(0, 20).map(node => node.id));
+  const placed = {...large, nodes: large.nodes.map(node => ({...node, ...organized.positions.get(node.id)}))};
+  const extended = await computeGraphLayout(placed, {aspectRatio: 1.6, includeRoutes: false, incremental: true, newNodeIds: ids, movableNodeIds: ids});
+  const kept = placed.nodes.filter(node => !ids.has(node.id) && extended.positions.get(node.id).x === node.x && extended.positions.get(node.id).y === node.y).length;
+  assert.ok(kept > placed.nodes.length * 0.8, `${kept} of ${placed.nodes.length} cards stay where they are when cards are added`);
+  const small = karateNetwork();
+  const smallFirst = await computeGraphLayout(small, {aspectRatio: 1.6, includeRoutes: false});
+  const smallOrganized = await computeGraphLayout(small, {aspectRatio: 1.6, includeRoutes: false, mode: 'network'});
+  assert.ok(!same(smallFirst.positions, smallOrganized.positions), 'a small graph keeps its quick first arrangement');
 });

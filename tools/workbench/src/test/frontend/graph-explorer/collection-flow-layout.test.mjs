@@ -13,8 +13,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { computeGraphLayout, routePlacedEdges } from "../../../main/frontend/graph-explorer/graph-layout-engine.ts";
 import { computeListFlowLayout, listFlowApplies, routeListFlow } from "../../../main/frontend/graph-explorer/graph-layout-flow.ts";
-import { drawnEdgeGeometry, graphNodePresentation, graphNodeSize } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
+import { collectionPortMarkers, drawnEdgeGeometry, edgeLabelSize, graphNodePresentation, graphNodeSize, mentionShown, placeEdgeLabels } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
 import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from "../../../main/frontend/graph-explorer/collection-presentation.ts";
+import { graphSvg } from "../../../main/frontend/graph-explorer/graph-export.ts";
 import { projectCollections, RDF_FIRST, RDF_REST, RDF_NIL } from "../../../main/frontend/graph-explorer/graph-collections.ts";
 
 const node = (id, kind = "iri") => ({ id, label: id, kind, x: 0, y: 0 });
@@ -117,6 +118,11 @@ test("lists read from left to right: what points at a list or its items is on it
     assert.ok(route, `${item.id} has a route`);
     if (item.sourceRow) assert.deepEqual(route.points[0], portOf(source, item.sourceRow, way), `${item.id} starts at its row`);
     if (target.collection) assert.deepEqual(route.points.at(-1), portOf(target, item.targetRow, -way), `${item.id} ends at its port`);
+    // A plain card is left on the side the arrow sets off to and reached on the side it comes from, never through
+    // the slit between it and the card above or below.
+    const side = (card, point) => Math.round((point.x - card.x) / (graphNodeSize(card).width / 2) * 100) / 100;
+    if (!source.collection) assert.equal(side(source, route.points[0]), way, `${item.id} leaves its card sideways`);
+    if (!target.collection) assert.equal(side(target, route.points.at(-1)), -way, `${item.id} reaches its card sideways`);
   }
   // These lists form cycles (a class is an item of the list that defines its own subclass): the arrows that close
   // them come back round, every other arrow points to the right.
@@ -134,6 +140,107 @@ test("laying out a list-heavy graph uses the flow, and a graph without lists is 
   // Pinned cards stay where the user put them: the network layout works around them.
   const pinned = { ...graph, nodes: graph.nodes.map(item => (item.id === "Food" ? { ...item, pinned: true, x: 4000, y: 4000 } : item)) };
   assert.deepEqual((await computeGraphLayout(pinned, { aspectRatio: 1.6 })).positions.get("Food"), { x: 4000, y: 4000 });
+});
+
+test("the flow leaves room for every label beside its own arrow, clear of the cards and of the other labels", async () => {
+  // Arrows that converge on one card: their labels have nowhere to go unless the layout keeps room for them.
+  const { raw, link, list } = builder();
+  list("Day", "disjointUnionOf", ["Weekday", "Weekend"], "d");
+  for (const property of ["dueOn", "hasPriority", "progress", "assignedTo", "blockedBy"]) { link(property, "domain", "Task"); link(property, "range", "Weekday"); }
+  link("Task", "subClassOf", "Weekend");
+  const graph = projectCollections(raw).graph;
+  const { positions, routes } = await computeListFlowLayout(graph);
+  const nodes = placedNodes(graph, positions);
+  const curves = new Map(graph.edges.map(item =>
+    [item.id, drawnEdgeGeometry(item, nodes.get(item.source), nodes.get(item.target), 0, undefined, undefined, routes.get(item.id))]));
+  const labels = placeEdgeLabels({ ...graph, nodes: [...nodes.values()] }, curves, null, true);
+  const toSegment = (p, a, b) => {
+    const dx = b.x - a.x, dy = b.y - a.y, t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / Math.max(1e-9, dx * dx + dy * dy)));
+    return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+  };
+  const boxes = [];
+  for (const item of graph.edges) {
+    const placement = labels.get(item.id), points = curves.get(item.id).points;
+    assert.ok(placement, `${item.id} has its label`);
+    const distance = Math.min(...points.slice(1).map((point, i) => toSegment(placement.point, points[i], point)));
+    assert.ok(distance <= 32, `the label of ${item.id} is ${Math.round(distance)} from its arrow`);
+    boxes.push({ id: item.id, ...placement.point, ...edgeLabelSize(item) });
+  }
+  const overlap = (a, b) => Math.abs(a.x - b.x) < (a.width + b.width) / 2 && Math.abs(a.y - b.y) < (a.height + b.height) / 2;
+  for (const [i, a] of boxes.entries()) {
+    for (const b of boxes.slice(i + 1)) assert.ok(!overlap(a, b), `labels of ${a.id} and ${b.id} overlap`);
+    for (const card of nodes.values()) assert.ok(!overlap(a, { ...card, ...graphNodeSize(card) }), `label of ${a.id} covers ${card.id}`);
+  }
+});
+
+test("the link from a row to its item's own card needs no label: the row already says which item it is", async () => {
+  const { raw, link, list } = builder();
+  list("a", "unionOf", ["Shared", "x1"], "p");
+  list("b", "unionOf", ["y0", "Shared"], "q");
+  link("Shared", "subClassOf", "Top");
+  const graph = projectCollections(raw).graph;
+  const joins = graph.edges.filter(item => item.collection && item.sourceRow);
+  assert.equal(joins.length, 2);
+  const { positions, routes } = await computeListFlowLayout(graph);
+  const nodes = placedNodes(graph, positions);
+  const curves = new Map(graph.edges.map(item =>
+    [item.id, drawnEdgeGeometry(item, nodes.get(item.source), nodes.get(item.target), 0, undefined, undefined, routes.get(item.id))]));
+  const labels = placeEdgeLabels({ ...graph, nodes: [...nodes.values()] }, curves, null, true);
+  for (const join of joins) {
+    assert.equal(labels.has(join.id), false);
+    // It starts at the row and its card stands to the right, like everything else an item points at.
+    assert.deepEqual(routes.get(join.id).points[0], portOf(nodes.get(join.source), join.sourceRow, 1));
+    assert.ok(nodes.get(join.target).x > nodes.get(join.source).x);
+  }
+  assert.equal(labels.size, graph.edges.length - 2);
+});
+
+test("definitions that mention each other both read left to right: only the mentions point back", async () => {
+  // Person is the disjoint union of ( Student Staff ), each a subclass of Person; Student is defined by a list that
+  // mentions Person again. Every statement reads from its subject on the left to its object on the right; what has
+  // to point back is the mention of a class in a list, not a statement.
+  const { raw, link, list } = builder();
+  list("Person", "disjointUnionOf", ["Student", "Staff"], "c");
+  link("Student", "subClassOf", "Person");
+  link("Staff", "subClassOf", "Person");
+  link("Student", "equivalentClass", "def");
+  list("def", "intersectionOf", ["Person", "Enrolled"], "d");
+  link("Person", "subClassOf", "Agent");
+  const graph = projectCollections(raw).graph;
+  const mentions = graph.edges.filter(item => item.collection?.mention);
+  assert.deepEqual(mentions.map(item => item.target).sort(), ["Person", "Staff", "Student"]);
+  const { positions } = await computeListFlowLayout(graph);
+  const backwards = graph.edges.filter(item => !item.collection && positions.get(item.target).x <= positions.get(item.source).x).map(item => item.id);
+  assert.deepEqual(backwards, [], "no statement reads from right to left");
+  assert.ok(mentions.some(item => positions.get(item.target).x < positions.get(item.source).x), "a mention is what points back");
+});
+
+test("a mention's link is drawn only while its item is pointed at or selected, as its row or as its card", async () => {
+  const { raw, link, list } = builder();
+  list("Person", "disjointUnionOf", ["Student", "Staff"], "c");
+  link("Student", "subClassOf", "Person");
+  link("Staff", "subClassOf", "Person");
+  const graph = projectCollections(raw).graph;
+  const mention = graph.edges.find(item => item.collection?.mention && item.target === "Student");
+  const statement = graph.edges.find(item => !item.collection);
+  // Pointing at the row and pointing at the card both point at the item.
+  assert.equal(mentionShown(mention, [null, undefined]), false);
+  assert.equal(mentionShown(mention, [null, "Staff"]), false);
+  assert.equal(mentionShown(mention, [null, "Student"]), true);
+  assert.equal(mentionShown(mention, [null], new Set(["Staff"])), false);
+  assert.equal(mentionShown(mention, [null], new Set(["Student"])), true);
+  assert.equal(mentionShown(statement, [null]), true, "a statement is always drawn");
+  // What is not drawn has no port on its row, no label, and is not in an exported picture.
+  const { positions, routes } = await computeListFlowLayout(graph);
+  const nodes = placedNodes(graph, positions);
+  const curves = new Map(graph.edges.map(item =>
+    [item.id, drawnEdgeGeometry(item, nodes.get(item.source), nodes.get(item.target), 0, undefined, undefined, routes.get(item.id))]));
+  assert.deepEqual([...collectionPortMarkers(graph.edges, curves).values()].map(marker => marker.memberId), []);
+  const labels = placeEdgeLabels({ ...graph, nodes: [...nodes.values()] }, curves, null, true);
+  assert.deepEqual([...labels.keys()].sort(), graph.edges.filter(item => !item.collection).map(item => item.id).sort());
+  const svg = graphSvg({ nodes: [...nodes.values()], edges: graph.edges, curves, labels, color: value => value,
+    palette: { background: "#fff", edge: "#888", nodeText: "#000", labelText: "#000", labelFill: "#fff", font: "sans-serif" } });
+  assert.equal(svg.includes("stroke-dasharray"), false);
 });
 
 test("cards without any link stand below the flow, not among the cards that start it", async () => {

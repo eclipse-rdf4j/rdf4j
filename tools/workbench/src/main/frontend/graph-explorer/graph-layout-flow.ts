@@ -17,7 +17,7 @@
  * its items stands on its left, what the items point at on its right, and every arrow is routed to its own port and
  * round the cards in between. Graphviz (dot) does the layering, the ordering within a layer and the routes.
  */
-import { graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
+import { edgeLabelSize, graphNodePresentation, graphNodeSize } from './graph-geometry.ts';
 import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from './collection-presentation.ts';
 import { graphvizRuntime } from './graph-layout-graphviz.ts';
 import { routedEdgesOf } from './graph-layout-routed-repair.ts';
@@ -26,8 +26,15 @@ import type { EdgeRoute, Graph, GraphEdge, GraphNode, PointerPosition } from './
 
 export { listFlowApplies } from './graph-layout-collections.ts';
 
-/** Between layers: room for the widest label (136, and 7 clear of the cards on either side) beside its arrow. */
-const LAYER_GAP = 164;
+/** Between a layer and the labels of the arrows that leave it or arrive at it: room for the arrowhead and a lead. */
+const LAYER_GAP = 44;
+/**
+ * Room kept free on either side of a list in the flow: an arrow runs level for this far out of its port, and the
+ * arrows that pass the list keep this far from it.
+ */
+const PORT_LEAD = 14;
+/** Around a label, so that it does not touch the arrows and labels beside it. */
+const LABEL_MARGIN = 6;
 /** Cards without any link stand in rows of this many below the flow, clear of it. */
 const LOOSE_ROW = 6;
 /**
@@ -52,14 +59,15 @@ export function collectionPort(card: GraphNode & PointerPosition, side: -1 | 1, 
 
 type DotResult = {
   objects?: Array<{ name: string; pos?: string }>;
-  edges?: Array<{ pos?: string; eid?: string }>;
+  edges?: Array<{ pos?: string; lp?: string; eid?: string }>;
 };
 
 /**
  * A card as a table whose cells are the ports: exactly as tall as the header and rows the canvas draws, between two
  * equal margins (so the table's centre is the card's).
  */
-function cardTable(width: number, height: number, rows: number) {
+function cardTable(cardWidth: number, height: number, rows: number, lead: number) {
+  const width = cardWidth + 2 * lead;
   const cell = (port: string, cellHeight: number) =>
     `<TR><TD PORT="${port}" FIXEDSIZE="TRUE" WIDTH="${width}" HEIGHT="${cellHeight}"></TD></TR>`;
   const footer = height - COLLECTION_HEADER_HEIGHT - rows * COLLECTION_ROW_HEIGHT;
@@ -70,16 +78,19 @@ function cardTable(width: number, height: number, rows: number) {
 type Flow = { positions: Map<string, PointerPosition>; bends: Map<string, number>; routes: Map<string, EdgeRoute> };
 type Attributes = Record<string, string | number | boolean | { html: string }>;
 type Side = -1 | 1;
+/** The side an arrow uses at each end: of a port (`from`, `to`), or of a plain card (`plainFrom`, `plainTo`). */
+type Sides = { from?: Side; to?: Side; plainFrom?: Side; plainTo?: Side };
 
 /** The cards as dot nodes: a list card as its table of ports, any other as a box of its size. */
-function dotCards(graph: Graph, cards: readonly GraphNode[], attributesOf?: (node: GraphNode) => Attributes) {
+function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number, attributesOf?: (node: GraphNode) => Attributes) {
   const names = new Map(graph.nodes.map((node, index) => [node.id, `n${index}`]));
+  const drawn = new Set(routedEdgesOf(graph).map(edge => edge.id));
   const rowsOf = new Map<string, number>();
   const nodes = cards.map((node): { name: string; attributes: Attributes } => {
     const { width, height } = graphNodeSize(node);
     const rows = graphNodePresentation(node).collection?.rows.length ?? 0;
     const shape: Attributes = rows
-      ? { shape: 'plain', margin: 0, label: { html: cardTable(width, height, rows) } }
+      ? { shape: 'plain', margin: 0, label: { html: cardTable(width, height, rows, lead) } }
       : { shape: 'box', label: '', fixedsize: true, width: width / 72, height: height / 72 };
     if (rows) rowsOf.set(node.id, rows);
     return { name: names.get(node.id)!, attributes: { ...shape, ...attributesOf?.(node) } };
@@ -87,18 +98,30 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], attributesOf?: (nod
   // A row beyond the card's last drawn row has no port: its arrow joins the card like any other.
   const port = (id: string, position?: number) => (position ? (position <= rowsOf.get(id)! ? `r${position}` : null) : 'h');
   /** The arrows as dot edges, each leaving and arriving on the sides `sidesOf` gives it where its end has a port. */
-  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side }) => {
-    const sides = new Map<string, { from?: Side; to?: Side }>();
+  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side }, labelled = false) => {
+    const sides = new Map<string, Sides>();
     const edges = graph.edges.flatMap((edge, index) => {
       const tail = names.get(edge.source), head = names.get(edge.target);
       if (!tail || !head || tail === head || !cards.includes(graph.nodes[Number(tail.slice(1))]) || !cards.includes(graph.nodes[Number(head.slice(1))])) return [];
-      const attributes: Record<string, string> = { eid: `e${index}` };
-      const wanted = sidesOf(edge), side: { from?: Side; to?: Side } = {};
-      const from = rowsOf.has(edge.source) && !edge.collection ? port(edge.source, edge.sourceRow?.position) : null;
+      const eid = `e${index}`, attributes: Record<string, string | { html: string }> = { eid };
+      const wanted = sidesOf(edge), side: Sides = {};
+      // A mention does not decide where its item stands: the item's own statements do, and the mention may point back.
+      if (edge.collection?.mention) attributes.constraint = 'false';
+      // An empty table as large as the label: dot keeps that room free beside the arrow, between the layers.
+      if (labelled && drawn.has(edge.id) && !edge.collection) {
+        const { width, height } = edgeLabelSize(edge);
+        attributes.label = { html: `<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0"><TR><TD FIXEDSIZE="TRUE" WIDTH="${width + LABEL_MARGIN}" HEIGHT="${height + LABEL_MARGIN}"></TD></TR></TABLE>` };
+      }
+      // The link from a card to an item that keeps its own node starts at the item's row when the card shows it.
+      const from = rowsOf.has(edge.source) && (!edge.collection || edge.sourceRow) ? port(edge.source, edge.sourceRow?.position) : null;
       const to = rowsOf.has(edge.target) && !edge.collection ? port(edge.target, edge.targetRow?.position) : null;
       if (from) { attributes.tailport = `${from}:${wanted.from > 0 ? 'e' : 'w'}`; side.from = wanted.from; }
       if (to) { attributes.headport = `${to}:${wanted.to > 0 ? 'e' : 'w'}`; side.to = wanted.to; }
-      sides.set(attributes.eid, side);
+      // A plain card is left and reached sideways too, at the middle of its side: an arrow that ended on its top or
+      // bottom would have to come through the slit between it and the next card of its layer.
+      if (!rowsOf.has(edge.source)) { attributes.tailport = wanted.from > 0 ? 'e' : 'w'; side.plainFrom = wanted.from; }
+      if (!rowsOf.has(edge.target)) { attributes.headport = wanted.to > 0 ? 'e' : 'w'; side.plainTo = wanted.to; }
+      sides.set(eid, side);
       return [{ tail, head, attributes }];
     });
     return { edges, sides };
@@ -106,14 +129,60 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], attributesOf?: (nod
   return { nodes, rowsOf, dotEdges };
 }
 
+type LabelRoom = { id: string; room: PointerPosition; width: number; height: number };
+
+/**
+ * Dot keeps room for every label in a column between two layers, but its straight routes pass through that column
+ * wherever they are shortest, often well away from the room. Each label goes on its own arrow instead, where the
+ * arrow crosses the column; one that would cover a label already placed moves along its arrow, first towards the end
+ * where the arrows of the column are further apart.
+ */
+function placeFlowLabels(routes: Map<string, EdgeRoute>, rooms: readonly LabelRoom[]) {
+  /** Where the route crosses the vertical at `x`: the crossing nearest to `near`. */
+  const crossing = (points: readonly PointerPosition[], x: number, near: number) => {
+    let best: number | undefined;
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if ((a.x - x) * (b.x - x) > 0 || a.x === b.x) continue;
+      const y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
+      if (best === undefined || Math.abs(y - near) < Math.abs(best - near)) best = y;
+    }
+    return best;
+  };
+  const placed: Array<PointerPosition & { width: number; height: number }> = [];
+  const free = (box: PointerPosition & { width: number; height: number }) => !placed.some(other =>
+    Math.abs(other.x - box.x) < (other.width + box.width) / 2 + 2 && Math.abs(other.y - box.y) < (other.height + box.height) / 2 + 2);
+  // From the top of each column down, so that a label only ever has to move clear of the ones above it.
+  const ordered = rooms.filter(room => routes.has(room.id)).sort((a, b) => a.room.x - b.room.x || a.room.y - b.room.y);
+  for (const { id, room, width, height } of ordered) {
+    const route = routes.get(id)!;
+    for (const shift of [0, -24, 24, -48, 48, -72, 72]) {
+      const x = room.x + shift, y = crossing(route.points, x, room.y);
+      if (y === undefined) continue;
+      const box = { x, y, width, height };
+      if (!free(box)) continue;
+      placed.push(box);
+      route.label = { x, y };
+      break;
+    }
+  }
+}
+
 /**
  * The routes dot drew, as corners in canvas coordinates (`toCanvas`), each starting and ending exactly at the port
  * the canvas draws where the arrow has one.
  */
 function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, GraphNode & PointerPosition>,
-  sides: ReadonlyMap<string, { from?: Side; to?: Side }>, toCanvas: (x: number, y: number) => PointerPosition) {
+  sides: ReadonlyMap<string, Sides>, lead: number, toCanvas: (x: number, y: number) => PointerPosition) {
+  /** An end that dot left on the border of the room kept beside a list, brought in to the card's own side. */
+  const toCard = (point: PointerPosition, card: GraphNode & PointerPosition) => {
+    if (!lead || !card.collection?.preview.length) return point;
+    const half = graphNodeSize(card).width / 2;
+    return { x: Math.max(card.x - half, Math.min(card.x + half, point.x)), y: point.y };
+  };
   const drawn = new Set(routedEdgesOf(graph).map(edge => edge.id));
   const routes = new Map<string, EdgeRoute>();
+  const rooms: LabelRoom[] = [];
   for (const line of result.edges ?? []) {
     const edge = graph.edges[Number(String(line.eid ?? '').slice(1))];
     if (!edge || !line.pos || !drawn.has(edge.id)) continue;
@@ -125,15 +194,25 @@ function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, G
       else if (a === 's') start = toCanvas(Number(b), Number(c));
       else controls.push(toCanvas(Number(a), Number(b)));
     }
+    const [labelX, labelY] = (line.lp ?? '').split(',').map(Number);
+    if (Number.isFinite(labelX) && Number.isFinite(labelY)) rooms.push({ id: edge.id, room: toCanvas(labelX, labelY), ...edgeLabelSize(edge) });
     // The route is piecewise linear: every third control point is a corner; the arrowhead's tip follows the last.
     const points = [...(start ? [start] : []), ...controls.filter((_, index) => index % 3 === 0), ...(end ? [end] : [])];
     const source = placed.get(edge.source)!, target = placed.get(edge.target)!, side = sides.get(line.eid!) ?? {};
-    // Exactly at the port the canvas draws, not a rounded coordinate beside it.
-    if (side.from) points[0] = collectionPort(source, side.from, edge.sourceRow?.position);
-    if (side.to) points[points.length - 1] = collectionPort(target, side.to, edge.targetRow?.position);
+    // Exactly at the port the canvas draws, not a rounded coordinate beside it; and level for the length of the lead,
+    // so that the arrows passing a list stay clear of its ports and each arrow is seen to belong to its row.
+    if (side.from) {
+      const port = collectionPort(source, side.from, edge.sourceRow?.position);
+      points.splice(0, 1, port, ...(lead ? [{ x: port.x + side.from * lead, y: port.y }] : []));
+    } else points[0] = side.plainFrom ? { x: source.x + side.plainFrom * graphNodeSize(source).width / 2, y: source.y } : toCard(points[0], source);
+    if (side.to) {
+      const port = collectionPort(target, side.to, edge.targetRow?.position);
+      points.splice(points.length - 1, 1, ...(lead ? [{ x: port.x + side.to * lead, y: port.y }] : []), port);
+    } else points[points.length - 1] = side.plainTo ? { x: target.x + side.plainTo * graphNodeSize(target).width / 2, y: target.y } : toCard(points[points.length - 1], target);
     const corners = points.filter((point, index) => !index || Math.hypot(point.x - points[index - 1].x, point.y - points[index - 1].y) > 0.5);
     if (corners.length >= 2) routes.set(edge.id, { source: { x: source.x, y: source.y }, target: { x: target.x, y: target.y }, points: corners });
   }
+  placeFlowLabels(routes, rooms);
   return routes;
 }
 
@@ -142,11 +221,11 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
   const linked = new Set<string>();
   for (const edge of graph.edges) if (edge.source !== edge.target) { linked.add(edge.source); linked.add(edge.target); }
   // A card without links has no place in a flow: dot would stand it among the first layer's cards, as if it led them.
-  const { nodes, rowsOf, dotEdges } = dotCards(graph, graph.nodes.filter(node => linked.has(node.id)));
+  const { nodes, rowsOf, dotEdges } = dotCards(graph, graph.nodes.filter(node => linked.has(node.id)), PORT_LEAD);
   const run = (backwards: ReadonlySet<string>) => {
     // An arrow leaves a list to the right and arrives from the left; one that points back does the opposite,
     // instead of setting off to the right and turning round its own card.
-    const { edges, sides } = dotEdges(edge => (backwards.has(edge.id) ? { from: -1, to: 1 } : { from: 1, to: -1 }));
+    const { edges, sides } = dotEdges(edge => (backwards.has(edge.id) ? { from: -1, to: 1 } : { from: 1, to: -1 }), true);
     const result = JSON.parse(viz.renderString({
       directed: true, strict: false,
       graphAttributes: { rankdir: 'LR', nodesep: (gaps.card ?? CARD_GAP) / 72, ranksep: (gaps.layer ?? LAYER_GAP) / 72, splines: 'polyline', outputorder: 'nodesfirst' },
@@ -163,12 +242,12 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
   };
   // Which arrows point back is known only once the layers are: lay out, then again with those arrows turned.
   let pass = run(new Set());
-  const backwards = new Set(graph.edges.filter(edge => (rowsOf.has(edge.source) || rowsOf.has(edge.target)) && edge.source !== edge.target &&
+  const backwards = new Set(graph.edges.filter(edge => edge.source !== edge.target &&
     pass.positions.has(edge.source) && pass.positions.get(edge.target)!.x < pass.positions.get(edge.source)!.x).map(edge => edge.id));
   if (backwards.size) pass = run(backwards);
   const { result, positions, sides } = pass;
   const placed = new Map(graph.nodes.filter(node => positions.has(node.id)).map(node => [node.id, { ...node, ...positions.get(node.id)! }]));
-  const routes = routesOf(graph, result, placed, sides, (x, y) => ({ x, y }));
+  const routes = routesOf(graph, result, placed, sides, PORT_LEAD, (x, y) => ({ x, y }));
 
   // The cards without links: in rows below the flow, from its left edge.
   const loose = graph.nodes.filter(node => !linked.has(node.id));
@@ -201,7 +280,7 @@ export async function routeListFlow(graph: Graph): Promise<Pick<Flow, 'bends' | 
   const viz = await graphvizRuntime();
   const placed = new Map(graph.nodes.map(node => [node.id, { ...node, x: node.x ?? 0, y: node.y ?? 0 }]));
   // Graphviz measures up from the bottom; it keeps the positions it is given, moved as a whole.
-  const { nodes, dotEdges } = dotCards(graph, graph.nodes, node => ({ pos: `${node.x ?? 0},${-(node.y ?? 0)}` }));
+  const { nodes, dotEdges } = dotCards(graph, graph.nodes, 0, node => ({ pos: `${node.x ?? 0},${-(node.y ?? 0)}` }));
   const { edges, sides } = dotEdges(edge => {
     const source = placed.get(edge.source)!, target = placed.get(edge.target)!, across = target.x - source.x;
     const from: Side = across >= 0 ? 1 : -1;
@@ -217,5 +296,5 @@ export async function routeListFlow(graph: Graph): Promise<Pick<Flow, 'bends' | 
   const anchor = result.objects?.find(object => object.pos), given = anchor && graph.nodes[Number(anchor.name.slice(1))];
   if (!anchor || !given) throw new Error('Routing returned no card coordinates.');
   const [x, y] = anchor.pos!.split(',').map(Number), moved = { x: x - (given.x ?? 0), y: y + (given.y ?? 0) };
-  return { bends: new Map(), routes: routesOf(graph, result, placed, sides, (px, py) => ({ x: px - moved.x, y: moved.y - py })) };
+  return { bends: new Map(), routes: routesOf(graph, result, placed, sides, 0, (px, py) => ({ x: px - moved.x, y: moved.y - py })) };
 }

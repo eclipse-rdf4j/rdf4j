@@ -799,7 +799,7 @@ function routeAtPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, rou
     [-1, 1].some(side => { const port = rowPort(node, side, row); return Math.abs(port.x - point.x) <= 1.5 && Math.abs(port.y - point.y) <= 1.5; });
   if ((fromPort && !at(route.points[0], source, edge.sourceRow)) || (toPort && !at(route.points[route.points.length - 1], target, edge.targetRow))) return null;
   const points = route.points.map(point => ({ ...point }));
-  return { path: steppedPath(points), start: points[0], end: points[points.length - 1], control: polylineAt(points, 0.5).point, points };
+  return { path: steppedPath(points), start: points[0], end: points[points.length - 1], control: polylineAt(points, 0.5).point, points, ...(route.label && { label: { ...route.label } }) };
 }
 
 /** Whether the leg a-b passes through the inside of the card (touching its border does not count). */
@@ -895,13 +895,23 @@ export function collectionPortMarkers(edges: readonly GraphEdge[], curves: Reado
     markers.set(key, { ...row, ...point });
   };
   for (const edge of edges) {
-    if (!edge.sourceRow && !edge.targetRow) continue;
+    // The link of a mention is drawn only while its item is pointed at: its row has no standing port.
+    if ((!edge.sourceRow && !edge.targetRow) || edge.collection?.mention) continue;
     const curve = curves.get(edge.id);
     if (!curve) continue;
     if (edge.sourceRow) add(edge.sourceRow, curve.start);
     if (edge.targetRow) add(edge.targetRow, curve.end);
   }
   return markers;
+}
+
+/**
+ * Whether an edge is drawn at all. A list that only mentions an item (see `CollectionMembership.mention`) is joined
+ * to the item's card by a link that is drawn only while the item is pointed at or selected, as its row in the list or
+ * as its card: both carry the item's id. Like a name in a text, a mention is otherwise read, not followed.
+ */
+export function mentionShown(edge: GraphEdge, pointedAt: readonly (string | null | undefined)[], selected?: ReadonlySet<string>) {
+  return !edge.collection?.mention || pointedAt.includes(edge.target) || Boolean(selected?.has(edge.target));
 }
 
 export function edgeTouchesResource(edge: GraphEdge, id: string | null) {
@@ -920,7 +930,7 @@ export function edgeGeometry(
   const targetCenter = { x: target.x ?? 0, y: target.y ?? 0 };
   if (route && route.points.length >= 2 && source.id !== target.id && sameCentre(route.source, sourceCenter) && sameCentre(route.target, targetCenter)) {
     const points = route.points.map((point) => ({ ...point }));
-    return { path: steppedPath(points), start: points[0], control: polylineAt(points, 0.5).point, end: points[points.length - 1], points };
+    return { path: steppedPath(points), start: points[0], control: polylineAt(points, 0.5).point, end: points[points.length - 1], points, ...(route.label && { label: { ...route.label } }) };
   }
   if (source.id === target.id) {
     const { width, height } = graphNodeSize(source);
@@ -1565,7 +1575,8 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
           showAllEdgeLabels ||
           edgeTouchesResource(edge, activeNodeId) || (!activeNodeId && Boolean(listHeads?.has(edge.source) || listHeads?.has(edge.target))),
       )
-      .filter((edge) => edgeCurves.has(edge.id))
+      // The link from a row to the card of its item says nothing its row does not.
+      .filter((edge) => edgeCurves.has(edge.id) && !(edge.collection && (edge.sourceRow || edge.collection.mention)))
       .sort((left, right) => {
         const focused = (edge: GraphEdge) => Number(edgeTouchesResource(edge, activeNodeId));
         const focusDifference = focused(right) - focused(left);
@@ -1637,7 +1648,23 @@ export function placeEdgeLabels(graph: Graph, edgeCurves: Map<string, EdgeCurve>
           }
         | undefined;
 
-      progressCandidates.forEach((progress) => {
+      // Room the layout kept for this label beside its arrow: nothing else was placed there, so it is taken as it
+      // is unless a card or a label has come to stand in it since.
+      if (curve.label) {
+        const box = { ...curve.label, width: labelSize.width, height: labelSize.height }, bounds = boxBounds(box);
+        const taken = nodeIndex.search(bounds.minX - 14, bounds.minY - 14, bounds.maxX + 14, bounds.maxY + 14, candidates).some(index => boxIntersectionArea(box, nodeBoxes[index], 2) > 0) ||
+          labelIndex.search(bounds.minX - 12, bounds.minY - 12, bounds.maxX + 12, bounds.maxY + 12, candidates).some(index => boxIntersectionArea(box, acceptedBoxes[index], 2) > 0);
+        if (!taken) {
+          let anchor = curvePointAt(curve, 0.5), nearest = Number.POSITIVE_INFINITY;
+          for (let progress = 0.05; progress < 1; progress += 0.05) {
+            const point = curvePointAt(curve, progress), distance = Math.hypot(point.x - box.x, point.y - box.y);
+            if (distance < nearest) { nearest = distance; anchor = point; }
+          }
+          best = { score: 0, box, placement: { point: { ...curve.label }, anchor } };
+        }
+      }
+
+      if (!best) progressCandidates.forEach((progress) => {
         offsetCandidates.forEach((offset) => {
           const anchor = curvePointAt(curve, progress);
           const point = curveLabelPoint(curve, progress, offset);
