@@ -152,7 +152,7 @@ export function generatedFacetQuery(
         .filter((value): value is string => Boolean(value));
       if (needsAll(facetId, values)) {
         // Every type: "No type" next to a type, or a type that cannot be written, leaves nothing to match.
-        const each = typedTokens.map((token, position) =>
+        const each = typedTokens.map((token) =>
           `EXISTS { ${scoped(`?focus ${relation} ${token} .`, scope)} }`);
         lines.push(`  FILTER(${untypedSelected || typedTokens.length !== values.size ? "false" : each.join(" && ")})`);
         index += 1;

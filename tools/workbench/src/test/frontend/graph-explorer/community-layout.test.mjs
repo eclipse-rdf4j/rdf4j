@@ -14,7 +14,7 @@ import test from 'node:test';
 import {graphNodeSize} from '../../../main/frontend/graph-explorer/graph-geometry.ts';
 import {computeGraphLayout} from '../../../main/frontend/graph-explorer/graph-layout-engine.ts';
 import {graphCommunities} from '../../../main/frontend/graph-explorer/graph-communities.ts';
-import {clusterFaithfulness} from '../../../main/frontend/graph-explorer/graph-layout-faithfulness.ts';
+import {clusterFaithfulness} from './support/layout-faithfulness.ts';
 import {inferOrganizeBranches} from '../../../main/frontend/graph-explorer/graph-layout-ownership.ts';
 import * as lopsided from './fixtures/layout-lopsided-ownership.mjs';
 import {conferenceHub} from './fixtures/layout-shapes.mjs';

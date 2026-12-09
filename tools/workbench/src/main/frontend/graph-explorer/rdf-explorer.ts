@@ -31,7 +31,7 @@ import {
   labelComparator,
   humanizeIri,
   isHumanLabel,
-  LABEL_PROPERTIES,
+  
   DEFAULT_LABEL_PROPERTIES,
   RDFS_LABEL,
   looksLikeLabelProperty,

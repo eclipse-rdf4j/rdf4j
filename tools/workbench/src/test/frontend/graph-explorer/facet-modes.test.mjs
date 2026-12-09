@@ -15,10 +15,10 @@ import {
   facetCombinable,
   facetCounts,
   facetIndex,
-  facetModel,
   RANGE_VALUE,
   TYPE_FACET_ID,
 } from "../../../main/frontend/graph-explorer/graph-facets.ts";
+import { facetModel } from "./support/facet-model.mjs";
 import { NODE_KIND_FACET_ID } from "../../../main/frontend/graph-explorer/graph-filters.ts";
 import { UNTYPED_IRI_TYPE } from "../../../main/frontend/graph-explorer/graph-visuals.ts";
 import {

@@ -23,12 +23,9 @@ import type { EdgeRoute, Graph } from "./graph-types.ts";
  * detour around a card nobody can see looks like an arbitrary curve. A large graph (500+ drawn nodes) has straight
  * edges, as dots and as cards: routing its thousands of edges would cost seconds on every drag. Links to class hubs are
  * collapsed (`withCollapsedClassLinks`) and are not routed either.
+ *
+ * The answer: bends (lanes of parallel arrows) and routes (moved ends or detours) for the arrows the canvas draws.
  */
-export function routeDrawnEdges(graph: Graph, showValues: boolean) {
-  return routeDrawnGraph(graph, showValues).bends;
-}
-
-/** Bends (lanes of parallel arrows) and routes (moved ends or detours) for the arrows the canvas draws. */
 export function routeDrawnGraph(graph: Graph, showValues: boolean): { bends: Map<string, number>; routes: Map<string, EdgeRoute> } {
   const drawn = canvasGraph(graph, showValues);
   if (drawn.nodes.length >= LARGE_GRAPH_NODES) return { bends: new Map(), routes: new Map() };

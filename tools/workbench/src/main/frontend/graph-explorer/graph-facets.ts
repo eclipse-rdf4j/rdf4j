@@ -112,8 +112,6 @@ export type FacetIndexInput = {
   labelOf?: (id: string) => string | undefined;
 };
 
-export type FacetModelInput = FacetIndexInput & { selection: FacetSelection; modes?: FacetModes };
-
 export type FacetModel = {
   facets: Facet[];
   /** Nodes that match every filter (all nodes when nothing is selected). */
@@ -308,11 +306,6 @@ export function facetCounts(
       collator.compare(left.label, right.label),
   );
   return { facets, matches };
-}
-
-/** The filter model in one call (facetIndex, then facetCounts). */
-export function facetModel(input: FacetModelInput): FacetModel {
-  return facetCounts(facetIndex(input), input.selection, { modes: input.modes });
 }
 
 function valueEntry(index: FacetIndex, facetId: string, category: FacetCategory, id: string, count: number): FacetEntry {

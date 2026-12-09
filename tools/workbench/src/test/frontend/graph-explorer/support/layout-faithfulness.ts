@@ -16,7 +16,7 @@
  * Algorithms", PacificVis 2024). The clustering is agglomerative with average linkage, which follows the whitespace
  * between groups of very different sizes where k-means cuts a large group to even the sizes out.
  */
-import type {PointerPosition} from './graph-types.ts';
+import type {PointerPosition} from '../../../../main/frontend/graph-explorer/graph-types.ts';
 
 /**
  * The cluster (0 to `count` - 1) of every point: average-linkage agglomerative clustering, stopped at `count` clusters.

@@ -69,10 +69,6 @@ export function setNamespaces(list: ReadonlyArray<{ prefix?: string; name?: stri
   namespacesVersion++;
 }
 
-export function currentNamespacesVersion() {
-  return namespacesVersion;
-}
-
 export function compactTerm(value: string, limit = 26) {
   const key = limit === 26 ? value : `${limit}\u0000${value}`;
   const known = compactTerms.get(key);
@@ -137,14 +133,6 @@ export function findBindingValue(binding: Binding, aliases: string[]) {
   return undefined;
 }
 
-export function findLabel(binding: Binding, role: "source" | "predicate" | "target") {
-  const aliases = termAliases[role];
-  for (const alias of aliases) {
-    const candidate = findBindingValue(binding, [`${alias}Label`, `${alias}_label`, `${alias}Name`]);
-    if (candidate) return candidate.value;
-  }
-  return undefined;
-}
 
 /**
  * The aliases of a role that can match a column of these rows: an answer has the same few columns in every row, so
