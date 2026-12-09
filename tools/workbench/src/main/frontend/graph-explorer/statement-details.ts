@@ -51,13 +51,13 @@ export function statementAnnotationsQuery(statement: StatementTokens, scope: Gra
     `{ BIND("reification" AS ?kind)
  ${scoped(`?about <${RDF}subject> ${subject} ; <${RDF}predicate> ${predicate} ; <${RDF}object> ${object} .`, scope)}
  OPTIONAL { ${scoped(`?about ?property ?value .
- FILTER(?property NOT IN (<${RDF}subject>, <${RDF}predicate>, <${RDF}object>) && (?property != <${RDF}type> || ?value != <${RDF}Statement>))`, scope, "__annotationGraph")} } }`,
+ FILTER(?property NOT IN (<${RDF}subject>, <${RDF}predicate>, <${RDF}object>) && (?property != <${RDF}type> || ?value != <${RDF}Statement>))`, scope)} } }`,
   ];
   if (tripleTerms)
     branches.unshift(
       `{ BIND("reifier" AS ?kind)
  ${scoped(`?about <${RDF}reifies> ${tripleTerm} .`, scope)}
- OPTIONAL { ${scoped(`?about ?property ?value . FILTER(?property != <${RDF}reifies>)`, scope, "__annotationGraph")} } }`,
+ OPTIONAL { ${scoped(`?about ?property ?value . FILTER(?property != <${RDF}reifies>)`, scope)} } }`,
     );
   if (tripleTerms)
     branches.push(

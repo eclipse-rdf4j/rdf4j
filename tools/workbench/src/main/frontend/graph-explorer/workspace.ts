@@ -143,7 +143,7 @@ export type WorkspacePayload = {
   namedGroups: WorkspaceNamedGroup[];
   selectedNodeIds: string[];
   focusedNodeId: string | null;
-  /** The graph scope the graph was explored in: "default", "all" or a named graph's IRI. */
+  /** The graph scope the graph was explored in: "default" or a named graph's IRI. */
   scope?: string;
   savedAt: string | null;
   view?: WorkspaceViewState;
@@ -597,10 +597,14 @@ function parseWorkspaceObject(parsed: unknown, options: {repositoryReferences?: 
     nodeIds.has(nodeIdMap.get(payload.focusedNodeId) ?? payload.focusedNodeId)
       ? nodeIdMap.get(payload.focusedNodeId) ?? payload.focusedNodeId
       : null;
-  const scope =
-    payload?.scope === "default" || payload?.scope === "all" || (typeof payload?.scope === "string" && (SAFE_SCOPE_IRI.test(payload.scope) || (options.repositoryReferences && isQueryableResource(payload.scope))))
-      ? (payload.scope as string)
-      : undefined;
+  // "all": stored when there was a scope that asked the default graph and the named graphs both. That found nothing
+  // more than the default graph (which in an RDF4J store holds the named graphs' statements too): it opens on that.
+  const scope: string | undefined =
+    payload?.scope === "default" || payload?.scope === "all"
+      ? "default"
+      : typeof payload?.scope === "string" && (SAFE_SCOPE_IRI.test(payload.scope) || (options.repositoryReferences && isQueryableResource(payload.scope)))
+        ? payload.scope
+        : undefined;
   const savedAt =
     typeof payload?.savedAt === "string" && Number.isFinite(Date.parse(payload.savedAt))
       ? payload.savedAt

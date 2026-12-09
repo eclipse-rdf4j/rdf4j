@@ -48,9 +48,10 @@ async function settled(labels) {
 const askedFor = (query) => [...(query.match(/VALUES \?resource \{([^}]*)\}/)?.[1] ?? "").matchAll(/<([^>]+)>/g)].map((m) => m[1]);
 
 test("the value label query restricts each branch to the values and leaves the scope's statements alone", () => {
-  const query = valueLabelQuery([`${EX}acme`], [SKOS], "all");
-  assert.equal(query.match(/VALUES \?resource \{ <http:\/\/example\.org\/acme> \}/g)?.length, 4,
-    "direct and SKOS-XL branches, each in the default graph and in named graphs");
+  const query = valueLabelQuery([`${EX}acme`], [SKOS], "http://example.org/graph");
+  assert.equal(query.match(/GRAPH <http:\/\/example\.org\/graph> \{ VALUES \?resource \{ <http:\/\/example\.org\/acme> \}/g)?.length, 2,
+    "the direct and the SKOS-XL branch, each inside the graph");
+  assert.equal(valueLabelQuery([`${EX}acme`], [SKOS], "default").match(/VALUES \?resource \{ <http:\/\/example\.org\/acme> \}/g)?.length, 2);
   assert.match(query, /LIMIT 4096$/);
 });
 

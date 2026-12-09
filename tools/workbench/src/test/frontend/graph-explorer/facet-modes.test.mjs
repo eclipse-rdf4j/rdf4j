@@ -144,8 +144,8 @@ test("the server check asks once per value for an all filter and keeps the nodes
   assert.deepEqual(exactMatchQueries(ids, SPEAKS, { values: ["urn:en", "urn:nb"] }), [exactMatchQuery(ids, SPEAKS, { values: ["urn:en", "urn:nb"] })]);
   assert.deepEqual(exactMatchQueries(ids, SPEAKS, { values: ["urn:en"], mode: "all" }), [exactMatchQuery(ids, SPEAKS, { values: ["urn:en"] })]);
   assert.deepEqual(
-    exactMatchQueries(ids, SPEAKS, { values: ["urn:en", BLANK_VALUE_ID], mode: "all" }, "all"),
-    [exactMatchQuery(ids, SPEAKS, { values: ["urn:en"] }, "all"), exactMatchQuery(ids, SPEAKS, { values: [BLANK_VALUE_ID] }, "all")],
+    exactMatchQueries(ids, SPEAKS, { values: ["urn:en", BLANK_VALUE_ID], mode: "all" }, "urn:graph"),
+    [exactMatchQuery(ids, SPEAKS, { values: ["urn:en"] }, "urn:graph"), exactMatchQuery(ids, SPEAKS, { values: [BLANK_VALUE_ID] }, "urn:graph")],
   );
   const range = { range: { kind: "number", from: "1", to: "2" } };
   assert.deepEqual(exactMatchQueries(ids, AGE, range), [exactMatchQuery(ids, AGE, range)]);
@@ -165,10 +165,11 @@ test("the generated query asks for every value of an all filter, each on its own
     "one value is the same either way");
 });
 
-test("an all filter on every graph lets each value come from its own graph", () => {
-  const both = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]), { wikidata: false, scope: "all", modes: all(SPEAKS) });
-  assert.match(both, /GRAPH \?__facet0_0 \{ \?focus <urn:speaks> <urn:en> \. \}/);
-  assert.match(both, /GRAPH \?__facet0_1 \{ \?focus <urn:speaks> <urn:nb> \. \}/);
+test("an all filter in one named graph asks for each value in that graph", () => {
+  const both = generatedFacetQuery(new Map([[SPEAKS, new Set(["urn:en", "urn:nb"])]]), { wikidata: false, scope: "urn:graph", modes: all(SPEAKS) });
+  assert.match(both, /GRAPH <urn:graph> \{ \?focus <urn:speaks> <urn:en> \. \}/);
+  assert.match(both, /GRAPH <urn:graph> \{ \?focus <urn:speaks> <urn:nb> \. \}/);
+  assert.doesNotMatch(both, /GRAPH \?/);
 });
 
 test("merged values of an all filter become conditions instead of being left out", () => {

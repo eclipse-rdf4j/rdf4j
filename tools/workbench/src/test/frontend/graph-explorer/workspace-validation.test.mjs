@@ -323,17 +323,16 @@ test("filter accordions use the React-supported details open prop", async () => 
   assert.doesNotMatch(source, /<details[\s\S]{0,500}defaultOpen=/);
 });
 
-test("a new exploration covers the default graph and all named graphs", async () => {
-  // Data in named graphs is as much part of a repository as what is in its default graph; an exploration that left it
-  // out unless asked would show a repository that keeps everything in named graphs as empty.
+test("a new exploration covers the default graph and all named graphs, and that is one scope", async () => {
+  // In an RDF4J store the default graph holds the statements of the named graphs too: the scope a new exploration
+  // starts on says so, and there is no second scope that asks the named graphs again.
   const { INITIAL_GRAPH_SCOPE } = await import("../../../main/frontend/graph-explorer/rdf-vocabulary.ts");
-  assert.equal(INITIAL_GRAPH_SCOPE, "all");
+  assert.equal(INITIAL_GRAPH_SCOPE, "default");
   const app = await readFile(new URL("../../../main/frontend/graph-explorer/GraphExplorerApp.tsx", import.meta.url), "utf8");
   assert.match(app, /const \[graphScope, setGraphScope\] = useState<GraphScope>\(INITIAL_GRAPH_SCOPE\)/);
-  // The choice that is made for the user is the first one offered.
   const preferences = await readFile(new URL("../../../main/frontend/graph-explorer/label-preferences.tsx", import.meta.url), "utf8");
-  const offered = [...preferences.matchAll(/<option value="(default|all|named)">/g)].map(match => match[1]);
-  assert.deepEqual(offered, ["all", "default", "named"]);
+  const offered = [...preferences.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)].map(match => [match[1], match[2]]);
+  assert.deepEqual(offered, [["default", "Default graph and all named graphs"], ["named", "One named graph…"]]);
 });
 
 test("workspace restore enforces its size limit in UTF-8 bytes", () => {
@@ -354,7 +353,9 @@ test("the graph scope is kept with the graph; one that is not a scope is dropped
       scope,
     });
   assert.equal(parseWorkspacePayload(payload("urn:ex:graph")).scope, "urn:ex:graph");
-  assert.equal(parseWorkspacePayload(payload("all")).scope, "all");
+  // Stored when there was a scope that asked the default graph and the named graphs: the default graph holds both.
+  assert.equal(parseWorkspacePayload(payload("all")).scope, "default");
+  assert.equal(parseWorkspacePayload(payload("default")).scope, "default");
   assert.equal(parseWorkspacePayload(payload("urn:bad> } INSERT")).scope, undefined);
   assert.equal(parseWorkspacePayload(payload(undefined)).scope, undefined);
 });

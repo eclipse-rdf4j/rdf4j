@@ -194,21 +194,17 @@ class GraphExplorerFacetRegressionTest {
 	}
 
 	@Test
-	void aFilterSetToAllFindsEachValueInItsOwnGraph() throws Exception {
+	void aFilterSetToAllFindsValuesThatDifferentNamedGraphsHold() throws Exception {
+		// The default graph of a query holds the statements of every named graph: a node whose two values are in two
+		// graphs has both.
 		connection.add(iri("urn:d"), iri("urn:color"), iri("urn:red"), iri("urn:g1"));
 		connection.add(iri("urn:d"), iri("urn:color"), iri("urn:blue"), iri("urn:g2"));
 		connection.add(iri("urn:b"), iri("urn:color"), iri("urn:red"), iri("urn:g1"));
-		SimpleDataset dataset = new SimpleDataset();
-		dataset.addDefaultGraph(RDF4J.NIL);
-		dataset.addNamedGraph(iri("urn:g1"));
-		dataset.addNamedGraph(iri("urn:g2"));
-		// The implicit union default graph must not hide a shared graph variable between the two values.
-		assertThat(rows("SELECT * WHERE { ?s ?p ?o }", dataset)).isEmpty();
-		String query = generated(Map.of("action", "facet", "scope", "all", "selection",
+		String query = generated(Map.of("action", "facet", "scope", "default", "selection",
 				List.of(List.of("urn:color", List.of("urn:red", "urn:blue"))), "modes",
 				List.of(List.of("urn:color", "all"))));
 		Set<String> found = new HashSet<>();
-		for (BindingSet row : rows(query, dataset)) {
+		for (BindingSet row : rows(query)) {
 			found.add(text(row, "source") + " " + text(row, "predicate") + " " + text(row, "target"));
 		}
 		assertThat(found).containsExactlyInAnyOrder("urn:d urn:color urn:red", "urn:d urn:color urn:blue");
@@ -241,16 +237,16 @@ class GraphExplorerFacetRegressionTest {
 	}
 
 	@Test
-	void allGraphAnnotationsRetainExplicitUnionDatasetSemantics() throws Exception {
+	void defaultGraphAnnotationsCoverEveryNamedGraph() throws Exception {
 		annotationData(iri("urn:g"), iri("urn:other"));
-		assertThat(annotations("all", true)).contains("reifier urn:claim urn:confidence selected",
+		assertThat(annotations("default", true)).contains("reifier urn:claim urn:confidence selected",
 				"reifier urn:claim urn:confidence outside", "reification urn:classic urn:confidence outside",
 				"reference urn:reference urn:believes -");
 	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })
-	void allGraphAnnotationScansAreIndependentWithAnExplicitEmptyDefaultDataset(boolean tripleTerms) throws Exception {
+	void namedGraphAnnotationsStayInTheirGraphWithAnExplicitDataset(boolean tripleTerms) throws Exception {
 		annotationData(iri("urn:g"), iri("urn:other"));
 		Value triple = vf.createTripleTerm(iri("urn:a"), iri("urn:p"), iri("urn:b"));
 		connection.add(iri("urn:absentReifier"), RDF.REIFIES, triple, iri("urn:g"));
@@ -261,23 +257,7 @@ class GraphExplorerFacetRegressionTest {
 		dataset.addDefaultGraph(RDF4J.NIL);
 		dataset.addNamedGraph(iri("urn:g"));
 		dataset.addNamedGraph(iri("urn:other"));
-		// The implicit union default graph must not hide accidental joins on the internal named-graph variable.
 		assertThat(rows("SELECT * WHERE { ?s ?p ?o }", dataset)).isEmpty();
-		List<String> expected = new ArrayList<>(List.of(
-				"reification urn:classic urn:confidence selected",
-				"reification urn:classic urn:confidence outside",
-				"reification urn:empty urn:confidence outside",
-				"reification urn:absentClassic - -"));
-		if (tripleTerms) {
-			expected.addAll(List.of(
-					"reifier urn:claim urn:confidence selected",
-					"reifier urn:claim urn:confidence outside",
-					"reifier urn:bare urn:confidence outside",
-					"reifier urn:absentReifier - -",
-					"reference urn:reference urn:believes -",
-					"reference urn:outsideReference urn:believes -"));
-		}
-		assertThat(annotations("all", tripleTerms, dataset)).containsExactlyInAnyOrderElementsOf(expected);
 		List<String> named = annotations("urn:g", tripleTerms, dataset);
 		assertThat(named).noneMatch(row -> row.contains("outside"));
 		assertThat(named).contains("reification urn:classic urn:confidence selected", "reification urn:empty - -",
@@ -296,14 +276,15 @@ class GraphExplorerFacetRegressionTest {
 	}
 
 	@Test
-	void repositoryValuesComeForEverySourceOnceEvenInEveryGraph() throws Exception {
-		// The Filters panel asks for every drawn node's statements (repository-facets.ts); in the "all" scope a
-		// statement that is in the default graph and a named graph comes once.
+	void repositoryValuesComeForEverySourceOnceFromANamedGraphToo() throws Exception {
+		// The Filters panel asks for every drawn node's statements (repository-facets.ts); the default graph holds
+		// those of a named graph too, each once.
 		List<String> sources = IntStream.range(0, 241).mapToObj(index -> "urn:source:" + index).toList();
 		for (String source : sources) {
 			connection.add(iri(source), iri("urn:rating"), vf.createLiteral("shared"), iri("urn:g"));
 		}
-		assertThat(rows(generated(Map.of("action", "statements", "sources", sources, "scope", "all")))).hasSize(241);
+		assertThat(rows(generated(Map.of("action", "statements", "sources", sources, "scope", "default"))))
+				.hasSize(241);
 		assertThat(rows(generated(Map.of("action", "statements", "sources", sources, "scope", "urn:g")))).hasSize(241);
 		assertThat(rows(generated(Map.of("action", "statements", "sources", sources, "scope", "urn:other")))).isEmpty();
 	}
@@ -320,7 +301,7 @@ class GraphExplorerFacetRegressionTest {
 		connection.add(iri("urn:shared"), RDFS.LABEL, vf.createLiteral("Aardvark outside", "nb"), iri("urn:other"));
 		assertThat(rows(exact(sources, "urn:shared", "urn:g"))).hasSize(241);
 		assertThat(rows(exact(sources, "urn:outside", "urn:g"))).isEmpty();
-		assertThat(rows(exact(sources, "urn:outside", "all"))).hasSize(1);
+		assertThat(rows(exact(sources, "urn:outside", "default"))).hasSize(1);
 		Set<String> labels = new HashSet<>();
 		for (BindingSet row : rows(generated(Map.of("action", "value-labels", "values", List.of("urn:shared"), "scope",
 				"urn:g")))) {
