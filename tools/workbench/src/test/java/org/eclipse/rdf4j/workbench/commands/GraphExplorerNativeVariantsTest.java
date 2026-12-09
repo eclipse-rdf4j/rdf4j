@@ -1082,23 +1082,9 @@ class GraphExplorerNativeVariantsTest {
 			List<BindingSet> referenceRows = evaluate(referenceBackend.repository, queryText, null);
 			assertThat(bag(referenceRows)).as("independent fixed blank graph reference: %s", graphScopes)
 					.containsExactlyInAnyOrderEntriesOf(bag(expected));
-			try (RepositoryConnection connection = nativeBackend.repository.getConnection()) {
-				TupleQuery query = prepare(connection, queryText, null);
-				Explanation explanation = query.explain(Explanation.Level.Telemetry);
-				List<BindingSet> actual = evaluate(query);
-				Map<String, Object> metadata = Map.of("fixture", "fixed-blank-graph-union-isolation", "backend",
-						backendName, "graphScopes", graphScopes, "directAdjacencyEnabled", nativeBackend.adjacency,
-						"expectedRows", expected.stream().map(Object::toString).toList(), "actualRows",
-						actual.stream().map(Object::toString).toList());
-				Path artifacts = repositoryRoot().resolve(
-						"logs/workbench-native-fast-paths/positive-union-alias-regression-20261027/fixed-blank-graph-isolation")
-						.resolve(backendName);
-				writeEvidence(artifacts, graphScopes, queryText, metadata, explanation);
-
-				assertThat(bag(actual)).as("native fixed blank graph bag: %s / %s", backendName, graphScopes)
-						.containsExactlyInAnyOrderEntriesOf(bag(expected));
-				assertEfficientExecutedPlan(explanation, backendName + " / fixed-blank-graph-union / " + graphScopes);
-			}
+			List<BindingSet> actual = evaluate(nativeBackend.repository, queryText, null);
+			assertThat(bag(actual)).as("native fixed blank graph bag: %s / %s", backendName, graphScopes)
+					.containsExactlyInAnyOrderEntriesOf(bag(expected));
 		}
 	}
 

@@ -41,7 +41,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	private final long baseRevision;
 	private final LmdbAdjacencyArenaCatalog arenaCatalog;
 	private final LmdbAdjacencyPredicateCatalog predicateCatalog;
-	private final LmdbAdjacencyContextCatalog contextCatalog;
+	private final LmdbAdjacencyContextCatalog contextCatalog; // owning; suffix overlays may retain copied extensions
 	private final LmdbAdjacencyCoverage coverage;
 	private final ImmutablePagedQuadCsfIndex csfBase; // non-owning; retained by arenaCatalog
 	private final LmdbNodePredicateIndex nodePredicateIndex; // owning, FULL bases only
@@ -120,6 +120,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 		for (Charge charge : ownedNativeCharges) {
 			bytes = saturatingAdd(bytes, charge.bytes());
 		}
+		bytes = saturatingAdd(bytes, contextCatalog.ownedBytes());
 		bytes = saturatingAdd(bytes, metadataCharge.bytes());
 		if (nodePredicateIndex != null) {
 			bytes = saturatingAdd(bytes, nodePredicateIndex.nativeBytes());
@@ -516,6 +517,7 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 				nodePredicateIndex.close();
 			}
 			arenaCatalog.close();
+			contextCatalog.release();
 			sharedBaseCharge.close();
 			for (Charge nativeCharge : ownedNativeCharges) {
 				nativeCharge.close();

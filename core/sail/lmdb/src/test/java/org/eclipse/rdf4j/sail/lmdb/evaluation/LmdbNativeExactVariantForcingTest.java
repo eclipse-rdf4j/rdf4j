@@ -32,6 +32,23 @@ class LmdbNativeExactVariantForcingTest {
 	}
 
 	@Test
+	void advertisesOnlyTheExactPackedFtreeChoices() {
+		List<String> advertised = LmdbNativeForceableStrategies.list()
+				.stream()
+				.map(LmdbNativeForceableStrategies.Strategy::name)
+				.filter(name -> name.startsWith("packedFtree"))
+				.toList();
+
+		assertThat(advertised).containsExactly("packedFtree(serial)", "packedFtree(parallel)",
+				"packedFtreeAggregate(serial)", "packedFtreeAggregate(parallel)");
+		assertThat(advertised).allMatch(LmdbNativeForceableStrategies::isForceable);
+		assertThat(advertised)
+				.allSatisfy(name -> assertThat(LmdbNativeForceableStrategies.describe(name)).isNotBlank());
+		assertThat(LmdbNativeForceableStrategies.isForceable("packedFtree")).isTrue();
+		assertThat(LmdbNativeForceableStrategies.isForceable("packedFtreeAggregate")).isTrue();
+	}
+
+	@Test
 	void admissionRecognizesTheFamilyOfAnExactVariantRequest() {
 		assertThat(LmdbNativeForceableStrategies.forces("packedFtree(parallel),nestedLoop", "packedFtree"))
 				.isTrue();

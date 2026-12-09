@@ -582,11 +582,14 @@ final class DrainGuardPlan implements SlotPlan {
 
 	void drain(RowState row) throws IOException {
 		int mark = row.mark();
+		NativeRowDemand previousDemand = row.demand;
+		row.demand = NativeRowDemand.ALL;
 		try (RowCursor cursor = drained.open(row)) {
 			while (row.advance(cursor)) {
 				// discard: only effects (query-fatal errors) matter
 			}
 		} finally {
+			row.demand = previousDemand;
 			row.rollback(mark);
 		}
 	}

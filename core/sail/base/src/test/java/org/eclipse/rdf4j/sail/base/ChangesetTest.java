@@ -257,6 +257,67 @@ public class ChangesetTest {
 	}
 
 	@Test
+	void validationHistoryDiscardsOnlyCertifiedVisiblePublications() {
+		IRI early = vf.createIRI("urn:early");
+		IRI late = vf.createIRI("urn:late");
+		IRI unknown = vf.createIRI("urn:unknown");
+		try (Changeset prefix = getChangeset();
+				Changeset suffix = getChangeset();
+				Changeset unversioned = getChangeset();
+				Changeset history = getChangeset();
+				Changeset validator = getChangeset()) {
+			prefix.approve(vf.createStatement(early, RDF.TYPE, RDFS.RESOURCE));
+			suffix.approve(vf.createStatement(late, RDF.TYPE, RDFS.RESOURCE));
+			unversioned.approve(vf.createStatement(unknown, RDF.TYPE, RDFS.RESOURCE));
+			history.prepend(prefix, 2);
+			history.prepend(suffix, 4);
+			history.prepend(unversioned);
+			history.copyHistoryTo(validator);
+
+			history.discardHistoryThrough(2);
+			validator.discardHistoryThrough(2);
+			assertFalse(prefix.isRetained());
+			assertTrue(suffix.isRetained());
+			assertTrue(unversioned.isRetained());
+			validator.observe(early, RDF.TYPE, null);
+			validator.prepare();
+			validator.observe(late, RDF.TYPE, null);
+			assertThrows(SailConflictException.class, validator::prepare);
+
+			// A cancelled staged publication must disappear from both the history owner and its validator.
+			history.removePrepend(suffix);
+			validator.removePrepend(suffix);
+			assertFalse(suffix.isRetained());
+			validator.prepare();
+			validator.observe(unknown, RDF.TYPE, null);
+			assertThrows(SailConflictException.class, validator::prepare);
+		}
+	}
+
+	@Test
+	void validationHistoryRetainsStatementChangesButNotObservationsOrNamespaces() {
+		try (Changeset observation = getChangeset();
+				Changeset namespace = getChangeset();
+				Changeset clear = getChangeset();
+				Changeset validator = getChangeset()) {
+			observation.observe(null, RDF.TYPE, null);
+			namespace.setNamespace("ex", "urn:example:");
+			clear.clear();
+			validator.prepend(observation);
+			validator.prepend(namespace);
+			validator.prepend(clear);
+			assertFalse(observation.isRetained());
+			assertFalse(namespace.isRetained());
+			assertTrue(clear.isRetained());
+			validator.observe(null, RDF.TYPE, null);
+			assertThrows(SailConflictException.class, validator::prepare);
+			validator.discardHistoryThrough(Long.MAX_VALUE);
+			assertFalse(clear.isRetained());
+			validator.prepare();
+		}
+	}
+
+	@Test
 	void compactApprovalsPreserveSetSinkBatchAndContexts() {
 		Changeset source = getChangeset();
 		Set<Statement> statements = new LinkedHashSet<>();

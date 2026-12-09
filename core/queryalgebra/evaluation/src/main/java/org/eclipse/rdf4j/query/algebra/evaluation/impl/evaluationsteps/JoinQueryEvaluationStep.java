@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.PreparedRest
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionBindJoinIteration;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionCompiler;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionJoinCost;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionModifierRules;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionPlanProvider;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.restrictions.RestrictionResultCache;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.HashJoinIteration;
@@ -67,6 +68,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.iterator.PathIteration.Prepare
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.GraphFrameMapping;
 import org.eclipse.rdf4j.query.algebra.evaluation.iterator.ScopedLeftJoinIterator.ParameterizedArm;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.ScopeJoinOrdering;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.helpers.QueryAlgebraBindingAnalysis;
 import org.eclipse.rdf4j.query.algebra.helpers.TupleExprs;
@@ -135,12 +138,13 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 				&& (!nullableGraphKey || independent);
 		boolean requireRestriction = strategy.getQueryExecutionPolicy()
 				.graphJoinOptimization() == GraphJoinOptimization.REQUIRE_RESTRICTED;
-		GraphProbe candidate = null;
+		RestrictionProbe candidate = null;
 		if (restrictionEnabled) {
-			candidate = selectGraphProbe(join, leftRaw, rightRaw, independent, rightDiscardable, statistics,
-					bindingAnalysis);
+			candidate = selectRestrictionProbe(join, leftRaw, rightRaw, independent, rightDiscardable, statistics,
+					bindingAnalysis, requireRestriction, strategy,
+					AdaptiveFilterEvaluationStep.includesScopeRestrictionRegion(context));
 			if (candidate != null) {
-				candidate.cost().explain(join);
+				candidate.cost().explain(join, candidate.graph());
 			}
 		}
 		if (rightFrames.length > 0 || leftFrames.length > 0) {
@@ -167,26 +171,43 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 					(Service) join.getRightArg(), bindings,
 					strategy, rightPrepared, context.getBlankNodeAllocationScope());
 			join.setAlgorithm(ServiceJoinIterator.class.getSimpleName());
-		} else if (candidate != null && (candidate.cost().preferProbes() || requireRestriction)) {
+		} else if (candidate != null && (candidate.cost().preferProbes() || requireRestriction && candidate.graph())) {
 			boolean reversed = candidate.reversed();
 			RestrictionJoinCost cost = candidate.cost();
 			QueryEvaluationStep outer = reversed
 					? JoinMetricsTracking.wrapLeftInput(rightRaw, join, join.getRightArg(),
 							runtimeTelemetryTrackingActive)
 					: leftPrepared;
-			TupleExpr originalGraphOperand = reversed ? join.getLeftArg() : join.getRightArg();
+			TupleExpr receiver = reversed ? join.getLeftArg() : join.getRightArg();
 			PreparedRestrictionPlan probePlan = RestrictionCompiler.decoratePlan(candidate.plan(),
-					step -> JoinMetricsTracking.wrapRightInput(step, join, originalGraphOperand,
+					step -> JoinMetricsTracking.wrapRightInput(step, join, receiver,
 							runtimeTelemetryTrackingActive));
+			boolean graphProbe = candidate.graph();
 			eval = bindings -> {
-				var invocation = probePlan.open(bindings, InvocationOwner.forExecution(context));
+				if (!independent && bindings != EmptyBindingSet.getInstance()) {
+					// The dependent right operand receives the row emitted by the left. A projection may have
+					// removed a caller-only binding from that row. Opening the receiver or reversed driver on
+					// the entry frame would restore the removed binding. Internal null slots count here too.
+					if (requireRestriction && graphProbe) {
+						throw new QueryEvaluationException("Required GRAPH restriction could not be certified");
+					}
+					join.setStringMetricActual(graphProbe ? "graphRestrictionRefusal" : "scopeRestrictionRefusal",
+							"dependent-input");
+					return JoinIterator.getInstance(leftPrepared, rightPrepared, bindings);
+				}
+				var invocation = probePlan.open(bindings, InvocationOwner.forInnerJoin(context));
 				return new RestrictionBindJoinIteration(() -> outer.evaluate(bindings),
 						cost.cacheResults() ? new RestrictionResultCache(invocation, capturer, join) : invocation,
 						probePlan.layout().unrestricted(), context, capturer, reversed);
 			};
 			join.setAlgorithm(RestrictionBindJoinIteration.class.getSimpleName());
-			join.setStringMetricPlanned("graphRestrictionCertificate", probePlan.blueprint().certificate());
-			join.setStringMetricPlanned("graphRestrictionOrientation", reversed ? "graph-left" : "graph-right");
+			if (candidate.graph()) {
+				join.setStringMetricPlanned("graphRestrictionCertificate", probePlan.blueprint().certificate());
+				join.setStringMetricPlanned("graphRestrictionOrientation", reversed ? "graph-left" : "graph-right");
+			} else {
+				join.setStringMetricPlanned("scopeRestrictionCertificate", probePlan.blueprint().certificate());
+				join.setStringMetricPlanned("scopeRestrictionReceiver", reversed ? "left" : "right");
+			}
 		} else if (restrictionEnabled && requireRestriction
 				&& (requestsGraphProbe(join.getLeftArg(), join.getRightArg())
 						|| requestsGraphProbe(join.getRightArg(), join.getLeftArg()))) {
@@ -287,7 +308,8 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		return restrictionPlan;
 	}
 
-	private record GraphProbe(PreparedRestrictionPlan plan, RestrictionJoinCost cost, boolean reversed) {
+	private record RestrictionProbe(PreparedRestrictionPlan plan, RestrictionJoinCost cost, boolean reversed,
+			boolean graph) {
 	}
 
 	private static boolean requestsGraphProbe(TupleExpr operand, TupleExpr sibling) {
@@ -295,27 +317,42 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 				&& !Collections.disjoint(sibling.getBindingNames(), RestrictionCompiler.potentialGraphSeeks(graph));
 	}
 
-	private static GraphProbe selectGraphProbe(Join join, QueryEvaluationStep leftStep,
+	private static RestrictionProbe selectRestrictionProbe(Join join, QueryEvaluationStep leftStep,
 			QueryEvaluationStep rightStep, boolean originallyIndependent, boolean rightDiscardable,
-			EvaluationStatistics statistics, QueryAlgebraBindingAnalysis bindingAnalysis) {
+			EvaluationStatistics statistics, QueryAlgebraBindingAnalysis bindingAnalysis, boolean requireGraph,
+			EvaluationStrategy strategy, boolean scopeRegion) {
 		if (!rightDiscardable) {
 			return null;
 		}
 		TupleExpr left = join.getLeftArg();
 		TupleExpr right = join.getRightArg();
-		GraphProbe direct = originallyIndependent
-				? graphProbe(left, right, rightStep, statistics, bindingAnalysis, false)
+		Set<String> rightKeys = ScopeChangeOptimizer.restrictionSeekNames(right, strategy);
+		boolean canRestrictRight = !rightKeys.isEmpty()
+				&& QueryEvaluationUtility.permitsBindingInjection(right, left.getBindingNames());
+		RestrictionProbe direct = originallyIndependent || canRestrictRight
+				? restrictionProbe(left, right, rightStep, statistics, bindingAnalysis, false, rightKeys)
 				: null;
-		if (join.isMergeJoin() || OrderedEvaluation.isRequired(join) || !TupleExprs.containsGraphBoundary(left)
+		// Reversing this edge would rerun an already costed prefix for every row produced by its last operand.
+		// An independent right input can still use its ordinary hash join if the prepared direct probe loses.
+		if (scopeRegion && !requireGraph && ScopeJoinOrdering.hasPlannedDirection(join)) {
+			return direct;
+		}
+		Set<String> leftKeys = ScopeChangeOptimizer.restrictionSeekNames(left, strategy);
+		if (join.isMergeJoin() || OrderedEvaluation.isRequired(join)
+				|| !TupleExprs.containsGraphBoundary(left) && leftKeys.isEmpty()
 				|| !QueryEvaluationUtility.canDiscardWithoutEvaluation(left)
 				|| !RestrictionCompiler.movable(right)
 				|| !originallyIndependent && (RestrictionPlanProvider.find(rightStep) == null
 						|| !QueryEvaluationUtility.permitsBindingInjection(right, left.getBindingNames()))) {
 			return direct;
 		}
-		// The original GRAPH-left operand already sees only the join-entry input. Reverse the physical loop only
-		// when its sibling also has an independent contract, or injecting GRAPH output is equivalent to compatibility.
-		GraphProbe reversed = graphProbe(right, left, leftStep, statistics, bindingAnalysis, true);
+		// The original left operand sees only the join-entry input. Reversal also requires the sibling to be
+		// independent or to yield the same rows when joined by compatibility.
+		RestrictionProbe reversed = restrictionProbe(right, left, leftStep, statistics, bindingAnalysis, true,
+				leftKeys);
+		if (requireGraph && direct != null && reversed != null && direct.graph() != reversed.graph()) {
+			return direct.graph() ? direct : reversed;
+		}
 		if (direct == null || reversed != null && reversed.cost().preferProbes()
 				&& (!direct.cost().preferProbes() || reversed.cost().fullProbeWork() < direct.cost().fullProbeWork())) {
 			return reversed;
@@ -323,17 +360,24 @@ public class JoinQueryEvaluationStep implements QueryEvaluationStep, Restriction
 		return direct;
 	}
 
-	private static GraphProbe graphProbe(TupleExpr outer, TupleExpr inner, QueryEvaluationStep innerStep,
-			EvaluationStatistics statistics, QueryAlgebraBindingAnalysis bindingAnalysis, boolean reversed) {
-		if (!TupleExprs.containsGraphBoundary(inner)) {
-			return null;
-		}
+	private static RestrictionProbe restrictionProbe(TupleExpr outer, TupleExpr inner, QueryEvaluationStep innerStep,
+			EvaluationStatistics statistics, QueryAlgebraBindingAnalysis bindingAnalysis, boolean reversed,
+			Set<String> keys) {
 		PreparedRestrictionPlan plan = RestrictionPlanProvider.find(innerStep);
 		if (plan == null || Collections.disjoint(outer.getBindingNames(), plan.seekNames())) {
 			return null;
 		}
-		return new GraphProbe(plan, RestrictionJoinCost.estimate(outer, inner, plan, statistics, bindingAnalysis),
-				reversed);
+		boolean graph = TupleExprs.containsGraphBoundary(inner);
+		if (!graph) {
+			if (keys.isEmpty() || !RestrictionModifierRules.hasStableBagConsumers(inner)
+					|| keys.stream()
+							.noneMatch(
+									key -> plan.seekNames().contains(key) && outer.getBindingNames().contains(key))) {
+				return null;
+			}
+		}
+		return new RestrictionProbe(plan, RestrictionJoinCost.estimate(outer, inner, plan, statistics, bindingAnalysis),
+				reversed, graph);
 	}
 
 	/**

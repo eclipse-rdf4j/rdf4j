@@ -66,6 +66,16 @@ public interface QueryEvaluationContext {
 		return null;
 	}
 
+	/** Carries an invocation's catalog through nested GRAPH evaluation contexts. */
+	@InternalUseOnly
+	interface GraphCatalog {
+	}
+
+	@InternalUseOnly
+	default GraphCatalog getGraphCatalog() {
+		return null;
+	}
+
 	/**
 	 * Variables eligible for term semantics during path evaluation. Includes certified physical path parameters and the
 	 * captures supported by legacy EXISTS evaluation.
@@ -326,6 +336,16 @@ public interface QueryEvaluationContext {
 	@InternalUseOnly
 	default boolean allowsDirectVariableReads() {
 		return getClass() == Minimal.class || this instanceof Minimal && Minimal.INHERITS_DIRECT_READS.get(getClass());
+	}
+
+	/**
+	 * Certifies that GRAPH evaluation can speculatively evaluate a body and move compatible binding writes into its
+	 * input. Binding accessors, row construction, and binding writes must have their standard mapping semantics without
+	 * observable callbacks tied to the original operator, order, or number of invocations.
+	 */
+	@InternalUseOnly
+	default boolean allowsGraphBodySpeculation() {
+		return getClass() == Minimal.class;
 	}
 
 	/**

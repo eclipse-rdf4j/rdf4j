@@ -68,6 +68,11 @@ final class NativeBatch {
 		return Math.max(1, Math.min(MAX_ROWS, configured));
 	}
 
+	static int rowsForDemand(NativeRowDemand demand) {
+		int capacity = configuredRows();
+		return demand.bounded() ? (int) Math.max(1L, Math.min(capacity, demand.rows())) : capacity;
+	}
+
 	void clear() {
 		rowCount = 0;
 		selectedCount = 0;

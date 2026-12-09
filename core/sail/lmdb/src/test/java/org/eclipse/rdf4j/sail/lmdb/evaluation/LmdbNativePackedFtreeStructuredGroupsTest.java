@@ -99,6 +99,27 @@ class LmdbNativePackedFtreeStructuredGroupsTest {
 	}
 
 	@Test
+	void distinctExtremaEachObserveAcceptedTermsFromTheSameArgument() throws Exception {
+		TestGraph graph = new TestGraph();
+		graph.add(P1, 1, 10, 0);
+		graph.add(P1, 1, 10, 7);
+		graph.add(P1, 1, 11, 0);
+		graph.add(P2, 1, 5, 0);
+		int[] groupSlots = { 0 };
+		AggregateSpec[] aggregates = {
+				AggregateSpec.slot("distinctB", 1, true, AggKind.COUNT),
+				AggregateSpec.slot("minB", 1, true, AggKind.MIN),
+				AggregateSpec.slot("maxB", 1, true, AggKind.MAX) };
+
+		for (boolean structured : new boolean[] { false, true }) {
+			String result = collect(graph, groupSlots, aggregates, structured, null).get("[1]");
+			assertTrue(result.startsWith("COUNT:count=2;"), result);
+			assertTrue(result.contains("MIN:count=2:extreme=\"10\""), result);
+			assertTrue(result.contains("MAX:count=2:extreme=\"11\""), result);
+		}
+	}
+
+	@Test
 	void groupByLeafMergesTheSameValueAcrossParents() throws Exception {
 		TestGraph graph = new TestGraph();
 		graph.add(P1, 1, 10, 0);

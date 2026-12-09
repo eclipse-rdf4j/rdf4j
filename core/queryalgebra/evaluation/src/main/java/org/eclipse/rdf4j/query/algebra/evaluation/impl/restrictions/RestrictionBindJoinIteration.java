@@ -25,10 +25,14 @@ import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryResults;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryValueEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.ValueExprEvaluationException;
+import org.eclipse.rdf4j.query.algebra.evaluation.impl.GraphFrameBindings;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ExternalValuePreparation;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.impl.RemoteBNode;
+
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 
 /** One probe at a time over the original independent right invocation. */
 @InternalUseOnly
@@ -47,6 +51,7 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 	private final Function<Value, Value> capturer;
 	private final QueryValueEvaluationStep condition;
 	private final Set<String> minusNames;
+	private final Cache<RestrictionFrame, Boolean> minusWitnesses;
 	private final Mode mode;
 	private final boolean ownsRight;
 	private final boolean reversed;
@@ -59,13 +64,13 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 	public RestrictionBindJoinIteration(Supplier<CloseableIteration<BindingSet>> openLeft,
 			RestrictedInvocation right, RestrictionFrame rightSeed, QueryEvaluationContext context,
 			Function<Value, Value> capturer, boolean reversed) {
-		this(openLeft, right, rightSeed, context, capturer, Mode.INNER, null, Set.of(), true, reversed);
+		this(openLeft, right, rightSeed, context, capturer, Mode.INNER, null, Set.of(), true, reversed, false);
 	}
 
 	RestrictionBindJoinIteration(Supplier<CloseableIteration<BindingSet>> openLeft,
 			RestrictedInvocation right, RestrictionFrame rightSeed, QueryEvaluationContext context,
 			Function<Value, Value> capturer, Mode mode, QueryValueEvaluationStep condition, Set<String> minusNames,
-			boolean ownsRight, boolean reversed) {
+			boolean ownsRight, boolean reversed, boolean cacheMinusDecisions) {
 		this.openLeft = openLeft;
 		this.right = right;
 		this.rightSeed = rightSeed;
@@ -76,6 +81,22 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 		this.minusNames = minusNames;
 		this.ownsRight = ownsRight;
 		this.reversed = reversed;
+		// A MINUS decision depends on the complete original comparison domain, including which keys are absent.
+		this.minusWitnesses = mode == Mode.MINUS && cacheMinusDecisions
+				&& minusNames.stream().allMatch(name -> rightSeed.layout().slot(name) >= 0)
+						? newMinusWitnessCache()
+						: null;
+	}
+
+	private static Cache<RestrictionFrame, Boolean> newMinusWitnessCache() {
+		// Charge at least one key's share of the budget so both byte and entry limits apply.
+		long minimumWeight = RestrictionResultCache.MAX_ACCOUNTED_BYTES / RestrictionResultCache.MAX_KEYS;
+		return CacheBuilder.newBuilder()
+				.concurrencyLevel(1)
+				.maximumWeight(RestrictionResultCache.MAX_ACCOUNTED_BYTES)
+				.weigher((RestrictionFrame frame,
+						Boolean witness) -> (int) Math.max(minimumWeight, RestrictionResultCache.keyBytes(frame)))
+				.build();
 	}
 
 	@Override
@@ -100,7 +121,17 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 					if (isCancellationRequested() || Thread.currentThread().isInterrupted()) {
 						return null;
 					}
-					rightCursor = right.probe(originalLeftFrame());
+					RestrictionFrame frame = originalLeftFrame();
+					if (mode == Mode.MINUS) {
+						BindingSet left = currentLeft;
+						currentLeft = null;
+						if (!hasMinusWitness(left, frame) && !isCancellationRequested()
+								&& !Thread.currentThread().isInterrupted()) {
+							return left;
+						}
+						continue;
+					}
+					rightCursor = right.probe(frame);
 				}
 				while (!isCancellationRequested() && rightCursor.hasNext()) {
 					if (isCancellationRequested()) {
@@ -110,12 +141,7 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 					if (isCancellationRequested()) {
 						return null;
 					}
-					if (mode == Mode.MINUS) {
-						if (minusWitness(currentLeft, candidate)) {
-							matched = true;
-							break;
-						}
-					} else if (QueryResults.bindingSetsCompatible(currentLeft, candidate)) {
+					if (QueryResults.bindingSetsCompatible(currentLeft, candidate)) {
 						MutableBindingSet merged = reversed ? merge(candidate, currentLeft)
 								: merge(currentLeft, candidate);
 						if (condition == null || matchesCondition(merged)) {
@@ -127,7 +153,7 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 				closeProbe();
 				BindingSet previousLeft = currentLeft;
 				currentLeft = null;
-				if (mode != Mode.INNER && !matched && !isCancellationRequested()) {
+				if (mode == Mode.OPTIONAL && !matched && !isCancellationRequested()) {
 					return previousLeft;
 				}
 			}
@@ -140,10 +166,18 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 
 	private RestrictionFrame originalLeftFrame() {
 		RestrictionLayout layout = rightSeed.layout();
-		if (mode != Mode.MINUS) {
+		if (mode == Mode.INNER) {
 			return rightSeed.conjoin(layout.capture(currentLeft, capturer));
 		}
-		RestrictionFrame frame = rightSeed;
+		if (!rightSeed.isUnrestricted()
+				&& rightSeed.matchesWitness(currentLeft, mode == Mode.MINUS ? minusNames : null)) {
+			return rightSeed;
+		}
+		// Never manufacture a right witness from a key missing on the retained left row.
+		if (mode == Mode.OPTIONAL) {
+			return layout.capture(currentLeft, capturer);
+		}
+		RestrictionFrame frame = layout.unrestricted();
 		for (String name : minusNames) {
 			Value value = currentLeft.getValue(name);
 			int slot = layout.slot(name);
@@ -178,6 +212,34 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 		return sharedDomain;
 	}
 
+	private boolean hasMinusWitness(BindingSet left, RestrictionFrame frame) {
+		// Remote aliases and nested triples cannot be memoized by ordinary mapping equality.
+		long bytes = minusWitnesses == null ? -1 : RestrictionResultCache.keyBytes(frame);
+		boolean cacheable = bytes >= 0 && bytes <= RestrictionResultCache.MAX_ACCOUNTED_BYTES;
+		if (cacheable) {
+			Boolean previous = minusWitnesses.getIfPresent(frame);
+			if (previous != null) {
+				return previous;
+			}
+		}
+		rightCursor = right.probe(frame);
+		boolean found = false;
+		while (!isCancellationRequested() && !Thread.currentThread().isInterrupted() && rightCursor.hasNext()) {
+			if (isCancellationRequested()) {
+				break;
+			}
+			if (minusWitness(left, rightCursor.next())) {
+				found = true;
+				break;
+			}
+		}
+		closeProbe();
+		if (cacheable && !isCancellationRequested() && !Thread.currentThread().isInterrupted()) {
+			minusWitnesses.put(frame, found);
+		}
+		return found;
+	}
+
 	private MutableBindingSet merge(BindingSet left, BindingSet right) {
 		MutableBindingSet merged = context.createBindingSet(left);
 		for (String name : right.getBindingNames()) {
@@ -190,7 +252,7 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 				}
 			}
 		}
-		return merged;
+		return mode == Mode.OPTIONAL ? GraphFrameBindings.preserveClearedSiblingInputs(right, merged) : merged;
 	}
 
 	private void closeProbe() {
@@ -206,6 +268,10 @@ public final class RestrictionBindJoinIteration extends LookAheadIteration<Bindi
 		try (RestrictedInvocation ignored = ownsRight ? right : null;
 				CloseableIteration<BindingSet> currentLeftCursor = leftCursor) {
 			closeProbe();
+		} finally {
+			if (minusWitnesses != null) {
+				minusWitnesses.invalidateAll();
+			}
 		}
 	}
 
