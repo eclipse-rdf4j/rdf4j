@@ -389,6 +389,7 @@ async function exerciseExportPreview(page, evidence) {
 		const path = icon && icon.querySelector('path');
 		return {
 			defaultFormat: document.querySelector('#Accept')?.value || null,
+			exportTimestamp: document.querySelector('#export-form input[name="export-timestamp"]')?.value || null,
 			previewLimit: document.querySelector('#limit_export')?.value || null,
 			compression: document.querySelector('input[name="compression"]:checked')?.value || null,
 			timeout: document.querySelector('#timeout')?.value || null,
@@ -405,7 +406,9 @@ async function exerciseExportPreview(page, evidence) {
 	expect.soft(exportControls.previewLimit, 'export preview defaults to 100 statements').toBe('100');
 	expect.soft(exportControls.compression, 'full exports default to gzip compression').toBe('gzip');
 	expect.soft(exportControls.timeout, 'export retains the configured 12-hour timeout').toBe('43200');
-	await expect.soft(page.locator('#export-form button[name="action"][value="download"]')).toHaveAccessibleName(/^Download export\./);
+	expect.soft(exportControls.exportTimestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
+	await expect.soft(page.locator('#export-form button[name="action"][value="download"]'))
+		.toHaveAccessibleName(`Download ${REPOSITORY_ID}-${exportControls.exportTimestamp}.nq.gz`);
 	expect.soft(exportControls.defaultFormat, 'configured export default').toBe('application/n-quads');
 	// The timeout sits under Advanced settings since the Export redesign.
 	expect.soft(exportControls.resultOptionsText).toMatch(/advanced settings/i);
@@ -451,8 +454,11 @@ async function exerciseExportPreview(page, evidence) {
 	expect.soft(fullDownload.parameters.timeout, 'the full download submits its timeout').toBe('43200');
 	expect.soft(fullDownload.contentType?.split(';', 1)[0].trim().toLowerCase(),
 		'gzip download response media type').toBe('application/gzip');
-	expect.soft(fullDownload.contentDisposition, 'gzip N-Quads attachment name').toContain('export.nq.gz');
-	expect.soft(fullDownload.suggestedFilename).toBe('export.nq.gz');
+	const submittedTimestamp = fullDownload.parameters['export-timestamp'];
+	expect.soft(submittedTimestamp).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}$/);
+	const filename = `${REPOSITORY_ID}-${submittedTimestamp}.nq.gz`;
+	expect.soft(fullDownload.contentDisposition, 'gzip N-Quads attachment name').toBe('attachment; filename=' + filename);
+	expect.soft(fullDownload.suggestedFilename).toBe(filename);
 
 	await page.goto(exportUrl, { waitUntil: 'domcontentloaded' });
 	await page.locator('#Accept').selectOption('application/n-quads');

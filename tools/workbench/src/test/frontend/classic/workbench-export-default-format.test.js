@@ -126,7 +126,7 @@ test('the Export page sends a browser-local timestamp and uses it for all compre
 			}
 		});
 		assert.ok(markup.includes('name="export-timestamp" value=2026-12-09T08-04-05'));
-		assert.ok(markup.includes('class="export-file-name">repo-1-2026-12-09T08-04-05' + suffix));
+		assert.ok(markup.includes('class="export-file-name" .textContent=repo-1-2026-12-09T08-04-05' + suffix + '></code>'));
 	}
 });
 

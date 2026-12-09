@@ -3269,7 +3269,8 @@ namespace workbench {
                                 ?checked=${choice.compression === entry[0]}
                                 @change=${(event: any) => { choice.compression = entry[0]; rerender(event); }} /><span>${entry[1]}</span>
                         </label>`)}
-                        <p id="export-compression-help" class="workbench-field__help workbench-segmented__help">${compressionHelp}</p>
+                        <p id="export-compression-help" class="workbench-field__help workbench-segmented__help"
+                            .textContent=${compressionHelp}></p>
                         ${safari && choice.compression !== 'none' ? h`<p id="export-safari-note"
                             class="workbench-field__help workbench-segmented__help">Safari expands .gz and .zip downloads after saving
                             them. To keep the compressed file, turn off <em>Open “safe” files after downloading</em> in Safari
@@ -3292,7 +3293,7 @@ namespace workbench {
                     </div>`)}
                 <div class="workbench-form-actions"><button type="submit" name="action" value="download"
                         class="workbench-action workbench-action--primary">${icon(runtime, 'download')}<span>Download <code
-                        class="export-file-name">${fileName}</code></span></button></div>
+                        class="export-file-name" .textContent=${fileName}></code></span></button></div>
             </form>
             <section id="export-results" class="workbench-island export-card">
                 <div class="export-card__header"><div class="export-card__title"><h2>Preview statements</h2>

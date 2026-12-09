@@ -3201,6 +3201,18 @@ body.workbench-body .workbench-field__help-icon {
 	vertical-align: -2px;
 }
 
+/* Timestamped repository filenames wrap without widening the download card. */
+body.workbench-body #export-form .workbench-form-actions > .workbench-action {
+	max-width: 100%;
+	height: auto;
+	padding-block: var(--workbench-space-related);
+	white-space: normal;
+}
+
+body.workbench-body #export-form .workbench-form-actions > .workbench-action > span {
+	min-width: 0;
+}
+
 body.workbench-body .export-file-name {
 	padding: 0;
 	background: none;
