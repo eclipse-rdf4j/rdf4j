@@ -15074,6 +15074,7 @@ class LmdbSailStore implements SailStore {
 					LmdbAdjacencyReadView view = variablePredicateView();
 					return view == null ? null
 							: directAdjacency.nodeDomainDatatypeSummary(view, bySubject, explicit,
+									lease.readView.valueSnapshot().completedRevision(),
 									ParallelSnapshotSource.this::literalDatatypeIds, observer, ledger);
 				}
 
@@ -17142,6 +17143,7 @@ class LmdbSailStore implements SailStore {
 					LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
 				return variablePredicateEligible()
 						? directAdjacency.nodeDomainDatatypeSummary(adjacencyView, bySubject, explicit,
+								readView.valueSnapshot().completedRevision(),
 								LmdbSailDataset.this::literalDatatypeIds, observer, ledger)
 						: null;
 			}

@@ -21,6 +21,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.sail.lmdb.csf.ImmutablePagedQuadCsfIndex;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.DatatypeSummary;
@@ -73,6 +74,7 @@ class LmdbOverlayNodeDomainTest {
 
 	@Test
 	void cachedReadsDoNotConstructMetadataAndPreferACachedSynopsis() throws IOException {
+		ValueStoreRevision revision = new ValueStoreRevision.Default(null);
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 25);
 		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new SingleStatementScanner(),
 				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17)) {
@@ -80,7 +82,7 @@ class LmdbOverlayNodeDomainTest {
 			for (int plane = -1; plane <= LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
 				assertThat(base.cachedNodeDomainSynopsis(plane)).isNull();
 				assertThat(base.cachedNodeDomainPresence(plane)).isNull();
-				assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isNull();
+				assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isNull();
 			}
 			assertThat(account.totalChargedBytes()).isEqualTo(baseBytes);
 
@@ -91,7 +93,7 @@ class LmdbOverlayNodeDomainTest {
 			long presenceBytes = account.totalChargedBytes();
 			assertThat(base.cachedNodeDomainPresence(plane)).isSameAs(presence);
 			assertThat(base.cachedNodeDomainSynopsis(plane)).isNull();
-			assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isNull();
+			assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isNull();
 			assertThat(account.totalChargedBytes()).isEqualTo(presenceBytes);
 
 			LmdbNodeDomainSynopsis synopsis = base.nodeDomainSynopsis(plane, account);
@@ -99,14 +101,69 @@ class LmdbOverlayNodeDomainTest {
 			long synopsisBytes = account.totalChargedBytes();
 			assertThat(base.cachedNodeDomainSynopsis(plane)).isSameAs(synopsis);
 			assertThat(base.cachedNodeDomainPresence(plane)).isSameAs(synopsis);
-			assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isNull();
+			assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isNull();
 			assertThat(account.totalChargedBytes()).isEqualTo(synopsisBytes);
 
-			DatatypeSummary summary = base.nodeDomainDatatypeSummary(plane, account, null, null);
+			DatatypeSummary summary = base.nodeDomainDatatypeSummary(plane, account, revision, null, null);
 			assertThat(summary).isNotNull();
 			long summaryBytes = account.totalChargedBytes();
 			summary.close();
-			assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isSameAs(summary);
+			assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isSameAs(summary);
+			assertThat(account.totalChargedBytes()).isEqualTo(summaryBytes);
+		}
+		assertThat(account.totalChargedBytes()).isZero();
+	}
+
+	@Test
+	void datatypeSummaryCacheRequiresTheBuildingDictionaryRevision() throws IOException {
+		ValueStoreRevision revision = new ValueStoreRevision.Default(null);
+		ValueStoreRevision otherRevision = new ValueStoreRevision.Default(null);
+		long literal = ValueIds.createId(ValueIds.T_LITERAL, 30L);
+		long datatype = ValueIds.createId(ValueIds.T_URI, 40L);
+		AtomicInteger lookups = new AtomicInteger();
+		LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup = (ids, offset, length, target, targetOffset) -> {
+			lookups.incrementAndGet();
+			assertThat(length).isEqualTo(1);
+			assertThat(ids[offset]).isEqualTo(literal);
+			target[targetOffset] = datatype;
+			return length;
+		};
+		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 25);
+		try (LmdbInMemoryAdjacencyIndex base = LmdbPagedCsfBaseBuilder.build(new SingleStatementScanner(literal),
+				LmdbAdjacencyCoverage.full(), account, 1L << 20, 1L << 17)) {
+			int plane = LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT;
+			assertThat(base.nodeDomainSynopsis(plane, account)).isNotNull();
+			long synopsisBytes = account.totalChargedBytes();
+			assertThat(base.nodeDomainDatatypeSummary(plane, account, null, lookup, null)).isNull();
+			assertThat(lookups).hasValue(0);
+			assertThat(account.totalChargedBytes()).isEqualTo(synopsisBytes);
+
+			DatatypeSummary summary = base.nodeDomainDatatypeSummary(plane, account, revision, lookup, null);
+			assertThat(summary).isNotNull();
+			assertThat(lookups).hasValue(1);
+			long summaryBytes = account.totalChargedBytes();
+			DatatypeSummary.GroupCursor cursor = summary.cursor();
+			assertThat(cursor.next()).isTrue();
+			assertThat(cursor.referenced()).isTrue();
+			assertThat(cursor.datatypeId()).isEqualTo(datatype);
+			assertThat(cursor.quadMultiplicity()).isEqualTo(1L);
+			assertThat(cursor.distinctObjectCount()).isEqualTo(1L);
+			assertThat(cursor.next()).isFalse();
+
+			for (ValueStoreRevision unavailable : new ValueStoreRevision[] { otherRevision, null }) {
+				assertThat(base.cachedNodeDomainDatatypeSummary(plane, unavailable)).isNull();
+				assertThat(base.nodeDomainDatatypeSummary(plane, account, unavailable, lookup, null)).isNull();
+				assertThat(lookups).hasValue(1);
+				assertThat(account.totalChargedBytes()).isEqualTo(summaryBytes);
+			}
+
+			// A mismatch must not discard a summary that is still valid for an older retained reader.
+			assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isSameAs(summary);
+			assertThat(base.nodeDomainDatatypeSummary(plane, account, revision, lookup, null)).isSameAs(summary);
+			assertThat(lookups).hasValue(1);
+			assertThat(account.totalChargedBytes()).isEqualTo(summaryBytes);
+			summary.close();
+			assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isSameAs(summary);
 			assertThat(account.totalChargedBytes()).isEqualTo(summaryBytes);
 		}
 		assertThat(account.totalChargedBytes()).isZero();
@@ -114,6 +171,7 @@ class LmdbOverlayNodeDomainTest {
 
 	@Test
 	void cachedWholeDomainReadsDeclineSelectedPredicateCoverage() throws IOException {
+		ValueStoreRevision revision = new ValueStoreRevision.Default(null);
 		LmdbAdjacencyMemoryAccount account = new LmdbAdjacencyMemoryAccount(1L << 25);
 		LmdbAdjacencyCoverage coverage = LmdbAdjacencyCoverage.selected(
 				new long[] { SingleStatementScanner.PREDICATE }, Set.of());
@@ -123,7 +181,7 @@ class LmdbOverlayNodeDomainTest {
 			for (int plane = -1; plane <= LmdbAdjacencyPlane.PLANE_COUNT; plane++) {
 				assertThat(base.cachedNodeDomainSynopsis(plane)).isNull();
 				assertThat(base.cachedNodeDomainPresence(plane)).isNull();
-				assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isNull();
+				assertThat(base.cachedNodeDomainDatatypeSummary(plane, revision)).isNull();
 			}
 			assertThat(account.totalChargedBytes()).isEqualTo(baseBytes);
 		}
@@ -134,7 +192,15 @@ class LmdbOverlayNodeDomainTest {
 
 		private static final long PREDICATE = ValueIds.createId(ValueIds.T_URI, 10L);
 		private static final long SUBJECT = ValueIds.createId(ValueIds.T_URI, 20L);
-		private static final long OBJECT = ValueIds.createId(ValueIds.T_INTEGER, 30L);
+		private final long object;
+
+		private SingleStatementScanner() {
+			this(ValueIds.createId(ValueIds.T_INTEGER, 30L));
+		}
+
+		private SingleStatementScanner(long object) {
+			this.object = object;
+		}
 
 		@Override
 		public void scanPredicates(PredicateConsumer consumer) {
@@ -149,7 +215,7 @@ class LmdbOverlayNodeDomainTest {
 		public void scanOutgoing(boolean explicit, GroupConsumer consumer) {
 			if (explicit) {
 				consumer.begin(SUBJECT, PREDICATE, LmdbAdjacencyPlane.PLANE_OUTGOING_EXPLICIT);
-				consumer.pair(OBJECT, 0L);
+				consumer.pair(object, 0L);
 				consumer.end();
 			}
 		}
@@ -157,7 +223,7 @@ class LmdbOverlayNodeDomainTest {
 		@Override
 		public void scanIncoming(boolean explicit, GroupConsumer consumer) {
 			if (explicit) {
-				consumer.begin(OBJECT, PREDICATE, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
+				consumer.begin(object, PREDICATE, LmdbAdjacencyPlane.PLANE_INCOMING_EXPLICIT);
 				consumer.pair(SUBJECT, 0L);
 				consumer.end();
 			}

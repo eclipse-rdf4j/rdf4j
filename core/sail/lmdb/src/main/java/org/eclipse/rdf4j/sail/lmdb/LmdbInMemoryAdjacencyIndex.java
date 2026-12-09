@@ -238,9 +238,10 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	/** Returns only an existing datatype total; sparse repairs must not first build a whole-domain histogram. */
-	synchronized NativeLmdbQuerySource.DatatypeSummary cachedNodeDomainDatatypeSummary(int plane) {
+	synchronized NativeLmdbQuerySource.DatatypeSummary cachedNodeDomainDatatypeSummary(int plane,
+			ValueStoreRevision valueRevision) {
 		LmdbNodeDomainSynopsis synopsis = cachedNodeDomainSynopsis(plane);
-		return synopsis == null ? null : synopsis.cachedDatatypeSummary();
+		return synopsis == null ? null : synopsis.cachedDatatypeSummary(valueRevision);
 	}
 
 	/**
@@ -297,14 +298,15 @@ final class LmdbInMemoryAdjacencyIndex implements AutoCloseable {
 	}
 
 	synchronized NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(int plane,
-			LmdbAdjacencyMemoryAccount account, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			LmdbAdjacencyMemoryAccount account, ValueStoreRevision valueRevision,
+			LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
 		LmdbNodeDomainSynopsis synopsis = nodeDomainSynopsis(plane, account);
 		if (synopsis == null) {
 			return null;
 		}
 		long remaining = remainingSynopsisBytes(account);
-		return synopsis.datatypeSummary(lookup, observer, account, remaining);
+		return synopsis.datatypeSummary(valueRevision, lookup, observer, account, remaining);
 	}
 
 	private boolean allocateNodeDomainSynopsisRouting(LmdbAdjacencyMemoryAccount account) {

@@ -40,9 +40,11 @@ import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyMode;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
+import org.eclipse.rdf4j.sail.lmdb.model.LmdbValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -336,6 +338,74 @@ class LmdbOverlayFastPathQueryTest {
 			assertDomains(oldView, oldSubjects, oldObjects);
 			assertQueries(oldConnection, true);
 			oldConnection.rollback();
+		}
+	}
+
+	@Test
+	@Timeout(value = 60, unit = TimeUnit.SECONDS)
+	void retainedDatatypeSummaryUsesPairedValueRevisionAfterRollback() throws Exception {
+		ValueStore values = backing.valueStore();
+		try (var retainedDataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT);
+				var retainedProbe = ((NativeLmdbQuerySource) retainedDataset).newProbe()) {
+			NativeLmdbQuerySource retainedSource = (NativeLmdbQuerySource) retainedDataset;
+			NativeLmdbQuerySource.DatatypeSummary retained = retainedProbe.nodeDomainDatatypeSummary(false, null);
+			assertThat(retained).isNotNull();
+			NativeLmdbQuerySource.ParallelSource[] initialSiblings = retainedSource.openParallelSources(1);
+			assertThat(initialSiblings).hasSize(1);
+			try (var initialParallel = initialSiblings[0]; var initialProbe = initialParallel.newProbe()) {
+				assertThat(initialProbe.nodeDomainDatatypeSummary(false, null)).isSameAs(retained);
+			}
+			Map<IRI, Long> expected = datatypeCounts();
+			Map<IRI, Long> distinctExpected = distinctDatatypeCounts();
+			ValueStoreRevision before = values.getRevision();
+			long tripleRevision = backing.getTripleStore().getDataRevision();
+			Literal aborted = VF.createLiteral("aborted-reference", iri("aborted-datatype"));
+			// A Sail rollback can discard buffered statements without assigning dictionary IDs. Drive the owned
+			// dictionary transaction directly, under normal publication admission, to guarantee an epoch change.
+			try (var publication = backing.getExplicitSailSource().beginPublication()) {
+				values.startTransaction(true);
+				try {
+					long assigned = values.storeValue(aborted);
+					assertThat(assigned).isNotEqualTo(LmdbValue.UNKNOWN_ID);
+					assertThat(values.getId(aborted)).isEqualTo(assigned);
+				} finally {
+					values.rollback();
+				}
+			}
+			assertThat(values.getRevision()).as("rollback must retire the assigned dictionary identities")
+					.isNotEqualTo(before);
+			assertThat(values.getId(aborted)).isEqualTo(LmdbValue.UNKNOWN_ID);
+			assertThat(backing.getTripleStore().getDataRevision()).isEqualTo(tripleRevision);
+			assertThat(retainedProbe.nodeDomainDatatypeSummary(false, null)).isSameAs(retained);
+			// Parallel leases exclude writers. Open the sibling after rollback, which retains the native triple
+			// snapshot, so it inherits the retained dataset's older paired value snapshot.
+			NativeLmdbQuerySource.ParallelSource[] siblings = retainedSource.openParallelSources(1);
+			assertThat(siblings).hasSize(1);
+			try (var retainedParallel = siblings[0]; var retainedParallelProbe = retainedParallel.newProbe()) {
+				assertThat(retainedParallelProbe.nodeDomainDatatypeSummary(false, null)).isSameAs(retained);
+				try (var currentDataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
+					NativeLmdbQuerySource currentSource = (NativeLmdbQuerySource) currentDataset;
+					NativeLmdbQuerySource.ParallelSource[] currentSiblings = currentSource.openParallelSources(1);
+					assertThat(currentSiblings).hasSize(1);
+					try (var currentParallel = currentSiblings[0];
+							var currentProbe = currentSource.newProbe();
+							var currentParallelProbe = currentParallel.newProbe()) {
+						assertThat(currentProbe.nodeDomainDatatypeSummary(false, null))
+								.as("a current reader must decline a summary classified under another value revision")
+								.isNull();
+						assertThat(currentParallelProbe.nodeDomainDatatypeSummary(false, null)).isNull();
+					}
+				}
+				assertThat(retainedProbe.nodeDomainDatatypeSummary(false, null)).isSameAs(retained);
+				assertThat(retainedParallelProbe.nodeDomainDatatypeSummary(false, null)).isSameAs(retained);
+				assertThat(summaryCounts(retainedSource, retained)).isEqualTo(expected);
+				assertThat(summaryCounts(retainedSource, retained, true)).isEqualTo(distinctExpected);
+				assertThat(summaryCounts(retainedParallel, retained)).isEqualTo(expected);
+				assertThat(summaryCounts(retainedParallel, retained, true)).isEqualTo(distinctExpected);
+				try (RepositoryConnection connection = repository.getConnection()) {
+					assertQueries(connection, true);
+				}
+			}
 		}
 	}
 

@@ -193,16 +193,17 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 	 * datatype count, never root or statement count; the retained result uses four long lanes and one kind lane per
 	 * datatype.
 	 */
-	synchronized NativeLmdbQuerySource.DatatypeSummary datatypeSummary(LiteralDatatypeLookup lookup,
+	synchronized NativeLmdbQuerySource.DatatypeSummary datatypeSummary(ValueStoreRevision valueRevision,
+			LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 			long maximumBytes) throws IOException {
 		if (datatypeSummary != null) {
-			return datatypeSummary;
+			return cachedDatatypeSummary(valueRevision);
 		}
-		if (datatypeSummaryRefused || maximumBytes <= 0L) {
+		if (valueRevision == null || datatypeSummaryRefused || maximumBytes <= 0L) {
 			return null;
 		}
-		DatatypeSummary built = DatatypeSummary.build(this, lookup, observer, account, maximumBytes);
+		DatatypeSummary built = DatatypeSummary.build(this, valueRevision, lookup, observer, account, maximumBytes);
 		if (built == null) {
 			datatypeSummaryRefused = true;
 			return null;
@@ -211,9 +212,14 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		return built;
 	}
 
-	/** Exact cached totals only; dirty snapshots must not scan the complete base merely to prepare a correction. */
-	synchronized NativeLmdbQuerySource.DatatypeSummary cachedDatatypeSummary() {
-		return datatypeSummary;
+	/**
+	 * Exact cached totals only, paired with the dictionary revision that classified their IDs. Reclaimed literal IDs
+	 * can acquire a different datatype even when their before/after multiplicities are equal. Keep a mismatched cache
+	 * intact for retained readers; newer snapshots fall back to classifying their visible roots instead of rescanning
+	 * this base.
+	 */
+	synchronized NativeLmdbQuerySource.DatatypeSummary cachedDatatypeSummary(ValueStoreRevision valueRevision) {
+		return datatypeSummary != null && datatypeSummary.valueRevision.equals(valueRevision) ? datatypeSummary : null;
 	}
 
 	@FunctionalInterface
@@ -453,19 +459,22 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		private final long[] distinctObjects;
 		private final byte[] kinds;
 		private final Charge charge;
+		private final ValueStoreRevision valueRevision;
 
 		private DatatypeSummary(long[] representativeIds, long[] datatypeIds, long[] multiplicities,
 				long[] distinctObjects, byte[] kinds,
-				Charge charge) {
+				Charge charge, ValueStoreRevision valueRevision) {
 			this.representativeIds = representativeIds;
 			this.datatypeIds = datatypeIds;
 			this.multiplicities = multiplicities;
 			this.distinctObjects = distinctObjects;
 			this.kinds = kinds;
 			this.charge = charge;
+			this.valueRevision = valueRevision;
 		}
 
-		static DatatypeSummary build(LmdbNodeDomainSynopsis roots, LiteralDatatypeLookup lookup,
+		static DatatypeSummary build(LmdbNodeDomainSynopsis roots, ValueStoreRevision valueRevision,
+				LiteralDatatypeLookup lookup,
 				NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 				long maximumBytes) throws IOException {
 			long[] inlineMultiplicities = new long[TYPE_SLOTS];
@@ -543,7 +552,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				groupCount += multiplicity == 0L ? 0 : 1;
 			}
 			groupCount = Math.addExact(groupCount, referenced.size());
-			long modeledBytes = align8(OBJECT_HEADER_BYTES + 6L * Long.BYTES);
+			long modeledBytes = align8(OBJECT_HEADER_BYTES + 7L * Long.BYTES);
 			modeledBytes = Math.addExact(modeledBytes, arrayBytes(groupCount, Long.BYTES) * 4L);
 			modeledBytes = Math.addExact(modeledBytes, arrayBytes(groupCount, Byte.BYTES));
 			if (modeledBytes > maximumBytes) {
@@ -605,7 +614,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 					throw new IllegalStateException("datatype group count changed during immutable summary build");
 				}
 				return new DatatypeSummary(representatives, datatypeIds, multiplicities, distinctObjects, kinds,
-						charge);
+						charge, valueRevision);
 			} catch (RuntimeException | Error failure) {
 				charge.close();
 				throw failure;

@@ -3497,7 +3497,7 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 	}
 
 	NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(LmdbAdjacencyReadView view, boolean bySubject,
-			boolean explicit, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			boolean explicit, ValueStoreRevision valueRevision, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbQueryMemoryManager.QueryLedger ledger)
 			throws IOException {
 		if (!LmdbRuntimeProperties.adjacencySynopsisEnabled()) {
@@ -3513,9 +3513,9 @@ final class LmdbDirectAdjacencyStore implements LmdbAdjacencyProvider {
 			return null;
 		}
 		if (!(synopsis instanceof LmdbOverlayNodeDomain.Synopsis repaired)) {
-			return state.base().nodeDomainDatatypeSummary(plane, account, lookup, observer);
+			return state.base().nodeDomainDatatypeSummary(plane, account, valueRevision, lookup, observer);
 		}
-		NativeLmdbQuerySource.DatatypeSummary base = state.base().cachedNodeDomainDatatypeSummary(plane);
+		NativeLmdbQuerySource.DatatypeSummary base = state.base().cachedNodeDomainDatatypeSummary(plane, valueRevision);
 		return LmdbOverlayDatatypeSummary.repair(base, repaired.changedRoots(), repaired.baseMultiplicities(),
 				repaired.visibleMultiplicities(), lookup, observer, ledger);
 	}
