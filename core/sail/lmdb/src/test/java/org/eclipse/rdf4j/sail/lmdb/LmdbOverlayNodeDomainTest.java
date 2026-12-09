@@ -105,6 +105,7 @@ class LmdbOverlayNodeDomainTest {
 			DatatypeSummary summary = base.nodeDomainDatatypeSummary(plane, account, null, null);
 			assertThat(summary).isNotNull();
 			long summaryBytes = account.totalChargedBytes();
+			summary.close();
 			assertThat(base.cachedNodeDomainDatatypeSummary(plane)).isSameAs(summary);
 			assertThat(account.totalChargedBytes()).isEqualTo(summaryBytes);
 		}

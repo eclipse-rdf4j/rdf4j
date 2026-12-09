@@ -249,7 +249,9 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 		try {
 			try (NativeLmdbQuerySource.NativeProbe probe = source
 					.newProbe(NativeLmdbQuerySource.captureCursorCancellation(cancellation))) {
-				NativeLmdbQuerySource.DatatypeSummary summary = probe.nodeDomainDatatypeSummary(false, uniform -> {
+				NativeStructuralCounts summaryHistogram = new NativeStructuralCounts(source, cancellation, 1, false);
+				acquired = summaryHistogram;
+				try (NativeLmdbQuerySource.DatatypeSummary summary = probe.nodeDomainDatatypeSummary(false, uniform -> {
 					cancellation.check();
 					BULK_LITERAL_HEADER_BATCHES.incrementAndGet();
 					if (telemetry != null) {
@@ -258,41 +260,41 @@ final class LmdbNativeDatatypeHistogram implements NativeAggregateAlternative {
 					if (uniform) {
 						UNIFORM_LITERAL_DATATYPE_BATCHES.incrementAndGet();
 					}
-				});
-				if (summary != null) {
-					NativeStructuralCounts histogram = new NativeStructuralCounts(source, cancellation, 1, false);
-					acquired = histogram;
-					DatatypeResolver resolver = new DatatypeResolver(source, telemetry, cancellation, histogram);
-					NativeLmdbQuerySource.DatatypeSummary.GroupCursor groups = summary.cursor();
-					boolean exactCounts = true;
-					while (groups.next()) {
-						cancellation.check();
-						long count = distinctObjects ? groups.distinctObjectCount() : groups.quadMultiplicity();
-						if (count < 0L) {
-							exactCounts = false;
-							break;
+				}, summaryHistogram.ledger())) {
+					if (summary != null) {
+						DatatypeResolver resolver = new DatatypeResolver(source, telemetry, cancellation,
+								summaryHistogram);
+						NativeLmdbQuerySource.DatatypeSummary.GroupCursor groups = summary.cursor();
+						boolean exactCounts = true;
+						while (groups.next()) {
+							cancellation.check();
+							long count = distinctObjects ? groups.distinctObjectCount() : groups.quadMultiplicity();
+							if (count < 0L) {
+								exactCounts = false;
+								break;
+							}
+							if (telemetry != null) {
+								telemetry.rootMetadataRead();
+							}
+							IRI datatype = groups.referenced()
+									? resolver.referencedDatatype(groups.representativeId(), groups.datatypeId())
+									: resolver.datatypeOf(groups.representativeId());
+							if (datatype != null) {
+								addMultiplicity(summaryHistogram, datatype, count);
+							}
 						}
-						if (telemetry != null) {
-							telemetry.rootMetadataRead();
-						}
-						IRI datatype = groups.referenced()
-								? resolver.referencedDatatype(groups.representativeId(), groups.datatypeId())
-								: resolver.datatypeOf(groups.representativeId());
-						if (datatype != null) {
-							addMultiplicity(histogram, datatype, count);
+						if (exactCounts) {
+							ADJACENCY_DATATYPE_SUMMARY_RUNS.incrementAndGet();
+							ADJACENCY_DOMAIN_RUNS.incrementAndGet();
+							if (telemetry != null) {
+								telemetry.source("DATATYPE_SUMMARY");
+							}
+							return summaryHistogram;
 						}
 					}
-					if (exactCounts) {
-						ADJACENCY_DATATYPE_SUMMARY_RUNS.incrementAndGet();
-						ADJACENCY_DOMAIN_RUNS.incrementAndGet();
-						if (telemetry != null) {
-							telemetry.source("DATATYPE_SUMMARY");
-						}
-						return histogram;
-					}
-					histogram.close();
-					acquired = null;
 				}
+				summaryHistogram.close();
+				acquired = null;
 				NativeLmdbQuerySource.NodeDomainSynopsis synopsis = probe.nodeDomainSynopsis(false);
 				if (synopsis != null) {
 					NativeStructuralCounts histogram = new NativeStructuralCounts(source, cancellation, 1, false);

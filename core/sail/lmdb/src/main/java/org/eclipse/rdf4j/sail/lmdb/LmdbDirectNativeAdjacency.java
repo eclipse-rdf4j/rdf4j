@@ -685,6 +685,10 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		if (domainChangeKeys.length == 0) {
 			return baseOrdinal;
 		}
+		return Math.addExact(baseOrdinal, domainCountDeltaPrefix[lowerBoundChangeIndex(key)]);
+	}
+
+	private int lowerBoundChangeIndex(long key) {
 		int low = 0;
 		int high = domainChangeKeys.length;
 		while (low < high) {
@@ -695,7 +699,7 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 				high = middle;
 			}
 		}
-		return Math.addExact(baseOrdinal, domainCountDeltaPrefix[low]);
+		return low;
 	}
 
 	@Override
@@ -774,6 +778,18 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
 				: baseKeys.cursor(merged ? 0 : fromOrdinal, merged ? baseCount : toOrdinal);
 		return new RootScanCursor(baseCursor, fromOrdinal, toOrdinal, merged, -1L, cancellationPoll);
+	}
+
+	/** Starts both merge inputs at a key bound without replaying the preceding logical domain. */
+	RootScanCursor rootScanCursorFromKey(long key, Runnable cancellationPoll) {
+		prepareKeyDomain(cancellationPoll);
+		long baseOrdinal = baseKeys == null ? 0L : baseKeys.lowerBoundOrdinal(key);
+		int changeIndex = lowerBoundChangeIndex(key);
+		long fromOrdinal = Math.addExact(baseOrdinal, domainCountDeltaPrefix[changeIndex]);
+		ImmutablePagedQuadCsfIndex.KeyCursor baseCursor = baseKeys == null ? null
+				: baseKeys.cursor(baseOrdinal, baseKeys.keyCount());
+		return new RootScanCursor(baseCursor, fromOrdinal, domainKeyCount, domainChangeKeys.length != 0, -1L,
+				fromOrdinal, changeIndex, cancellationPoll);
 	}
 
 	static final class DirectPageCursor
@@ -1002,6 +1018,12 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 
 		private RootScanCursor(ImmutablePagedQuadCsfIndex.KeyCursor baseCursor, long fromOrdinal, long toOrdinal,
 				boolean merged, long boundContext, Runnable cancellationPoll) {
+			this(baseCursor, fromOrdinal, toOrdinal, merged, boundContext, merged ? 0L : fromOrdinal, 0,
+					cancellationPoll);
+		}
+
+		private RootScanCursor(ImmutablePagedQuadCsfIndex.KeyCursor baseCursor, long fromOrdinal, long toOrdinal,
+				boolean merged, long boundContext, long emittedOrdinal, int changeIndex, Runnable cancellationPoll) {
 			this.cancellationPoll = cancellationPoll;
 			this.baseCursor = baseCursor;
 			if (baseCursor != null) {
@@ -1012,7 +1034,8 @@ final class LmdbDirectNativeAdjacency implements NativeLmdbQuerySource.NativeAdj
 			this.merged = merged;
 			this.boundContext = boundContext;
 			this.contextRun = boundContext < 0 ? null : new LmdbAdjacencyRunCodec.RunCursor(cancellationPoll);
-			this.emittedOrdinal = merged ? 0 : fromOrdinal;
+			this.emittedOrdinal = emittedOrdinal;
+			this.changeIndex = changeIndex;
 		}
 
 		@Override

@@ -163,8 +163,10 @@ final class LmdbAdjacencyRootCounter implements AutoCloseable {
 	private static long decodeDistinctNeighbors(LmdbPrefixRunCursor fine, int rootField, long root, long expectedRows,
 			Runnable cancellation) throws IOException {
 		cancellation.run();
-		if (root != -1L) {
+		if (expectedRows < 0L && root != -1L) {
 			// Prefix ordering is unsigned; incrementing also works across the signed-long boundary.
+			// Retained repairs stop at their exact row total instead: a temporary bound can permanently close
+			// composite children whose next root lies beyond it.
 			fine.stopBefore(new long[] { root + 1L });
 		}
 		if (!fine.seekTo(new long[] { root, 0L })) {

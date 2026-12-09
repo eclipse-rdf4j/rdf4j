@@ -182,7 +182,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 	@Override
 	public void close() {
 		if (datatypeSummary != null) {
-			datatypeSummary.close();
+			datatypeSummary.release();
 			datatypeSummary = null;
 		}
 		charge.close();
@@ -443,7 +443,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		}
 	}
 
-	private static final class DatatypeSummary implements NativeLmdbQuerySource.DatatypeSummary, AutoCloseable {
+	private static final class DatatypeSummary implements NativeLmdbQuerySource.DatatypeSummary {
 		private static final byte INLINE = 0;
 		private static final byte REFERENCED = 1;
 
@@ -703,8 +703,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 			};
 		}
 
-		@Override
-		public void close() {
+		private void release() {
 			charge.close();
 		}
 	}

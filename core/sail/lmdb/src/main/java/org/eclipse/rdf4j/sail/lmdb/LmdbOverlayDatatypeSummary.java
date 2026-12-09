@@ -12,14 +12,14 @@
 package org.eclipse.rdf4j.sail.lmdb;
 
 import java.io.IOException;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.Map;
 
+import org.eclipse.collections.impl.map.mutable.primitive.LongObjectHashMap;
 import org.eclipse.rdf4j.model.base.CoreDatatype;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.QueryLedger;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager.Reservation;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource;
 
-/** Repairs immutable datatype totals from the exact before/after multiplicities of changed object roots. */
+/** Streams immutable datatype totals with query-owned corrections for changed object roots. */
 final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.DatatypeSummary {
 
 	private static final int REFERENCED = -1;
@@ -28,26 +28,45 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 	private static final int CORE_OFFSET = 65;
 	private static final int ENCODED_BUCKETS = CORE_OFFSET + 64;
 	private static final int HEADER_BATCH_SIZE = 8_192;
+	private static final long BUCKET_BYTES = 64L;
 
-	private final Bucket[] groups;
+	private final NativeLmdbQuerySource.DatatypeSummary base;
+	private final Bucket[] encoded;
+	private final LongObjectHashMap<Bucket> referenced;
+	private final Bucket[] changes;
+	private final Reservation reservation;
+	private int size;
+	private boolean closed;
 
-	private LmdbOverlayDatatypeSummary(Bucket[] groups) {
-		this.groups = groups;
+	private LmdbOverlayDatatypeSummary(NativeLmdbQuerySource.DatatypeSummary base, int literalChanges,
+			int referencedChanges, Reservation reservation) {
+		this.base = base;
+		this.encoded = new Bucket[ENCODED_BUCKETS];
+		this.referenced = new LongObjectHashMap<>(referencedChanges);
+		this.changes = new Bucket[literalChanges];
+		this.reservation = reservation;
 	}
 
 	/**
 	 * The roots are unique raw IDs. Multiplicities cover every qualifying predicate and graph in the same base and
-	 * visible snapshots as {@code base}; replacement rows have already been incorporated by the caller. A missing
-	 * classification or inconsistent base summary declines the optimization.
+	 * visible snapshots as {@code base}; replacement rows have already been incorporated by the caller. The base must
+	 * be the cached node-domain summary: encoded buckets in slot order, followed by referenced datatype IDs in unsigned
+	 * order. Validating this internal ordering detects duplicate groups without copying the complete datatype domain.
+	 * The general DatatypeSummary interface does not impose this ordering on other implementations.
+	 *
+	 * All correction storage is admitted before allocation and belongs to the supplied query ledger. The caller closes
+	 * a returned correction when consumed; the borrowed base summary remains owned by its cache. Missing
+	 * classification, inconsistent metadata, absent query ownership or refused admission declines the optimization.
 	 */
 	static NativeLmdbQuerySource.DatatypeSummary repair(NativeLmdbQuerySource.DatatypeSummary base,
 			long[] roots, long[] before, long[] after, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
-			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, QueryLedger ledger) throws IOException {
 		NativeLmdbQuerySource.checkpointCancellation();
 		if (base == null || roots.length != before.length || roots.length != after.length) {
 			return null;
 		}
-		boolean changedLiteral = false;
+		int literalChanges = 0;
+		int referencedChanges = 0;
 		for (int i = 0; i < roots.length; i++) {
 			poll(i);
 			if (before[i] < 0L || after[i] < 0L) {
@@ -58,41 +77,59 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 				if (kind == UNSUPPORTED) {
 					return null;
 				}
-				changedLiteral |= kind != NON_LITERAL;
+				if (kind != NON_LITERAL) {
+					literalChanges++;
+					referencedChanges += kind == REFERENCED ? 1 : 0;
+				}
 			}
 		}
-		if (!changedLiteral) {
+		if (literalChanges == 0) {
 			return base;
 		}
-
-		Bucket[] encoded = new Bucket[ENCODED_BUCKETS];
-		Map<Long, Bucket> referenced = new HashMap<>();
-		GroupCursor cursor = base.cursor();
-		int tick = 0;
-		while (cursor.next()) {
-			poll(tick++);
-			long multiplicity = cursor.quadMultiplicity();
-			long distinctObjects = cursor.distinctObjectCount();
-			if (multiplicity <= 0L || distinctObjects < -1L || distinctObjects > multiplicity) {
-				return null;
-			}
-			Bucket bucket = new Bucket(cursor.representativeId(), cursor.datatypeId(), cursor.referenced(),
-					multiplicity, distinctObjects);
-			if (cursor.referenced()) {
-				if (cursor.datatypeId() == NativeLmdbQuerySource.UNKNOWN_ID
-						|| referenced.put(cursor.datatypeId(), bucket) != null) {
-					return null;
-				}
-			} else {
-				int slot = encodedBucket(cursor.representativeId());
-				if (slot < 0 || encoded[slot] != null) {
-					return null;
-				}
-				encoded[slot] = bucket;
-			}
+		if (ledger == null || referencedChanges > (1 << 29)) {
+			return null;
 		}
 
-		int capacity = Math.min(HEADER_BATCH_SIZE, roots.length);
+		int capacity = Math.min(HEADER_BATCH_SIZE, referencedChanges);
+		// LongObjectHashMap uses the next power of two at or above twice its initial capacity. Reserve its long
+		// and reference tables with eight-byte references, plus every possible bucket, before allocating anything.
+		long mapCapacity = referencedChanges == 0 ? 1L
+				: Long.highestOneBit(2L * referencedChanges - 1L) << 1;
+		long retainedBytes = 512L + 16L + ENCODED_BUCKETS * Long.BYTES
+				+ 32L + mapCapacity * 2L * Long.BYTES
+				+ 16L + literalChanges * (Long.BYTES + BUCKET_BYTES);
+		long workspaceBytes = 4L * (16L + (long) capacity * Long.BYTES);
+		Reservation reservation = ledger.reserve(retainedBytes + workspaceBytes, null);
+		if (reservation == null) {
+			return null;
+		}
+		boolean completed = false;
+		try {
+			LmdbOverlayDatatypeSummary repaired = new LmdbOverlayDatatypeSummary(base, literalChanges,
+					referencedChanges, reservation);
+			if (!repaired.collect(roots, before, after, capacity, lookup, observer) || !repaired.validateBase()) {
+				return null;
+			}
+			for (int i = 0; i < repaired.size; i++) {
+				poll(i);
+				if (!repaired.changes[i].valid()) {
+					return null;
+				}
+			}
+			NativeLmdbQuerySource.checkpointCancellation();
+			reservation.release(workspaceBytes + (literalChanges - repaired.size) * BUCKET_BYTES);
+			completed = true;
+			return repaired;
+		} finally {
+			if (!completed) {
+				reservation.close();
+			}
+		}
+	}
+
+	private boolean collect(long[] roots, long[] before, long[] after, int capacity,
+			LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
 		long[] literalIds = new long[capacity];
 		long[] multiplicityDeltas = new long[capacity];
 		long[] distinctDeltas = new long[capacity];
@@ -110,7 +147,8 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 			if (slot >= 0) {
 				Bucket bucket = encoded[slot];
 				if (bucket == null) {
-					encoded[slot] = bucket = new Bucket(root, 0L, false, 0L, 0L);
+					encoded[slot] = bucket = new Bucket(root, 0L, false);
+					changes[size++] = bucket;
 				}
 				bucket.adjust(multiplicityDelta, distinctDelta);
 			} else if (slot == REFERENCED) {
@@ -118,52 +156,20 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 				multiplicityDeltas[pending] = multiplicityDelta;
 				distinctDeltas[pending++] = distinctDelta;
 				if (pending == capacity) {
-					if (!repairReferenced(referenced, literalIds, multiplicityDeltas, distinctDeltas, datatypeIds,
-							pending, lookup, observer)) {
-						return null;
+					if (!collectReferenced(literalIds, multiplicityDeltas, distinctDeltas, datatypeIds, pending,
+							lookup, observer)) {
+						return false;
 					}
 					pending = 0;
 				}
 			}
 		}
-		if (pending != 0 && !repairReferenced(referenced, literalIds, multiplicityDeltas, distinctDeltas,
-				datatypeIds, pending, lookup, observer)) {
-			return null;
-		}
-
-		Bucket[] groups = new Bucket[encoded.length + referenced.size()];
-		int size = 0;
-		for (Bucket bucket : encoded) {
-			if (bucket != null) {
-				if (!bucket.valid()) {
-					return null;
-				}
-				if (bucket.multiplicity != 0L) {
-					groups[size++] = bucket;
-				}
-			}
-		}
-		for (Bucket bucket : referenced.values()) {
-			poll(tick++);
-			if (!bucket.valid()) {
-				return null;
-			}
-			if (bucket.multiplicity != 0L) {
-				groups[size++] = bucket;
-			}
-		}
-		NativeLmdbQuerySource.checkpointCancellation();
-		return new LmdbOverlayDatatypeSummary(Arrays.copyOf(groups, size));
+		return pending == 0 || collectReferenced(literalIds, multiplicityDeltas, distinctDeltas, datatypeIds,
+				pending, lookup, observer);
 	}
 
-	private static void poll(int tick) {
-		if ((tick & 255) == 0) {
-			NativeLmdbQuerySource.checkpointCancellation();
-		}
-	}
-
-	private static boolean repairReferenced(Map<Long, Bucket> referenced, long[] literalIds, long[] multiplicityDeltas,
-			long[] distinctDeltas, long[] datatypeIds, int length, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
+	private boolean collectReferenced(long[] literalIds, long[] multiplicityDeltas, long[] distinctDeltas,
+			long[] datatypeIds, int length, LmdbNodeDomainSynopsis.LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
 		NativeLmdbQuerySource.checkpointCancellation();
 		if (lookup == null || lookup.lookup(literalIds, 0, length, datatypeIds, 0) != length) {
@@ -186,12 +192,58 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 			}
 			Bucket bucket = referenced.get(datatypeId);
 			if (bucket == null) {
-				bucket = new Bucket(literalIds[i], datatypeId, true, 0L, 0L);
+				bucket = new Bucket(literalIds[i], datatypeId, true);
 				referenced.put(datatypeId, bucket);
+				changes[size++] = bucket;
 			}
 			bucket.adjust(multiplicityDeltas[i], distinctDeltas[i]);
 		}
 		return true;
+	}
+
+	private boolean validateBase() {
+		GroupCursor cursor = base.cursor();
+		boolean referencedSeen = false;
+		long previousDatatype = 0L;
+		int previousSlot = -1;
+		int tick = 0;
+		while (cursor.next()) {
+			poll(tick++);
+			long multiplicity = cursor.quadMultiplicity();
+			long distinctObjects = cursor.distinctObjectCount();
+			if (multiplicity <= 0L || distinctObjects < -1L || distinctObjects > multiplicity
+					|| distinctObjects == 0L) {
+				return false;
+			}
+			Bucket bucket;
+			if (cursor.referenced()) {
+				long datatypeId = cursor.datatypeId();
+				if (datatypeId == NativeLmdbQuerySource.UNKNOWN_ID
+						|| referencedSeen && Long.compareUnsigned(previousDatatype, datatypeId) >= 0) {
+					return false;
+				}
+				referencedSeen = true;
+				previousDatatype = datatypeId;
+				bucket = referenced.get(datatypeId);
+			} else {
+				int slot = encodedBucket(cursor.representativeId());
+				if (slot < 0 || referencedSeen || slot <= previousSlot) {
+					return false;
+				}
+				previousSlot = slot;
+				bucket = encoded[slot];
+			}
+			if (bucket != null) {
+				bucket.includeBase(cursor.representativeId(), multiplicity, distinctObjects);
+			}
+		}
+		return true;
+	}
+
+	private static void poll(int tick) {
+		if ((tick & 255) == 0) {
+			NativeLmdbQuerySource.checkpointCancellation();
+		}
 	}
 
 	private static int encodedBucket(long id) {
@@ -219,63 +271,99 @@ final class LmdbOverlayDatatypeSummary implements NativeLmdbQuerySource.Datatype
 
 	@Override
 	public GroupCursor cursor() {
+		if (closed) {
+			throw new IllegalStateException("Datatype correction is closed");
+		}
 		return new GroupCursor() {
-			private int position = -1;
+			private final GroupCursor original = base.cursor();
+			private boolean baseFinished;
+			private int addition;
+			private int tick;
+			private Bucket current;
 
 			@Override
 			public boolean next() {
-				return ++position < groups.length;
+				if (closed) {
+					throw new IllegalStateException("Datatype correction is closed");
+				}
+				while (!baseFinished && original.next()) {
+					poll(tick++);
+					current = original.referenced() ? referenced.get(original.datatypeId())
+							: encoded[encodedBucket(original.representativeId())];
+					if (current == null || current.multiplicity != 0L) {
+						return true;
+					}
+				}
+				baseFinished = true;
+				while (addition < size) {
+					poll(tick++);
+					current = changes[addition++];
+					if (!current.baseFound && current.multiplicity != 0L) {
+						return true;
+					}
+				}
+				return false;
 			}
 
 			@Override
 			public long representativeId() {
-				return groups[position].representativeId;
+				return current == null ? original.representativeId() : current.representativeId;
 			}
 
 			@Override
 			public long datatypeId() {
-				return groups[position].datatypeId;
+				return current == null ? original.datatypeId() : current.datatypeId;
 			}
 
 			@Override
 			public boolean referenced() {
-				return groups[position].referenced;
+				return current == null ? original.referenced() : current.referenced;
 			}
 
 			@Override
 			public long quadMultiplicity() {
-				return groups[position].multiplicity;
+				return current == null ? original.quadMultiplicity() : current.multiplicity;
 			}
 
 			@Override
 			public long distinctObjectCount() {
-				return groups[position].distinctObjects;
+				return current == null ? original.distinctObjectCount() : current.distinctObjects;
 			}
 		};
 	}
 
+	@Override
+	public void close() {
+		closed = true;
+		reservation.close();
+	}
+
 	private static final class Bucket {
-		final long representativeId;
+		long representativeId;
 		final long datatypeId;
 		final boolean referenced;
-		final boolean distinctKnown;
+		boolean baseFound;
+		boolean distinctKnown = true;
 		long multiplicity;
 		long distinctObjects;
 
-		Bucket(long representativeId, long datatypeId, boolean referenced, long multiplicity, long distinctObjects) {
+		Bucket(long representativeId, long datatypeId, boolean referenced) {
 			this.representativeId = representativeId;
 			this.datatypeId = datatypeId;
 			this.referenced = referenced;
-			this.distinctKnown = distinctObjects >= 0L;
-			this.multiplicity = multiplicity;
-			this.distinctObjects = distinctObjects;
 		}
 
 		void adjust(long multiplicityDelta, long distinctDelta) {
 			multiplicity = Math.addExact(multiplicity, multiplicityDelta);
-			if (distinctKnown) {
-				distinctObjects = Math.addExact(distinctObjects, distinctDelta);
-			}
+			distinctObjects = Math.addExact(distinctObjects, distinctDelta);
+		}
+
+		void includeBase(long representative, long baseMultiplicity, long baseDistinctObjects) {
+			baseFound = true;
+			representativeId = representative;
+			multiplicity = Math.addExact(baseMultiplicity, multiplicity);
+			distinctKnown = baseDistinctObjects >= 0L;
+			distinctObjects = distinctKnown ? Math.addExact(baseDistinctObjects, distinctObjects) : -1L;
 		}
 
 		boolean valid() {

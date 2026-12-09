@@ -359,8 +359,10 @@ final class LmdbDirectAdjacencyNestedPrefixRunCursor implements LmdbPrefixRunCur
 			close();
 			return false;
 		}
-		rootCursor.close();
-		rootCursor = adjacency.rootScanCursor(ordinal, keyCount, cancellation == null ? null : this::pollCancellation);
+		if (lowerBound > nextOrdinal) {
+			rootCursor.close();
+			rootCursor = adjacency.rootScanCursorFromKey(root, cancellation == null ? null : this::pollCancellation);
+		}
 		nextOrdinal = ordinal;
 		rootReady = false;
 		clearDecodeBlocks();

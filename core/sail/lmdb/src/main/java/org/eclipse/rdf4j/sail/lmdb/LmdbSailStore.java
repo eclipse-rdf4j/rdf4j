@@ -15060,6 +15060,13 @@ class LmdbSailStore implements SailStore {
 				@Override
 				public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 						NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+					return nodeDomainDatatypeSummary(bySubject, observer, null);
+				}
+
+				@Override
+				public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+						NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer,
+						LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
 					checkOpen();
 					if (!hasStatementsInSource()) {
 						return null;
@@ -15067,7 +15074,7 @@ class LmdbSailStore implements SailStore {
 					LmdbAdjacencyReadView view = variablePredicateView();
 					return view == null ? null
 							: directAdjacency.nodeDomainDatatypeSummary(view, bySubject, explicit,
-									ParallelSnapshotSource.this::literalDatatypeIds, observer);
+									ParallelSnapshotSource.this::literalDatatypeIds, observer, ledger);
 				}
 
 				@Override
@@ -17126,9 +17133,16 @@ class LmdbSailStore implements SailStore {
 			@Override
 			public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
 					NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer) throws IOException {
+				return nodeDomainDatatypeSummary(bySubject, observer, null);
+			}
+
+			@Override
+			public NativeLmdbQuerySource.DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject,
+					NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer,
+					LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
 				return variablePredicateEligible()
 						? directAdjacency.nodeDomainDatatypeSummary(adjacencyView, bySubject, explicit,
-								LmdbSailDataset.this::literalDatatypeIds, observer)
+								LmdbSailDataset.this::literalDatatypeIds, observer, ledger)
 						: null;
 			}
 

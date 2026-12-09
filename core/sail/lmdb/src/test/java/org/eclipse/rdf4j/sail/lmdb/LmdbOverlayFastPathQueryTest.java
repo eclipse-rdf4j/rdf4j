@@ -360,8 +360,11 @@ class LmdbOverlayFastPathQueryTest {
 				});
 				try (var visibleDataset = backing.getExplicitSailSource().dataset(IsolationLevels.SNAPSHOT)) {
 					NativeLmdbQuerySource visibleSource = (NativeLmdbQuerySource) visibleDataset;
-					try (var probe = visibleSource.newProbe()) {
-						NativeLmdbQuerySource.DatatypeSummary repaired = probe.nodeDomainDatatypeSummary(false, null);
+					try (var probe = visibleSource.newProbe();
+							var ledger = LmdbQueryMemoryManager.process().openQuery();
+							NativeLmdbQuerySource.DatatypeSummary repaired = probe.nodeDomainDatatypeSummary(false,
+									null,
+									ledger)) {
 						assertThat(repaired).as("a sparse overlay must repair cached datatype totals").isNotNull();
 						assertThat(summaryCounts(visibleSource, repaired)).isEqualTo(datatypeCounts());
 						assertThat(summaryCounts(visibleSource, repaired, true)).isEqualTo(distinctDatatypeCounts());

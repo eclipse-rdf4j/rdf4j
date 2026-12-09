@@ -30,6 +30,7 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.sail.lmdb.LmdbKeyRange;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunCursor;
 import org.eclipse.rdf4j.sail.lmdb.LmdbPrefixRunPlan;
+import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.LmdbRootScanPartition;
 import org.eclipse.rdf4j.sail.lmdb.RecordIterator;
 import org.eclipse.rdf4j.sail.lmdb.ValueIds;
@@ -754,6 +755,17 @@ public interface NativeLmdbQuerySource {
 		}
 
 		/**
+		 * The query-owned form also admits bounded overlay corrections on {@code ledger}. The caller closes the
+		 * returned summary after consuming it, before the probe closes. A shared cached summary has no query-owned
+		 * storage and its close is a no-op. Sources without correction storage may use the borrowed overload.
+		 */
+		@InternalUseOnly
+		default DatatypeSummary nodeDomainDatatypeSummary(boolean bySubject, DatatypeSummaryBuildObserver observer,
+				LmdbQueryMemoryManager.QueryLedger ledger) throws IOException {
+			return nodeDomainDatatypeSummary(bySubject, observer);
+		}
+
+		/**
 		 * A borrowed, revision-valid view of every node's predicate row for this direction, or {@code null} when the
 		 * projection cannot serve the complete probe stage. The returned object belongs to this probe, is invalid once
 		 * it closes, and must never be cached in a plan or a reusable kernel object: a fresh instance is allocated per
@@ -903,9 +915,14 @@ public interface NativeLmdbQuerySource {
 
 	/** Exact datatype groups, quad multiplicities and optional distinct-root totals for one snapshot's root domain. */
 	@Experimental
-	interface DatatypeSummary {
+	interface DatatypeSummary extends AutoCloseable {
 
 		GroupCursor cursor();
+
+		/** Releases query-owned correction storage; borrowed cached summaries retain their owner's storage. */
+		@Override
+		default void close() {
+		}
 
 		/** Allocation-free cursor over the retained datatype groups. */
 		@Experimental
