@@ -72,7 +72,7 @@ export function LabelPreferences({
     [graph, setGraph] = useState(""),
     [property, setProperty] = useState(""),
     [error, setError] = useState(""),
-    [named, setNamed] = useState(scope !== "default" && scope !== "all");
+    [named, setNamed] = useState(scope !== "default");
   useEffect(() => {
     if (!focusRequest || !disclosure.current) return;
     disclosure.current.open = true;
@@ -80,7 +80,7 @@ export function LabelPreferences({
   }, [focusRequest]);
   // The scope can change from outside (a stored graph brings its own back); the panel follows it.
   useEffect(() => {
-    const isNamed = scope !== "default" && scope !== "all";
+    const isNamed = scope !== "default";
     setNamed(isNamed);
     if (isNamed) setGraph(scope);
   }, [scope]);
@@ -167,8 +167,8 @@ export function LabelPreferences({
           <HelpTip inline label="Which graphs are read">
             <p>Find, Expand, labels and filter counts read only the graphs chosen here.</p>
             <p>
-              In RDF4J stores the default graph usually holds the statements of every named graph too. Choose one named
-              graph to see only its statements.
+              In RDF4J stores the default graph holds the statements of every named graph too, so it shows the whole
+              repository. Choose one named graph to see only its statements.
             </p>
           </HelpTip>
         </div>
@@ -178,11 +178,10 @@ export function LabelPreferences({
           onChange={(e) => {
             setNamed(e.target.value === "named");
             if (e.target.value !== "named") onScope(e.target.value);
-            else setGraph(scope === "default" || scope === "all" ? "" : scope);
+            else setGraph(scope === "default" ? "" : scope);
           }}
         >
-          <option value="all">Default graph and all named graphs</option>
-          <option value="default">Default graph</option>
+          <option value="default">Default graph and all named graphs</option>
           <option value="named">One named graph…</option>
         </select>
         {named && (

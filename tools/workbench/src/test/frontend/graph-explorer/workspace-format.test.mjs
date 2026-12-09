@@ -54,7 +54,7 @@ function sampleGraph(size) {
     namedGroups: [{ id: "g1", name: "Group", color: "#123456", nodeIds: ["urn:alice", "urn:bob"] }],
     selectedNodeIds: ["urn:bob"],
     focusedNodeId: "urn:alice",
-    scope: "all",
+    scope: "urn:ex:graph",
     savedAt: "2026-10-15T00:00:00.000Z",
   };
 }
@@ -116,7 +116,7 @@ test("old compact workspaces restore the same language literal ID and merge with
     namedGroups: [],
     selectedNodeIds: [oldId],
     focusedNodeId: oldId,
-    scope: "all",
+    scope: "urn:ex:graph",
     savedAt: null,
     revision: 1,
     types: [],

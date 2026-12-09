@@ -36,8 +36,6 @@ import { facetModel, NO_MATCH_VALUE, TYPE_FACET_ID, valuesInRange, type Facet, t
 import { nodeDetails } from "./node-details.ts";
 import { applyNodeTypes, LABEL_CHUNKS, labelLookupIds, lookupTypes, LookupRetries, needsTypes, nextTypeRound, resolveLabels, statedTypes, typeRoundSize, typesFromBindings, viewBounds } from "./metadata-lookup.ts";
 import { useStoredWorkspace } from "./use-stored-workspace.ts";
-import { queryScope } from "./named-graphs.ts";
-import { useNamedGraphs } from "./use-named-graphs.ts";
 import { restoredListStyle } from "./workspace.ts";
 import { UnreadableWorkspaceNotice } from "./workspace-notice.tsx";
 import { useUndoHistory } from "./use-undo-history.ts";
@@ -1117,11 +1115,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   restoreNamedSnapshotRef.current = workspaceLibrary.restoreActive;
 
   const endpoint = useMemo(() => graphEndpoint(basePath, repositoryId), [basePath, repositoryId]);
-  // "Default graph and all named graphs" asks everything of both. A repository without named graphs is asked about
-  // its default graph alone (see named-graphs.ts); it is asked again whether it has any each time a query is run.
-  const [namedGraphsRecheck, setNamedGraphsRecheck] = useState(0);
-  const namedGraphs = useNamedGraphs(basePath, repositoryId, serverIdentity, endpoint, graphScope === "all", namedGraphsRecheck);
-  const askedScope = queryScope(graphScope, namedGraphs);
   const repositorySearchSize = useRepositorySearchSize(basePath, repositoryId, serverIdentity, endpoint);
   const rdf4jRepository = useMemo(
     () => ({ id: repositoryId, title: repositoryId, endpoint, workbench: queryPageUrl(basePath, repositoryId, "") }),
@@ -1131,8 +1124,8 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const wikidataEndpoint = false;
   const explorer = useMemo(() => {
     void metadataEpoch;
-    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),askedScope,wikidataEndpoint,true,workspaceScope,labelProperties);
-  }, [endpoint,languages,askedScope,wikidataEndpoint,workspaceScope,labelProperties,metadataEpoch]);
+    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,wikidataEndpoint,true,workspaceScope,labelProperties);
+  }, [endpoint,languages,graphScope,wikidataEndpoint,workspaceScope,labelProperties,metadataEpoch]);
   // The explorer's label predicates, a new list when it learns one: the canvas asks again for the labels checked without
   // it (the label effect), and the Filters panel asks for its values' labels with them and leaves them out as filters.
   const subscribeLabelProperties = useCallback((listener: () => void) => explorer.subscribeLabelProperties(listener), [explorer]);
@@ -1236,7 +1229,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     serverUser,
     endpoint,
     execute: backgroundQuery,
-    scope: askedScope as GraphScope,
+    scope: graphScope as GraphScope,
     maxRows: limits?.maxResultRows,
     maxQueryLength: limits?.maxQueryLength,
     languages,
@@ -1277,7 +1270,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     edges: graph.edges,
     nodeById: metadataNodeById,
     hiddenPredicates: hiddenFilterPredicates,
-    scope: askedScope,
+    scope: graphScope,
     onChange: clearManualSelection,
     needed: filterSidebarOpen || [...selectedFacetValues.values()].some((values) => values.size > 0),
     repository: facetRepository,
@@ -1516,7 +1509,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     () => (focusedEdgeId ? (graph.edges.find((edge) => edge.id === focusedEdgeId) ?? null) : null),
     [focusedEdgeId, graph.edges],
   );
-  const statementDetails = useStatementDetails(focusedEdge, endpoint, askedScope as GraphScope, explorer, serverIdentity);
+  const statementDetails = useStatementDetails(focusedEdge, endpoint, graphScope as GraphScope, explorer, serverIdentity);
   const viewNodes = useMemo(
     () =>
       selectedNodeIds.size
@@ -2592,8 +2585,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         setStatus("No repository is selected.");
         return true;
       }
-      // Another client may have added a named graph since the repository was last asked (see useNamedGraphs).
-      setNamedGraphsRecheck((count) => count + 1);
       invalidateAsyncRequests();
       const controller = new AbortController();
       graphRequestAbortRef.current = {controller};
@@ -2702,10 +2693,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     // An absolute IRI (with "//" or a urn:) loads that resource; anything else, "foaf:Person" included, searches labels.
     const resource = exactSearchResource(term);
     const looksLikeResource = resource !== undefined;
-    const nextQuery = looksLikeResource ? seedQuery([resource!],askedScope) : entitySearchQuery(term,[...explorer.properties],askedScope);
+    const nextQuery = looksLikeResource ? seedQuery([resource!],graphScope) : entitySearchQuery(term,[...explorer.properties],graphScope);
     setQuery(nextQuery);
     await execute(nextQuery, !graphRef.current.nodes.length);
-  }, [execute, explorer, askedScope]);
+  }, [execute, explorer, graphScope]);
 
   const openContextMenu = useCallback(
     (node: GraphNode, x: number, y: number) => {
@@ -2954,7 +2945,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         );
         const triples: ReturnType<typeof bindingsToTriples> = [];
         const expansionQueries: string[] = [];
-        expansionQueries.push(neighborsQuery(nodeIds, option.predicate, option.direction, nodeLimits, askedScope, Boolean(rdf4jRepository), loaded));
+        expansionQueries.push(neighborsQuery(nodeIds, option.predicate, option.direction, nodeLimits, graphScope, Boolean(rdf4jRepository), loaded));
         const { bindings, saturated } = await explorer.neighbors(nodeIds, option.predicate, option.direction, nodeLimits, loaded, {
           expected,
           maxRows: limits?.maxResultRows,
@@ -3044,7 +3035,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         if (graphRequestAbortRef.current?.controller === controller) graphRequestAbortRef.current = null;
       }
     },
-    [dismissContextMenu, endpoint, explorer, askedScope, limits, rdf4jRepository, invalidateAsyncRequests, menu, pushHistory, revealExpansion],
+    [dismissContextMenu, endpoint, explorer, graphScope, limits, rdf4jRepository, invalidateAsyncRequests, menu, pushHistory, revealExpansion],
   );
 
   const expandNodes = useCallback(
@@ -3100,7 +3091,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         const batch = createBatch(
           `Expanded ${subject}`,
           endpoint,
-          expandQuery(expandable, perNodeLimit, askedScope, Boolean(rdf4jRepository), loaded, offset),
+          expandQuery(expandable, perNodeLimit, graphScope, Boolean(rdf4jRepository), loaded, offset),
           triples.length,
         );
         const merged = mergeStatementLinks(mergeTriples(currentGraph, triples, false, batch.id), statementLinksOf(bindings), batch.id);
@@ -3135,7 +3126,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         if (queryRunRef.current === expansionRequestId) setExpandingNodeIds(new Set());
       }
     },
-    [dismissContextMenu, endpoint, explorer, askedScope, rdf4jRepository, invalidateAsyncRequests, pushHistory, revealExpansion],
+    [dismissContextMenu, endpoint, explorer, graphScope, rdf4jRepository, invalidateAsyncRequests, pushHistory, revealExpansion],
   );
 
   /** Adds resources with their neighbourhood (as Expand would) and statements as they are. */
@@ -3171,7 +3162,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
             "Added from the Workbench",
             endpoint,
             resourceIds.length
-              ? expandQuery(resourceIds, perNodeLimit, askedScope, Boolean(rdf4jRepository))
+              ? expandQuery(resourceIds, perNodeLimit, graphScope, Boolean(rdf4jRepository))
               : statementsQueryText,
             triples.length,
           );
@@ -3222,7 +3213,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       }
       return true;
     },
-    [dismissContextMenu, endpoint, expandNodes, explorer, askedScope, rdf4jRepository, invalidateAsyncRequests, placeOnlyNewNodes, pushHistory, withLabels],
+    [dismissContextMenu, endpoint, expandNodes, explorer, graphScope, rdf4jRepository, invalidateAsyncRequests, placeOnlyNewNodes, pushHistory, withLabels],
   );
 
   /** Draws resources as cards of their own, without any of their statements (the Types page adds a class so). */
@@ -3396,7 +3387,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     >();
 
     try {
-      const result = await discoverConnections(iriIds,(q,signal)=>queryRepository(endpoint,q,signal),askedScope,controller.signal,
+      const result = await discoverConnections(iriIds,(q,signal)=>queryRepository(endpoint,q,signal),graphScope,controller.signal,
         requests=>setStatus(`Looking for links between the loaded nodes… (${requests} ${requests === 1 ? "query" : "queries"})`));
       const checkedQueries=result.requests;
       const limitNotice=result.truncatedSources ? ` ${result.truncatedSources} ${result.truncatedSources === 1 ? "resource has" : "resources have"} over 4,096 links, so not all of their links were checked.` : "";
@@ -3437,7 +3428,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
 
       const provenanceQuery = `# Find links between loaded nodes
 # Ran ${checkedQueries} queries across ${iriIds.length} loaded resources. The first one:
-${connectionQuery(iriIds.slice(0,32),askedScope)}`;
+${connectionQuery(iriIds.slice(0,32),graphScope)}`;
       const batch = createBatch(
         "Links between loaded nodes",
         endpoint,
@@ -3480,7 +3471,7 @@ ${connectionQuery(iriIds.slice(0,32),askedScope)}`;
         setIsQuerying(false);
       }
     }
-  }, [endpoint, finishTransientAction, invalidateAsyncRequests, pushHistory, askedScope]);
+  }, [endpoint, finishTransientAction, invalidateAsyncRequests, pushHistory, graphScope]);
 
   wheelHandlerRef.current = (event) => {
     event.preventDefault();
@@ -3692,7 +3683,7 @@ ${connectionQuery(iriIds.slice(0,32),askedScope)}`;
   const loadCollectionContinuation = (headId: string) => {
     const continuation = collectionAnalysis.collections.get(headId)?.continuationId;
     if (!continuation || !isQueryableResource(continuation) || isQuerying) return;
-    void execute(collectionContinuationQuery(continuation, askedScope, graphRef.current), false, endpoint, COLLECTION_CONTINUATION_LIMIT,
+    void execute(collectionContinuationQuery(continuation, graphScope, graphRef.current), false, endpoint, COLLECTION_CONTINUATION_LIMIT,
       (before, after) => {
         if (after.edges.length > before.edges.length || (after.statementLinks?.length ?? 0) > (before.statementLinks?.length ?? 0)) return;
         setBlockedContinuations((current) => new Map(current).set(headId, { edges: after.edges, scope: graphScope }));
