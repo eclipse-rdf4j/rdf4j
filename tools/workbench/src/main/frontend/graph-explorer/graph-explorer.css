@@ -2960,6 +2960,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 
 .graph-explorer .graph-canvas.webgl-active .edge.collection-membership path,
 .graph-explorer .graph-canvas.webgl-active .edge.collection-item-link path,
+.graph-explorer .graph-canvas.webgl-active .edge.collection-via-link path,
 .graph-explorer .graph-canvas.webgl-active .edge.collection-row-edge path,
 .graph-explorer .graph-canvas.webgl-active .edge.is-self-loop path,
 .graph-explorer .graph-canvas.webgl-active.has-active .edge.touches-active path,

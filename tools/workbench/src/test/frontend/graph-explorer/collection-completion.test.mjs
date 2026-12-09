@@ -15,11 +15,13 @@ import {
   LIST_COMPLETION_ROUNDS,
   LIST_COMPLETION_ROW_LIMIT,
   LIST_COMPLETION_STARTS,
+  listCompletionNote,
   listCompletionQuery,
   listCompletionStarts,
   loadListClosure,
 } from "../../../main/frontend/graph-explorer/collection-completion.ts";
 import { analyzeCollections } from "../../../main/frontend/graph-explorer/graph-collections.ts";
+import { RdfExplorer } from "../../../main/frontend/graph-explorer/rdf-explorer.ts";
 import { sparqlNodeId } from "../../../main/frontend/graph-explorer/rdf-terms.ts";
 
 const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -153,4 +155,92 @@ test("expanding rdf:nil itself does not pull in every list of the repository", a
   const tails = Array.from({ length: 5 }, (_, i) => edge(ref(`tail${i}`), REST, NIL));
   const graph = graphOf(tails);
   assert.deepEqual(listCompletionStarts(graph, graph.nodes.map((n) => n.id), new Set(), [NIL]), []);
+});
+
+/** `count` owners, each with a two-item list of which only the statement to its head is loaded. */
+function unloadedLists(count) {
+  const lists = Array.from({ length: count }, (_, i) => listStatements(`urn:owner${i}`, "urn:unionOf", [`urn:a${i}`, `urn:b${i}`], `l${i}_`));
+  const repository = lists.flatMap((list) => list.edges);
+  /** What listCompletionQuery answers for these lists. */
+  const ask = (asked) => async (starts) => {
+    asked.push(starts.length);
+    const cells = new Set(lists.filter((list) => list.cells.some((cell) => starts.includes(cell))).flatMap((list) => list.cells));
+    return { rows: repository.filter((e) => cells.has(e.source) || (cells.has(e.target) && e.predicate !== REST)), truncated: false };
+  };
+  return { lists, ask, loaded: lists.map((list) => list.edges[0]) };
+}
+const whole = (graph, lists) => {
+  const analysis = analyzeCollections(graph);
+  return lists.filter((list) => analysis.collections.get(list.cells[0])?.status === "complete").length;
+};
+
+test("the lists that do not fit one round are asked about in the next, not forgotten", async () => {
+  const { lists, ask, loaded } = unloadedLists(100);
+  const graph = graphOf(loaded), asked = [];
+  const closure = await loadListClosure(graph, loaded.flatMap((e) => [e.source, e.target]), ask(asked), merge);
+  assert.deepEqual(asked, [LIST_COMPLETION_STARTS, 100 - LIST_COMPLETION_STARTS]);
+  assert.equal(whole(merge(graph, closure.rows), lists), 100);
+  assert.equal(closure.truncated, false);
+});
+
+test("blank nodes that turn out to be no lists do not end the loading before the lists are asked about", async () => {
+  const { lists, ask, loaded } = unloadedLists(5);
+  // 70 restrictions of which only the statement that points at them is loaded come first in the answer.
+  const restrictions = Array.from({ length: 70 }, (_, i) => edge(`urn:class${i}`, "urn:subClassOf", ref(`r${i}`)));
+  const graph = graphOf([...restrictions, ...loaded]), asked = [];
+  const touched = [...restrictions, ...loaded].flatMap((e) => [e.source, e.target]);
+  const closure = await loadListClosure(graph, touched, ask(asked), merge);
+  assert.equal(whole(merge(graph, closure.rows), lists), 5, "the five lists are whole");
+  assert.equal(closure.truncated, false);
+});
+
+test("lists left over when the rounds run out are reported, not passed over in silence", async () => {
+  const count = LIST_COMPLETION_STARTS * LIST_COMPLETION_ROUNDS + 10;
+  const { lists, ask, loaded } = unloadedLists(count);
+  const graph = graphOf(loaded), asked = [];
+  const closure = await loadListClosure(graph, loaded.flatMap((e) => [e.source, e.target]), ask(asked), merge);
+  assert.equal(asked.length, LIST_COMPLETION_ROUNDS);
+  assert.equal(whole(merge(graph, closure.rows), lists), count - 10);
+  assert.equal(closure.truncated, true);
+});
+
+test("a long loaded list costs one walk, not one walk for each of its cells", () => {
+  const list = listStatements("urn:owner", "urn:members", Array.from({ length: 6000 }, (_, i) => `urn:m${i}`), "long");
+  const graph = graphOf(list.edges);
+  const started = performance.now();
+  assert.deepEqual(listCompletionStarts(graph, list.edges.flatMap((e) => [e.source, e.target])), []);
+  // Quadratic, this took seconds; the analysis of the same graph takes some tens of milliseconds.
+  assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`);
+});
+
+test("what a load says about its lists tells a cut from a failure", () => {
+  assert.equal(listCompletionNote({ truncated: false }), "");
+  assert.match(listCompletionNote({ truncated: true }), /Not every list was loaded whole/);
+  assert.match(listCompletionNote({ truncated: true }), /Load continuation/);
+  assert.match(listCompletionNote({ truncated: false, failed: true }), /could not be loaded/);
+  assert.doesNotMatch(listCompletionNote({ truncated: false, failed: true }), /Load continuation/);
+});
+
+const EMPTY = { nodes: [], edges: [], revision: 0 };
+const certified = (value) => ({ type: "bnode", value, "rdf4j:reference": true });
+const iri = (value) => ({ type: "uri", value });
+
+test("a list question the repository does not answer keeps the load and is told apart from a cut", async () => {
+  let asked = 0;
+  const explorer = new RdfExplorer("urn:endpoint:lists-fail", ["en"], async () => { asked++; throw new Error("The repository is not available."); });
+  const result = await explorer.wholeLists(EMPTY, [{ source: iri("urn:owner"), predicate: iri("urn:unionOf"), target: certified("head") }]);
+  assert.equal(asked, 1);
+  assert.deepEqual(result, { bindings: [], truncated: false, failed: true });
+});
+
+test("expanding rdf:nil follows no list through the explorer, whichever expansion names it", async () => {
+  const queries = [];
+  const explorer = new RdfExplorer("urn:endpoint:lists-nil", ["en"], async (query) => { queries.push(query); return { results: { bindings: [] } }; });
+  // The answer of rdf:nil's incoming rdf:rest: the last cell of every list of the repository.
+  const tails = Array.from({ length: 5 }, (_, i) => ({ source: certified(`tail${i}`), predicate: iri(REST), target: iri(NIL) }));
+  assert.deepEqual(await explorer.wholeLists(EMPTY, tails, [NIL]), { bindings: [], truncated: false });
+  assert.equal(queries.length, 0, "no list is asked about");
+  // Without the name of what was expanded, every one of those lists would be loaded.
+  await explorer.wholeLists(EMPTY, tails, []);
+  assert.equal(queries.length, 1);
 });

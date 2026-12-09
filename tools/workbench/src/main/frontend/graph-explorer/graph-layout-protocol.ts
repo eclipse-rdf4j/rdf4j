@@ -12,7 +12,9 @@ import type { Graph } from "./graph-types.ts";
 import type { computeGraphLayout, LayoutOptions } from "./graph-layout-engine.ts";
 
 export type GraphLayoutResult = Awaited<ReturnType<typeof computeGraphLayout>>;
-export type ExpansionStep = {kind: 'place'; anchorIds: readonly string[]} | {kind: 'route'; totalEdges: number};
+export type ExpansionStep = {kind: 'place'; anchorIds: readonly string[]} | {kind: 'route'; totalEdges: number; flow?: boolean} |
+  /** Routes for a drawing as it stands (see routeDrawing); `moved` are the cards moved since it was last routed. */
+  {kind: 'reroute'; moved?: readonly string[]};
 export type GraphLayoutRequest = { requestId: number; graph: Graph; options: LayoutOptions; expansion?: ExpansionStep };
 export type GraphLayoutReply =
   | { requestId: number; result: GraphLayoutResult }

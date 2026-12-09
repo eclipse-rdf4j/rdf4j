@@ -250,7 +250,7 @@ export const EdgeView = memo(function EdgeView({
   const className =
     `edge${edge.source === edge.target ? " is-self-loop" : ""}${touchesActive ? " touches-active" : ""}` +
     `${touchesSelection ? " touches-selection" : ""}${onPath ? " is-on-path" : ""}${labelPlacement ? " show-label" : ""}` +
-    `${selected ? " is-selected" : ""}${membership ? (edge.collection?.directed ? " collection-item-link" : " collection-membership") : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}`;
+    `${selected ? " is-selected" : ""}${edge.collection?.via ? " collection-via-link" : membership ? (edge.collection?.directed ? " collection-item-link" : " collection-membership") : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}`;
   return (
     // The canvas picks edges on pointer-up (it captures the pointer, so a click here would land on the canvas).
     <g className={className} data-edge-id={edge.id} data-hover-node-id={hoverNodeId}>

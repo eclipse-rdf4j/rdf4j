@@ -33,3 +33,24 @@ export function routeDrawnGraph(graph: Graph, showValues: boolean): { bends: Map
   const shown = withCollapsedClassLinks(drawn).graph;
   return routeEdges(shown.nodes, shown.edges);
 }
+
+/**
+ * The cards that stand elsewhere in `after` than in `before`, for two drawings of the same cards and arrows (a drag,
+ * an undone move). Undefined when the drawings differ in more than positions: then no arrow's route can be kept.
+ */
+export function movedBetween(before: Graph, after: Graph): Set<string> | undefined {
+  if (before.nodes.length !== after.nodes.length || before.edges.length !== after.edges.length) return undefined;
+  const stood = new Map(before.nodes.map((node) => [node.id, node]));
+  const arrows = new Map(before.edges.map((edge) => [edge.id, edge]));
+  for (const edge of after.edges) {
+    const was = arrows.get(edge.id);
+    if (!was || was.source !== edge.source || was.target !== edge.target) return undefined;
+  }
+  const moved = new Set<string>();
+  for (const node of after.nodes) {
+    const was = stood.get(node.id);
+    if (!was) return undefined;
+    if (was.x !== node.x || was.y !== node.y) moved.add(node.id);
+  }
+  return moved;
+}

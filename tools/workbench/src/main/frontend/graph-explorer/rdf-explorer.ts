@@ -734,7 +734,8 @@ export class RdfExplorer {
       return { bindings: loaded, truncated: closure.truncated };
     } catch (error) {
       if (signal?.aborted) throw error;
-      return { bindings: loaded, truncated: true };
+      // Not a cut: the repository did not answer. The caller says which (see listCompletionNote).
+      return { bindings: loaded, truncated: false, failed: true };
     }
   }
   /** How many links each node has in the repository (see linkCountQuery); counts stop at `cap + 1`. */

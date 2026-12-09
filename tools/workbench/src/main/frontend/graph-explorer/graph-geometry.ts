@@ -851,7 +851,9 @@ export function drawnEdgeGeometry(edge: GraphEdge, source: GraphNode, target: Gr
     };
     side = reach(1) <= reach(-1) ? 1 : -1;
   }
-  const endSide = sameCard || stacked ? side : -side;
+  // A port faces the other end of its arrow. Only the bracket between two ports of stacked cards (and a loop on one
+  // card) has both ends on one side.
+  const endSide = sameCard || (stacked && fromPort) ? side : -side;
   const start = fromPort || sameCard ? rowPort(source, side, edge.sourceRow) : undefined;
   const end = toPort || sameCard ? rowPort(target, endSide, edge.targetRow) : undefined;
   const lead = Math.max(6, Math.min(PORT_LEAD + Math.min(36, Math.abs(bend) / 2), stacked || sameCard ? Infinity : between / 2));
@@ -912,6 +914,15 @@ export function collectionPortMarkers(edges: readonly GraphEdge[], curves: Reado
  */
 export function mentionShown(edge: GraphEdge, pointedAt: readonly (string | null | undefined)[], selected?: ReadonlySet<string>) {
   return !edge.collection?.mention || pointedAt.includes(edge.target) || Boolean(selected?.has(edge.target));
+}
+
+/**
+ * The edges that are drawn: all but the mentions that are hidden (see mentionShown), unless one is on the highlighted
+ * path. What is not drawn is not there for the pointer either, nor in the zoomed-out view.
+ */
+export function shownEdges<Edge extends GraphEdge>(edges: readonly Edge[], pointedAt: readonly (string | null | undefined)[],
+  selected?: ReadonlySet<string>, onPath?: ReadonlySet<string>): Edge[] {
+  return edges.filter(edge => mentionShown(edge, pointedAt, selected) || Boolean(onPath?.has(edge.id)));
 }
 
 export function edgeTouchesResource(edge: GraphEdge, id: string | null) {

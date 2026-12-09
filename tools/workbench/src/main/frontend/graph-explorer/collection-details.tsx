@@ -22,6 +22,7 @@ import {
   collectionMemberWindow,
   collectionSummary,
   canToggleCollectionView,
+  foldsCollection,
 } from "./collection-presentation.ts";
 import "./collection-details.css";
 
@@ -163,11 +164,11 @@ export function CollectionDetails(props: CollectionDetailsProps) {
       <p className="collection-details-note">
         {info.status === "complete" ? "The loaded sequence reaches rdf:nil. Only loaded statements were checked." : info.reason ?? "More statements are needed to determine this list's members."}
       </p>
-      {info.status === "complete" && !info.collapsible && info.reason ? <p className="collection-details-note">{info.reason}</p> : null}
-      {props.overview && canToggleCollectionView(analysis, headId) && !expanded && info.loadedCount > 0 ? <p className="collection-details-note">
+      {info.status === "complete" && !foldsCollection(info, props.style) && info.reason ? <p className="collection-details-note">{info.reason}</p> : null}
+      {props.overview && canToggleCollectionView(analysis, headId, props.style) && !expanded && info.loadedCount > 0 ? <p className="collection-details-note">
         In this overview, select list items below. Linked resources keep their own nodes.
       </p> : null}
-      {canToggleCollectionView(analysis, headId) && props.style !== "raw" ? (
+      {canToggleCollectionView(analysis, headId, props.style) && props.style !== "raw" ? (
         <div className="collection-details-actions">
           <button type="button" className="workbench-action workbench-action--secondary" aria-pressed={expanded} onClick={onToggleStructure}>
             {expanded ? "Show collection" : "Show RDF structure"}

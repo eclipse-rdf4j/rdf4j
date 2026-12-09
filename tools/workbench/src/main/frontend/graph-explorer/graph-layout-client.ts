@@ -118,6 +118,14 @@ export function startGraphLayout(
   return startJob(graph, options, createWorker);
 }
 
+/**
+ * Routes for the arrows of a drawing as its cards stand, from the worker (see routeDrawing): the job answers with bends
+ * and routes, and with `routePatch` where it routed the arrows of the `moved` cards only.
+ */
+export function startGraphRouting(graph: Graph, moved?: readonly string[], createWorker: () => LayoutWorker = createLayoutWorker) {
+  return startJob(graph, {}, createWorker, {kind: 'reroute', moved});
+}
+
 function startJob(graph: Graph, options: LayoutOptions, createWorker: () => LayoutWorker, expansion?: ExpansionStep) {
   const pooled = createWorker === createLayoutWorker;
   if (pooled) {
@@ -204,7 +212,9 @@ function startJob(graph: Graph, options: LayoutOptions, createWorker: () => Layo
 /** Placement can discover another blocking rectangle beyond its original query. Each retry strictly adds
  * context. A revision change cancels the active lease, including the route pass that follows placement. */
 export function startExpansionLayout(scene: ExpansionScene, request: ExpansionRequest,
-  options: Pick<LayoutOptions, "includeRoutes" | "aspectRatio" | "movableNodeIds">,
+  options: Pick<LayoutOptions, "includeRoutes" | "aspectRatio" | "movableNodeIds"> & {
+    /** Whether lists carry the whole drawing (listFlowApplies): its arrows are then routed to the ports of their rows. */
+    listFlow?: boolean },
   onPlaced?: (positions: ReadonlyMap<string, PointerPosition>) => void) {
   let active: ReturnType<typeof startJob> | undefined;
   let cancelled = false;
@@ -241,7 +251,7 @@ export function startExpansionLayout(scene: ExpansionScene, request: ExpansionRe
     const {graph, ids, totalEdges} = scene.routing(request, positions);
     result.routePatch = ids;
     if (!graph.edges.length) return result;
-    active = startJob(graph, {badgeWidths: localBadges(graph)}, createLayoutWorker, {kind: 'route', totalEdges});
+    active = startJob(graph, {badgeWidths: localBadges(graph)}, createLayoutWorker, {kind: 'route', totalEdges, flow: options.listFlow});
     const routed = await active.promise;
     check();
     for (const [id, bend] of routed.bends) if (ids.has(id)) result.bends.set(id, bend);

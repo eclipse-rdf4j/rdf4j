@@ -34,6 +34,7 @@ export const LIST_COMPLETION_STARTS = 64;
  */
 export function listCompletionStarts(
   graph: Graph, touched: Iterable<string>, asked: ReadonlySet<string> = new Set(), expanded: readonly string[] = [],
+  limit = LIST_COMPLETION_STARTS,
 ): string[] {
   if (expanded.includes(RDF_NIL)) return [];
   const analysis = analyzeCollections(graph);
@@ -52,22 +53,36 @@ export function listCompletionStarts(
       starts.add(id);
     }
   };
+  // The first cell of the list each cell is in. Every cell of a walk learns it, so a long list is walked once however
+  // many of its cells were touched.
+  const heads = new Map<string, string>();
+  const headOf = (cell: string) => {
+    const walked: string[] = [];
+    let head = cell;
+    for (const seen = new Set<string>(); !heads.has(head) && !seen.has(head); ) {
+      seen.add(head);
+      walked.push(head);
+      const before = previous.get(head);
+      if (before === undefined) break;
+      head = before;
+    }
+    head = heads.get(head) ?? head;
+    for (const id of walked) heads.set(id, head);
+    return head;
+  };
+  const considered = new Set<string>();
   for (const id of touched) {
-    if (starts.size >= LIST_COMPLETION_STARTS) break;
-    if (id === RDF_NIL) continue;
+    if (starts.size >= limit) break;
+    if (id === RDF_NIL || considered.has(id)) continue;
+    considered.add(id);
     if (analysis.cells.has(id)) {
       const info = analysis.collections.get(id);
       if (info?.status === "partial") add(info.continuationId);
-      let head = id;
-      const seen = new Set([head]);
-      for (let before = previous.get(head); before !== undefined && !seen.has(before); before = previous.get(head)) {
-        seen.add(before);
-        head = before;
-      }
+      const head = headOf(id);
       if (!owned.has(head)) add(head);
     } else if (kinds.get(id) === "blank" && !hasOutgoing.has(id)) add(id);
   }
-  return [...starts].slice(0, LIST_COMPLETION_STARTS);
+  return [...starts].slice(0, limit);
 }
 
 /**
@@ -92,9 +107,21 @@ LIMIT ${limit + 1}`;
 
 export type ListClosure<Row> = {
   rows: Row[];
-  /** An answer was cut short, or lists were still nested after the last round: some list may be incomplete. */
+  /**
+   * An answer was cut short, or there were still lists to ask about after the last round (nested ones, or more lists
+   * than the rounds hold): some list may be incomplete.
+   */
   truncated: boolean;
 };
+
+/**
+ * What a load says after its status about the lists it could not make whole: `truncated` as above, `failed` when the
+ * repository did not answer the question about them at all.
+ */
+export function listCompletionNote(lists: { truncated: boolean; failed?: boolean }) {
+  if (lists.failed) return " The rest of the lists it touches could not be loaded.";
+  return lists.truncated ? " Not every list was loaded whole: select one that is cut short and use Load continuation for the rest." : "";
+}
 
 /**
  * Ask round by round until the lists around `touched` are whole: an answer names new cells, and the items it brings
@@ -112,15 +139,18 @@ export async function loadListClosure<Row extends { source: string; target: stri
   let current = graph;
   let frontier = [...touched];
   for (let round = 0; ; round++) {
-    const starts = listCompletionStarts(current, frontier, asked, expanded);
-    if (!starts.length) return { rows, truncated: false };
+    // Every start there is, so that those one round cannot hold wait for the next instead of being forgotten. (A start
+    // that waits is looked at again then: an earlier answer may have brought its list already.)
+    const found = listCompletionStarts(current, frontier, asked, expanded, Infinity);
+    if (!found.length) return { rows, truncated: false };
     if (round >= LIST_COMPLETION_ROUNDS) return { rows, truncated: true };
+    const starts = found.slice(0, LIST_COMPLETION_STARTS), waiting = found.slice(LIST_COMPLETION_STARTS);
     for (const id of starts) asked.add(id);
     const answer = await ask(starts);
     for (const row of answer.rows) rows.push(row);
     if (answer.truncated) return { rows, truncated: true };
-    if (!answer.rows.length) return { rows, truncated: false };
-    current = merge(current, answer.rows);
-    frontier = [...new Set(answer.rows.flatMap((row) => [row.source, row.target]))];
+    // An empty answer says that these starts are no lists; it says nothing about the ones that wait.
+    if (answer.rows.length) current = merge(current, answer.rows);
+    frontier = [...new Set([...waiting, ...answer.rows.flatMap((row) => [row.source, row.target])])];
   }
 }

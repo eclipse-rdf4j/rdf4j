@@ -63,6 +63,15 @@ export function applyRoutePatch<T>(current: Map<string, T>, updates: ReadonlyMap
   return next;
 }
 
+/**
+ * The routes (or bends) after a layout: what it routed, and where it routed some arrows only (`patch`, see
+ * routeEdges in graph-layout-engine.ts) the routes the other arrows had.
+ */
+export function routedAfterLayout<T>(current: Map<string, T>, updates: ReadonlyMap<string, T> | undefined,
+  patch: ReadonlySet<string> | undefined): Map<string, T> {
+  return patch ? applyRoutePatch(current, updates, patch) : new Map(updates);
+}
+
 type IndexedArrow = {
   first: Bounds;
   last: Bounds;

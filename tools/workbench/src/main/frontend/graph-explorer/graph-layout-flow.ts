@@ -63,23 +63,25 @@ type DotResult = {
 };
 
 /**
- * A card as a table whose cells are the ports: exactly as tall as the header and rows the canvas draws, between two
- * equal margins (so the table's centre is the card's).
+ * A card as a table whose cells are the ports: exactly as tall as the header and rows the canvas draws. Where the
+ * cards are still to be placed (`lead`), it stands between two equal margins (so the table's centre is the card's):
+ * the room the layout keeps round a list. A card that is placed already is an obstacle of its own size, no more: the
+ * cards beside it may be nearer than that room, and Graphviz routes nothing round obstacles that touch.
  */
 function cardTable(cardWidth: number, height: number, rows: number, lead: number) {
   const width = cardWidth + 2 * lead;
   const cell = (port: string, cellHeight: number) =>
     `<TR><TD PORT="${port}" FIXEDSIZE="TRUE" WIDTH="${width}" HEIGHT="${cellHeight}"></TD></TR>`;
-  const footer = height - COLLECTION_HEADER_HEIGHT - rows * COLLECTION_ROW_HEIGHT;
-  return `<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">${cell('above', LIST_MARGIN)}${cell('h', COLLECTION_HEADER_HEIGHT)}${
-    Array.from({ length: rows }, (_, row) => cell(`r${row + 1}`, COLLECTION_ROW_HEIGHT)).join('')}${footer > 0 ? cell('f', footer) : ''}${cell('below', LIST_MARGIN)}</TABLE>`;
+  const footer = height - COLLECTION_HEADER_HEIGHT - rows * COLLECTION_ROW_HEIGHT, margin = (port: string) => (lead ? cell(port, LIST_MARGIN) : '');
+  return `<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">${margin('above')}${cell('h', COLLECTION_HEADER_HEIGHT)}${
+    Array.from({ length: rows }, (_, row) => cell(`r${row + 1}`, COLLECTION_ROW_HEIGHT)).join('')}${footer > 0 ? cell('f', footer) : ''}${margin('below')}</TABLE>`;
 }
 
 type Flow = { positions: Map<string, PointerPosition>; bends: Map<string, number>; routes: Map<string, EdgeRoute> };
 type Attributes = Record<string, string | number | boolean | { html: string }>;
 type Side = -1 | 1;
 /** The side an arrow uses at each end: of a port (`from`, `to`), or of a plain card (`plainFrom`, `plainTo`). */
-type Sides = { from?: Side; to?: Side; plainFrom?: Side; plainTo?: Side };
+type Sides = { from?: Side; to?: Side; plainFrom?: Side; plainTo?: Side; stacked?: boolean };
 
 /** The cards as dot nodes: a list card as its table of ports, any other as a box of its size. */
 function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number, attributesOf?: (node: GraphNode) => Attributes) {
@@ -98,14 +100,15 @@ function dotCards(graph: Graph, cards: readonly GraphNode[], lead: number, attri
   // A row beyond the card's last drawn row has no port: its arrow joins the card like any other.
   const port = (id: string, position?: number) => (position ? (position <= rowsOf.get(id)! ? `r${position}` : null) : 'h');
   /** The arrows as dot edges, each leaving and arriving on the sides `sidesOf` gives it where its end has a port. */
-  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side; stacked?: boolean }, labelled = false) => {
+  const dotEdges = (sidesOf: (edge: GraphEdge) => { from: Side; to: Side; stacked?: boolean }, labelled = false, only?: ReadonlySet<string>) => {
     const sides = new Map<string, Sides>();
     const edges = graph.edges.flatMap((edge, index) => {
       const tail = names.get(edge.source), head = names.get(edge.target);
+      if (only && !only.has(edge.id)) return [];
       if (!tail || !head || tail === head || !cards.includes(graph.nodes[Number(tail.slice(1))]) || !cards.includes(graph.nodes[Number(head.slice(1))])) return [];
       // Without an arrowhead of its own, dot's curve runs all the way to the card or the port.
       const eid = `e${index}`, attributes: Record<string, string | { html: string }> = { eid, arrowhead: 'none', arrowtail: 'none' };
-      const wanted = sidesOf(edge), side: Sides = {};
+      const wanted = sidesOf(edge), side: Sides = wanted.stacked ? { stacked: true } : {};
       // A mention does not decide where its item stands: the item's own statements do, and the mention may point back.
       if (edge.collection?.mention) attributes.constraint = 'false';
       // An empty table as large as the label: dot keeps that room free beside the arrow, between the layers.
@@ -250,11 +253,11 @@ function throughCard(points: readonly PointerPosition[], card: GraphNode & Point
  */
 function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, GraphNode & PointerPosition>,
   sides: ReadonlyMap<string, Sides>, lead: number, toCanvas: (x: number, y: number) => PointerPosition) {
-  /** An end that dot left on the border of the room kept beside a list, brought in to the card's own side. */
+  /** An end that dot left on the border of the room kept round a list, brought in to the card's own border. */
   const toCard = (point: PointerPosition, card: GraphNode & PointerPosition) => {
     if (!lead || !card.collection?.preview.length) return point;
-    const half = graphNodeSize(card).width / 2;
-    return { x: Math.max(card.x - half, Math.min(card.x + half, point.x)), y: point.y };
+    const { width, height } = graphNodeSize(card);
+    return { x: Math.max(card.x - width / 2, Math.min(card.x + width / 2, point.x)), y: Math.max(card.y - height / 2, Math.min(card.y + height / 2, point.y)) };
   };
   const drawn = new Set(routedEdgesOf(graph).map(edge => edge.id));
   const rooms: LabelRoom[] = [];
@@ -339,15 +342,18 @@ function routesOf(graph: Graph, result: DotResult, placed: ReadonlyMap<string, G
     // Dot routes round every card but the two an arrow joins. Between two cards of one column, which the arrow
     // leaves and reaches on the same side, its curve may still run through one of them; the arrow is then one
     // curve that swings out on that side, clear of both (their sides are where it starts and ends).
+    // The same curve suits two stacked cards whose arrow dot kept clear of them: both ends are on one side a few
+    // pixels apart, and dot's route is a hairpin there.
     const outFrom = side.from ?? side.plainFrom, outTo = side.to ?? side.plainTo, found = outFrom && outTo ? trouble() : 0;
-    if (outFrom && outTo && found >= 1000) {
+    const hairpin = Boolean(side.stacked) && outFrom === outTo && found < 1000;
+    if (outFrom && outTo && (found >= 1000 || hairpin)) {
       const drawn = [...controls], start = controls[0], end = controls[last];
       const swing = outFrom === outTo ? outFrom * (Math.max(outFrom * start.x, outFrom * end.x) + 4 * CURVE_STEP) : undefined;
       const reach = Math.max(3 * CURVE_STEP, Math.abs(end.x - start.x) / 2);
       controls.splice(0, controls.length, start, { x: swing ?? start.x + outFrom * reach, y: start.y }, { x: swing ?? end.x + outTo * reach, y: end.y }, end);
       // Unless that is no better, or takes the arrow through more of the other cards: it knows nothing of them.
       const swung = trouble();
-      if (swung >= found || swung % 1000 > found % 1000) controls.splice(0, controls.length, ...drawn);
+      if (hairpin ? swung > found : swung >= found || swung % 1000 > found % 1000) controls.splice(0, controls.length, ...drawn);
     }
     last = controls.length - 1;
     const points = [...(from && lead ? [from] : []), ...sampled(controls), ...(to && lead ? [to] : [])];
@@ -457,7 +463,7 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
  * its port and round the cards in between, as in the flow. An arrow leaves a row on the side its other end is on;
  * between two cards in one column it uses the same side of both.
  */
-export async function routeListFlow(graph: Graph): Promise<Pick<Flow, 'bends' | 'routes'>> {
+export async function routeListFlow(graph: Graph, only?: ReadonlySet<string>): Promise<Pick<Flow, 'bends' | 'routes'> | undefined> {
   const viz = await graphvizRuntime();
   const placed = new Map(graph.nodes.map(node => [node.id, { ...node, x: node.x ?? 0, y: node.y ?? 0 }]));
   // Graphviz measures up from the bottom; it keeps the positions it is given, moved as a whole.
@@ -465,15 +471,28 @@ export async function routeListFlow(graph: Graph): Promise<Pick<Flow, 'bends' | 
   const { edges, sides } = dotEdges(edge => {
     const source = placed.get(edge.source)!, target = placed.get(edge.target)!, across = target.x - source.x;
     const from: Side = across >= 0 ? 1 : -1;
-    const apart = Math.abs(across) >= (graphNodeSize(source).width + graphNodeSize(target).width) / 2;
-    return { from, to: apart ? (-from as Side) : from, stacked: !apart };
-  });
+    const halfSource = graphNodeSize(source).width / 2, halfTarget = graphNodeSize(target).width / 2;
+    if (Math.abs(across) >= halfSource + halfTarget) return { from, to: -from as Side };
+    // One above the other: the arrow leaves and arrives on one side, the one where the way round both cards is
+    // shorter (as drawnEdgeGeometry brackets them).
+    const reach = (way: Side) => {
+      const outer = way * Math.max(way * (source.x + way * halfSource), way * (target.x + way * halfTarget));
+      return Math.abs(outer - (source.x + way * halfSource)) + Math.abs(outer - (target.x + way * halfTarget));
+    };
+    const side: Side = reach(1) <= reach(-1) ? 1 : -1;
+    return { from: side, to: side, stacked: true };
+  }, false, only);
   if (!edges.length) return { bends: new Map(), routes: new Map() };
-  const result = JSON.parse(viz.renderString({
+  const rendered = viz.render({
     directed: true, strict: false,
     graphAttributes: { splines: 'true', sep: `+${ROUTE_MARGIN + 1}`, esep: `+${ROUTE_MARGIN}`, outputorder: 'nodesfirst' },
     nodeAttributes: { fontsize: 1 }, nodes, edges,
-  }, { engine: 'nop', format: 'json0' })) as DotResult;
+  }, { engine: 'nop', format: 'json0' });
+  if (rendered.status !== 'success') throw new Error(rendered.errors.map(error => error.message).join(' ') || 'Routing failed.');
+  // Cards that touch or overlap leave Graphviz no room to route in: it then joins every pair of cards with a straight
+  // line, through whatever stands between them. The caller routes such a drawing another way.
+  if (rendered.errors.some(error => /straight line edges/i.test(error.message))) return undefined;
+  const result = JSON.parse(rendered.output) as DotResult;
   const anchor = result.objects?.find(object => object.pos), given = anchor && graph.nodes[Number(anchor.name.slice(1))];
   if (!anchor || !given) throw new Error('Routing returned no card coordinates.');
   const [x, y] = anchor.pos!.split(',').map(Number), moved = { x: x - (given.x ?? 0), y: y + (given.y ?? 0) };

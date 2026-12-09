@@ -15,8 +15,11 @@ import {
   COLLECTION_LINK_LIMIT,
   COLLECTION_STYLES,
   analyzeCollections,
+  collectionHidePlan,
+  placeListsWithoutOwner,
   projectCollections,
 } from "../../../main/frontend/graph-explorer/graph-collections.ts";
+import { removeGraphNodes } from "../../../main/frontend/graph-explorer/graph-operations.ts";
 import { collectionFooter } from "../../../main/frontend/graph-explorer/collection-presentation.ts";
 
 const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -226,4 +229,28 @@ test("card: a large graph has no rows, so a list's summary card is joined to eac
   // Below that size nothing changes: the items are rows.
   const small = graphOf([...list(["urn:a", "urn:b", "urn:a"]), edge("urn:a", "urn:subClassOf", "urn:top", "subclass of")]);
   assert.deepEqual(projectCollections(small, analyzeCollections(small), { style: "card" }).graph.edges.filter((item) => item.collection), []);
+});
+
+test("direct: a list whose owner is hidden is drawn where the owner stood", () => {
+  // The direct style draws a list through its owner: the list has no card, so no layout ever placed it. Hiding the
+  // owner leaves the list to be drawn as a node of its own, and nothing is arranged when cards are hidden.
+  const members = ["urn:a", "urn:b"];
+  const cells = members.map((_, i) => `cell${i}`);
+  const edges = [edge("urn:owner", "urn:unionOf", "cell0")];
+  members.forEach((member, i) => edges.push(edge(cells[i], `${RDF}first`, member), edge(cells[i], `${RDF}rest`, cells[i + 1] ?? NIL)));
+  edges.push(edge("urn:a", "urn:subClassOf", "urn:top"), edge("urn:b", "urn:subClassOf", "urn:top"));
+  const at = { "urn:owner": { x: 400, y: -120 }, "urn:a": { x: 700, y: -200 }, "urn:b": { x: 700, y: -60 }, "urn:top": { x: 1000, y: -120 },
+    cell0: { x: 180, y: 170 }, cell1: { x: 360, y: 170 } };
+  const raw = { revision: 1, edges, nodes: [iri("urn:owner"), ...members.map(iri), iri("urn:top"), ...cells.map(blank), iri(NIL)].map((item) => ({ ...item, ...at[item.id] })) };
+  const shown = projectCollections(raw, analyzeCollections(raw), { style: "direct" });
+  assert.ok(!shown.graph.nodes.some((item) => item.id === "cell0"), "the list has no node while its owner is drawn");
+  const plan = collectionHidePlan(analyzeCollections(raw), shown, new Set(["urn:owner"]));
+  const remaining = placeListsWithoutOwner(removeGraphNodes(raw, plan.removed, { ids: plan.listItems, edgeIds: plan.membershipEdgeIds }), raw, shown, plan.removed);
+  const after = projectCollections(remaining, analyzeCollections(remaining), { style: "direct" }).graph;
+  const head = after.nodes.find((item) => item.id === "cell0");
+  assert.ok(head, "without its owner the list is a node");
+  assert.deepEqual({ x: head.x, y: head.y }, at["urn:owner"]);
+  for (const id of ["urn:a", "urn:b", "urn:top"]) assert.deepEqual((({ x, y }) => ({ x, y }))(after.nodes.find((item) => item.id === id)), at[id], `${id} stays`);
+  // Nothing to do where no owner went: the graph is the one given.
+  assert.equal(placeListsWithoutOwner(raw, raw, shown, new Set(["urn:top"])), raw);
 });

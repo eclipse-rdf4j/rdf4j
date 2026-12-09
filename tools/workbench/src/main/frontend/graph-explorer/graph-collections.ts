@@ -690,26 +690,34 @@ function projectionTopology(
   };
   // The items that keep their own node though a card lists them: each is joined to its rows below.
   const keptOut = new Set<string>();
-  for (const headId of style === "card" ? collapsedHeads : EMPTY_IDS) {
-    if (hiddenNodes.has(headId)) continue;
-    for (const { position, memberId } of collectionEntries(analysis, headId)) {
-      if (analysis.collections.has(memberId) && !hiddenNodes.has(memberId)) continue;
-      // A resource with statements of its own that several folded lists hold belongs to none of them: it keeps
-      // its node, so no list (chosen by nothing but its head's id) takes over the resource and its arrows.
-      if ((owners.get(memberId)!.size > 1 && linked.has(memberId)) || leadsBack(memberId, headId)) {
-        keptOut.add(memberId);
-        continue;
+  const assignRows = (mentions: boolean) => {
+    keptOut.clear();
+    memberRows.clear();
+    for (const headId of style === "card" ? collapsedHeads : EMPTY_IDS) {
+      if (hiddenNodes.has(headId)) continue;
+      for (const { position, memberId } of collectionEntries(analysis, headId)) {
+        if (analysis.collections.has(memberId) && !hiddenNodes.has(memberId)) continue;
+        // A resource with statements of its own that several folded lists hold belongs to none of them: it keeps
+        // its node, so no list (chosen by nothing but its head's id) takes over the resource and its arrows.
+        if ((owners.get(memberId)!.size > 1 && linked.has(memberId)) || (mentions && leadsBack(memberId, headId))) {
+          keptOut.add(memberId);
+          continue;
+        }
+        const previous = memberRows.get(memberId);
+        if (!previous || headId < previous.headId) memberRows.set(memberId, { headId, memberId, position });
       }
-      const previous = memberRows.get(memberId);
-      if (!previous || headId < previous.headId) memberRows.set(memberId, { headId, memberId, position });
     }
-  }
+    const standalone = new Set(base.nodes.filter(node => !hiddenNodes.has(node.id)).map(node => node.id));
+    for (const id of restoredNodes) standalone.add(id);
+    for (const id of memberRows.keys()) standalone.delete(id);
+    return standalone.size;
+  };
   // A large graph (500+ nodes) has summary cards and an ordered inspector, but no on-canvas rows, as dots or cards.
   // Decide at the folded size, so thousands of hidden list cells alone never trigger the fallback.
-  const standalone = new Set(base.nodes.filter(node => !hiddenNodes.has(node.id)).map(node => node.id));
-  for (const id of restoredNodes) standalone.add(id);
-  for (const id of memberRows.keys()) standalone.delete(id);
-  const overview = standalone.size >= LARGE_GRAPH_NODES;
+  // Items that lead back to their list keep their nodes, which only makes the graph larger: one that is large without
+  // them is large with them, and has no rows for them to be kept out of. So the search for them (a walk of up to
+  // REACH_LIMIT nodes for each item) is left to the graphs that draw rows.
+  const overview = assignRows(false) >= LARGE_GRAPH_NODES || assignRows(true) >= LARGE_GRAPH_NODES;
   if (overview) memberRows.clear();
   // An item that is drawn anyway (it has statements of its own) is joined to its row, or to the card when its row
   // is further down than the card shows.
@@ -890,6 +898,23 @@ export type CollectionHidePlan = {
   /** The rdf:first statements that keep those items in their lists. */
   membershipEdgeIds: Set<string>;
 };
+
+/**
+ * A list the direct style draws through its owner has no card, so no layout ever placed it. When its owner is taken
+ * away (`removed`) the list is drawn as a node of its own, and hiding arranges nothing: the list stands where its
+ * owner stood. `before` is the graph with the owner still in it, `shown` its projection.
+ */
+export function placeListsWithoutOwner(remaining: Graph, before: Graph, shown: Pick<CollectionProjection, "listOwners">,
+  removed: ReadonlySet<string>): Graph {
+  const places = new Map<string, { x?: number; y?: number }>();
+  for (const [headId, ownerId] of shown.listOwners ?? []) {
+    if (!removed.has(ownerId) || removed.has(headId)) continue;
+    const owner = before.nodes.find((node) => node.id === ownerId);
+    if (owner?.x !== undefined && owner.y !== undefined) places.set(headId, { x: owner.x, y: owner.y });
+  }
+  if (!places.size) return remaining;
+  return { ...remaining, nodes: remaining.nodes.map((node) => (places.has(node.id) ? { ...node, ...places.get(node.id) } : node)) };
+}
 
 /**
  * What Hide takes away. A folded list is one card: removing an item's node would also remove the rdf:first
