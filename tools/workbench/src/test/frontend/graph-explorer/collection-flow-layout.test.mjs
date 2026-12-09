@@ -12,10 +12,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { computeGraphLayout, routeDrawing, routePlacedEdges } from "../../../main/frontend/graph-explorer/graph-layout-engine.ts";
-import { movedBetween } from "../../../main/frontend/graph-explorer/graph-edge-routing.ts";
+import { routeDrawnGraph } from "../../../main/frontend/graph-explorer/graph-edge-routing.ts";
+import { routedEdgesOf } from "../../../main/frontend/graph-explorer/graph-layout-routed-repair.ts";
 import { routeEdges as routeUsual } from "../../../main/frontend/graph-explorer/graph-edge-router.ts";
 import { computeListFlowLayout, listFlowApplies, routeListFlow } from "../../../main/frontend/graph-explorer/graph-layout-flow.ts";
-import { collectionPortMarkers, drawnEdgeGeometry, edgeLabelSize, graphNodePresentation, graphNodeSize, mentionShown, placeEdgeLabels, shownEdges } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
+import { collectionPortMarkers, drawnEdgeGeometry, edgeLabelSize, graphNodePresentation, graphNodeSize, mentionShown, placeEdgeLabels, shownEdges, staleRoutes } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
 import { COLLECTION_HEADER_HEIGHT, COLLECTION_ROW_HEIGHT } from "../../../main/frontend/graph-explorer/collection-presentation.ts";
 import { graphSvg } from "../../../main/frontend/graph-explorer/graph-export.ts";
 import { projectCollections, RDF_FIRST, RDF_REST, RDF_NIL } from "../../../main/frontend/graph-explorer/graph-collections.ts";
@@ -545,6 +546,10 @@ test("a repair leaves a flow where it stands, and makes room only where cards ov
   }
   const moved = piled.nodes.filter(item => { const at = parted.positions.get(item.id); return at.x !== item.x || at.y !== item.y; }).map(item => item.id);
   assert.ok(moved.length >= 1 && moved.length <= 3, `only the cards in the way move: ${moved}`);
+  // The room it makes is room Graphviz can route in: the arrows still run to their ports afterwards.
+  const after = { ...piled, nodes: piled.nodes.map(item => ({ ...item, ...parted.positions.get(item.id) })) };
+  assert.ok(await routeListFlow(after), "the parted cards are routed round");
+  assertPortRoutes(after, parted.routes);
 });
 
 test("placing a few cards in a large flow routes their arrows only, and says which", async () => {
@@ -577,12 +582,15 @@ test("after a card of a flow was moved, its arrows are routed to their ports aga
   const graph = ontology();
   const { positions } = await computeListFlowLayout(graph);
   const before = { ...graph, nodes: graph.nodes.map(item => ({ ...item, ...positions.get(item.id) })) };
+  const first = await routeDrawing(before);
+  assert.deepEqual(staleRoutes(before, first.routes), new Set(), "every arrow of a drawing just routed has its route");
   const after = { ...before, nodes: before.nodes.map(item => (item.id === "Food" ? { ...item, x: item.x + 60, y: item.y - 300 } : item)) };
-  assert.deepEqual(movedBetween(before, after), new Set(["Food"]));
-  const routed = await routeDrawing(after, movedBetween(before, after));
   const theirs = after.edges.filter(item => item.source === "Food" || item.target === "Food").map(item => item.id).sort();
   assert.ok(theirs.length >= 3);
-  assert.deepEqual([...routed.routePatch].sort(), theirs, "only the arrows of the moved card are routed, however small the drawing");
+  const stale = staleRoutes(after, first.routes);
+  assert.deepEqual([...stale].sort(), theirs, "the arrows of the moved card are the ones without a route that fits");
+  const routed = await routeDrawing(after, stale);
+  assert.deepEqual([...routed.routePatch].sort(), theirs, "only those are routed, however small the drawing");
   assert.deepEqual([...routed.routes.keys()].sort(), theirs);
   const nodes = placedNodes(after, positionsOf(after));
   for (const id of theirs) {
@@ -590,19 +598,83 @@ test("after a card of a flow was moved, its arrows are routed to their ports aga
     assert.deepEqual(drawnEdgeGeometry(item, nodes.get(item.source), nodes.get(item.target), 0, undefined, undefined, route).points, route.points,
       `${id} is drawn along its new route`);
   }
+  assert.deepEqual(staleRoutes(after, new Map([...first.routes, ...routed.routes])), new Set(), "and then every arrow has its route again");
   // With nothing to go by (a stored view, say), every arrow is routed, to the ports as the flow does.
   const all = await routeDrawing(after);
   assert.equal(all.routePatch, undefined);
   assertPortRoutes(after, all.routes);
 });
 
-test("which cards moved between two drawings is only said of drawings with the same cards and arrows", () => {
-  const a = { nodes: [{ ...node("a"), x: 0, y: 0 }, { ...node("b"), x: 100, y: 0 }], edges: [edge("a", "knows", "b")], revision: 1 };
-  assert.deepEqual(movedBetween(a, a), new Set());
-  assert.deepEqual(movedBetween(a, { ...a, nodes: [a.nodes[0], { ...a.nodes[1], y: 50 }] }), new Set(["b"]));
-  assert.equal(movedBetween(a, { ...a, nodes: [...a.nodes, { ...node("c"), x: 5, y: 5 }] }), undefined, "a card more");
-  assert.equal(movedBetween(a, { ...a, edges: [] }), undefined, "an arrow less");
-  assert.equal(movedBetween(a, { ...a, edges: [edge("b", "knows", "a")] }), undefined, "another arrow");
+test("an arrow needs a new route when its card moved, changed size, lost its route, or another card stands on its way", async () => {
+  const graph = ontology();
+  const { positions } = await computeListFlowLayout(graph);
+  const placed = { ...graph, nodes: graph.nodes.map(item => ({ ...item, ...positions.get(item.id) })) };
+  const { routes } = await routeDrawing(placed);
+  const of = (id) => placed.edges.filter(item => item.source === id || item.target === id).map(item => item.id).sort();
+  // A label arrived and the card is wider: the arrows would end inside it. Or narrower: they would end short of it.
+  const wide = { ...placed, nodes: placed.nodes.map(item => (item.id === "Food" ? { ...item, label: "Food and everything that can be eaten at all" } : item)) };
+  assert.ok(graphNodeSize(wide.nodes.find(item => item.id === "Food")).width > graphNodeSize(placed.nodes.find(item => item.id === "Food")).width + 20);
+  assert.deepEqual([...staleRoutes(wide, routes)].sort(), of("Food"), "Food grew");
+  assert.deepEqual([...staleRoutes(placed, (await routeDrawing(wide)).routes)].sort(), of("Food"), "Food shrank");
+  // A list that gained a row: the ports of its rows have moved.
+  const list = placed.nodes.find(item => item.collection?.preview.length);
+  const grown = { ...placed, nodes: placed.nodes.map(item => (item.id === list.id
+    ? { ...item, collection: { ...item.collection, preview: [...item.collection.preview, { ...item.collection.preview[0], position: item.collection.preview.length + 1 }] } } : item)) };
+  const staleAtList = staleRoutes(grown, routes);
+  assert.ok(of(list.id).some(id => staleAtList.has(id)), "the arrows at the rows of a list that grew");
+  // Routes that were cleared, or never made (an arrow a fold moved to another card).
+  assert.deepEqual([...staleRoutes(placed, new Map())].sort(), placed.edges.filter(item => item.source !== item.target).map(item => item.id).sort());
+  const [some] = routes.keys();
+  assert.deepEqual(staleRoutes(placed, new Map([...routes].filter(([id]) => id !== some))), new Set([some]));
+  // A card dropped on the way of an arrow that is not its own.
+  const far = placed.edges.map(item => ({ item, route: routes.get(item.id) })).filter(({ route }) => route.points.length > 8)
+    .sort((a, b) => b.route.points.length - a.route.points.length)[0];
+  const middle = far.route.points[Math.floor(far.route.points.length / 2)];
+  const other = placed.nodes.find(item => !item.collection && item.id !== far.item.source && item.id !== far.item.target);
+  const dropped = { ...placed, nodes: placed.nodes.map(item => (item.id === other.id ? { ...item, x: middle.x, y: middle.y } : item)) };
+  const staleAfterDrop = staleRoutes(dropped, routes);
+  assert.ok(staleAfterDrop.has(far.item.id), `${far.item.id} runs under ${other.id} now`);
+  for (const id of of(other.id)) assert.ok(staleAfterDrop.has(id));
+});
+
+test("an arrow routed on its own keeps its place among the arrows that share its side of a card", async () => {
+  // A plain card's arrows fan out along its side. One of them routed again must not land on the middle of the side,
+  // where another already is.
+  const { raw, link, list } = builder();
+  list("Hub", "unionOf", ["x1", "x2"], "u");
+  for (const target of ["T1", "T2", "T3"]) link("Hub", "sees", target);
+  const drawn = projectCollections(raw).graph;
+  const at = new Map([["Hub", { x: 0, y: 0 }], ["u0", { x: -400, y: 0 }], ["T1", { x: 400, y: -150 }], ["T2", { x: 400, y: 0 }], ["T3", { x: 400, y: 150 }]]);
+  const placed = { ...drawn, nodes: drawn.nodes.map(item => ({ ...item, ...at.get(item.id) })) };
+  assert.ok(listFlowApplies(placed));
+  const all = await routeDrawing(placed);
+  const starts = ["T1", "T2", "T3"].map(target => all.routes.get(`Hub>sees>${target}`).points[0].y);
+  assert.ok(starts[0] < starts[1] && starts[1] < starts[2], `fanned out: ${starts}`);
+  for (const target of ["T1", "T2", "T3"]) {
+    const id = `Hub>sees>${target}`, alone = await routeDrawing(placed, new Set([id]));
+    assert.deepEqual([...alone.routes.keys()], [id]);
+    assert.deepEqual(alone.routes.get(id).points[0], all.routes.get(id).points[0], `${id} leaves Hub where it did`);
+  }
+});
+
+test("a drawing that lists do not carry as it is drawn is routed as the page routes it", async () => {
+  // Whether lists carry a drawing is asked of the drawing as a whole, links to class hubs included, by the layout,
+  // by its routing and by the page (which routes such a drawing itself after a drag).
+  const TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+  const { raw, link, list } = builder();
+  list("Pizza", "disjointUnionOf", ["Vegetarian", "Meaty", "Fishy"], "d");
+  list("VegetarianDef", "intersectionOf", ["Pizza", "OnlyVeg", "NoMeat"], "i");
+  link("Vegetarian", "equivalentClass", "VegetarianDef");
+  for (let i = 0; i < 12; i++) { link(`T${i}`, "subClassOf", "Topping"); link(`T${i}`, TYPE, "owl:Class"); link(`T${i}`, "sees", `T${(i + 5) % 12}`); }
+  for (const item of ["Pizza", "Vegetarian", "Meaty", "Fishy", "OnlyVeg", "NoMeat", "Topping", "VegetarianDef"]) link(item, TYPE, "owl:Class");
+  const drawn = projectCollections(raw, undefined, { showValues: true }).graph;
+  assert.ok(!listFlowApplies(drawn), "with its class links the drawing is no flow");
+  assert.ok(listFlowApplies({ ...drawn, edges: routedEdgesOf(drawn) }), "the arrows that are routed alone would make it one");
+  const layout = await computeGraphLayout(drawn, { aspectRatio: 1.6 });
+  const placed = { ...drawn, nodes: drawn.nodes.map(item => ({ ...item, ...layout.positions.get(item.id) })) };
+  const page = routeDrawnGraph(placed, true);
+  assert.deepEqual(layout.routes, page.routes);
+  assert.deepEqual((await routeDrawing(placed)).routes, page.routes);
 });
 
 test("a part of a drawing is routed as the drawing is, whatever the part happens to hold", async () => {
@@ -635,4 +707,48 @@ test("a link that is not drawn is not there for the pointer or the overview eith
   assert.deepEqual(shownEdges(edges, [null], new Set(["Student"])), edges, "its item selected");
   assert.deepEqual(shownEdges(edges, [null], undefined, new Set([item.id])), edges, "on the highlighted path");
   assert.equal(shownEdges([plain], [null]).length, 1);
+});
+
+test("placing cards in a flow does not report the flow's own close spacing as overlapping cards", async () => {
+  // The cards a layout does not move are checked for overlaps it could not resolve, which the page reports ("pairs of
+  // pinned nodes overlap"). The cards of a flow stand closer than other layouts space theirs, and overlap nowhere.
+  const graph = ontology();
+  const { positions } = await computeListFlowLayout(graph);
+  const placed = { ...graph, nodes: graph.nodes.map(item => ({ ...item, ...positions.get(item.id) })) };
+  const plain = placed.nodes.filter(item => !item.collection).map(item => item.id);
+  for (const some of [new Set(plain.slice(0, 2)), new Set(plain.slice(2, 5))]) {
+    const local = await computeGraphLayout(placed, { aspectRatio: 1.6, localNodeIds: some });
+    assert.equal(local.fixedOverlaps ?? 0, 0, `no overlap is left after placing ${[...some]}`);
+    const boxes = placed.nodes.map(item => ({ id: item.id, ...local.positions.get(item.id), ...graphNodeSize(item) }));
+    for (const a of boxes) for (const b of boxes) {
+      if (a.id < b.id) assert.ok(Math.abs(a.x - b.x) >= (a.width + b.width) / 2 || Math.abs(a.y - b.y) >= (a.height + b.height) / 2, `${a.id} and ${b.id} are apart`);
+    }
+  }
+});
+
+test("cards that stand as a flow placed them are not reported as overlapping once the lists are drawn as cells", async () => {
+  // Drawn as RDF cells a graph has no list cards, so it is no flow any more, but its cards stand where the flow put
+  // them: closer than other layouts space theirs, and on top of each other nowhere.
+  const { raw, link, list } = builder();
+  list("Pizza", "disjointUnionOf", ["Vegetarian", "Meaty", "Fishy"], "d");
+  list("ToppingOrBase", "unionOf", ["Topping", "Base"], "u");
+  list("VegOrCheese", "unionOf", ["Cheese", "Vegetable"], "v");
+  for (const sub of ["Cheese", "Vegetable", "Meat", "Fish"]) link(sub, "subClassOf", "Topping");
+  for (const sub of ["Topping", "Base", "Pizza", "Vegetarian", "Meaty", "Fishy"]) link(sub, "subClassOf", "Food");
+  const cards = projectCollections(raw).graph;
+  assert.ok(listFlowApplies(cards));
+  const { positions } = await computeListFlowLayout(cards);
+  const moved = { ...raw, nodes: raw.nodes.map(item => ({ ...item, ...positions.get(item.id) })) };
+  const cells = projectCollections(moved, undefined, { style: "raw" }).graph;
+  assert.ok(!listFlowApplies(cells));
+  const added = new Set(cells.nodes.filter(item => !positions.has(item.id)).map(item => item.id));
+  assert.ok(added.size >= 4, `the cells are new cards: ${[...added]}`);
+  const local = await computeGraphLayout(cells, { aspectRatio: 1.6, localNodeIds: added });
+  const boxes = cells.nodes.map(item => ({ id: item.id, ...local.positions.get(item.id), ...graphNodeSize(item) }));
+  let overlapping = 0;
+  for (const a of boxes) for (const b of boxes) {
+    if (a.id < b.id && Math.abs(a.x - b.x) < (a.width + b.width) / 2 && Math.abs(a.y - b.y) < (a.height + b.height) / 2) overlapping++;
+  }
+  assert.equal(overlapping, 0);
+  assert.equal(local.fixedOverlaps ?? 0, 0);
 });

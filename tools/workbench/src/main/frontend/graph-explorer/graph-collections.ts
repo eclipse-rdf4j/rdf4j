@@ -899,18 +899,26 @@ export type CollectionHidePlan = {
   membershipEdgeIds: Set<string>;
 };
 
+/** From one list to the next of a hidden owner: the height of a list's node without its owner (40) and room between. */
+const ORPHAN_LIST_STEP = 52;
+
 /**
  * A list the direct style draws through its owner has no card, so no layout ever placed it. When its owner is taken
  * away (`removed`) the list is drawn as a node of its own, and hiding arranges nothing: the list stands where its
- * owner stood. `before` is the graph with the owner still in it, `shown` its projection.
+ * owner stood, and the further lists of that owner below it. `before` is the graph with the owner still in it,
+ * `shown` its projection.
  */
 export function placeListsWithoutOwner(remaining: Graph, before: Graph, shown: Pick<CollectionProjection, "listOwners">,
   removed: ReadonlySet<string>): Graph {
   const places = new Map<string, { x?: number; y?: number }>();
+  const placedOf = new Map<string, number>();
   for (const [headId, ownerId] of shown.listOwners ?? []) {
     if (!removed.has(ownerId) || removed.has(headId)) continue;
     const owner = before.nodes.find((node) => node.id === ownerId);
-    if (owner?.x !== undefined && owner.y !== undefined) places.set(headId, { x: owner.x, y: owner.y });
+    if (owner?.x === undefined || owner.y === undefined) continue;
+    const earlier = placedOf.get(ownerId) ?? 0;
+    placedOf.set(ownerId, earlier + 1);
+    places.set(headId, { x: owner.x, y: owner.y + earlier * ORPHAN_LIST_STEP });
   }
   if (!places.size) return remaining;
   return { ...remaining, nodes: remaining.nodes.map((node) => (places.has(node.id) ? { ...node, ...places.get(node.id) } : node)) };

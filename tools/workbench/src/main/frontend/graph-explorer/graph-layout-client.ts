@@ -120,10 +120,10 @@ export function startGraphLayout(
 
 /**
  * Routes for the arrows of a drawing as its cards stand, from the worker (see routeDrawing): the job answers with bends
- * and routes, and with `routePatch` where it routed the arrows of the `moved` cards only.
+ * and routes, and with `routePatch` where it routed the arrows named in `only` alone.
  */
-export function startGraphRouting(graph: Graph, moved?: readonly string[], createWorker: () => LayoutWorker = createLayoutWorker) {
-  return startJob(graph, {}, createWorker, {kind: 'reroute', moved});
+export function startGraphRouting(graph: Graph, only?: readonly string[], createWorker: () => LayoutWorker = createLayoutWorker) {
+  return startJob(graph, {}, createWorker, {kind: 'reroute', only});
 }
 
 function startJob(graph: Graph, options: LayoutOptions, createWorker: () => LayoutWorker, expansion?: ExpansionStep) {

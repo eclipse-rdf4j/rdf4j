@@ -20,6 +20,7 @@ import {
   projectCollections,
 } from "../../../main/frontend/graph-explorer/graph-collections.ts";
 import { removeGraphNodes } from "../../../main/frontend/graph-explorer/graph-operations.ts";
+import { graphNodeSize } from "../../../main/frontend/graph-explorer/graph-geometry.ts";
 import { collectionFooter } from "../../../main/frontend/graph-explorer/collection-presentation.ts";
 
 const RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -253,4 +254,25 @@ test("direct: a list whose owner is hidden is drawn where the owner stood", () =
   for (const id of ["urn:a", "urn:b", "urn:top"]) assert.deepEqual((({ x, y }) => ({ x, y }))(after.nodes.find((item) => item.id === id)), at[id], `${id} stays`);
   // Nothing to do where no owner went: the graph is the one given.
   assert.equal(placeListsWithoutOwner(raw, raw, shown, new Set(["urn:top"])), raw);
+});
+
+test("direct: the lists of one hidden owner stand below each other, not on one spot", () => {
+  const edges = [...list(["urn:a", "urn:b"], "x", "urn:shape"), ...list(["urn:c", "urn:d", "urn:e", "urn:f", "urn:g"], "y", "urn:shape").map((item) =>
+    (item.predicate === "urn:unionOf" ? { ...edge("urn:shape", "urn:or", "y0", "or") } : item)), ...list(["urn:h"], "z", "urn:shape").map((item) =>
+    (item.predicate === "urn:unionOf" ? { ...edge("urn:shape", "urn:xone", "z0", "xone") } : item))];
+  const raw = graphOf(edges);
+  raw.nodes = raw.nodes.map((item, index) => ({ ...item, x: item.id === "urn:shape" ? 300 : 900 + index, y: item.id === "urn:shape" ? 200 : 40 * index }));
+  const shown = projectCollections(raw, analyzeCollections(raw), { style: "direct" });
+  assert.deepEqual([...shown.listOwners.keys()].sort(), ["x0", "y0", "z0"]);
+  const plan = collectionHidePlan(analyzeCollections(raw), shown, new Set(["urn:shape"]));
+  const remaining = placeListsWithoutOwner(removeGraphNodes(raw, plan.removed, { ids: plan.listItems, edgeIds: plan.membershipEdgeIds }), raw, shown, plan.removed);
+  const after = projectCollections(remaining, analyzeCollections(remaining), { style: "direct" }).graph;
+  const heads = ["x0", "y0", "z0"].map((id) => after.nodes.find((item) => item.id === id));
+  assert.ok(heads.every(Boolean));
+  assert.deepEqual({ x: heads[0].x, y: heads[0].y }, { x: 300, y: 200 }, "the first stands where the owner stood");
+  const boxes = heads.map((item) => ({ id: item.id, x: item.x, y: item.y, ...graphNodeSize(item) }));
+  for (const a of boxes) for (const b of boxes) {
+    if (a.id < b.id) assert.ok(Math.abs(a.x - b.x) >= (a.width + b.width) / 2 || Math.abs(a.y - b.y) >= (a.height + b.height) / 2,
+      `${a.id} ${JSON.stringify(a)} and ${b.id} ${JSON.stringify(b)} are apart`);
+  }
 });

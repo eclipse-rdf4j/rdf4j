@@ -793,13 +793,18 @@ const PORT_LEAD = 18;
  * stand where that layout placed them.
  */
 function routeAtPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, route: EdgeRoute | undefined, fromPort: boolean, toPort: boolean) {
-  if (!route || route.points.length < 2 || source.id === target.id) return null;
-  if (!sameCentre(route.source, { x: source.x ?? 0, y: source.y ?? 0 }) || !sameCentre(route.target, { x: target.x ?? 0, y: target.y ?? 0 })) return null;
-  const at = (point: PointerPosition, node: GraphNode, row?: CollectionRowPort) =>
-    [-1, 1].some(side => { const port = rowPort(node, side, row); return Math.abs(port.x - point.x) <= 1.5 && Math.abs(port.y - point.y) <= 1.5; });
-  if ((fromPort && !at(route.points[0], source, edge.sourceRow)) || (toPort && !at(route.points[route.points.length - 1], target, edge.targetRow))) return null;
+  if (!route || !routeMeetsPorts(edge, source, target, route, fromPort, toPort)) return null;
   const points = route.points.map(point => ({ ...point }));
   return { path: steppedPath(points), start: points[0], end: points[points.length - 1], control: polylineAt(points, 0.5).point, points, ...(route.label && { label: { ...route.label } }) };
+}
+
+/** Whether a route was made for these two cards where they stand, and ends at the ports it is to meet. */
+function routeMeetsPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, route: EdgeRoute, fromPort: boolean, toPort: boolean) {
+  if (route.points.length < 2 || source.id === target.id) return false;
+  if (!sameCentre(route.source, { x: source.x ?? 0, y: source.y ?? 0 }) || !sameCentre(route.target, { x: target.x ?? 0, y: target.y ?? 0 })) return false;
+  const at = (point: PointerPosition, node: GraphNode, row?: CollectionRowPort) =>
+    [-1, 1].some(side => { const port = rowPort(node, side, row); return Math.abs(port.x - point.x) <= 1.5 && Math.abs(port.y - point.y) <= 1.5; });
+  return (!fromPort || at(route.points[0], source, edge.sourceRow)) && (!toPort || at(route.points[route.points.length - 1], target, edge.targetRow));
 }
 
 /** Whether the leg a-b passes through the inside of the card (touching its border does not count). */
@@ -923,6 +928,80 @@ export function mentionShown(edge: GraphEdge, pointedAt: readonly (string | null
 export function shownEdges<Edge extends GraphEdge>(edges: readonly Edge[], pointedAt: readonly (string | null | undefined)[],
   selected?: ReadonlySet<string>, onPath?: ReadonlySet<string>): Edge[] {
   return edges.filter(edge => mentionShown(edge, pointedAt, selected) || Boolean(onPath?.has(edge.id)));
+}
+
+/** How far from its card's border the end of a route may lie and still be the end of an arrow at that card. */
+const ROUTE_END_SLACK = 2.5;
+/** How deep a route must run into a card to count as running under it (a route may graze a corner it goes round). */
+const ROUTE_UNDER_CARD = 3;
+
+/**
+ * The arrows whose route does not fit the drawing as it stands, or that have none: a card of theirs was moved or
+ * has another size (a label arrived, a list gained rows), the arrow is new at its cards, its route was dropped, or
+ * another card now stands on its way. These are the arrows to route again; every other arrow is drawn right as it is,
+ * whatever happened to the drawing since it was routed. (A loop on one card is drawn without a route.)
+ */
+export function staleRoutes(graph: Pick<Graph, "nodes" | "edges">, routes: ReadonlyMap<string, EdgeRoute>): Set<string> {
+  const boxes = graph.nodes.map((node) => {
+    const { width, height } = graphNodeSize(node), x = node.x ?? 0, y = node.y ?? 0;
+    return { node, x, y, halfWidth: width / 2, halfHeight: height / 2 };
+  });
+  type Box = (typeof boxes)[number];
+  const boxOf = new Map(boxes.map((box) => [box.node.id, box]));
+  const onBorder = (point: PointerPosition, box: Box) =>
+    Math.abs(Math.max(Math.abs(point.x - box.x) - box.halfWidth, Math.abs(point.y - box.y) - box.halfHeight)) <= ROUTE_END_SLACK;
+  // Whether the leg a-b runs through the inside of the box (Liang-Barsky, on the box less its rim).
+  const under = (a: PointerPosition, b: PointerPosition, box: Box) => {
+    let low = 0, high = 1;
+    for (const [from, delta, centre, half] of [[a.x, b.x - a.x, box.x, box.halfWidth - ROUTE_UNDER_CARD], [a.y, b.y - a.y, box.y, box.halfHeight - ROUTE_UNDER_CARD]]) {
+      if (half <= 0) return false;
+      if (Math.abs(delta) < 1e-9) {
+        if (from <= centre - half || from >= centre + half) return false;
+        continue;
+      }
+      const t0 = (centre - half - from) / delta, t1 = (centre + half - from) / delta;
+      low = Math.max(low, Math.min(t0, t1));
+      high = Math.min(high, Math.max(t0, t1));
+      if (high <= low) return false;
+    }
+    return true;
+  };
+  const stale = new Set<string>(), fitting: Array<{ id: string; from: Box; to: Box; points: readonly PointerPosition[] }> = [];
+  // The cards something happened to: the ends of the arrows that do not fit. Only they can have come to stand on the
+  // way of an arrow that fits (every other card was there when the arrow was routed).
+  const changed = new Set<Box>();
+  for (const edge of graph.edges) {
+    const from = boxOf.get(edge.source), to = boxOf.get(edge.target);
+    if (!from || !to || from === to) continue;
+    const source = from.node, target = to.node;
+    const route = routes.get(edge.id), points = route?.points;
+    const fits = () => {
+      if (!route || !points || points.length < 2 || !sameCentre(route.source, from) || !sameCentre(route.target, to)) return false;
+      const fromPort = fixedPort(edge, source, target, edge.sourceRow), toPort = fixedPort(edge, target, source, edge.targetRow);
+      if ((fromPort || toPort) && !routeMeetsPorts(edge, source, target, route, fromPort, toPort)) return false;
+      return (fromPort || onBorder(points[0], from)) && (toPort || onBorder(points[points.length - 1], to));
+    };
+    if (fits() && points) fitting.push({ id: edge.id, from, to, points });
+    else {
+      stale.add(edge.id);
+      changed.add(from).add(to);
+    }
+  }
+  for (const { id, from, to, points } of changed.size ? fitting : []) {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const point of points) {
+      minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x); minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y);
+    }
+    for (const box of changed) {
+      if (box === from || box === to || box.x - box.halfWidth >= maxX || box.x + box.halfWidth <= minX ||
+        box.y - box.halfHeight >= maxY || box.y + box.halfHeight <= minY) continue;
+      if (points.some((point, index) => index > 0 && under(points[index - 1], point, box))) {
+        stale.add(id);
+        break;
+      }
+    }
+  }
+  return stale;
 }
 
 export function edgeTouchesResource(edge: GraphEdge, id: string | null) {

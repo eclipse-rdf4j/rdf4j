@@ -36,7 +36,7 @@ self.onmessage = async (event: MessageEvent<GraphLayoutRequest>) => {
       reply({requestId, result: {positions: new Map(), ...await routePlacedEdges(graph,
         {totalEdges: expansion.totalEdges, badgeWidths: options.badgeWidths, flow: expansion.flow})}});
     } else if (expansion?.kind === 'reroute') {
-      reply({requestId, result: {positions: new Map(), ...await routeDrawing(graph, expansion.moved && new Set(expansion.moved))}});
+      reply({requestId, result: {positions: new Map(), ...await routeDrawing(graph, expansion.only && new Set(expansion.only))}});
     } else reply({ requestId, result: await computeGraphLayout(graph, options) });
   } catch (error) {
     reply({ requestId, error: error instanceof Error ? error.message : String(error) });

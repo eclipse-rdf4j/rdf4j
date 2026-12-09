@@ -36,6 +36,7 @@ import { facetModel, NO_MATCH_VALUE, TYPE_FACET_ID, valuesInRange, type Facet, t
 import { nodeDetails } from "./node-details.ts";
 import { applyNodeTypes, LABEL_CHUNKS, labelLookupIds, lookupTypes, LookupRetries, needsTypes, nextTypeRound, resolveLabels, statedTypes, typeRoundSize, typesFromBindings, viewBounds } from "./metadata-lookup.ts";
 import { useStoredWorkspace } from "./use-stored-workspace.ts";
+import { restoredListStyle } from "./workspace.ts";
 import { UnreadableWorkspaceNotice } from "./workspace-notice.tsx";
 import { useUndoHistory } from "./use-undo-history.ts";
 import { restoredIds } from "./history-stack.ts";
@@ -72,7 +73,7 @@ import { curveMidpoint, nearestEdge } from "./edge-hit.ts";
 import { StatementDetailsCard } from "./statement-details-card.tsx";
 import { listCompletionNote } from "./collection-completion.ts";
 import { mergeStatementLinks, STATEMENT_LINK_EDGE_PREFIX, statementConnector, statementLinksOf } from "./statement-links.ts";
-import { movedBetween, routeDrawnGraph } from "./graph-edge-routing.ts";
+import { flowRoutesToAsk, routeDrawnGraph } from "./graph-edge-routing.ts";
 import { withCollapsedClassLinks } from "./graph-class-links.ts";
 import { useStatementDetails } from "./use-statement-details.ts";
 import type { StatementCard } from "./statement-details.ts";
@@ -272,7 +273,13 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const [webglAvailable, setWebglAvailable] = useState(true);
   const [edgeBends, setEdgeBends] = useState<Map<string, number>>(new Map());
   // Stepped routes for arrows no single bend draws well; each is ignored once its cards move.
-  const [edgeRoutes, setEdgeRoutes] = useState<Map<string, EdgeRoute>>(new Map());
+  const [edgeRoutes, setEdgeRoutesState] = useState<Map<string, EdgeRoute>>(new Map());
+  // The routes as last set, for whoever must know between renders which arrows have a route that fits.
+  const edgeRoutesRef = useRef(edgeRoutes);
+  const setEdgeRoutes = useCallback((next: Map<string, EdgeRoute> | ((current: Map<string, EdgeRoute>) => Map<string, EdgeRoute>)) => {
+    edgeRoutesRef.current = typeof next === "function" ? next(edgeRoutesRef.current) : next;
+    setEdgeRoutesState(edgeRoutesRef.current);
+  }, []);
   const [filterSidebarOpen, setFilterSidebarOpen] = useState(false);
   const [selectedFacetValues, setSelectedFacetValues] = useState<
     Map<string, Set<string>>
@@ -839,23 +846,18 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   }, []);
 
   /**
-   * Refresh arrow geometry without moving cards, including when a large graph becomes small again. `moved` names the
-   * cards moved since the arrows were routed, when nothing else changed.
+   * The arrows of a flow run to the ports of its rows, routed by the layout worker as the flow's layout routes them
+   * (the router here knows no ports, and would redraw every arrow another way). Asks it for the arrows whose routes no
+   * longer fit the drawing: after a drag those of the cards that moved, after a label arrived those of the card that
+   * grew, all of them where the routes were dropped. What an earlier request that was overtaken still owed is asked
+   * for again, because it still does not fit. Until the answer, an arrow without a fitting route is drawn without one.
    */
-  const applyRouting = (target: Graph, valuesVisible = showValuesRef.current, moved?: ReadonlySet<string>) => {
-    const drawn = drawCollections(target, valuesVisible);
+  const routeFlowArrows = (drawn: Graph) => {
     rerouteJobRef.current?.cancel();
     rerouteJobRef.current = null;
-    if (!listFlowApplies(drawn)) {
-      const routed = routeDrawnGraph(drawn, true);
-      setEdgeBends(routed.bends);
-      setEdgeRoutes(routed.routes);
-      return;
-    }
-    // The arrows of a flow run to the ports of its rows, routed by the layout worker as the flow's layout routes them:
-    // the router here knows no ports, and would redraw every arrow of the drawing another way. Until the worker
-    // answers, the arrows keep their routes; one whose card has moved is drawn without its route meanwhile.
-    const job = startGraphRouting(drawn, moved && [...moved]);
+    const ask = flowRoutesToAsk(drawn, edgeRoutesRef.current);
+    if (!ask) return;
+    const job = startGraphRouting(drawn, ask === "all" ? undefined : ask);
     rerouteJobRef.current = job;
     job.promise.then((routed) => {
       if (rerouteJobRef.current !== job) return;
@@ -866,6 +868,20 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       // Cancelled by what came next, or the worker failed: the arrows stay as they are drawn.
       if (rerouteJobRef.current === job) rerouteJobRef.current = null;
     });
+  };
+
+  /** Refresh arrow geometry without moving cards, including when a large graph becomes small again. */
+  const applyRouting = (target: Graph, valuesVisible = showValuesRef.current) => {
+    const drawn = drawCollections(target, valuesVisible);
+    if (listFlowApplies(drawn)) {
+      routeFlowArrows(drawn);
+      return;
+    }
+    rerouteJobRef.current?.cancel();
+    rerouteJobRef.current = null;
+    const routed = routeDrawnGraph(drawn, true);
+    setEdgeBends(routed.bends);
+    setEdgeRoutes(routed.routes);
   };
 
   const captureView = (): WorkspaceViewState => ({
@@ -885,7 +901,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     focusedEdgeId,
   });
 
-  const applyView = useCallback((view?: WorkspaceViewState) => {
+  const applyView = useCallback((view: WorkspaceViewState | undefined, hasCards: boolean) => {
+    // The cards of a view stand where they were placed for the way its lists were drawn: they are drawn that way
+    // again, whatever the preference is now (see restoredListStyle).
+    listStyleRef.current = restoredListStyle(view, hasCards, listStyleRef.current);
+    setListStyle(listStyleRef.current);
     // The sets that are shown stay the ones they are when the view names the same lists: the layout runs again when
     // they change, and a view that only differs elsewhere (undoing a move) must not arrange the graph anew.
     const expandedHeads = restoredIds(collectionSettingsRef.current.expandedHeads, view?.expandedCollectionIds ?? []);
@@ -898,9 +918,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
       const display = readDisplayPreferences(browserStorage());
       showValuesRef.current = display.showValues;
       setShowValues(display.showValues);
-      // Their cards were placed when lists were always drawn as cards.
-      listStyleRef.current = "card";
-      setListStyle("card");
       setShowAllEdgeLabels(display.showAllEdgeLabels);
       revertPolicy();
       clearFacetFilters();
@@ -914,10 +931,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     }
     showValuesRef.current = view.showValues;
     setShowValues(view.showValues);
-    // The cards of a view stand where they were placed for the way its lists were drawn (cards, before there was a
-    // choice): the view is drawn that way again, whatever the preference is now.
-    listStyleRef.current = view.listStyle ?? "card";
-    setListStyle(listStyleRef.current);
     setShowAllEdgeLabels(view.showAllEdgeLabels);
     setViewMode(view.viewMode);
     setSelectedFacetValues(new Map(view.selectedFacetValues.map(([id, values]) => [id, new Set(values)])));
@@ -959,7 +972,6 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     invalidateAsyncRequests();
     layoutJobRef.current?.cancel();
     layoutJobRef.current = null;
-    const drawnBefore = drawCollections(graphRef.current, showValuesRef.current);
     // A snapshot holds every card where it stood. Whatever it changes about what is drawn (values, unfolded lists)
     // would set the layout off as a change to the drawing; nothing is to be arranged when a snapshot comes back.
     const shown = collectionSettingsRef.current;
@@ -967,9 +979,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     const drawingChanges = showValuesRef.current !== view.showValues ||
       restoredIds(shown.expandedHeads, view.expandedCollectionIds ?? []) !== shown.expandedHeads ||
       restoredIds(shown.connectedHeads, view.connectedCollectionIds ?? []) !== shown.connectedHeads ||
-      listStyleRef.current !== (view.listStyle ?? "card");
+      listStyleRef.current !== restoredListStyle(view, snapshot.graph.nodes.length > 0, listStyleRef.current);
     showValuesRef.current = view.showValues;
-    applyView(view);
+    applyView(view, snapshot.graph.nodes.length > 0);
     setProvenanceBatches(snapshot.provenanceBatches);
     layoutIntentRef.current = null;
     localLayoutNodeIdsRef.current = null;
@@ -994,8 +1006,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     setGraphScope(snapshot.workspace.scope ?? "default");
     // The view brings back the filters (like the selection), the panels and the card that was open.
     restoreNamedSnapshotRef.current(snapshot.namedSnapshot);
-    // Where only cards moved between the two drawings (a move undone), the arrows of the others keep their routes.
-    applyRouting(snapshot.graph, undefined, movedBetween(drawnBefore, drawCollections(snapshot.graph, showValuesRef.current)));
+    applyRouting(snapshot.graph);
   }, [animateProgrammaticGraph, applyView, dismissContextMenu, invalidateAsyncRequests]);
 
   const history = useUndoHistory(makeHistorySnapshot, applyHistorySnapshot, HISTORY_LIMIT);
@@ -1018,7 +1029,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
     localLayoutNodeIdsRef.current = null;
     // Route for the Values setting the graph is shown with: its view's, or the stored preference (see applyView).
     showValuesRef.current = saved.view?.showValues ?? readDisplayPreferences(browserStorage()).showValues;
-    applyView(saved.view);
+    applyView(saved.view, saved.graph.nodes.length > 0);
     applyRouting(saved.graph, showValuesRef.current);
     // The incoming revision belongs to another view; only this page's generation orders asynchronous work.
     const restoredGraph = { ...saved.graph, revision: graphRef.current.revision + 1 };
@@ -1766,6 +1777,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           setEdgeBends(old => applyRoutePatch(old, bends, routePatch));
           setEdgeRoutes(old => applyRoutePatch(old, routes, routePatch));
         }
+        // An expansion routes the arrows of the cards it touched. In a flow, others may be left without a route
+        // that fits (a request this expansion overtook, a card that grew): those are asked for now.
+        const settled = drawCollections(graphRef.current, showValuesRef.current);
+        if (listFlowApplies(settled)) routeFlowArrows(settled);
         layoutIntentRef.current = null;
         localLayoutNodeIdsRef.current = null;
         setIsLayoutComputing(false);
@@ -1935,6 +1950,11 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         }
         setEdgeBends((current) => routedAfterLayout(current, result.bends, result.routePatch));
         setEdgeRoutes((current) => routedAfterLayout(current, result.routes, result.routePatch));
+        // A layout of a large flow routes the arrows of the cards it moved, and the others keep their routes. Those
+        // that do not fit all the same (their card changed size where it stands, a fold moved the arrow to another
+        // card, their routes were dropped, a request this layout overtook) are asked for now.
+        const settled = drawCollections(targetGraph, showValues);
+        if (result.routePatch && listFlowApplies(settled)) routeFlowArrows(settled);
         // "Organizing the network…" becomes "Organized the network." once the positions are in; other messages stay.
         setStatus((current) =>
           /^(Organizing|Arranging) .*…$/.test(current)
@@ -3591,7 +3611,8 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
   /** Draw every list another way. As with one list's toggle, what is drawn stays put and what appears is placed beside it. */
   const changeListStyle = (style: CollectionStyle) => {
     if (style === listStyleRef.current) return;
-    pushHistory();
+    // With nothing drawn there is nothing to undo: the choice is a preference for what is loaded next.
+    if (graphRef.current.nodes.length) pushHistory();
     const current = graphRef.current;
     const before = drawCollections(current, showValuesRef.current);
     const projection = projectCollections(current, analyzeCollections(current), {
@@ -4077,7 +4098,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     }
     nodeDragRef.current = null;
     setDraggingNodeId(null);
-    if (drag.moved) applyRouting(graphRef.current, undefined, new Set(drag.origins.keys()));
+    if (drag.moved) applyRouting(graphRef.current);
   };
 
   const createNamedGroup = () => {
@@ -4372,8 +4393,11 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     layoutIntentRef.current = null;
     localLayoutNodeIdsRef.current = selection;
     setIsLayoutAnimating(false);
-    setEdgeBends(new Map());
-    setEdgeRoutes(new Map());
+    // Arranging a selection leaves the other cards and their arrows as they are.
+    if (!selection) {
+      setEdgeBends(new Map());
+      setEdgeRoutes(new Map());
+    }
     setGraph((current) => ({
       ...current,
       revision: current.revision + 1,

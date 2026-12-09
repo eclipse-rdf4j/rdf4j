@@ -465,6 +465,14 @@ export async function computeListFlowLayout(graph: Graph, gaps: { layer?: number
  */
 export async function routeListFlow(graph: Graph, only?: ReadonlySet<string>): Promise<Pick<Flow, 'bends' | 'routes'> | undefined> {
   const viz = await graphvizRuntime();
+  // The arrows on one side of a plain card share that side between them (see routesOf). An arrow routed on its own
+  // is routed together with the others at its plain cards, so that it takes its place among them, not the middle.
+  let together = only;
+  if (only) {
+    const plain = new Set(graph.nodes.filter(node => !node.collection?.preview.length).map(node => node.id));
+    const shared = new Set(graph.edges.flatMap(edge => (only.has(edge.id) ? [edge.source, edge.target].filter(id => plain.has(id)) : [])));
+    together = new Set(graph.edges.filter(edge => only.has(edge.id) || shared.has(edge.source) || shared.has(edge.target)).map(edge => edge.id));
+  }
   const placed = new Map(graph.nodes.map(node => [node.id, { ...node, x: node.x ?? 0, y: node.y ?? 0 }]));
   // Graphviz measures up from the bottom; it keeps the positions it is given, moved as a whole.
   const { nodes, dotEdges } = dotCards(graph, graph.nodes, 0, node => ({ pos: `${node.x ?? 0},${-(node.y ?? 0)}` }));
@@ -481,7 +489,7 @@ export async function routeListFlow(graph: Graph, only?: ReadonlySet<string>): P
     };
     const side: Side = reach(1) <= reach(-1) ? 1 : -1;
     return { from: side, to: side, stacked: true };
-  }, false, only);
+  }, false, together);
   if (!edges.length) return { bends: new Map(), routes: new Map() };
   const rendered = viz.render({
     directed: true, strict: false,
@@ -496,5 +504,6 @@ export async function routeListFlow(graph: Graph, only?: ReadonlySet<string>): P
   const anchor = result.objects?.find(object => object.pos), given = anchor && graph.nodes[Number(anchor.name.slice(1))];
   if (!anchor || !given) throw new Error('Routing returned no card coordinates.');
   const [x, y] = anchor.pos!.split(',').map(Number), moved = { x: x - (given.x ?? 0), y: y + (given.y ?? 0) };
-  return { bends: new Map(), routes: routesOf(graph, result, placed, sides, 0, (px, py) => ({ x: px - moved.x, y: moved.y - py })) };
+  const routes = routesOf(graph, result, placed, sides, 0, (px, py) => ({ x: px - moved.x, y: moved.y - py }));
+  return { bends: new Map(), routes: only ? new Map([...routes].filter(([id]) => only.has(id))) : routes };
 }

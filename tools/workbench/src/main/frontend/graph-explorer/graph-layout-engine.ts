@@ -61,8 +61,12 @@ export type LayoutOptions = {
 };
 /** From this many arrows on, a layout that moved few cards of a flow routes only their arrows (see routeEdges). */
 const FLOW_PATCH_EDGES = 150;
-/** The room a repair keeps between the cards of a flow: less than the flow itself leaves between the cards of a layer. */
-const FLOW_REPAIR_GAP = 4;
+/**
+ * The room a repair keeps between the cards of a flow: what the flow itself leaves between the cards of a layer, so
+ * that a flow as it was laid out has nothing to repair, and Graphviz still finds its way between cards that were
+ * parted (it gives up routing where less than about 5 is left).
+ */
+const FLOW_REPAIR_GAP = 6;
 /** Graphs up to this many cards are laid out by the organic engine (`graph-layout-organic.ts`). */
 export const ORGANIC_LIMIT = 1500;
 export type LayoutResult = {routePatch?: Set<string>; positions: Map<string, PointerPosition>; bends: Map<string, number>; routes?: Map<string, EdgeRoute>; grouped?: boolean; fanned?: boolean; fixedOverlaps?: number; protectedNodeIds?: Set<string>};
@@ -97,15 +101,16 @@ export async function routePlacedEdges(graph: Graph,
 
 /**
  * Routes for a drawing whose cards stand where the user has them (after a drag, an undo, a stored view), as a layout
- * of it would route them. With `moved`, the cards that were moved since the arrows were last routed, only their
- * arrows are routed anew (`routePatch` names them): the arrow of a card that stayed keeps the route it has, whichever
- * router drew it.
+ * of it would route them. With `only`, the arrows whose routes no longer fit the drawing (see staleRoutes), those
+ * alone are routed anew (`routePatch` names them): every other arrow keeps the route it has, whichever router drew it.
  */
-export async function routeDrawing(graph: Graph, moved?: ReadonlySet<string>): Promise<Pick<LayoutResult, 'bends' | 'routes' | 'routePatch'>> {
+export async function routeDrawing(graph: Graph, only?: ReadonlySet<string>): Promise<Pick<LayoutResult, 'bends' | 'routes' | 'routePatch'>> {
   const placed = {...graph, edges: routedEdgesOf(graph)};
-  if (!moved) return routePlacedEdges(placed);
-  const theirs = new Set(placed.edges.filter(edge => moved.has(edge.source) || moved.has(edge.target)).map(edge => edge.id));
-  const routed = theirs.size ? await routePlacedEdges(placed, {only: theirs}) : {bends: new Map<string, number>(), routes: new Map<string, EdgeRoute>()};
+  // Whether lists carry a drawing is asked of the drawing as the page shows it, here as in its layout.
+  const flow = listFlowApplies(graph);
+  if (!only) return routePlacedEdges(placed, {flow});
+  const theirs = new Set(placed.edges.filter(edge => only.has(edge.id)).map(edge => edge.id));
+  const routed = theirs.size ? await routePlacedEdges(placed, {only: theirs, flow}) : {bends: new Map<string, number>(), routes: new Map<string, EdgeRoute>()};
   const kept = <Value,>(all: ReadonlyMap<string, Value> | undefined) => new Map([...all ?? []].filter(([id]) => theirs.has(id)));
   return {bends: kept(routed.bends), routes: kept(routed.routes), routePatch: theirs};
 }
@@ -120,19 +125,21 @@ async function routeEdges(graph: Graph, positions: Map<string, PointerPosition>,
   const placed = {...graph, nodes: graph.nodes.map(n => ({...n, ...positions.get(n.id)})), edges: routedEdgesOf(graph)};
   // Graphviz routes the arrows of placed cards one by one round every card: a few hundred take it seconds. A layout
   // that moved a few cards of a larger flow (a list unfolded, values shown, results added, a repair) has only the
-  // arrows of those cards routed anew; `routePatch` names them, and the other arrows keep the routes they have.
-  if (placed.edges.length > FLOW_PATCH_EDGES && listFlowApplies(placed)) {
+  // arrows of those cards routed anew; `routePatch` names them, and the other arrows keep the routes they have. (A
+  // card that changed size where it stands is not known here: the page asks for the arrows that no longer fit.)
+  const flow = listFlowApplies(graph);
+  if (placed.edges.length > FLOW_PATCH_EDGES && flow) {
     const moved = new Set(graph.nodes.filter(node => {
       const at = positions.get(node.id);
       return at !== undefined && (at.x !== node.x || at.y !== node.y);
     }).map(node => node.id));
     const theirs = new Set(placed.edges.filter(edge => moved.has(edge.source) || moved.has(edge.target)).map(edge => edge.id));
     if (theirs.size * 2 < placed.edges.length) {
-      const routed = theirs.size ? await routePlacedEdges(placed, {only: theirs}) : {bends: new Map<string, number>(), routes: new Map<string, EdgeRoute>()};
+      const routed = theirs.size ? await routePlacedEdges(placed, {only: theirs, flow}) : {bends: new Map<string, number>(), routes: new Map<string, EdgeRoute>()};
       return {...routed, routePatch: theirs};
     }
   }
-  return routePlacedEdges(placed);
+  return routePlacedEdges(placed, {flow});
 }
 
 /**
@@ -210,9 +217,22 @@ function organizeComponent(graph: Graph, options: LayoutOptions): LayoutResult {
 
 export async function computeGraphLayout(graph: Graph, options: LayoutOptions = {}): Promise<LayoutResult> {
   if (!graph.nodes.length) return {positions: new Map(), bends: new Map()};
+  // A flow stands closer than the other layouts space their cards (the cards of a layer are a few pixels apart): by
+  // their measure it is one pile of overlaps. Cards are on top of each other only when they are nearer than that.
+  const ownSizes = (drawing: Graph) => new Map(drawing.nodes.map(node => {
+    const size = options.nodeSizes?.get(node.id) ?? graphNodeSize(node);
+    return [node.id, {width: size.width - LAYOUT_SPACING.nodeGapX + FLOW_REPAIR_GAP, height: size.height - LAYOUT_SPACING.nodeGapY + FLOW_REPAIR_GAP}];
+  }));
+  // In a drawing that lists carry, that is the measure cards are parted by too.
+  const flowSizes = (drawing: Graph) => (!options.groups?.length && listFlowApplies(drawing) ? ownSizes(drawing) : undefined);
   const checked = (result: LayoutResult) => {
-    const status = separateLayoutRectangles(graph, result.positions, {...options, repairOnly: true});
-    result.fixedOverlaps = status.fixedOverlaps;
+    const tight = flowSizes(graph);
+    const status = separateLayoutRectangles(graph, result.positions, {...options, repairOnly: true, nodeSizes: tight ?? options.nodeSizes});
+    // What is reported is cards that stay on top of each other. Cards this layout left alone may stand as a flow
+    // placed them, also where the drawing is no flow any more (its lists are now drawn as cells): close, not overlapping.
+    result.fixedOverlaps = status.fixedOverlaps && !tight
+      ? separateLayoutRectangles(graph, result.positions, {...options, repairOnly: true, nodeSizes: ownSizes(graph)}).fixedOverlaps
+      : status.fixedOverlaps;
     return result;
   };
   if (options.repairOnly) {
@@ -224,14 +244,10 @@ export async function computeGraphLayout(graph: Graph, options: LayoutOptions = 
       : undefined;
     const placed = added ? {...graph, nodes: graph.nodes.map(node => ({...node, ...added.get(node.id)}))} : graph;
     const repairing = {...options, localNodeIds: null};
-    if (!options.groups?.length && listFlowApplies(placed)) {
-      // A flow stands closer than the other layouts space their cards (the cards of a layer are a few pixels apart),
-      // so by their measure it is one pile of overlaps, and repairing it that way rearranges the whole drawing. Its
-      // repair parts only the cards that really are in each other's way, and leaves the others where they stand.
-      const tight = new Map(placed.nodes.map(node => {
-        const size = options.nodeSizes?.get(node.id) ?? graphNodeSize(node);
-        return [node.id, {width: size.width - LAYOUT_SPACING.nodeGapX + FLOW_REPAIR_GAP, height: size.height - LAYOUT_SPACING.nodeGapY + FLOW_REPAIR_GAP}];
-      }));
+    const tight = flowSizes(placed);
+    if (tight) {
+      // Repaired by the measure of the other layouts, a flow would be rearranged as a whole. Its repair parts only
+      // the cards that really are in each other's way, and leaves the others where they stand.
       const positions = new Map(placed.nodes.map(node => [node.id, {x: node.x ?? 0, y: node.y ?? 0}]));
       const flowRepair: LayoutResult = {positions, bends: new Map()};
       flowRepair.fixedOverlaps = separateLayoutRectangles(placed, positions, {...repairing, repairOnly: true, nodeSizes: tight}).fixedOverlaps;

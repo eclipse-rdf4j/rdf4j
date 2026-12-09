@@ -244,3 +244,25 @@ test("expanding rdf:nil follows no list through the explorer, whichever expansio
   await explorer.wholeLists(EMPTY, tails, []);
   assert.equal(queries.length, 1);
 });
+
+test("many blank nodes that are no lists do not make a load say that lists were cut short", async () => {
+  // Addresses, restrictions, shapes: blank nodes of which only the statement that points at them is loaded. They
+  // may be lists, so they are asked about, a round's worth at a time; when the rounds run out and none of them was
+  // one, nothing is known to be missing.
+  const count = LIST_COMPLETION_STARTS * LIST_COMPLETION_ROUNDS + 40;
+  const loaded = Array.from({ length: count }, (_, i) => edge(`urn:person${i}`, "urn:address", ref(`a${i}`)));
+  const asked = [];
+  const closure = await loadListClosure(graphOf(loaded), loaded.flatMap((e) => [e.source, e.target]),
+    async (starts) => { asked.push(starts.length); return { rows: [], truncated: false }; }, merge);
+  assert.equal(closure.truncated, false);
+  assert.equal(listCompletionNote(closure), "");
+  assert.ok(asked.length <= LIST_COMPLETION_ROUNDS);
+
+  // A list known to stop short is asked about before blank nodes that only may be lists, however many came first.
+  const { cells, edges } = listStatements("urn:owner", "urn:unionOf", ["urn:a", "urn:b", "urn:c"], "c");
+  const partial = edges.filter((e) => e.source !== cells[2]);
+  const first = [];
+  await loadListClosure(graphOf([...loaded, ...partial]), [...loaded, ...partial].flatMap((e) => [e.source, e.target]),
+    async (starts) => { first.push(starts); return { rows: [], truncated: false }; }, merge);
+  assert.ok(first[0].includes(cells[2]), "the cell the list continues from is in the first round");
+});

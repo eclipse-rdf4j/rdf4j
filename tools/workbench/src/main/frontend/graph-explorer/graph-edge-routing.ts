@@ -14,6 +14,8 @@ import { LARGE_GRAPH_NODES } from "./explorer-config.ts";
 import { canvasGraph } from "./graph-canvas-scope.ts";
 import { withCollapsedClassLinks } from "./graph-class-links.ts";
 import { routeEdges } from "./graph-edge-router.ts";
+import { staleRoutes } from "./graph-geometry.ts";
+import { routedEdgesOf } from "./graph-layout-routed-repair.ts";
 import type { EdgeRoute, Graph } from "./graph-types.ts";
 
 /**
@@ -35,22 +37,14 @@ export function routeDrawnGraph(graph: Graph, showValues: boolean): { bends: Map
 }
 
 /**
- * The cards that stand elsewhere in `after` than in `before`, for two drawings of the same cards and arrows (a drag,
- * an undone move). Undefined when the drawings differ in more than positions: then no arrow's route can be kept.
+ * What to ask the layout worker for in a drawing that lists carry, whose arrows it routes to the ports of their rows
+ * (the router here knows no ports): nothing when every arrow has a route that fits, the arrows that do not, or
+ * `"all"` when those are most of them. The arrows are the ones a layout routes (no collapsed class links, no links to
+ * statements), so that what was asked for is what comes back.
  */
-export function movedBetween(before: Graph, after: Graph): Set<string> | undefined {
-  if (before.nodes.length !== after.nodes.length || before.edges.length !== after.edges.length) return undefined;
-  const stood = new Map(before.nodes.map((node) => [node.id, node]));
-  const arrows = new Map(before.edges.map((edge) => [edge.id, edge]));
-  for (const edge of after.edges) {
-    const was = arrows.get(edge.id);
-    if (!was || was.source !== edge.source || was.target !== edge.target) return undefined;
-  }
-  const moved = new Set<string>();
-  for (const node of after.nodes) {
-    const was = stood.get(node.id);
-    if (!was) return undefined;
-    if (was.x !== node.x || was.y !== node.y) moved.add(node.id);
-  }
-  return moved;
+export function flowRoutesToAsk(drawn: Graph, routes: ReadonlyMap<string, EdgeRoute>): readonly string[] | "all" | null {
+  const routed = { nodes: drawn.nodes, edges: routedEdgesOf(drawn) };
+  const stale = staleRoutes(routed, routes);
+  if (!stale.size) return null;
+  return stale.size * 2 >= routed.edges.length ? "all" : [...stale];
 }

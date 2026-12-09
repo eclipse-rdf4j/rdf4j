@@ -896,3 +896,12 @@ export function recoveryNotice({ payload, leftOut }: WorkspaceRecovery) {
   const what = `${count(payload.graph.nodes.length, "node")} and ${count(payload.graph.edges.length, "link")}`;
   return `Recovered ${what} from the saved graph that could not be opened${leftOut.length ? `, without ${listText(leftOut)}` : ""}.`;
 }
+
+/**
+ * How lists are drawn after a view is restored. Cards stand where they were placed for one way of drawing lists, so
+ * a view that brings cards brings its way too (cards, in views from before there was a choice). An empty graph has
+ * nothing placed: there the way chosen for this browser stays.
+ */
+export function restoredListStyle(view: Pick<WorkspaceViewState, "listStyle"> | undefined, hasCards: boolean, current: CollectionStyle): CollectionStyle {
+  return hasCards ? view?.listStyle ?? "card" : current;
+}

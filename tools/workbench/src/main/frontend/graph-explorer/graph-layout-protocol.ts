@@ -13,8 +13,8 @@ import type { computeGraphLayout, LayoutOptions } from "./graph-layout-engine.ts
 
 export type GraphLayoutResult = Awaited<ReturnType<typeof computeGraphLayout>>;
 export type ExpansionStep = {kind: 'place'; anchorIds: readonly string[]} | {kind: 'route'; totalEdges: number; flow?: boolean} |
-  /** Routes for a drawing as it stands (see routeDrawing); `moved` are the cards moved since it was last routed. */
-  {kind: 'reroute'; moved?: readonly string[]};
+  /** Routes for a drawing as it stands (see routeDrawing); `only` are the arrows whose routes no longer fit it. */
+  {kind: 'reroute'; only?: readonly string[]};
 export type GraphLayoutRequest = { requestId: number; graph: Graph; options: LayoutOptions; expansion?: ExpansionStep };
 export type GraphLayoutReply =
   | { requestId: number; result: GraphLayoutResult }

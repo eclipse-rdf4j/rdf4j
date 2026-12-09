@@ -36,7 +36,13 @@ export function listCompletionStarts(
   graph: Graph, touched: Iterable<string>, asked: ReadonlySet<string> = new Set(), expanded: readonly string[] = [],
   limit = LIST_COMPLETION_STARTS,
 ): string[] {
-  if (expanded.includes(RDF_NIL)) return [];
+  return [...completionStarts(graph, touched, asked, expanded, limit).keys()];
+}
+
+/** The starts in the order they are found, each with whether it is a cell of a list (true) or only may be a list. */
+function completionStarts(graph: Graph, touched: Iterable<string>, asked: ReadonlySet<string>, expanded: readonly string[],
+  limit: number): Map<string, boolean> {
+  if (expanded.includes(RDF_NIL)) return new Map();
   const analysis = analyzeCollections(graph);
   const kinds = new Map(graph.nodes.map((node) => [node.id, node.kind]));
   const hasOutgoing = new Set<string>();
@@ -47,10 +53,10 @@ export function listCompletionStarts(
     if (edge.predicate === RDF_REST) previous.set(edge.target, edge.source);
     else owned.add(edge.target);
   }
-  const starts = new Set<string>();
-  const add = (id: string | undefined) => {
+  const starts = new Map<string, boolean>();
+  const add = (id: string | undefined, cell: boolean) => {
     if (id !== undefined && id !== RDF_NIL && !asked.has(id) && kinds.get(id) !== "literal" && isQueryableResource(id)) {
-      starts.add(id);
+      starts.set(id, cell || starts.get(id) === true);
     }
   };
   // The first cell of the list each cell is in. Every cell of a walk learns it, so a long list is walked once however
@@ -77,12 +83,12 @@ export function listCompletionStarts(
     considered.add(id);
     if (analysis.cells.has(id)) {
       const info = analysis.collections.get(id);
-      if (info?.status === "partial") add(info.continuationId);
+      if (info?.status === "partial") add(info.continuationId, true);
       const head = headOf(id);
-      if (!owned.has(head)) add(head);
-    } else if (kinds.get(id) === "blank" && !hasOutgoing.has(id)) add(id);
+      if (!owned.has(head)) add(head, true);
+    } else if (kinds.get(id) === "blank" && !hasOutgoing.has(id)) add(id, false);
   }
-  return [...starts].slice(0, limit);
+  return new Map([...starts].slice(0, limit));
 }
 
 /**
@@ -109,7 +115,8 @@ export type ListClosure<Row> = {
   rows: Row[];
   /**
    * An answer was cut short, or there were still lists to ask about after the last round (nested ones, or more lists
-   * than the rounds hold): some list may be incomplete.
+   * than the rounds hold): some list may be incomplete. Blank nodes that only may be lists do not count, unless some
+   * of those asked about in this load were lists.
    */
   truncated: boolean;
 };
@@ -138,19 +145,28 @@ export async function loadListClosure<Row extends { source: string; target: stri
   const rows: Row[] = [];
   let current = graph;
   let frontier = [...touched];
+  // Whether a blank node of which nothing was loaded turned out to be a list: then the ones left over may be too.
+  let listsAmongUnknown = false;
   for (let round = 0; ; round++) {
     // Every start there is, so that those one round cannot hold wait for the next instead of being forgotten. (A start
-    // that waits is looked at again then: an earlier answer may have brought its list already.)
-    const found = listCompletionStarts(current, frontier, asked, expanded, Infinity);
-    if (!found.length) return { rows, truncated: false };
-    if (round >= LIST_COMPLETION_ROUNDS) return { rows, truncated: true };
-    const starts = found.slice(0, LIST_COMPLETION_STARTS), waiting = found.slice(LIST_COMPLETION_STARTS);
+    // that waits is looked at again then: an earlier answer may have brought its list already.) The cells of lists
+    // go first: of the other blank nodes (an address, a restriction) it is only a guess that they are lists.
+    const found = completionStarts(current, frontier, asked, expanded, Infinity);
+    if (!found.size) return { rows, truncated: false };
+    const cells = [...found].filter(([, cell]) => cell).map(([id]) => id), unknown = [...found].filter(([, cell]) => !cell).map(([id]) => id);
+    if (round >= LIST_COMPLETION_ROUNDS) return { rows, truncated: cells.length > 0 || listsAmongUnknown };
+    const ordered = [...cells, ...unknown];
+    const starts = ordered.slice(0, LIST_COMPLETION_STARTS), waiting = ordered.slice(LIST_COMPLETION_STARTS);
     for (const id of starts) asked.add(id);
     const answer = await ask(starts);
     for (const row of answer.rows) rows.push(row);
     if (answer.truncated) return { rows, truncated: true };
     // An empty answer says that these starts are no lists; it says nothing about the ones that wait.
-    if (answer.rows.length) current = merge(current, answer.rows);
+    if (answer.rows.length) {
+      current = merge(current, answer.rows);
+      const guessed = new Set(starts.filter((id) => found.get(id) === false));
+      if (answer.rows.some((row) => guessed.has(row.source))) listsAmongUnknown = true;
+    }
     frontier = [...new Set([...waiting, ...answer.rows.flatMap((row) => [row.source, row.target])])];
   }
 }

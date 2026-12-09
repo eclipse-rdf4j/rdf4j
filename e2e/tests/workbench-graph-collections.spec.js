@@ -505,7 +505,6 @@ async function drawListsAs(page, style) {
     await panel.getByLabel('Draw lists as').selectOption(style);
     await page.getByRole('button', { name: 'Close query editor' }).click();
 }
-const placeOf = (card) => card.getAttribute('transform');
 
 test('choosing another way to draw lists places the cards it adds, and Undo brings the first way back', async ({ page }) => {
     const { pageErrors } = await openGraph(page, readingOrder([['b1', 'Book one', 'Ann Author'], ['b2', 'Book two', 'Ben Writer'],
@@ -515,10 +514,8 @@ test('choosing another way to draw lists places the cards it adds, and Undo brin
     // As numbered links, every book is a card of its own. They were rows until now, so no layout has placed them.
     await drawListsAs(page, 'fan');
     await expect(page.locator('.graph-node')).toHaveCount(8);
-    const book = node(page, EX + 'b2');
-    const unplaced = await placeOf(book);
-    await expect.poll(() => placeOf(book), { timeout: 15000 }).not.toBe(unplaced);
-    // No two cards are left on top of each other.
+    // No two cards are left on top of each other. (Where a book stood before the layout placed it cannot be asked:
+    // the layout may be done before the question.)
     await expect.poll(async () => {
         const boxes = await page.locator('.graph-node').evaluateAll((cards) => cards.map((card) => card.getBoundingClientRect())
             .map((box) => ({ left: box.left, right: box.right, top: box.top, bottom: box.bottom })));
