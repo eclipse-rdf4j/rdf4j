@@ -178,6 +178,8 @@ class LmdbOverlayFastPathQueryTest {
 		}
 		backing = sail.getBackingStore();
 		direct = backing.directAdjacencyStore();
+		// Retain replacement overlays until a test explicitly requests folding.
+		direct.eagerFoldingForTest(false);
 		assertThat(direct.buildNowForTest()).isTrue();
 		originalBase = direct.publishedStateForTest().base();
 		try (LmdbAdjacencyReadView view = direct.acquire(backing.getTripleStore().getDataRevision())) {
