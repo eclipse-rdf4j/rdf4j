@@ -17,8 +17,9 @@ import { graphNodePresentation, graphNodeSize, moreBadgeWidth, edgeLabelSize, no
 import { createNodeMetadataSelector, applyGraphPositions, layoutDimensionsChanged, viewLayoutChange } from "./graph-model.ts";
 import { labelHoverBridge } from "./graph-hover.ts";
 import { RDF_TYPE } from "./graph-canvas-scope.ts";
-import { analyzeCollections, collectionHidePlan, projectCollections } from "./graph-collections.ts";
+import { analyzeCollections, collectionHidePlan, projectCollections, COLLECTION_STYLES, type CollectionStyle } from "./graph-collections.ts";
 import { CollectionDetails } from "./collection-details.tsx";
+import { ListPreferences } from "./list-preferences.tsx";
 import { collectionContinuationQuery, COLLECTION_CONTINUATION_LIMIT } from "./collection-query.ts";
 import { collectionCanvasId, collectionSelectionInView } from "./collection-selection.ts";
 import type { RangeDraft, FilterFacet, PredicateOption, ContextMenu, ViewMode, LoadBatch, NamedGroup, GraphHistorySnapshot, LayoutIntent } from "./explorer-types.ts";
@@ -143,6 +144,19 @@ export type GraphExplorerProps = {
 };
 
 const EMPTY_LABEL_EVIDENCE: LabelEvidence = { properties: [], languages: [], complete: false };
+const EMPTY_GRAPH: Graph = { nodes: [], edges: [], revision: 0 };
+const LIST_STYLE_STORAGE_KEY = "graph-field-list-style-v1";
+/** How lists are drawn, as last chosen in this browser. */
+function readListStyle(storage: Pick<Storage, "getItem"> | undefined): CollectionStyle {
+  try {
+    const stored = storage?.getItem(LIST_STYLE_STORAGE_KEY);
+    return COLLECTION_STYLES.find((style) => style.id === stored)?.id ?? "card";
+  } catch {
+    return "card";
+  }
+}
+/** Appended to a status when a list was too long, or nested too deep, to load whole with what was asked for. */
+const LIST_CUT_NOTE = " A list is longer than one load brings: select it and use Load continuation for the rest.";
 
 /** Undo puts back the graph with the query, scope and view (filters included) it was shown with, and its saved graph. */
 type WorkspaceHistorySnapshot = GraphHistorySnapshot & {
@@ -193,14 +207,17 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const collectionSettingsRef = useRef({ expandedHeads: expandedCollections, connectedHeads: connectedCollections });
   collectionSettingsRef.current = { expandedHeads: expandedCollections, connectedHeads: connectedCollections };
   const collectionAnalysis = useMemo(() => analyzeCollections(graph), [graph.nodes, graph.edges, graph.statementLinks]);
+  const [listStyle, setListStyle] = useState<CollectionStyle>(() => readListStyle(browserStorage()));
+  const listStyleRef = useRef(listStyle);
+  listStyleRef.current = listStyle;
   const collectionProjection = useMemo(() => projectCollections(graph, collectionAnalysis, {
-    showValues, expandedHeads: expandedCollections, connectedHeads: connectedCollections,
-  }), [graph, collectionAnalysis, showValues, expandedCollections, connectedCollections]);
+    showValues, expandedHeads: expandedCollections, connectedHeads: connectedCollections, style: listStyle,
+  }), [graph, collectionAnalysis, showValues, expandedCollections, connectedCollections, listStyle]);
   const collectionProjectionRef = useRef(collectionProjection);
   collectionProjectionRef.current = collectionProjection;
   // Every layout, route, restoration and export uses the same view. The stored graph remains source RDF.
   const drawCollections = useCallback((current: Graph, valuesVisible: boolean) => projectCollections(
-    current, analyzeCollections(current), { ...collectionSettingsRef.current, showValues: valuesVisible },
+    current, analyzeCollections(current), { ...collectionSettingsRef.current, showValues: valuesVisible, style: listStyleRef.current },
   ).graph, []);
   const drawnGraph = collectionProjection.graph;
   /** Costs of layout and data that follow the size of the graph, whichever way it is drawn (see `LARGE_GRAPH_NODES`). */
@@ -1097,7 +1114,7 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
   const filterNodes = useMemo(
     () => {
       const view = projectCollections({ nodes: metadataNodes, edges: graph.edges, statementLinks: graph.statementLinks, revision: 0 },
-        collectionAnalysis, { showValues, expandedHeads: expandedCollections, connectedHeads: connectedCollections });
+        collectionAnalysis, { showValues, expandedHeads: expandedCollections, connectedHeads: connectedCollections, style: listStyle });
       return view.memberRows.size ? [...view.graph.nodes, ...metadataNodes.filter(node => view.memberRows.has(node.id))] : view.graph.nodes;
     },
     [collectionAnalysis, graph.edges, graph.statementLinks, metadataNodes, showValues, expandedCollections, connectedCollections],
@@ -2497,11 +2514,17 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         const target = rowLimit ? `${endpointToRun}${endpointToRun.includes("?") ? "&" : "?"}row-limit=${rowLimit}` : endpointToRun;
         const result = await queryRepository(target, queryToRun, controller.signal);
         if (queryRunRef.current !== runId) return false;
-        const rows = result.results?.bindings || [];
+        const answered = result.results?.bindings || [];
         // The servlet stops every result at its row cap and says whether it did (rdf4j:truncated).
         const truncated = result["rdf4j:truncated"];
-        const cut = resultCut(rows.length, rowLimit, limits?.maxResultRows,
+        const cut = resultCut(answered.length, rowLimit, limits?.maxResultRows,
           typeof truncated === "boolean" ? truncated : undefined);
+        // A result that names some cells of a list is drawn with the whole list.
+        const lists = endpointToRun === endpoint
+          ? await explorer.wholeLists(replace ? EMPTY_GRAPH : graphRef.current, answered, [], controller.signal)
+          : { bindings: [], truncated: false };
+        if (queryRunRef.current !== runId) return false;
+        const rows = lists.bindings.length ? [...answered, ...lists.bindings] : answered;
         const triples = bindingsToTriples(rows);
         const links = statementLinksOf(rows);
         if (triples.length === 0 && links.length === 0) {
@@ -2837,8 +2860,12 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           expected,
           maxRows: limits?.maxResultRows,
         }, controller.signal);
-        triples.push(...bindingsToTriples(bindings));
-        const relationLinks = statementLinksOf(bindings);
+        if (superseded()) {
+          return;
+        }
+        const lists = await explorer.wholeLists(graphRef.current, bindings, [], controller.signal);
+        triples.push(...bindingsToTriples([...bindings, ...lists.bindings]));
+        const relationLinks = statementLinksOf([...bindings, ...lists.bindings]);
         if (superseded()) {
           return;
         }
@@ -2967,6 +2994,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           );
           return true;
         }
+        // One hop of a list is one cell: bring the rest of every list this expansion reached.
+        const lists = await explorer.wholeLists(graphRef.current, bindings, expandable, controller.signal);
+        if (!routeMountedRef.current || queryRunRef.current !== expansionRequestId) return false;
+        if (lists.bindings.length) bindings = [...bindings, ...lists.bindings];
         const triples = bindingsToTriples(bindings);
         // Commit the topology immediately. The existing metadata effect hydrates these labels in the background.
         const currentGraph = graphRef.current;
@@ -2994,9 +3025,9 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
         const drawnBefore = drawCollections(currentGraph, showValuesRef.current).nodes.length;
         const drawnAfter = drawCollections(seeded, showValuesRef.current).nodes.length;
         setStatus(
-          drawnAfter > drawnBefore
+          (drawnAfter > drawnBefore
             ? `Added ${drawnAfter - drawnBefore} linked ${drawnAfter - drawnBefore === 1 ? "node" : "nodes"}.`
-            : `Added ${addedEdges} ${addedEdges === 1 ? "statement" : "statements"}.`,
+            : `Added ${addedEdges} ${addedEdges === 1 ? "statement" : "statements"}.`) + (lists.truncated ? LIST_CUT_NOTE : ""),
         );
         return true;
       } catch (error) {
@@ -3029,8 +3060,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
           const perNodeLimit = resourceIds.length === 1 ? 80 : 12;
           const bindings = resourceIds.length ? await explorer.expand(resourceIds, perNodeLimit) : [];
           if (queryRunRef.current !== runId) return false;
-          const triples = bindingsToTriples([...statements, ...bindings]);
-          const links = statementLinksOf(bindings);
+          const lists = await explorer.wholeLists(graphRef.current, [...statements, ...bindings], resourceIds);
+          if (queryRunRef.current !== runId) return false;
+          const triples = bindingsToTriples([...statements, ...bindings, ...lists.bindings]);
+          const links = statementLinksOf([...bindings, ...lists.bindings]);
           if (!triples.length && !links.length) {
             setStatus(resourceIds.length === 1 ? `${subject} has no statements in this repository.` : "Nothing to add: the repository has no statements about these resources.");
             return true;
@@ -3468,7 +3501,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     const current = graphRef.current;
     const before = drawCollections(current, showValuesRef.current);
     const projection = projectCollections(current, analyzeCollections(current), {
-      showValues: valuesVisible, expandedHeads, connectedHeads,
+      showValues: valuesVisible, expandedHeads, connectedHeads, style: listStyleRef.current,
     });
     setManualSelectedNodeIds(collectionSelectionInView(manualSelectedNodeIdsRef.current, projection));
     const focus = focusedNodeRef.current;
@@ -3486,6 +3519,31 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     localLayoutNodeIdsRef.current = added.length ? new Set(added) : null;
     if (!added.length) requestedLayoutRef.current = { mode: "network", repairOnly: true };
     setPathHighlight(null);
+  };
+
+  /** Draw every list another way. As with one list's toggle, what is drawn stays put and what appears is placed beside it. */
+  const changeListStyle = (style: CollectionStyle) => {
+    if (style === listStyleRef.current) return;
+    const current = graphRef.current;
+    const before = drawCollections(current, showValuesRef.current);
+    const projection = projectCollections(current, analyzeCollections(current), {
+      ...collectionSettingsRef.current, showValues: showValuesRef.current, style,
+    });
+    setManualSelectedNodeIds(collectionSelectionInView(manualSelectedNodeIdsRef.current, projection));
+    const focus = focusedNodeRef.current;
+    if (focus) setFocusedNodeId(collectionSelectionInView([focus], projection).values().next().value ?? null);
+    listStyleRef.current = style;
+    setListStyle(style);
+    try {
+      browserStorage()?.setItem(LIST_STYLE_STORAGE_KEY, style);
+    } catch {}
+    const { added } = viewLayoutChange(before, projection.graph);
+    skipLayoutRevisionRef.current = null;
+    layoutIntentRef.current = null;
+    localLayoutNodeIdsRef.current = added.length ? new Set(added) : null;
+    if (!added.length) requestedLayoutRef.current = { mode: "network", repairOnly: true };
+    setPathHighlight(null);
+    setStatus(`Lists drawn as: ${COLLECTION_STYLES.find((item) => item.id === style)!.label}.`);
   };
 
   /**
@@ -4401,6 +4459,20 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
     void execute(DEFAULT_QUERY, true);
   };
 
+  // Under `npm run dev` only: drive the explorer from the console or a script (load a query, expand, lay out).
+  if (import.meta.env.DEV) {
+    (window as unknown as Record<string, unknown>).__graphExplorer = {
+      run: (text: string, replace = true) => execute(text, replace),
+      expand: (ids: string[]) => expandNodes(ids, ids[0]),
+      arrange: arrangeLayout,
+      lists: changeListStyle,
+      clear: clearGraph,
+      graph: () => graphRef.current,
+      drawn: () => drawCollections(graphRef.current, showValuesRef.current),
+      view: (next?: { x: number; y: number; k: number }) => (next ? setTransform(next) : transformRef.current),
+    };
+  }
+
   return (
     <main
       ref={appRef}
@@ -4434,6 +4506,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
             onProperties={updateProperties} onResetLanguages={resetLanguages} onResetProperties={resetProperties}
             focusRequest={labelPreferencesRequest} scope={graphScope} onScope={setGraphScope}
             onRefresh={()=>{clearMetadataCache();repositoryFacets.refresh();setMetadataEpoch(value=>value+1);}} />
+          <ListPreferences style={listStyle} onStyle={changeListStyle} />
         </QueryDrawer>
 
         <section ref={graphPanelRef} className={`graph-panel${isFullscreen ? " is-fullscreen" : ""}`} data-view={viewMode} aria-label="Interactive graph">
@@ -4814,6 +4887,7 @@ ${connectionQuery(iriIds.slice(0,32),graphScope)}`;
                     headId={inspectorNode.id}
                     expanded={expandedCollections.has(inspectorNode.id)}
                     overview={dotView || manyNodes}
+                    style={listStyle}
                     connected={connectedCollections.has(inspectorNode.id)}
                     loading={isQuerying}
                     canLoad={!inspectorContinuationBlocked && isQueryableResource(collectionAnalysis.collections.get(inspectorNode.id)?.continuationId ?? "")}

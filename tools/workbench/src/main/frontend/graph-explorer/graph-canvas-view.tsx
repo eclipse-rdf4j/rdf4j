@@ -244,18 +244,22 @@ export const EdgeView = memo(function EdgeView({
   hoverNodeId,
 }: EdgeViewProps) {
   const labelSize = edgeLabelSize(edge);
+  // A numbered connection to a list item is a dash without an arrowhead, unless it stands for the owner's statement.
+  const membership = edge.collection && !edge.collection.via;
+  const positions = edge.collection ? `list ${edge.collection.positions.length === 1 ? "position" : "positions"} ${edge.collection.positions.join(", ")}` : "";
   const className =
     `edge${edge.source === edge.target ? " is-self-loop" : ""}${touchesActive ? " touches-active" : ""}` +
     `${touchesSelection ? " touches-selection" : ""}${onPath ? " is-on-path" : ""}${labelPlacement ? " show-label" : ""}` +
-    `${selected ? " is-selected" : ""}${edge.collection ? " collection-membership" : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}`;
+    `${selected ? " is-selected" : ""}${membership ? (edge.collection?.directed ? " collection-item-link" : " collection-membership") : ""}${edge.sourceRow || edge.targetRow ? " collection-row-edge" : ""}`;
   return (
     // The canvas picks edges on pointer-up (it captures the pointer, so a click here would land on the canvas).
     <g className={className} data-edge-id={edge.id} data-hover-node-id={hoverNodeId}>
-      <title>{edge.collection ? `${targetLabel}: list ${edge.collection.positions.length === 1 ? "position" : "positions"} ${edge.collection.positions.join(", ")}` : edgeTooltip(sourceLabel, edge, targetLabel)}</title>
+      <title>{edge.collection?.via ? `${sourceLabel} ${edge.collection.via.label} ${targetLabel} (${positions})`
+        : edge.collection ? `${targetLabel}: ${positions}` : edgeTooltip(sourceLabel, edge, targetLabel)}</title>
       <path
         d={curve.path}
-        markerEnd={edge.collection ? undefined : "url(#arrow)"}
-        style={edge.collection ? { markerEnd: "none" } : undefined}
+        markerEnd={membership && !edge.collection?.directed ? undefined : "url(#arrow)"}
+        style={membership && !edge.collection?.directed ? { markerEnd: "none" } : undefined}
       />
       {labelPlacement && (
         <>

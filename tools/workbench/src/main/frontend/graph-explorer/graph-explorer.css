@@ -2959,6 +2959,7 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 }
 
 .graph-explorer .graph-canvas.webgl-active .edge.collection-membership path,
+.graph-explorer .graph-canvas.webgl-active .edge.collection-item-link path,
 .graph-explorer .graph-canvas.webgl-active .edge.collection-row-edge path,
 .graph-explorer .graph-canvas.webgl-active .edge.is-self-loop path,
 .graph-explorer .graph-canvas.webgl-active.has-active .edge.touches-active path,
@@ -3215,6 +3216,11 @@ html[data-theme="dark"] .graph-explorer #graph-explorer-app .map-shell iframe {
 .graph-explorer .graph-canvas .edge.collection-membership path {
   stroke-dasharray: 4 3;
   marker-end: none;
+}
+
+/* A numbered link from a list to an item's own node: ordered and directed, but not a statement. */
+.graph-explorer .graph-canvas .edge.collection-item-link path {
+  stroke-dasharray: 4 3;
 }
 
 .graph-explorer .community-region {

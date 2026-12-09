@@ -22,6 +22,21 @@ export const RDF_NIL = `${RDF}nil`;
 const RDF_TYPE = `${RDF}type`;
 const RDF_LIST = `${RDF}List`;
 export const COLLECTION_PREVIEW_LIMIT = 4;
+/** How many items of one list are drawn as numbered links to their own nodes; the rest stay in the details. */
+export const COLLECTION_LINK_LIMIT = 24;
+/**
+ * How a folded list is drawn. `card` rows take over their items; in `linked` an item with statements of its own keeps
+ * its node; `fan` and `direct` draw every item as a node, below a small list node or straight below the list's owner;
+ * `raw` draws the cells as loaded, without the rdf:nil they all end in.
+ */
+export type CollectionStyle = "card" | "linked" | "fan" | "direct" | "raw";
+export const COLLECTION_STYLES: readonly { id: CollectionStyle; label: string; description: string }[] = [
+  { id: "card", label: "Card", description: "One card per list; its first items are rows that take over the items' links" },
+  { id: "linked", label: "Card, items keep their nodes", description: "Rows as on the card; an item with links of its own stays a node, joined to its row" },
+  { id: "fan", label: "Numbered links", description: "A small list node with a numbered link to every item's node" },
+  { id: "direct", label: "Direct links", description: "No list node: the owner links to each item, numbered in order" },
+  { id: "raw", label: "RDF cells", description: "Every rdf:first and rdf:rest cell as loaded, without rdf:nil" },
+];
 /** This predicate is used only on presentation edges and must never be exported or queried as RDF. */
 export const COLLECTION_MEMBER_PREDICATE = "urn:rdf4j:workbench:collection-member";
 
@@ -52,12 +67,18 @@ export type CollectionCard = {
   loadedCount: number;
   preview: readonly CollectionPreviewItem[];
   hiddenCount: number;
+  /** Items drawn as numbered links to their own nodes instead of rows. */
+  linkedCount?: number;
 };
 export type CollectionRowPort = { headId: string; memberId: string; position: number };
 export type CollectionMembership = {
   headId: string;
   positions: readonly number[];
   cellIds: readonly string[];
+  /** Drawn with an arrowhead, from the list (or its owner) to the item's own node. */
+  directed?: boolean;
+  /** The owner's statement this link is drawn as, when the list has no node of its own. */
+  via?: { edgeId: string; predicate: string; label: string };
 };
 export type CollectionCell = {
   id: string;
@@ -75,6 +96,11 @@ export type CollectionInfo = {
   /** The number of unambiguous member occurrences before an unknown, ambiguous, or repeated cell. */
   loadedCount: number;
   collapsible: boolean;
+  /**
+   * Whether the cells can be hidden when items keep their own nodes. A card's rows take their items over, so a
+   * pinned item, or one a statement is about, unfolds the card (`collapsible`); a list without rows stays folded.
+   */
+  foldable: boolean;
   reason?: string;
   continuationId?: string;
 };
@@ -274,17 +300,17 @@ export function analyzeCollections(graph: Graph): CollectionAnalysis {
       ? suffixes.get(cell.nextId)?.hiddenReason : undefined;
     const reason = suffix.reason ?? (indexed.annotatedStructure ? "A structural statement has an annotation." : tailReason);
     const resource = nodes.get(id)?.kind;
+    const foldable = suffix.status === "complete" && (resource === "blank" || resource === "iri") &&
+      !indexed.annotatedStructure && !tailReason;
     collections.set(id, {
       headId: id, status: suffix.status, count: suffix.status === "complete" ? suffix.loadedCount : null,
-      loadedCount: suffix.loadedCount,
-      collapsible: suffix.status === "complete" && (resource === "blank" || resource === "iri") &&
-        !indexed.annotatedStructure && !tailReason,
+      loadedCount: suffix.loadedCount, collapsible: foldable, foldable,
       reason, continuationId: suffix.continuationId,
     });
   }
   if (nodes.has(RDF_NIL)) collections.set(RDF_NIL, {
     headId: RDF_NIL, status: nilIsTerminal ? "complete" : "ambiguous", count: nilIsTerminal ? 0 : null,
-    loadedCount: 0, collapsible: nilIsTerminal,
+    loadedCount: 0, collapsible: nilIsTerminal, foldable: nilIsTerminal,
     ...(nilIsTerminal ? {} : { reason: "rdf:nil has list structure of its own." }),
   });
   const analysis = { collections, cells, heads };
@@ -340,6 +366,7 @@ export type CollectionProjectionOptions = {
   showValues?: boolean;
   expandedHeads?: ReadonlySet<string>;
   connectedHeads?: ReadonlySet<string>;
+  style?: CollectionStyle;
 };
 export type CollectionProjection = {
   graph: Graph;
@@ -353,8 +380,13 @@ export type CollectionProjection = {
   /** Vocabulary nodes whose loaded uses all belong to these folded lists, for precise removal cleanup. */
   structuralTermOwners: ReadonlyMap<string, readonly string[]>;
   collapsedHeads: ReadonlySet<string>;
+  /** A folded list without a node of its own, and the owner whose numbered links stand for it. */
+  listOwners?: ReadonlyMap<string, string>;
 };
 type ProjectionTopology = {
+  style: CollectionStyle;
+  listOwners: Map<string, string>;
+  linkedCounts: Map<string, number>;
   baseEdges: Graph["edges"];
   expanded: ReadonlySet<string>;
   connected: ReadonlySet<string>;
@@ -374,6 +406,7 @@ const EMPTY_IDS: ReadonlySet<string> = new Set();
 const EMPTY_HIDDEN_CELLS: ReadonlyMap<string, string> = new Map();
 const EMPTY_HIDDEN_MEMBERS: ReadonlyMap<string, readonly string[]> = new Map();
 const EMPTY_ROWS: ReadonlyMap<string, CollectionRowPort> = new Map();
+const EMPTY_OWNERS: ReadonlyMap<string, string> = new Map();
 const topologies = new WeakMap<CollectionAnalysis, ProjectionTopology>();
 const cards = new WeakMap<CollectionAnalysis, Map<string, CollectionCard>>();
 const equalIds = (left: ReadonlySet<string>, right: ReadonlySet<string>) =>
@@ -384,8 +417,10 @@ function projectionTopology(
 ): ProjectionTopology {
   const expanded = options.expandedHeads ?? EMPTY_IDS;
   const connected = options.connectedHeads ?? EMPTY_IDS;
+  const style = options.style ?? "card";
+  const linkEvery = style === "fan" || style === "direct";
   const known = topologies.get(analysis);
-  if (known && known.baseEdges === base.edges && equalIds(known.expanded, expanded) &&
+  if (known && known.style === style && known.baseEdges === base.edges && equalIds(known.expanded, expanded) &&
     equalIds(known.connected, connected)) return known;
   const nodes = new Map(raw.nodes.map((node) => [node.id, node]));
   const hiddenCells = new Map<string, string>();
@@ -397,9 +432,22 @@ function projectionTopology(
   const memberships: GraphEdge[] = [];
   const restoredNodes = new Set<string>();
   const edgeIds = new Set(raw.edges.map((edge) => edge.id));
+  const linkedCounts = new Map<string, number>();
+  const linksByHead = new Map<string, GraphEdge[]>();
+  const listOwners = new Map<string, string>();
+  const membershipEdge = (headId: string, memberId: string, member: { positions: number[]; cellIds: string[] }): GraphEdge => {
+    const stem = `__rdf_collection_member__:${JSON.stringify([headId, memberId])}`;
+    let id = stem, ordinal = 0;
+    while (edgeIds.has(id)) id = `${stem}:${++ordinal}`;
+    edgeIds.add(id);
+    return {
+      id, source: headId, target: memberId, predicate: COLLECTION_MEMBER_PREDICATE, label: member.positions.join(", "),
+      collection: { headId, positions: member.positions, cellIds: member.cellIds },
+    };
+  };
   for (const headId of analysis.heads) {
     const info = analysis.collections.get(headId)!;
-    if (!info.collapsible || expanded.has(headId)) continue;
+    if (style === "raw" || !(style === "card" ? info.collapsible : info.foldable) || expanded.has(headId)) continue;
     const entries = collectionEntries(analysis, headId, 0, info.loadedCount);
     collapsedHeads.add(headId);
     const byMember = new Map<string, { positions: number[]; cellIds: string[] }>();
@@ -411,23 +459,66 @@ function projectionTopology(
       if (!memberOwners) owners.set(entry.memberId, (memberOwners = new Set()));
       memberOwners.add(headId);
       // The optional overlay reveals the next page of off-card occurrences. Rows already have real ports.
-      if (connected.has(headId) && entry.position > COLLECTION_PREVIEW_LIMIT && entry.position <= 2 * COLLECTION_PREVIEW_LIMIT) {
+      // A list without rows links every item instead, up to a bound.
+      if (linkEvery ? entry.position <= COLLECTION_LINK_LIMIT : style === "card" && connected.has(headId) &&
+        entry.position > COLLECTION_PREVIEW_LIMIT && entry.position <= 2 * COLLECTION_PREVIEW_LIMIT) {
         let member = byMember.get(entry.memberId);
         if (!member) byMember.set(entry.memberId, (member = { positions: [], cellIds: [] }));
         member.positions.push(entry.position);
         member.cellIds.push(entry.cellId);
       }
     }
+    const own: GraphEdge[] = [];
     for (const [memberId, member] of byMember) {
-      const stem = `__rdf_collection_member__:${JSON.stringify([headId, memberId])}`;
-      let id = stem, ordinal = 0;
-      while (edgeIds.has(id)) id = `${stem}:${++ordinal}`;
-      edgeIds.add(id);
-      memberships.push({
-        id, source: headId, target: memberId, predicate: COLLECTION_MEMBER_PREDICATE, label: member.positions.join(", "),
-        collection: { headId, positions: member.positions, cellIds: member.cellIds },
-      });
+      const link = membershipEdge(headId, memberId, member);
+      if (linkEvery) link.collection = { ...link.collection!, directed: true };
+      own.push(link);
       restoredNodes.add(memberId);
+    }
+    for (const link of own) memberships.push(link);
+    if (linkEvery) {
+      linksByHead.set(headId, own);
+      linkedCounts.set(headId, Math.min(entries.length, COLLECTION_LINK_LIMIT));
+    }
+  }
+  // A list one statement points at, with nothing else said about it, needs no node: its owner's statement is drawn
+  // once per item instead. Any other list keeps its small node, so nothing said about the list is lost.
+  if (style === "direct") {
+    const incoming = new Map<string, GraphEdge[]>();
+    const described = new Set<string>();
+    const typed = new Map<string, string[]>();
+    for (const edge of base.edges) {
+      if (hiddenEdges.has(edge.id)) continue;
+      if (linksByHead.has(edge.target)) {
+        const edges = incoming.get(edge.target);
+        if (edges) edges.push(edge);
+        else incoming.set(edge.target, [edge]);
+      }
+      if (!linksByHead.has(edge.source)) continue;
+      if (edge.predicate === RDF_TYPE && edge.target === RDF_LIST) {
+        const types = typed.get(edge.source);
+        if (types) types.push(edge.id);
+        else typed.set(edge.source, [edge.id]);
+      } else described.add(edge.source);
+    }
+    for (const link of raw.statementLinks ?? []) for (const id of [link.source, link.subject, link.object]) described.add(id);
+    for (const [headId, own] of linksByHead) {
+      const statements = incoming.get(headId);
+      const head = nodes.get(headId);
+      if (statements?.length !== 1 || described.has(headId) || owners.has(headId) || head?.kind !== "blank" || head.pinned ||
+        analysis.collections.get(headId)!.loadedCount > COLLECTION_LINK_LIMIT) continue;
+      const [statement] = statements;
+      if (statement.source === headId || hiddenCells.has(statement.source)) continue;
+      hiddenEdges.add(statement.id);
+      for (const id of typed.get(headId) ?? []) hiddenEdges.add(id);
+      listOwners.set(headId, statement.source);
+      for (const link of own) {
+        link.source = statement.source;
+        link.predicate = statement.predicate;
+        // The number comes first: a long relation label is cut at its end.
+        link.label = `${link.collection!.positions.join(", ")} · ${statement.label}`;
+        link.collection = { ...link.collection!, via: { edgeId: statement.id, predicate: statement.predicate, label: statement.label } };
+      }
     }
   }
   let edges = base.edges.filter((edge) =>
@@ -523,6 +614,7 @@ function projectionTopology(
     }
   }
   const hiddenNodes = new Set(hiddenCells.keys());
+  for (const headId of listOwners.keys()) hiddenNodes.add(headId);
   for (const [memberId, memberOwners] of owners) {
     if (linked.has(memberId) || nodes.get(memberId)?.pinned) continue;
     if (unrooted.has(memberId) || explicitTerms.has(memberId)) continue;
@@ -536,7 +628,15 @@ function projectionTopology(
     if (!linked.has(termId)) hiddenNodes.add(termId);
     structuralTermOwners.set(termId, [...termOwners]);
   }
-  if (nodes.has(RDF_NIL) && analysis.collections.get(RDF_NIL)?.collapsible && !expanded.has(RDF_NIL)) {
+  // Unfolded lists all end in rdf:nil, which would tie every list of the graph to one node that says nothing.
+  if (style === "raw" && nodes.has(RDF_NIL) && !nodes.get(RDF_NIL)!.pinned &&
+    raw.edges.every((edge) => edge.source !== RDF_NIL && edge.predicate !== RDF_NIL &&
+      (edge.target !== RDF_NIL || edge.predicate === RDF_REST)) &&
+    !(raw.statementLinks ?? []).some((link) =>
+      [link.source, link.predicate, link.subject, link.statementPredicate, link.object].includes(RDF_NIL))) {
+    hiddenNodes.add(RDF_NIL);
+    edges = edges.filter((edge) => edge.target !== RDF_NIL);
+  } else if (nodes.has(RDF_NIL) && analysis.collections.get(RDF_NIL)?.collapsible && !expanded.has(RDF_NIL)) {
     collapsedHeads.add(RDF_NIL);
   }
   const memberRows = new Map<string, CollectionRowPort>();
@@ -552,7 +652,7 @@ function projectionTopology(
   }
   // The first visible occurrence on the lowest head ID owns an ordinary resource's arrows. A nested list
   // with its own visible card receives statements about that list at its card.
-  for (const headId of collapsedHeads) {
+  for (const headId of style === "card" ? collapsedHeads : EMPTY_IDS) {
     if (hiddenNodes.has(headId)) continue;
     for (const { position, memberId } of collectionEntries(analysis, headId)) {
       if (analysis.collections.has(memberId) && !hiddenNodes.has(memberId)) continue;
@@ -570,6 +670,29 @@ function projectionTopology(
   for (const id of memberRows.keys()) standalone.delete(id);
   const overview = standalone.size >= LARGE_GRAPH_NODES;
   if (overview) memberRows.clear();
+  // An item that is drawn anyway (it has statements of its own) is joined to its row, or to the card when its row
+  // is further down than the card shows.
+  if (style === "linked") {
+    const drawn = new Set(base.nodes.map((node) => node.id));
+    for (const headId of collapsedHeads) {
+      if (hiddenNodes.has(headId) || !analysis.heads.has(headId)) continue;
+      const byMember = new Map<string, { positions: number[]; cellIds: string[] }>();
+      for (const entry of collectionEntries(analysis, headId, 0, COLLECTION_LINK_LIMIT)) {
+        if (entry.memberId === headId || hiddenNodes.has(entry.memberId) || !drawn.has(entry.memberId)) continue;
+        let member = byMember.get(entry.memberId);
+        if (!member) byMember.set(entry.memberId, (member = { positions: [], cellIds: [] }));
+        member.positions.push(entry.position);
+        member.cellIds.push(entry.cellId);
+      }
+      for (const [memberId, member] of byMember) {
+        const position = member.positions[0];
+        edges.push({
+          ...membershipEdge(headId, memberId, member),
+          ...(!overview && position <= COLLECTION_PREVIEW_LIMIT && { sourceRow: { headId, memberId, position } }),
+        });
+      }
+    }
+  }
   if (memberRows.size) {
     for (const memberId of memberRows.keys()) {
       hiddenNodes.add(memberId);
@@ -584,7 +707,7 @@ function projectionTopology(
     });
   }
   const topology = {
-    baseEdges: base.edges, expanded: new Set(expanded), connected: new Set(connected),
+    style, listOwners, linkedCounts, baseEdges: base.edges, expanded: new Set(expanded), connected: new Set(connected),
     edges, memberRows, headTitles, overview, hiddenCells, hiddenMembers, structuralTermOwners, hiddenNodes, collapsedHeads, restoredNodes,
     memberOwners: new Map([...owners].map(([memberId, heads]) => [memberId, [...heads]])),
   };
@@ -593,9 +716,9 @@ function projectionTopology(
 }
 
 function cardFor(analysis: CollectionAnalysis, headId: string, nodes: ReadonlyMap<string, GraphNode>,
-  title: string | undefined, overview: boolean): CollectionCard {
+  title: string | undefined, overview: boolean, linkedCount?: number): CollectionCard {
   const info = analysis.collections.get(headId)!;
-  const preview = (overview ? [] : collectionEntries(analysis, headId)).map((item): CollectionPreviewItem => {
+  const preview = (overview || linkedCount !== undefined ? [] : collectionEntries(analysis, headId)).map((item): CollectionPreviewItem => {
     const node = nodes.get(item.memberId);
     const nested = item.memberId === RDF_NIL || analysis.cells.get(item.memberId)?.hasStructure;
     const child = nested ? analysis.collections.get(item.memberId) : undefined;
@@ -611,7 +734,8 @@ function cardFor(analysis: CollectionAnalysis, headId: string, nodes: ReadonlyMa
   let byHead = cards.get(analysis);
   if (!byHead) cards.set(analysis, (byHead = new Map()));
   const previous = byHead.get(headId);
-  if (previous && previous.title === title && previous.preview.length === preview.length && previous.preview.every((item, i) => {
+  if (previous && previous.title === title && previous.linkedCount === linkedCount &&
+    previous.preview.length === preview.length && previous.preview.every((item, i) => {
     const next = preview[i];
     return item.position === next.position && item.cellId === next.cellId && item.memberId === next.memberId &&
       item.label === next.label && item.kind === next.kind && item.datatype === next.datatype &&
@@ -619,7 +743,8 @@ function cardFor(analysis: CollectionAnalysis, headId: string, nodes: ReadonlyMa
   })) return previous;
   const card = {
     headId, title, status: info.status, count: info.count, loadedCount: info.loadedCount, preview,
-    hiddenCount: Math.max(0, info.loadedCount - preview.length),
+    hiddenCount: Math.max(0, info.loadedCount - preview.length - (linkedCount ?? 0)),
+    ...(linkedCount !== undefined && { linkedCount }),
   };
   byHead.set(headId, card);
   return card;
@@ -636,7 +761,7 @@ export function projectCollections(
   if (!analysis.collections.size) return {
     graph: base, memberRows: EMPTY_ROWS, collections: analysis.collections, hiddenCells: EMPTY_HIDDEN_CELLS,
     hiddenMembers: EMPTY_HIDDEN_MEMBERS, memberOwners: EMPTY_HIDDEN_MEMBERS, structuralTermOwners: EMPTY_HIDDEN_MEMBERS,
-    collapsedHeads: EMPTY_IDS,
+    collapsedHeads: EMPTY_IDS, listOwners: EMPTY_OWNERS,
   };
   const topology = projectionTopology(raw, base, analysis, options);
   const nodes = new Map(raw.nodes.map((node) => [node.id, node]));
@@ -648,13 +773,14 @@ export function projectCollections(
   for (const id of topology.collapsedHeads) {
     const node = shown.get(id);
     if (node) shown.set(id, { ...node, collection: cardFor(analysis, id, nodes,
-      node.kind === "iri" ? node.label : topology.headTitles.get(id), topology.overview) });
+      node.kind === "iri" ? node.label : topology.headTitles.get(id), topology.overview, topology.linkedCounts.get(id)) });
   }
   return {
     graph: { ...base, nodes: [...shown.values()], edges: topology.edges },
     memberRows: topology.memberRows, collections: analysis.collections, hiddenCells: topology.hiddenCells,
     hiddenMembers: topology.hiddenMembers, memberOwners: topology.memberOwners,
     structuralTermOwners: topology.structuralTermOwners, collapsedHeads: topology.collapsedHeads,
+    listOwners: topology.listOwners,
   };
 }
 

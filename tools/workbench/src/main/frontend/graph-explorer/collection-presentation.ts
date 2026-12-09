@@ -31,7 +31,8 @@ export function collectionFooter(collection: CollectionCard): string | null {
   if (collection.status === "cycle") return "Cycle in list structure";
   if (collection.status === "ambiguous") return "Ambiguous list structure";
   if (collection.status === "partial") return "Continuation not loaded";
-  return collection.hiddenCount > 0 ? `${collection.hiddenCount.toLocaleString()}${collection.preview.length ? " more" : ""} in details` : null;
+  return collection.hiddenCount > 0
+    ? `${collection.hiddenCount.toLocaleString()}${collection.preview.length || collection.linkedCount ? " more" : ""} in details` : null;
 }
 
 /** Literal quotes distinguish values from resource labels without adding separate graph nodes. */

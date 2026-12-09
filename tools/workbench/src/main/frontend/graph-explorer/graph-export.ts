@@ -217,7 +217,8 @@ export function graphSvg({ nodes, edges, curves: drawnCurves, labels, color, pal
   for (const edge of edges) {
     const path = pathOf(edge);
     if (path)
-      parts.push(`<path d="${xml(path)}" fill="none" stroke="${xml(edgeColor)}" stroke-width="1.2" ${edge.collection ? 'stroke-dasharray="4 3"' : 'marker-end="url(#arrow)"'}/>`);
+      parts.push(`<path d="${xml(path)}" fill="none" stroke="${xml(edgeColor)}" stroke-width="1.2" ${[edge.collection && !edge.collection.via ? 'stroke-dasharray="4 3"' : "",
+        !edge.collection || edge.collection.directed ? 'marker-end="url(#arrow)"' : ""].filter(Boolean).join(" ")}/>`);
   }
   for (const connector of connectors) {
     parts.push(

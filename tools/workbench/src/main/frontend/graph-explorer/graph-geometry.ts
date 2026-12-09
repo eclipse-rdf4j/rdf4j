@@ -784,33 +784,106 @@ function fixedPort(edge: GraphEdge, node: GraphNode, other: GraphNode, row?: Col
   return Math.abs((other.x ?? 0) - (node.x ?? 0)) * height >= Math.abs((other.y ?? 0) - (node.y ?? 0)) * width;
 }
 
-/** Keep the router's interior detour where it leaves room for a row, and approach the row from outside the card. */
+/** Room between a port and the first corner of its arrow. */
+const PORT_LEAD = 18;
+
+/**
+ * A route that a port-aware layout made for these positions: it starts and ends at the ports themselves, on the
+ * side the layout chose, and already goes round the cards in between. It is followed as it is while both cards
+ * stand where that layout placed them.
+ */
+function routeAtPorts(edge: GraphEdge, source: GraphNode, target: GraphNode, route: EdgeRoute | undefined, fromPort: boolean, toPort: boolean) {
+  if (!route || route.points.length < 2 || source.id === target.id) return null;
+  if (!sameCentre(route.source, { x: source.x ?? 0, y: source.y ?? 0 }) || !sameCentre(route.target, { x: target.x ?? 0, y: target.y ?? 0 })) return null;
+  const at = (point: PointerPosition, node: GraphNode, row?: CollectionRowPort) =>
+    [-1, 1].some(side => { const port = rowPort(node, side, row); return Math.abs(port.x - point.x) <= 1.5 && Math.abs(port.y - point.y) <= 1.5; });
+  if ((fromPort && !at(route.points[0], source, edge.sourceRow)) || (toPort && !at(route.points[route.points.length - 1], target, edge.targetRow))) return null;
+  const points = route.points.map(point => ({ ...point }));
+  return { path: steppedPath(points), start: points[0], end: points[points.length - 1], control: polylineAt(points, 0.5).point, points };
+}
+
+/** Whether the leg a-b passes through the inside of the card (touching its border does not count). */
+function legCrossesCard(a: PointerPosition, b: PointerPosition, card: GraphNode) {
+  const { width, height } = graphNodeSize(card);
+  let low = 0, high = 1;
+  for (const [from, delta, centre, half] of [[a.x, b.x - a.x, card.x ?? 0, width / 2 - 1], [a.y, b.y - a.y, card.y ?? 0, height / 2 - 1]]) {
+    if (Math.abs(delta) < 1e-9) {
+      if (from <= centre - half || from >= centre + half) return false;
+      continue;
+    }
+    const t0 = (centre - half - from) / delta, t1 = (centre + half - from) / delta;
+    low = Math.max(low, Math.min(t0, t1));
+    high = Math.min(high, Math.max(t0, t1));
+    if (high <= low) return false;
+  }
+  return true;
+}
+
+/**
+ * An arrow that starts or ends at a port (a row of a list, or its header). A port is on the left and on the right of
+ * its card; which one an arrow uses decides whether it reads at a glance or winds round the card:
+ * - cards side by side use the sides that face each other;
+ * - cards one above the other use the same side of both, joined by a bracket beside them, instead of leaving on one
+ *   side and coming back across to the other;
+ * - no leg passes through the card it starts from or ends at: where a straight leg would, a corner takes it past the
+ *   card's top or bottom first.
+ * The router's interior detour is kept where it leaves room for the rows.
+ */
 export function drawnEdgeGeometry(edge: GraphEdge, source: GraphNode, target: GraphNode, bend: number,
   sourcePort?: PointerPosition, targetPort?: PointerPosition, route?: EdgeRoute): EdgeCurve {
   const fromPort = fixedPort(edge, source, target, edge.sourceRow), toPort = fixedPort(edge, target, source, edge.targetRow);
   if (!fromPort && !toPort) return edgeGeometry(source, target, bend, sourcePort, targetPort, route);
-  const side = (target.x ?? 0) < (source.x ?? 0) ? -1 : 1;
+  const routed = routeAtPorts(edge, source, target, route, fromPort, toPort);
+  if (routed) return routed;
   const sameCard = source.id === target.id;
+  const sourceSize = graphNodeSize(source), targetSize = graphNodeSize(target);
+  const dx = (target.x ?? 0) - (source.x ?? 0);
+  // Positive when there is room between the two cards for an arrow to pass from one to the other.
+  const between = Math.abs(dx) - (sourceSize.width + targetSize.width) / 2;
+  const stacked = !sameCard && between < 0;
+  let side = dx < 0 ? -1 : 1;
+  if (stacked && fromPort && toPort) {
+    // The bracket stands clear of both cards: on the side where that takes the shorter way round.
+    const reach = (way: number) => {
+      const edgeOf = (node: GraphNode, width: number) => (node.x ?? 0) + way * width / 2;
+      const outer = way * Math.max(way * edgeOf(source, sourceSize.width), way * edgeOf(target, targetSize.width));
+      return Math.abs(outer - edgeOf(source, sourceSize.width)) + Math.abs(outer - edgeOf(target, targetSize.width));
+    };
+    side = reach(1) <= reach(-1) ? 1 : -1;
+  }
+  const endSide = sameCard || stacked ? side : -side;
   const start = fromPort || sameCard ? rowPort(source, side, edge.sourceRow) : undefined;
-  const end = toPort || sameCard ? rowPort(target, sameCard ? side : -side, edge.targetRow) : undefined;
-  const lead = 18 + Math.min(36, Math.abs(bend) / 2);
-  const exit = start && { x: start.x + side * lead, y: start.y };
-  const enter = end && { x: end.x + (sameCard ? side : -side) * lead, y: end.y };
+  const end = toPort || sameCard ? rowPort(target, endSide, edge.targetRow) : undefined;
+  const lead = Math.max(6, Math.min(PORT_LEAD + Math.min(36, Math.abs(bend) / 2), stacked || sameCard ? Infinity : between / 2));
+  let exit = start && { x: start.x + side * lead, y: start.y };
+  let enter = end && { x: end.x + endSide * lead, y: end.y };
   let middle: PointerPosition[];
   if (sameCard && start!.y === end!.y) {
     // A statement from a member to itself still needs a visible, directed loop at its port.
     middle = [{ x: exit!.x + side * lead, y: exit!.y - 12 }, { x: enter!.x + side * lead, y: enter!.y + 12 }];
+  } else if (stacked && exit && enter) {
+    // One column for the bracket, beyond the wider card.
+    const column = side * Math.max(side * exit.x, side * enter.x);
+    exit = { x: column, y: exit.y };
+    enter = { x: column, y: enter.y };
+    middle = [];
+  } else if (stacked) {
+    // A port on a list and a plain card above or below it: down (or up) beside the list first, then across.
+    const card = exit ? source : target, other = exit ? target : source, from = (exit ?? enter)!;
+    const past = (card.y ?? 0) + Math.sign((other.y ?? 0) - (card.y ?? 0) || 1) * (graphNodeSize(card).height / 2 + PORT_LEAD);
+    middle = legCrossesCard(from, { x: other.x ?? 0, y: other.y ?? 0 }, card) ? [{ x: from.x, y: past }] : [];
   } else {
-    const routed = edgeGeometry(source, target, bend, sourcePort, targetPort, route);
-    const interior = routed.points?.slice(1, -1) ?? [];
+    const routedCurve = edgeGeometry(source, target, bend, sourcePort, targetPort, route);
+    const interior = routedCurve.points?.slice(1, -1) ?? [];
     const fits = interior.length && (!exit || side * (interior[0].x - exit.x) >= 0) &&
       (!enter || side * (enter.x - interior[interior.length - 1].x) >= 0);
     if (fits) middle = interior;
-    else if (bend && !sameCard) middle = [routed.control];
+    else if (bend && !sameCard) middle = [routedCurve.control];
     else middle = [];
   }
-  const points = [start ?? sourcePort ?? nodeBoundaryPoint(source, enter!), ...(exit ? [exit] : []), ...middle,
-    ...(enter ? [enter] : []), end ?? targetPort ?? nodeBoundaryPoint(target, exit!)];
+  const inner = [...(exit ? [exit] : []), ...middle, ...(enter ? [enter] : [])];
+  const points = [start ?? sourcePort ?? nodeBoundaryPoint(source, inner[0]), ...inner,
+    end ?? targetPort ?? nodeBoundaryPoint(target, inner[inner.length - 1])];
   return { path: steppedPath(points), start: points[0], end: points[points.length - 1], control: polylineAt(points, 0.5).point, points };
 }
 
