@@ -1113,11 +1113,10 @@ export function GraphExplorerApp({ basePath, repositoryId, serverIdentity, serve
 
   const endpoint = useMemo(() => graphEndpoint(basePath, repositoryId), [basePath, repositoryId]);
   const repositorySearchSize = useRepositorySearchSize(basePath, repositoryId, serverIdentity, endpoint);
-  const wikidataEndpoint = false;
   const explorer = useMemo(() => {
     void metadataEpoch;
-    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,wikidataEndpoint,true,workspaceScope,labelProperties);
-  }, [endpoint,languages,graphScope,wikidataEndpoint,workspaceScope,labelProperties,metadataEpoch]);
+    return new RdfExplorer(endpoint,languages,(queryToRun,signal)=>queryRepository(endpoint,queryToRun,signal),graphScope,true,workspaceScope,labelProperties);
+  }, [endpoint,languages,graphScope,workspaceScope,labelProperties,metadataEpoch]);
   // The explorer's label predicates, a new list when it learns one: the canvas asks again for the labels checked without
   // it (the label effect), and the Filters panel asks for its values' labels with them and leaves them out as filters.
   const subscribeLabelProperties = useCallback((listener: () => void) => explorer.subscribeLabelProperties(listener), [explorer]);

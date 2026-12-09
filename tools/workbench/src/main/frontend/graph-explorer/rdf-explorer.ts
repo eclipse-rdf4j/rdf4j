@@ -134,14 +134,12 @@ export class RdfExplorer {
   readonly languages: string[];
   readonly scope: GraphScope;
   private query: RdfQuery;
-  private wikidata: boolean;
   private fence: boolean;
   constructor(
     endpoint: string,
     languages: string[],
     query: RdfQuery,
     scope: GraphScope = "default",
-    wikidata = false,
     fence = false,
     cacheScope = "public",
     additionalProperties: readonly string[] = [],
@@ -162,7 +160,6 @@ export class RdfExplorer {
         }
       }, signal);
     this.scope = scope;
-    this.wikidata = wikidata;
     this.fence = fence;
     restoreCache();
     const custom = [...new Set(additionalProperties.filter(isSafeSparqlIri))].slice(0, 64);
@@ -620,7 +617,7 @@ export class RdfExplorer {
     return this.operation(
       "predicates",
       ids,
-      (keys) => discoveryQuery(keys, this.scope, this.wikidata, this.fence),
+      (keys) => discoveryQuery(keys, this.scope, this.fence),
       "selected",
       signal,
     );
@@ -629,7 +626,7 @@ export class RdfExplorer {
     return this.operation(
       "types",
       ids,
-      (keys) => typesQuery(keys, this.scope, this.wikidata, this.fence),
+      (keys) => typesQuery(keys, this.scope, this.fence),
       "node",
       signal,
     );

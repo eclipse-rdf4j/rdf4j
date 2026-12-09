@@ -291,7 +291,6 @@ test("custom label policies do not share a negative cache with the default polic
     query,
     "default",
     false,
-    false,
     "public",
     ["urn:captionCode"],
   );
@@ -304,7 +303,6 @@ test("custom label policies do not share a negative cache with the default polic
     ["en"],
     query,
     "default",
-    false,
     false,
     "public",
     ["urn:captionCode"],
