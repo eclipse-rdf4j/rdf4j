@@ -129,6 +129,8 @@ test.afterAll(async () => {
  * `continuationHeld.held`: the stand-in has nothing beyond the loaded statements yet, as a server that has not stored the
  * rest of a list. `continuationHeld.fails`: it answers the question about the rest of a list with an error.
  */
+const asksForNamedGraphs = (query) => /^SELECT \?graph WHERE \{ GRAPH \?graph \{[^}]*\} \} LIMIT 1$/.test(query);
+
 async function openGraph(page, bindings = complete, continuationHeld = { held: false }) {
     test.skip(!baseUrl, 'build the Workbench front end first (npm run build in tools/workbench)');
     const queries = [];
@@ -145,6 +147,9 @@ async function openGraph(page, bindings = complete, continuationHeld = { held: f
             queries.push(query);
             if (query === DEFAULT_QUERY) {
                 body = results(['source', 'predicate', 'target'], bindings);
+            } else if (asksForNamedGraphs(query)) {
+                // The page asks once whether there is any named graph at all (see named-graphs.ts).
+                body = results(['graph'], continuationHeld.namedGraphs ? [{ graph: { type: 'uri', value: EX + 'graph' } }] : []);
             } else if (continuationHeld.fails && query.includes('<_:pending-tail>')) {
                 await route.fulfill({ status: 500, headers, contentType: 'text/plain', body: 'The repository is not available.' });
                 return;
@@ -554,6 +559,29 @@ test('partial lists load continuation by certified tail identity before acquirin
     await expect(node(page, '<_:pending-head>')).toContainText('last');
     expect(pageErrors).toEqual([]);
 });
+
+for (const namedGraphs of [false, true]) {
+    test(`a repository ${namedGraphs ? 'with' : 'without'} named graphs is asked ${namedGraphs ? 'in its default graph and its named graphs' : 'without a union over graphs'}`, async ({ page }) => {
+        // The scope is "default graph and all named graphs". Where there is no named graph, that is the default graph:
+        // the page asks once, and then spares the repository the second half of every question.
+        const continuationHeld = { held: true, namedGraphs };
+        const { queries, pageErrors } = await openGraph(page, partial, continuationHeld);
+        await expect.poll(() => queries.some(asksForNamedGraphs)).toBe(true);
+        const details = await inspect(page, '<_:pending-head>');
+        const asked = queries.length;
+        continuationHeld.held = false;
+        await details.getByRole('button', { name: 'Load continuation', exact: true }).click();
+        await expect.poll(() => queries.slice(asked).filter(asksForTail).length).toBeGreaterThan(0);
+        await expect(node(page, '<_:pending-head>')).toContainText('2 items');
+        const later = queries.slice(asked).filter((query) => !asksForNamedGraphs(query));
+        expect(later.length).toBeGreaterThan(0);
+        for (const query of later.filter(asksForTail)) {
+            if (namedGraphs) expect(query).toMatch(/UNION \{ GRAPH \?/);
+            else expect(query).not.toMatch(/GRAPH/);
+        }
+        expect(pageErrors).toEqual([]);
+    });
+}
 
 test('shared tails remain identifiable and neither incoming list silently absorbs them', async ({ page }) => {
     const { pageErrors } = await openGraph(page, sharedTail);
