@@ -105,6 +105,23 @@ final class LmdbAdjacencyOverlaySet {
 		return generations.get(index);
 	}
 
+	/**
+	 * Whether any visible generation changed this predicate plane. Per-generation predicate summaries avoid walking
+	 * unrelated row directories merely to prove that immutable base metadata is still exact.
+	 */
+	boolean hasApplicableRows(long snapshotRevision, int plane, long rawPredicateId) {
+		for (int index = 0; index < generationCount(); index++) {
+			LmdbAdjacencyDeltaGeneration generation = generation(index);
+			if (generation.revision() > snapshotRevision) {
+				break;
+			}
+			if (generation.hasRows(plane, rawPredicateId)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	LmdbAdjacencyDeltaGeneration[] generationsSnapshot() {
 		LmdbAdjacencyDeltaGeneration[] snapshot = new LmdbAdjacencyDeltaGeneration[generations.size];
 		generations.copyTo(snapshot);
