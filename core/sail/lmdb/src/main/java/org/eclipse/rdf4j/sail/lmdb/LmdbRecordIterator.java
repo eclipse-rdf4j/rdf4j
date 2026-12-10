@@ -124,7 +124,15 @@ class LmdbRecordIterator implements RecordIterator {
 	private boolean exactKeyFound = false;
 
 	private static final int SKIP_MIN_RUN = 4;
+	private static final int CONTEXT_SEEK_RECHECK_INTERVAL = 64;
 	private int consecutiveFiltered;
+	private boolean onlyTrailingContextCanFilter;
+	private int contextRejects;
+	private int denseContextRuns;
+	private int eagerContextSeeksRemaining;
+	private long filteredSubj;
+	private long filteredPred;
+	private long filteredObj;
 	private long[] skipKeyValues;
 	private long[] skipTargetQuad;
 	private ByteBuffer skipKeyBuf;
@@ -225,6 +233,7 @@ class LmdbRecordIterator implements RecordIterator {
 					this.rangePrefixLength = 0;
 					this.exactKeySearch = false;
 				}
+				onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 
 				if (range != null) {
 					if (exactKeySearch) {
@@ -682,7 +691,7 @@ class LmdbRecordIterator implements RecordIterator {
 				index.toKey(minKeyBuf, subj, pred, obj, context);
 				minKeyBuf.flip();
 				fetchNext = false;
-				consecutiveFiltered = 0;
+				resetSkipScan();
 				return true;
 			}
 		} catch (RuntimeException | Error failure) {
@@ -691,13 +700,19 @@ class LmdbRecordIterator implements RecordIterator {
 		}
 	}
 
+	private boolean onlyTrailingContextCanFilter() {
+		return index.getClass() == TripleIndex.class && matchContext >= 0 && index.getFieldSeq()[3] == 'c'
+				&& rangePrefixLength == (matchSubj >= 0 ? 1 : 0) + (matchPred >= 0 ? 1 : 0) + (matchObj >= 0 ? 1 : 0);
+	}
+
 	/**
 	 * Advances past a KEY_FILTERED key: plain MDB_NEXT for short mismatch runs, or a computed MDB_SET_RANGE seek past
 	 * the whole non-matching run once {@link #SKIP_MIN_RUN} consecutive keys were rejected (skip-scan). Returns the
 	 * cursor-get result code, or MDB_NOTFOUND when no later key in the range can match.
 	 */
 	private int advancePastFiltered(long keyAddress) {
-		if (!skipScanEnabled || ++consecutiveFiltered < SKIP_MIN_RUN) {
+		if (!skipScanEnabled
+				|| !(onlyTrailingContextCanFilter ? shouldSeekPastContext() : ++consecutiveFiltered >= SKIP_MIN_RUN)) {
 			return readCandidate(MDB_NEXT);
 		}
 		if (skipKeyBuf == null) {
@@ -705,7 +720,9 @@ class LmdbRecordIterator implements RecordIterator {
 			skipKeyBuf = txnRef.takeKeyBuffer();
 		}
 		int action;
-		if (index.getClass() == TripleIndex.class) {
+		if (onlyTrailingContextCanFilter) {
+			action = index.skipTargetFromTrailingContext(rangePrefixLength, matchContext, quad, skipTargetQuad);
+		} else if (index.getClass() == TripleIndex.class) {
 			action = index.skipTargetFromDecoded(rangePrefixLength, matchSubj, matchPred, matchObj, matchContext,
 					quad, skipTargetQuad);
 		} else {
@@ -733,6 +750,46 @@ class LmdbRecordIterator implements RecordIterator {
 			throw new SailException("LMDB error during skip-scan seek: " + rc);
 		}
 		return rc;
+	}
+
+	private boolean shouldSeekPastContext() {
+		if (eagerContextSeeksRemaining > 0) {
+			eagerContextSeeksRemaining--;
+			return true;
+		}
+
+		// A seek can only skip rejected contexts of the current statement. Sample runs of one statement at a time.
+		if (contextRejects == 0 || filteredSubj != quad[0] || filteredPred != quad[1] || filteredObj != quad[2]) {
+			if (contextRejects < SKIP_MIN_RUN) {
+				denseContextRuns = 0;
+			}
+			filteredSubj = quad[0];
+			filteredPred = quad[1];
+			filteredObj = quad[2];
+			contextRejects = 0;
+		}
+		if (contextRejects == SKIP_MIN_RUN) {
+			return true;
+		}
+		if (++contextRejects < SKIP_MIN_RUN) {
+			return false;
+		}
+
+		// Two dense runs let later statements seek immediately. Resample after a bounded number of seeks so
+		// isolated dense runs and transitions back to sparse data do not cause sustained unnecessary seeks.
+		if (++denseContextRuns == 2) {
+			eagerContextSeeksRemaining = CONTEXT_SEEK_RECHECK_INTERVAL;
+			contextRejects = 0;
+			denseContextRuns = 0;
+		}
+		return true;
+	}
+
+	private void resetSkipScan() {
+		consecutiveFiltered = 0;
+		contextRejects = 0;
+		denseContextRuns = 0;
+		eagerContextSeeksRemaining = 0;
 	}
 
 	private boolean isOutOfRange() {
@@ -873,7 +930,7 @@ class LmdbRecordIterator implements RecordIterator {
 				this.fetchNext = false;
 				this.resumeExclusive = null;
 				this.exactKeyFound = false;
-				this.consecutiveFiltered = 0;
+				resetSkipScan();
 				this.index = index;
 				// reset() re-derives the pattern's natural (inclusive) bounds; any injected exclusive bound is gone
 				this.upperExclusive = false;
@@ -910,6 +967,7 @@ class LmdbRecordIterator implements RecordIterator {
 					this.rangePrefixLength = 0;
 					this.exactKeySearch = false;
 				}
+				onlyTrailingContextCanFilter = onlyTrailingContextCanFilter();
 
 				int newDbi = index.getDB(explicit);
 
