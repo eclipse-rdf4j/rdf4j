@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
@@ -64,6 +65,21 @@ public class ShaclRepositoryValidator {
 	private static final Logger logger = LoggerFactory.getLogger(ShaclRepositoryValidator.class);
 
 	private static final Resource[] ALL_CONTEXTS = {};
+
+	private final Consumer<Shape> skippedShapeListener;
+
+	public ShaclRepositoryValidator() {
+		this(shape -> {
+		});
+	}
+
+	/**
+	 * @param skippedShapeListener is notified for every shape that is skipped because it can not be validated, which is
+	 *                             useful for tests to tell a conforming repository from an unsupported shape
+	 */
+	ShaclRepositoryValidator(Consumer<Shape> skippedShapeListener) {
+		this.skippedShapeListener = skippedShapeListener;
+	}
 
 	/**
 	 * Validate the data in the data repository against the shapes in the shapes repository.
@@ -130,9 +146,10 @@ public class ShaclRepositoryValidator {
 		}
 	}
 
-	private static ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {
+	private ValidationQuery generateValidationQuery(Shape shape, Resource[] dataGraph) {
 		if (!shape.canValidateOnRepository()) {
 			logger.debug("Skipping shape {}: it can not be validated with SPARQL queries", shape.getId());
+			skippedShapeListener.accept(shape);
 			return null;
 		}
 
@@ -146,6 +163,7 @@ public class ShaclRepositoryValidator {
 					ConstraintComponent.Scope.none);
 		} catch (ShaclUnsupportedException e) {
 			logger.debug("Skipping shape {}: {}", shape.getId(), e.getMessage());
+			skippedShapeListener.accept(shape);
 			return null;
 		}
 	}

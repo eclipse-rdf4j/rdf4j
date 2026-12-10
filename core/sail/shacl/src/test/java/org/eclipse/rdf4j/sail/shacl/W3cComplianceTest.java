@@ -12,32 +12,17 @@
 
 package org.eclipse.rdf4j.sail.shacl;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.MalformedURLException;
 import java.net.URL;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.Deque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import org.eclipse.rdf4j.common.transaction.IsolationLevels;
-import org.eclipse.rdf4j.model.IRI;
-import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Model;
 import org.eclipse.rdf4j.model.Resource;
-import org.eclipse.rdf4j.model.Statement;
-import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.DynamicModel;
 import org.eclipse.rdf4j.model.impl.DynamicModelFactory;
 import org.eclipse.rdf4j.model.vocabulary.RDF;
@@ -52,14 +37,12 @@ import org.eclipse.rdf4j.rio.WriterConfig;
 import org.eclipse.rdf4j.rio.helpers.BasicWriterSettings;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.eclipse.rdf4j.sail.shacl.ast.ContextWithShape;
-import org.eclipse.rdf4j.sail.shacl.results.ValidationReport;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
-public class W3cComplianceTest {
+public class W3cComplianceTest extends AbstractW3cComplianceTest {
 
-	private final static Set<String> TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC = Set.of(
+	private static final Set<String> TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC = Set.of(
 			"/core/node/xone-001.ttl",
 			"/core/node/xone-duplicate.ttl",
 			"/core/path/path-complex-001.ttl",
@@ -72,7 +55,7 @@ public class W3cComplianceTest {
 	);
 
 	// The validation report conforms as expected, but it does not contain all the expected sh:ValidationResult
-	private final static Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
+	private static final Set<String> TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS = Set.of(
 			"/core/misc/severity-002.ttl",
 			"/core/node/class-002.ttl",
 			"/core/node/datatype-001.ttl",
@@ -88,49 +71,46 @@ public class W3cComplianceTest {
 			"/core/path/path-strange-002.ttl"
 	);
 
-	// Enable with -Dshacl.w3c.debug=true to print the expected and the actual validation results of every test case,
-	// e.g.: python3 .codex/skills/mvnf/scripts/mvnf.py W3cComplianceTest --module core/sail/shacl --
-	// -Dshacl.w3c.debug=true
-	private final static boolean DEBUG = Boolean.getBoolean("shacl.w3c.debug");
-
-	public static Stream<Arguments> data() {
-		return getTestFiles().stream()
-				.sorted(Comparator.comparing(URL::toString))
-				.map(Arguments::of);
+	@Override
+	protected Set<String> testsFailingDueToMissingFeatures() {
+		return TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC;
 	}
 
-	@ParameterizedTest
-	@MethodSource("data")
-	public void test(URL testCasePath) throws IOException {
-		boolean testPassed = false;
+	@Override
+	protected Set<String> testsFailingDueToDeviatingValidationResults() {
+		return TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS;
+	}
+
+	@Override
+	protected Model validate(URL resourceName) throws IOException {
+		SailRepository data = new SailRepository(new MemoryStore());
 		try {
-			runTest(testCasePath);
-			testPassed = true;
-		} catch (ValidationResultMismatchError e) {
-			testPassed = false;
-		} catch (AssertionError e) {
-			if (e.toString().equals("org.opentest4j.AssertionFailedError: expected: <false> but was: <true>")) {
-				testPassed = false;
-			} else if (e.toString().equals("org.opentest4j.AssertionFailedError: expected: <true> but was: <false>")) {
-				testPassed = false;
-			} else {
-				throw e;
+
+			try (SailRepositoryConnection connection = data.getConnection()) {
+				connection.begin();
+				connection.add(resourceName, "http://example.org/", RDFFormat.TRIG);
+				connection.commit();
+			}
+
+			SailRepository shapes = new SailRepository(new MemoryStore());
+			try {
+
+				try (RepositoryConnection conn = shapes.getConnection()) {
+					conn.begin(IsolationLevels.NONE, ShaclSail.TransactionSettings.ValidationApproach.Disabled);
+					conn.add(resourceName, resourceName.toString(), RDFFormat.TURTLE, RDF4J.SHACL_SHAPE_GRAPH);
+					conn.commit();
+				}
+
+				return ShaclValidator.builder()
+						.withShapes(shapes.getSail())
+						.build()
+						.validate(data.getSail())
+						.asModel();
+			} finally {
+				shapes.shutDown();
 			}
 		} finally {
-			String shortTestCasePath = testCasePath.toString().split("w3c")[1];
-			if (testPassed) {
-				assertThat(shortTestCasePath).isNotIn(TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC)
-						.isNotIn(TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS)
-						.as("Test case %s was not expected to pass, but passed anyway. If you think that this makes sense because you've implemented more of the SHACL spec then just remove this test case from the TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC set",
-								shortTestCasePath);
-			} else {
-				assertThat(shortTestCasePath)
-						.isIn(Stream
-								.concat(TESTS_FAILING_DUE_TO_MISSING_FEATURES_FROM_THE_SPEC.stream(),
-										TESTS_FAILING_DUE_TO_DEVIATING_VALIDATION_RESULTS.stream())
-								.collect(Collectors.toSet()))
-						.as("Test case %s was not expected to fail.", shortTestCasePath);
-			}
+			data.shutDown();
 		}
 	}
 
@@ -185,198 +165,6 @@ public class W3cComplianceTest {
 		shapes.forEach(shape -> shape.toModel(model, cycleDetection));
 
 		return model;
-	}
-
-	private static Set<URL> getTestFiles() {
-
-		Set<URL> testFiles = new HashSet<>();
-
-		Deque<URL> manifests = new ArrayDeque<>();
-		manifests.add(W3cComplianceTest.class.getClassLoader().getResource("w3c/core/manifest.ttl"));
-
-		while (!manifests.isEmpty()) {
-
-			URL pop = manifests.pop();
-			Manifest manifest = new Manifest(pop);
-			if (manifest.include.isEmpty()) {
-				testFiles.add(pop);
-			} else {
-				manifests.addAll(manifest.include);
-			}
-
-		}
-
-		return testFiles;
-
-	}
-
-	static class Manifest {
-
-		List<URL> include;
-
-		public Manifest(URL filename) {
-			SailRepository sailRepository = new SailRepository(new MemoryStore());
-			try {
-				try (SailRepositoryConnection connection = sailRepository.getConnection()) {
-					connection.add(filename, filename.toString(), RDFFormat.TRIG);
-				} catch (IOException e) {
-					throw new RuntimeException(e);
-				}
-
-				try (SailRepositoryConnection connection = sailRepository.getConnection()) {
-					try (Stream<Statement> stream = connection
-							.getStatements(null,
-									connection.getValueFactory()
-											.createIRI(
-													"http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#include"),
-									null)
-							.stream()) {
-						include = stream
-								.map(Statement::getObject)
-								.map(Value::stringValue)
-								.map(v -> {
-									try {
-										return new URL(v);
-									} catch (MalformedURLException e) {
-
-										throw new RuntimeException(e);
-									}
-								})
-								.collect(Collectors.toList());
-					}
-				}
-
-			} finally {
-				sailRepository.shutDown();
-			}
-		}
-
-	}
-
-	private void runTest(URL resourceName) throws IOException {
-		W3C_shaclTestValidate expected = new W3C_shaclTestValidate(resourceName);
-
-		SailRepository data = new SailRepository(new MemoryStore());
-		try {
-
-			try (SailRepositoryConnection connection = data.getConnection()) {
-				connection.begin();
-				connection.add(resourceName, "http://example.org/", RDFFormat.TRIG);
-				connection.commit();
-			}
-
-			SailRepository shapes = new SailRepository(new MemoryStore());
-			try {
-
-				try (RepositoryConnection conn = shapes.getConnection()) {
-					conn.begin(IsolationLevels.NONE, ShaclSail.TransactionSettings.ValidationApproach.Disabled);
-					conn.add(resourceName, resourceName.toString(), RDFFormat.TURTLE, RDF4J.SHACL_SHAPE_GRAPH);
-					conn.commit();
-				}
-
-				ValidationReport validate = ShaclValidator.builder()
-						.withShapes(shapes.getSail())
-						.build()
-						.validate(data.getSail());
-				assertEquals(expected.conforms, validate.conforms());
-				assertResultsMatch(resourceName, expected.results, validate.asModel());
-			} finally {
-				shapes.shutDown();
-			}
-		} finally {
-			data.shutDown();
-		}
-	}
-
-	private static final List<IRI> COMPARED_RESULT_PROPERTIES = List.of(SHACL.FOCUS_NODE, SHACL.RESULT_PATH,
-			SHACL.VALUE, SHACL.SOURCE_CONSTRAINT_COMPONENT, SHACL.SOURCE_SHAPE, SHACL.RESULT_SEVERITY);
-
-	/**
-	 * Checks that the actual validation report contains every expected sh:ValidationResult. Only the properties in
-	 * {@link #COMPARED_RESULT_PROPERTIES} are compared, blank nodes match any blank node because their identity differs
-	 * between the test file and the report.
-	 */
-	private static void assertResultsMatch(URL testCasePath, Model expectedModel, Model actualModel) {
-		List<Map<IRI, Set<String>>> expectedResults = getResultSignatures(expectedModel);
-		List<Map<IRI, Set<String>>> actualResults = getResultSignatures(actualModel);
-
-		if (DEBUG) {
-			System.out.println("W3C test case: " + testCasePath);
-			System.out.println("Expected validation results:");
-			expectedResults.forEach(r -> System.out.println("  " + r));
-			System.out.println("Actual validation results:");
-			actualResults.forEach(r -> System.out.println("  " + r));
-			System.out.println("Actual validation report:");
-			Rio.write(actualModel, System.out, RDFFormat.TURTLE,
-					new WriterConfig().set(BasicWriterSettings.PRETTY_PRINT, true));
-		}
-
-		for (Map<IRI, Set<String>> expectedResult : expectedResults) {
-			if (!actualResults.contains(expectedResult)) {
-				throw new ValidationResultMismatchError("Expected sh:ValidationResult " + expectedResult
-						+ " was not found in the actual results " + actualResults);
-			}
-		}
-	}
-
-	private static class ValidationResultMismatchError extends AssertionError {
-		ValidationResultMismatchError(String message) {
-			super(message);
-		}
-	}
-
-	private static List<Map<IRI, Set<String>>> getResultSignatures(Model model) {
-		List<Map<IRI, Set<String>>> signatures = new ArrayList<>();
-
-		for (Value result : model.filter(null, SHACL.RESULT, null).objects()) {
-			Map<IRI, Set<String>> signature = new HashMap<>();
-			for (IRI property : COMPARED_RESULT_PROPERTIES) {
-				Set<String> values = model.filter((Resource) result, property, null)
-						.objects()
-						.stream()
-						.map(v -> v.isBNode() ? "_:bnode" : v.toString())
-						.collect(Collectors.toSet());
-				if (!values.isEmpty()) {
-					signature.put(property, values);
-				}
-			}
-			signatures.add(signature);
-		}
-
-		return signatures;
-	}
-
-	static class W3C_shaclTestValidate {
-
-		W3C_shaclTestValidate(URL filename) {
-			this.filename = filename.getPath();
-			try (InputStream inputStream = filename.openStream()) {
-				results = Rio.parse(inputStream, filename.toString(), RDFFormat.TURTLE);
-			} catch (IOException e) {
-				throw new RuntimeException(e);
-			}
-			SailRepository sailRepository = Utils.getSailRepository(filename, RDFFormat.TURTLE);
-			try {
-				try (SailRepositoryConnection connection = sailRepository.getConnection()) {
-					try (Stream<Statement> stream = connection.getStatements(null, SHACL.CONFORMS, null).stream()) {
-						conforms = stream
-								.map(Statement::getObject)
-								.map(o -> (Literal) o)
-								.map(Literal::booleanValue)
-								.findFirst()
-								.orElseThrow();
-					}
-				}
-			} finally {
-				sailRepository.shutDown();
-			}
-		}
-
-		String filename;
-
-		boolean conforms;
-
-		Model results;
 	}
 
 }
