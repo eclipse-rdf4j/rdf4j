@@ -3500,7 +3500,8 @@ final class LmdbNativeParallelKernelAggregate {
 				probe = causeOf(problem, KernelCancelledException.class);
 			}
 			if (probe != null) {
-				if (probeCancellation == null) {
+				// A worker can observe the private deadline before the coordinator publishes its canonical signal.
+				if (probeCancellation == null || probe == LmdbNativeProbeDeadlineExceeded.INSTANCE) {
 					probeCancellation = probe;
 				}
 				return;
