@@ -124,11 +124,18 @@ final class LmdbNativePackedMorsels {
 
 	private static Capacity quoteCapacity(SlotPlan plan, RowState row, AggregateFootprint footprint,
 			long sharedBytes) {
-		if (!eligible(plan, row) || row.source == null)
+		String strategy = footprint == null ? LmdbNativePackedFtree.ROWS_PARALLEL
+				: LmdbNativePackedFtree.AGGREGATE_PARALLEL;
+		if (!eligible(plan, row) || row.source == null) {
+			LmdbNativeAttemptMetrics.captureDecline(strategy, "input cannot fork into packed workers");
 			return null;
+		}
 		PartitionWork work = partitionWork(plan, row);
-		if (work.units < 2D || work.roots / 2D < LmdbNativePackedFtree.parallelMinRootsPerPartition())
+		if (work.units < 2D || work.roots / 2D < LmdbNativePackedFtree.parallelMinRootsPerPartition()) {
+			LmdbNativeAttemptMetrics.captureDecline(strategy, "insufficient packed root work (estimated roots="
+					+ work.roots + ", estimated partitions=" + work.units + ")");
 			return null;
+		}
 		int desired = LmdbNativeParallelPipelines.configuredThreads();
 		if (Double.isFinite(work.units))
 			desired = (int) Math.min(desired, work.units);
@@ -138,9 +145,16 @@ final class LmdbNativePackedMorsels {
 			long available = Math.min(manager.maxBytes() - manager.usedBytes(), ledger.regularRemainingBytes());
 			desired = (int) Math.min(desired,
 					Math.max(0L, available - footprint.coordinator() - sharedBytes) / footprint.worker());
+			if (desired < 2) {
+				LmdbNativeAttemptMetrics.captureDecline(strategy, "insufficient aggregate worker memory");
+				return null;
+			}
 		}
 		LmdbNativeParallelPipelines.TaskReservation reservation = LmdbNativeParallelPipelines
 				.quoteTasks(true, desired);
+		if (reservation == null) {
+			LmdbNativeAttemptMetrics.captureDecline(strategy, "worker task budget unavailable");
+		}
 		return reservation == null ? null : new Capacity(reservation, work.roots);
 	}
 
@@ -218,12 +232,21 @@ final class LmdbNativePackedMorsels {
 						? new MultiJoinPlan(new SlotPlan[] { pattern }, new MaskedFilter[0])
 						: null;
 		MultiJoinPlan specialized = anchor == null ? null : specialize(anchor, row);
-		Plan packed = specialized == null ? null
-				: LmdbNativePackedFtree.Planner.plan(specialized, row, slotsOf(specialized.producedMask()));
+		Plan packed = planForMorsels(specialized, row);
 		if (packed == null || packed.root.seed == null)
 			return new PartitionWork(1D, 1D);
 		double roots = LmdbNativePackedFtreeQuote.rootCount(packed, row);
 		return new PartitionWork(roots, Math.ceil(roots / morselRows()));
+	}
+
+	private static Plan planForMorsels(MultiJoinPlan specialized, RowState row) {
+		if (specialized == null) {
+			return null;
+		}
+		long floor = LmdbNativePackedFtree.parallelMinRootsPerPartition();
+		long minimumRoots = Math.max(saturatingAdd(morselRows(), 1L), saturatingAdd(floor, floor));
+		return LmdbNativePackedFtree.Planner.planForMorsels(specialized, row, slotsOf(specialized.producedMask()),
+				minimumRoots);
 	}
 
 	static FactorizedRowCursor tryRows(SlotPlan plan, RowState row, int[] outputs, boolean distinct,
@@ -501,8 +524,7 @@ final class LmdbNativePackedMorsels {
 							: null;
 			SlotPlan template = continuation.apply(anchor == null ? plan : anchor);
 			MultiJoinPlan specialized = anchor == null ? null : specialize(anchor, row);
-			Plan packed = specialized == null ? null
-					: LmdbNativePackedFtree.Planner.plan(specialized, row, slotsOf(specialized.producedMask()));
+			Plan packed = planForMorsels(specialized, row);
 			RootMorsels morsels = null;
 			if (packed != null) {
 				try (Runtime runtime = Runtime.open(packed, row)) {

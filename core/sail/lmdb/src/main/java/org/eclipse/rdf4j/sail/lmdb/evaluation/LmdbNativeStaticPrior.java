@@ -235,6 +235,9 @@ final class LmdbNativeStaticPrior {
 			if (plan instanceof JoinPlan join) {
 				return rootRows(join.left, row, boundMask);
 			}
+			if (plan instanceof LeftJoinPlan join) {
+				return rootRows(join.left, row, boundMask);
+			}
 			if (plan instanceof MinusPlan minus) {
 				return rootRows(minus.left, row, boundMask);
 			}

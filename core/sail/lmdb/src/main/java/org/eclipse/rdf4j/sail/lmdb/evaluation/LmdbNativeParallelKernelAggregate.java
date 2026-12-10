@@ -507,11 +507,10 @@ final class LmdbNativeParallelKernelAggregate {
 					orderedInput != null ? new LmdbNativeKernelIr.Emit(orderedInput.columns, false, OutputMods.none())
 							: new Aggregate(aggregate.groupCols, workerOutputs, null, OutputMods.none()),
 					lowered.kernel.telemetryMode);
-			JaninoKernel probeKernel = kernelFactory.apply(workerKernel);
-			if (probeKernel == null) {
-				return debugDecline(explainTarget, "worker-kernel-pending");
-			}
-			probeKernel.close();
+		}
+		if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, workerKernel,
+				workerKernel != lowered.kernel)) {
+			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		LmdbNativeKernelIr.Kernel workerKernelFinal = workerKernel;
 		Supplier<JaninoKernel> workerFactory = () -> kernelFactory.apply(workerKernelFinal);
@@ -749,6 +748,9 @@ final class LmdbNativeParallelKernelAggregate {
 		}
 		if (quotedReservation != null && tasks.size() < desiredWorkers) {
 			return debugDecline(explainTarget, "quoted-worker-group-exceeds-root-units");
+		}
+		if (!LmdbNativeKernelExecution.prepareWorkerKernels(kernelFactory, lowered.kernel, false)) {
+			return debugDecline(explainTarget, "worker-kernel-unavailable");
 		}
 		return tryWorkerWidths(quotedReservation, Math.min(desiredWorkers, tasks.size()), row, emitter, explainTarget,
 				reservation -> evaluateTypeMatrixWorkers(lowered, terminal, domains, row, emitter, explainTarget,

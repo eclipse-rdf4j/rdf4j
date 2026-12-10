@@ -21,8 +21,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.query.BindingSet;
@@ -133,7 +133,8 @@ final class LmdbNativeKernelExecution {
 
 	/** Records the concrete serving tier at the shared bind boundary, including parallel worker variants. */
 	static void recordKernelBind(String route, JaninoKernel kernel) {
-		boolean interpreted = kernel instanceof LmdbNativeKernelInterpreter;
+		boolean interpreted = kernel instanceof LmdbNativeKernelInterpreter
+				|| kernel instanceof LmdbNativeTypeMatrixKernel;
 		if (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE)) {
 			(interpreted ? AGG_INTERPRETED_BINDS : AGG_COMPILED_BINDS).incrementAndGet();
 		} else if (route.startsWith(LmdbNativeAttemptMetrics.PATH_IR_KERNEL)) {
@@ -283,6 +284,26 @@ final class LmdbNativeKernelExecution {
 
 	/** Route and physical proof come from the very same lowering, including a compiled scan retry. */
 	record AggregateAdmission(String route, LmdbNativeKernelLowering.Lowered lowered, boolean interpreted) {
+		LmdbNativeStaticPrior.ParallelShape parallelShape(SlotPlan input, RowState row, int[] groupSlots) {
+			var shape = LmdbNativeStaticPrior.ParallelShape.aggregate(input, row, row.boundMask(), groupSlots);
+			var pipeline = lowered.kernel.pipeline;
+			int adjacency = LmdbNativeKernelPartitions.partitionableRootAdjacency(pipeline);
+			if (adjacency >= 0 && row.source != null) {
+				var request = lowered.bindings.adjacencies[adjacency];
+				var keys = row.source.adjacencyKeyDomainCardinality(request.predicate, request.bySubject);
+				return new LmdbNativeStaticPrior.ParallelShape(true,
+						keys.isPresent() ? keys.getAsLong() : shape.rootRows(), true, shape.groups(), shape.rowsOut());
+			}
+			int scan = LmdbNativeKernelPartitions.partitionableRootScan(pipeline);
+			if (scan >= 0 && lowered.bindings.scanOrders[scan] == null
+					&& lowered.bindings.scanSites[scan].range() == null
+					&& LmdbNativeParallelPipelines.rangePartitionEnabled()) {
+				return new LmdbNativeStaticPrior.ParallelShape(true, shape.rootRows(), true, shape.groups(),
+						shape.rowsOut());
+			}
+			return shape;
+		}
+
 		boolean parallelWorkAdmitted(SlotPlan input, RowState row) {
 			// These specializations use bound physical-domain work rather than the ordinary input estimate. Leave
 			// their distinct threshold checks at binding until equivalent non-opening facts are available.
@@ -475,60 +496,81 @@ final class LmdbNativeKernelExecution {
 		return cursor instanceof KernelRowCursor kernel ? kernel.distinctPartitionSlot() : -1;
 	}
 
-	/**
-	 * Worker-kernel factory for the parallel rungs. Arbitrated proposals pin their serving tier: a compiled proposal
-	 * must decline while its worker variant is pending, leaving the independently priced interpreted-parallel proposal
-	 * as the exact fallback. This prevents interpreter time from being credited to the compiled arm and guarantees the
-	 * compiled proposal is offered again on the next dispatch. Positional {@link KernelTier#AUTO} callers retain the
-	 * original warm-up behavior because they do not publish arm-specific cost evidence.
-	 */
-	private static WorkerKernelFactory workerKernelFactory(
-			KernelTier requestedTier, boolean interpretedExecution, long observedRows,
-			Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreterTier, String route) {
-		return new WorkerKernelFactory(requestedTier, interpretedExecution, observedRows, interpreterTier, route);
+	/** Binds the exact worker variant before any worker can consume input or publish a result. */
+	static boolean prepareWorkerKernels(Function<LmdbNativeKernelIr.Kernel, JaninoKernel> factory,
+			LmdbNativeKernelIr.Kernel variant, boolean probeVariant) {
+		if (factory instanceof WorkerKernelFactory worker) {
+			return worker.prepare(variant);
+		}
+		if (!probeVariant) {
+			return true;
+		}
+		JaninoKernel probe = factory.apply(variant);
+		if (probe == null) {
+			return false;
+		}
+		probe.close();
+		return true;
 	}
 
-	/** The exact worker lookup result remains owned by this invocation, even if compilation finishes later. */
 	private static final class WorkerKernelFactory implements Function<LmdbNativeKernelIr.Kernel, JaninoKernel> {
-		private final KernelTier requestedTier;
-		private final boolean interpretedExecution;
+		private final LmdbNativeKernelIr.Kernel input;
+		private final LmdbNativeJaninoCodegen.KernelAttempt compilation;
 		private final long observedRows;
-		private final Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreterTier;
-		private final String route;
-		private final AtomicReference<String> declineReason = new AtomicReference<>();
+		private final Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreter;
+		private final String compiledRoute;
+		private Supplier<JaninoKernel> factory;
+		private boolean interpreted;
+		private String reason;
 
-		private WorkerKernelFactory(KernelTier requestedTier, boolean interpretedExecution, long observedRows,
-				Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreterTier, String route) {
-			this.requestedTier = requestedTier;
-			this.interpretedExecution = interpretedExecution;
+		WorkerKernelFactory(LmdbNativeKernelIr.Kernel input, LmdbNativeJaninoCodegen.KernelAttempt compilation,
+				long observedRows, Function<LmdbNativeKernelIr.Kernel, JaninoKernel> interpreter,
+				String compiledRoute) {
+			this.input = input;
+			this.compilation = compilation;
 			this.observedRows = observedRows;
-			this.interpreterTier = interpreterTier;
-			this.route = route;
+			this.interpreter = interpreter;
+			this.compiledRoute = compiledRoute;
+		}
+
+		private boolean prepare(LmdbNativeKernelIr.Kernel variant) {
+			if (compilation == null) {
+				interpreted = true;
+				JaninoKernel probe = interpreter.apply(variant);
+				if (probe == null) {
+					return false;
+				}
+				probe.close();
+				factory = () -> interpreter.apply(variant);
+				return true;
+			}
+			if (variant == input) {
+				factory = compilation.factory();
+				interpreted = compilation.interpreted();
+				reason = compilation.declineReason();
+				return true;
+			}
+			var attempt = LmdbNativeJaninoCodegen.kernelAttempt(variant.shapeKey(),
+					variant.className(), () -> LmdbNativeKernelEmitter.emit(variant), observedRows, compiledRoute,
+					() -> interpreter.apply(variant));
+			reason = attempt.declineReason();
+			if (attempt.kernel() == null) {
+				return false;
+			}
+			attempt.kernel().close();
+			interpreted = attempt.interpreted();
+			factory = attempt.factory();
+			return true;
 		}
 
 		@Override
 		public JaninoKernel apply(LmdbNativeKernelIr.Kernel variant) {
-			if (interpretedExecution) {
-				return interpreterTier.apply(variant);
-			}
-			LmdbNativeJaninoCodegen.KernelAttempt attempt = LmdbNativeJaninoCodegen.kernelAttempt(variant.shapeKey(),
-					variant.className(), () -> LmdbNativeKernelEmitter.emit(variant), observedRows, route);
-			JaninoKernel kernel = attempt.kernel();
-			if (kernel == null && requestedTier == KernelTier.AUTO && LmdbNativeKernelInterpreter.warmupEnabled()) {
-				kernel = interpreterTier.apply(variant);
-			}
-			if (kernel == null) {
-				declineReason.compareAndSet(null, attempt.declineReason());
-			}
-			return kernel;
+			return factory.get();
 		}
 
 		private void publishDecline(TupleExpr target, LmdbNativeRuntimePlan.Invocation runtimePlan) {
-			String reason = declineReason.get();
-			if (route != null && reason != null) {
-				// The shared parallel engine can only report its generic unavailable-worker reason. Replace it with
-				// this attempt's precise gate after its actual null result; do not inspect a later cache state.
-				LmdbNativeAttemptMetrics.recordDecline(target, route, reason);
+			if (reason != null) {
+				LmdbNativeAttemptMetrics.recordDecline(target, compiledRoute, reason);
 				if (runtimePlan != null) {
 					runtimePlan.janinoDeclined(reason);
 				}
@@ -605,6 +647,10 @@ final class LmdbNativeKernelExecution {
 				System.err.println("[ir-aggregate] shape " + shapeKey);
 			}
 			long observedRows = 0L;
+			String compileRoute = parallelExecution == ParallelExecution.REQUIRE
+					? parallelAggregateRoute(false, lowered.kernel.requirements)
+					: aggregateRoute(false, lowered.kernel.requirements);
+			LmdbNativeJaninoCodegen.KernelAttempt compilation = null;
 			boolean interpretedExecution = interpretedTier;
 			if (interpretedTier) {
 				// Interpretation has no compile cost: skip SHAPE_OPENS/threshold admission entirely and never touch
@@ -623,26 +669,18 @@ final class LmdbNativeKernelExecution {
 			} else {
 				long opens = SHAPE_OPENS.increment(shapeKey);
 				observedRows = opens * ROWS_PER_OPEN_ESTIMATE;
-				String compileRoute = parallelExecution == ParallelExecution.REQUIRE
-						? parallelAggregateRoute(false, lowered.kernel.requirements)
-						: aggregateRoute(false, lowered.kernel.requirements);
-				LmdbNativeJaninoCodegen.KernelAttempt compileAttempt = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey,
-						lowered.kernel.className(), () -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows,
-						compileRoute);
-				kernel = compileAttempt.kernel();
-				if (kernel == null && requestedTier == KernelTier.AUTO
-						&& LmdbNativeKernelInterpreter.warmupEnabled()) {
-					// M5 warm-up tier: serve the interpreter while the compile is below threshold, pending, or
-					// failed — interpretation of the validated IR is sound in all three cases (D16).
-					kernel = LmdbNativeKernelInterpreter.forAggregate(lowered.kernel);
-					interpretedExecution = kernel != null;
+				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, lowered.kernel.className(),
+						() -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows, compileRoute,
+						() -> LmdbNativeKernelInterpreter.forAggregate(lowered.kernel));
+				kernel = compilation.kernel();
+				interpretedExecution = compilation.interpreted();
+				if (compilation.declineReason() != null) {
+					LmdbNativeAttemptMetrics.recordDecline(explainTarget, compileRoute, compilation.declineReason());
 				}
 				if (kernel == null) {
 					if (row.runtimePlan != null) {
-						row.runtimePlan.janinoDeclined(compileAttempt.declineReason());
+						row.runtimePlan.janinoDeclined(compilation.declineReason());
 					}
-					LmdbNativeAttemptMetrics.recordDecline(explainTarget, compileRoute,
-							compileAttempt.declineReason());
 					return null;
 				}
 			}
@@ -734,22 +772,24 @@ final class LmdbNativeKernelExecution {
 			}
 			// The parallel rung may request a worker kernel VARIANT (HAVING and output mods stripped); every requested
 			// shape compiles through the same cache under its own shape key, so the sequential shape stays untouched.
-			String parallelRoute = parallelAggregateRoute(interpretedExecution, lowered.kernel.requirements);
+			String compiledParallelRoute = parallelAggregateRoute(false, lowered.kernel.requirements);
 			WorkerKernelFactory workers = parallelExecution == ParallelExecution.DISABLE ? null
-					: workerKernelFactory(requestedTier, interpretedExecution,
-							observedRowsForVariants,
+					: new WorkerKernelFactory(lowered.kernel, compilation, observedRowsForVariants,
 							variant -> variant.terminal instanceof LmdbNativeKernelIr.Emit
 									? LmdbNativeKernelInterpreter.forRows(variant)
 									: LmdbNativeKernelInterpreter.forAggregate(variant),
-							parallelRoute);
+							compiledParallelRoute);
 			parallelAttempt = parallelExecution != ParallelExecution.DISABLE;
 			List<BindingSet> parallel = parallelExecution == ParallelExecution.DISABLE ? null
 					: LmdbNativeParallelKernelAggregate.tryEvaluate(lowered, views, variableViews,
 							nodeDomainIntersections, typeMatrices, domains, arg, row,
 							emitter, explainTarget,
-							workers, parallelRoute, quotedReservation);
+							workers, parallelAggregateRoute(interpretedTier, lowered.kernel.requirements),
+							quotedReservation);
 			parallelAttempt = false;
 			if (parallel != null) {
+				String parallelRoute = parallelAggregateRoute(workers.interpreted, lowered.kernel.requirements);
+				LmdbNativeDispatchLoop.servedByInterpreter(compiledParallelRoute, parallelRoute, workers.reason);
 				AGG_OPENED.incrementAndGet();
 				AGG_ROWS.addAndGet(NativeResultTopK.inputRows(parallel));
 				LmdbNativeExplain.recordExecutionPath(explainTarget, parallelRoute);
@@ -757,7 +797,7 @@ final class LmdbNativeKernelExecution {
 					SlotPlan[] actualOrder = arg instanceof MultiJoinPlan
 							? ((MultiJoinPlan) arg).derivedPlan(row).order
 							: new SlotPlan[] { arg };
-					row.runtimePlan.janinoActivated(activationRoute(route + "Parallel", lowered), actualOrder);
+					row.runtimePlan.janinoActivated(activationRoute(parallelRoute, lowered), actualOrder);
 					row.runtimePlan.activate(parallelRoute, actualOrder);
 				}
 				return retainedResults = parallel;
@@ -818,6 +858,9 @@ final class LmdbNativeKernelExecution {
 						: new SlotPlan[] { arg };
 				row.runtimePlan.janinoActivated(activationRoute(route, lowered), actualOrder);
 				row.runtimePlan.activate(pathTag, actualOrder);
+			}
+			if (compilation != null && compilation.interpreted()) {
+				LmdbNativeDispatchLoop.servedByInterpreter(compileRoute, route, compilation.declineReason());
 			}
 			return results;
 		} catch (RuntimeException | IOException problem) {
@@ -1595,6 +1638,10 @@ final class LmdbNativeKernelExecution {
 				// Mirrors the aggregate rung's shape census print; the interpreter parity tests rely on it.
 				System.err.println("[ir-kernel] shape " + shapeKey);
 			}
+			String compileRoute = parallelExecution == ParallelExecution.REQUIRE
+					? parallelRowRoute(false, distinctSlots != null)
+					: rowRoute(false, distinctSlots != null, lowered.kernel.requirements.wildcardViews > 0);
+			LmdbNativeJaninoCodegen.KernelAttempt compilation = null;
 			boolean interpretedExecution = interpretedTier;
 			long observedRows = 0L;
 			if (interpretedTier) {
@@ -1616,29 +1663,18 @@ final class LmdbNativeKernelExecution {
 			} else {
 				long opens = SHAPE_OPENS.increment(shapeKey);
 				observedRows = opens * ROWS_PER_OPEN_ESTIMATE;
-				String compileRoute = parallelExecution == ParallelExecution.REQUIRE
-						? parallelRowRoute(false, distinctSlots != null)
-						: rowRoute(false, distinctSlots != null, lowered.kernel.requirements.wildcardViews > 0);
-				LmdbNativeJaninoCodegen.KernelAttempt compileAttempt = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey,
-						lowered.kernel.className(), () -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows,
-						compileRoute);
-				kernel = compileAttempt.kernel();
-				if (kernel == null && requestedTier == KernelTier.AUTO
-						&& LmdbNativeKernelInterpreter.warmupEnabled()) {
-					// M5 warm-up tier: serve the interpreter while the compile is below threshold, pending, or
-					// failed — interpretation of the validated IR is sound in all three cases (D16).
-					kernel = LmdbNativeKernelInterpreter.forRows(lowered.kernel);
-					interpretedExecution = kernel != null;
+				compilation = LmdbNativeJaninoCodegen.kernelAttempt(shapeKey, lowered.kernel.className(),
+						() -> LmdbNativeKernelEmitter.emit(lowered.kernel), observedRows, compileRoute,
+						() -> LmdbNativeKernelInterpreter.forRows(lowered.kernel));
+				kernel = compilation.kernel();
+				interpretedExecution = compilation.interpreted();
+				if (compilation.declineReason() != null) {
+					LmdbNativeAttemptMetrics.recordDecline(originalExpr, compileRoute, compilation.declineReason());
 				}
 				if (kernel == null) {
-					if (ordered != null) {
-						return null;
-					}
 					if (row.runtimePlan != null) {
-						row.runtimePlan.janinoDeclined(compileAttempt.declineReason());
+						row.runtimePlan.janinoDeclined(compilation.declineReason());
 					}
-					LmdbNativeAttemptMetrics.recordDecline(originalExpr, compileRoute,
-							compileAttempt.declineReason());
 					return null;
 				}
 			}
@@ -1648,7 +1684,6 @@ final class LmdbNativeKernelExecution {
 					lowered.kernel.requirements.wildcardViews > 0);
 			final String pathTag = route;
 			final long observedRowsForVariants = observedRows;
-			final boolean interpretedVariants = interpretedExecution;
 
 			NativeExecutionPhaseEvent.kernelInput(lowered.kernel, lowered.bindings, row.cancellation);
 			probe = row.source.newProbe(row.cursorCancellation());
@@ -1737,15 +1772,17 @@ final class LmdbNativeKernelExecution {
 			// Workers create their own probes and adjacency views. The query-thread views are used only to choose the
 			// partitioning root and are closed by this method if the parallel cursor is accepted.
 			parallelAttempt = parallelExecution != ParallelExecution.DISABLE;
+			String compiledParallelRoute = parallelRowRoute(false, distinctSlots != null);
+			WorkerKernelFactory workers = parallelExecution == ParallelExecution.DISABLE ? null
+					: new WorkerKernelFactory(lowered.kernel, compilation, observedRowsForVariants,
+							LmdbNativeKernelInterpreter::forRows, compiledParallelRoute);
 			RowCursor parallel = parallelExecution == ParallelExecution.DISABLE ? null
 					: LmdbNativeParallelKernelRows.tryOpen(lowered, views, variableViews, domains, arg, row,
-							originalExpr,
-							workerKernelFactory(requestedTier, interpretedVariants, observedRowsForVariants,
-									LmdbNativeKernelInterpreter::forRows, null),
-							quotedReservation);
+							originalExpr, workers, quotedReservation);
 			parallelAttempt = false;
 			if (parallel != null) {
-				String parallelRoute = parallelRowRoute(interpretedVariants, distinctSlots != null);
+				String parallelRoute = parallelRowRoute(workers.interpreted, distinctSlots != null);
+				LmdbNativeDispatchLoop.servedByInterpreter(compiledParallelRoute, parallelRoute, workers.reason);
 				OPENED.incrementAndGet();
 				// The engaged strategy is the parallel rung, not its serial sibling: record it so explain output
 				// distinguishes a parallel capture from the serial kernel the arbiter actually priced.
@@ -1755,13 +1792,14 @@ final class LmdbNativeKernelExecution {
 							? ((MultiJoinPlan) arg).derivedPlan(row).order
 							: new SlotPlan[] { arg };
 					row.runtimePlan.janinoActivated(
-							activationRoute(route + (ordered == null ? "Parallel" : "ParallelTopK"), lowered),
+							activationRoute(ordered == null ? parallelRoute : parallelRoute + "TopK", lowered),
 							actualOrder);
 					row.runtimePlan.activate(parallelRoute, actualOrder);
 				}
 				return retainedCursor = parallel;
 			}
 			if (parallelExecution == ParallelExecution.REQUIRE) {
+				workers.publishDecline(originalExpr, row.runtimePlan);
 				return null;
 			}
 
@@ -1836,6 +1874,9 @@ final class LmdbNativeKernelExecution {
 			hooks = null;
 			views = null;
 			hashReservation = null;
+			if (compilation != null && compilation.interpreted()) {
+				LmdbNativeDispatchLoop.servedByInterpreter(compileRoute, route, compilation.declineReason());
+			}
 			return retainedCursor = cursor;
 		} catch (SerialHashBuildRefusal refused) {
 			primaryFailure = refused;

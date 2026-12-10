@@ -1786,8 +1786,9 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 					}
 				}
 			}
-			arbiter.offer(() -> LmdbNativePackedFtree.proposeParallelAggregate(arg, row, groupSlots, aggregates,
-					this, explainTarget));
+			arbiter.offer(LmdbNativePackedFtree.AGGREGATE_PARALLEL,
+					() -> LmdbNativePackedFtree.proposeParallelAggregate(arg, row, groupSlots, aggregates,
+							this, explainTarget));
 		}
 		if (!typeMatrixOwned && factorized != null) {
 			MultiJoinPlan.OrderedPlan factorizedDerived = factorizedSelection.derived;
@@ -2000,7 +2001,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean ownsInput = exclusive != null && !SlotPlan.requiresPhysicalCells(exclusive);
 		SlotPlan selected = ownsInput ? exclusive : input;
 		boolean orderedInput = LmdbNativePackedAlgebraAggregate.requiresOrderedInput(selected, row, aggregates);
-		arbiter.offer(() -> {
+		arbiter.offer(tag, () -> {
 			LmdbNativeStrategyProposal<List<BindingSet>> proposal = estimatedProposal(
 					() -> LmdbNativePackedFtree.tryEvaluateAggregateSerial(selected, row, groupSlots, aggregates, this,
 							explainTarget),
@@ -2016,12 +2017,8 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (orderedInput) {
 				return proposal.withCostQuote(sequentialQuote(selected, row));
 			}
-			return proposal.withCostQuote(LmdbNativeCostQuote.streaming(
-					LmdbNativeCostVectors
-							.plan(selected, row, row.boundMask(), LmdbNativeCostVector.Feature.GENERATED_ROW)
-							.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-									LmdbNativeWork.rowsOut(selected, row, row.boundMask()), row)),
-					groupSlots.length == 0 ? 1D : Double.NaN));
+			return proposal
+					.withCostQuote(LmdbNativeFactorAlgebra.aggregateQuote(selected, row, groupSlots, aggregates));
 		});
 	}
 
@@ -2170,8 +2167,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 						.withParallelReservation(reservation)
 						.withPlanningWork(LmdbNativeKernelExecution.parallelProposalWork(serialPlanning, workers))
 						.withOptionalAggregatePhysicalPlan(admission.physicalPlan(arg, row, true, workers))
-						.withParallelShape(LmdbNativeStaticPrior.ParallelShape.aggregate(arg, row,
-								row.boundMask(), groupSlots)),
+						.withParallelShape(admission.parallelShape(arg, row, groupSlots)),
 				arg, row, tag, workers, admission);
 	}
 
@@ -2248,8 +2244,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 			if (!scalar.isZero()) {
 				quote = LmdbNativeStrategyProposal.quote(proposal);
 				if (workers > 0) {
-					LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(
-							input, row, row.boundMask(), groupSlots);
+					LmdbNativeStaticPrior.ParallelShape shape = admission.parallelShape(input, row, groupSlots);
 					scalar = scalar.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 				}
 				quote = new LmdbNativeCostQuote(quote.startup(), quote.streaming().plus(scalar), quote.outputRows(),
@@ -2290,8 +2285,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (tag.contains("Parallel")) {
 			int workers = quotedWorkers > 0 ? quotedWorkers
 					: Math.max(2, LmdbNativeKernelExecution.parallelProposalWorkers());
-			LmdbNativeStaticPrior.ParallelShape shape = LmdbNativeStaticPrior.ParallelShape.aggregate(input, row,
-					boundMask, groupSlots);
+			LmdbNativeStaticPrior.ParallelShape shape = admission.parallelShape(input, row, groupSlots);
 			streaming = streaming.scale(1D / LmdbNativeStaticPrior.parallelSpeedup(shape, workers));
 			startup = startup.plus(LmdbNativeCostVector.point(LmdbNativeCostVector.Feature.WORKER_START, workers))
 					.plus(LmdbNativeStaticPrior.parallelMerge(shape, workers));

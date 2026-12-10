@@ -215,6 +215,15 @@ class LmdbNativePackedMorselsTest {
 		assertSameBag(query, "packedFtreeAggregate", null);
 	}
 
+	@ParameterizedTest
+	@ValueSource(booleans = { false, true })
+	void skewedOptionalRootUsesThePartitionableEndpoint(boolean aggregate) {
+		String input = " WHERE { ?s ex:p ?p . OPTIONAL { ?s ex:q ?q . ?s ex:r ?r } }";
+		String query = (aggregate ? "SELECT (COUNT(*) AS ?n)" : "SELECT *") + input;
+		String route = aggregate ? LmdbNativePackedFtree.AGGREGATE_PARALLEL : LmdbNativePackedFtree.ROWS_PARALLEL;
+		assertSameBag(query, route, null);
+	}
+
 	@Test
 	void namedGraphPackedForcingIsRejectedButNormalDispatchMatchesGeneric() {
 		assertNamedGraphCase(NAMED_GRAPH_ROW_QUERY, "packedFtree");

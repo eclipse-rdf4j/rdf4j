@@ -13,12 +13,15 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -154,8 +157,9 @@ public class LmdbNativeJaninoCodegenTest {
 
 	@ParameterizedTest
 	@ValueSource(booleans = { false, true })
-	void pendingKernelAttemptReportsTheSpecificGateAtItsActualBoundary(boolean aggregate) throws Exception {
+	void pendingKernelUsesTheInterpreterAtItsActualBoundary(boolean aggregate) throws Exception {
 		NativeLmdbQuerySource source = mock(NativeLmdbQuerySource.class, CALLS_REAL_METHODS);
+		doReturn(SyntheticValueSource.EMPTY).when(source).statements(anyLong(), anyLong(), anyLong(), anyLong());
 		NativeSlotLayout layout = new NativeSlotLayout(Map.of("a", 0, "b", 1, "c", 2), null);
 		layout.freeze(List.of("a", "b", "c"));
 		RowState row = new RowState(source, layout, EmptyBindingSet.getInstance());
@@ -188,27 +192,91 @@ public class LmdbNativeJaninoCodegenTest {
 				return LmdbNativeKernelEmitter.emit(ir);
 			}, 1L));
 			assertTrue(sourceEntered.await(30, TimeUnit.SECONDS));
-			if (aggregate) {
-				NativeGroupIteration emitter = new NativeGroupIteration(source, input, layout, new int[0], specs,
-						false, EmptyBindingSet.getInstance(), null, null, false, null);
-				try (emitter) {
-					assertNull(LmdbNativeKernelExecution.tryEvaluateAggregateSerial(input, row, new int[0], specs,
-							emitter, null, null, false, false));
-				}
-			} else {
-				try (var proposal = LmdbNativeKernelExecution.proposeRows(input, row, null, false)) {
-					assertNotNull(proposal, "the compiled row fixture must be offered before asserting its decline");
-					assertNull(proposal.open());
-				}
-			}
 			String route = aggregate ? "irAggregate" : "irKernel";
-			assertNotNull(capture.get(route), "the actual route must record its declined gate");
+			String previousInterpreter = System.setProperty(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, "false");
+			try {
+				if (aggregate) {
+					NativeGroupIteration emitter = new NativeGroupIteration(source, input, layout, new int[0], specs,
+							false, EmptyBindingSet.getInstance(), null, null, false, null);
+					try (emitter) {
+						LmdbNativeStrategyProposal.Opener<List<BindingSet>> opener = () -> LmdbNativeKernelExecution
+								.tryEvaluateAggregateSerial(input, row, new int[0], specs,
+										emitter, null, null, false, false);
+						var selected = dispatchKernel(route, null, opener);
+						assertEquals("irAggregateInterpreted", selected.id());
+						var results = selected.value();
+						assertNotNull(results);
+						assertEquals("0", results.getFirst().getValue("count").stringValue());
+						assertForcedPending(route, opener);
+					}
+				} else {
+					try (var proposal = LmdbNativeKernelExecution.proposeRows(input, row, null, false)) {
+						assertNotNull(proposal,
+								"the compiled row fixture must be offered before asserting its decline");
+						var selected = dispatchKernel(route, null, proposal::open);
+						assertEquals("irKernelInterpreted", selected.id());
+						try (RowCursor cursor = selected.value()) {
+							assertNotNull(cursor);
+							assertFalse(cursor.next(), "the source is empty");
+						}
+					}
+					try (var proposal = LmdbNativeKernelExecution.proposeRows(input, row, null, false)) {
+						assertForcedPending(route, proposal::open);
+					}
+				}
+			} finally {
+				restore(LmdbNativeKernelInterpreter.ENABLED_PROPERTY, previousInterpreter);
+			}
+			assertNotNull(capture.get(route), "the compiled route must record why it used the interpreter");
 			assertTrue(capture.get(route).startsWith("COMPILE_PENDING["), capture.toString());
 		} finally {
 			releaseSource.countDown();
 			LmdbNativeAttemptMetrics.installDeclineCapture(previous);
 			row.closeDecodedInputs();
 		}
+	}
+
+	private static <T> LmdbNativeDispatchLoop.Selection<T> dispatchKernel(String route, String forced,
+			LmdbNativeStrategyProposal.Opener<T> opener) throws Exception {
+		LmdbNativeOffers<T> offers = new LmdbNativeOffers<>(LmdbNativeDecisionPoint.GROUP);
+		offers.offer(route, () -> new LmdbNativeStrategyProposal<>(opener, LmdbNativeWork.exact(1D), route, () -> {
+		}));
+		return new LmdbNativeDispatchLoop<>(LmdbNativeDecisionPoint.GROUP, offers.strategies(), null)
+				.forcing(forced)
+				.dispatch(null);
+	}
+
+	private static <T> void assertForcedPending(String route, LmdbNativeStrategyProposal.Opener<T> opener) {
+		QueryEvaluationException failure = assertThrows(QueryEvaluationException.class,
+				() -> dispatchKernel(route, route, opener));
+		assertTrue(failure.getMessage().contains("COMPILE_PENDING"), failure::getMessage);
+	}
+
+	@Test
+	void unavailableCompileServesTheInterpreterEvenWithStrictValidationForForcedKernels() {
+		System.setProperty(SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(FAIL_ON_ERROR_PROPERTY, "true");
+		JaninoKernel interpreted = mock(JaninoKernel.class);
+		String shape = "automatic-failed-compile";
+		var result = LmdbNativeJaninoCodegen.kernelAttempt(shape, KERNEL_CLASS, () -> "not Java", 1L,
+				"irKernel", () -> interpreted);
+		assertSame(interpreted, result.kernel());
+		assertTrue(result.interpreted());
+		assertTrue(result.declineReason().startsWith("COMPILE_FAILED["));
+		assertThrows(LmdbNativeJaninoCodegen.ValidationException.class,
+				() -> LmdbNativeJaninoCodegen.kernelAttempt(shape, KERNEL_CLASS, () -> KERNEL_SOURCE, 1L, "irKernel"));
+	}
+
+	@Test
+	void forcedCompiledAggregateStaysStrictAfterLoweringToAScan() {
+		System.setProperty(SYNCHRONOUS_PROPERTY, "true");
+		System.setProperty(FAIL_ON_ERROR_PROPERTY, "true");
+		String requested = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD;
+		String scanRoute = LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE;
+		assertThrows(LmdbNativeJaninoCodegen.ValidationException.class,
+				() -> dispatchKernel(requested, requested,
+						() -> LmdbNativeJaninoCodegen.kernelAttempt("forced-scan-after-wildcard", KERNEL_CLASS,
+								() -> "not Java", 1L, scanRoute, () -> mock(JaninoKernel.class))));
 	}
 
 	@Test

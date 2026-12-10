@@ -293,23 +293,22 @@ final class LmdbNativePackedFtree {
 
 	static LmdbNativeStrategyProposal<List<BindingSet>> proposeParallelAggregate(SlotPlan input, RowState row,
 			int[] groups, AggregateSpec[] aggregates, NativeGroupIteration owner, TupleExpr explainTarget) {
-		if (!(input instanceof MultiJoinPlan) && !LmdbNativeFactorAlgebra.candidate(input))
+		if (!(input instanceof MultiJoinPlan) && !LmdbNativeFactorAlgebra.candidate(input)) {
+			LmdbNativeAttemptMetrics.captureDecline(AGGREGATE_PARALLEL, "unsupported input shape");
 			return null;
+		}
 		for (AggregateSpec spec : aggregates)
-			if (spec.reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE)
+			if (spec.reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE) {
+				LmdbNativeAttemptMetrics.captureDecline(AGGREGATE_PARALLEL, "opaque aggregate state");
 				return null;
+			}
 		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, groups,
 				aggregates);
 		if (capacity == null)
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
 				? aggregateQuote(multi, row, groups, aggregates)
-				: LmdbNativeCostQuote.streaming(
-						LmdbNativeCostVectors
-								.plan(input, row, row.boundMask(), LmdbNativeCostVector.Feature.GENERATED_ROW)
-								.plus(LmdbNativeCostVectors.perRow(LmdbNativeCostVector.Feature.GROUP_UPDATE,
-										LmdbNativeWork.rowsOut(input, row, row.boundMask()), row)),
-						groups.length == 0 ? 1D : Double.NaN);
+				: LmdbNativeFactorAlgebra.aggregateQuote(input, row, groups, aggregates);
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
 				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
@@ -1944,6 +1943,14 @@ final class LmdbNativePackedFtree {
 		}
 
 		static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots) {
+			return plan(multiJoin, row, demandedSlots, 0L);
+		}
+
+		static Plan planForMorsels(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
+			return plan(multiJoin, row, demandedSlots, minimumRoots);
+		}
+
+		private static Plan plan(MultiJoinPlan multiJoin, RowState row, int[] demandedSlots, long minimumRoots) {
 			if (multiJoin.children.length == 0 || row.layout.slotNames().length > Long.SIZE) {
 				return null;
 			}
@@ -2022,7 +2029,8 @@ final class LmdbNativePackedFtree {
 				return null;
 			}
 
-			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source);
+			int preferredRoot = morselRoot(patterns, row.source, minimumRoots);
+			TreeChoice choice = chooseFtree(graph, unary, edgesByPair, row.source, preferredRoot);
 			if (choice == null) {
 				return null;
 			}
@@ -2289,8 +2297,29 @@ final class LmdbNativePackedFtree {
 					: 8D;
 		}
 
+		/** A single edge can be enumerated from either end with the same bag. Use an exact splittable domain. */
+		private static int morselRoot(List<PatternPlan> patterns, NativeLmdbQuerySource source, long minimumRoots) {
+			if (minimumRoots == 0L || patterns.size() != 1) {
+				return -1;
+			}
+			PatternPlan pattern = patterns.getFirst();
+			int subject = variableSlot(pattern.s);
+			int object = variableSlot(pattern.o);
+			if (subject < 0 || object < 0 || !contextFree(pattern)) {
+				return -1;
+			}
+			OptionalLong subjects = source.adjacencyKeyDomainCardinality(pattern.p.constant, true);
+			OptionalLong objects = source.adjacencyKeyDomainCardinality(pattern.p.constant, false);
+			if (subjects.isEmpty() || objects.isEmpty()) {
+				return -1;
+			}
+			boolean subjectsSplit = subjects.getAsLong() >= minimumRoots;
+			boolean objectsSplit = objects.getAsLong() >= minimumRoots;
+			return subjectsSplit == objectsSplit ? -1 : subjectsSplit ? subject : object;
+		}
+
 		private static TreeChoice chooseFtree(Map<Integer, Set<Integer>> graph, Map<Integer, List<UnaryPlan>> unary,
-				Map<Long, List<EdgePlan>> edgesByPair, NativeLmdbQuerySource source) {
+				Map<Long, List<EdgePlan>> edgesByPair, NativeLmdbQuerySource source, int preferredRoot) {
 			int[] slots = graph.keySet().stream().mapToInt(Integer::intValue).sorted().toArray();
 			int n = slots.length;
 			Map<Integer, Integer> localBySlot = new HashMap<>();
@@ -2306,7 +2335,7 @@ final class LmdbNativePackedFtree {
 				neighbours[i] = mask;
 			}
 			OrderSearch search = new OrderSearch(slots, neighbours, graph, unary, edgesByPair, source);
-			return n <= EXACT_ORDER_VARIABLE_LIMIT ? search.exact() : search.beam();
+			return n <= EXACT_ORDER_VARIABLE_LIMIT ? search.exact(preferredRoot) : search.beam();
 		}
 
 		private static boolean isAncestor(NodePlan ancestor, NodePlan descendant) {
@@ -2512,13 +2541,16 @@ final class LmdbNativePackedFtree {
 				this.n = slots.length;
 			}
 
-			TreeChoice exact() {
+			TreeChoice exact(int preferredRoot) {
 				int[] order = new int[n];
 				int[] parent = new int[n];
 				int[] depth = new int[n];
 				double[] lanes = new double[n];
 				Arrays.fill(parent, -2);
 				for (int root = 0; root < n; root++) {
+					if (preferredRoot >= 0 && slots[root] != preferredRoot) {
+						continue;
+					}
 					order[0] = root;
 					parent[root] = -1;
 					depth[root] = 0;
