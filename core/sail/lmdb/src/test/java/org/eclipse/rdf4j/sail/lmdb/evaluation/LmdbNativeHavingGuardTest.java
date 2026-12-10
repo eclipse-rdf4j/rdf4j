@@ -42,6 +42,7 @@ import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.repository.sail.SailTupleQuery;
 import org.eclipse.rdf4j.sail.lmdb.LmdbStore;
 import org.eclipse.rdf4j.sail.lmdb.config.LmdbStoreConfig;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
@@ -51,6 +52,81 @@ import org.junitpioneer.jupiter.SetSystemProperty;
 
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
 class LmdbNativeHavingGuardTest {
+
+	@Test
+	@SetSystemProperty(key = "rdf4j.lmdb.nativeQueryEngine.enabled", value = "true")
+	void projectedCountFilterPreservesNestedEvaluationOrder(@TempDir Path directory) {
+		String functionUri = "urn:rdf4j:test:nested-having";
+		String singleton = "urn:single";
+		var expectedFailure = new IllegalStateException("Reached the singleton group");
+		Function callback = new Function() {
+			@Override
+			public String getURI() {
+				return functionUri;
+			}
+
+			@Override
+			public Determinism getDeterminism() {
+				return Determinism.DETERMINISTIC;
+			}
+
+			@Override
+			public Value evaluate(ValueFactory factory, Value... arguments) {
+				if (singleton.equals(arguments[0].stringValue())) {
+					throw expectedFailure;
+				}
+				return factory.createLiteral(true);
+			}
+		};
+		var registry = FunctionRegistry.getInstance();
+		registry.add(callback);
+		var repository = new SailRepository(new LmdbStore(directory.toFile(),
+				new LmdbStoreConfig("spoc,ospc,psoc,posc").setNativeEvaluationEnabled(true)
+						.setDirectAdjacencyEnabled(false)));
+		try {
+			repository.init();
+			try (var connection = repository.getConnection()) {
+				var factory = connection.getValueFactory();
+				var edge = factory.createIRI("urn:edge");
+				var pair = factory.createIRI("urn:pair");
+				var first = factory.createIRI("urn:first");
+				var second = factory.createIRI("urn:second");
+				var end = factory.createIRI("urn:end");
+				connection.begin();
+				connection.add(factory.createIRI(singleton), edge, first);
+				connection.add(pair, edge, first);
+				connection.add(pair, edge, second);
+				connection.add(first, edge, end);
+				connection.add(second, edge, end);
+				connection.commit();
+
+				String group = "SELECT ?s (COUNT(*) AS ?n) WHERE { ?s <urn:edge> ?m . ?m <urn:edge> ?o } GROUP BY ?s";
+				String call = "<" + functionUri + ">(?s)";
+				for (String query : List.of(
+						"SELECT ?s ?n WHERE { { SELECT ?s ?n WHERE { { " + group + " } FILTER(" + call
+								+ ") } } FILTER(?n > 1) }",
+						"SELECT ?s ?n ?guard WHERE { { SELECT ?s ?n (" + call + " AS ?guard) WHERE { { " + group
+								+ " } } } FILTER(?n > 1) }")) {
+					var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+					prepared.setLmdbResultCacheRequested(false);
+					assertThat(catchThrowable(() -> QueryResults.asList(prepared.evaluate()))).as(query)
+							.isSameAs(expectedFailure);
+				}
+				String query = "SELECT ?s ?n WHERE { { SELECT ?s ?n WHERE { { " + group
+						+ " } FILTER(?n > 1) } } FILTER(" + call + ") }";
+				var prepared = (SailTupleQuery) connection.prepareTupleQuery(query);
+				prepared.setLmdbResultCacheRequested(false);
+				assertThat(QueryResults.asList(prepared.evaluate())).extracting(row -> row.getValue("s"))
+						.containsExactly(pair);
+			}
+		} finally {
+			try {
+				repository.shutDown();
+			} finally {
+				registry.remove(callback);
+			}
+		}
+	}
 
 	@ParameterizedTest
 	@ValueSource(booleans = { true, false })

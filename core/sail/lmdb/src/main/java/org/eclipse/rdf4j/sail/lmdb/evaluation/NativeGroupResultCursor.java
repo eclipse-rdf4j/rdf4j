@@ -713,6 +713,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			proposal.withCompletion(completion);
 			if (trial != null) {
 				trial.expectedGroups = plan.groupPopulationForTrial(iteration.groupSlots, row, completion.outputs());
+				trial.expectedLogicalInputs = LmdbNativeWork.rowsOut(iteration.arg, row, row.boundMask());
 			}
 		}
 		if (proposal.coldAnchor() == null && physical.retention() == NativeAggregatePhysicalPlan.Retention.STREAMING) {
@@ -1098,11 +1099,14 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		private final boolean hasHaving;
 		private final LmdbNativeKernelIr.Having guard;
 		private final String guardName;
+		private final long minimumPassingGroupRows;
 		private final long requested;
 		private long observedGroups, passedGuard;
+		private double completedGroupRowsLowerBound;
 		private double expectedGroups = Double.NaN;
+		private double expectedLogicalInputs = Double.NaN;
 		private double budget;
-		private double drainPrice;
+		private double orderedWorkAfterBudget;
 		private DoubleSupplier replacementPrice;
 		private double inputPrice;
 		private double groupPrice;
@@ -1113,7 +1117,20 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			this.hasHaving = hasHaving;
 			guard = LmdbNativeKernelLowering.recognizeHaving(iteration.havingCondition, iteration.aggregates);
 			guardName = guard == null ? null : iteration.aggregates[guard.outputIndex].name;
+			minimumPassingGroupRows = minimumPassingGroupRows(guard);
 			requested = demand.rows();
+		}
+
+		private static long minimumPassingGroupRows(LmdbNativeKernelIr.Having guard) {
+			if (guard == null) {
+				return 1L;
+			}
+			return switch (guard.op) {
+			case LmdbNativeKernelIr.OP_EQ, LmdbNativeKernelIr.OP_GE -> Math.max(1L, guard.threshold);
+			case LmdbNativeKernelIr.OP_GT -> Math.max(1L, guard.threshold == Long.MAX_VALUE ? Long.MAX_VALUE
+					: guard.threshold + 1L);
+			default -> 1L;
+			};
 		}
 
 		LmdbNativeCandidate.Completion fullReplay(LmdbNativeKernelIr.Having applied) {
@@ -1121,11 +1138,22 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 					|| applied.op != guard.op || applied.threshold != guard.threshold) {
 				return LmdbNativeCandidate.Completion.fullReplay(() -> expectedGroups);
 			}
-			// Start with the requested prefix. At handoff, use the fraction of observed groups
-			// passing this producer's actual guard, including rows rejected by residual HAVING.
-			return LmdbNativeCandidate.Completion.fullReplay(() -> observedGroups == 0
-					? (started ? expectedGroups : Math.min(expectedGroups, requested))
-					: expectedGroups * ((double) passedGuard / observedGroups));
+			return LmdbNativeCandidate.Completion.fullReplay(this::guardedReplayRows);
+		}
+
+		private double guardedReplayRows() {
+			if (!started) {
+				return Math.min(expectedGroups, requested);
+			}
+			// The trial stops at the first accepted group, so it has no representative sample of the suffix.
+			// Allow every unseen group to pass. With a positive count floor, account for the input a passing
+			// group needs in addition to the row each nonempty group already requires.
+			double unseenGroups = Math.max(0D, expectedGroups - observedGroups);
+			double unassignedRows = expectedLogicalInputs - completedGroupRowsLowerBound - unseenGroups;
+			if (minimumPassingGroupRows > 1L && Double.isFinite(unassignedRows) && unassignedRows >= 0D) {
+				unseenGroups = Math.min(unseenGroups, unassignedRows / (minimumPassingGroupRows - 1L));
+			}
+			return passedGuard + unseenGroups;
 		}
 
 		void price(LmdbNativeStaticPrior prior, LmdbNativeCandidate.Completion completion, double orderedPrice,
@@ -1144,9 +1172,10 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 							hasHaving ? 1D : 0D)));
 			// Include both the disposable trial and the replacement in the break-even test.
 			// A single ordered scan can reuse seeks and other physical work the generic quote overestimates.
-			drainPrice = Math.min(orderedPrice, completion.inputs() * inputPrice + expectedGroups * groupPrice);
+			double drainPrice = Math.min(orderedPrice, completion.inputs() * inputPrice + expectedGroups * groupPrice);
 			this.replacementPrice = replacementPrice;
 			budget = 2D * alternativePrice < drainPrice ? alternativePrice : 0D;
+			orderedWorkAfterBudget = drainPrice - budget;
 		}
 
 		boolean start() {
@@ -1171,6 +1200,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 			if (guard != null && budget != Double.POSITIVE_INFINITY) {
 				observedGroups++;
 				long count = ((Literal) result.cell(guardName).value()).longValue();
+				completedGroupRowsLowerBound += Math.max(1L, count);
 				if (guard.accepts(count)) {
 					passedGuard++;
 				}
@@ -1181,8 +1211,8 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 		private void charge(double price) {
 			budget -= price;
 			if (budget < 0D) {
-				if (guard != null && 2D * replacementPrice.getAsDouble() >= drainPrice) {
-					// The kernel would publish too many of the groups rejected by the caller.
+				if (replacementPrice.getAsDouble() >= orderedWorkAfterBudget + budget) {
+					// The trial work is already spent. Compare the replacement against the remaining ordered work.
 					budget = Double.POSITIVE_INFINITY;
 					return;
 				}

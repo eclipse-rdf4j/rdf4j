@@ -262,7 +262,11 @@ final class NativeRootPipeline {
 
 	/** A discarded scalar must also be free of observable extension callbacks. */
 	static boolean canDiscardScalar(ValueExpr expression) {
-		return scalarInputs(expression, true) != null;
+		return discardableScalarInputs(expression) != null;
+	}
+
+	static Set<String> discardableScalarInputs(ValueExpr expression) {
+		return scalarInputs(expression, true);
 	}
 
 	private static Set<String> scalarInputs(ValueExpr pinned, boolean requireBuiltinCalls) {

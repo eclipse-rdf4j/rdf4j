@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.eclipse.rdf4j.common.order.StatementOrder;
 import org.eclipse.rdf4j.model.Literal;
@@ -230,6 +232,43 @@ class LmdbNativeLimitDemandTest {
 			} finally {
 				small.shutDown();
 			}
+		}
+	}
+
+	@Test
+	void plainGroupedSubqueryRetainsSinglePassProducer(@TempDir Path directory) throws InterruptedException {
+		var repository = skewedGroupFixture(directory, 32_768, Set.of(), 2, true);
+		try (var connection = repository.getConnection()) {
+			for (int limit : new int[] { 1, 4096 }) {
+				String query = "SELECT ?s ?n WHERE { { " + SKEWED_GROUPS + " } } LIMIT " + limit;
+				var prepared = prepared(connection, query);
+				assertThat(groupSubjects(prepared, 2)).hasSize(limit);
+				var plan = prepared.explain(Explanation.Level.Telemetry);
+				assertThat(groupRows(plan.toGenericPlanNode())).isEqualTo(2L * limit + 1L);
+				assertThat(plan.toString()).doesNotContain("nativeDecision.GROUP_PHYSICAL.0=");
+			}
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	@Test
+	void rejectedPrefixDoesNotPriceAnUnseenSuffixAsEmpty(@TempDir Path directory) throws InterruptedException {
+		int firstMatch = 15_200;
+		Set<Integer> suffix = IntStream.range(firstMatch, 32_768).boxed().collect(Collectors.toSet());
+		var repository = skewedGroupFixture(directory, 32_768, suffix, 3, true);
+		try (var connection = repository.getConnection()) {
+			for (String query : List.of(SKEWED_GROUPS + SELECTIVE_HAVING + "LIMIT 1",
+					"SELECT ?s ?n WHERE { { " + SKEWED_GROUPS + SELECTIVE_HAVING + " } } LIMIT 1",
+					"SELECT ?s ?n WHERE { { " + SKEWED_GROUPS + " } FILTER(?n > 2) } LIMIT 1")) {
+				var prepared = prepared(connection, query);
+				assertThat(groupSubjects(prepared, 3)).containsExactly("urn:subject:" + firstMatch);
+				var plan = prepared.explain(Explanation.Level.Telemetry).toGenericPlanNode();
+				assertThat(sumMetric(plan, "nativeGroupPrefixFallbacksActual")).as(query).isZero();
+				assertThat(groupRows(plan)).isEqualTo(2L * firstMatch + 4L);
+			}
+		} finally {
+			repository.shutDown();
 		}
 	}
 

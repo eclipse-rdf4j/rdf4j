@@ -46,7 +46,8 @@ record NativeGroupedFilter(Projection projection, NativeValuePositionAnalysis po
 				|| group.getGroupElements().stream().anyMatch(elem -> !(elem.getOperator() instanceof Count))) {
 			return null;
 		}
-		Set<String> used = NativeRootPipeline.rankedScalarInputs(condition);
+		// Moving this filter can test a group that an intervening filter would have rejected.
+		Set<String> used = NativeRootPipeline.discardableScalarInputs(condition);
 		if (used == null || used.isEmpty()) {
 			return null;
 		}
@@ -77,7 +78,7 @@ record NativeGroupedFilter(Projection projection, NativeValuePositionAnalysis po
 							return null;
 						}
 					} else {
-						if (NativeRootPipeline.rankedScalarInputs(element.getExpr()) == null) {
+						if (!NativeRootPipeline.canDiscardScalar(element.getExpr())) {
 							return null;
 						}
 						String source = element.getExpr() instanceof Var var && !var.hasValue()
@@ -87,7 +88,7 @@ record NativeGroupedFilter(Projection projection, NativeValuePositionAnalysis po
 					}
 				}
 			} else if (layer instanceof Filter filter
-					&& (NativeRootPipeline.rankedScalarInputs(filter.getCondition()) == null
+					&& (!NativeRootPipeline.canDiscardScalar(filter.getCondition())
 							|| !FilterBindingScope.allowsAllConditionBindings(filter))) {
 				return null;
 			}

@@ -333,10 +333,10 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 					LmdbNativeDecisionPoint.GROUP_PHYSICAL).fallbackEstimate(LmdbNativeCostVectors.sweepWork(row))
 							.inputSpread(LmdbNativeCostVectors.rowSpread(arg, row, row.boundMask()));
 			NativeGroupResultCursor.GroupingPlan ordered = NativeGroupResultCursor.orderedPlan(iteration, row, demand);
-			if (!requiresPhysicalResults() && ordered != null
+			if (havingCondition != null && !requiresPhysicalResults() && ordered != null
 					&& NativeGroupResultCursor.canTrial(iteration, ordered, row, demand)) {
-				// Ordinary subquery consumers can read an adaptive GROUP. A fixed recipe advertises
-				// the ordering and work of just one producer and cannot carry that choice.
+				// Selective HAVING can use an adaptive producer. A plain GROUP can keep its fixed
+				// single-pass transfer and deliver complete groups directly to the subquery consumer.
 				return null;
 			}
 			NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
