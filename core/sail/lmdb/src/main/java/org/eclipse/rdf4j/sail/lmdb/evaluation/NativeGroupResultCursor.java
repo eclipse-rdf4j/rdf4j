@@ -803,7 +803,7 @@ final class NativeGroupResultCursor implements NativeResultCursor {
 				}
 			}
 		}
-		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(plan.input(), row);
+		SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(plan.input(), row);
 		return direct == null ? null : plan.withInput(direct);
 	}
 

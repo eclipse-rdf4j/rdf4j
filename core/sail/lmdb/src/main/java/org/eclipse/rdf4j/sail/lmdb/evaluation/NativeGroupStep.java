@@ -342,7 +342,7 @@ final class NativeGroupStep implements NativeResultStep, LmdbNativePhysicalPlan 
 			NativeGroupResultCursor.GroupingPlan table = NativeGroupResultCursor.tablePlan(iteration);
 			for (NativeGroupResultCursor.GroupingPlan candidate : ordered == null ? List.of(table)
 					: List.of(ordered, table)) {
-				SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveInput(candidate.input(), row);
+				SlotPlan direct = NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(candidate.input(), row);
 				SlotPlan input = direct == null ? NativeAggregatePhysicalPlan.bindLexicalInputs(candidate.input(), row)
 						: direct;
 				NativeAggregateCostQuotes.Input child = input == null ? null
@@ -1854,7 +1854,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		boolean allowFixedContexts = singleAuthority || forcedExecutionStrategy != null
 				|| !orderedDistinctSpecialist;
 		SlotPlan directKernelInput = compiledIr || interpretedIr
-				? NativeLogicalResultTransferPlan.bindExclusiveInput(arg, row)
+				? NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(arg, row)
 				: null;
 		if (directKernelInput != null && SlotPlan.requiresPhysicalCells(directKernelInput)) {
 			directKernelInput = null;
@@ -2015,7 +2015,7 @@ final class NativeGroupIteration implements CloseableIteration<BindingSet>, Coop
 		if (!LmdbNativeFactorAlgebra.candidate(input)) {
 			return;
 		}
-		SlotPlan exclusive = NativeLogicalResultTransferPlan.bindExclusiveInput(input, row);
+		SlotPlan exclusive = NativeLogicalResultTransferPlan.bindExclusiveAggregateInput(input, row);
 		boolean ownsInput = exclusive != null && !SlotPlan.requiresPhysicalCells(exclusive);
 		SlotPlan selected = ownsInput ? exclusive : input;
 		boolean orderedInput = LmdbNativePackedAlgebraAggregate.requiresOrderedInput(selected, row, aggregates);

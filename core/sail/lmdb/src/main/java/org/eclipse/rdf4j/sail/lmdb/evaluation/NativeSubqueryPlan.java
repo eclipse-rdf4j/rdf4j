@@ -298,6 +298,10 @@ final class NativeSubqueryPlan implements SlotPlan {
 	}
 
 	NativeSubqueryPlan withPhysicalPlan(RowState row, boolean boundedLexical) {
+		return withPhysicalPlan(row, boundedLexical, row.remainingDemand());
+	}
+
+	NativeSubqueryPlan withPhysicalPlan(RowState row, boolean boundedLexical, NativeRowDemand demand) {
 		if (physicalInput != null) {
 			return !boundedLexical || outputEvidence() != null && outputEvidence().supportsSinglePass() ? this : null;
 		}
@@ -313,7 +317,6 @@ final class NativeSubqueryPlan implements SlotPlan {
 		BindingSet input = frameBindings(row, execution.queryBase());
 		BindingSet body = NativeEntryBindings.preserve(input, projection == null ? input
 				: ProjectionQueryEvaluationStep.withInheritedGraphInput(projection, input, context));
-		NativeRowDemand demand = row.remainingDemand();
 		NativePhysicalResultPlan recipe = inLexicalScope(row.source, row.cancellation,
 				() -> {
 					NativePhysicalResultPlan selected = boundedLexical ? nativeStep.boundedLexicalPlan(body, demand)

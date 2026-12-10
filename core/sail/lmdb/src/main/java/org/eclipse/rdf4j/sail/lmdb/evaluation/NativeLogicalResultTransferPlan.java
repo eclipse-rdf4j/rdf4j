@@ -323,27 +323,36 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 	 * including input bindings the consumer might compare or pass to an expression.
 	 */
 	static SlotPlan bindExclusiveInput(SlotPlan input, RowState row) {
+		return bindExclusiveInput(input, row, row.remainingDemand());
+	}
+
+	static SlotPlan bindExclusiveAggregateInput(SlotPlan input, RowState row) {
+		// The reducer needs a fixed producer and its output evidence to transfer the child's rows directly.
+		return bindExclusiveInput(input, row, row.remainingDemand().withoutGroupPrefixTrial());
+	}
+
+	private static SlotPlan bindExclusiveInput(SlotPlan input, RowState row, NativeRowDemand demand) {
 		if (LmdbNativeProbeDeadline.currentOrNull() != null || !hasExclusiveInput(input)) {
 			return null;
 		}
 		if (input instanceof NativeSubqueryPlan lexical && lexical.independentOfOuterRow()) {
-			NativeSubqueryPlan selected = lexical.withPhysicalPlan(row, true);
+			NativeSubqueryPlan selected = lexical.withPhysicalPlan(row, true, demand);
 			return selected != null && selected.outputEvidence() != null
 					&& selected.outputEvidence().validFor(row.source) && selected.outputEvidence().supportsSinglePass()
 							? new ExclusiveInput(selected)
 							: null;
 		}
 		if (input instanceof ExtensionPlan extension) {
-			SlotPlan child = bindExclusiveInput(extension.arg, row);
+			SlotPlan child = bindExclusiveInput(extension.arg, row, demand);
 			return child == null ? null : new ExtensionPlan(child, extension.copies);
 		}
 		if (input instanceof FilterPlan filter) {
-			SlotPlan child = bindExclusiveInput(filter.arg, row);
+			SlotPlan child = bindExclusiveInput(filter.arg, row, demand);
 			return child == null ? null
 					: new FilterPlan(child, filter.filter, filter.filterMask, filter.termKindFilter);
 		}
 		if (input instanceof MultiJoinPlan join && join.children.length > 0) {
-			SlotPlan child = bindExclusiveInput(join.children[0], row);
+			SlotPlan child = bindExclusiveInput(join.children[0], row, demand);
 			if (child == null) {
 				return null;
 			}
@@ -352,18 +361,18 @@ final class NativeLogicalResultTransferPlan implements SlotPlan {
 			return new MultiJoinPlan(children, join.filters);
 		}
 		if (input instanceof JoinPlan join) {
-			SlotPlan left = bindExclusiveInput(join.left, row);
+			SlotPlan left = bindExclusiveInput(join.left, row, demand);
 			return left == null ? null : new JoinPlan(left, join.right);
 		}
 		if (input instanceof LeftJoinPlan join) {
-			SlotPlan left = bindExclusiveInput(join.left, row);
+			SlotPlan left = bindExclusiveInput(join.left, row, demand);
 			return left == null ? null
 					: new LeftJoinPlan(left, join.right, join.lexicalSharedSlots,
 							join.lexicalHashKeys, join.lexicalProblemSlots);
 		}
 		if (input instanceof UnionPlan union) {
-			SlotPlan left = bindExclusiveInput(union.left, row);
-			SlotPlan right = bindExclusiveInput(union.right, row);
+			SlotPlan left = bindExclusiveInput(union.left, row, demand);
+			SlotPlan right = bindExclusiveInput(union.right, row, demand);
 			return left == null && right == null ? null
 					: new UnionPlan(left == null ? union.left : left, right == null ? union.right : right);
 		}
