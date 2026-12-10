@@ -17866,6 +17866,21 @@ class LmdbSailStore implements SailStore {
 			}
 
 			@Override
+			public synchronized int countBufferedDistinctRuns(int groupField, int distinctField) {
+				if (closed) {
+					return 0;
+				}
+				checkOwner();
+				try {
+					assertNativeSourceOpen();
+					return delegate.countBufferedDistinctRuns(groupField, distinctField);
+				} catch (RuntimeException | Error failure) {
+					closeAfterFailure(failure);
+					throw failure;
+				}
+			}
+
+			@Override
 			public synchronized boolean seekTo(long value) throws IOException {
 				if (closed) {
 					return false;

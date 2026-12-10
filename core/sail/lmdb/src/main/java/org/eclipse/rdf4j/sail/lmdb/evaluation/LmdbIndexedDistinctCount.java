@@ -97,7 +97,8 @@ public final class LmdbIndexedDistinctCount {
 				QueryExecutionContext.throwIfHeavyOperatorExecutionDisabled(OPERATOR_NAME);
 				LmdbPrefixRunCursor cursor = scan.open();
 				return cursor == null ? ordinary.evaluate(bindings)
-						: new GroupCountIteration(cursor, scan, group, groupField, context, groupSetter, countSetters);
+						: new GroupCountIteration(cursor, scan, group, groupField, distinctField, context, groupSetter,
+								countSetters);
 			} catch (IOException e) {
 				throw new QueryEvaluationException(e);
 			}
@@ -113,6 +114,7 @@ public final class LmdbIndexedDistinctCount {
 		private final LmdbSinglePatternPrefix.Scan scan;
 		private final Group telemetryGroup;
 		private final int groupField;
+		private final int distinctField;
 		private final QueryEvaluationContext context;
 		private final BiConsumer<Value, MutableBindingSet> groupSetter;
 		private final List<BiConsumer<Value, MutableBindingSet>> countSetters;
@@ -127,12 +129,14 @@ public final class LmdbIndexedDistinctCount {
 		private boolean exhausted;
 
 		private GroupCountIteration(LmdbPrefixRunCursor cursor, LmdbSinglePatternPrefix.Scan scan, Group group,
-				int groupField, QueryEvaluationContext context, BiConsumer<Value, MutableBindingSet> groupSetter,
+				int groupField, int distinctField, QueryEvaluationContext context,
+				BiConsumer<Value, MutableBindingSet> groupSetter,
 				List<BiConsumer<Value, MutableBindingSet>> countSetters) {
 			this.cursor = cursor;
 			this.scan = scan;
 			this.telemetryGroup = group.isRuntimeTelemetryEnabled() ? group : null;
 			this.groupField = groupField;
+			this.distinctField = distinctField;
 			this.context = context;
 			this.groupSetter = groupSetter;
 			this.countSetters = countSetters;
@@ -153,10 +157,12 @@ public final class LmdbIndexedDistinctCount {
 					}
 				}
 				long groupId = cursor.prefixValue(groupField);
-				long count = 1;
-				while (advance() && cursor.prefixValue(groupField) == groupId) {
-					count++;
-				}
+				long count = 0;
+				do {
+					int buffered = cursor.countBufferedDistinctRuns(groupField, distinctField);
+					count += 1L + buffered;
+					recordRuns(buffered);
+				} while (advance() && cursor.prefixValue(groupField) == groupId);
 				MutableBindingSet result = context.createBindingSet();
 				groupSetter.accept(scan.value(groupId), result);
 				Value countValue = SimpleValueFactory.getInstance().createLiteral(count, CoreDatatype.XSD.INTEGER);
@@ -181,11 +187,17 @@ public final class LmdbIndexedDistinctCount {
 			CancellationPoints.check(isCancellationRequested() || Thread.currentThread().isInterrupted());
 			replay.checkpoint();
 			QueryExecutionContext.throwIfHeavyOperatorExecutionDisabled(OPERATOR_NAME);
-			if ((++runs & (BUILD_CHECKPOINT_INTERVAL - 1)) == 0) {
-				QueryExecutionContext.checkpoint(OPERATOR_NAME + "_BUILD");
-			}
+			recordRuns(1);
 			exhausted = !cursor.next();
 			return !exhausted;
+		}
+
+		private void recordRuns(int count) {
+			int sinceCheckpoint = runs & (BUILD_CHECKPOINT_INTERVAL - 1);
+			runs += count;
+			if (sinceCheckpoint + count >= BUILD_CHECKPOINT_INTERVAL) {
+				QueryExecutionContext.checkpoint(OPERATOR_NAME + "_BUILD");
+			}
 		}
 
 		@Override

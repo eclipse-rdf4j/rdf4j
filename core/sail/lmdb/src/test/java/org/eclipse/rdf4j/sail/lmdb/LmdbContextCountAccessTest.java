@@ -36,6 +36,38 @@ class LmdbContextCountAccessTest {
 	Path directory;
 
 	@Test
+	void trailingContextScanSeeksOnlyWithinRepeatedStatementRuns() throws Exception {
+		try (TripleStore store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
+			store.startTransaction();
+			for (long subject = 1; subject <= 64; subject++) {
+				store.storeTriple(subject, 2001, 2002, 3000, true);
+				for (long graph = 3000; graph < 3032; graph++) {
+					store.storeTriple(subject, 2001, 2003, graph, true);
+				}
+			}
+			store.storeTriple(64, 2001, 2002, 0, true);
+			store.storeTriple(64, 2001, 2003, 0, true);
+			store.commit();
+			try (var transaction = store.getTxnManager().createReadTxn()) {
+				try (LmdbStartupReadCounter reads = new LmdbStartupReadCounter();
+						RecordIterator sparse = store.getTriples(transaction, -1, 2001, 2002, 0, true)) {
+					assertThat(sparse.next()).containsExactly(64, 2001, 2002, 0);
+					assertThat(sparse.next()).isNull();
+					assertThat(reads.rangeSeeks()).as("only the initial seek for one rejected graph key per subject")
+							.isEqualTo(1);
+				}
+				try (RecordIterator dense = store.getTriples(transaction, -1, 2001, 2003, 0, true)) {
+					long[] batch = new long[4 * 8];
+					assertThat(dense.fill(batch, 8)).isEqualTo(1);
+					assertThat(batch).startsWith(64, 2001, 2003, 0);
+					assertThat(dense.getSourceRowsScannedActual()).as("dense graph runs still get skipped")
+							.isLessThan(512);
+				}
+			}
+		}
+	}
+
+	@Test
 	void filteredCountsInAnEmptyGraphDoNotOpenAStatementCursor() throws Exception {
 		try (TripleStore store = new TripleStore(directory.toFile(), new LmdbStoreConfig("spoc,posc"), null)) {
 			store.startTransaction();
