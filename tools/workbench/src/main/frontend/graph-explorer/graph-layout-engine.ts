@@ -160,7 +160,7 @@ function flatCandidates(graph: Graph, options: LayoutOptions): LayoutResult[] {
   };
   const candidates = [solve()];
   if (!options.incremental && !options.localNodeIds?.size && !options.nodeSizes && graph.nodes.length <= 350) {
-    const springs = similaritySprings(graph, peeled);
+    const springs = similaritySprings(peeled);
     if (springs.length) candidates.push(solve(springs));
   }
   return candidates;

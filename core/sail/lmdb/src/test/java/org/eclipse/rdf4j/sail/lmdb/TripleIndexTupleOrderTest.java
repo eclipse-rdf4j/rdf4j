@@ -74,6 +74,22 @@ class TripleIndexTupleOrderTest {
 		}
 	}
 
+	@Test
+	void trailingContextSpecializationProducesTheSameSeekKeys() throws Exception {
+		for (String order : permutations("spoc")) {
+			if (!order.endsWith("c")) {
+				continue;
+			}
+			var index = new TripleIndex("skip-test", order, false, 0, 0, (transaction, name, flags) -> 0);
+			long[] key = { 240, 2287, 67824, 17 };
+			assertSkipTarget(index, order, key, new long[] { 240, 2287, -1, 0 }, 2, TripleIndex.SKIP_SEEK);
+			assertSkipTarget(index, order, key, new long[] { -1, -1, -1, 18 }, 0, TripleIndex.SKIP_SEEK);
+			assertSkipTarget(index, order, key, new long[] { 240, 2287, 67824, 0 }, 3, TripleIndex.SKIP_EXHAUSTED);
+			assertSkipTarget(index, order, new long[] { 240, 2287, -1, 17 }, new long[] { 240, 2287, -1, 0 }, 2,
+					TripleIndex.SKIP_NONE);
+		}
+	}
+
 	private static void assertSkipTarget(TripleIndex index, String order, long[] input, long[] orderedBindings,
 			int rangePrefixLength, int expectedAction) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -104,6 +120,17 @@ class TripleIndexTupleOrderTest {
 			assertThat(reusedTarget).as(order).containsExactly(rawTarget);
 			if (reused == TripleIndex.SKIP_SEEK) {
 				assertThat(encodeTarget(index, reusedTarget)).as(order).isEqualTo(encodeTarget(index, rawTarget));
+			}
+			int boundStatementFields = (bindings[0] >= 0 ? 1 : 0) + (bindings[1] >= 0 ? 1 : 0)
+					+ (bindings[2] >= 0 ? 1 : 0);
+			if (order.endsWith("c") && bindings[3] >= 0 && rangePrefixLength == boundStatementFields) {
+				long[] contextTarget = new long[4];
+				assertThat(index.skipTargetFromTrailingContext(rangePrefixLength, bindings[3], decoded, contextTarget))
+						.as(order)
+						.isEqualTo(raw);
+				if (raw == TripleIndex.SKIP_SEEK) {
+					assertThat(contextTarget).as(order).containsExactly(rawTarget);
+				}
 			}
 		}
 	}

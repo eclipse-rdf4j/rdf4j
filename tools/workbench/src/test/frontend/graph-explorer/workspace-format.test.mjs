@@ -48,8 +48,6 @@ function sampleGraph(size) {
     graph,
     transform: { x: 1, y: 2, k: 0.5 },
     query: "CONSTRUCT WHERE { ?s ?p ?o }",
-    endpointId: "rdf4j:repo",
-    customUrl: "",
     provenanceBatches: [{ id: "batch-1", label: "SPARQL result", endpoint: "/wb/graph", query: "q", tripleCount: 6, loadedAt: "2026-10-15T00:00:00.000Z", limit: null, complete: true }],
     namedGroups: [{ id: "g1", name: "Group", color: "#123456", nodeIds: ["urn:alice", "urn:bob"] }],
     selectedNodeIds: ["urn:bob"],
@@ -110,8 +108,6 @@ test("old compact workspaces restore the same language literal ID and merge with
   const oldWorkspace = {
     version: 2,
     query: "",
-    endpointId: "rdf4j:repo",
-    customUrl: "",
     provenanceBatches: [],
     namedGroups: [],
     selectedNodeIds: [oldId],
