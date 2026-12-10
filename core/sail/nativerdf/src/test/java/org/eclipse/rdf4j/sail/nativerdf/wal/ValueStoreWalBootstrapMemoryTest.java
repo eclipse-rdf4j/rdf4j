@@ -29,8 +29,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 class ValueStoreWalBootstrapMemoryTest {
 
-	private static final int RECORD_COUNT = 200_000;
-	private static final String LABEL_PREFIX = "value-" + "a".repeat(120);
+	// The UTF-8 lexical contents alone exceed the child heap. A modest record count keeps fixture setup fast.
+	private static final int RECORD_COUNT = 16_000;
+	private static final String LABEL_PREFIX = "value-" + "a".repeat(2300);
 	private static final String HEADER = "{\"t\":\"V\",\"ver\":1,\"store\":\"bounded-memory-test\","
 			+ "\"engine\":\"valuestore\",\"created\":0,\"segment\":1,\"firstId\":1}\n";
 
