@@ -912,6 +912,22 @@ class OptimizerBindingAnalysisTest {
 				.isEqualTo(incoming);
 	}
 
+	@Test
+	void exactTermFilterAndOptionalLeftSupplyTheFixedGraphName() {
+		Value selected = VF.createIRI("urn:selected");
+		var alternatives = new Union(values("g", selected), values("g", VF.createIRI("urn:other")));
+		var constant = new ValueConstant(selected);
+		for (TupleExpr supplier : List.of(
+				new Filter(alternatives.clone(), new SameTerm(Var.of("g"), constant.clone())),
+				new Filter(alternatives.clone(), new SameTerm(constant.clone(), Var.of("g"))),
+				new LeftJoin(values("g", selected), alternatives.clone()))) {
+			var analysis = QueryAlgebraBindingAnalysis.withBindingValues(supplier, EmptyBindingSet.getInstance());
+			var facts = analysis.outputFacts(supplier);
+			assertThat(facts.guaranteedOutputs()).contains("g");
+			assertThat(facts.fixedValues()).as("%s", supplier).containsEntry("g", selected);
+		}
+	}
+
 	private static BindingSetAssignment values(String name, Value value) {
 		BindingSetAssignment assignment = new BindingSetAssignment();
 		MapBindingSet row = new MapBindingSet();

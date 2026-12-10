@@ -17,6 +17,7 @@ import java.util.List;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.annotation.InternalUseOnly;
+import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.algebra.evaluation.EvaluationStrategy;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryOptimizer;
@@ -38,6 +39,8 @@ import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.RegexAsStringFunctio
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.SameTermFilterOptimizer;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.StandardQueryOptimizerPipeline;
 import org.eclipse.rdf4j.query.algebra.evaluation.optimizer.UnionScopeChangeOptimizer;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
+import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility.GraphPreparationSafety;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 @Experimental
@@ -121,12 +124,16 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			return new LmdbStandardQueryOptimizerPipeline(strategy, tripleSource, evaluationStatistics, nativeEngine,
 					stableOrderDistinct).getOptimizers();
 		}
+		ValueFactory sourceValueFactory = tripleSource.getValueFactory();
+		boolean sourceValueFactoryIsTrusted = QueryEvaluationUtility
+				.supportsPureValueFactoryTermConstruction(sourceValueFactory);
 		List<QueryOptimizer> optimizers = new ArrayList<>(List.of(
 				BINDING_ASSIGNER,
-				new GraphScopeOptimizer(strategy.getQueryExecutionPolicy()),
+				new GraphScopeOptimizer(strategy.getQueryExecutionPolicy(),
+						GraphPreparationSafety.from(tripleSource)),
 				StandardQueryOptimizerPipeline.TUPLE_FUNCTION_MAGIC_PROPERTY_OPTIMIZER,
-				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance()),
-				new RegexAsStringFunctionOptimizer(tripleSource.getValueFactory()),
+				new ConstantOptimizer(strategy, EmptyBindingSet.getInstance(), sourceValueFactoryIsTrusted),
+				new RegexAsStringFunctionOptimizer(sourceValueFactory),
 				COMPARE_OPTIMIZER,
 				CONJUNCTIVE_CONSTRAINT_SPLITTER,
 				// DisjunctiveConstraintOptimizer is excluded: its split is not multiset-preserving for
@@ -142,7 +149,9 @@ public final class LmdbQueryOptimizerPipeline implements QueryOptimizerPipeline 
 			optimizers.add(new LmdbSubqueryGroupPushdownOptimizer());
 		}
 		optimizers.add(new LmdbFilterSimplifierOptimizer(evaluationStatistics));
-		optimizers.add(new LmdbSketchJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize()));
+		optimizers.add(LmdbStandardQueryOptimizerPipeline.scopeOptimizer(strategy, tripleSource));
+		optimizers.add(new LmdbSketchJoinOptimizer(evaluationStatistics, strategy.isTrackResultSize(), tripleSource,
+				strategy.getQueryExecutionPolicy().graphJoinOptimization()));
 		// directly after the last join reordering, which must not see its rewrite, and before anything reads the plan
 		optimizers.add(REFLEXIVE_STAR_PATH_OPTIMIZER);
 		if (stableOrderDistinct) {

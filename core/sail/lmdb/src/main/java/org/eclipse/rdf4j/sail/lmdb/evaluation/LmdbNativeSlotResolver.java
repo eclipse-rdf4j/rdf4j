@@ -163,6 +163,11 @@ final class LmdbNativeCompiledBoolean implements NativeBooleanFilter {
 	}
 
 	@Override
+	public NativeScalarCosts.ScalarWork scalarWork() {
+		return NativeScalarCosts.filterWork(scalarPlan);
+	}
+
+	@Override
 	public NativePredicateCapabilities capabilities() {
 		return NativePredicateCapabilities.scalar(scalarPlan);
 	}

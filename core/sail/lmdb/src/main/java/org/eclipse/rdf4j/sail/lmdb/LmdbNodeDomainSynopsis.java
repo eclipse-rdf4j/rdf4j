@@ -169,6 +169,9 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 
 	@Override
 	public long intersectionCardinality(NativeLmdbQuerySource.NodeDomainPresence other) {
+		if (LmdbOverlayNodeDomain.corrected(other)) {
+			return LmdbOverlayNodeDomain.correctedIntersectionCardinality(this, other);
+		}
 		if (other instanceof LmdbNodeDomainPresence presence) {
 			return presence.intersectionCardinality(firstOrdinals, spans, densePresence, sparseIds, doubleIds);
 		}
@@ -218,45 +221,46 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 	@Override
 	public void close() {
 		if (datatypeSummary != null) {
-			datatypeSummary.close();
+			datatypeSummary.release();
 			datatypeSummary = null;
 		}
 		charge.close();
 	}
 
 	/** Nonblocking peek; the containing base lease owns the returned summary. */
-	DatatypeSummary cachedDatatypeSummary() {
-		return datatypeSummary;
-	}
-
 	/**
 	 * Lazily groups the retained root multiplicities by literal datatype. The temporary hash table is proportional to
-	 * datatype count, never root or statement count; the retained result is four primitive lanes per datatype.
+	 * datatype count, never root or statement count; the retained result uses four long lanes and one kind lane per
+	 * datatype.
 	 */
 	// The owning base's synopsis-build lock serializes this method with every other synopsis builder.
-	NativeLmdbQuerySource.DatatypeSummary datatypeSummary(LiteralDatatypeLookup lookup,
+	NativeLmdbQuerySource.DatatypeSummary datatypeSummary(ValueStoreRevision valueRevision,
+			LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 			long maximumBytes) throws IOException {
-		return datatypeSummary(lookup, observer, account, maximumBytes, NO_CANCELLATION, true);
+		return datatypeSummary(valueRevision, lookup, observer, account, maximumBytes, NO_CANCELLATION, true);
 	}
 
-	NativeLmdbQuerySource.DatatypeSummary datatypeSummary(LiteralDatatypeLookup lookup,
+	NativeLmdbQuerySource.DatatypeSummary datatypeSummary(ValueStoreRevision valueRevision,
+			LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 			long maximumBytes, Runnable cancellationPoll) throws IOException {
-		return datatypeSummary(lookup, observer, account, maximumBytes, cancellationPoll, false);
+		return datatypeSummary(valueRevision, lookup, observer, account, maximumBytes, cancellationPoll, false);
 	}
 
-	private NativeLmdbQuerySource.DatatypeSummary datatypeSummary(LiteralDatatypeLookup lookup,
+	private NativeLmdbQuerySource.DatatypeSummary datatypeSummary(ValueStoreRevision valueRevision,
+			LiteralDatatypeLookup lookup,
 			NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 			long maximumBytes, Runnable cancellationPoll, boolean memoizeRefusal) throws IOException {
 		cancellationPoll.run();
 		if (datatypeSummary != null) {
-			return datatypeSummary;
+			return cachedDatatypeSummary(valueRevision);
 		}
-		if (datatypeSummaryRefused || maximumBytes <= 0L) {
+		if (valueRevision == null || datatypeSummaryRefused || maximumBytes <= 0L) {
 			return null;
 		}
-		DatatypeSummary built = DatatypeSummary.build(this, lookup, observer, account, maximumBytes, cancellationPoll);
+		DatatypeSummary built = DatatypeSummary.build(this, valueRevision, lookup, observer, account, maximumBytes,
+				cancellationPoll);
 		if (built == null) {
 			if (memoizeRefusal) {
 				datatypeSummaryRefused = true;
@@ -268,8 +272,19 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 			datatypeSummary = built;
 			return built;
 		} catch (RuntimeException | Error failure) {
-			throw closeAfterFailure(built, failure);
+			throw closeAfterFailure(built::release, failure);
 		}
+	}
+
+	/**
+	 * Exact cached totals only, paired with the dictionary revision that classified their IDs. Reclaimed literal IDs
+	 * can acquire a different datatype even when their before/after multiplicities are equal. Keep a mismatched cache
+	 * intact for retained readers; newer snapshots fall back to classifying their visible roots instead of rescanning
+	 * this base.
+	 */
+	DatatypeSummary cachedDatatypeSummary(ValueStoreRevision valueRevision) {
+		DatatypeSummary summary = datatypeSummary;
+		return summary != null && summary.valueRevision.equals(valueRevision) ? summary : null;
 	}
 
 	@FunctionalInterface
@@ -558,24 +573,29 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 		}
 	}
 
-	static final class DatatypeSummary implements NativeLmdbQuerySource.DatatypeSummary, AutoCloseable {
+	static final class DatatypeSummary implements NativeLmdbQuerySource.DatatypeSummary {
 		private static final byte INLINE = 0;
 		private static final byte REFERENCED = 1;
 
 		private final long[] representativeIds;
 		private final long[] datatypeIds;
 		private final long[] multiplicities;
+		private final long[] distinctObjects;
 		private final byte[] kinds;
 		private final Charge charge;
 		private final Object authority = new Object();
+		private final ValueStoreRevision valueRevision;
 
-		private DatatypeSummary(long[] representativeIds, long[] datatypeIds, long[] multiplicities, byte[] kinds,
-				Charge charge) {
+		private DatatypeSummary(long[] representativeIds, long[] datatypeIds, long[] multiplicities,
+				long[] distinctObjects, byte[] kinds,
+				Charge charge, ValueStoreRevision valueRevision) {
 			this.representativeIds = representativeIds;
 			this.datatypeIds = datatypeIds;
 			this.multiplicities = multiplicities;
+			this.distinctObjects = distinctObjects;
 			this.kinds = kinds;
 			this.charge = charge;
+			this.valueRevision = valueRevision;
 		}
 
 		int groupCount() {
@@ -586,15 +606,19 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 			return authority;
 		}
 
-		static DatatypeSummary build(LmdbNodeDomainSynopsis roots, LiteralDatatypeLookup lookup,
+		static DatatypeSummary build(LmdbNodeDomainSynopsis roots, ValueStoreRevision valueRevision,
+				LiteralDatatypeLookup lookup,
 				NativeLmdbQuerySource.DatatypeSummaryBuildObserver observer, LmdbAdjacencyMemoryAccount account,
 				long maximumBytes, Runnable cancellationPoll) throws IOException {
 			cancellationPoll.run();
 			long[] inlineMultiplicities = new long[TYPE_SLOTS];
+			long[] inlineDistinctObjects = new long[TYPE_SLOTS];
 			long[] inlineRepresentatives = new long[TYPE_SLOTS];
 			long[] coreReferenceMultiplicities = new long[TYPE_SLOTS];
+			long[] coreReferenceDistinctObjects = new long[TYPE_SLOTS];
 			long[] coreReferenceRepresentatives = new long[TYPE_SLOTS];
 			long doubleMultiplicity = 0L;
+			long doubleDistinctObjects = 0L;
 			long doubleRepresentative = 0L;
 			Map<Long, ReferencedAccumulator> referenced = new HashMap<>();
 			long[] literalIds = new long[LITERAL_HEADER_BATCH_SIZE];
@@ -608,6 +632,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				long multiplicity = cursor.quadMultiplicity();
 				if (ValueIds.isDouble(id)) {
 					doubleMultiplicity = Math.addExact(doubleMultiplicity, multiplicity);
+					doubleDistinctObjects = Math.incrementExact(doubleDistinctObjects);
 					doubleRepresentative = id;
 					continue;
 				}
@@ -618,6 +643,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 						return null;
 					}
 					coreReferenceMultiplicities[tag] = Math.addExact(coreReferenceMultiplicities[tag], multiplicity);
+					coreReferenceDistinctObjects[tag] = Math.incrementExact(coreReferenceDistinctObjects[tag]);
 					coreReferenceRepresentatives[tag] = id;
 					continue;
 				}
@@ -636,6 +662,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				}
 				if (type >= ValueIds.T_INTEGER && type <= ValueIds.T_ORD_NON_POSITIVE_INTEGER) {
 					inlineMultiplicities[type] = Math.addExact(inlineMultiplicities[type], multiplicity);
+					inlineDistinctObjects[type] = Math.incrementExact(inlineDistinctObjects[type]);
 					inlineRepresentatives[type] = id;
 					continue;
 				}
@@ -658,9 +685,8 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				groupCount += multiplicity == 0L ? 0 : 1;
 			}
 			groupCount = Math.addExact(groupCount, referenced.size());
-			// Include the summary's authority reference and its separate identity token.
-			long modeledBytes = align8(OBJECT_HEADER_BYTES + 6L * Long.BYTES) + OBJECT_HEADER_BYTES;
-			modeledBytes = Math.addExact(modeledBytes, arrayBytes(groupCount, Long.BYTES) * 3L);
+			long modeledBytes = align8(OBJECT_HEADER_BYTES + 8L * Long.BYTES) + OBJECT_HEADER_BYTES;
+			modeledBytes = Math.addExact(modeledBytes, arrayBytes(groupCount, Long.BYTES) * 4L);
 			modeledBytes = Math.addExact(modeledBytes, arrayBytes(groupCount, Byte.BYTES));
 			if (modeledBytes > maximumBytes) {
 				return null;
@@ -674,11 +700,13 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				long[] representatives = new long[groupCount];
 				long[] datatypeIds = new long[groupCount];
 				long[] multiplicities = new long[groupCount];
+				long[] distinctObjects = new long[groupCount];
 				byte[] kinds = new byte[groupCount];
 				int position = 0;
 				if (doubleMultiplicity != 0L) {
 					representatives[position] = doubleRepresentative;
 					multiplicities[position] = doubleMultiplicity;
+					distinctObjects[position] = doubleDistinctObjects;
 					position++;
 				}
 				for (int type = 0; type < TYPE_SLOTS; type++) {
@@ -687,6 +715,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 					}
 					representatives[position] = inlineRepresentatives[type];
 					multiplicities[position] = inlineMultiplicities[type];
+					distinctObjects[position] = inlineDistinctObjects[type];
 					position++;
 				}
 				for (int tag = 1; tag < TYPE_SLOTS; tag++) {
@@ -695,6 +724,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 					}
 					representatives[position] = coreReferenceRepresentatives[tag];
 					multiplicities[position] = coreReferenceMultiplicities[tag];
+					distinctObjects[position] = coreReferenceDistinctObjects[tag];
 					position++;
 				}
 				long[] referencedIds = new long[referenced.size()];
@@ -710,13 +740,15 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 					representatives[position] = accumulator.representativeId;
 					datatypeIds[position] = datatypeId;
 					multiplicities[position] = accumulator.multiplicity;
+					distinctObjects[position] = accumulator.distinctObjects;
 					kinds[position] = REFERENCED;
 					position++;
 				}
 				if (position != groupCount) {
 					throw new IllegalStateException("datatype group count changed during immutable summary build");
 				}
-				return new DatatypeSummary(representatives, datatypeIds, multiplicities, kinds, charge);
+				return new DatatypeSummary(representatives, datatypeIds, multiplicities, distinctObjects, kinds,
+						charge, valueRevision);
 			} catch (RuntimeException | Error failure) {
 				throw closeAfterFailure(charge, failure);
 			}
@@ -750,6 +782,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 					referenced.put(datatypeId, accumulator);
 				}
 				accumulator.multiplicity = Math.addExact(accumulator.multiplicity, literalMultiplicities[i]);
+				accumulator.distinctObjects = Math.incrementExact(accumulator.distinctObjects);
 			}
 			return true;
 		}
@@ -783,11 +816,15 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 				public long quadMultiplicity() {
 					return multiplicities[position];
 				}
+
+				@Override
+				public long distinctObjectCount() {
+					return distinctObjects[position];
+				}
 			};
 		}
 
-		@Override
-		public void close() {
+		private void release() {
 			charge.close();
 		}
 	}
@@ -795,6 +832,7 @@ final class LmdbNodeDomainSynopsis implements NativeLmdbQuerySource.NodeDomainSy
 	private static final class ReferencedAccumulator {
 		final long representativeId;
 		long multiplicity;
+		long distinctObjects;
 
 		private ReferencedAccumulator(long representativeId) {
 			this.representativeId = representativeId;

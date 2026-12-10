@@ -1625,10 +1625,17 @@ class SparseJoinAggregateFeatureMatrixTest {
 			assertTrue(freshRows.keySet().stream().allMatch(row -> row.get("value").stringValue().equals("second")));
 			assertEquals(freshRows, preparedRows(freshAutomatic, true), "fresh query after replacement");
 			registry.remove(second);
-			assertThrows(QueryEvaluationException.class,
-					() -> preparedRows(Fixture.prepare(connection, query, false), false));
-			assertThrows(QueryEvaluationException.class,
-					() -> preparedRows(Fixture.prepare(connection, query, false), true));
+			Map<Map<String, Value>, Integer> unregistered = preparedRows(
+					Fixture.prepare(connection, query, false), false);
+			Map<Map<String, Value>, Integer> withoutValue = new HashMap<>();
+			firstRows.forEach((row, multiplicity) -> {
+				Map<String, Value> remaining = new HashMap<>(row);
+				remaining.remove("value");
+				withoutValue.merge(Map.copyOf(remaining), multiplicity, Integer::sum);
+			});
+			assertEquals(withoutValue, unregistered, "unregistered function leaves the projected value unbound");
+			assertEquals(unregistered, preparedRows(Fixture.prepare(connection, query, false), true),
+					"native and generic evaluation handle the same unregistered function");
 			registry.add(previous);
 			assertEquals(preparedRows(Fixture.prepare(connection, query, false), false),
 					preparedRows(Fixture.prepare(connection, query, false), true), "restored built-in");

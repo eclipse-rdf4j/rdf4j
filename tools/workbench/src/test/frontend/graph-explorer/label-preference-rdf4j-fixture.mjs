@@ -24,7 +24,7 @@ async function runFixture(input) {
   // Each action starts with the same empty metadata cache as a separate process.
   clearMetadataCache();
   const explorer = new RdfExplorer("urn:real-rdf4j-label-fixture", input.languages, async () => input.response,
-    "default", false, false, "fixture", input.properties);
+    "default", false, "fixture", input.properties);
   try {
     await explorer.resolve(input.ids);
     const graph = explorer.apply(input.graph);

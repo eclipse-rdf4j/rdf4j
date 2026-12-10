@@ -26,7 +26,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
  * contains no native claims. Either way the query is hosted — never an unclassified hard decline.
  */
 @Experimental
-final class GenericRootPlan implements QueryEvaluationStep, LmdbNativePhysicalPlan {
+final class GenericRootPlan implements NativeDemandStep, LmdbNativePhysicalPlan {
 
 	private final QueryEvaluationStep generic;
 	private final String reason;
@@ -48,15 +48,26 @@ final class GenericRootPlan implements QueryEvaluationStep, LmdbNativePhysicalPl
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		return evaluate(bindings, NativeRowDemand.ALL);
+	}
+
+	@Override
+	public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
 		LmdbNativeDispatchLoop.logDirect(originalExpr, "generic dispatch",
 				LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK, reason);
-		return generic.evaluate(bindings);
+		return NativeResultSteps.evaluate(generic, bindings, demand);
 	}
 
 	@Override
 	public void explainStrategies() {
+		explainStrategies(NativeRowDemand.ALL);
+	}
+
+	@Override
+	public void explainStrategies(NativeRowDemand demand) {
 		LmdbNativeStrategyPreview.direct("generic dispatch", LmdbNativeAttemptMetrics.PATH_GENERIC_FALLBACK,
 				reason, null);
+		LmdbNativeStrategyPreview.inspect(generic, demand);
 	}
 
 	@Override

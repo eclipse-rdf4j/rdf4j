@@ -58,6 +58,46 @@ class NativeSubqueryWorkerScopeTest {
 	}
 
 	@Test
+	void aBoundReplayProducerIsPricedOnceAndLaterReadersAreCharged() {
+		var source = SyntheticValueSource.forEvaluation(mock(NativeLmdbQuerySource.class));
+		var entry = EmptyBindingSet.getInstance();
+		source.executionContext().initializeQueryBase(entry);
+		var row = new RowState(source, new NativeSlotLayout(Map.of("value", 0), null), entry);
+		double groupCount = 1D + NativeLazyResultReplay.residentCapacity()
+				/ NativeLazyResultReplay.minimumRetainedBytes(1);
+		var production = new NativeAggregateCostQuotes.Input(groupCount, 17D, 0D, 0D, 0D);
+		NativeResultStep unopened = new NativeResultStep() {
+			@Override
+			public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+				throw new AssertionError("Quoting a child cannot open it");
+			}
+
+			@Override
+			public NativeResultCursor evaluateNative(BindingSet bindings) {
+				throw new AssertionError("Quoting a child cannot open it");
+			}
+
+			@Override
+			public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+				return new NativePhysicalResultPlan(this, production);
+			}
+		};
+		try (var context = source.executionContext()) {
+			var child = new NativeSubqueryPlan(unopened, new int[] { 0 }, new String[] { "value" },
+					new int[0], new String[0]).withPhysicalPlan(row, false);
+			assertThat(child).isNotNull();
+			SlotPlan prefix = new UnionPlan(new SingletonPlan(), new SingletonPlan());
+			var plan = new JoinPlan(prefix, child);
+			var features = LmdbNativePlanExecutionProfile.profile(plan, row, 0L,
+					LmdbNativePlanExecutionProfile.Mode.SEQUENTIAL);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.SCANNED_ROW)).isEqualTo(17D);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_PUBLICATION_ROW)).isEqualTo(groupCount);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_WRITE_CELL)).isEqualTo(groupCount);
+			assertThat(features.expected(LmdbNativeCostVector.Feature.REPLAY_READ_CELL)).isEqualTo(groupCount);
+		}
+	}
+
+	@Test
 	void workerStatementSourceUsesTheCurrentSiblingOwner() throws Exception {
 		var values = SimpleValueFactory.getInstance();
 		var statement = values.createStatement(values.createIRI("urn:worker:subject"),

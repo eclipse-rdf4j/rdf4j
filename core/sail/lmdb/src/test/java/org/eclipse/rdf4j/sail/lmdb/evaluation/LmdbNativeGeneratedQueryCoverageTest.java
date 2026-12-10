@@ -12,7 +12,6 @@
 package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mockStatic;
 
 import java.io.File;
@@ -735,26 +734,15 @@ class LmdbNativeGeneratedQueryCoverageTest {
 			prepared.setForcedLmdbExecutionStrategy(LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
 			prepared.setMaxExecutionTime(QUERY_TIMEOUT_SECONDS);
 			optimizedPlan = prepared.explain(Explanation.Level.Optimized).toString();
-			try (MockedStatic<NativeResultSteps> resultSteps = mockStatic(NativeResultSteps.class)) {
-				resultSteps.when(() -> NativeResultSteps.openRelation(any(QueryEvaluationStep.class),
-						any(BindingSet.class)))
-						.thenAnswer(invocation -> {
-							QueryEvaluationStep step = invocation.getArgument(0);
-							BindingSet input = invocation.getArgument(1);
-							NativeResultCursor cursor = (NativeResultCursor) invocation.callRealMethod();
-							return observeFrame(step, input, cursor, frameObservations, frameCall);
-						});
-				resultSteps.when(() -> NativeResultSteps.open(any(QueryEvaluationStep.class), any(BindingSet.class)))
-						.thenAnswer(invocation -> {
-							QueryEvaluationStep step = invocation.getArgument(0);
-							BindingSet input = invocation.getArgument(1);
-							NativeResultCursor cursor = (NativeResultCursor) invocation.callRealMethod();
-							return observeFrame(step, input, cursor, frameObservations, frameCall);
-						});
-				resultSteps.when(() -> NativeResultSteps.map(any(NativeResultCursor.class), any()))
-						.thenCallRealMethod();
-				resultSteps.when(() -> NativeResultSteps.rdf(any(NativeResultCursor.class)))
-						.thenCallRealMethod();
+			try (MockedStatic<NativeResultSteps> resultSteps = mockStatic(NativeResultSteps.class, invocation -> {
+				Object result = invocation.callRealMethod();
+				String method = invocation.getMethod().getName();
+				if (method.equals("openRelation") || method.equals("open") && invocation.getArguments().length == 3) {
+					return observeFrame(invocation.getArgument(0), invocation.getArgument(1),
+							(NativeResultCursor) result, frameObservations, frameCall);
+				}
+				return result;
+			})) {
 				try (TupleQueryResult tupleResult = prepared.evaluate()) {
 					while (tupleResult.hasNext()) {
 						BindingSet row = tupleResult.next();
@@ -798,6 +786,7 @@ class LmdbNativeGeneratedQueryCoverageTest {
 				+ "; nestedLoop planned/opened/declined=" + planned + "/" + opened + "/" + declined
 				+ "; generic/native rows=" + expected.size() + "/" + actualRows.size());
 		assertThat(evaluationFailure).as("the forced nestedLoop evaluation completes").isNull();
+		assertThat(frameObservations).as("the native cursors exposed their lexical frames").isNotEmpty();
 		assertThat(rowBag(actualRows)).as("forced nestedLoop preserves the exact canonical result bag")
 				.isEqualTo(rowBag(expected));
 	}

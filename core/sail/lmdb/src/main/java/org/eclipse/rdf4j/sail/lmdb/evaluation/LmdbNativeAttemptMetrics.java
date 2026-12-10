@@ -91,6 +91,7 @@ public final class LmdbNativeAttemptMetrics {
 	 */
 	static final String PATH_IR_KERNEL_PARALLEL = "irKernelParallel";
 	static final String PATH_IR_AGGREGATE_PARALLEL = "irAggregateParallel";
+	static final String AGGREGATE_MEMORY_REFUSAL = "aggregate-memory-budget";
 	static final String PATH_IR_KERNEL_PARALLEL_INTERPRETED = "irKernelParallelInterpreted";
 	static final String PATH_IR_AGGREGATE_PARALLEL_INTERPRETED = "irAggregateParallelInterpreted";
 	static final String PATH_IR_KERNEL_DISTINCT_PARALLEL = "irKernelDistinctParallel";
@@ -116,6 +117,7 @@ public final class LmdbNativeAttemptMetrics {
 	static final String PATH_ADJACENCY_AGGREGATE = "adjacencyAggregate";
 	static final String PATH_SPARSE_JOIN_AGGREGATE = "sparseJoinAggregate";
 	static final String PATH_ORDERED_DISTINCT_GROUPS = "orderedDistinctGroups";
+	static final String PATH_ORDERED_PREFIX_GROUPS = "orderedPrefixGroups";
 	static final String PATH_PARALLEL_AGGREGATION = "parallelAggregation";
 	static final String PATH_FACTORIZED_TAIL = "factorizedTail";
 	static final String PATH_ORDERED_SINGLE_PATTERN_GROUPS = "orderedSinglePatternGroups";
@@ -150,8 +152,9 @@ public final class LmdbNativeAttemptMetrics {
 			PATH_FACTORIZED_ROWS, PATH_PACKED_FTREE, PATH_PACKED_FTREE_AGGREGATE, PATH_ADAPTIVE_FILTER_PLACEMENT,
 			PATH_NESTED_LOOP,
 			PATH_ORDERED_FACTORIZED_TOP_K, PATH_ORDERED_FACTORIZED_SORT, PATH_PREFIX_RUN_GROUPS,
-			PATH_ADJACENCY_AGGREGATE, PATH_SPARSE_JOIN_AGGREGATE, PATH_INDEXED_COUNT,
-			PATH_ORDERED_DISTINCT_GROUPS, PATH_PARALLEL_AGGREGATION, PATH_FACTORIZED_TAIL,
+			PATH_ADJACENCY_AGGREGATE, PATH_SPARSE_JOIN_AGGREGATE, PATH_INDEXED_COUNT, LmdbNativeGroupedLengthFold.PATH,
+			LmdbNativeGroupedCountFold.PATH,
+			PATH_ORDERED_DISTINCT_GROUPS, PATH_ORDERED_PREFIX_GROUPS, PATH_PARALLEL_AGGREGATION, PATH_FACTORIZED_TAIL,
 			PATH_ORDERED_SINGLE_PATTERN_GROUPS, PATH_AGG_STATE, PATH_SINGLE_SLOT_GROUPS,
 			PATH_PRIMITIVE_TUPLE_GROUPS, PATH_HASH_GROUPS, PATH_EXISTS_INTERSECTION, PATH_RUN_COUNT_HISTOGRAM,
 			PATH_DATATYPE_HISTOGRAM, PATH_PREDICATE_PLANE_GROUPS, PATH_TYPE_MATRIX, PATH_JANINO_AGGREGATE,
@@ -247,6 +250,32 @@ public final class LmdbNativeAttemptMetrics {
 	private static final ThreadLocal<Map<String, String>> DECLINE_CAPTURE = new ThreadLocal<>();
 	private static final ThreadLocal<DeclineRoute> DECLINE_ROUTE = new ThreadLocal<>();
 
+	private static final ThreadLocal<GroupMemoryRefusal> GROUP_MEMORY_CAPTURE = new ThreadLocal<>();
+
+	/** Captures a clean memory refusal from this exact operator and strategy for one opener. */
+	static final class GroupMemoryRefusal implements AutoCloseable {
+		private final TupleExpr target;
+		private final String strategy;
+		private final GroupMemoryRefusal previous;
+		boolean declined;
+
+		GroupMemoryRefusal(TupleExpr target, String strategy) {
+			this.target = target;
+			this.strategy = strategy;
+			this.previous = GROUP_MEMORY_CAPTURE.get();
+			GROUP_MEMORY_CAPTURE.set(this);
+		}
+
+		@Override
+		public void close() {
+			if (previous == null) {
+				GROUP_MEMORY_CAPTURE.remove();
+			} else {
+				GROUP_MEMORY_CAPTURE.set(previous);
+			}
+		}
+	}
+
 	private record DeclineRoute(String implementation, String selected) {
 	}
 
@@ -284,6 +313,12 @@ public final class LmdbNativeAttemptMetrics {
 		DeclineRoute route = DECLINE_ROUTE.get();
 		if (route != null && route.implementation.equals(strategy)) {
 			strategy = route.selected;
+		}
+		if (AGGREGATE_MEMORY_REFUSAL.equals(reason)) {
+			GroupMemoryRefusal memory = GROUP_MEMORY_CAPTURE.get();
+			if (memory != null && target == memory.target && memory.strategy.equals(strategy)) {
+				memory.declined = true;
+			}
 		}
 		Map<String, String> capture = DECLINE_CAPTURE.get();
 		if (LmdbNativeStrategyPreview.active()) {

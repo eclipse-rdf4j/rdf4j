@@ -68,6 +68,12 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	}
 
 	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return delegate.getGraphCatalog();
+	}
+
+	@Override
 	public Set<String> getSubstitutionBindingNames() {
 		return pathSubstitutions == null ? delegate.getSubstitutionBindingNames() : pathSubstitutions;
 	}
@@ -110,6 +116,12 @@ public final class BindingSetQueryEvaluationContext implements QueryEvaluationCo
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return delegate.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
 	}
 
 	@Override

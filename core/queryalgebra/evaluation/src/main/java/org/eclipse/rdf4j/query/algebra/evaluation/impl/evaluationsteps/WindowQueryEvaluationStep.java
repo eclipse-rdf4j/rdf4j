@@ -18,12 +18,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.function.BiConsumer;
 
 import org.eclipse.rdf4j.common.annotation.Experimental;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
+import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
+import org.eclipse.rdf4j.common.iteration.LookAheadIteration;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -34,8 +41,10 @@ import org.eclipse.rdf4j.query.BindingSet;
 import org.eclipse.rdf4j.query.MutableBindingSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.MathExpr.MathOp;
+import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
 import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.Window;
 import org.eclipse.rdf4j.query.algebra.WindowElem;
 import org.eclipse.rdf4j.query.algebra.WindowFunctionCall;
@@ -49,14 +58,15 @@ import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.MathUtil;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
 import org.eclipse.rdf4j.query.impl.BlankNodeAllocationScope;
 import org.eclipse.rdf4j.query.impl.EmptyBindingSet;
 
 /**
- * Evaluates a {@link Window} operator: the argument is materialised, every distinct window specification (partition and
- * order expressions) is sorted once, partitions and peer groups are scanned, and each {@link WindowElem} is computed
- * with an algorithm linear in the partition size wherever the frame allows (ranks, cumulative frames, sliding ROWS
- * frames for sums and counts). Input solutions are emitted in their original order with the window results attached.
+ * Evaluates a {@link Window} operator and emits solutions in their original order. Unordered rankings and constant
+ * navigation offsets can emit with bounded lookahead. An input ordered by the partition key can finish one partition at
+ * a time. Other specifications materialise their input and sort once per distinct partition and order specification.
+ * Each {@link WindowElem} takes linear time within a partition wherever its frame allows.
  */
 @Experimental
 public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
@@ -87,6 +97,9 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 	private final ValueFactory vf;
 	private final Comparator<Value> valueComparator;
 	private final List<Spec> specs = new ArrayList<>();
+	private final boolean streamingRanks;
+	private final List<Navigation> navigation;
+	private final QueryValueEvaluationStep[] contiguousPartitionKey;
 
 	/** A window specification shared by one or more computations. */
 	private static final class Spec {
@@ -120,6 +133,9 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			this.argSteps = argSteps;
 			this.setter = setter;
 		}
+	}
+
+	private record Navigation(Computation computation, long displacement) {
 	}
 
 	public WindowQueryEvaluationStep(Window window, QueryEvaluationStep arg, EvaluationStrategy strategy,
@@ -177,6 +193,91 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			}
 			spec.computations.add(computation);
 		}
+		// The materialized evaluator observes fatal errors in every input row and window expression.
+		boolean canStream = QueryEvaluationUtility.canDiscardWithoutEvaluation(window);
+		streamingRanks = canStream && specs.stream()
+				.allMatch(spec -> spec.repeatable && spec.orderSteps.length == 0
+						&& spec.computations.stream()
+								.allMatch(computation -> computation.kind == Kind.ROW_NUMBER
+										|| computation.kind == Kind.RANK || computation.kind == Kind.DENSE_RANK));
+		navigation = canStream && !streamingRanks ? navigation(window) : List.of();
+		contiguousPartitionKey = canStream && !streamingRanks && navigation.isEmpty() && comparator == null
+				? contiguousPartitionKey(window)
+				: null;
+	}
+
+	private List<Navigation> navigation(Window window) {
+		List<Navigation> steps = new ArrayList<>();
+		var windowBindings = window.getWindowBindingNames();
+		for (Spec spec : specs) {
+			if (spec.partitionSteps.length != 0 || spec.orderSteps.length != 0) {
+				return List.of();
+			}
+			for (Computation computation : spec.computations) {
+				switch (computation.kind) {
+				case ROW_NUMBER, RANK, DENSE_RANK:
+					steps.add(new Navigation(computation, 0L));
+					break;
+				case LAG, LEAD:
+					if (!repeatableArguments(computation)
+							|| computation.call.getArgs()
+									.stream()
+									.anyMatch(
+											arg -> !Collections.disjoint(VarNameCollector.process(arg), windowBindings))
+							|| computation.argSteps.length > 1 && !computation.argSteps[1].isConstant()) {
+						return List.of();
+					}
+					Long offset = computation.argSteps.length == 1 ? Long.valueOf(1L)
+							: integerArgument(computation, EmptyBindingSet.getInstance(), 1, false);
+					if (offset == null) {
+						return List.of();
+					}
+					steps.add(new Navigation(computation, computation.kind == Kind.LEAD ? offset : -offset));
+					break;
+				default:
+					return List.of();
+				}
+			}
+		}
+		return List.copyOf(steps);
+	}
+
+	private QueryValueEvaluationStep[] contiguousPartitionKey(Window window) {
+		if (!(window.getArg() instanceof Order order) || specs.isEmpty()
+				|| !(arg instanceof OrderQueryEvaluationStep sorted)
+				|| !sorted.hasSameKeyOrdering(order, context, valueComparator)) {
+			return null;
+		}
+		Spec first = specs.getFirst();
+		List<ValueExpr> partition = first.prototype.getPartitionBy();
+		if (partition.isEmpty() || partition.size() > order.getElements().size()) {
+			return null;
+		}
+		var windowBindings = window.getWindowBindingNames();
+		for (int i = 0; i < partition.size(); i++) {
+			if (!(partition.get(i) instanceof Var variable) || variable.hasValue() || variable.hasApiInputOrigin()
+					|| !variable.equals(order.getElements().get(i).getExpr())
+					|| !context.hasTransparentBinding(variable.getName())
+					|| windowBindings.contains(variable.getName())) {
+				return null;
+			}
+		}
+		for (Spec spec : specs) {
+			if (!spec.repeatable || !spec.prototype.getPartitionBy().equals(partition)) {
+				return null;
+			}
+			for (Computation computation : spec.computations) {
+				if (!repeatableArguments(computation)) {
+					return null;
+				}
+			}
+		}
+		return first.partitionSteps;
+	}
+
+	private static boolean repeatableArguments(Computation computation) {
+		return Arrays.stream(computation.argSteps).allMatch(step -> step.blankNodeEffects().isEmpty())
+				&& computation.call.getArgs().stream().allMatch(QueryEvaluationUtility::isRepeatable);
 	}
 
 	/**
@@ -321,18 +422,19 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 
 	@Override
 	public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+		if (streamingRanks) {
+			return new RankIteration(arg.evaluate(bindings));
+		}
+		if (!navigation.isEmpty()) {
+			return new NavigationIteration(arg.evaluate(bindings));
+		}
+		if (contiguousPartitionKey != null) {
+			return new CompletedPartitionIteration(arg.evaluate(bindings));
+		}
 		List<MutableBindingSet> rows = new ArrayList<>();
 		try (CloseableIteration<BindingSet> input = arg.evaluate(bindings)) {
 			while (input.hasNext()) {
-				BindingSet source = input.next();
-				var materialized = context.createBindingSet(source);
-				if (allocation.hasSolutionLabels()) {
-					var labels = allocation.snapshotSolution(source, solutionBoundary);
-					if (labels != null) {
-						allocation.restoreSolution(materialized, labels);
-					}
-				}
-				rows.add(materialized);
+				rows.add(materialize(input.next()));
 			}
 		}
 		int n = rows.size();
@@ -342,6 +444,237 @@ public final class WindowQueryEvaluationStep implements QueryEvaluationStep {
 			}
 		}
 		return new CloseableIteratorIteration<>(Collections.<BindingSet>unmodifiableList(rows).iterator());
+	}
+
+	private abstract static class WindowInputIteration extends LookAheadIteration<BindingSet> {
+		final CloseableIteration<BindingSet> input;
+
+		private WindowInputIteration(CloseableIteration<BindingSet> input) {
+			this.input = input;
+		}
+
+		@Override
+		protected final BindingSet getNextElement() {
+			if (isCancellationRequested()) {
+				return null;
+			}
+			try {
+				return nextWindowRow();
+			} catch (RuntimeException | Error failure) {
+				try {
+					close();
+				} catch (RuntimeException | Error cleanup) {
+					if (cleanup != failure) {
+						failure.addSuppressed(cleanup);
+					}
+				}
+				throw failure;
+			}
+		}
+
+		abstract BindingSet nextWindowRow();
+
+		@Override
+		protected final boolean forwardCancellation() {
+			return CooperativeCancellation.forward(input);
+		}
+
+		@Override
+		protected void handleClose() {
+			input.close();
+		}
+	}
+
+	private final class NavigationIteration extends WindowInputIteration {
+		private final long history = Math.max(0L,
+				-navigation.stream().mapToLong(Navigation::displacement).min().orElse(0L));
+		private final long following = Math.max(0L,
+				navigation.stream().mapToLong(Navigation::displacement).max().orElse(0L));
+		private final Map<Long, MutableBindingSet> buffered = new HashMap<>();
+		private long position;
+		private long pulled;
+		private boolean exhausted;
+
+		private NavigationIteration(CloseableIteration<BindingSet> input) {
+			super(input);
+		}
+
+		@Override
+		BindingSet nextWindowRow() {
+			while (!exhausted && pulled - position <= following) {
+				if (isCancellationRequested()) {
+					return null;
+				}
+				if (input.hasNext()) {
+					buffered.put(pulled++, materialize(input.next()));
+				} else {
+					exhausted = true;
+				}
+			}
+			MutableBindingSet current = buffered.get(position);
+			if (current == null) {
+				return null;
+			}
+			MutableBindingSet output = materialize(current);
+			for (Navigation step : navigation) {
+				Computation computation = step.computation();
+				Value value = switch (computation.kind) {
+				case ROW_NUMBER -> integer(position + 1L);
+				case RANK, DENSE_RANK -> integer(1L);
+				default -> {
+					BindingSet target = buffered.get(position + step.displacement());
+					yield target != null ? eval(computation.argSteps[0], target)
+							: computation.argSteps.length > 2 ? eval(computation.argSteps[2], current) : null;
+				}
+				};
+				if (value != null) {
+					computation.setter.accept(value, output);
+				}
+			}
+			if (position >= history) {
+				buffered.remove(position - history);
+			}
+			position++;
+			return output;
+		}
+
+		@Override
+		protected void handleClose() {
+			buffered.clear();
+			super.handleClose();
+		}
+	}
+
+	private final class CompletedPartitionIteration extends WindowInputIteration {
+		private Iterator<MutableBindingSet> ready = Collections.emptyIterator();
+		private MutableBindingSet pending;
+		private Value[] pendingKey;
+
+		private CompletedPartitionIteration(CloseableIteration<BindingSet> input) {
+			super(input);
+		}
+
+		@Override
+		BindingSet nextWindowRow() {
+			if (ready.hasNext()) {
+				return ready.next();
+			}
+			if (pending == null && !pull()) {
+				return null;
+			}
+			List<MutableBindingSet> partition = new ArrayList<>();
+			Value[] key = pendingKey;
+			do {
+				partition.add(pending);
+			} while (pull() && compareKeys(key, pendingKey, null) == 0);
+			for (Spec spec : specs) {
+				if (isCancellationRequested()) {
+					return null;
+				}
+				compute(spec, partition);
+			}
+			ready = partition.iterator();
+			return ready.next();
+		}
+
+		private boolean pull() {
+			if (isCancellationRequested() || !input.hasNext()) {
+				pending = null;
+				pendingKey = null;
+				return false;
+			}
+			pending = materialize(input.next());
+			pendingKey = new Value[contiguousPartitionKey.length];
+			for (int i = 0; i < pendingKey.length; i++) {
+				pendingKey[i] = eval(contiguousPartitionKey[i], pending);
+			}
+			return true;
+		}
+
+		@Override
+		protected void handleClose() {
+			ready = Collections.emptyIterator();
+			pending = null;
+			pendingKey = null;
+			super.handleClose();
+		}
+	}
+
+	private final class RankIteration extends WindowInputIteration {
+		private final List<RankState> states = specs.stream().map(RankState::new).toList();
+
+		private RankIteration(CloseableIteration<BindingSet> input) {
+			super(input);
+		}
+
+		@Override
+		BindingSet nextWindowRow() {
+			if (!input.hasNext()) {
+				return null;
+			}
+			MutableBindingSet result = materialize(input.next());
+			for (RankState state : states) {
+				state.apply(result);
+			}
+			return result;
+		}
+
+		@Override
+		protected void handleClose() {
+			for (RankState state : states) {
+				if (state.rowsByPartition != null) {
+					state.rowsByPartition.clear();
+				}
+			}
+			super.handleClose();
+		}
+	}
+
+	private MutableBindingSet materialize(BindingSet source) {
+		var materialized = context.createBindingSet(source);
+		if (allocation.hasSolutionLabels()) {
+			var labels = allocation.snapshotSolution(source, solutionBoundary);
+			if (labels != null) {
+				allocation.restoreSolution(materialized, labels);
+			}
+		}
+		return materialized;
+	}
+
+	private final class RankState {
+		private final Spec spec;
+		private final boolean needsRowNumber;
+		private final NavigableMap<Value[], Long> rowsByPartition;
+		private long rows;
+
+		private RankState(Spec spec) {
+			this.spec = spec;
+			needsRowNumber = spec.computations.stream().anyMatch(computation -> computation.kind == Kind.ROW_NUMBER);
+			rowsByPartition = needsRowNumber && spec.partitionSteps.length > 0
+					? new TreeMap<>((left, right) -> compareKeys(left, right, null))
+					: null;
+		}
+
+		private void apply(MutableBindingSet row) {
+			long number = 1L;
+			if (rowsByPartition != null) {
+				Value[] key = new Value[spec.partitionSteps.length];
+				for (int i = 0; i < key.length; i++) {
+					key[i] = eval(spec.partitionSteps[i], row);
+				}
+				number = rowsByPartition.merge(key, 1L, Long::sum);
+			} else if (needsRowNumber) {
+				number = ++rows;
+			} else {
+				// A partition expression can still raise a query error. Evaluate it in its normal scope.
+				for (QueryValueEvaluationStep step : spec.partitionSteps) {
+					eval(step, row);
+				}
+			}
+			for (Computation computation : spec.computations) {
+				computation.setter.accept(integer(computation.kind == Kind.ROW_NUMBER ? number : 1L), row);
+			}
+		}
 	}
 
 	private Value eval(QueryValueEvaluationStep step, BindingSet row) {

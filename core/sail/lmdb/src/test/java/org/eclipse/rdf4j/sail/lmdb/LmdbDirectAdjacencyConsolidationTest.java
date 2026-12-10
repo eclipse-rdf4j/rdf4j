@@ -35,7 +35,8 @@ import org.junit.jupiter.api.io.TempDir;
 /**
  * Plan 27 Milestone 7: overlay consolidation and the no-overlap quiescent rebuild. Retained old states keep pinned
  * snapshots exact across consolidation; released views allow charge reclamation; the rebuild protocol makes new
- * acquisitions fall back while an existing lease finishes, then serves again from a fresh base.
+ * acquisitions fall back while an existing lease finishes, then serves again from a fresh base. Tests of tiered or
+ * explicitly scheduled compaction disable eager folding locally to retain their overlay fixtures.
  */
 class LmdbDirectAdjacencyConsolidationTest {
 
@@ -151,15 +152,13 @@ class LmdbDirectAdjacencyConsolidationTest {
 		}
 		store.awaitCompactionForTest();
 		LmdbAdjacencyPublishedState state = store.publishedStateForTest();
-		assertThat(state.overlays()).isNotNull();
-		assertThat(state.overlays().generationCount())
-				.isLessThanOrEqualTo(store.options().maxDeltaGenerations());
+		assertThat(state.baseRevision()).isEqualTo(tripleStore.getDataRevision());
+		assertThat(state.overlays()).isNull();
 		LmdbAdjacencyMetrics.Snapshot metrics = store.snapshotMetrics();
-		assertThat(metrics.overlayGenerationCount).isEqualTo(state.overlays().generationCount());
-		assertThat(metrics.overlayNativeBytes).isEqualTo(state.overlays().nativeBytes());
-		assertThat(metrics.overlayMetadataBytes).isEqualTo(state.overlays().metadataBytes());
-		assertThat(metrics.deltaMerges).isPositive();
-		assertThat(metrics.baseFolds).isZero();
+		assertThat(metrics.overlayGenerationCount).isZero();
+		assertThat(metrics.overlayNativeBytes).isZero();
+		assertThat(metrics.overlayMetadataBytes).isZero();
+		assertThat(metrics.baseFolds).isPositive();
 		assertThat(metrics.retainedOldGenerationBytes).isZero();
 		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision())) {
 			assertThat(view.isExact())
@@ -178,7 +177,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 		try (LmdbAdjacencyReadView pinned = store.acquire(tripleStore.getDataRevision())) {
 			// Synchronous publication must remain exact even when the background compactor cannot keep up.
-			// Generation count is a compaction trigger, not a commit-path backpressure limit.
+			// New commits accumulate beside the in-flight fold without backpressuring the commit path.
 			for (int i = 1; i <= 1_000; i++) {
 				commitAdd(S1, P1, uri(100_000 + i));
 				assertThat(store.publishedStateForTest().appliedRevision()).isEqualTo(tripleStore.getDataRevision());
@@ -189,9 +188,9 @@ class LmdbDirectAdjacencyConsolidationTest {
 			}
 			store.awaitCompactionForTest();
 
-			assertThat(store.publishedStateForTest().overlays().generationCount())
-					.isLessThanOrEqualTo(store.options().maxDeltaGenerations());
-			assertThat(store.snapshotMetrics().deltaMerges).isPositive();
+			assertThat(store.publishedStateForTest().baseRevision()).isEqualTo(tripleStore.getDataRevision());
+			assertThat(store.publishedStateForTest().overlays()).isNull();
+			assertThat(store.snapshotMetrics().baseFolds).isPositive();
 			assertThat(probe(pinned, S1, P1)).hasSize(1);
 			try (LmdbAdjacencyReadView latest = store.acquire(tripleStore.getDataRevision())) {
 				assertThat(latest.isExact()).isTrue();
@@ -202,6 +201,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void aSmallBaseFoldsOnceTheOverlaysReachTheFoldFloor() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		LmdbInMemoryAdjacencyIndex originalBase = store.publishedStateForTest().base();
@@ -237,6 +237,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void generationCountAloneCompactsDeltasWithoutFoldingThePagedBase() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		LmdbInMemoryAdjacencyIndex originalBase = store.publishedStateForTest().base();
@@ -263,6 +264,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void generationCountCompactionRetainsImmutableRunSources() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 
@@ -283,6 +285,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void repeatedLogicalCompactionDoesNotIncreasePersistentRowDepth() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 
@@ -316,6 +319,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void aMergeArrivesWithItsLatestRowIndexRemappedSoTheApplierOnlyAppendsLaterGenerations() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		store.coalescePreparesForTest(false);
@@ -351,6 +355,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void pagedConsolidationFoldsOverlaysIntoANewBaseRevision() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 
@@ -373,6 +378,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void sourceCapacityFoldInstallsFreshRegistryAndKeepsPinnedSnapshotReadable() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		commitAdd(S1, P1, uri(1_001));
@@ -404,7 +410,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 	/**
 	 * A projection rewrite that the memory account refuses must not cost anything that was already working. The primary
 	 * rewrite has already allocated by that point, so the unpublishable half has to be released, the previous base has
-	 * to stay authoritative and exact, and bounded overlay coalescing has to run instead of the fold-down.
+	 * to stay authoritative and exact, and a delayed retry must fold the overlays once headroom returns.
 	 * <p>
 	 * The refusal is injected at the projection's own memory kind rather than through the cap, because the fold-down's
 	 * transient workspace peak is orders of magnitude larger than any persistent charge: a cap low enough to refuse a
@@ -417,6 +423,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 		LmdbInMemoryAdjacencyIndex baseBeforeFold = store.publishedStateForTest().base();
 		assertThat(baseBeforeFold.nodePredicateIndexOrNull()).isNotNull();
 
+		long refusalsBefore = store.memoryAccount().refusedCount();
 		store.memoryAccount().refuseKindForTest(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE);
 		// Each commit introduces a predicate the node did not have, so the projection genuinely has to be rewritten.
 		// Adding more objects under an existing predicate would take the no-change fast path, which shares the previous
@@ -430,9 +437,8 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 		LmdbAdjacencyPublishedState state = store.publishedStateForTest();
 		assertThat(state.base()).as("the fold-down must not have published a replacement").isSameAs(baseBeforeFold);
-		assertThat(state.overlays()).as("bounded overlay coalescing runs instead").isNotNull();
-		assertThat(state.overlays().generationCount())
-				.isLessThanOrEqualTo(store.options().maxDeltaGenerations());
+		assertThat(state.overlays()).as("committed overlays remain authoritative during retry backoff").isNotNull();
+		assertThat(store.memoryAccount().refusedCount()).isGreaterThan(refusalsBefore);
 		assertThat(store.maintenanceState()).isEqualTo(LmdbDirectAdjacencyStore.MaintenanceState.ACTIVE);
 
 		// No capability is silently lost: reads stay exact and the projection still serves the enumeration shape.
@@ -444,10 +450,30 @@ class LmdbDirectAdjacencyConsolidationTest {
 		// The refused half released everything it had taken; only the live projection remains charged.
 		assertThat(store.memoryAccount().chargedBytes(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE))
 				.isEqualTo(baseBeforeFold.nodePredicateIndex().nativeBytes());
+
+		store.memoryAccount().clearRefusalForTest();
+		// No new commit or explicit maintenance request: the delayed retry must finish the pending fold itself.
+		long committedRevision = tripleStore.getDataRevision();
+		assertThat(ApplierStepping.awaitCondition(() -> {
+			LmdbAdjacencyPublishedState current = store.publishedStateForTest();
+			return current.baseRevision() == committedRevision && current.overlays() == null;
+		}, 30, TimeUnit.SECONDS)).as("the refused fold retries automatically after headroom returns").isTrue();
+		store.awaitCompactionForTest();
+		LmdbInMemoryAdjacencyIndex retriedBase = store.publishedStateForTest().base();
+		assertThat(retriedBase).isNotSameAs(baseBeforeFold);
+		assertThat(retriedBase.nodePredicateIndexOrNull()).isNotNull();
+		try (LmdbAdjacencyReadView view = store.acquire(committedRevision)) {
+			assertThat(view.isExact()).isTrue();
+			assertThat(probe(view, S1, P1)).hasSize(1);
+			assertThat(probe(view, S1, -1)).hasSize(commits + 1);
+		}
+		assertThat(store.memoryAccount().chargedBytes(LmdbAdjacencyMemoryAccount.MemoryKind.NODE_PREDICATE_NATIVE))
+				.isEqualTo(retriedBase.nodePredicateIndex().nativeBytes());
 	}
 
 	@Test
 	void pagedConsolidationFoldsDeletesNewPredicatesAndContextExtensions() throws Exception {
+		store.eagerFoldingForTest(false);
 		long appendedPredicate = uri(50); // unsigned-before P1, but its new ordinal must append after P1
 		long addedObject = uri(2_000);
 		commitAdd(S1, P1, O_BASE);
@@ -507,6 +533,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void blockedDeltaCompactorDoesNotBlockCommitAndPreservesConcurrentAppend() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		LmdbInMemoryAdjacencyIndex originalBase = store.publishedStateForTest().base();
@@ -537,6 +564,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void partialMergePreservesTombstonesInferredRowsPredicatesAndContexts() throws Exception {
+		store.eagerFoldingForTest(false);
 		long inferredObject = uri(4_000);
 		long contextualObject = uri(4_001);
 		commitAdd(S1, P1, O_BASE);
@@ -571,6 +599,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void refusedDeltaMergeLeavesExactOverlayAndRetriesAfterHeadroomReturns() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		for (int i = 1; i <= 3; i++) {
@@ -598,7 +627,52 @@ class LmdbDirectAdjacencyConsolidationTest {
 	}
 
 	@Test
+	void copiedContextCatalogStaysLiveForSuffixAfterThePreviousBaseIsReleased() throws Exception {
+		store.eagerFoldingForTest(false);
+		commitAdd(S1, P1, O_BASE);
+		assertThat(store.buildNowForTest()).isTrue();
+		commitAdd(S1, P1, uri(1_001), G1, true);
+		store.pauseApplierForTest(false);
+		store.consolidateNowForTest();
+		LmdbAdjacencyPublishedState firstFold = store.publishedStateForTest();
+		LmdbAdjacencyArena copiedContextArena = firstFold.base().arenaCatalog().arena(1);
+		assertThat(firstFold.overlays()).isNull();
+		assertThat(firstFold.contextCatalog().ordinalForRaw(G1)).isEqualTo(1);
+
+		commitAdd(S1, P1, uri(1_002), G1, true);
+		store.pauseApplierForTest(false);
+		commitAdd(S1, P1, uri(1_003), G1, true);
+		store.pauseApplierForTest(false);
+		assertThat(store.publishedStateForTest().overlays().generationCount()).isEqualTo(2);
+
+		// No reader pins the previous base: only the retained suffix may own its copied context segments now.
+		store.consolidatePrefixNowForTest(1);
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		LmdbAdjacencyPublishedState secondFold = store.publishedStateForTest();
+		assertThat(secondFold.base()).isNotSameAs(firstFold.base());
+		assertThat(secondFold.baseRevision()).isEqualTo(tripleStore.getDataRevision() - 1);
+		assertThat(secondFold.overlays().generationCount()).isEqualTo(1);
+		assertThat(secondFold.contextCatalog().ordinalForRaw(G1)).isEqualTo(1);
+		assertThat(secondFold.contextCatalog().rawForOrdinal(1)).isEqualTo(G1);
+		assertThat(copiedContextArena.isClosed()).as("the suffix still owns the copied context arena").isFalse();
+		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(view.isExact()).isTrue();
+			assertThat(probe(view, S1, P1)).extracting(row -> row[3]).containsExactlyInAnyOrder(0L, G1, G1, G1);
+		}
+
+		store.consolidateNowForTest();
+		assertThat(LmdbAdjacencyArenaReaper.awaitIdleForTest(30, TimeUnit.SECONDS)).isTrue();
+		assertThat(copiedContextArena.isClosed()).as("the final fold releases the suffix's old context arena").isTrue();
+		assertThat(store.publishedStateForTest().overlays()).isNull();
+		try (LmdbAdjacencyReadView view = store.acquire(tripleStore.getDataRevision())) {
+			assertThat(view.isExact()).isTrue();
+			assertThat(probe(view, S1, P1)).extracting(row -> row[3]).containsExactlyInAnyOrder(0L, G1, G1, G1);
+		}
+	}
+
+	@Test
 	void pagedFoldPreservesAConcurrentAppendedSuffix() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		commitAdd(S1, P1, uri(1_001));
@@ -627,6 +701,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void pagedFoldRebasesAConcurrentSupernodeSuffixBeforeTheNextCommit() throws Exception {
+		store.eagerFoldingForTest(false);
 		int supernodeEdges = Math.toIntExact(store.options().supernodeEdges());
 		int baseEdges = Math.addExact(supernodeEdges, 1);
 		commitAdd(S1, P1, O_BASE);
@@ -677,6 +752,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void deltaMergeReencodesForeignPersistentSuffixAlongsideNewRows() throws Exception {
+		store.eagerFoldingForTest(false);
 		int supernodeEdges = Math.toIntExact(store.options().supernodeEdges());
 		int baseEdges = Math.addExact(supernodeEdges, 1);
 		commitAdd(S1, P1, O_BASE);
@@ -733,6 +809,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void rewriteAndOverlayRefusalKeepExactStateAndLaterRetrySucceeds() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		commitAdd(S1, P1, uri(1_001));
@@ -765,6 +842,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 
 	@Test
 	void pinnedViewRetainsItsVersionsAcrossConsolidationAndReleaseReclaims() throws Exception {
+		store.eagerFoldingForTest(false);
 		commitAdd(S1, P1, O_BASE);
 		assertThat(store.buildNowForTest()).isTrue();
 		commitAdd(S1, P1, uri(1001));
@@ -825,6 +903,7 @@ class LmdbDirectAdjacencyConsolidationTest {
 		assertThat(store.buildNowForTest()).isTrue();
 		commitAdd(S1, P1, uri(1001));
 		store.pauseApplierForTest(false);
+		store.awaitCompactionForTest();
 		LmdbInMemoryAdjacencyIndex originalBase = store.publishedStateForTest().base();
 
 		LmdbAdjacencyReadView held = store.acquire(tripleStore.getDataRevision());

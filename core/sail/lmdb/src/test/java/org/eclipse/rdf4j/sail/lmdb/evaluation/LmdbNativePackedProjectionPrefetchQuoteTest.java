@@ -334,6 +334,7 @@ class LmdbNativePackedProjectionPrefetchQuoteTest {
 			List<Long> subjects = new ArrayList<>();
 			long keyDirectoryReadsBeforeClose = 0L;
 			long exportsBeforeClose = 0L;
+			fixture.row.demand = step.inputDemand(NativeRowDemand.ALL);
 			try (NativeUnorderedInput input = step.openUnorderedInput(fixture.row)) {
 				while ((demand < 0L || subjects.size() < demand) && input.advance()) {
 					long subject = fixture.row.slots[0];
@@ -446,10 +447,11 @@ class LmdbNativePackedProjectionPrefetchQuoteTest {
 		}).when(source).newProbe();
 		doAnswer(invocation -> {
 			ParallelSource[] siblings = raw.openParallelSources(invocation.getArgument(0));
+			ParallelSource[] wrapped = new ParallelSource[siblings.length];
 			for (int i = 0; i < siblings.length; i++) {
-				siblings[i] = borrowedSource(siblings[i], reads, exports, keyDirectoryReads);
+				wrapped[i] = borrowedSource(siblings[i], reads, exports, keyDirectoryReads);
 			}
-			return siblings;
+			return wrapped;
 		}).when(source).openParallelSources(anyInt());
 		return source;
 	}

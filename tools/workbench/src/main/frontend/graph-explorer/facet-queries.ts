@@ -118,7 +118,7 @@ export function formatRangeValue(kind: "number" | "date", value: number) {
 
 export function generatedFacetQuery(
   selectedFacetValues: Map<string, Set<string>>,
-  options: { wikidata: boolean; ranges?: ReadonlyMap<string, QueryRange>; scope?: GraphScope; modes?: FacetModes },
+  options: { ranges?: ReadonlyMap<string, QueryRange>; scope?: GraphScope; modes?: FacetModes } = {},
 ) {
   const scope = options.scope ?? "default";
   // A filter set to "all" with several values (not a range): the node needs each value, so each is asked on its own.
@@ -140,9 +140,7 @@ export function generatedFacetQuery(
     }
     const relation =
       facetId === TYPE_FACET_ID
-        ? options.wikidata
-          ? "<http://www.wikidata.org/prop/direct/P31>"
-          : "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
+        ? "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
         : iriToken(facetId);
     if (facetId === TYPE_FACET_ID) {
       const untypedSelected = values.has(UNTYPED_IRI_TYPE.id);
@@ -152,18 +150,18 @@ export function generatedFacetQuery(
         .filter((value): value is string => Boolean(value));
       if (needsAll(facetId, values)) {
         // Every type: "No type" next to a type, or a type that cannot be written, leaves nothing to match.
-        const each = typedTokens.map((token, position) =>
-          `EXISTS { ${scoped(`?focus ${relation} ${token} .`, scope, `__facetType${index}_${position}`)} }`);
+        const each = typedTokens.map((token) =>
+          `EXISTS { ${scoped(`?focus ${relation} ${token} .`, scope)} }`);
         lines.push(`  FILTER(${untypedSelected || typedTokens.length !== values.size ? "false" : each.join(" && ")})`);
         index += 1;
         return;
       }
       const typedVariable = `?facetTypeValue${index}`;
       const typedMatch = typedTokens.length
-        ? `EXISTS { ${scoped(`?focus ${relation} ${typedVariable} .`, scope, `__facetType${index}`)} VALUES ${typedVariable} { ${typedTokens.join(" ")} } }`
+        ? `EXISTS { ${scoped(`?focus ${relation} ${typedVariable} .`, scope)} VALUES ${typedVariable} { ${typedTokens.join(" ")} } }`
         : "false";
       const untypedMatch = untypedSelected
-        ? `isIRI(?focus) && NOT EXISTS { ${scoped(`?focus ${relation} ?anyType .`, scope, `__facetUntyped${index}`)} }`
+        ? `isIRI(?focus) && NOT EXISTS { ${scoped(`?focus ${relation} ?anyType .`, scope)} }`
         : "false";
       lines.push(`  FILTER(${untypedMatch} || ${typedMatch})`);
       index += 1;
@@ -173,7 +171,7 @@ export function generatedFacetQuery(
       // One statement per value, each in its own graph; merged values become what they stand for.
       [...values].forEach((value, position) => {
         const each = `?facetValue${index}_${position}`;
-        const statement = (object: string) => `  ${scoped(`?focus ${relation} ${object} .`, scope, `__facet${index}_${position}`)}`;
+        const statement = (object: string) => `  ${scoped(`?focus ${relation} ${object} .`, scope)}`;
         if (value === BLANK_VALUE_ID) lines.push(statement(each), `  FILTER(isBlank(${each}))`);
         else if (value === LONG_LITERAL_VALUE_ID)
           lines.push(statement(each), `  FILTER(isLiteral(${each}) && STRLEN(STR(${each})) > ${LONG_LITERAL_LENGTH})`);
@@ -186,7 +184,7 @@ export function generatedFacetQuery(
       return;
     }
     const variable = `?facetValue${index}`;
-    lines.push(`  ${scoped(`?focus ${relation} ${variable} .`, scope, `__facet${index}`)}`);
+    lines.push(`  ${scoped(`?focus ${relation} ${variable} .`, scope)}`);
     const range = options.ranges?.get(facetId);
     const rangeFilter = range ? rangeSparqlFilter(variable, range) : null;
     if (rangeFilter) {
@@ -204,7 +202,7 @@ export function generatedFacetQuery(
   // statement first, then applies every facet to the same endpoint, preserving OR within and AND across facets.
   const branch = (endpoint: "source" | "target") => [
     "  {",
-    `    ${scoped("?source ?predicate ?target .", scope, `__facetStatement_${endpoint}`)}`,
+    `    ${scoped("?source ?predicate ?target .", scope)}`,
     `    BIND(?${endpoint} AS ?focus)`,
     ...lines.map((line) => `  ${line}`),
     "  }",

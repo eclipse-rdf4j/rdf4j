@@ -46,6 +46,7 @@ final class NativeResultReplay implements AutoCloseable {
 	private final NativeCancellationToken cancellation;
 	private final KernelRuntime.AggregateMemory memory;
 	private final long maxBytes;
+	private final boolean allowSpill;
 	private NativeSpillValueCodec writerCodec;
 	private CompactSpillScope blankNodeOrigins;
 	/** Dictionary authority for spilling store-backed terms as IDs; null keeps the exact lexical codec only. */
@@ -74,6 +75,18 @@ final class NativeResultReplay implements AutoCloseable {
 	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
 			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
 			boolean retainContext) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, true);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean allowSpill) {
+		this(schema, context, cancellation, ledger, maxBytes, retainContext, allowSpill, false);
+	}
+
+	NativeResultReplay(NativeResultRow.Schema schema, NativeExecutionContext context,
+			NativeCancellationToken cancellation, LmdbQueryMemoryManager.QueryLedger ledger, long maxBytes,
+			boolean retainContext, boolean allowSpill, boolean completedResult) {
 		if (maxBytes < WORKSPACE_BYTES) {
 			throw new IllegalArgumentException(
 					"Result replay budget must include " + WORKSPACE_BYTES + " bytes of workspace");
@@ -82,11 +95,16 @@ final class NativeResultReplay implements AutoCloseable {
 		this.context = context;
 		this.cancellation = cancellation;
 		this.maxBytes = maxBytes;
+		this.allowSpill = allowSpill;
 		this.lease = context == null || !retainContext ? null : context.retainLease();
-		this.memory = KernelRuntime.AggregateMemory.forLedger(ledger);
+		this.memory = completedResult ? KernelRuntime.AggregateMemory.forCompletedResult(ledger)
+				: KernelRuntime.AggregateMemory.forLedger(ledger);
 		if (!memory.tryReserve(OWNER_BYTES)) {
 			if (lease != null) {
 				lease.close();
+			}
+			if (!allowSpill || completedResult) {
+				throw new KernelRuntime.AllocationDeniedException();
 			}
 			throw new QueryEvaluationException("Result replay owner refused by query memory ledger");
 		}
@@ -125,19 +143,22 @@ final class NativeResultReplay implements AutoCloseable {
 			cancellation.poll(appendTick);
 			LmdbNativeProbeDeadline.poll(appendTick++);
 			checkSchema(row);
-			if (path == null) {
+			if (path != null) {
+				write(row);
+			} else {
 				long retained = retainedBytes(row);
-				// Keep room for the writer while resident rows are still being encoded. The runway belongs to the
-				// operator's bound but is charged to the shared ledger only if a spill actually opens.
-				if (retained <= maxBytes - OWNER_BYTES - WRITER_BYTES - residentBytes && memory.tryReserve(retained)) {
+				// Reserve the writer's runway in the local bound without claiming ledger bytes until needed.
+				long writerBytes = allowSpill ? WRITER_BYTES : 0L;
+				if (retained <= maxBytes - OWNER_BYTES - writerBytes - residentBytes && memory.tryReserve(retained)) {
 					resident.add(row);
 					residentBytes += retained;
 				} else {
+					if (!allowSpill) {
+						throw new KernelRuntime.AllocationDeniedException();
+					}
 					ensureSpill();
 					write(row);
 				}
-			} else {
-				write(row);
 			}
 			cancellation.check();
 			LmdbNativeProbeDeadline.poll(0);

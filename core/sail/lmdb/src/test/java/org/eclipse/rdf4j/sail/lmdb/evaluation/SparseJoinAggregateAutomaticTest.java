@@ -13,6 +13,7 @@ package org.eclipse.rdf4j.sail.lmdb.evaluation;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -23,8 +24,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.query.explanation.Explanation;
@@ -43,6 +42,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Exercise normal planner choice through SPARQL, with all competing execution strategies left available. */
 @ResourceLock(Resources.SYSTEM_PROPERTIES)
@@ -145,22 +147,26 @@ class SparseJoinAggregateAutomaticTest {
 				assertEquals(ENDPOINTS * (ENDPOINTS - 1) / 2, groups);
 				assertTrue(hasSparsePath(paths),
 						() -> "Expected automatic projected sparse execution, observed " + paths);
-				assertTrue(quotes.stream()
-						.anyMatch(value -> value.contains(
-								"\"strategy\":\"sparseJoinAggregate\",\"physicalFeaturesKnown\":true")),
-						() -> "Expected a complete physical quote for the executed sparse recipe: " + quotes);
-				String sparseQuote = quotes.stream()
-						.filter(value -> value.contains(
-								"\"strategy\":\"sparseJoinAggregate\",\"physicalFeaturesKnown\":true"))
-						.findFirst()
-						.orElseThrow();
-				Matcher probe = Pattern.compile("\\\"HASH_PROBE\\\":\\{[^}]*\\\"high\\\":([^}]+)\\}")
-						.matcher(sparseQuote);
-				assertTrue(probe.find(), sparseQuote);
-				assertTrue(Double.parseDouble(probe.group(1)) >= 2D * JOIN_KEYS * ENDPOINTS * ENDPOINTS * ENDPOINTS,
-						() -> "Hash probe bound must cover collisions: " + sparseQuote);
-				assertTrue(sparseQuote.matches("(?s).*\\\"OUTPUT_MATERIALIZATION\\\":\\{[^}]*\\\"high\\\":null\\}.*"),
-						() -> "Replay bytes remain unbounded without a term-width proof: " + sparseQuote);
+				var mapper = JsonMapper.builder().build();
+				JsonNode sparseQuote = null;
+				for (String encoded : quotes) {
+					for (JsonNode quote : mapper.readTree(encoded)) {
+						if ("sparseJoinAggregate".equals(quote.path("strategy").asString())
+								&& quote.path("physicalFeaturesKnown").asBoolean()) {
+							sparseQuote = quote;
+							break;
+						}
+					}
+					if (sparseQuote != null) {
+						break;
+					}
+				}
+				assertNotNull(sparseQuote, () -> "Expected a complete physical quote for the executed sparse recipe");
+				JsonNode probe = sparseQuote.path("total").path("HASH_PROBE").path("high");
+				assertTrue(probe.isNumber() && probe.asDouble() >= 2D * JOIN_KEYS * ENDPOINTS * ENDPOINTS * ENDPOINTS,
+						"Hash probe bound must cover collisions: " + sparseQuote);
+				assertTrue(sparseQuote.path("total").path("OUTPUT_MATERIALIZATION").path("high").isNull(),
+						"Replay bytes remain unbounded without a term-width proof: " + sparseQuote);
 			}
 		} finally {
 			repository.shutDown();

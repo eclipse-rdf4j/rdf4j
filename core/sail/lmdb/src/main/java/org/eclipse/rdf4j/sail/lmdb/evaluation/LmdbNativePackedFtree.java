@@ -43,6 +43,7 @@ import org.eclipse.rdf4j.sail.lmdb.LmdbQueryMemoryManager;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.NativeLmdbQuerySource.RunView.ContextSpan;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelCancelledException;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelQueryCancelledException;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.PackedFtreeContext;
 import org.eclipse.rdf4j.sail.lmdb.factor.BorrowedFactorBatch;
 import org.eclipse.rdf4j.sail.lmdb.factor.FactorEnvironment;
@@ -297,7 +298,8 @@ final class LmdbNativePackedFtree {
 		for (AggregateSpec spec : aggregates)
 			if (spec.reducer.spillEncoding == NativeReducerCapabilities.SpillEncoding.OPAQUE)
 				return null;
-		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row);
+		LmdbNativePackedMorsels.Capacity capacity = LmdbNativePackedMorsels.quoteCapacity(input, row, groups,
+				aggregates);
 		if (capacity == null)
 			return null;
 		LmdbNativeCostQuote serial = input instanceof MultiJoinPlan multi && !LmdbNativeFactorAlgebra.candidate(input)
@@ -309,7 +311,7 @@ final class LmdbNativePackedFtree {
 										LmdbNativeWork.rowsOut(input, row, row.boundMask()), row)),
 						groups.length == 0 ? 1D : Double.NaN);
 		LmdbNativeCostQuote quote = parallelQuote(serial, input, row, capacity, groups,
-				LmdbNativePackedMorsels.usesSharedAggregateStore(aggregates));
+				LmdbNativePackedMorsels.usesSharedAggregateStore(row, groups, aggregates));
 		return new LmdbNativeStrategyProposal<>(
 				() -> tryParallelAggregate(input, row, groups, aggregates, owner, explainTarget,
 						capacity.reservation(), AGGREGATE_PARALLEL),
@@ -334,8 +336,7 @@ final class LmdbNativePackedFtree {
 		}
 		LmdbNativeCostVector streaming = serial.streaming().scale(factor);
 		if (sharedAggregateStore) {
-			// DISTINCT and non-COUNT reducers serialize every update on one typed store. Only their input
-			// traversal earns parallel throughput credit, and no worker-local partial tables need merging.
+			// The shared reducer owns each group update while workers produce weighted deltas or ordered inputs.
 			LmdbNativeCostVector.Builder phases = LmdbNativeCostVector.builder();
 			for (LmdbNativeCostVector.Feature feature : LmdbNativeCostVector.Feature.values()) {
 				LmdbNativeCostVector phase = feature == LmdbNativeCostVector.Feature.GROUP_UPDATE
@@ -7491,7 +7492,7 @@ final class LmdbNativePackedFtree {
 							.reserve(128L + 24L * plan.nodes.length, null)
 					: null;
 			if (orderedOccurrences && replayMemory == null) {
-				throw new QueryEvaluationException("Query memory limit cannot retain ordered packed cursor state");
+				throw new KernelRuntime.AllocationDeniedException();
 			}
 			try {
 				this.nodeRepeats = orderedOccurrences ? new long[plan.nodes.length] : null;

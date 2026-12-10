@@ -89,6 +89,12 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 	}
 
 	@Override
+	@InternalUseOnly
+	protected boolean usesStandardGraphBodyEvaluation() {
+		return true;
+	}
+
+	@Override
 	protected boolean usesStandardGroupMemberCallbacks() {
 		return true;
 	}
@@ -293,6 +299,11 @@ final class LmdbEvaluationStrategy extends DefaultEvaluationStrategy {
 
 	@Override
 	protected QueryEvaluationStep prepare(Group node, QueryEvaluationContext context) {
+		QueryEvaluationStep scalar = LmdbStatementCount.prepare(node, context, tripleSource,
+				() -> super.prepare(node, context));
+		if (scalar != null) {
+			return scalar;
+		}
 		QueryEvaluationStep indexed = LmdbIndexedDistinctCount.prepare(node, context, tripleSource,
 				() -> super.prepare(node, context));
 		return indexed == null ? super.prepare(node, context) : indexed;

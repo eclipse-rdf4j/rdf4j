@@ -15,6 +15,7 @@ import java.io.Serializable;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -418,8 +419,17 @@ public interface ValueStoreRevision {
 		}
 
 		static final class TrackedValues {
+			private static final WeakReference<?>[] NO_REFERENCES = new WeakReference<?>[0];
+
 			private final ReferenceQueue<LmdbValue> collectedValues = new ReferenceQueue<>();
 			private final Set<ValueReference> values = new HashSet<>();
+			/**
+			 * Values registered through {@link #addOnce(LmdbValue)}. Their caller registers each value once, so they
+			 * need neither an identity lookup nor a reference queue: collected entries are dropped when the array is
+			 * full.
+			 */
+			private WeakReference<?>[] once = NO_REFERENCES;
+			private int onceSize;
 			private boolean frozen;
 			private Thread materializationThread;
 
@@ -429,6 +439,48 @@ public interface ValueStoreRevision {
 				}
 				removeCollectedValues();
 				values.add(new ValueReference(value, collectedValues));
+			}
+
+			/**
+			 * Registers a value that the caller registers at most once, for example because it marks the value as
+			 * registered. A value registered twice after all is only materialized twice, which is harmless.
+			 */
+			synchronized void addOnce(LmdbValue value) {
+				if (frozen && Thread.currentThread() != materializationThread) {
+					throw new SailException("ValueStore is closed; retry the read operation");
+				}
+				if (onceSize == once.length) {
+					compactOnce();
+				}
+				once[onceSize++] = new WeakReference<>(value);
+			}
+
+			/** Drops collected entries; grows only while more than half of the entries are still alive. */
+			private void compactOnce() {
+				int live = 0;
+				for (int i = 0; i < onceSize; i++) {
+					WeakReference<?> reference = once[i];
+					if (!reference.refersTo(null)) {
+						once[live++] = reference;
+					}
+				}
+				Arrays.fill(once, live, onceSize, null);
+				onceSize = live;
+				if (live > once.length / 2 || once.length == 0) {
+					once = Arrays.copyOf(once, Math.max(64, once.length * 2));
+				}
+			}
+
+			/** The number of live registrations; a diagnostic for tests. */
+			synchronized int registrations() {
+				removeCollectedValues();
+				int live = values.size();
+				for (int i = 0; i < onceSize; i++) {
+					if (!once[i].refersTo(null)) {
+						live++;
+					}
+				}
+				return live;
 			}
 
 			synchronized void freezeForMaterialization() {
@@ -446,7 +498,7 @@ public interface ValueStoreRevision {
 
 			synchronized List<LmdbValue> drainLiveValues() {
 				removeCollectedValues();
-				List<LmdbValue> liveValues = new ArrayList<>(values.size());
+				List<LmdbValue> liveValues = new ArrayList<>(values.size() + onceSize);
 				for (ValueReference reference : values) {
 					LmdbValue value = reference.get();
 					if (value != null) {
@@ -454,14 +506,27 @@ public interface ValueStoreRevision {
 					}
 				}
 				values.clear();
+				for (int i = 0; i < onceSize; i++) {
+					LmdbValue value = (LmdbValue) once[i].get();
+					if (value != null) {
+						liveValues.add(value);
+					}
+				}
+				clearOnce();
 				return liveValues;
 			}
 
 			synchronized void clear() {
 				values.clear();
+				clearOnce();
 				while (collectedValues.poll() != null) {
 					// drain queue
 				}
+			}
+
+			private void clearOnce() {
+				once = NO_REFERENCES;
+				onceSize = 0;
 			}
 
 			private void removeCollectedValues() {

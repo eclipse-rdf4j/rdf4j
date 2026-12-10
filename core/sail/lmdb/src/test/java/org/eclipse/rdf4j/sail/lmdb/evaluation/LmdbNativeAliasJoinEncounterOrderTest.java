@@ -33,6 +33,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.assertj.core.api.SoftAssertions;
+import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
@@ -745,13 +746,7 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 					@Override
 					public boolean next() {
 						if (!row.encounterOrderRequired) {
-							throw switch (reason) {
-							case FLOATING_SUM_OR_AVG -> EncounterOrderFallback.floatingSumOrAvg();
-							case NUMERIC_INPUT_VALIDATION -> EncounterOrderFallback.numericInputValidation();
-							case DISTINCT_TERM_EXTREMA_TIE -> EncounterOrderFallback.distinctTermExtremaTie();
-							case GROUP_CONCAT_ORDER -> EncounterOrderFallback.groupConcatOrder();
-							case CUSTOM_AGGREGATE_ORDER -> EncounterOrderFallback.customAggregateOrder();
-							};
+							throw EncounterOrderFallback.replay(reason);
 						}
 						boolean result = !emitted;
 						emitted = true;
@@ -775,13 +770,31 @@ class LmdbNativeAliasJoinEncounterOrderTest {
 	}
 
 	private static NativeResultCursor fullValueFallbackCursor(NativeLmdbQuerySource source, SlotPlan input) {
-		NativeSlotLayout layout = new NativeSlotLayout(Map.of(), null);
+		NativeSlotLayout layout = new NativeSlotLayout(Map.of("value", 0), null);
 		layout.freeze(List.of());
 		AggregateSpec[] aggregates = { AggregateSpec.star("count") };
 		QueryEvaluationContext context = new QueryEvaluationContext.Minimal((Dataset) null);
 		NativeGroupStep full = new NativeGroupStep(source, input, layout, new int[0], aggregates, false,
 				null, null, context, Set.of(), null, null, false, false, null, 0L, null, null);
-		NativeGroupStep owner = new NativeGroupStep(source, SingletonPlan.INSTANCE, layout, new int[0], aggregates,
+		NativeResultStep physicalChild = new NativeResultStep() {
+			@Override
+			public boolean requiresPhysicalResults() {
+				return true;
+			}
+
+			@Override
+			public NativeResultCursor evaluateNative(BindingSet bindings) {
+				throw new AssertionError("The forced full-value candidate must use its own input");
+			}
+
+			@Override
+			public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+				throw new AssertionError("The forced full-value candidate must use its own input");
+			}
+		};
+		SlotPlan physicalInput = new NativeSubqueryPlan(physicalChild, new int[] { 0 }, new String[] { "value" },
+				new int[0], new String[0]);
+		NativeGroupStep owner = new NativeGroupStep(source, physicalInput, layout, new int[0], aggregates,
 				false, null, null, context, Set.of(), null, null, false, false, null, 0L, null, null);
 		owner.fullValueCompiler = () -> full;
 		NativeGroupIteration iteration = new NativeGroupIteration(source, owner.arg, layout, new int[0], aggregates,

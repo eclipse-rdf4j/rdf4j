@@ -211,6 +211,14 @@ public final class AdjacencyEngagementTestAccess {
 		}
 	}
 
+	/** Keeps published overlays available to tests that exercise their query fallback. */
+	public static void eagerFolding(LmdbStore store, boolean enabled) {
+		LmdbDirectAdjacencyStore adjacency = adjacency(store);
+		if (adjacency != null) {
+			adjacency.eagerFoldingForTest(enabled);
+		}
+	}
+
 	private static LmdbDirectAdjacencyStore adjacency(LmdbStore store) {
 		LmdbSailStore backing = store.getBackingStore();
 		return backing == null ? null : backing.directAdjacencyStore();

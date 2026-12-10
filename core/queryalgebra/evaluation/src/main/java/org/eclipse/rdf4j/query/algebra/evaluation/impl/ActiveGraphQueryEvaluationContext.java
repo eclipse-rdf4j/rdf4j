@@ -38,10 +38,24 @@ public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationC
 
 	private final QueryEvaluationContext delegate;
 	private final ActiveGraph activeGraph;
+	private final GraphCatalog graphCatalog;
 
 	public ActiveGraphQueryEvaluationContext(QueryEvaluationContext delegate, ActiveGraph activeGraph) {
+		this(delegate, activeGraph, delegate.getGraphCatalog());
+	}
+
+	@InternalUseOnly
+	public ActiveGraphQueryEvaluationContext(QueryEvaluationContext delegate, ActiveGraph activeGraph,
+			GraphCatalog graphCatalog) {
 		this.delegate = Objects.requireNonNull(delegate, "delegate");
 		this.activeGraph = Objects.requireNonNull(activeGraph, "activeGraph");
+		this.graphCatalog = graphCatalog;
+	}
+
+	@Override
+	@InternalUseOnly
+	public GraphCatalog getGraphCatalog() {
+		return graphCatalog;
 	}
 
 	@Override
@@ -92,6 +106,12 @@ public final class ActiveGraphQueryEvaluationContext implements QueryEvaluationC
 	@Override
 	public boolean allowsDirectVariableReads() {
 		return delegate.allowsDirectVariableReads();
+	}
+
+	@Override
+	@InternalUseOnly
+	public boolean allowsGraphBodySpeculation() {
+		return delegate.allowsGraphBodySpeculation();
 	}
 
 	@Override

@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -123,6 +124,46 @@ public class ListBindingSetTest extends BindingSetTest<ListBindingSet> {
 		assertEquals(first.hashCode(), same.hashCode());
 		assertNotEquals(first, different);
 		assertNotEquals(first, new ListBindingSet(List.of("first"), (Value) null));
+	}
+
+	@Test
+	void immutableCopyReadsOrdinaryColumnsPositionally() {
+		var searches = new AtomicInteger();
+		var names = new ArrayList<String>(List.of("x", "undef", "y")) {
+			@Override
+			public int indexOf(Object name) {
+				searches.incrementAndGet();
+				return super.indexOf(name);
+			}
+		};
+		var values = Arrays.<Value>asList(RDF.FIRST, null, RDF.REST);
+		var original = new ListBindingSet(names, values);
+		var copy = ListBindingSet.immutableCopyOf(original);
+		values.set(0, RDF.TYPE);
+		assertEquals(List.of("x", "undef", "y"), List.copyOf(copy.getBindingNames()));
+		assertEquals(RDF.FIRST, copy.getValue("x"));
+		assertNull(copy.getValue("undef"));
+		assertEquals(RDF.REST, copy.getValue("y"));
+		assertEquals(0, searches.get());
+	}
+
+	@Test
+	void immutableCopyPreservesThePublicHeaderAndOverriddenValues() {
+		var original = new ListBindingSet(List.of("x", "x", "y"), RDF.BAG, RDF.ALT, RDF.LIST);
+		original.getBindingNames().remove("y");
+		original.getBindingNames().add("extra");
+		var copy = ListBindingSet.immutableCopyOf(original);
+		assertEquals(List.of("x", "extra"), List.copyOf(copy.getBindingNames()));
+		assertEquals(RDF.BAG, copy.getValue("x"));
+		assertEquals(1, copy.size());
+
+		var subclass = new ListBindingSet(List.of("x"), RDF.BAG) {
+			@Override
+			public Value getValue(String name) {
+				return RDF.REST;
+			}
+		};
+		assertEquals(RDF.REST, ListBindingSet.immutableCopyOf(subclass).getValue("x"));
 	}
 
 	private static ListBindingSet explicitNull(String name) {

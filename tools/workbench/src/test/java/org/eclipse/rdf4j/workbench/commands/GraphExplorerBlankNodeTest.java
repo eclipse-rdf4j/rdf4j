@@ -67,7 +67,7 @@ class GraphExplorerBlankNodeTest {
 		List<Map<String, Object>> requests = new ArrayList<>();
 		for (String raw : List.of("alice", "", "_:alice", "a b>\\u0041", "a🙂日本\t\n\r\"{}|^`",
 				"only-outgoing", "iri:urn:anchor")) {
-			for (String scope : List.of("default", "all", "urn:named", "<_:graph>")) {
+			for (String scope : List.of("default", "urn:named", "<_:graph>")) {
 				requests.add(
 						Map.of("raw", raw, "scope", scope, "graph", Map.of("nodes", List.of(), "edges", List.of())));
 			}
@@ -83,7 +83,7 @@ class GraphExplorerBlankNodeTest {
 	@Test
 	void generatedResourceQueriesSupportStoredBlankIdentifiers() throws Exception {
 		for (String raw : List.of("alice", "", "_:alice", "a b>\\u0041", "a🙂日本\t\n\r\"{}|^`")) {
-			for (String scope : List.of("default", "all", "urn:named", "<_:graph>")) {
+			for (String scope : List.of("default", "urn:named", "<_:graph>")) {
 				SailRepository repository = new SailRepository(new MemoryStore());
 				repository.init();
 				try (RepositoryConnection connection = repository.getConnection()) {
@@ -142,7 +142,7 @@ class GraphExplorerBlankNodeTest {
 
 	@Test
 	void labelSearchFindsStoredBlankResourcesInEveryScope() throws Exception {
-		for (String scope : List.of("default", "all", "urn:named", "<_:graph>")) {
+		for (String scope : List.of("default", "urn:named", "<_:graph>")) {
 			SailRepository repository = new SailRepository(new MemoryStore());
 			repository.init();
 			try (RepositoryConnection connection = repository.getConnection()) {
@@ -159,7 +159,7 @@ class GraphExplorerBlankNodeTest {
 
 	@Test
 	void fixedReferenceSearchFindsStoredNodesWithOnlyIncomingStatements() throws Exception {
-		for (String scope : List.of("default", "all", "urn:named", "<_:graph>")) {
+		for (String scope : List.of("default", "urn:named", "<_:graph>")) {
 			SailRepository repository = new SailRepository(new MemoryStore());
 			repository.init();
 			try (RepositoryConnection connection = repository.getConnection()) {
@@ -168,13 +168,9 @@ class GraphExplorerBlankNodeTest {
 				BNode node = vf.createBNode("alice");
 				connection.add(vf.createIRI("urn:incoming"), vf.createIRI("urn:p"), node, contexts);
 				assertThat(rows(connection, generated("alice", scope), "seed")).hasSize(1);
-				connection.add(node, vf.createIRI("urn:p"), vf.createIRI("urn:outgoing"),
-						scope.equals("all") ? new Resource[0] : contexts);
+				connection.add(node, vf.createIRI("urn:p"), vf.createIRI("urn:outgoing"), contexts);
 				assertThat(rows(connection, generated("alice", scope), "seed")).hasSize(2);
 				connection.add(node, vf.createIRI("urn:p"), node, contexts);
-				if (scope.equals("all")) {
-					connection.add(node, vf.createIRI("urn:p"), node);
-				}
 				assertThat(rows(connection, generated("alice", scope), "seed")).hasSize(3);
 				connection.add(vf.createBNode("only-outgoing"), vf.createIRI("urn:p"), vf.createIRI("urn:object"),
 						contexts);
@@ -238,7 +234,7 @@ class GraphExplorerBlankNodeTest {
 						"urn:p _:out-1", "urn:r _:in-1"),
 				Set.of("out-1", "out-2", "in-1"), List.of("urn:s _:out-new", "urn:q urn:named-new", "urn:t _:in-new",
 						"urn:p _:out-1", "urn:p _:out-2", "urn:r _:in-1"));
-		for (String scope : List.of("default", "all", "urn:named", "<_:graph>")) {
+		for (String scope : List.of("default", "urn:named", "<_:graph>")) {
 			for (Map.Entry<Set<String>, List<String>> variant : variants.entrySet()) {
 				assertThat(repeatedExpansion(scope, variant.getKey()))
 						.as("scope %s, certified neighbours %s", scope, variant.getKey())

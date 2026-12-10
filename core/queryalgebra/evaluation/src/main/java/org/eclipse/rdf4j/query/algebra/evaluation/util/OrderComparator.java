@@ -54,6 +54,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 	private final static Logger logger = LoggerFactory.getLogger(OrderComparator.class);
 
 	private final ValueComparator cmp;
+	private final Order order;
 
 	private final Comparator<BindingSet> bindingContentsComparator;
 
@@ -75,6 +76,7 @@ public class OrderComparator implements Comparator<BindingSet> {
 	public OrderComparator(EvaluationStrategy strategy, Order order, ValueComparator cmp,
 			QueryEvaluationContext context, boolean snapshotExpressionRows) {
 		this.cmp = cmp;
+		this.order = order;
 		this.orderKeyEvaluators = new QueryValueEvaluationStep[order.getElements().size()];
 		this.ascending = new boolean[orderKeyEvaluators.length];
 		this.bindingContentsComparator = precompileComparator(strategy, order, context);
@@ -202,6 +204,13 @@ public class OrderComparator implements Comparator<BindingSet> {
 	@InternalUseOnly
 	public boolean requiresKeyCapture() {
 		return requiresKeyCapture;
+	}
+
+	/** Checks the value ordering of the prepared sort, including its tie policy. */
+	@InternalUseOnly
+	public boolean hasSameKeyOrdering(Order order, QueryEvaluationContext context, Comparator<Value> comparator) {
+		return getClass() == OrderComparator.class && this.order == order && this.context == context
+				&& cmp.hasSameOrdering(comparator);
 	}
 
 	@InternalUseOnly

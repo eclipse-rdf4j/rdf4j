@@ -16,6 +16,7 @@ import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.function.Predicate;
 
+import org.eclipse.rdf4j.query.algebra.Compare;
 import org.eclipse.rdf4j.query.algebra.Datatype;
 import org.eclipse.rdf4j.query.algebra.Exists;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
@@ -75,7 +76,33 @@ final class NativeScalarCosts {
 		return total;
 	}
 
+	/** Typed leaf work can be composed without copying the algebra of a boolean subtree. */
+	record ScalarWork(double operators, long decodedSlots, boolean variableWork) {
+		ScalarWork booleanCombination(ScalarWork right) {
+			return new ScalarWork(1D + operators + right.operators, decodedSlots | right.decodedSlots,
+					variableWork || right.variableWork);
+		}
+
+		LmdbNativeCostVector features() {
+			int decodes = Long.bitCount(decodedSlots);
+			// Operand evaluation and short-circuiting can avoid any particular scalar operation.
+			return LmdbNativeCostVector.builder()
+					.add(Feature.INTERPRETED_ROW, 0D, operators,
+							variableWork ? LmdbNativeCostQuote.UNBOUNDED_COUNT : operators)
+					.add(Feature.DECODED_ROW, 0D, decodes, decodes)
+					.build();
+		}
+	}
+
+	static ScalarWork filterWork(NativeScalarPlan scalar) {
+		return scalar == null ? null : analyze(scalar, true);
+	}
+
 	static LmdbNativeCostVector expression(NativeScalarPlan scalar) {
+		return analyze(scalar, false).features();
+	}
+
+	private static ScalarWork analyze(NativeScalarPlan scalar, boolean semanticCompareCanEscape) {
 		class Operations extends AbstractQueryModelVisitor<RuntimeException> {
 			double operators;
 			long decodedSlots;
@@ -90,6 +117,10 @@ final class NativeScalarCosts {
 				boolean lexical = node instanceof Str || node instanceof FunctionCall || node instanceof Regex
 						|| node instanceof IRIFunction || node instanceof Datatype || node instanceof Lang
 						|| node instanceof Label || node instanceof LocalName || node instanceof Namespace;
+				if (semanticCompareCanEscape && node instanceof Compare) {
+					// An inline comparison can escape to variable-width numeric or RDF term comparison.
+					variableWork = true;
+				}
 				if (lexical) {
 					// The AST supplies dispatch counts, not string lengths, normalization passes, or arbitrary
 					// extension-function work. Keep those costs unbounded instead of inventing a character price.
@@ -117,12 +148,7 @@ final class NativeScalarCosts {
 		}
 		Operations operations = new Operations();
 		scalar.expression().visit(operations);
-		return LmdbNativeCostVector.builder()
-				.add(Feature.INTERPRETED_ROW, 0D, operations.operators,
-						operations.variableWork ? LmdbNativeCostQuote.UNBOUNDED_COUNT : operations.operators)
-				.add(Feature.DECODED_ROW, 0D, Long.bitCount(operations.decodedSlots),
-						Long.bitCount(operations.decodedSlots))
-				.build();
+		return new ScalarWork(operations.operators, operations.decodedSlots, operations.variableWork);
 	}
 
 	/** EXISTS owns a tuple producer whose access work is not described by a scalar expression alone. */

@@ -65,6 +65,7 @@ final class LmdbNativeDispatchLoop<C, T> {
 	private boolean eager;
 	private boolean handlesBudgetRefusals;
 	private boolean retriesBudgetRefusals;
+	private boolean retriesParallelGroupMemoryRefusals;
 
 	LmdbNativeDispatchLoop(LmdbNativeDecisionPoint point, List<? extends LmdbNativeStrategy<C, T>> strategies,
 			TupleExpr explainTarget) {
@@ -92,9 +93,12 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return this;
 	}
 
+	LmdbNativeDispatchLoop<C, T> demand(NativeRowDemand demand, boolean distinctConsumer) {
+		return slice(demand.rows(), distinctConsumer);
+	}
+
 	private LmdbNativeCostVector consumedQuote(LmdbNativeCandidate<?> candidate) {
-		LmdbNativeCostQuote quote = candidate.quote();
-		return quote.forSlice(LmdbNativeSelector.consumableRows(quote, sliceRows, distinctConsumer));
+		return candidate.consumed(sliceRows, distinctConsumer);
 	}
 
 	/** The strategy the request forces, or null. */
@@ -137,17 +141,30 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return this;
 	}
 
+	/** Allows replay of an admitted GROUP parallel plan through its serial counterpart after memory refusal. */
+	LmdbNativeDispatchLoop<C, T> parallelGroupMemoryRefusals(boolean retry) {
+		this.retriesParallelGroupMemoryRefusals = retry;
+		return this;
+	}
+
 	private LmdbNativeSelector.Ranking rank(List<LmdbNativeCandidate<T>> candidates) {
-		return LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, advice);
+		return point == LmdbNativeDecisionPoint.GROUP_PHYSICAL
+				? LmdbNativeSelector.rankPhysicalGroup(candidates, prior, sliceRows, distinctConsumer, fullRunAdvice())
+				: LmdbNativeSelector.rank(candidates, prior, sliceRows, distinctConsumer, fullRunAdvice());
+	}
+
+	private LmdbNativeAdvisoryLearner.Scope fullRunAdvice() {
+		return sliceRows < 0D ? advice : null;
 	}
 
 	/** Starts this run's observation, reporting at once when opening was the whole run. */
 	private LmdbNativeCostObservation observation(LmdbNativeCandidate<T> chosen, double quotedExpected,
 			long openStarted) {
-		if (advice == null) {
+		LmdbNativeAdvisoryLearner.Scope scope = fullRunAdvice();
+		if (scope == null) {
 			return null;
 		}
-		LmdbNativeCostObservation observation = advice.observation(chosen.id(), chosen.quote(), quotedExpected);
+		LmdbNativeCostObservation observation = scope.observation(chosen.id(), chosen.quote(), quotedExpected);
 		observation.opened(System.nanoTime() - openStarted);
 		if (eager) {
 			observation.completed();
@@ -256,23 +273,33 @@ final class LmdbNativeDispatchLoop<C, T> {
 		}
 
 		LmdbNativeDecisionRecord record(LmdbNativeSelector.Ranking ranking, String mode) {
+			return record(candidates, ranking, mode);
+		}
+
+		LmdbNativeDecisionRecord record(List<LmdbNativeCandidate<T>> choices, LmdbNativeSelector.Ranking ranking,
+				String mode) {
 			List<LmdbNativeDecisionRecord.Entry> entries = new ArrayList<>();
 			int winner = -1;
-			for (int i = 0; i < candidates.size(); i++) {
+			for (int i = 0; i < choices.size(); i++) {
 				if (i == ranking.winner()) {
 					winner = entries.size();
 				}
-				entries.add(new LmdbNativeDecisionRecord.Entry(candidates.get(i).id(), true, null,
+				entries.add(new LmdbNativeDecisionRecord.Entry(choices.get(i).id(), true, null,
 						ranking.nanos()[i], ranking.expectedNanos()[i], ranking.eliminatedBy()[i],
-						consumedQuote(candidates.get(i)), ranking.quotedExpectedNanos()[i], ranking.estimated()[i],
-						ranking.priceable()[i], candidates.get(i).missingPhysicalWork()));
+						consumedQuote(choices.get(i)), ranking.quotedExpectedNanos()[i], ranking.estimated()[i],
+						ranking.priceable()[i], choices.get(i).missingPhysicalWork()));
 			}
 			for (String id : asked) {
 				if (declines.containsKey(id)) {
 					entries.add(LmdbNativeDecisionRecord.Entry.declined(id, declines.get(id)));
 				}
 			}
-			return new LmdbNativeDecisionRecord(point, mode, entries, winner, ranking.reason());
+			String reason = ranking.reason();
+			if (sliceRows >= 0D && ranking.winner() >= 0) {
+				var boundary = choices.get(ranking.winner()).completion().boundary();
+				reason = "Row demand " + (long) sliceRows + ", completion " + boundary + ". " + reason;
+			}
+			return new LmdbNativeDecisionRecord(point, mode, entries, winner, reason);
 		}
 
 		void releaseAll() {
@@ -407,26 +434,41 @@ final class LmdbNativeDispatchLoop<C, T> {
 			int rankingRound = 0;
 			KernelRuntime.AllocationDeniedException budgetRefusal = null;
 			PendingSibling pendingSibling = null;
+			boolean retryGroupMemory = (forcedTag == null || !admitted.forcingApplies)
+					&& (retriesParallelGroupMemoryRefusals
+							|| point == LmdbNativeDecisionPoint.GROUP && retriesBudgetRefusals);
+			LmdbNativeCandidate<T> serialRetry = null;
+			String refusedParallel = null;
 			while (!admitted.candidates.isEmpty()) {
 				if (retry) {
 					restoreSharedRow();
 				}
-				LmdbNativeSelector.Ranking ranking = rank(admitted.candidates);
+				List<LmdbNativeCandidate<T>> choices = serialRetry == null ? admitted.candidates
+						: List.of(serialRetry);
+				LmdbNativeSelector.Ranking ranking = rank(choices);
 				boolean siblingRetry = false;
-				if (pendingSibling != null) {
-					int sibling = interpretedSibling(admitted.candidates, ranking, pendingSibling);
+				if (pendingSibling != null && serialRetry == null) {
+					int sibling = interpretedSibling(choices, ranking, pendingSibling);
 					if (sibling >= 0) {
 						ranking = preferSibling(ranking, sibling, pendingSibling.compiledId());
 						siblingRetry = true;
 					}
-					pendingSibling = null;
 				}
+				pendingSibling = null;
 				if (ranking.winner() < 0) {
 					break;
 				}
-				LmdbNativeCandidate<T> chosen = admitted.candidates.get(ranking.winner());
+				if (serialRetry != null) {
+					ranking = new LmdbNativeSelector.Ranking(ranking.winner(), ranking.nanos(), ranking.expectedNanos(),
+							ranking.quotedExpectedNanos(), ranking.eliminatedBy(),
+							"Matching serial strategy after aggregate memory refusal from " + refusedParallel,
+							ranking.estimated(), ranking.priceable(), ranking.structurallyEligible());
+				}
+				LmdbNativeCandidate<T> chosen = choices.get(ranking.winner());
+				int chosenIndex = serialRetry == null ? ranking.winner() : admitted.candidates.indexOf(chosen);
+				boolean matchingSerialRetry = serialRetry != null;
 				String selectionMode = siblingRetry ? "retry interpreted sibling" : retry ? "retry " + mode : mode;
-				LmdbNativeDecisionRecord record = admitted.record(ranking, selectionMode);
+				LmdbNativeDecisionRecord record = admitted.record(choices, ranking, selectionMode);
 				rankingRound++;
 				observe(record, label);
 				if (LmdbNativeExplain.recordsExecutionPaths(explainTarget)) {
@@ -441,32 +483,40 @@ final class LmdbNativeDispatchLoop<C, T> {
 									: "unpriced"));
 				}
 				if (NativeStrategyDecisionEvent.enabled()) {
-					NativeStrategyDecisionEvent.commit(decisionId, rankingRound, label, record, advice);
+					NativeStrategyDecisionEvent.commit(decisionId, rankingRound, label, record, fullRunAdvice());
 				}
 				logSelected(explainTarget, decisionId, label, chosen.id(), selectionMode,
 						ranking.reason());
 				retry = true;
 				startAttemptOnSharedRow();
-				long openStarted = advice == null ? 0L : System.nanoTime();
+				long openStarted = fullRunAdvice() == null ? 0L : System.nanoTime();
+				List<String> counterparts = retryGroupMemory ? serialGroupCounterparts(chosen.id()) : List.of();
+				boolean parallelGroup = !counterparts.isEmpty();
+				boolean memoryDecline = false;
+				boolean reportedMemoryDecline = false;
 				T value;
-				try {
+				try (var capture = parallelGroup
+						? new LmdbNativeAttemptMetrics.GroupMemoryRefusal(explainTarget, chosen.id())
+						: null) {
 					value = forcedTag == null || !admitted.forcingApplies ? chosen.opener().open()
 							: openCapturingDeclines(chosen, admitted);
+					reportedMemoryDecline = capture != null && capture.declined;
 				} catch (KernelRuntime.AllocationDeniedException refused) {
-					if (!handlesBudgetRefusals) {
+					if (!handlesBudgetRefusals && !parallelGroup && !matchingSerialRetry) {
 						throw refused;
 					}
 					rethrowAttachedFailure(refused);
-					if (!retriesBudgetRefusals) {
+					if (!retriesBudgetRefusals && !parallelGroup && !matchingSerialRetry) {
 						throw budgetExhausted(refused);
 					}
 					budgetRefusal = refused;
+					memoryDecline = true;
 					value = null;
 					recordBudgetDecline(chosen.id(), admitted);
 				}
 				if (value != null) {
 					int winner = ranking.winner();
-					admitted.candidates.remove(winner);
+					admitted.candidates.remove(chosenIndex);
 					try {
 						admitted.releaseAll();
 						recordPriceEliminations(record);
@@ -488,9 +538,21 @@ final class LmdbNativeDispatchLoop<C, T> {
 				if (forcedTag != null && forcedTagMatches(chosen.id())) {
 					forcedReturnedNull = true;
 				}
-				admitted.candidates.remove(ranking.winner());
+				admitted.candidates.remove(chosenIndex);
 				chosen.release().run();
-				if ("normal".equals(mode) && chosen.kernelSibling() != null
+				if (reportedMemoryDecline) {
+					admitted.declines.put(chosen.id(), LmdbNativeAttemptMetrics.AGGREGATE_MEMORY_REFUSAL);
+					memoryDecline = true;
+				}
+				if (memoryDecline && (parallelGroup || matchingSerialRetry) && !admitted.asked.contains(chosen.id())) {
+					admitted.asked.add(chosen.id());
+				}
+				serialRetry = memoryDecline && parallelGroup ? admitted.candidates.stream()
+						.filter(candidate -> counterparts.contains(candidate.id()))
+						.findFirst()
+						.orElse(null) : null;
+				refusedParallel = chosen.id();
+				if (serialRetry == null && "normal".equals(mode) && chosen.kernelSibling() != null
 						&& chosen.kernelSibling().tier() == LmdbNativeCandidate.KernelTier.COMPILED) {
 					pendingSibling = new PendingSibling(chosen.id(), chosen.kernelSibling());
 				}
@@ -549,6 +611,30 @@ final class LmdbNativeDispatchLoop<C, T> {
 		return new LmdbNativeSelector.Ranking(sibling, ranking.nanos(), ranking.expectedNanos(),
 				ranking.quotedExpectedNanos(), eliminated, reason, ranking.estimated(), ranking.priceable(),
 				ranking.structurallyEligible());
+	}
+
+	/** Each GROUP plan offers at most one admitted serial IR route for a given execution tier. */
+	private List<String> serialGroupCounterparts(String parallelId) {
+		return switch (parallelId) {
+		case LmdbNativePackedFtree.AGGREGATE_PARALLEL -> List.of(LmdbNativePackedFtree.AGGREGATE_SERIAL);
+		case LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL -> List.of(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_NODE_DOMAIN_INTERSECTION);
+		case LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_PARALLEL_INTERPRETED -> List.of(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_WILDCARD_INTERPRETED,
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_NODE_DOMAIN_INTERSECTION_INTERPRETED);
+		case LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_PARALLEL -> List.of(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX);
+		case LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_PARALLEL_INTERPRETED -> List.of(
+				LmdbNativeAttemptMetrics.PATH_IR_AGGREGATE_TYPE_MATRIX_INTERPRETED);
+		case LmdbNativeAttemptMetrics.PATH_PARALLEL_AGGREGATION -> List.of(
+				point == LmdbNativeDecisionPoint.GROUP_PHYSICAL
+						? LmdbNativeAttemptMetrics.PATH_NESTED_LOOP + NativeGroupResultCursor.FULL_VALUE_SUFFIX
+						: LmdbNativeAttemptMetrics.PATH_NESTED_LOOP);
+		default -> List.of();
+		};
 	}
 
 	private void recordBudgetDecline(String id, Admitted admitted) {

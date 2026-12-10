@@ -3201,6 +3201,17 @@ body.workbench-body .workbench-field__help-icon {
 	vertical-align: -2px;
 }
 
+/* The download's name sits beside Download, too long for its label; on a narrow card it wraps below the button. It
+ * and the Zip help that repeats it break between any two characters rather than widen the card. */
+body.workbench-body #export-form .export-file-name-note {
+	align-self: center;
+	min-width: 0;
+}
+
+body.workbench-body #export-form :is(.export-file-name-note, #export-compression-help) {
+	overflow-wrap: anywhere;
+}
+
 body.workbench-body .export-file-name {
 	padding: 0;
 	background: none;

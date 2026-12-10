@@ -57,6 +57,7 @@ import org.eclipse.rdf4j.query.QueryInterruptedException;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
 import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollector;
 import org.eclipse.rdf4j.query.explanation.Explanation;
+import org.eclipse.rdf4j.query.explanation.TelemetryMetricNames;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.base.SailDataset;
 import org.eclipse.rdf4j.sail.lmdb.config.DirectAdjacencyCoverage;
@@ -577,6 +578,35 @@ class LmdbStatementMatchesTest {
 		@Override
 		public void close() {
 			repository.shutDown();
+		}
+	}
+
+	@Test
+	void telemetryKeepsGraphIndexNamesAndLookupCountWithoutPhysicalPrefixMetrics(@TempDir File directory) {
+		try (Fixture fixture = new Fixture(directory, false);
+				var connection = fixture.repository.getConnection()) {
+			Value selected = Values.literal("selected");
+			connection.add(SUBJECT, PREDICATE, selected, FIRST_GRAPH);
+			connection.add(SUBJECT, PREDICATE, Values.literal("other-graph"), SECOND_GRAPH);
+
+			var query = connection.prepareTupleQuery("""
+					SELECT ?o WHERE {
+					  GRAPH <%s> { <%s> <%s> ?o }
+					}
+					""".formatted(FIRST_GRAPH, SUBJECT, PREDICATE));
+			try (var rows = query.evaluate()) {
+				assertEquals(selected, rows.next().getValue("o"));
+				assertFalse(rows.hasNext());
+			}
+
+			var patterns = StatementPatternCollector
+					.process((TupleExpr) query.explain(Explanation.Level.Telemetry).tupleExpr());
+			assertEquals(1, patterns.size());
+			var statement = patterns.getFirst();
+			assertEquals("spoc", statement.getIndexName());
+			assertEquals(1L, statement.getLongMetricActual(TelemetryMetricNames.INDEX_LOOKUP_COUNT_ACTUAL));
+			assertEquals(-1L, statement.getLongMetricActual("minIndexLookupBoundPrefixLengthActual"));
+			assertEquals(-1L, statement.getLongMetricActual("indexLookupWithIndexCountActual"));
 		}
 	}
 }

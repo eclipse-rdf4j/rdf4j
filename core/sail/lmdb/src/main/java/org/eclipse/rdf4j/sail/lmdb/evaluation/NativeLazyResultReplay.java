@@ -73,8 +73,9 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		this.cancellation = new NativeCancellationToken(cancellation);
 		this.producer = producer;
 		this.termSource = termSource;
-		this.maxBytes = Math.max(WORKSPACE_BYTES, NativeCountGroupStore.configuredMaxBytes());
-		this.memory = KernelRuntime.AggregateMemory.forLedger(context == null ? null : context.memoryLedger());
+		this.maxBytes = WORKSPACE_BYTES + residentCapacity();
+		this.memory = KernelRuntime.AggregateMemory.forLedger(context == null ? null : context.memoryLedger(),
+				"lexical-result-replay");
 		NativeExecutionContext.Lease activeLease = null;
 		Throwable failure = null;
 		try {
@@ -208,8 +209,16 @@ final class NativeLazyResultReplay implements AutoCloseable, CooperativeCancella
 		}
 	}
 
+	static long residentCapacity() {
+		return Math.max(0L, NativeCountGroupStore.configuredMaxBytes() - WORKSPACE_BYTES);
+	}
+
+	static long minimumRetainedBytes(int columns) {
+		return 128L + 64L * columns;
+	}
+
 	private static long retainedBytes(NativeResultRow row) {
-		long bytes = Math.addExact(128L, Math.multiplyExact(64L, row.schema().size()));
+		long bytes = minimumRetainedBytes(row.schema().size());
 		for (int index = 0; index < row.schema().size(); index++) {
 			NativeResultCell cell = row.cell(index);
 			if (cell.kind() == NativeResultCell.Kind.RDF_TERM && cell.state() == NativeResultCell.State.BOUND) {

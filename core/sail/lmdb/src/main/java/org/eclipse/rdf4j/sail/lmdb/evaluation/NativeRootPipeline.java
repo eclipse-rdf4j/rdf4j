@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.CloseableIteratorIteration;
 import org.eclipse.rdf4j.common.iteration.CooperativeCancellation;
 import org.eclipse.rdf4j.common.iteration.DelayedIteration;
+import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.transaction.QueryEvaluationMode;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Value;
@@ -39,16 +40,23 @@ import org.eclipse.rdf4j.query.algebra.Distinct;
 import org.eclipse.rdf4j.query.algebra.FunctionCall;
 import org.eclipse.rdf4j.query.algebra.Order;
 import org.eclipse.rdf4j.query.algebra.OrderElem;
+import org.eclipse.rdf4j.query.algebra.QueryModelNode;
 import org.eclipse.rdf4j.query.algebra.QueryRoot;
 import org.eclipse.rdf4j.query.algebra.Reduced;
 import org.eclipse.rdf4j.query.algebra.Slice;
+import org.eclipse.rdf4j.query.algebra.SubQueryValueOperator;
 import org.eclipse.rdf4j.query.algebra.TupleExpr;
+import org.eclipse.rdf4j.query.algebra.ValueConstant;
+import org.eclipse.rdf4j.query.algebra.ValueExpr;
+import org.eclipse.rdf4j.query.algebra.Var;
 import org.eclipse.rdf4j.query.algebra.evaluation.QueryEvaluationStep;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.Function;
 import org.eclipse.rdf4j.query.algebra.evaluation.function.OrderByHint;
 import org.eclipse.rdf4j.query.algebra.evaluation.impl.QueryEvaluationContext;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.QueryEvaluationUtility;
 import org.eclipse.rdf4j.query.algebra.evaluation.util.ValueComparator;
+import org.eclipse.rdf4j.query.algebra.helpers.collectors.VarNameCollector;
+import org.eclipse.rdf4j.sail.lmdb.evaluation.LmdbNativeAggregatePlanner.NativeHavingStep;
 import org.eclipse.rdf4j.sail.lmdb.evaluation.codegen.KernelRuntime;
 
 /**
@@ -86,6 +94,9 @@ final class NativeRootPipeline {
 		}
 		List<TupleExpr> wrappers = new ArrayList<>();
 		while (node instanceof Slice || node instanceof Order || node instanceof Distinct || node instanceof Reduced) {
+			if (node instanceof Slice slice && requiresEagerSliceInput(slice)) {
+				return null;
+			}
 			wrappers.add(node);
 			node = ((org.eclipse.rdf4j.query.algebra.UnaryTupleOperator) node).getArg();
 		}
@@ -105,7 +116,9 @@ final class NativeRootPipeline {
 
 		LmdbNativeAggregatePlanner planner = new LmdbNativeAggregatePlanner(context, strategy, source);
 		planner.rootEvaluationScoped = rootEvaluationScoped;
-		QueryEvaluationStep step = planner.compileAggregateRoot(node);
+		planner.terminalResultGroup = rootEvaluationScoped ? LmdbNativeAggregateCompiler.terminalResultGroup(expr)
+				: null;
+		QueryEvaluationStep step = planner.compileAggregateModifierInput(node);
 		if (step == null) {
 			step = planner.compileMultiProjectionRoot(node);
 		}
@@ -127,8 +140,18 @@ final class NativeRootPipeline {
 			TupleExpr wrapper = wrappers.get(i);
 			String description;
 			if (wrapper instanceof Slice slice) {
-				step = new NativeSliceStep(step, slice.getOffset(), slice.getLimit());
-				description = "Slice(offset=" + slice.getOffset() + ", limit=" + slice.getLimit() + ")";
+				QueryEvaluationStep ranked = boundedTopK(slice) ? sliceThroughProjection(step, slice, source) : null;
+				if (ranked == null) {
+					step = new NativeSliceStep(step, slice.getOffset(), slice.getLimit());
+					description = "Slice(offset=" + slice.getOffset() + ", limit=" + slice.getLimit() + ")";
+				} else {
+					step = ranked;
+					description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
+							+ ")";
+					topK = true;
+				}
+			} else if (wrapper instanceof Order order && compiledOrderKeys.get(order).length == 0) {
+				description = "Order(constant keys)";
 			} else if (wrapper instanceof Order order && i > 0 && wrappers.get(i - 1) instanceof Slice slice
 					&& boundedTopK(slice)) {
 				// ORDER BY directly under a bounded LIMIT: keep only the offset+limit best rows (stable among equal
@@ -136,7 +159,7 @@ final class NativeRootPipeline {
 				long retained = Math.max(0L, slice.getOffset()) + slice.getLimit();
 				step = new NativeTopKStep(step, compiledOrderKeys.get(order), strict,
 						strategy.getQueryExecutionPolicy(), Math.max(0L, slice.getOffset()), slice.getLimit(),
-						retained);
+						retained, source).withGroupedInput();
 				description = "TopK(offset=" + Math.max(0L, slice.getOffset()) + ", limit=" + slice.getLimit()
 						+ ", keys=" + order.getElements().size() + ")";
 				topK = true;
@@ -167,10 +190,32 @@ final class NativeRootPipeline {
 		return new PipelineStep(step, "RootPipeline(stages=[" + stages + "], plan=" + innerPlan + ")");
 	}
 
+	private static QueryEvaluationStep sliceThroughProjection(QueryEvaluationStep input, Slice slice,
+			NativeLmdbQuerySource source) {
+		if (input instanceof NativeBindingSetProjectionStep projection) {
+			// ORDER evaluates in its original scope. The public projection still removes hidden order keys.
+			return projection.rewriteInput(child -> sliceThroughProjection(child, slice, source));
+		}
+		if (input instanceof NativeOrderStep order) {
+			long offset = Math.max(0L, slice.getOffset());
+			return new NativeTopKStep(order.arg, order.keys, order.strict, order.policy, offset, slice.getLimit(),
+					offset + slice.getLimit(), source).withGroupedInput();
+		}
+		return null;
+	}
+
 	private static boolean boundedTopK(Slice slice) {
 		long limit = slice.getLimit();
 		long offset = Math.max(0L, slice.getOffset());
-		return limit >= 0L && limit <= MAX_TOP_K_ROWS - offset;
+		return limit > 0L && limit <= MAX_TOP_K_ROWS - offset;
+	}
+
+	static boolean requiresEagerSliceInput(Slice slice) {
+		return slice.getLimit() == 0L && !QueryEvaluationUtility.canDiscardWithoutEvaluation(slice.getArg());
+	}
+
+	static QueryEvaluationStep slice(QueryEvaluationStep arg, Slice node) {
+		return new NativeSliceStep(arg, node.getOffset(), node.getLimit());
 	}
 
 	static QueryEvaluationStep order(QueryEvaluationStep arg, Order order, LmdbNativeEvaluationStrategy strategy,
@@ -179,7 +224,10 @@ final class NativeRootPipeline {
 			return null;
 		}
 		OrderKey[] keys = compileOrderKeys(order, strategy, context);
-		return keys == null ? null
+		if (keys == null) {
+			return null;
+		}
+		return keys.length == 0 ? arg
 				: new NativeOrderStep(arg, keys, strategy.getQueryEvaluationMode() == QueryEvaluationMode.STRICT,
 						strategy.getQueryExecutionPolicy());
 	}
@@ -190,21 +238,33 @@ final class NativeRootPipeline {
 
 	private static OrderKey[] compileOrderKeys(Order order, LmdbNativeEvaluationStrategy strategy,
 			QueryEvaluationContext context) {
-		OrderKey[] keys = new OrderKey[order.getElements().size()];
-		for (int i = 0; i < keys.length; i++) {
-			OrderElem element = order.getElements().get(i);
-			if (element.getExpr() instanceof FunctionCall functionCall) {
+		List<OrderKey> keys = new ArrayList<>(order.getElements().size());
+		for (OrderElem element : order.getElements()) {
+			ValueExpr expression = element.getExpr();
+			if (expression instanceof ValueConstant) {
+				continue;
+			}
+			if (expression instanceof FunctionCall functionCall) {
 				Function function = QueryEvaluationUtility.resolveFunction(functionCall).orElse(null);
 				if (function instanceof OrderByHint hint) {
 					throw new QueryEvaluationException(hint.getUnsupportedOrderByMessage());
 				}
 			}
-			NativeBindingSetValueEvaluator evaluator = NativeBindingSetValueCompiler.compile(element.getExpr(),
-					strategy,
-					context);
-			keys[i] = new OrderKey(evaluator, element.isAscending());
+			String variable = expression instanceof Var var && !var.hasValue() ? var.getName() : null;
+			if (variable != null) {
+				keys.add(new OrderKey(NativeBindingSetValueCompiler.compile(expression, strategy, context),
+						element.isAscending(), variable, Set.of(variable)));
+			} else {
+				GenericSubplanDescriptor descriptor = GenericSubplanDescriptor.create(expression, strategy);
+				ValueExpr pinned = descriptor.pinnedExpr();
+				Set<String> inputs = rankedScalarInputs(pinned);
+				NativeBindingSetValueEvaluator evaluator = inputs == null
+						? NativeBindingSetValueCompiler.compile(expression, strategy, context)
+						: descriptor.prepare(() -> NativeBindingSetValueCompiler.compile(pinned, strategy, context));
+				keys.add(new OrderKey(evaluator, element.isAscending(), null, inputs));
+			}
 		}
-		return keys;
+		return keys.toArray(OrderKey[]::new);
 	}
 
 	/**
@@ -212,10 +272,15 @@ final class NativeRootPipeline {
 	 */
 	static NativeResultCursor relation(QueryEvaluationStep arg, BindingSet bindings,
 			UnaryOperator<CloseableIteration<BindingSet>> modifier) {
+		return relation(arg, bindings, NativeRowDemand.ALL, modifier);
+	}
+
+	static NativeResultCursor relation(QueryEvaluationStep arg, BindingSet bindings, NativeRowDemand demand,
+			UnaryOperator<CloseableIteration<BindingSet>> modifier) {
 		if (requiresPhysicalResults(arg)) {
 			throw new IllegalStateException("RDF solution modifier child requires physical results");
 		}
-		NativeResultCursor child = NativeResultSteps.openRelation(arg, bindings);
+		NativeResultCursor child = NativeResultSteps.openRelation(arg, bindings, demand);
 		CloseableIteration<BindingSet> rows = NativeResultSteps.rdf(child);
 		CloseableIteration<BindingSet> result;
 		try {
@@ -225,6 +290,31 @@ final class NativeRootPipeline {
 			throw new AssertionError("unreachable");
 		}
 		return NativeResultSteps.open(ignored -> result, bindings);
+	}
+
+	/** The early consumer can evaluate a closed scalar expression while its producer is still open. */
+	static Set<String> rankedScalarInputs(ValueExpr pinned) {
+		var safety = QueryEvaluationUtility.querySafetySnapshot(pinned, QueryExecutionPolicy.EXPERIMENTAL);
+		if (!safety.isRepeatable(pinned) || safety.mayRaiseQueryFatalError(pinned)
+				|| NativeTupleFacts.containsQueryScopedState(pinned)) {
+			return null;
+		}
+		class RankedInputs extends VarNameCollector {
+			boolean scalar = true;
+
+			@Override
+			protected void meetSubQueryValueOperator(SubQueryValueOperator node) {
+				scalar = false;
+			}
+
+			@Override
+			public void meetUnsupported(QueryModelNode node) {
+				scalar = false;
+			}
+		}
+		var inputs = new RankedInputs();
+		pinned.visit(inputs);
+		return inputs.scalar ? Set.copyOf(inputs.getVarNames()) : null;
 	}
 
 	static final class PipelineStep implements NativeResultStep, LmdbNativePhysicalPlan {
@@ -242,23 +332,59 @@ final class NativeRootPipeline {
 		}
 
 		@Override
-		public NativeResultCursor evaluateNative(BindingSet bindings) {
-			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.evaluate(staged, bindings, demand);
 		}
 
 		@Override
-		public NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
-			return NativeResultSteps.openRelation(staged, bindings);
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.open(staged, bindings, demand);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNative(BindingSet bindings) {
+			return NativeResultSteps.open(staged, bindings);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.openRelation(staged, bindings, demand);
 		}
 
 		@Override
 		public boolean requiresPhysicalResults() {
-			return NativeRootPipeline.requiresPhysicalResults(staged);
+			return staged instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.physicalPlan(bindings, demand) : null;
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return staged instanceof NativeResultStep nativeStep ? nativeStep.boundedLexicalPlan(bindings, demand)
+					: null;
 		}
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(staged);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(staged, demand);
 		}
 
 		@Override
@@ -276,9 +402,16 @@ final class NativeRootPipeline {
 		private final long offset;
 		private final long limit;
 		private final long retained;
+		private final NativeLmdbQuerySource source;
+		private final QueryEvaluationStep fused;
 
 		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
-				long offset, long limit, long retained) {
+				long offset, long limit, long retained, NativeLmdbQuerySource source) {
+			this(arg, keys, strict, policy, offset, limit, retained, source, null);
+		}
+
+		private NativeTopKStep(QueryEvaluationStep arg, OrderKey[] keys, boolean strict, QueryExecutionPolicy policy,
+				long offset, long limit, long retained, NativeLmdbQuerySource source, QueryEvaluationStep fused) {
 			this.arg = arg;
 			this.keys = keys;
 			this.strict = strict;
@@ -286,15 +419,171 @@ final class NativeRootPipeline {
 			this.offset = offset;
 			this.limit = limit;
 			this.retained = retained;
+			this.source = source;
+			this.fused = fused;
+		}
+
+		QueryEvaluationStep withGroupedInput() {
+			GroupRank order = GroupRank.create(keys);
+			QueryEvaluationStep fused = order == null ? null : groupedTopK(arg, order);
+			return fused == null ? this
+					: new NativeTopKStep(arg, keys, strict, policy, offset, limit, retained, source, fused);
+		}
+
+		private QueryEvaluationStep groupedTopK(QueryEvaluationStep child, GroupRank order) {
+			if (child instanceof NativeBindingSetProjectionStep projection) {
+				return projection.rewriteOrderPreservingInput(order.inputs(),
+						candidate -> groupedTopK(candidate, order));
+			}
+			if (child instanceof NativeBindingSetExtensionStep extension) {
+				return extension.rewriteOrderPreservingInput(order.inputs(),
+						candidate -> groupedTopK(candidate, order));
+			}
+			if (child instanceof NativeHavingStep having) {
+				Set<String> inputs = having.rankedInputs();
+				return inputs == null ? null : groupedTopK(having.arg(), order.withHaving(having, inputs));
+			}
+			if (!(child instanceof NativeGroupStep group)) {
+				return null;
+			}
+			int first = Math.toIntExact(offset);
+			int capacity = Math.toIntExact(retained);
+			QueryEvaluationStep fallback = new NativeTopKStep(order.withFilters(child), keys, strict, policy,
+					offset, limit, retained, source);
+			QueryEvaluationStep ranked = group.rankCompletedGroups(order, first, capacity, fallback);
+			if (order.variables() == null || !order.filters().isEmpty()) {
+				return ranked;
+			}
+			QueryEvaluationStep adjacency = group.adjacencyTopK(order.variables(), order.ascending(), strict, first,
+					capacity,
+					ranked == null ? fallback : ranked);
+			return adjacency == null ? ranked : adjacency;
 		}
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
+			if (fused != null) {
+				return fused.evaluate(bindings);
+			}
+			if (limit != 0L && arg instanceof NativeResultStep nativeStep
+					&& LmdbNativeProbeDeadline.currentOrNull() == null) {
+				return evaluatePhysical(bindings, nativeStep);
+			}
+			return evaluateStaged(bindings);
+		}
+
+		private CloseableIteration<BindingSet> evaluateStaged(BindingSet bindings) {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K over the staged input");
 			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
 			return new TopKIteration(delegate, keys, strict, NativeExecutionContextCarrier.contextOf(delegate), policy,
 					offset, limit, retained);
+		}
+
+		private CloseableIteration<BindingSet> evaluatePhysical(BindingSet bindings, NativeResultStep nativeStep) {
+			SyntheticValueSource evaluation = SyntheticValueSource.forInvocation(source, policy, bindings);
+			NativeExecutionContext execution = evaluation.executionContext();
+			NativeCancellationToken cancellation = NativeCancellationToken.forSource(evaluation);
+			var delayed = new DelayedIteration<BindingSet>() {
+				@Override
+				protected CloseableIteration<? extends BindingSet> createIteration() {
+					CloseableIteration<BindingSet> result = null;
+					try (NativeExecutionContext.Lease lease = execution.retainActiveLease();
+							NativeCancellationToken.Scope ignored = cancellation.enter()) {
+						cancellation.check();
+						result = rankPhysical(bindings, nativeStep, evaluation, cancellation);
+						if (result == null) {
+							cancellation.check();
+							result = evaluateStaged(bindings);
+						}
+						return result;
+					} catch (RuntimeException | Error failure) {
+						KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(result, failure),
+								failure);
+						throw failure;
+					}
+				}
+
+				@Override
+				public boolean requestCancellation() {
+					cancellation.requestCancellation();
+					return super.requestCancellation() || !isClosed();
+				}
+
+				@Override
+				protected void handleClose() {
+					cancellation.requestCancellation();
+					super.handleClose();
+				}
+			};
+			return new NativeContextClosingIteration(delayed, execution, true, evaluation);
+		}
+
+		private CloseableIteration<BindingSet> rankPhysical(BindingSet bindings, NativeResultStep nativeStep,
+				SyntheticValueSource evaluation, NativeCancellationToken cancellation) {
+			NativePhysicalResultPlan plan = LmdbNativeProbeDeadline.currentOrNull() == null
+					? nativeStep.boundedLexicalPlan(bindings)
+					: null;
+			NativePhysicalOutputEvidence evidence = plan == null ? null : plan.outputEvidence();
+			if (evidence == null || !evidence.supportsRankedStream() || !evidence.validFor(evaluation)
+					|| evidence.columns()
+							.values()
+							.stream()
+							.anyMatch(column -> column.kind() != NativeResultCell.Kind.RDF_TERM)) {
+				return null;
+			}
+			for (OrderKey key : keys) {
+				if (key.variable != null && evidence.column(key.variable) == null) {
+					return null;
+				}
+			}
+
+			boolean[] ascending = new boolean[keys.length];
+			for (int index = 0; index < keys.length; index++) {
+				ascending[index] = keys[index].ascending;
+			}
+			var comparator = new ValueComparator(policy);
+			comparator.setStrict(strict);
+			NativeResultTopK ranker = NativeResultTopK.tryCreate(evaluation, cancellation,
+					evaluation.executionContext().memoryLedger(), Math.toIntExact(retained), ascending, comparator,
+					"physical grouped TopK");
+			if (ranker == null) {
+				return null;
+			}
+			try {
+				List<BindingSet> ordered;
+				try (NativeResultCursor cursor = NativeResultSteps.open(plan.step(), bindings);
+						NativeExecutionPhaseEvent.Span phase = NativeExecutionPhaseEvent.start("physical-group-top-k",
+								cancellation)) {
+					NativeResultRow row;
+					while ((row = cursor.next()) != null) {
+						cancellation.check();
+						var candidate = ranker.candidate();
+						BindingSet keyBindings = null;
+						for (int index = 0; index < keys.length; index++) {
+							OrderKey key = keys[index];
+							if (key.variable == null && keyBindings == null) {
+								keyBindings = row.toBindingSet();
+							}
+							candidate.term(index, key.value(row, keyBindings, cursor.executionContext()));
+						}
+						ranker.admit(row);
+					}
+					ordered = ranker.bindings(Math.toIntExact(offset));
+					phase.complete();
+				}
+				LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
+						"Bounded top-K over completed native result rows");
+				return new CloseableIteratorIteration<BindingSet>(ordered.iterator()) {
+					@Override
+					protected void handleClose() {
+						ranker.close();
+					}
+				};
+			} catch (RuntimeException | Error failure) {
+				KernelRuntime.rethrowCloseFailureIfNotPrimary(KernelRuntime.closeResource(ranker, failure), failure);
+				throw failure;
+			}
 		}
 
 		@Override
@@ -303,7 +592,7 @@ final class NativeRootPipeline {
 		}
 
 		@Override
-		public NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch", LmdbNativeAttemptMetrics.PATH_ORDERED_TOP_K,
 					"Bounded top-K over the staged input");
 			return relation(arg, bindings, delegate -> new TopKIteration(delegate, keys, strict,
@@ -325,6 +614,77 @@ final class NativeRootPipeline {
 		@Override
 		public String nativePhysicalPlan() {
 			return "NativeTopK(offset=" + offset + ", limit=" + limit + ", keys=" + keys.length + ")";
+		}
+	}
+
+	/** ORDER and HAVING closures whose input names survive every intervening wrapper. */
+	record GroupRank(OrderKey[] keys, String[] variables, boolean[] ascending, Set<String> keyInputs, String[] inputs,
+			List<NativeHavingStep> filters) {
+		static GroupRank create(OrderKey[] keys) {
+			String[] variables = new String[keys.length];
+			boolean[] ascending = new boolean[keys.length];
+			Set<String> inputs = new HashSet<>();
+			boolean bare = true;
+			for (int index = 0; index < keys.length; index++) {
+				OrderKey key = keys[index];
+				if (key.rankedInputs() == null) {
+					return null;
+				}
+				inputs.addAll(key.rankedInputs());
+				variables[index] = key.variable();
+				ascending[index] = key.ascending();
+				bare &= key.variable() != null;
+			}
+			return new GroupRank(keys, bare ? variables : null, ascending, Set.copyOf(inputs),
+					inputs.toArray(String[]::new), List.of());
+		}
+
+		GroupRank withHaving(NativeHavingStep having, Set<String> filterInputs) {
+			Set<String> required = new HashSet<>(List.of(inputs));
+			required.addAll(filterInputs);
+			List<NativeHavingStep> predicates = new ArrayList<>(filters);
+			predicates.add(having);
+			return new GroupRank(keys, variables, ascending, keyInputs, required.toArray(String[]::new),
+					List.copyOf(predicates));
+		}
+
+		QueryEvaluationStep withFilters(QueryEvaluationStep child) {
+			QueryEvaluationStep result = child;
+			for (NativeHavingStep filter : filters.reversed()) {
+				result = filter.withRankInput(result);
+			}
+			return result;
+		}
+
+		void add(NativeResultTopK ranker, NativeResultRow row, NativeExecutionContext execution) {
+			add(ranker, row, execution, -1L, 0L);
+		}
+
+		void add(NativeResultTopK ranker, NativeResultRow row, NativeExecutionContext execution, long rootOrdinal,
+				long localOrdinal) {
+			for (int index = filters.size() - 1; index >= 0; index--) {
+				if (!filters.get(index).acceptsRankRow(row)) {
+					return;
+				}
+			}
+			if (variables != null) {
+				if (rootOrdinal < 0L) {
+					ranker.add(row, variables);
+				} else {
+					ranker.add(row, variables, rootOrdinal, localOrdinal);
+				}
+				return;
+			}
+			BindingSet bindings = row.rdfBindings(keyInputs);
+			var candidate = ranker.candidate();
+			for (int index = 0; index < keys.length; index++) {
+				candidate.term(index, keys[index].value(row, bindings, execution));
+			}
+			if (rootOrdinal < 0L) {
+				ranker.admit(row);
+			} else {
+				ranker.admit(row, rootOrdinal, localOrdinal);
+			}
 		}
 	}
 
@@ -519,29 +879,107 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
+			return evaluate(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				return new EmptyIteration<>();
+			}
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, childDemand);
 			return new SliceIteration(delegate, offset, limit, NativeExecutionContextCarrier.contextOf(delegate));
 		}
 
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
-			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+			return evaluateNative(bindings, NativeRowDemand.ALL);
 		}
 
 		@Override
-		public NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
-			return relation(arg, bindings, delegate -> new SliceIteration(delegate, offset, limit,
-					NativeExecutionContextCarrier.contextOf(delegate)));
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			return childDemand.empty() ? NativeResultSteps.open(QueryEvaluationStep.EMPTY, bindings)
+					: NativeResultSteps.slice(NativeResultSteps.open(arg, bindings, childDemand), offset, limit);
+		}
+
+		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			return childDemand.empty() ? NativeResultSteps.open(QueryEvaluationStep.EMPTY, bindings)
+					: NativeResultSteps.slice(NativeResultSteps.openRelation(arg, bindings, childDemand), offset,
+							limit);
 		}
 
 		@Override
 		public boolean requiresPhysicalResults() {
-			return NativeRootPipeline.requiresPhysicalResults(arg);
+			return arg instanceof NativeResultStep nativeStep && nativeStep.requiresPhysicalResults();
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings) {
+			return physicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan physicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, false, demand);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings) {
+			return boundedLexicalPlan(bindings, NativeRowDemand.ALL);
+		}
+
+		@Override
+		public NativePhysicalResultPlan boundedLexicalPlan(BindingSet bindings, NativeRowDemand demand) {
+			return physicalPlan(bindings, true, demand);
+		}
+
+		private NativePhysicalResultPlan physicalPlan(BindingSet bindings, boolean once, NativeRowDemand demand) {
+			if (!(arg instanceof NativeResultStep nativeStep)) {
+				return null;
+			}
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				return null;
+			}
+			NativePhysicalResultPlan child = once ? nativeStep.boundedLexicalPlan(bindings, childDemand)
+					: nativeStep.physicalPlan(bindings, childDemand);
+			return child == null ? null : physicalResult(child);
+		}
+
+		private NativePhysicalResultPlan physicalResult(NativePhysicalResultPlan child) {
+			NativePhysicalOutputEvidence evidence = child.outputEvidence();
+			if (evidence == null) {
+				return null;
+			}
+			NativeAggregateCostQuotes.Input quote = child.input().sliced(offset, limit);
+			return new NativePhysicalResultPlan(new NativeSliceStep(child.step(), offset, limit), quote,
+					child.rebindRecipe() == null ? null : (prepared, worker, bindings) -> {
+						if (!(prepared instanceof NativeSliceStep actual) || offset != actual.offset
+								|| limit != actual.limit) {
+							return null;
+						}
+						NativePhysicalResultPlan rebound = child.rebind(actual.arg, worker, bindings);
+						return rebound == null ? null : actual.physicalResult(rebound);
+					}, "SLICE[" + child.physicalProperties() + "]", evidence.withColumns(quote, evidence.columns()));
 		}
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(arg);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			NativeRowDemand childDemand = demand.throughSlice(offset, limit);
+			if (childDemand.empty()) {
+				LmdbNativeStrategyPreview.empty("slice", "LIMIT 0 requires no input");
+			} else {
+				LmdbNativeStrategyPreview.inspect(arg, childDemand);
+			}
 		}
 
 		@Override
@@ -564,7 +1002,7 @@ final class NativeRootPipeline {
 				NativeExecutionContext executionContext) {
 			this.delegate = delegate;
 			this.offsetRemaining = offset;
-			this.limitRemaining = limit < 0L ? Long.MAX_VALUE : limit;
+			this.limitRemaining = limit;
 			this.executionContext = executionContext;
 			this.lease = NativeExecutionContextCarrier.retain(delegate);
 		}
@@ -609,10 +1047,11 @@ final class NativeRootPipeline {
 				throw new NoSuchElementException();
 			}
 			try {
-				if (limitRemaining != Long.MAX_VALUE) {
-					limitRemaining--;
+				BindingSet result = delegate.next();
+				if (limitRemaining > 0L && --limitRemaining == 0L) {
+					close();
 				}
-				return delegate.next();
+				return result;
 			} catch (RuntimeException | Error e) {
 				try {
 					close();
@@ -659,18 +1098,28 @@ final class NativeRootPipeline {
 
 		@Override
 		public CloseableIteration<BindingSet> evaluate(BindingSet bindings) {
-			CloseableIteration<BindingSet> delegate = arg.evaluate(bindings);
-			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate));
+			return evaluate(bindings, NativeRowDemand.ALL);
 		}
 
 		@Override
 		public NativeResultCursor evaluateNative(BindingSet bindings) {
-			return NativeResultSteps.open(ignored -> evaluate(bindings), bindings);
+			return evaluateNative(bindings, NativeRowDemand.ALL);
 		}
 
 		@Override
-		public NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
-			return relation(arg, bindings, delegate -> new DistinctIteration(delegate,
+		public NativeResultCursor evaluateNative(BindingSet bindings, NativeRowDemand demand) {
+			return NativeResultSteps.open(input -> evaluate(input, demand), bindings);
+		}
+
+		@Override
+		public CloseableIteration<BindingSet> evaluate(BindingSet bindings, NativeRowDemand demand) {
+			CloseableIteration<BindingSet> delegate = NativeResultSteps.evaluate(arg, bindings, demand);
+			return new DistinctIteration(delegate, NativeExecutionContextCarrier.contextOf(delegate));
+		}
+
+		@Override
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
+			return relation(arg, bindings, demand, delegate -> new DistinctIteration(delegate,
 					NativeExecutionContextCarrier.contextOf(delegate)));
 		}
 
@@ -681,7 +1130,12 @@ final class NativeRootPipeline {
 
 		@Override
 		public void explainStrategies() {
-			LmdbNativeStrategyPreview.inspect(arg);
+			explainStrategies(NativeRowDemand.ALL);
+		}
+
+		@Override
+		public void explainStrategies(NativeRowDemand demand) {
+			LmdbNativeStrategyPreview.inspect(arg, demand);
 		}
 
 		@Override
@@ -798,7 +1252,7 @@ final class NativeRootPipeline {
 		}
 
 		@Override
-		public NativeResultCursor evaluateNativeRelation(BindingSet bindings) {
+		public NativeResultCursor evaluateNativeRelation(BindingSet bindings, NativeRowDemand demand) {
 			LmdbNativeDispatchLoop.logDirect(null, "ORDER BY dispatch",
 					LmdbNativeAttemptMetrics.PATH_ORDERED_FULL_SORT, "Sort the complete staged input");
 			return relation(arg, bindings, delegate -> new OrderIteration(delegate, keys, strict,
@@ -823,7 +1277,16 @@ final class NativeRootPipeline {
 		}
 	}
 
-	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending) {
+	private record OrderKey(NativeBindingSetValueEvaluator evaluator, boolean ascending, String variable,
+			Set<String> rankedInputs) {
+		private Value value(NativeResultRow row, BindingSet bindings, NativeExecutionContext executionContext) {
+			if (variable == null) {
+				return value(bindings, executionContext);
+			}
+			NativeResultCell cell = row.cell(variable);
+			return cell.state() == NativeResultCell.State.BOUND ? cell.value() : null;
+		}
+
 		private Value value(BindingSet bindings, NativeExecutionContext executionContext) {
 			NativeValueOutcome outcome = evaluator.evaluate(bindings, executionContext);
 			return outcome.isBound() ? outcome.value() : null;

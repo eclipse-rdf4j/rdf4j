@@ -3867,11 +3867,15 @@ public class LmdbDatatypeHistogramTest {
 				}).when(recordingSynopsis).cursor();
 				return recordingSynopsis;
 			}).when(probe).nodeDomainSynopsis(anyBoolean());
-			doAnswer(probeCall -> {
+			org.mockito.stubbing.Answer<DatatypeSummary> summaryAnswer = probeCall -> {
 				state.datatypeSummaryGetterCalls.incrementAndGet();
 				DatatypeSummary summary = (DatatypeSummary) probeCall.callRealMethod();
 				return summary == null ? null : recordingDatatypeSummary(summary, state);
-			}).when(probe).nodeDomainDatatypeSummary(anyBoolean(), any());
+			};
+			doAnswer(summaryAnswer).when(probe).nodeDomainDatatypeSummary(anyBoolean(), any());
+			doAnswer(summaryAnswer).when(probe)
+					.nodeDomainDatatypeSummary(anyBoolean(), any(),
+							any(LmdbQueryMemoryManager.QueryLedger.class));
 			doAnswer(probeCall -> {
 				state.cachedSummaryGetterCalls.incrementAndGet();
 				IOException failure = state.cachedSummaryFailure.get();

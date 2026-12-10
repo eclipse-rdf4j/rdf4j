@@ -28,6 +28,10 @@ final class NativePhysicalInputRecipe {
 		MULTI_JOIN,
 		VALUES,
 		LEXICAL,
+		LEFT_JOIN,
+		MERGE_JOIN,
+		UNION,
+		ORDERED_UNION,
 		SINGLETON,
 		EMPTY
 	}
@@ -52,7 +56,7 @@ final class NativePhysicalInputRecipe {
 	private record ValueRow(List<Integer> slots, List<Long> values) {
 	}
 
-	private record FilterRecipe(long mask, NativeScalarPlan scalar, Integer kindSlot, Integer kinds, int depth) {
+	private record FilterRecipe(long mask, Object scalarOrPredicate, Integer kindSlot, Integer kinds, int depth) {
 	}
 
 	private record IncidenceRecipe(Object boundary, List<String> entryNames, long axes,
@@ -135,6 +139,29 @@ final class NativePhysicalInputRecipe {
 			}
 			return new NativePhysicalInputRecipe(Kind.VALUES, List.copyOf(rows));
 		}
+		if (plan instanceof LeftJoinPlan optional && optional.lexicalSharedSlots == null
+				&& optional.lexicalProblemSlots == null) {
+			return composite(Kind.LEFT_JOIN, List.of(optional.left, optional.right));
+		}
+		if (plan instanceof MergeOrderedJoinPlan merge) {
+			NativePhysicalInputRecipe join = capture(merge.join);
+			NativePhysicalInputRecipe fallback = capture(merge.orderedFallback);
+			return join == null || fallback == null ? null
+					: new NativePhysicalInputRecipe(Kind.MERGE_JOIN,
+							Arrays.stream(merge.keySeqSlots).boxed().toList(), join, fallback);
+		}
+		if (plan instanceof UnionPlan union) {
+			return composite(Kind.UNION, List.of(union.left, union.right));
+		}
+		if (plan instanceof OrderedUnionPlan union) {
+			NativePhysicalInputRecipe arms = composite(Kind.UNION, List.of(union.left, union.right));
+			return arms == null ? null
+					: new NativePhysicalInputRecipe(Kind.ORDERED_UNION,
+							Arrays.stream(union.orderSlots).boxed().toList(), arms);
+		}
+		if (plan instanceof NativeLogicalResultTransferPlan.ExclusiveInput exclusive) {
+			return capture(exclusive.lexical());
+		}
 		if (plan instanceof NativeSubqueryPlan lexical) {
 			NativeSubqueryPlan.Incidence incidence = lexical.incidence();
 			if (incidence == null) {
@@ -159,9 +186,20 @@ final class NativePhysicalInputRecipe {
 	private static FilterRecipe filterRecipe(NativeBooleanFilter filter, long mask,
 			LmdbNativeTermKindFilter kind, int depth) {
 		NativeScalarPlan scalar = filter.scalarPlan();
-		return scalar == null ? null
-				: new FilterRecipe(mask, scalar, kind == null ? null : kind.slot,
-						kind == null ? null : kind.acceptedKinds, depth);
+		return new FilterRecipe(mask, scalar == null ? filter : scalar, kind == null ? null : kind.slot,
+				kind == null ? null : kind.acceptedKinds, depth);
+	}
+
+	private static NativePhysicalInputRecipe composite(Kind kind, List<SlotPlan> inputs) {
+		List<NativePhysicalInputRecipe> children = new ArrayList<>(inputs.size());
+		for (SlotPlan input : inputs) {
+			NativePhysicalInputRecipe child = capture(input);
+			if (child == null) {
+				return null;
+			}
+			children.add(child);
+		}
+		return new NativePhysicalInputRecipe(kind, List.of(), children.toArray(NativePhysicalInputRecipe[]::new));
 	}
 
 	boolean matches(SlotPlan actual) {
@@ -185,4 +223,5 @@ final class NativePhysicalInputRecipe {
 		}
 		return true;
 	}
+
 }

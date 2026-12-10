@@ -20,7 +20,6 @@ import {
   RDF_LANG_STRING,
   XSD_STRING,
   intrinsicFacetSparqlFilter,
-  matchesIntrinsicFacet,
   normalizedLiteralDatatype,
   normalizedLiteralLanguage,
 } from "../../../main/frontend/graph-explorer/graph-filters.ts";
@@ -33,22 +32,6 @@ const integer = {
   kind: "literal",
   datatype: "http://www.w3.org/2001/XMLSchema#integer",
 };
-
-test("node kind filtering supports OR across IRI, literal, and blank nodes", () => {
-  const selected = new Set(["iri", "blank"]);
-  assert.equal(
-    matchesIntrinsicFacet(iri, NODE_KIND_FACET_ID, selected),
-    true,
-  );
-  assert.equal(
-    matchesIntrinsicFacet(blank, NODE_KIND_FACET_ID, selected),
-    true,
-  );
-  assert.equal(
-    matchesIntrinsicFacet(plain, NODE_KIND_FACET_ID, selected),
-    false,
-  );
-});
 
 test("literal datatypes use RDF 1.1 defaults when endpoint metadata is absent", () => {
   assert.equal(normalizedLiteralDatatype(plain), XSD_STRING);

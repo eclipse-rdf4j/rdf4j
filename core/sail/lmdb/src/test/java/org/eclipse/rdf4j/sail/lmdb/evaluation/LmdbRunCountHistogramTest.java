@@ -1394,7 +1394,7 @@ public class LmdbRunCountHistogramTest {
 			List<String> selected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 				if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-						&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+						&& isGroupDecision(record)) {
 					decisions.add(record);
 					selected.add(id);
 				}
@@ -1441,7 +1441,7 @@ public class LmdbRunCountHistogramTest {
 			List<String> compactSelected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 				if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-						&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+						&& isGroupDecision(record)) {
 					compactDecisions.add(record);
 					compactSelected.add(id);
 				}
@@ -1581,7 +1581,7 @@ public class LmdbRunCountHistogramTest {
 			List<String> selected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 				if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-						&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+						&& isGroupDecision(record)) {
 					decisions.add(record);
 					selected.add(id);
 				}
@@ -2090,7 +2090,7 @@ public class LmdbRunCountHistogramTest {
 		List<String> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 			if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-					&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+					&& isGroupDecision(record)) {
 				decisions.add(record);
 				selected.add(id);
 			}
@@ -2228,7 +2228,7 @@ public class LmdbRunCountHistogramTest {
 			List<String> selected = new ArrayList<>();
 			LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 				if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-						&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+						&& isGroupDecision(record)) {
 					decisions.add(record);
 					selected.add(id);
 				}
@@ -4389,6 +4389,11 @@ public class LmdbRunCountHistogramTest {
 		return observed;
 	}
 
+	private static boolean isGroupDecision(LmdbNativeDecisionRecord record) {
+		return record.point() == LmdbNativeDecisionPoint.GROUP
+				|| record.point() == LmdbNativeDecisionPoint.GROUP_PHYSICAL;
+	}
+
 	private void assertForcedHistogramRoute(String requested, String expected, boolean parallel,
 			List<BindingSet> reference) {
 		long runsBefore = LmdbNativeRunCountHistogram.RUNS.get();
@@ -4396,7 +4401,7 @@ public class LmdbRunCountHistogramTest {
 		List<String> selected = new ArrayList<>();
 		LmdbNativeDispatchLoop.observeSelections((target, label, id, record) -> {
 			if (target instanceof Group group && group.getGroupBindingNames().equals(Set.of("outDegree"))
-					&& record.point() == LmdbNativeDecisionPoint.GROUP) {
+					&& isGroupDecision(record)) {
 				selected.add(id);
 			}
 		});
